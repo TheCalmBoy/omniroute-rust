@@ -1285,8 +1285,8 @@
           </div>
           <${Card} title="Secret redaction" sub="Hide API keys and other secrets from providers">
             <p class="sys-note">${redactReady
-              ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored only in the final answer to you.'
-              : 'Pending backend support, so these controls stay disabled rather than pretend to save. Secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
+              ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored in the final answer to you, and in tool calls when that is enabled below.'
+              : 'Pending backend support, so these controls stay disabled rather than pretend to save. Secrets are replaced with short labels before a request leaves this gateway; the real value is restored in the final answer to you, and in tool calls when that is enabled below.'}</p>
             <div class="sys-redact">
               <section class="sys-redact-card"><h3>Masking</h3><div class="sys-form">
                 <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
@@ -1390,7 +1390,7 @@
                     value=${(cfg && cfg.vault_ttl_hours) || 24}
                     onInput=${(e) => setCfg({ vault_ttl_hours: Math.min(720, Math.max(1, Math.round(Number(e.currentTarget.value) || 24))) })} /><//>
                 <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
-                  help="Off by default and dangerous: a poisoned reply could send the real secret to an attacker address through your own tools."
+                  help="On by default in vault mode with memory or encrypted storage, so an agent can set a secret locally. Turn it off if you do not want a model-chosen tool call to carry the real value — a poisoned reply could aim it at an attacker address through your own tools. Lossy and never-restore modes never restore anywhere."
                   checked=${!!(cfg && cfg.restore_tool_args)} disabled=${!redactReady || redactBusy}
                   onChange=${(v) => setCfg({ restore_tool_args: v })} />
                 </div>
@@ -1426,8 +1426,10 @@
                   only gains a suffix (<code>:2</code>) when another secret masks
                   to the identical shape.${cfg && cfg.storage === 'encrypted'
                     ? html` Encrypted-vault labels carry a random tag after the masked shape or type, like <code>[SECRET:sk-ran…ence:9f3ac21b77e0]</code>, so they stay unique across requests.` : null} Passwords are
-                  always generic. The real value is restored only in your final
-                  answer (vault mode), never in tool calls unless enabled above.</p>
+                  always generic. In vault mode the real value is restored in
+                  your final answer and, unless turned off above, in tool calls.
+                  A known secret echoed back bare in a tool result is masked
+                  again before the next request leaves.</p>
                 <p class="sys-note">Unknown type? The label stays generic —
                   <code>[SECRET:unknown:1]</code> — with nearby words used only as a hint
                   (for example “backup service key” becomes <code>[SECRET:backup-service:1]</code>),
