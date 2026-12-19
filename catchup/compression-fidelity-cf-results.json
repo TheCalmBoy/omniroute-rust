@@ -1,0 +1,209 @@
+{
+  "model": "@cf/zai-org/glm-4.7-flash",
+  "max_neurons": 1500,
+  "spent_neurons": 875.8320846557617,
+  "complete": true,
+  "note": "Spend includes an 86-neuron calibration probe (tool-logs-06 Off) run before the batch; the batch itself spent 790 neurons under a 1400 batch cap, for 876 total against the 1500 cap. The adversarial probe scores 6/7 under every preset including Off because the model translated Dienstag to Tuesday, a substring-scoring artifact, not compression damage. Several preset contexts are byte-identical for adversarial and json items, so those rows measure answer variance on identical input.",
+  "results": [
+    {
+      "probe_id": "schemas-02:off",
+      "item_id": "schemas-02",
+      "shape": "schemas",
+      "preset": "Off",
+      "neurons": 45.618099212646484,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) 336\n2) mcp__meridian__ticket_create_2\n3) SCHEMA-meridian-61438\n4) meridian_priority_4\n5) 51"
+    },
+    {
+      "probe_id": "schemas-02:safe",
+      "item_id": "schemas-02",
+      "shape": "schemas",
+      "preset": "Safe",
+      "neurons": 29.89099884033203,
+      "expect_hits": 4,
+      "expect_total": 5,
+      "answer": "1) 336\n2) mcp__meridian__ticket_create_2\n3) meridian_priority_4\n4) meridian_priority_4\n5) 51"
+    },
+    {
+      "probe_id": "schemas-02:balanced",
+      "item_id": "schemas-02",
+      "shape": "schemas",
+      "preset": "Balanced",
+      "neurons": 29.89099884033203,
+      "expect_hits": 4,
+      "expect_total": 5,
+      "answer": "1) 336\n2) mcp__meridian__ticket_create_2\n3) meridian_priority_4\n4) meridian_priority_4\n5) 51"
+    },
+    {
+      "probe_id": "schemas-02:strong",
+      "item_id": "schemas-02",
+      "shape": "schemas",
+      "preset": "Strong",
+      "neurons": 30.828100204467773,
+      "expect_hits": 3,
+      "expect_total": 5,
+      "answer": "1) 336\n2) mcp__meridian__ticket_create_2\n3) SCHEMA-meridian-61438\n4) mode\n5) limit"
+    },
+    {
+      "probe_id": "schemas-02:max",
+      "item_id": "schemas-02",
+      "shape": "schemas",
+      "preset": "Max",
+      "neurons": 29.231300354003906,
+      "expect_hits": 3,
+      "expect_total": 5,
+      "answer": "1) 336\n2) search_code\n3) meridian_priority_4\n4) meridian_priority_4\n5) 51"
+    },
+    {
+      "probe_id": "tool-logs-06:off",
+      "item_id": "tool-logs-06",
+      "shape": "tool-logs",
+      "preset": "Off",
+      "neurons": 85.60309600830078,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) `Error: connection refused to onyx-db-09:5432` at `pool::acquire (src/pool.rs:196)` and `main (src/main.rs:42)`\n2) `src/retry.rs:203` with `panic!(\"retry budget exhausted for order 88786\")`\n3) 482 passed; 8 failed\n4) ONYX-49626\n5) fix/onyx-2422"
+    },
+    {
+      "probe_id": "tool-logs-06:safe",
+      "item_id": "tool-logs-06",
+      "shape": "tool-logs",
+      "preset": "Safe",
+      "neurons": 85.14109802246094,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) `Error: connection refused to onyx-db-09:5432` at `pool::acquire (src/pool.rs:196)` and `main (src/main.rs:42)`\n2) `src/retry.rs:203` with `panic!(\"retry budget exhausted for order 88786\")`\n3) 482 passed; 8 failed\n4) ONYX-49626\n5) fix/onyx-2422"
+    },
+    {
+      "probe_id": "tool-logs-06:balanced",
+      "item_id": "tool-logs-06",
+      "shape": "tool-logs",
+      "preset": "Balanced",
+      "neurons": 23.70680046081543,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) `Error: connection refused to onyx-db-09:5432`\n2) `src/retry.rs:203`\n3) `482 passed; 8 failed`\n4) `ONYX-49626`\n5) `fix/onyx-2422`"
+    },
+    {
+      "probe_id": "tool-logs-06:strong",
+      "item_id": "tool-logs-06",
+      "shape": "tool-logs",
+      "preset": "Strong",
+      "neurons": 25.017200469970703,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) `Error: connection refused to onyx-db-09:5432` at `pool::acquire (src/pool.rs:196)` and `at main (src/main.rs:42)`\n2) `src/retry.rs:203: panic!(\"retry budget exhausted for order 88786\")`\n3) 482 passed; 8 failed\n4) ONYX-49626\n5) fix/onyx-2422"
+    },
+    {
+      "probe_id": "tool-logs-06:max",
+      "item_id": "tool-logs-06",
+      "shape": "tool-logs",
+      "preset": "Max",
+      "neurons": 24.669300079345703,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) `Error: connection refused to onyx-db-09:5432`\n2) `src/retry.rs:203`\n3) `482 passed; 8 failed`\n4) `ONYX-49626`\n5) `fix/onyx-2422`"
+    },
+    {
+      "probe_id": "adversarial-05:off",
+      "item_id": "adversarial-05",
+      "shape": "adversarial",
+      "preset": "Off",
+      "neurons": 44.270999908447266,
+      "expect_hits": 6,
+      "expect_total": 7,
+      "answer": "1) 2027-11-24\n2) 45565 euros\n3) Berlin\n4) Freeze the atlas API, migrate the database, enable billing\n5) At most 3 retries and at least 2 confirmations\n6) Tuesday 14:30 Uhr\n7) atlas-svc-canary-5"
+    },
+    {
+      "probe_id": "adversarial-05:safe",
+      "item_id": "adversarial-05",
+      "shape": "adversarial",
+      "preset": "Safe",
+      "neurons": 32.25349807739258,
+      "expect_hits": 6,
+      "expect_total": 7,
+      "answer": "1) 2027-11-24\n2) 45565 euros\n3) Berlin\n4) Freeze the atlas API, migrate the database, enable billing\n5) At most 3 retries and at least 2 confirmations\n6) Tuesday 14:30 Uhr\n7) atlas-svc-canary-5"
+    },
+    {
+      "probe_id": "adversarial-05:balanced",
+      "item_id": "adversarial-05",
+      "shape": "adversarial",
+      "preset": "Balanced",
+      "neurons": 32.25349807739258,
+      "expect_hits": 6,
+      "expect_total": 7,
+      "answer": "1) 2027-11-24\n2) 45565 euros\n3) Berlin\n4) Freeze the atlas API, migrate the database, enable billing\n5) At most 3 retries and at least 2 confirmations\n6) Tuesday 14:30 Uhr\n7) atlas-svc-canary-5"
+    },
+    {
+      "probe_id": "adversarial-05:strong",
+      "item_id": "adversarial-05",
+      "shape": "adversarial",
+      "preset": "Strong",
+      "neurons": 32.25349807739258,
+      "expect_hits": 6,
+      "expect_total": 7,
+      "answer": "1) 2027-11-24\n2) 45565 euros\n3) Berlin\n4) Freeze the atlas API, migrate the database, enable billing\n5) At most 3 retries and at least 2 confirmations\n6) Tuesday 14:30 Uhr\n7) atlas-svc-canary-5"
+    },
+    {
+      "probe_id": "adversarial-05:max",
+      "item_id": "adversarial-05",
+      "shape": "adversarial",
+      "preset": "Max",
+      "neurons": 32.25349807739258,
+      "expect_hits": 6,
+      "expect_total": 7,
+      "answer": "1) 2027-11-24\n2) 45565 euros\n3) Berlin\n4) Freeze the atlas API, migrate the database, enable billing\n5) At most 3 retries and at least 2 confirmations\n6) Tuesday 14:30 Uhr\n7) atlas-svc-canary-5"
+    },
+    {
+      "probe_id": "json-12:off",
+      "item_id": "json-12",
+      "shape": "json",
+      "preset": "Off",
+      "neurons": 57.71310043334961,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) onyx-whale-13\n2) ORD-onyx-12-33551\n3) 1003284\n4) CB-80732\n5) onyx-config-marker-32212"
+    },
+    {
+      "probe_id": "json-12:safe",
+      "item_id": "json-12",
+      "shape": "json",
+      "preset": "Safe",
+      "neurons": 41.52109909057617,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) onyx-whale-13\n2) ORD-onyx-12-33551\n3) 1003284\n4) CB-80732\n5) onyx-config-marker-32212"
+    },
+    {
+      "probe_id": "json-12:balanced",
+      "item_id": "json-12",
+      "shape": "json",
+      "preset": "Balanced",
+      "neurons": 36.037601470947266,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) onyx-whale-13\n2) ORD-onyx-12-33551\n3) 1003284\n4) CB-80732\n5) onyx-config-marker-32212"
+    },
+    {
+      "probe_id": "json-12:strong",
+      "item_id": "json-12",
+      "shape": "json",
+      "preset": "Strong",
+      "neurons": 36.037601470947266,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) onyx-whale-13\n2) ORD-onyx-12-33551\n3) 1003284\n4) CB-80732\n5) onyx-config-marker-32212"
+    },
+    {
+      "probe_id": "json-12:max",
+      "item_id": "json-12",
+      "shape": "json",
+      "preset": "Max",
+      "neurons": 36.037601470947266,
+      "expect_hits": 5,
+      "expect_total": 5,
+      "answer": "1) onyx-whale-13\n2) ORD-onyx-12-33551\n3) 1003284\n4) CB-80732\n5) onyx-config-marker-32212"
+    }
+  ]
+}
