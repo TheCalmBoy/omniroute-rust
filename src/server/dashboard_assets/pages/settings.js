@@ -1039,6 +1039,15 @@
       const [redactBusy, setRedactBusy] = useState(false);
       const [redactMsg, setRedactMsg] = useState(null);
       const [ovKey, setOvKey] = useState('');
+      // Vault password lives only in the DOM input until submit, never in
+      // component state; only its length / confirm-match are tracked so
+      // buttons can enable. Cleared on every submit attempt.
+      const [vaultPassLen, setVaultPassLen] = useState(0);
+      const [vaultConfirmOk, setVaultConfirmOk] = useState(false);
+      const [vaultConfirmLen, setVaultConfirmLen] = useState(0);
+      const [vaultBusy, setVaultBusy] = useState(false);
+      const [vaultMsg, setVaultMsg] = useState(null);
+      const [vaultLockArm, setVaultLockArm] = useState(false);
       const load = useLoad(() => Promise.all([
         api('/v1/auth/me'), api('/v1/settings').catch(() => null),
         api('/v1/security/secret-redaction').catch(() => null),
@@ -1051,18 +1060,23 @@
         && typeof d.redaction.mode === 'string' && d.redaction.categories
         && typeof d.redaction.categories === 'object');
       const counters = obj(d.redaction && d.redaction.counters);
-      // Server-owned vault status (#146): never PUT back. The encrypted
-      // option is only selectable when a key is configured and unlocked.
+      // Server-owned vault status (#146/#vault-password): never PUT back.
+      // Encrypted is selectable when unlocked, or when a password entered
+      // here can create/unlock it (needs_passphrase). Older backends omit
+      // the new fields, so they keep the environment-key behaviour.
       const vault = obj(d.redaction && d.redaction.vault);
       const vaultUsable = vault.configured === true && vault.locked !== true;
+      const vaultNeedsPass = vault.needs_passphrase === true && !vaultUsable;
+      const vaultExists = vault.vault_exists === true || vault.configured === true;
+      const vaultCreating = vaultNeedsPass && !vaultExists;
       // Draft edits locally; Save PUTs a partial document (backend merges,
       // counters stay server-owned). Until GET answers with the real
       // contract shape, controls stay disabled — no fake saves (#113).
       const cfg = draft || (redactReady ? {
         enabled: !!d.redaction.enabled, mode: d.redaction.mode || 'vault',
         storage: d.redaction.storage || 'ram', label_style: d.redaction.label_style || 'generic',
-        // PUT replaces the whole document, so always send the TTL back
-        // or the gateway resets it to the 24h default.
+        // PUT merges into the current document; sending the TTL back is
+        // harmless and keeps the draft a complete picture of the config.
         vault_ttl_hours: Number(d.redaction.vault_ttl_hours) || 24,
         categories: { provider_keys: true, generic: true, passwords: true, pii: false, ...obj(d.redaction.categories) },
         restore_tool_args: !!d.redaction.restore_tool_args,
@@ -1070,18 +1084,130 @@
       } : null);
       const setCfg = (patch) => { if (cfg) setDraft({ ...cfg, ...patch }); };
       const redactDirty = !!draft;
-      async function saveRedaction() {
-        if (!cfg || redactBusy) return;
-        setRedactBusy(true); setRedactMsg(null);
+      // Unlocking only gates Save when this draft newly switches storage
+      // to encrypted. If encrypted was already saved and a restart locked
+      // the vault, other edits still save; the unlock field stands alone.
+      const savedStorage = (d.redaction && d.redaction.storage) || 'ram';
+      const unlockForSave = vaultNeedsPass && !!cfg && cfg.storage === 'encrypted'
+        && savedStorage !== 'encrypted';
+      const vaultPassReady = vaultCreating
+        ? vaultPassLen >= 8 && vaultConfirmOk : vaultPassLen > 0;
+      function readVaultPass() {
+        const el = document.getElementById('sys-vault-pass');
+        const cf = document.getElementById('sys-vault-confirm');
+        const pass = el ? el.value : '';
+        if (el) el.value = '';
+        if (cf) cf.value = '';
+        setVaultPassLen(0); setVaultConfirmOk(false); setVaultConfirmLen(0);
+        return pass;
+      }
+      function trackVaultPass() {
+        const el = document.getElementById('sys-vault-pass');
+        const cf = document.getElementById('sys-vault-confirm');
+        setVaultPassLen(el ? el.value.length : 0);
+        setVaultConfirmLen(cf ? cf.value.length : 0);
+        setVaultConfirmOk(!!(el && cf && el.value && el.value === cf.value));
+      }
+      // Direct fetch, deliberately not api()/apiDetailed(): both treat any
+      // 401 as a dead session (login overlay, and api() retries the POST,
+      // double-counting a wrong password against the throttle). A wrong
+      // vault password is a 401 that must stay inline here.
+      async function vaultPost(path, body) {
+        const token = localStorage.getItem('omniroute_session');
+        const headers = { 'content-type': 'application/json' };
+        if (token) headers.authorization = 'Bearer ' + token;
+        const r = await fetch(path, { method: 'POST', headers,
+          body: JSON.stringify(body || {}) });
+        let j = null;
+        try { j = await r.json(); } catch (e) { /* empty/plain body */ }
+        if (r.ok) return j;
+        const err = new Error('vault ' + r.status); err.status = r.status;
+        throw err;
+      }
+      async function vaultErrorText(e, action) {
+        const st = e && e.status;
+        if (st === 401) {
+          // Wrong password and an expired session are both 401; only the
+          // second should send the operator back to login.
+          const token = localStorage.getItem('omniroute_session');
+          const me = await fetch('/v1/auth/me',
+            token ? { headers: { authorization: 'Bearer ' + token } } : {})
+            .then((x) => x.json()).catch(() => null);
+          if (!me || !me.authenticated) return 'Your session has expired — log in again, then retry.';
+          return 'Wrong password — the vault is still locked. Try again.';
+        }
+        if (st === 409) return action === 'lock'
+          ? 'This vault was unlocked from the gateway environment, so it can only be locked by restarting the gateway.'
+          : 'The vault is already unlocked.';
+        if (st === 422) return 'This vault was created with a raw key from the gateway environment, so a password cannot open it. Restart with that key instead.';
+        if (st === 429) return 'Too many failed attempts — wait a bit, then try again.';
+        if (st === 400) return 'The gateway refused that password — it needs at least 8 characters.';
+        return 'The gateway refused (HTTP ' + (st || '?') + '). Nothing was changed.';
+      }
+      async function unlockVault() {
+        if (!vaultNeedsPass || vaultBusy || !vaultPassReady) return;
+        const pass = readVaultPass();
+        setVaultBusy(true); setVaultMsg(null);
         try {
+          await vaultPost('/v1/security/secret-redaction/vault/unlock',
+            { passphrase: pass });
+          setVaultMsg({ ok: true, text: 'Vault unlocked. Stored labels can be restored again.' });
+          load.reload();
+        } catch (e) {
+          setVaultMsg({ ok: false, text: await vaultErrorText(e, 'unlock') });
+          if (e && e.status === 409) load.reload();
+        } finally { setVaultBusy(false); }
+      }
+      async function lockVault() {
+        if (vaultBusy) return;
+        if (!vaultLockArm) { setVaultLockArm(true); return; }
+        setVaultLockArm(false); setVaultBusy(true); setVaultMsg(null);
+        try {
+          await vaultPost('/v1/security/secret-redaction/vault/lock', {});
+          setVaultMsg({ ok: true, text: 'Vault locked. Enter its password here to unlock it again.' });
+          load.reload();
+        } catch (e) {
+          setVaultMsg({ ok: false, text: await vaultErrorText(e, 'lock') });
+        } finally { setVaultBusy(false); }
+      }
+      async function saveRedaction() {
+        if (!cfg || redactBusy || vaultBusy) return;
+        if (unlockForSave && !vaultPassReady) {
+          setVaultMsg({ ok: false, text: vaultCreating
+            ? 'Set a vault password (at least 8 characters, typed twice the same) before saving.'
+            : 'Enter the vault password before saving, so the vault can be unlocked first.' });
+          return;
+        }
+        setRedactBusy(true); setRedactMsg(null); setVaultMsg(null);
+        let unlocked = false;
+        try {
+          if (unlockForSave) {
+            // Create/unlock first, then switch storage to encrypted; if
+            // the password is wrong nothing is saved.
+            await vaultPost('/v1/security/secret-redaction/vault/unlock',
+              { passphrase: readVaultPass() });
+            unlocked = true;
+          }
           await api('/v1/security/secret-redaction', { method: 'PUT',
             headers: { 'content-type': 'application/json' }, body: JSON.stringify(cfg) });
           setDraft(null);
-          setRedactMsg({ ok: true, text: 'Secret redaction saved.' });
+          setRedactMsg({ ok: true, text: unlocked
+            ? (vaultCreating ? 'Vault created and unlocked; secret redaction saved.'
+              : 'Vault unlocked; secret redaction saved.')
+            : 'Secret redaction saved.' });
           try { toast('Secret redaction saved'); } catch (e) {}
           load.reload();
         } catch (e) {
-          setRedactMsg({ ok: false, text: 'Not saved — ' + String((e && e.message) || e || 'gateway refused').slice(0, 240) });
+          if (unlockForSave && !unlocked) {
+            setVaultMsg({ ok: false, text: await vaultErrorText(e, 'unlock') });
+            if (e && e.status === 409) load.reload();
+          } else {
+            setRedactMsg({ ok: false, text: (unlocked
+              ? 'Vault is unlocked, but settings were not saved — save again to finish. '
+              : 'Not saved — ')
+              + String((e && e.message) || e || 'gateway refused').slice(0, 240) });
+            if (unlocked) load.reload();
+          }
         } finally { setRedactBusy(false); }
       }
       const valid = cur.length > 0 && next.length >= 8 && next !== cur;
@@ -1170,30 +1296,75 @@
               <section class="sys-redact-card"><h3>Storage & label</h3><div class="sys-form">
                 <${Field} id="sys-redact-storage" label="Where the real secret waits"
                   help=${vaultUsable
-                    ? 'Memory only: gone when the request ends. Encrypted vault: stored on disk encrypted with your key, so labels can still be restored after a restart, until they expire. Lossy: never restorable.'
-                    : vault.configured
-                      ? 'The encrypted vault is locked (see below), so it cannot be chosen until the gateway is restarted with the right key. Memory only and lossy still work.'
-                      : 'Memory only: gone when the request ends. Lossy: never restorable. Encrypted vault needs a key set in the gateway environment first: OMNIROUTE_REDACTION_VAULT_PASSPHRASE or OMNIROUTE_REDACTION_VAULT_KEY, then restart the gateway. The key never goes in this dashboard.'}>
-                  <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.storage) || 'ram'} onChange=${(e) => setCfg({ storage: e.currentTarget.value })}>
+                    ? 'Memory only: gone when the request ends. Encrypted vault: stored on disk encrypted, so labels can still be restored after a restart, until they expire. Lossy: never restorable.'
+                    : vaultNeedsPass
+                      ? (vaultExists
+                        ? 'Memory only: gone when the request ends. Encrypted vault: stored on disk encrypted with its password, so labels can still be restored after a restart — you unlock it with the password below after each restart. Lossy: never restorable.'
+                        : 'Memory only: gone when the request ends. Encrypted vault: stored on disk encrypted with a password you set below, so labels can still be restored after a restart. Lossy: never restorable.')
+                      : vault.configured
+                        ? 'The encrypted vault is locked (see below), so it cannot be chosen until the gateway is restarted with the right key. Memory only and lossy still work.'
+                        : 'Memory only: gone when the request ends. Lossy: never restorable. Encrypted vault needs a key set in the gateway environment first: OMNIROUTE_REDACTION_VAULT_PASSPHRASE or OMNIROUTE_REDACTION_VAULT_KEY, then restart the gateway.'}>
+                  <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.storage) || 'ram'} onChange=${(e) => { setCfg({ storage: e.currentTarget.value }); setVaultPassLen(0); setVaultConfirmOk(false); setVaultConfirmLen(0); setVaultMsg(null); }}>
                     <option value="ram">Memory only — safest, lost on restart</option>
-                    <option value="encrypted" disabled=${!vaultUsable && (!cfg || cfg.storage !== 'encrypted') || null}>${vaultUsable
+                    <option value="encrypted" disabled=${!vaultUsable && !vaultNeedsPass && (!cfg || cfg.storage !== 'encrypted') || null}>${vaultUsable
                       ? 'Encrypted vault — restorable after restart, until expiry'
+                      : vaultNeedsPass ? (vaultExists
+                          ? 'Encrypted vault — locked, unlock below'
+                          : 'Encrypted vault — set a password below')
                       : vault.configured ? 'Encrypted vault — locked, see below'
                       : 'Encrypted vault — needs a key in the gateway environment'}</option>
                     <option value="lossy">Lossy fingerprint — never restorable</option>
                   </select><//>
-                ${vault.configured ? html`<p class="sys-note" role=${vault.locked ? 'alert' : null}
-                  style=${vault.locked ? 'color:var(--ui-err)' : null}>${vault.locked
-                    ? 'Vault locked: ' + (vault.error || 'the key does not open the stored vault.')
-                      + ' Masking still works, but stored labels cannot be restored. Entry count unknown while locked.'
-                    : 'Vault unlocked (' + (vault.key_source === 'key' ? 'key' : 'passphrase')
+                ${(vault.configured || vaultExists) ? html`<p class="sys-note" role=${vault.locked ? 'alert' : null}
+                  style=${vault.locked ? 'color:var(--ui-err)' : null}>${vault.locked || vaultNeedsPass
+                    ? (vaultNeedsPass
+                      ? 'Vault locked. Masking still works, but stored labels cannot be restored until you unlock it with its password below. Entry count unknown while locked.'
+                      : 'Vault locked: ' + (vault.error || 'the key does not open the stored vault.')
+                        + ' Masking still works, but stored labels cannot be restored. Entry count unknown while locked.')
+                    : 'Vault unlocked (' + (vault.key_source === 'settings' ? 'password entered here'
+                        : vault.key_source === 'key' ? 'key from the gateway environment'
+                        : 'passphrase from the gateway environment')
                       + '): ' + (vault.entries == null ? 'unknown' : vault.entries)
                       + ' of ' + (vault.max_entries || 512) + ' entries stored, each expiring after '
                       + (vault.ttl_hours || (cfg && cfg.vault_ttl_hours) || 24) + ' hours.'}</p>` : null}
+                ${vaultNeedsPass && (vaultExists || (cfg && cfg.storage === 'encrypted')) ? html`
+                  <${Field} id="sys-vault-pass"
+                    label=${vaultCreating ? 'Create a vault password' : 'Vault password'}
+                    help=${vaultCreating
+                      ? 'At least 8 characters. This password encrypts the vault on disk; it is never stored, and after a gateway restart you type it here again to unlock. Lose it and stored labels can never be restored — there is no recovery.'
+                      : 'Unlocks the encrypted vault. The password is never stored; after a gateway restart you type it here again.'}
+                    error=${vaultCreating && vaultPassLen > 0 && vaultPassLen < 8
+                      ? 'Too short — minimum 8 characters.' : null}>
+                    <input class="ui-input" id="sys-vault-pass" type="password"
+                      autocomplete=${vaultCreating ? 'new-password' : 'current-password'}
+                      disabled=${redactBusy || vaultBusy} onInput=${trackVaultPass}
+                      onKeyDown=${(e) => { if (e.key === 'Enter' && vaultExists) { e.preventDefault(); unlockVault(); } }} /><//>
+                  ${vaultCreating ? html`<${Field} id="sys-vault-confirm" label="Type the vault password again"
+                    error=${vaultConfirmLen > 0 && !vaultConfirmOk
+                      ? 'Both copies must match.' : null}>
+                    <input class="ui-input" id="sys-vault-confirm" type="password"
+                      autocomplete="new-password" disabled=${redactBusy || vaultBusy}
+                      onInput=${trackVaultPass}
+                      onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); saveRedaction(); } }} /><//>` : null}
+                  ${vaultExists ? html`<div>
+                    <button type="button" class="ui-btn" disabled=${redactBusy || vaultBusy || !vaultPassReady || null}
+                      onClick=${unlockVault}>${vaultBusy ? 'Unlocking…' : 'Unlock vault'}</button>
+                  </div>` : html`<p class="sys-note">Saving below creates the vault with this
+                    password, unlocks it, then switches storage to the encrypted vault.</p>`}
+                ` : null}
+                ${vaultUsable && vault.key_source === 'settings' ? html`<div>
+                  <button type="button" class="ui-btn ghost" disabled=${redactBusy || vaultBusy || null}
+                    onClick=${lockVault}>${vaultBusy ? 'Locking…'
+                      : vaultLockArm ? 'Click again to lock the vault' : 'Lock vault'}</button>
+                  ${vaultLockArm ? html`<span class="ui-small" style="margin-left:8px">
+                    Stored labels stop being restorable until the password is entered again.</span>` : null}
+                </div>` : null}
+                ${vaultMsg ? html`<p class="ui-small" role=${vaultMsg.ok ? 'status' : 'alert'}
+                  style=${vaultMsg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${vaultMsg.text}</p>` : null}
                 <${Field} id="sys-redact-vault-ttl" label="Encrypted vault: keep entries for (hours)"
                   help="1 to 720 hours. After that a stored label can no longer be restored. Only used by the encrypted vault.">
                   <input class="ui-input" id="sys-redact-vault-ttl" type="number" min="1" max="720" step="1"
-                    disabled=${!redactReady || redactBusy || !vault.configured}
+                    disabled=${!redactReady || redactBusy || !(vault.configured || vaultExists || (cfg && cfg.storage === 'encrypted'))}
                     value=${(cfg && cfg.vault_ttl_hours) || 24}
                     onInput=${(e) => setCfg({ vault_ttl_hours: Math.min(720, Math.max(1, Math.round(Number(e.currentTarget.value) || 24))) })} /><//>
                 <${Field} id="sys-redact-label" label="What the provider sees"
