@@ -111,9 +111,23 @@ a { color: var(--color-accent); text-decoration: none; }
   position: sticky;
   top: 0;
   height: 100vh;
-  overflow-y: auto;
-  padding: 0 0 24px;
+  height: 100dvh;
+  /* Only the nav scrolls. When the whole sidebar scrolled, the footer
+     (Restart / Stop / Settings gear) sat in the scroll area and the
+     scrollbar covered the gear, making it unclickable (Pedro). */
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 0;
 }
+#sidebar-nav {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding-bottom: 12px;
+}
+.sb-head, .sb-search { flex: 0 0 auto; }
 /* sidebar header — parity: Sidebar.tsx (size-8 gradient box + name + version) */
 .sb-head {
   display: flex;
@@ -510,8 +524,8 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .grp-toggle .dotmark { width: 6px; height: 6px; border-radius: 50%; background: var(--color-primary); }
 .grp-items.collapsed { display: none; }
 /* ── sidebar footer service actions (sidebar.restart / sidebar.shutdown) ── */
-.sb-actions { display: flex; gap: 8px; padding: 12px; margin-top: 10px; border-top: 1px solid var(--color-border); }
-.sb-actions button {
+.sb-actions { flex: 0 0 auto; display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--color-border); background: var(--color-sidebar); }
+.sb-actions button, .sb-actions a {
   flex: 1;
   display: flex;
   align-items: center;
@@ -526,7 +540,9 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
   font-size: 11.5px;
   cursor: pointer;
 }
-.sb-actions button:hover { background: rgba(var(--accent-rgb), 0.12); }
+.sb-actions button:hover, .sb-actions a:hover { background: rgba(var(--accent-rgb), 0.12); }
+.sb-actions button, .sb-actions a { min-width: 0; white-space: nowrap; }
+.sb-actions a { text-decoration: none; }
 .sb-actions .material-symbols-outlined { font-size: 15px; }
 /* ── topbar: page header (icon box + title + subtitle) ── */
 #topbar .page-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -1074,7 +1090,6 @@ html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
 /* sidebar search icon never overlaps typed text; footer Settings recovery */
 .sb-search input { padding-left: 34px !important; box-sizing: border-box; }
 .sb-search::before { z-index: 1; line-height: 1; }
-.sb-actions a { display: inline-flex; align-items: center; gap: 6px; color: inherit; text-decoration: none; }
 .search-wrap input { padding-left: 34px !important; box-sizing: border-box; }
 .ui-search .material-symbols-outlined { flex: 0 0 16px; }
 .ui-search input { min-width: 0; }
