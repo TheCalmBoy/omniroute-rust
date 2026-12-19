@@ -37,15 +37,50 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{delete, get, post, put};
 use axum::Router;
 use std::sync::Arc;
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 /// Assemble the full gateway router.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    // CORS: same-origin needs no grant, localhost/loopback dev origins are
+    // allowed, and anything else must be listed explicitly (env config or
+    // the dashboard-managed settings list, read live so an edit applies
+    // without a restart). There is no allow-any: a random website must not
+    // be able to call this gateway from a visitor's browser.
+    let cors_state = state.clone();
+    let env_origins = state.config.cors_allowed_origins.clone();
     let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
+        .allow_origin(AllowOrigin::predicate(
+            move |origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts| {
+                let Some(origin) = origin
+                    .to_str()
+                    .ok()
+                    .and_then(crate::server::settings::normalize_cors_origin)
+                else {
+                    return false;
+                };
+                if crate::server::settings::is_local_dev_origin(&origin)
+                    || env_origins.contains(&origin)
+                {
+                    return true;
+                }
+                cors_state
+                    .settings
+                    .read()
+                    .map(|doc| doc.security.cors_allowed_origins.contains(&origin))
+                    .unwrap_or(false)
+            },
+        ))
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PUT,
+            axum::http::Method::PATCH,
+            axum::http::Method::DELETE,
+            axum::http::Method::HEAD,
+            axum::http::Method::OPTIONS,
+        ])
         .allow_headers(Any)
-        .max_age(std::time::Duration::from_secs(86_400));
+        .max_age(std::time::Duration::from_secs(3_600));
     // axum's built-in default (2 MiB) is far below a long agent context; see
     // `config::DEFAULT_MAX_BODY_BYTES`.
     let max_body_bytes = state.config.max_body_bytes;

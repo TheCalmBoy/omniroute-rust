@@ -41,6 +41,7 @@ pub struct Settings {
     pub ui: UiPreferences,
     pub log_retention: LogRetention,
     pub runtime_limits: RuntimeLimits,
+    pub security: SecuritySettings,
     /// Smart account selection (cache affinity + scored spread).
     pub selection: crate::router::selection::SelectionConfig,
     /// epoch ms of the last persisted edit (0 = never edited / pristine)
@@ -324,6 +325,117 @@ impl Default for RuntimeLimits {
     }
 }
 
+/// Security-sensitive settings. `cors_allowed_origins` lists extra browser
+/// origins allowed to call this gateway cross-origin, on top of the
+/// always-allowed same-origin dashboard and localhost/loopback dev origins.
+/// Empty (the default) means no other origin. There is deliberately no
+/// allow-any value: `*` is rejected by validation. Changing this list
+/// requires password re-confirmation, and it is stripped on import
+/// (backup restore / TypeScript import) so an imported document cannot
+/// widen browser access to this gateway.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecuritySettings {
+    pub cors_allowed_origins: Vec<String>,
+}
+
+/// Normalize one CORS origin (`scheme://host[:port]`), or `None` when it is
+/// not a plain http(s) origin. Paths, queries, fragments, userinfo and the
+/// allow-any `*` are all rejected: an origin is exactly scheme, host, port.
+pub fn normalize_cors_origin(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = raw.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    if rest.is_empty()
+        || rest.contains(['/', '?', '#', '@', '*', ' ', '\\'])
+    {
+        return None;
+    }
+    // Split host and port, keeping bracketed IPv6 hosts intact.
+    let (host, port) = if let Some(end) = rest.strip_prefix('[').and_then(|r| r.find(']')) {
+        let host = &rest[..end + 2];
+        match &rest[end + 2..] {
+            "" => (host, None),
+            p => (host, Some(p.strip_prefix(':')?)),
+        }
+    } else {
+        match rest.rsplit_once(':') {
+            Some((host, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                (host, Some(port))
+            }
+            _ => (rest, None),
+        }
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let port = match port {
+        Some(p) => {
+            let n: u32 = p.parse().ok()?;
+            if n == 0 || n > 65_535 {
+                return None;
+            }
+            // A default port names the same origin as no port.
+            if (scheme == "http" && n == 80) || (scheme == "https" && n == 443) {
+                None
+            } else {
+                Some(n)
+            }
+        }
+        None => None,
+    };
+    let host = host.to_ascii_lowercase();
+    Some(match port {
+        Some(n) => format!("{scheme}://{host}:{n}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// True for localhost / loopback origins (any port): local development
+/// front-ends. These are allowed by default; everything else must be
+/// listed explicitly.
+pub fn is_local_dev_origin(normalized: &str) -> bool {
+    let Some((_, rest)) = normalized.split_once("://") else {
+        return false;
+    };
+    let host = if rest.starts_with('[') {
+        rest.split(']').next().unwrap_or("").trim_start_matches('[')
+    } else {
+        rest.split(':').next().unwrap_or("")
+    };
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Normalize, de-duplicate and sort an origin list; `Err` names the first
+/// invalid entry.
+pub fn normalize_cors_origins(origins: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in origins {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let Some(origin) = normalize_cors_origin(raw) else {
+            return Err(format!(
+                "security.cors_allowed_origins: invalid origin {raw:?} (expected scheme://host[:port]; allow-any is not supported)"
+            ));
+        };
+        if !out.contains(&origin) {
+            out.push(origin);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 // ---------------------------------------------------------------------------
 // Validation
 // ---------------------------------------------------------------------------
@@ -413,6 +525,10 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     }
     check_range(&mut errors, "runtime_limits.disconnect_grace_ms", rl.disconnect_grace_ms, 0, 600_000);
 
+    if let Err(e) = normalize_cors_origins(&settings.security.cors_allowed_origins) {
+        errors.push(e);
+    }
+
     errors.extend(settings.selection.validate());
 
     errors
@@ -462,6 +578,16 @@ pub struct SettingsPatch {
     pub log_retention: Option<LogRetentionPatch>,
     pub selection: Option<SelectionPatch>,
     pub runtime_limits: Option<RuntimeLimitsPatch>,
+    pub security: Option<SecurityPatch>,
+    /// Password re-confirmation for sensitive changes (currently: changing
+    /// `security.cors_allowed_origins`). Never persisted.
+    pub current_password: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SecurityPatch {
+    pub cors_allowed_origins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -572,6 +698,66 @@ pub async fn get_settings(
 }
 
 /// `GET /v1/settings/document` — the persisted settings document, in the shape
+/// Gate for sensitive settings changes (currently: the CORS allowlist).
+/// A management credential alone is not enough — an admin API key must not
+/// widen browser access, and a hijacked session must not either — so the
+/// change needs a live operator session plus the current password,
+/// re-entered. Failed confirmations are throttled like failed logins.
+fn require_password_reconfirm(
+    state: &AppState,
+    headers: &HeaderMap,
+    current_password: Option<&str>,
+) -> Result<(), Response> {
+    let open_dev = state.config.api_key.is_none()
+        && state.api_keys.list().iter().all(|k| !k.enabled)
+        && !state.auth.login_enabled;
+    if open_dev {
+        return Ok(());
+    }
+    let session = crate::server::auth::session_token(headers)
+        .filter(|t| state.auth.session_valid(t));
+    if session.is_none() {
+        return Err((
+            StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": "this change requires an operator session: log in and confirm your password"
+            })),
+        )
+            .into_response());
+    }
+    let now = crate::server::security::now_ms();
+    if !state.auth.reconfirm_allowed(now) {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            axum::Json(serde_json::json!({
+                "error": "too many failed password confirmations; try again later"
+            })),
+        )
+            .into_response());
+    }
+    match current_password {
+        Some(pw) if state.auth.verify(pw) => {
+            state.auth.record_successful_reconfirm();
+            Ok(())
+        }
+        _ => {
+            // A missing password is the normal first step of the confirm
+            // flow, not a guess; only a wrong one feeds the throttle.
+            if current_password.is_some() {
+                state.auth.record_failed_reconfirm(now);
+            }
+            Err((
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "password confirmation required for this change",
+                    "password_confirmation_required": true,
+                })),
+            )
+                .into_response())
+        }
+    }
+}
+
 /// `PATCH /v1/settings` accepts.
 ///
 /// `GET /v1/settings` answers the runtime rate/thinking configuration instead
@@ -628,9 +814,18 @@ pub async fn patch_settings(
             );
         }
     }
+    let stored_origins = next.security.cors_allowed_origins.clone();
     seed_inert_groups(&state, &mut next);
     if let Err(e) = apply_patch(&mut next, &patch) {
         return bad_request(e);
+    }
+    if next.security.cors_allowed_origins != stored_origins {
+        if let Err(resp) =
+            require_password_reconfirm(&state, &headers, patch.current_password.as_deref())
+        {
+            return resp;
+        }
+        state.audit("settings.cors_allowed_origins", "allowlist updated", true);
     }
     mark_patched_groups(&mut next, &patch);
     next.updated_at_ms = crate::server::security::now_ms();
@@ -667,10 +862,22 @@ pub async fn replace_settings(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let mut incoming: Settings = match serde_json::from_slice(&bytes) {
+    let body: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(e) => return bad_request(format!("invalid JSON body: {e}")),
+    };
+    let current_password = body
+        .get("current_password")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let mut incoming: Settings = match serde_json::from_value(body) {
         Ok(s) => s,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
     };
+    match normalize_cors_origins(&incoming.security.cors_allowed_origins) {
+        Ok(origins) => incoming.security.cors_allowed_origins = origins,
+        Err(e) => return bad_request(e),
+    }
     // A full-document replace is an explicit statement of every group,
     // so all of them go live with the supplied values.
     incoming.mark_all_groups_live();
@@ -691,6 +898,14 @@ pub async fn replace_settings(
     let errors = validate(&incoming);
     if !errors.is_empty() {
         return bad_request(errors.join("; "));
+    }
+    if incoming.security.cors_allowed_origins != stored.security.cors_allowed_origins {
+        if let Err(resp) =
+            require_password_reconfirm(&state, &headers, current_password.as_deref())
+        {
+            return resp;
+        }
+        state.audit("settings.cors_allowed_origins", "allowlist updated", true);
     }
 
     match store(&state).replace(incoming) {
@@ -773,6 +988,11 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
         if let Some(v) = p.stream_readiness_timeout_ms { c.stream_readiness_timeout_ms = v; }
         if let Some(v) = p.stream_readiness_max_timeout_ms { c.stream_readiness_max_timeout_ms = v; }
         if let Some(v) = p.disconnect_grace_ms { c.disconnect_grace_ms = v; }
+    }
+    if let Some(p) = &patch.security {
+        if let Some(origins) = &p.cors_allowed_origins {
+            settings.security.cors_allowed_origins = normalize_cors_origins(origins)?;
+        }
     }
     if let Some(p) = &patch.selection {
         let c = &mut settings.selection;
@@ -966,6 +1186,46 @@ mod settings_patch_tests {
         assert!(errors.iter().any(|e| e.contains("rate_rpm")), "{errors:?}");
         assert!(errors.iter().any(|e| e.contains("thinking_mode")), "{errors:?}");
         assert!(errors.iter().any(|e| e.contains("stream_readiness")), "{errors:?}");
+    }
+
+    #[test]
+    fn cors_origins_normalize_and_reject_allow_any() {
+        assert_eq!(
+            normalize_cors_origin("HTTPS://App.Example.com:443/").as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            normalize_cors_origin("http://localhost:5173").as_deref(),
+            Some("http://localhost:5173")
+        );
+        for bad in ["*", "https://*.example.com", "app.example.com",
+                    "https://app.example.com/path", "https://user@app.example.com",
+                    "ftp://app.example.com", "https://app.example.com:99999"] {
+            assert_eq!(normalize_cors_origin(bad), None, "{bad} must be rejected");
+        }
+        let mut doc = Settings::default();
+        assert!(doc.security.cors_allowed_origins.is_empty(), "default: no extra origins");
+        doc.security.cors_allowed_origins = vec!["*".into()];
+        assert!(validate(&doc).iter().any(|e| e.contains("cors_allowed_origins")));
+        // Patch normalizes + dedups.
+        let mut doc = Settings::default();
+        apply_patch(&mut doc, &patch(serde_json::json!({
+            "security": {"cors_allowed_origins": ["https://b.example", "https://a.example/", "https://b.example"]}
+        }))).unwrap();
+        assert_eq!(doc.security.cors_allowed_origins,
+                   vec!["https://a.example".to_string(), "https://b.example".to_string()]);
+    }
+
+    #[test]
+    fn local_dev_origins_are_loopback_only() {
+        for ok in ["http://localhost:5173", "http://app.localhost:3000",
+                   "http://127.0.0.1:8080", "http://127.5.0.9", "http://[::1]:5173"] {
+            assert!(is_local_dev_origin(ok), "{ok}");
+        }
+        for no in ["https://example.com", "http://localhost.evil.example",
+                   "http://192.168.1.5:3000", "http://[::2]:5173"] {
+            assert!(!is_local_dev_origin(no), "{no}");
+        }
     }
 
     #[test]

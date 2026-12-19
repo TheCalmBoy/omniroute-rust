@@ -207,6 +207,11 @@ pub struct AuthStore {
     record_data_dir: Option<std::path::PathBuf>,
     /// per-IP login attempt counter; None means unlimited (tests).
     login_attempts: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (u32, u128)>>,
+    /// failed password re-confirmations (sensitive settings changes):
+    /// (count, window start). One global counter: re-confirmation already
+    /// requires a live session, so the guesser is a hijacked session, and
+    /// locking the gate briefly costs the operator one wait.
+    reconfirm_failures: std::sync::Mutex<(u32, u128)>,
 }
 
 impl AuthStore {
@@ -258,6 +263,7 @@ impl AuthStore {
             login_enabled: true,
             record_data_dir: Some(data_dir.to_path_buf()),
             login_attempts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            reconfirm_failures: std::sync::Mutex::new((0, 0)),
         }
     }
 
@@ -327,7 +333,11 @@ impl AuthStore {
         const MAX_FAILS: u32 = 5;
         const LOCK_MS: u128 = 15 * 60 * 1000;
         let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(ip).or_insert((0, now_ms));
+        // Only failures create entries: checking an unseen address must not
+        // grow the map, or rotating source addresses grow it without limit.
+        let Some(entry) = map.get_mut(&ip) else {
+            return true;
+        };
         if now_ms.saturating_sub(entry.1) > WINDOW_MS {
             *entry = (0, now_ms);
         }
@@ -338,6 +348,49 @@ impl AuthStore {
             *entry = (0, now_ms);
         }
         true
+    }
+
+    /// Password re-confirmation allowed? Same shape as the login lockout:
+    /// 5 wrong confirmations within 15 minutes lock the gate for 15
+    /// minutes from the tripping failure.
+    pub fn reconfirm_allowed(&self, now_ms: u128) -> bool {
+        const WINDOW_MS: u128 = 15 * 60 * 1000;
+        const MAX_FAILS: u32 = 5;
+        let mut failures = self
+            .reconfirm_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if failures.0 >= MAX_FAILS && now_ms.saturating_sub(failures.1) < WINDOW_MS {
+            return false;
+        }
+        if now_ms.saturating_sub(failures.1) > WINDOW_MS {
+            *failures = (0, now_ms);
+        }
+        true
+    }
+
+    pub fn record_failed_reconfirm(&self, now_ms: u128) {
+        const WINDOW_MS: u128 = 15 * 60 * 1000;
+        const MAX_FAILS: u32 = 5;
+        let mut failures = self
+            .reconfirm_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if now_ms.saturating_sub(failures.1) > WINDOW_MS {
+            *failures = (0, now_ms);
+        }
+        failures.0 = failures.0.saturating_add(1);
+        if failures.0 == 1 || failures.0 == MAX_FAILS {
+            failures.1 = now_ms;
+        }
+    }
+
+    pub fn record_successful_reconfirm(&self) {
+        let mut failures = self
+            .reconfirm_failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *failures = (0, 0);
     }
 
     /// Record a failed login attempt for `ip`.
@@ -1296,6 +1349,26 @@ mod auth_tests {
         // The lock runs from the tripping failure, not the burst start.
         assert!(!auth.login_allowed(ip, 1_000_003 + 14 * 60 * 1000));
         assert!(auth.login_allowed(ip, 1_000_003 + 16 * 60 * 1000));
+    }
+
+    #[test]
+    fn reconfirm_failures_throttle_and_reset_on_success() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        for _ in 0..4 {
+            auth.record_failed_reconfirm(1_000_000);
+        }
+        assert!(auth.reconfirm_allowed(1_000_001));
+        auth.record_successful_reconfirm();
+        for _ in 0..5 {
+            auth.record_failed_reconfirm(1_000_002);
+        }
+        assert!(!auth.reconfirm_allowed(1_000_003), "fifth failure locks");
+        assert!(auth.reconfirm_allowed(1_000_002 + 16 * 60 * 1000), "lock expires");
+        // Checking an unseen login address creates no entry to grow.
+        let ip = "198.51.100.77".parse().unwrap();
+        assert!(auth.login_allowed(ip, 1_000_000));
+        assert!(auth.login_attempts.lock().unwrap().is_empty());
     }
 
     #[test]

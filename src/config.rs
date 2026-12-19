@@ -668,6 +668,12 @@ pub struct Config {
     /// cap applies regardless.
     pub aa_auto_update: bool,
     pub log_level: String,
+    /// Extra browser origins allowed cross-origin (env
+    /// `OMNIROUTE_CORS_ALLOWED_ORIGINS`, alias `ALLOWED_ORIGINS`),
+    /// unioned with the dashboard-managed settings list. Same-origin and
+    /// localhost/loopback dev origins are always allowed; there is no
+    /// allow-any value.
+    pub cors_allowed_origins: Vec<String>,
     /// Bootstrap dashboard password (`OMNIROUTE_ADMIN_PASSWORD`, process
     /// env only). Carried on the config so `AppState` never reads the
     /// process environment itself: tests construct a `Config` directly
@@ -948,6 +954,7 @@ impl Default for Config {
             aa_api_key: None,
             aa_auto_update: true,
             log_level: "info".into(),
+            cors_allowed_origins: Vec::new(),
             admin_password: None,
             history_retention_days: None,
         }
@@ -1132,6 +1139,31 @@ impl Config {
             .or(toml_file.artificial_analysis.auto_update)
             .unwrap_or(true);
         let log_level = env_get("OMNIROUTE_LOG").unwrap_or_else(|| "info".into());
+        // Invalid entries (including `*`) are dropped with a warning, never
+        // widened into an allow-any.
+        let cors_allowed_origins = env_get("OMNIROUTE_CORS_ALLOWED_ORIGINS")
+            .or_else(|| env_get("ALLOWED_ORIGINS"))
+            .map(|raw| {
+                raw.split(',')
+                    .filter_map(|entry| {
+                        let entry = entry.trim();
+                        if entry.is_empty() {
+                            return None;
+                        }
+                        match crate::server::settings::normalize_cors_origin(entry) {
+                            Some(origin) => Some(origin),
+                            None => {
+                                tracing::warn!(
+                                    origin = entry,
+                                    "ignoring invalid CORS allowed origin (expected scheme://host[:port])"
+                                );
+                                None
+                            }
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         Ok(Self {
             host,
@@ -1222,6 +1254,7 @@ impl Config {
             aa_api_key,
             aa_auto_update,
             log_level,
+            cors_allowed_origins,
             // Process env only, matching the historical AppState read:
             // a `.env` layer must not silently pin the dashboard password.
             admin_password: process_env("OMNIROUTE_ADMIN_PASSWORD")

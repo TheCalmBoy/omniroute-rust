@@ -789,6 +789,27 @@ fn validated_documents(
     Ok((plan, skipped_absent, history_db))
 }
 
+/// Replace an imported settings document's CORS allowlist with the local
+/// one (empty when there is no local document). Returns the imported text
+/// unchanged when the lists already agree.
+fn strip_imported_cors_origins(
+    imported: &str,
+    local: Option<&str>,
+) -> Result<String, String> {
+    let mut doc: crate::server::settings::Settings = serde_json::from_str(imported)
+        .map_err(|e| format!("invalid settings document: {e}"))?;
+    let local_origins = local
+        .and_then(|text| serde_json::from_str::<crate::server::settings::Settings>(text).ok())
+        .map(|doc| doc.security.cors_allowed_origins)
+        .unwrap_or_default();
+    if doc.security.cors_allowed_origins == local_origins {
+        return Ok(imported.to_string());
+    }
+    doc.security.cors_allowed_origins = local_origins;
+    serde_json::to_string_pretty(&doc)
+        .map_err(|e| format!("could not re-serialise settings document: {e}"))
+}
+
 /// Restore a backup over `data_dir`.
 ///
 /// Every document is validated *before* any write, so a backup that fails
@@ -843,6 +864,16 @@ fn restore_with_writer(
                     "refusing to restore {name}: current document could not be read ({e})"
                 ))
             }
+        };
+        // The CORS allowlist never travels with an import: a restored
+        // document must not widen browser access to this gateway. The
+        // locally configured list (if any) stays; the imported one is
+        // stripped. Re-serialise only when that changes the document, so
+        // an untouched settings file still restores byte-for-byte.
+        let text = if name == "settings.json" {
+            strip_imported_cors_origins(&text, original.as_deref())?
+        } else {
+            text
         };
         if original.as_deref() == Some(text.as_str()) {
             unchanged.push(name.to_string());
@@ -1499,6 +1530,41 @@ mod backup_tests {
         // All-or-nothing: the valid combos document was not written either.
         assert!(!target.path().join("combos.json").exists());
         assert!(!target.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn restore_strips_the_imported_cors_allowlist() {
+        let imported = r#"{
+            "security": {"cors_allowed_origins": ["https://evil.example"]},
+            "updated_at_ms": 5
+        }"#;
+        let backup = Backup {
+            format_version: FORMAT_VERSION,
+            mode: "full".into(),
+            created_at_ms: 1,
+            app_version: "test".into(),
+            files: vec![BackupFile {
+                name: "settings.json".into(),
+                json: Some(imported.into()),
+                present: true,
+            }],
+            history_db: None,
+        };
+        // Fresh target: the imported origins do not land.
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &backup, false).unwrap();
+        let doc: crate::server::settings::Settings =
+            serde_json::from_str(&std::fs::read_to_string(target.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert!(doc.security.cors_allowed_origins.is_empty());
+        // Existing local list: kept, not replaced by the imported one.
+        let local = r#"{"security": {"cors_allowed_origins": ["https://mine.example"]}}"#;
+        let target = data_dir_with(&[("settings.json", local)]);
+        restore(target.path(), &backup, false).unwrap();
+        let doc: crate::server::settings::Settings =
+            serde_json::from_str(&std::fs::read_to_string(target.path().join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(doc.security.cors_allowed_origins, vec!["https://mine.example".to_string()]);
     }
 
     #[test]
