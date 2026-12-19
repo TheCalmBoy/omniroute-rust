@@ -521,15 +521,20 @@ impl HistoryWriter {
         )
         .ok()?;
         conn.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+        // Small page cache: reads are either indexed point pages
+        // (history) or a full sequential scan (analytics), neither
+        // benefits from 4MB per connection -- and with a fresh
+        // connection per read under concurrency, 4MB caches were
+        // tens of MB of retained RSS on the perf gate.
         conn.execute_batch(
-            "PRAGMA cache_size = -4000; PRAGMA temp_store = MEMORY;",
+            "PRAGMA cache_size = -256; PRAGMA temp_store = MEMORY;",
         )
         .ok()?;
         Some(conn)
     }
 
-    /// Stream persisted history for the last `days` UTC days, oldest
-    /// first, one record at a time (`ts_iso` left empty -- see
+    /// Stream persisted history for the last `days` UTC days, one
+    /// record at a time, order not guaranteed (`ts_iso` empty -- see
     /// `row_to_record_iso`). Analytics aggregates over this
     /// instead of materialising every row: 400k records as a Vec (plus
     /// a second Vec of ring entries cloned from them) was ~600MB of
@@ -1135,8 +1140,13 @@ fn query_recent_each(
     days: u64,
     f: &mut dyn FnMut(&HistoryRecord),
 ) -> rusqlite::Result<()> {
+    // No ORDER BY: analytics aggregation is order-independent, and
+    // sorting 400k rows (or index-walking them in ts order with
+    // random table access) cost more than the scan itself. Table
+    // scan is insertion order, which for history is chronological
+    // in practice.
     let mut stmt = conn.prepare(&format!(
-        "{HISTORY_SELECT} WHERE ts_ms >= ?1 ORDER BY ts_ms, id"
+        "{HISTORY_SELECT} WHERE ts_ms >= ?1"
     ))?;
     let rows = stmt.query_map([window_cutoff_ms(days)], |row| {
         row_to_record_iso(row, false)
