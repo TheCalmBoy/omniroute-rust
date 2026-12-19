@@ -113,8 +113,8 @@ a { color: var(--color-accent); text-decoration: none; }
   height: 100vh;
   height: 100dvh;
   /* Only the nav scrolls. When the whole sidebar scrolled, the footer
-     (Restart / Stop / Settings gear) sat in the scroll area and the
-     scrollbar covered the gear, making it unclickable (Pedro). */
+     (Restart / Shutdown) sat in the scroll area and the
+     scrollbar covered footer controls, making them unclickable (Pedro). */
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -525,7 +525,7 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .grp-items.collapsed { display: none; }
 /* ── sidebar footer service actions (sidebar.restart / sidebar.shutdown) ── */
 .sb-actions { flex: 0 0 auto; display: flex; gap: 8px; padding: 12px; border-top: 1px solid var(--color-border); background: var(--color-sidebar); }
-.sb-actions button, .sb-actions a {
+.sb-actions button {
   flex: 1;
   display: flex;
   align-items: center;
@@ -540,9 +540,8 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
   font-size: 11.5px;
   cursor: pointer;
 }
-.sb-actions button:hover, .sb-actions a:hover { background: rgba(var(--accent-rgb), 0.12); }
-.sb-actions button, .sb-actions a { min-width: 0; white-space: nowrap; }
-.sb-actions a { text-decoration: none; }
+.sb-actions button:hover { background: rgba(var(--accent-rgb), 0.12); }
+.sb-actions button { min-width: 0; white-space: nowrap; }
 .sb-actions .material-symbols-outlined { font-size: 15px; }
 /* ── topbar: page header (icon box + title + subtitle) ── */
 #topbar .page-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
