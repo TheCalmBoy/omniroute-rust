@@ -423,6 +423,28 @@ impl ProviderPrefixStore {
         changes: &[(String, Option<String>)],
         extra_known: &[String],
     ) -> Result<BTreeMap<String, String>, String> {
+        // A prefix may only be set for a provider that exists (catalogue
+        // or live registry/connection set). Setting one first would
+        // persist an orphan override that hijacks the token for a
+        // provider nobody created and silently applies if that id is
+        // minted later. Resetting an orphan stays allowed so a stored
+        // one can always be cleaned up.
+        for (provider, prefix) in changes {
+            let provider = provider.trim();
+            validate_provider_shape(provider)?;
+            let setting = prefix
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && *p != self.default_prefix(provider));
+            if setting.is_some()
+                && !catalogue_defaults().contains_key(provider)
+                && !extra_known.iter().any(|known| known == provider)
+            {
+                return Err(format!(
+                    "provider '{provider}' is not a known provider; create the provider before setting its prefix"
+                ));
+            }
+        }
         let mut next = self.overrides();
         for (provider, prefix) in changes {
             let provider = provider.trim().to_string();
@@ -756,6 +778,42 @@ mod tests {
         assert!(store
             .apply(&[("glm".into(), Some("openai-compatible-ew".into()))], &known)
             .is_err());
+    }
+
+    #[test]
+    fn prefix_for_unknown_provider_is_rejected_but_orphan_reset_works() {
+        let (dir, store) = store();
+        // Setting a prefix before the provider exists would persist an
+        // orphan override hijacking the token.
+        let err = store
+            .apply(&[("not-yet-created".into(), Some("nyc".into()))], &[])
+            .unwrap_err();
+        assert!(err.contains("not a known provider"), "{err}");
+        assert!(store.overrides().is_empty());
+        assert_eq!(store.resolve("nyc"), None);
+        // The same write is fine once the provider is known live.
+        store
+            .apply(
+                &[("not-yet-created".into(), Some("nyc".into()))],
+                &["not-yet-created".to_string()],
+            )
+            .unwrap();
+        assert_eq!(store.resolve("nyc").as_deref(), Some("not-yet-created"));
+
+        // A stored orphan (hand-edited file, deleted provider) can
+        // always be reset, and resetting does not need it to be known.
+        std::fs::write(
+            dir.path().join("provider-prefixes.json"),
+            r#"{"ghost-provider":"ghost"}"#,
+        )
+        .unwrap();
+        let reloaded = ProviderPrefixStore::new(dir.path());
+        assert_eq!(reloaded.resolve("ghost").as_deref(), Some("ghost-provider"));
+        reloaded
+            .apply(&[("ghost-provider".into(), None)], &[])
+            .unwrap();
+        assert!(reloaded.overrides().is_empty());
+        assert_eq!(reloaded.resolve("ghost"), None);
     }
 
     #[test]

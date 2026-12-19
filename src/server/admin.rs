@@ -1325,34 +1325,81 @@ pub fn apply_connection(
             ));
         }
     }
-    // Custom-provider kind: normalize the declared protocol, and for a
-    // new short-slug id refuse slugs that would shadow a catalogue
-    // provider, a static alias, or a reserved router name — routing
-    // resolves those first, so the custom provider could never answer.
+    // An enabled generic OAuth connection that already carries a token
+    // must be refreshable as stored: `basic` client auth without the
+    // client pair would only fail at first expiry. Disabled or
+    // tokenless records may still be configured stepwise.
+    if conn.enabled {
+        crate::oauth::validate_generic_oauth_shape(conn).map_err(|e| e.message)?;
+    }
+    // Custom-provider kind: normalize the declared protocol (blank
+    // means absent, like a blank key or base URL). For a provider id
+    // this gateway has not seen, refuse a slug that cannot answer:
+    // malformed shape (including an empty legacy-family suffix), a
+    // short slug shadowing a catalogue provider, static alias, or
+    // reserved router name, and any slug already owned by a different
+    // live provider — as its id, its derived legacy slug, or its
+    // custom prefix — since prefix resolution would route the token
+    // to that provider instead. Sibling accounts and edits of an
+    // existing provider are grandfathered: the id already routes (or
+    // already does not) and blocking the edit would not fix it.
     if let Some(raw_kind) = conn.custom_kind.take() {
-        let kind = crate::registry::CustomProviderKind::parse(&raw_kind).ok_or_else(|| {
-            format!(
-                "connection '{}' has an unknown customKind '{raw_kind}': expected openai, anthropic or cc",
-                conn.id
-            )
-        })?;
-        if !crate::registry::is_compatible_id(&conn.provider) {
-            crate::server::provider_prefixes::validate_prefix_shape(&conn.provider).map_err(
-                |e| format!("custom provider id is not a short slug: {e}"),
-            )?;
-            if crate::server::provider_prefixes::is_reserved(&conn.provider)
-                || crate::server::provider_prefixes::catalogue_collision(&conn.provider)
-                || crate::registry::resolve_provider_alias(&conn.provider).is_some()
+        if !raw_kind.trim().is_empty() {
+            let kind =
+                crate::registry::CustomProviderKind::parse(&raw_kind).ok_or_else(|| {
+                    format!(
+                        "connection '{}' has an unknown customKind '{raw_kind}': expected openai, anthropic or cc",
+                        conn.id
+                    )
+                })?;
+            conn.custom_kind = Some(kind.as_str().to_string());
+        }
+    }
+    let custom_kind = conn.effective_custom_kind();
+    if custom_kind.is_some() {
+        // Any stored connection under this provider id: a sibling
+        // account, or this connection itself on an edit.
+        let existing = state
+            .provider_connections
+            .with_connections(|conns| conns.iter().any(|other| other.provider == conn.provider));
+        if !existing {
+            let slug = crate::registry::short_provider_slug(&conn.provider);
+            crate::server::provider_prefixes::validate_prefix_shape(slug)
+                .map_err(|e| format!("custom provider id is not a short slug: {e}"))?;
+            if !crate::registry::is_compatible_id(&conn.provider)
+                && (crate::server::provider_prefixes::is_reserved(&conn.provider)
+                    || crate::server::provider_prefixes::catalogue_collision(&conn.provider)
+                    || crate::registry::resolve_provider_alias(&conn.provider).is_some())
             {
                 return Err(format!(
                     "custom provider id '{}' collides with a catalogue provider, alias or reserved name; pick another slug",
                     conn.provider
                 ));
             }
+            let live_collision = state.provider_connections.with_connections(|conns| {
+                conns.iter().any(|other| {
+                    other.provider != conn.provider
+                        && (other.provider == slug
+                            || (crate::registry::legacy_custom_kind(&other.provider).is_some()
+                                && crate::registry::short_provider_slug(&other.provider)
+                                    == slug))
+                })
+            }) || state
+                .provider_prefixes
+                .overrides()
+                .iter()
+                .any(|(owner, prefix)| {
+                    owner != &conn.provider
+                        && (prefix == slug || prefix == &conn.provider)
+                });
+            if live_collision {
+                return Err(format!(
+                    "custom provider id '{}' collides with an existing provider or its prefix; pick another slug",
+                    conn.provider
+                ));
+            }
         }
-        conn.custom_kind = Some(kind.as_str().to_string());
     }
-    let custom_kind = conn.effective_custom_kind();
     if custom_kind.is_some() {
         if let Some(base) = conn.base_url.as_deref() {
             if !crate::config::is_usable_base_url(base) {
@@ -3742,6 +3789,79 @@ mod tests {
             .expect("public connection registered");
         assert_eq!(entry.base_url, public);
         assert!(!entry.is_local, "a public base must not be flagged local");
+    }
+
+    #[test]
+    fn new_custom_slug_must_not_collide_with_live_providers_or_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let make = |id: &str, provider: &str, kind: Option<&str>| {
+            let mut conn: ProviderConnection = serde_json::from_value(json!({
+                "provider": provider,
+                "name": provider,
+                "base_url": "http://127.0.0.1:9/v1",
+                "enabled": true,
+            }))
+            .unwrap();
+            conn.id = id.into();
+            conn.custom_kind = kind.map(str::to_string);
+            conn
+        };
+        let mut store = |conn: &mut ProviderConnection| {
+            apply_connection(&state, conn).unwrap();
+            state.provider_connections.upsert(conn.clone()).unwrap();
+        };
+
+        // Existing legacy provider owns the derived slug `ew`.
+        store(&mut make("c-legacy", "openai-compatible-ew", None));
+        // A new short slug with the same name would be shadowed.
+        let mut shadowed = make("c-short", "ew", Some("openai"));
+        let err = apply_connection(&state, &mut shadowed).unwrap_err();
+        assert!(err.contains("collides with an existing provider"), "{err}");
+        // A second account of the existing provider is fine.
+        store(&mut make("c-legacy-2", "openai-compatible-ew", None));
+
+        // Existing short provider owns `foo`; the legacy spelling of
+        // the same slug is refused the other way round too.
+        store(&mut make("c-foo", "foo", Some("openai")));
+        let mut legacy_shadow = make("c-foo-legacy", "openai-compatible-foo", None);
+        assert!(apply_connection(&state, &mut legacy_shadow).is_err());
+
+        // A slug equal to another provider's custom prefix would route
+        // to that provider, so it is refused as a new custom id.
+        state
+            .provider_prefixes
+            .apply(
+                &[("cloudflare-ai".into(), Some("cloud".into()))],
+                &[],
+            )
+            .unwrap();
+        let mut prefix_shadow = make("c-cloud", "cloud", Some("openai"));
+        assert!(apply_connection(&state, &mut prefix_shadow).is_err());
+
+        // Malformed legacy suffixes are refused for new providers:
+        // empty, slash-bearing, and whitespace-bearing slugs can never
+        // be named in a model string.
+        for bad in [
+            "openai-compatible-",
+            "openai-compatible-a/b",
+            "openai-compatible-a b",
+            "anthropic-compatible-cc-",
+        ] {
+            let mut conn = make("c-bad", bad, None);
+            assert!(
+                apply_connection(&state, &mut conn).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+
+        // Blank customKind means absent, not an unknown protocol.
+        let mut blank_kind = make("c-blank-kind", "openai", Some("  "));
+        apply_connection(&state, &mut blank_kind).unwrap();
+        assert!(blank_kind.custom_kind.is_none());
     }
 
     #[test]

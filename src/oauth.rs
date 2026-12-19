@@ -77,19 +77,72 @@ impl OAuthCredentials {
 pub fn has_oauth_credential(
     conn: &crate::server::providers_admin::ProviderConnection,
 ) -> bool {
-    let has_token = conn
-        .oauth
+    has_oauth_token(&conn.oauth)
+        && (is_subscription_provider(&conn.provider)
+            || conn.oauth.token_url().is_some())
+}
+
+/// A stored access or refresh token (blank strings count as absent).
+pub fn has_oauth_token(oauth: &OAuthCredentials) -> bool {
+    oauth
         .access_token
         .as_deref()
         .is_some_and(|t| !t.trim().is_empty())
-        || conn
-            .oauth
+        || oauth
             .refresh_token
             .as_deref()
-            .is_some_and(|t| !t.trim().is_empty());
-    has_token
-        && (is_subscription_provider(&conn.provider)
-            || conn.oauth.token_url().is_some())
+            .is_some_and(|t| !t.trim().is_empty())
+}
+
+/// Credential-requirement shape for a generic (non-subscription) OAuth
+/// connection. HTTP Basic client auth at the token endpoint needs both
+/// halves of the client pair in the connection metadata — no
+/// environment fallback exists for generic providers — so a `basic`
+/// connection missing either half can never refresh and is refused
+/// where it is validated instead of failing at first expiry.
+#[allow(clippy::result_large_err)]
+pub fn validate_generic_oauth_shape(
+    conn: &crate::server::providers_admin::ProviderConnection,
+) -> Result<(), ApiError> {
+    if is_subscription_provider(&conn.provider)
+        || !has_oauth_token(&conn.oauth)
+        || conn.oauth.token_url().is_none()
+    {
+        return Ok(());
+    }
+    let basic = matches!(
+        conn.oauth
+            .metadata_str_any(&["tokenAuthMethod", "token_auth_method"])
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("basic") | Some("client_secret_basic")
+    );
+    if !basic {
+        return Ok(());
+    }
+    let mut missing: Vec<&str> = Vec::new();
+    if conn
+        .oauth
+        .metadata_str_any(&["clientId", "client_id"])
+        .is_none()
+    {
+        missing.push("clientId");
+    }
+    if conn
+        .oauth
+        .metadata_str_any(&["clientSecret", "client_secret"])
+        .is_none()
+    {
+        missing.push("clientSecret");
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(ApiError::new(422, format!(
+        "connection '{}' uses oauth tokenAuthMethod=basic but is missing {} in oauth.providerSpecificData",
+        conn.id,
+        missing.join(" and ")
+    )))
 }
 
 /// Error code carried by every credential/refresh failure, so routing
@@ -148,12 +201,19 @@ impl OAuthClientConfig {
     }
 
     /// Like [`Self::validate_provider`], but per-connection metadata
-    /// (`clientId`/`clientSecret`) also satisfies the requirement.
+    /// (`clientId`/`clientSecret`) also satisfies the requirement, field
+    /// by field: a metadata client id plus an environment client secret
+    /// (or the reverse) is a complete client. A connection carrying no
+    /// OAuth token at all has nothing to refresh, so it needs no client
+    /// yet; the requirement starts when a token is stored.
     #[allow(clippy::result_large_err)]
     pub fn validate_connection(
         &self,
         conn: &crate::server::providers_admin::ProviderConnection,
     ) -> Result<(), ApiError> {
+        if !has_oauth_token(&conn.oauth) {
+            return Ok(());
+        }
         let has_id = conn
             .oauth
             .metadata_str_any(&["clientId", "client_id"])
@@ -162,11 +222,43 @@ impl OAuthClientConfig {
             .oauth
             .metadata_str_any(&["clientSecret", "client_secret"])
             .is_some();
+        let env_id = match conn.provider.as_str() {
+            "codex" => &self.codex_client_id,
+            "antigravity" => &self.antigravity_client_id,
+            _ => &None,
+        };
+        let env_secret = match conn.provider.as_str() {
+            "antigravity" => &self.antigravity_client_secret,
+            _ => &None,
+        };
+        let present = |env: &Option<String>| {
+            env.as_ref().is_some_and(|v| !v.trim().is_empty())
+        };
+        let mut missing: Vec<&str> = Vec::new();
         match conn.provider.as_str() {
-            "codex" if has_id => Ok(()),
-            "antigravity" if has_id && has_secret => Ok(()),
-            _ => self.validate_provider(&conn.provider),
+            "codex" => {
+                if !has_id && !present(env_id) {
+                    missing.push("CODEX_OAUTH_CLIENT_ID");
+                }
+            }
+            "antigravity" => {
+                if !has_id && !present(env_id) {
+                    missing.push("ANTIGRAVITY_OAUTH_CLIENT_ID");
+                }
+                if !has_secret && !present(env_secret) {
+                    missing.push("ANTIGRAVITY_OAUTH_CLIENT_SECRET");
+                }
+            }
+            _ => return validate_generic_oauth_shape(conn),
         }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(ApiError::new(422, format!(
+            "Missing OAuth environment variables for {}: {}. Register your own authorized OAuth client; see docs/subscription-providers.md#oauth-client-registration. No built-in client credentials are supplied.",
+            conn.provider,
+            missing.join(", ")
+        )))
     }
 }
 
@@ -461,8 +553,108 @@ fn form_body(form: &[(&str, String)]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{form_body, parse_token_response, token_expiry_ms};
+    use super::{
+        form_body, parse_token_response, token_expiry_ms, OAuthClientConfig,
+        OAuthCredentials,
+    };
+    use crate::server::providers_admin::ProviderConnection;
     use serde_json::json;
+
+    fn conn(provider: &str, oauth: OAuthCredentials) -> ProviderConnection {
+        ProviderConnection {
+            id: "c1".into(),
+            provider: provider.into(),
+            enabled: true,
+            oauth,
+            ..Default::default()
+        }
+    }
+
+    fn token() -> OAuthCredentials {
+        OAuthCredentials {
+            refresh_token: Some("refresh".into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn oauth_client_requirement_depends_on_credential_state() {
+        let no_env = OAuthClientConfig::default();
+        // No token stored: nothing to refresh, no client required yet.
+        assert!(no_env
+            .validate_connection(&conn("antigravity", OAuthCredentials::default()))
+            .is_ok());
+        // Blank tokens count as absent.
+        let blank = OAuthCredentials {
+            access_token: Some("  ".into()),
+            ..Default::default()
+        };
+        assert!(no_env.validate_connection(&conn("codex", blank)).is_ok());
+        // Token stored, no client anywhere: both halves named.
+        let err = no_env
+            .validate_connection(&conn("antigravity", token()))
+            .unwrap_err();
+        assert!(err.message.contains("ANTIGRAVITY_OAUTH_CLIENT_ID"));
+        assert!(err.message.contains("ANTIGRAVITY_OAUTH_CLIENT_SECRET"));
+        // Metadata id + environment secret is a complete client, and
+        // the reverse pairing works too.
+        let mut oauth = token();
+        oauth.provider_specific_data = Some(json!({"clientId": "meta-id"}));
+        let env_secret = OAuthClientConfig {
+            antigravity_client_secret: Some("env-secret".into()),
+            ..Default::default()
+        };
+        assert!(env_secret
+            .validate_connection(&conn("antigravity", oauth))
+            .is_ok());
+        let mut oauth = token();
+        oauth.provider_specific_data = Some(json!({"clientSecret": "meta-secret"}));
+        let env_id = OAuthClientConfig {
+            antigravity_client_id: Some("env-id".into()),
+            ..Default::default()
+        };
+        assert!(env_id
+            .validate_connection(&conn("antigravity", oauth.clone()))
+            .is_ok());
+        // Only the truly missing half is named.
+        let err = no_env
+            .validate_connection(&conn("antigravity", oauth))
+            .unwrap_err();
+        assert!(err.message.contains("ANTIGRAVITY_OAUTH_CLIENT_ID"));
+        assert!(!err.message.contains("ANTIGRAVITY_OAUTH_CLIENT_SECRET"));
+    }
+
+    #[test]
+    fn generic_basic_oauth_requires_the_client_pair() {
+        let no_env = OAuthClientConfig::default();
+        let mut oauth = token();
+        oauth.provider_specific_data = Some(json!({
+            "tokenUrl": "https://auth.example.test/token",
+            "tokenAuthMethod": "basic",
+            "clientId": "only-id",
+        }));
+        let err = no_env
+            .validate_connection(&conn("custom-provider", oauth.clone()))
+            .unwrap_err();
+        assert!(err.message.contains("clientSecret"), "{}", err.message);
+        assert!(!err.message.contains("clientId and"), "{}", err.message);
+        // Complete pair passes; body auth needs no pair.
+        oauth.provider_specific_data = Some(json!({
+            "tokenUrl": "https://auth.example.test/token",
+            "tokenAuthMethod": "basic",
+            "clientId": "id",
+            "clientSecret": "secret",
+        }));
+        assert!(no_env
+            .validate_connection(&conn("custom-provider", oauth.clone()))
+            .is_ok());
+        oauth.provider_specific_data = Some(json!({
+            "tokenUrl": "https://auth.example.test/token",
+        }));
+        assert!(no_env
+            .validate_connection(&conn("custom-provider", oauth))
+            .is_ok());
+    }
 
     #[test]
     fn form_body_percent_encodes_credentials() {

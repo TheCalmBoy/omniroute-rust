@@ -294,8 +294,17 @@ fn connection_provider_id(
             && crate::registry::resolve_provider_alias(candidate).is_none()
             && !state.registry.contains(candidate)
             && !connections.iter().any(|c| {
-                c.provider == candidate && !matching_ids.contains(&c.id)
+                !matching_ids.contains(&c.id)
+                    && (c.provider == candidate
+                        || (crate::registry::legacy_custom_kind(&c.provider).is_some()
+                            && crate::registry::short_provider_slug(&c.provider)
+                                == candidate))
             })
+            && !state
+                .provider_prefixes
+                .overrides()
+                .values()
+                .any(|prefix| prefix == candidate)
     };
     if usable(base) {
         return (base.to_string(), false);
