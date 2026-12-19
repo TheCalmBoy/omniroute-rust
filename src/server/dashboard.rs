@@ -16,16 +16,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// aggregate board is invisible; the live history sample stays uncached.
 const DASHBOARD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-fn dashboard_cache_get(state: &AppState, key: &str) -> Option<serde_json::Value> {
+fn dashboard_cache_get(state: &AppState, key: &str) -> Option<bytes::Bytes> {
     let cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
     let (stored_at, body) = cache.get(key)?;
     (stored_at.elapsed() < DASHBOARD_CACHE_TTL).then(|| body.clone())
 }
 
-fn dashboard_cache_put(state: &AppState, key: String, body: &serde_json::Value) {
+fn dashboard_cache_put(state: &AppState, key: String, body: bytes::Bytes) {
     let mut cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (stored_at, _)| stored_at.elapsed() < DASHBOARD_CACHE_TTL);
-    cache.insert(key, (std::time::Instant::now(), body.clone()));
+    cache.insert(key, (std::time::Instant::now(), body));
 }
 
 /// Single-flight locks for cached dashboard computes, one per surface.
@@ -44,7 +44,7 @@ async fn cached_dashboard_body(
     key: String,
     lock: &'static tokio::sync::Mutex<()>,
     compute: impl FnOnce(&AppState) -> serde_json::Value + Send + 'static,
-) -> serde_json::Value {
+) -> bytes::Bytes {
     if let Some(body) = dashboard_cache_get(&state, &key) {
         return body;
     }
@@ -53,16 +53,34 @@ async fn cached_dashboard_body(
         return body;
     }
     let st = state.clone();
-    match tokio::task::spawn_blocking(move || compute(&st)).await {
+    // Serialise once, inside the blocking compute: cache hits then
+    // clone a refcounted Bytes instead of a JSON tree.
+    let computed = tokio::task::spawn_blocking(move || {
+        serde_json::to_vec(&compute(&st)).unwrap_or_else(|_| b"{}".to_vec())
+    })
+    .await;
+    match computed {
         Ok(body) => {
-            dashboard_cache_put(&state, key, &body);
+            let body = bytes::Bytes::from(body);
+            dashboard_cache_put(&state, key, body.clone());
             body
         }
         Err(e) => {
             tracing::warn!(error = %e, "dashboard compute panicked");
-            serde_json::json!({ "error": "dashboard compute failed" })
+            bytes::Bytes::from_static(br#"{"error":"dashboard compute failed"}"#)
         }
     }
+}
+
+/// JSON response from pre-serialised cached bytes.
+fn cached_json(body: bytes::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 const INDEX_HTML: &str = include_str!("dashboard_assets/index.html");
@@ -110,6 +128,18 @@ const LANGUAGES_JSON: &str = include_str!("dashboard_assets/languages.json");
 /// Upstream provider catalog (id/name/alias/icon/color/category/auth flags),
 /// extracted from `src/shared/constants/providers/**` of the original.
 const PROVIDER_CATALOG: &str = include_str!("dashboard_assets/providers.json");
+
+/// Parsed provider catalog, once. Every catalog surface used to
+/// re-parse the embedded 255KB JSON into a Value tree per request;
+/// at 16 concurrent dashboard loads that alone was tens of MB of
+/// transient allocation. The catalog is embedded and immutable, so
+/// sharing the parse is exact.
+fn provider_catalog_value() -> &'static serde_json::Value {
+    static CATALOG: OnceLock<serde_json::Value> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        serde_json::from_str(PROVIDER_CATALOG).unwrap_or_else(|_| serde_json::json!([]))
+    })
+}
 
 /// `GET /dashboard` (+ `/` redirect target).
 pub async fn index(headers: HeaderMap) -> impl IntoResponse {
@@ -927,7 +957,7 @@ pub async fn stats_providers(
         move |st| stats_providers_body(st, &range),
     )
     .await;
-    (StatusCode::OK, axum::Json(body)).into_response()
+    cached_json(body)
 }
 
 fn stats_providers_body(state: &AppState, range: &AnalyticsRange) -> serde_json::Value {
@@ -998,7 +1028,7 @@ pub async fn combo_health(
         |st| combo_health_body(st),
     )
     .await;
-    (StatusCode::OK, axum::Json(body)).into_response()
+    cached_json(body)
 }
 
 fn combo_health_body(state: &AppState) -> serde_json::Value {
@@ -1348,7 +1378,7 @@ pub async fn provider_catalog(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value = serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let connections = state.provider_connections.all_unmasked();
     let runtime = state.provider_runtime_snapshot();
     let known_ids = crate::server::provider_prefixes::known_provider_ids(&state);
@@ -1541,8 +1571,7 @@ pub async fn providers_test_batch(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let all = state.provider_connections.all_unmasked();
     // mode=selected reaches explicit ids (even disabled); every other mode
     // tests enabled connections only (original semantics).
@@ -1678,8 +1707,7 @@ pub async fn free_tiers(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let connections = state.provider_connections.all_unmasked();
     let mut tiers = Vec::new();
     let mut by_category: std::collections::BTreeMap<String, usize> =
@@ -2194,7 +2222,7 @@ pub async fn usage_analytics(
         move |st| usage_analytics_body(st, &range, now_ms),
     )
     .await;
-    (StatusCode::OK, axum::Json(body)).into_response()
+    cached_json(body)
 }
 
 fn usage_analytics_body(
@@ -3201,8 +3229,7 @@ pub async fn endpoints_overview(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog: serde_json::Value =
-        serde_json::from_str(PROVIDER_CATALOG).unwrap_or(serde_json::json!([]));
+    let catalog = provider_catalog_value();
     let connected: Vec<String> = state
         .provider_runtime_snapshot()
         .into_iter()

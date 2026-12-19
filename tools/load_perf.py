@@ -239,6 +239,13 @@ class MockUpstream(http.server.ThreadingHTTPServer):
         class Handler(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def setup(self):
+                super().setup()
+                # Small JSON replies + Nagle + delayed ACK = 40ms
+                # stalls that are the mock's, not the gateway's.
+                self.connection.setsockopt(
+                    socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
             def log_message(self, *args):
                 pass
 

@@ -78,8 +78,31 @@ enum Command {
     },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Return freed segments to the OS promptly instead of holding
+    // them in allocator arenas: idle RSS is a product budget
+    // (<=150MB), and dashboard bursts otherwise leave the gateway
+    // sitting at several hundred MB. Respect an operator override.
+    if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none() {
+        std::env::set_var("MIMALLOC_PURGE_DELAY", "0");
+    }
+    // Cap runtime threads: the gateway is I/O-bound (async chat
+    // dispatch) with a few blocking dashboard computes. Default
+    // worker-per-core + 512 blocking threads multiplies allocator
+    // arenas and stacks on many-core hosts for no throughput gain.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(4);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    runtime.block_on(async_main());
+}
+
+async fn async_main() {
     let cli = Cli::parse();
     omniroute_rust::set_json_output(cli.output == "json");
 
