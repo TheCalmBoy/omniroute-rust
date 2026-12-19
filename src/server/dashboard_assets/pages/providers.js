@@ -15,27 +15,34 @@
 .pv2-leg b{color:var(--color-text-main);margin-right:5px} .pv2-leg.bad b{color:var(--ui-err)}
 .pv2-sec{margin-top:var(--sp-5)} .pv2-sechead{display:flex;align-items:baseline;gap:var(--sp-2);flex-wrap:wrap}
 .pv2-sechead h2{margin:0;font-size:var(--fs-5)}
-.pv2-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-2);margin-top:var(--sp-3)}
-.pv2-tile{text-align:left;background:var(--color-surface);border:1px solid var(--color-border);border-left:3px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:8px;cursor:pointer;color:inherit;font:inherit;width:100%;align-content:start}
-.pv2-tile.is-err{border-left-color:var(--ui-err)} .pv2-tile.is-ok{border-left-color:var(--ui-ok,#3fb68b)} .pv2-tile.is-warn{border-left-color:var(--ui-warn,#d9a441)}
-.pv2-sub{font-size:var(--fs-2);color:var(--color-text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv2-health{display:flex;height:5px;border-radius:99px;overflow:hidden;background:var(--color-bg-alt);gap:1px}
-.pv2-health i{display:block;height:100%;min-width:2px} .pv2-health .ok{background:var(--ui-ok,#3fb68b)} .pv2-health .err{background:var(--ui-err)} .pv2-health .off{background:var(--color-border)}
-.pv2-facts{min-height:18px;display:flex;flex-wrap:wrap;gap:3px 10px;font-size:var(--fs-2);color:var(--color-text-muted);font-variant-numeric:tabular-nums}
-.pv2-facts b{color:var(--color-text-main);font-weight:650} .pv2-facts .bad{color:var(--ui-err)} .pv2-facts .warn{color:var(--ui-warn,#d9a441)}
-.pv2-models-preview{display:flex;flex-wrap:wrap;gap:4px}
-.pv2-mchip{font-family:ui-monospace,monospace;font-size:10.5px;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:5px;padding:1px 6px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv2-qbar{display:grid;gap:3px;font-size:var(--fs-2);color:var(--color-text-muted);font-variant-numeric:tabular-nums}
-.pv2-qbar .track{height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}
-.pv2-qbar .fill{height:100%;background:var(--color-primary)} .pv2-qbar .fill.warn{background:var(--ui-warn,#d9a441)} .pv2-qbar .fill.err{background:var(--ui-err)}
-.pv2-tile:hover{border-color:var(--color-primary)} .pv2-tile:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
+.pv2-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(308px,100%),1fr));gap:12px;margin-top:var(--sp-3)}
+.pv2-tile{text-align:left;background:linear-gradient(180deg,rgba(255,255,255,.025),transparent 64px),var(--color-surface);border:1px solid var(--color-border);border-radius:var(--r-2);padding:14px 14px 10px;display:grid;gap:9px;cursor:pointer;color:inherit;font:inherit;width:100%;align-content:start;transition:border-color .15s,transform .15s,box-shadow .15s}
+.pv2-prov-tile{grid-template-rows:auto auto auto 1fr auto}
+.pv2-sub{font-size:var(--fs-2);color:var(--color-text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px}
+.pv2-sub .ui-mono{color:var(--color-primary);font-weight:600}
+.pv2-health{display:flex;height:4px;gap:2px}
+.pv2-health i{display:block;height:100%;flex:1;border-radius:99px;background:var(--color-border)} .pv2-health .ok{background:var(--ui-ok,#3fb68b)} .pv2-health .err{background:var(--ui-err)} .pv2-health .warn{background:var(--ui-warn,#d9a441)} .pv2-health .off{background:var(--color-border);opacity:.55}
+.pv2-mid{display:grid;gap:7px;align-content:start}
+.pv2-tilefacts{display:flex;flex-wrap:nowrap;overflow:hidden;white-space:nowrap;gap:0;font-size:var(--fs-2);line-height:1.5;color:var(--color-text-muted);font-variant-numeric:tabular-nums}
+.pv2-tilefacts>span{flex:0 0 auto}.pv2-tilefacts>span:not(:last-child)::after{content:"·";margin:0 7px;opacity:.5}
+.pv2-tilefacts b{color:var(--color-text-main);font-weight:650} .pv2-tilefacts .bad,.pv2-tilefacts .bad b{color:var(--ui-err)} .pv2-tilefacts .warn,.pv2-tilefacts .warn b{color:var(--ui-warn,#d9a441)}
+.pv2-models-preview{display:flex;flex-wrap:nowrap;gap:4px;overflow:hidden;min-height:21px}
+.pv2-mchip{font-family:ui-monospace,monospace;font-size:10.5px;line-height:1.5;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:5px;padding:1px 6px;max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
+.pv2-mchip.more{color:var(--color-primary);border-color:rgba(229,172,130,.35);flex:0 0 auto}
+.pv2-qbar{display:grid;gap:4px;font-size:var(--fs-2);color:var(--color-text-muted);font-variant-numeric:tabular-nums}
+.pv2-qbar .row{display:flex;justify-content:space-between;gap:8px} .pv2-qbar b{color:var(--color-text-main)}
+.pv2-qbar .track{height:4px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}
+.pv2-qbar .fill{height:100%;background:var(--color-primary);border-radius:99px} .pv2-qbar .fill.warn{background:var(--ui-warn,#d9a441)} .pv2-qbar .fill.err{background:var(--ui-err)}
+.pv2-tile:hover{border-color:rgba(229,172,130,.55);transform:translateY(-1px);box-shadow:0 8px 24px rgba(0,0,0,.28)} .pv2-tile:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
+@media(prefers-reduced-motion:reduce){.pv2-tile{transition:none}.pv2-tile:hover{transform:none}}
 .pv2-tile-top{display:flex;gap:var(--sp-2);align-items:flex-start;min-width:0} .pv2-tile>*{min-width:0} .pv2-metrics>div{min-width:0} .pv2-metrics dt,.pv2-metrics dd{overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-foot{flex-wrap:wrap}
 .pv2-logo-text{font-size:11px;font-weight:700;letter-spacing:.02em}
-.pv2-logo{width:32px;height:32px;flex:0 0 auto;border-radius:var(--r-1);display:grid;place-items:center;background:var(--color-bg-alt);border:1px solid var(--color-border);color:var(--color-primary)}
-.pv2-tile h3{margin:0;font-size:var(--fs-4);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv2-metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:var(--sp-2);background:var(--color-bg-alt);border:1px solid var(--table-cell-border);border-radius:var(--r-1);padding:7px 10px}
-.pv2-metrics dt{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--color-text-muted)}
-.pv2-metrics dd{margin:2px 0 0;font-weight:650}
+.pv2-logo{width:36px;height:36px;flex:0 0 auto;border-radius:var(--r-1);display:grid;place-items:center;background:var(--color-bg-alt);border:1px solid var(--color-border);color:var(--color-primary)}
+.pv2-tile h3{margin:0;font-size:16px;font-weight:700;letter-spacing:-.01em;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-metrics{display:grid;grid-template-columns:repeat(4,1fr);margin:0;padding:2px 0}
+.pv2-metrics>div{padding:0 10px;border-left:1px solid var(--table-cell-border)} .pv2-metrics>div:first-child{padding-left:0;border-left:0}
+.pv2-metrics dt{font-size:9.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--color-text-muted)}
+.pv2-metrics dd{margin:1px 0 0;font-size:16px;line-height:1.25;font-weight:700;font-variant-numeric:tabular-nums} .pv2-metrics dd.zero{color:var(--color-text-muted);font-weight:550}
 .pv2-chips{display:flex;flex-wrap:wrap;gap:4px}
 .pv2-err{color:var(--ui-err);font-size:var(--fs-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-add-tile{grid-template-rows:auto 1fr auto auto;align-content:start;min-height:132px;overflow:hidden}
@@ -47,6 +54,9 @@
 .pv2-tag[aria-pressed="true"]{color:var(--color-primary);border-color:var(--color-primary);background:var(--ci-color-accent-surface-subtle)}
 .pv2-showmore{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;margin-top:var(--sp-3)}
 .pv2-foot{display:flex;justify-content:space-between;align-items:center;gap:var(--sp-2)}
+.pv2-prov-foot{border-top:1px solid var(--table-cell-border);padding-top:8px;margin-top:1px;flex-wrap:nowrap}
+.pv2-prov-foot .who{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pv2-caps{font-size:var(--fs-2);color:var(--color-text-muted);white-space:nowrap}
 .pv2-tip{border:1px dashed var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);font-size:var(--fs-2);color:var(--color-text-muted);margin:var(--sp-3) 0}
 .pv2-tip code{color:var(--color-primary)}
 .pv2-row{display:grid;grid-template-columns:auto auto minmax(0,1fr) auto;gap:var(--sp-3);align-items:start;padding:var(--sp-3) var(--sp-4);border-bottom:1px solid var(--table-cell-border)}
@@ -115,7 +125,7 @@
 .pv2-modal-models{max-height:220px;overflow:auto;display:grid;gap:4px;font-size:var(--fs-2)}
 .pv2-known summary{cursor:pointer;list-style:none}
 .pv2-known summary::-webkit-details-marker{display:none}
-@media(max-width:700px){.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics{grid-template-columns:repeat(2,1fr)}.pv2-xrow{grid-template-columns:1fr}}
+@media(max-width:700px){.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics>div{padding:0 7px}.pv2-metrics dd{font-size:14px}.pv2-xrow{grid-template-columns:1fr}}
 `;
   if (typeof window.uiStyle === 'function') { try { window.uiStyle('providers', CSS); } catch (e) {} }
   else { const el = document.createElement('style'); el.id = 'ui-style-providers'; el.textContent = CSS; document.head.appendChild(el); }
@@ -903,7 +913,8 @@
           const kinds = {}; g.conns.forEach((c) => { const k = rowStatus(c, p).k;
             kinds[k] = (kinds[k] || 0) + 1; });
           const proto = protocolOf(g.id);
-          const protoShort = proto.indexOf('catalogue does not report') >= 0 ? '' : proto;
+          const protoShort = proto.indexOf('catalogue does not report') >= 0 ? ''
+            : proto.replace(' (Anthropic Messages)', '').replace('-compatible', '');
           const host = p.baseUrl ? String(p.baseUrl).replace(/^https?:\/\//, '').replace(/\/.*$/, '')
             : (g.conns.map(cBase).find(Boolean) || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
           const names = g.conns.map((c) => c.name || c.id).filter(Boolean);
@@ -915,7 +926,14 @@
             arr(a && a.windows).forEach((w) => { if (w && w.remainingPercent != null
               && (!tight || num(w.remainingPercent) < num(tight.remainingPercent))) tight = w; }); });
           const tone = g.st.err ? 'err' : cd > 0 || quota.severity === 'warning' ? 'warn' : g.st.ok ? 'ok' : '';
-          return html`<article class=${'pv2-tile' + (tone ? ' is-' + tone : '')} key=${g.id} tabindex="0" role="link"
+          const tickCls = (k) => k === 'ok' ? 'ok' : k === 'off' ? 'off' : k === 'cooldown' ? 'warn' : 'err';
+          const ticks = g.conns.length <= 28
+            ? g.conns.map((c) => tickCls(rowStatus(c, p).k))
+            : [...Array(g.st.ok).fill('ok'), ...Array(g.st.err).fill('err'), ...Array(g.st.off).fill('off')];
+          const hasFacts = kinds.auth || kinds.credits || kinds.nokey || g.st.off || p.inFlight
+            || egress || hiddenN || (synced.length && synced.length < g.conns.length)
+            || quota.balance != null || tight;
+          return html`<article class="pv2-tile pv2-prov-tile" key=${g.id} tabindex="0" role="link"
               aria-label=${(p.name || g.id) + ' — ' + status + ', ' + g.conns.length + ' accounts, ' + modelList.length + ' models'}
               onClick=${(e) => { if (!e.target.closest('button')) openDetail(g.id); }}
               onKeyDown=${(e) => { if (e.target.closest('button, a')) return; if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(g.id); } }}>
@@ -926,47 +944,49 @@
               <${Badge} tone=${tone} dot>${status}<//></div>
             <div class="pv2-health" role="img"
                 aria-label=${g.st.ok + ' connected, ' + g.st.err + ' error, ' + g.st.off + ' disabled of ' + g.conns.length + ' accounts'}>
-              ${g.st.ok ? html`<i class="ok" style=${'flex:' + g.st.ok}></i>` : null}
-              ${g.st.err ? html`<i class="err" style=${'flex:' + g.st.err}></i>` : null}
-              ${g.st.off ? html`<i class="off" style=${'flex:' + g.st.off}></i>` : null}</div>
+              ${ticks.map((t, i) => html`<i class=${t} key=${i}></i>`)}</div>
             <dl class="pv2-metrics">
               <div><dt>Accounts</dt><dd>${g.st.ok}<span class="ui-muted">/${g.conns.length}</span></dd></div>
               <div><dt>Models</dt><dd>${modelList.length || '—'}</dd></div>
-              <div><dt>Errors</dt><dd class=${g.st.err ? 'pv2-err' : ''}>${g.st.err}</dd></div>
+              <div><dt>Errors</dt><dd class=${g.st.err ? 'pv2-err' : 'zero'}>${g.st.err}</dd></div>
               <div><dt>${cd > 0 ? 'Cooldown' : 'Last sync'}</dt>
                 <dd title=${synced.length ? abs(Math.max(...synced)) : 'No account has synced models yet'}>
                   ${cd > 0 ? fmtDur(cd) : synced.length ? rel(Math.max(...synced)) : 'never'}</dd></div>
             </dl>
-            <div class="pv2-facts">
+            <div class="pv2-mid">
+            <div class="pv2-tilefacts">
               ${kinds.auth ? html`<span class="bad"><b>${kinds.auth}</b> auth rejected</span>` : null}
               ${kinds.credits ? html`<span class="bad"><b>${kinds.credits}</b> credits out</span>` : null}
               ${kinds.nokey ? html`<span class="bad"><b>${kinds.nokey}</b> no key</span>` : null}
+              ${tight ? html`<span class=${num(tight.remainingPercent) <= 10 ? 'bad' : num(tight.remainingPercent) <= 30 ? 'warn' : ''}>
+                tightest quota <b>${Math.round(num(tight.remainingPercent))}% left</b>${tight.kind ? ' (' + tight.kind + ')' : ''}</span>` : null}
+              ${quota.balance != null ? html`<span>balance <b>${quota.balance}${quota.currency ? ' ' + quota.currency : ''}</b></span>` : null}
               ${g.st.off ? html`<span><b>${g.st.off}</b> disabled</span>` : null}
               ${p.inFlight ? html`<span><b>${p.inFlight}</b> in flight</span>` : null}
               ${egress ? html`<span><b>${egress}</b> via proxy</span>` : null}
               ${hiddenN ? html`<span><b>${hiddenN}</b> models hidden</span>` : null}
               ${synced.length && synced.length < g.conns.length
                 ? html`<span><b>${synced.length}/${g.conns.length}</b> synced</span>` : null}
-              ${quota.balance != null ? html`<span>balance <b>${quota.balance}${quota.currency ? ' ' + quota.currency : ''}</b></span>` : null}
-              ${tight ? html`<span class=${num(tight.remainingPercent) <= 10 ? 'bad' : num(tight.remainingPercent) <= 30 ? 'warn' : ''}>
-                tightest quota <b>${Math.round(num(tight.remainingPercent))}% left</b>${tight.kind ? ' (' + tight.kind + ')' : ''}</span>` : null}
+              ${!hasFacts ? html`<span>${g.st.ok ? 'no errors reported' : 'all accounts disabled'}</span>` : null}
             </div>
             ${qPct != null ? html`<div class="pv2-qbar">
-              <span>Local window <b>${quota.windowHits}</b>/${quota.cutoff} hits · ${qPct}%${quota.severity ? ' · ' + quota.severity : ''}</span>
+              <span class="row"><span>Local window${quota.severity ? ' · ' + quota.severity : ''}</span><span><b>${quota.windowHits}</b>/${quota.cutoff} hits · ${qPct}%</span></span>
               <span class="track"><span class=${'fill' + (qPct >= 90 ? ' err' : qPct >= 70 ? ' warn' : '')}
                 style=${'display:block;width:' + qPct + '%'}></span></span></div>`
-              : quota.severity && quota.severity !== 'unknown' ? html`<div class="pv2-facts">
+              : quota.severity && quota.severity !== 'unknown' ? html`<div class="pv2-tilefacts">
                 <span class=${quota.severity === 'critical' ? 'bad' : quota.severity === 'warning' ? 'warn' : ''}>
                   quota <b>${quota.severity}</b>${quota.windowHits != null ? ' · ' + quota.windowHits + ' window hits' : ''}</span></div>` : null}
             ${modelList.length ? html`<div class="pv2-models-preview">
               ${modelList.slice(0, 3).map((m) => html`<span class="pv2-mchip" key=${m} title=${gatewayId(g.id, m)}>${m}</span>`)}
-              ${modelList.length > 3 ? html`<span class="pv2-mchip">+${modelList.length - 3} more</span>` : null}</div>` : null}
+              ${modelList.length > 3 ? html`<span class="pv2-mchip more">+${modelList.length - 3}</span>` : null}</div>`
+              : html`<div class="pv2-models-preview"><span class="pv2-mchip">no models reported</span></div>`}
             ${lastErr && html`<div class="pv2-err" title=${lastErr}>${lastErr}</div>`}
-            <div class="pv2-foot"><span class="ui-small ui-muted" title=${names.join(', ')}>
+            </div>
+            <div class="pv2-foot pv2-prov-foot"><span class="ui-small ui-muted who" title=${names.join(', ')}>
                 ${p.freeTier ? 'free tier' : 'paid'}${names.length ? ' · ' + names.slice(0, 2).join(', ')
                   + (names.length > 2 ? ' +' + (names.length - 2) : '') : ''}</span>
-              <span style="display:flex;gap:4px;align-items:center">
-                ${tagsOf(p).slice(0, 3).map((k) => html`<${Badge} key=${k}>${KIND[k] || k}<//>`)}
+              <span style="display:flex;gap:8px;align-items:center;flex:0 0 auto">
+                ${tagsOf(p).length ? html`<span class="pv2-caps">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ')}</span>` : null}
                 ${p.deprecated ? html`<${Badge} tone="warn">deprecated<//>` : null}
                 <${Button} variant="ghost" sm disabled=${busy === 'testall'}
                   onClick=${() => batchTest('provider', g.id)}>Test<//></span></div>
