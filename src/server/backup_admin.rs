@@ -475,6 +475,13 @@ struct UploadTemp {
 impl Drop for UploadTemp {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
+        // Opening a WAL database read-only creates -shm/-wal sidecars
+        // next to it; remove them too or every import orphans files.
+        for suffix in ["-shm", "-wal", "-journal"] {
+            let mut sidecar = self.path.clone().into_os_string();
+            sidecar.push(suffix);
+            let _ = std::fs::remove_file(sidecar);
+        }
     }
 }
 impl UploadTemp {
@@ -506,9 +513,11 @@ async fn stream_upload(
         ".restore-upload-{}",
         crate::server::security::random_id(12)
     ));
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    let mut file = opts
         .open(&path)
         .await
         .map_err(|e| internal(format_args!("create upload temp file: {e}")))?;
@@ -593,36 +602,26 @@ async fn sqlite_restore(
     q: &RestoreQuery,
     upload: UploadTemp,
     dry_run: bool,
+    guard: Option<ApplyGuard>,
 ) -> Result<Response, ApiError> {
     let allow_without = bool_flag(&q.allow_without_credentials)?;
     let mode = crate::server::sqlite_import::ImportMode::parse(&q.mode).map_err(bad_request)?;
     let secrets = storage_secrets(headers)?;
-    let _guard = if dry_run {
-        None
-    } else {
-        match ApplyGuard::acquire() {
-            Ok(g) => Some(g),
-            Err(_) => {
-                return Ok(no_store(axum::response::IntoResponse::into_response((
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "error": "another backup restore is already applying",
-                        "code": "in_progress",
-                    })),
-                ))))
-            }
-        }
-    };
     let data_dir = state.config.data_dir.clone();
-    let path = upload.path.clone();
+    // Guard + temp file move into the blocking task: if the client
+    // disconnects, the handler future is cancelled but the import keeps
+    // running — it must keep holding the guard and its temp file.
     let result = tokio::task::spawn_blocking(move || {
-        crate::server::sqlite_import::import_sqlite_path(
+        let _guard = guard;
+        let path = upload.path.clone();
+        let result = crate::server::sqlite_import::import_sqlite_path(
             &data_dir, &path, &secrets, mode, dry_run, allow_without,
-        )
+        );
+        drop(upload);
+        result
     })
     .await
     .map_err(|e| internal(format_args!("sqlite restore task failed: {e}")))?;
-    drop(upload);
     match result {
         Ok(report) => {
             let mut value = serde_json::to_value(&report)
@@ -679,7 +678,7 @@ pub async fn inspect(
     require_operator(&state, &headers)?;
     let upload = stream_upload(&state.config.data_dir, &headers, body).await?;
     if upload.is_sqlite() {
-        return sqlite_restore(&state, &headers, &q, upload, true).await;
+        return sqlite_restore(&state, &headers, &q, upload, true, None).await;
     }
     let bytes = json_upload_bytes(&upload)?;
     let parsed = backup::parse_upload(&bytes).map_err(bad_request)?;
@@ -706,10 +705,31 @@ pub async fn restore_upload(
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
     let dry_run = q.dry_run()?;
+    // Acquire before streaming gigabytes: the loser of a concurrent apply
+    // gets 409 immediately instead of after a full upload. JSON bodies are
+    // small; the guard is simply held across either path.
+    let guard = if dry_run {
+        None
+    } else {
+        match ApplyGuard::acquire() {
+            Ok(g) => Some(g),
+            Err(_) => {
+                return Ok(no_store(axum::response::IntoResponse::into_response((
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "another backup restore is already applying",
+                        "code": "in_progress",
+                        "format": "sqlite",
+                    })),
+                ))))
+            }
+        }
+    };
     let upload = stream_upload(&state.config.data_dir, &headers, body).await?;
     if upload.is_sqlite() {
-        return sqlite_restore(&state, &headers, &q, upload, dry_run).await;
+        return sqlite_restore(&state, &headers, &q, upload, dry_run, guard).await;
     }
+    let _guard = guard;
     let bytes = json_upload_bytes(&upload)?;
     let backup = backup::parse_upload(&bytes).map_err(bad_request)?;
     let allow_redacted = q.allow_redacted()?;
@@ -729,7 +749,6 @@ pub async fn restore_upload(
             }),
         ))));
     }
-    let _guard = ApplyGuard::acquire()?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
         .map_err(bad_request)?;
     Ok(no_store(axum::response::IntoResponse::into_response(Json(

@@ -2297,7 +2297,8 @@ PAGES.storage = {
       if (!Number.isFinite(n) || n <= 0) return '0 B';
       if (n < 1024) return n + ' B';
       if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-      return (n / 1048576).toFixed(2) + ' MB';
+      if (n < 1073741824) return (n / 1048576).toFixed(2) + ' MB';
+      return (n / 1073741824).toFixed(2) + ' GB';
     };
     const fmtWhen = (ms) => {
       const n = Number(ms);
@@ -2603,17 +2604,25 @@ PAGES.storage = {
     // ── import / restore ──
     let pending = null; // { name, text, value }
     let pendingSqliteFile = null;
-    const clearRestore = () => {
+    // keepFile: a file was just picked — resetting the input would make the
+    // native picker read "no file selected" while the summary below names
+    // the file, and hiding the sqlite options would strand the flow with
+    // no key field or Preview button. Only Cancel/apply clear everything.
+    const clearRestore = (keepFile) => {
       pending = null;
+      pendingSqliteFile = null;
       const s = $('st2-summary');
       const a = $('st2-actions');
-      const f = $('st2-file');
       if (s) s.innerHTML = '';
       if (a) a.hidden = true;
-      if (f) f.value = '';
-      const so = $('st2-sqlite-options');
-      if (so) so.hidden = true;
-      pendingSqliteFile = null;
+      const r = $('st2-sqlite-result');
+      if (r) r.innerHTML = '';
+      if (!keepFile) {
+        const f = $('st2-file');
+        if (f) f.value = '';
+        const so = $('st2-sqlite-options');
+        if (so) so.hidden = true;
+      }
     };
 
     const showSummary = (name, text, value) => {
@@ -2652,17 +2661,19 @@ PAGES.storage = {
       // database options in this same card; anything else is a JSON backup.
       const head = new Uint8Array(await f.slice(0, 16).arrayBuffer());
       const isSqlite = new TextDecoder().decode(head) === 'SQLite format 3\0';
+      clearRestore(true);
       $('st2-sqlite-options').hidden = !isSqlite;
       if (isSqlite) {
-        clearRestore();
         pendingSqliteFile = f;
         $('st2-summary').innerHTML = `<b>${esc(f.name)}</b> <span class="muted small">${esc(fmtBytes(f.size))} · TypeScript database</span>`;
         sqlInvalidate();
         return;
       }
-      pendingSqliteFile = null;
+      if (f.size > 96 * 1024 * 1024) {
+        $('st2-summary').innerHTML = `<span class="s-err">${esc(f.name)} is ${esc(fmtBytes(f.size))} and is not a SQLite database — JSON backups are limited to 96 MB. Check the file; a TypeScript storage.sqlite is detected automatically.</span>`;
+        return;
+      }
       const text = await f.text();
-      clearRestore();
       if ($('st2-result')) $('st2-result').innerHTML = '';
       $('st2-summary').innerHTML = loadingHTML(sw('inspecting', 'Inspecting backup file'));
       try {
@@ -2712,7 +2723,7 @@ PAGES.storage = {
       if (!(await confirmAction(sw('importConfirm', 'Restore now'), text, sw('importConfirm', 'Restore now')))) return;
       doRestore(false, e.currentTarget);
     });
-    $('st2-cancel').addEventListener('click', clearRestore);
+    $('st2-cancel').addEventListener('click', () => clearRestore(false));
 
 
     // ── TypeScript storage.sqlite import ──
@@ -2792,7 +2803,11 @@ PAGES.storage = {
       const file = pendingSqliteFile;
       if (!file) throw new Error('Pick a backup file first.');
       const headers = { ...authHeader(), 'content-type': 'application/octet-stream' };
-      if (sqlKey.value) headers['x-omniroute-storage-key'] = sqlKey.value;
+      const key = sqlKey.value.trim();
+      if (key && /[^\x21-\x7e]/.test(key)) {
+        throw new Error('The storage encryption key contains spaces or non-ASCII characters — paste only the STORAGE_ENCRYPTION_KEY value, or pick the server.env file instead.');
+      }
+      if (key) headers['x-omniroute-storage-key'] = key;
       const envFile = sqlEnv.files && sqlEnv.files[0];
       if (envFile) {
         const bytes = new TextEncoder().encode(await envFile.text());
@@ -2843,6 +2858,7 @@ PAGES.storage = {
 
     sqlPreviewBtn.addEventListener('click', async () => {
       sqlPreviewBtn.disabled = true;
+      sqlApplyBtn.disabled = true;
       sqlResult.innerHTML = loadingHTML('Reading database…');
       try {
         const j = await sqlSend(true);
@@ -2880,6 +2896,7 @@ PAGES.storage = {
         sqlPreview = null;
         pendingSqliteFile = null;
         $('st2-sqlite-options').hidden = true;
+        $('st2-summary').innerHTML = '';
         msg('ok', 'restore applied — restart to pick it up');
         await loadSnapshots();
         await loadStatus();
@@ -2888,6 +2905,11 @@ PAGES.storage = {
       } finally { sqlUpdateButtons(); }
     });
     sqlUpdateButtons();
+    $('st2-cancel').addEventListener('click', () => {
+      sqlKey.value = '';
+      sqlEnv.value = '';
+      sqlInvalidate();
+    });
 
     // ── stop ──
     $('st2-quit').addEventListener('click', async (e) => {

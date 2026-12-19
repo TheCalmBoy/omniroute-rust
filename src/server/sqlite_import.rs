@@ -400,9 +400,10 @@ impl Decryptor {
 /// literal "key" that would fail upstream.
 fn is_legacy_envelope(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
-    lower.starts_with("xor:")
-        || lower.starts_with("enc:xor:")
-        || lower.starts_with("enc:v0:")
+    // Any enc: envelope that is not exactly enc:v1: is unreadable here;
+    // importing it as a literal key would silently break the credential.
+    (lower.starts_with("enc:") && !raw.starts_with(ENC_PREFIX))
+        || lower.starts_with("xor:")
         || lower.starts_with("legacy:")
 }
 
@@ -514,7 +515,7 @@ fn table_rows(conn: &rusqlite::Connection, table: &str) -> Result<Option<Vec<Row
         .next()
         .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?
     {
-        if rows.len() > MAX_ROWS {
+        if rows.len() >= MAX_ROWS {
             return Err(ImportError::bad(format!(
                 "table {table} has more than {MAX_ROWS} rows; refusing to import a database this large"
             )));
@@ -1560,9 +1561,26 @@ fn apply_settings_patch(settings: &mut Settings, patch: &[(String, Value)], warn
 
 // ── import ──────────────────────────────────────────────────────────────────
 
-fn read_doc<T: serde::de::DeserializeOwned>(data_dir: &Path, name: &str) -> Option<T> {
-    let text = std::fs::read_to_string(data_dir.join(name)).ok()?;
-    serde_json::from_str(&text).ok()
+/// Absent document is `Ok(None)`; a present-but-corrupt one is an error.
+/// Treating corrupt as empty would let a merge overwrite live credentials.
+fn read_doc<T: serde::de::DeserializeOwned>(
+    data_dir: &Path,
+    name: &str,
+) -> Result<Option<T>, ImportError> {
+    let text = match std::fs::read_to_string(data_dir.join(name)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ImportError::bad(format!(
+                "existing {name} could not be read ({e}); fix or remove it before importing"
+            )))
+        }
+    };
+    serde_json::from_str(&text).map(Some).map_err(|e| {
+        ImportError::bad(format!(
+            "existing {name} is corrupt ({e}); fix or remove it before importing —              refusing to overwrite it"
+        ))
+    })
 }
 
 fn backup_file(name: &str, text: String) -> BackupFile {
@@ -1729,11 +1747,11 @@ fn import_from_conn(
     // Existing state, for an honest preview: what is here now, what a
     // replace would delete, and the created/updated split of a merge.
     let existing_connections: Vec<ProviderConnection> =
-        read_doc(data_dir, "provider-connections.json").unwrap_or_default();
+        read_doc(data_dir, "provider-connections.json")?.unwrap_or_default();
     let existing_combos: Vec<ManagedCombo> =
-        read_doc(data_dir, "combos.json").unwrap_or_default();
+        read_doc(data_dir, "combos.json")?.unwrap_or_default();
     let existing_keys: Vec<ApiKeyEntry> =
-        read_doc(data_dir, "api-keys.json").unwrap_or_default();
+        read_doc(data_dir, "api-keys.json")?.unwrap_or_default();
     let settings_doc_exists = data_dir.join("settings.json").exists();
     let existing_counts = TableCounts {
         provider_connections: existing_connections.len(),
@@ -1867,7 +1885,7 @@ fn import_from_conn(
     if connections.is_some() {
         let mut merged: Vec<ProviderConnection> = match mode {
             ImportMode::Merge => {
-                read_doc(data_dir, "provider-connections.json").unwrap_or_default()
+                read_doc(data_dir, "provider-connections.json")?.unwrap_or_default()
             }
             ImportMode::Replace => Vec::new(),
         };
@@ -1882,7 +1900,7 @@ fn import_from_conn(
 
         let mut extras: HashMap<String, ConnectionExtras> = match mode {
             ImportMode::Merge => {
-                read_doc(data_dir, "provider-connection-extras.json").unwrap_or_default()
+                read_doc(data_dir, "provider-connection-extras.json")?.unwrap_or_default()
             }
             ImportMode::Replace => HashMap::new(),
         };
@@ -1902,7 +1920,7 @@ fn import_from_conn(
 
     if nodes.is_some() && !mapped.prefixes.is_empty() {
         let mut prefixes: BTreeMap<String, String> = match mode {
-            ImportMode::Merge => read_doc(data_dir, "provider-prefixes.json").unwrap_or_default(),
+            ImportMode::Merge => read_doc(data_dir, "provider-prefixes.json")?.unwrap_or_default(),
             ImportMode::Replace => BTreeMap::new(),
         };
         for (provider, prefix) in mapped.prefixes {
@@ -1924,7 +1942,7 @@ fn import_from_conn(
 
     if combos.is_some() {
         let mut merged: Vec<ManagedCombo> = match mode {
-            ImportMode::Merge => read_doc(data_dir, "combos.json").unwrap_or_default(),
+            ImportMode::Merge => read_doc(data_dir, "combos.json")?.unwrap_or_default(),
             ImportMode::Replace => Vec::new(),
         };
         for mut combo in mapped.combos {
@@ -1943,7 +1961,7 @@ fn import_from_conn(
 
     if api_keys.is_some() {
         let mut merged: Vec<ApiKeyEntry> = match mode {
-            ImportMode::Merge => read_doc(data_dir, "api-keys.json").unwrap_or_default(),
+            ImportMode::Merge => read_doc(data_dir, "api-keys.json")?.unwrap_or_default(),
             ImportMode::Replace => Vec::new(),
         };
         for entry in mapped.api_keys {
@@ -1961,7 +1979,7 @@ fn import_from_conn(
 
     if !mapped.settings_patch.is_empty() {
         let mut settings: Settings = match mode {
-            ImportMode::Merge => read_doc(data_dir, "settings.json").unwrap_or_default(),
+            ImportMode::Merge => read_doc(data_dir, "settings.json")?.unwrap_or_default(),
             ImportMode::Replace => Settings::default(),
         };
         apply_settings_patch(&mut settings, &mapped.settings_patch, &mut report.warnings);
@@ -2150,7 +2168,7 @@ mod sqlite_import_tests {
         let report =
             import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, false, true).unwrap();
         assert!(report.blocked);
-        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap();
+        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap().unwrap();
         assert_eq!(conns.len(), 2);
         assert!(conns.iter().all(|c| c.api_key.as_deref() != Some("sk-acme-live-key")));
     }
@@ -2172,7 +2190,7 @@ mod sqlite_import_tests {
         assert_eq!(report.imported.api_keys, 1);
         assert!(report.restart_required);
 
-        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap();
+        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap().unwrap();
         let acme = conns.iter().find(|c| c.id == "conn-1").unwrap();
         assert_eq!(acme.provider, "acme");
         assert_eq!(acme.custom_kind.as_deref(), Some("openai"));
@@ -2193,21 +2211,21 @@ mod sqlite_import_tests {
             Some("plain-refresh")
         );
 
-        let combos: Vec<ManagedCombo> = read_doc(dir.path(), "combos.json").unwrap();
+        let combos: Vec<ManagedCombo> = read_doc(dir.path(), "combos.json").unwrap().unwrap();
         assert_eq!(combos[0].strategy.as_deref(), Some("round-robin"));
         assert_eq!(combos[0].targets[0].target, "acme/acme-large");
         assert_eq!(combos[0].targets[0].connection_id.as_deref(), Some("conn-1"));
 
-        let keys: Vec<ApiKeyEntry> = read_doc(dir.path(), "api-keys.json").unwrap();
+        let keys: Vec<ApiKeyEntry> = read_doc(dir.path(), "api-keys.json").unwrap().unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].key, "sk-live-gateway-key");
 
-        let settings: Settings = read_doc(dir.path(), "settings.json").unwrap();
+        let settings: Settings = read_doc(dir.path(), "settings.json").unwrap().unwrap();
         assert_eq!(settings.proxy_defaults.default_strategy, "least-used");
         assert_eq!(settings.ui.theme, "dark");
 
         let prefixes: BTreeMap<String, String> =
-            read_doc(dir.path(), "provider-prefixes.json").unwrap();
+            read_doc(dir.path(), "provider-prefixes.json").unwrap().unwrap();
         assert_eq!(prefixes.get("acme").map(String::as_str), Some("ac"));
     }
 
@@ -2236,10 +2254,10 @@ mod sqlite_import_tests {
         .unwrap();
         let secrets = vec![SECRET.to_string()];
         import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false).unwrap();
-        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap();
+        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap().unwrap();
         assert!(conns.iter().any(|c| c.id == "keep-me"));
         import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Replace, false, false).unwrap();
-        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap();
+        let conns: Vec<ProviderConnection> = read_doc(dir.path(), "provider-connections.json").unwrap().unwrap();
         assert!(!conns.iter().any(|c| c.id == "keep-me"));
         assert_eq!(conns.len(), 2);
     }
@@ -2272,5 +2290,44 @@ mod sqlite_import_tests {
             vec!["quoted key".to_string()]
         );
         assert!(secrets_from_env_text("JWT_SECRET=x\n").is_empty());
+    }
+
+    #[test]
+    fn unknown_envelope_version_blocks_instead_of_importing_as_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE provider_connections (id TEXT, provider TEXT, api_key TEXT);
+             INSERT INTO provider_connections VALUES ('c1','acme','enc:v2:aa:bb:cc');",
+        )
+        .unwrap();
+        drop(conn);
+        let bytes = std::fs::read(&path).unwrap();
+        let report = import_sqlite(dir.path(), &bytes, &[], ImportMode::Merge, true, false).unwrap();
+        assert!(report.blocked);
+        assert_eq!(report.credentials.undecryptable_fields, 1);
+        assert_eq!(report.credentials.plaintext_fields, 0);
+    }
+
+    #[test]
+    fn corrupt_existing_document_aborts_instead_of_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("provider-connections.json"), "{not json").unwrap();
+        let bytes = fixture_db();
+        let err = import_sqlite(
+            dir.path(),
+            &bytes,
+            &[SECRET.to_string()],
+            ImportMode::Merge,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("corrupt"), "{}", err.message);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("provider-connections.json")).unwrap(),
+            "{not json"
+        );
     }
 }
