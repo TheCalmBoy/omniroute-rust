@@ -1261,7 +1261,7 @@ async fn run(
             "dryRun": dry_run,
             "applied": applied,
             "providerId": provider.id,
-            "catalogProvider": render_provider(&state, provider, &connections_now, true, &today),
+            "catalogProvider": render_provider(&state, provider, &connections_now, true, true, &today),
             "connection": connection_json(created),
             "baseUrl": base_url,
             "baseUrlSource": base_url_source,

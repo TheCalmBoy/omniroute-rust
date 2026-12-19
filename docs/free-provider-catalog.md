@@ -133,20 +133,42 @@ network; overlay/local files are re-read per request.
 
 Query parameters (all optional, combined with AND):
 
+Browsing needs no search term: with no parameters the list is every
+active provider, and `meta.facets` (below) carries the chip counts.
+
 | Param | Values | Default |
 |---|---|---|
 | `search` | substring over provider id/name/description, model id/display name (case-insensitive) | — |
-| `category` | `permanent` \| `keyless` \| `trial` \| `credits` \| `unknown` (provider carries it among active models) | — |
+| `category` | comma-separated `permanent` \| `keyless` \| `trial` \| `credits` \| `unknown`, OR (provider carries any among active models) | — |
+| `tag` | comma-separated provider `tags`, AND (chip stacking narrows) | — |
+| `capability` | comma-separated `vision` \| `thinking` \| `tools` \| `text` \| `image` \| `audio` \| `video` \| `embeddings`, AND, known-supported only | — |
+| `tos` | comma-separated `ok` \| `caution` \| `avoid` \| `ambiguous` \| `unknown`, OR (`unknown` also matches a missing posture) | — |
+| `gate` | comma-separated signup gates, OR (provider carries any stated gate) | — |
+| `noGate` | comma-separated signup gates to exclude (drops providers a source *states* are gated; absence is not proof) | — |
+| `freeType` | comma-separated source free types (`recurring-daily`, `one-time-initial`, …), OR | — |
+| `keyRequired` | `true` \| `false` \| `unknown` (tri-state, see provider object) | — |
+| `cardRequired` | `true` \| `false` \| `unknown` (tri-state, see provider object) | — |
+| `minContext` | positive integer; largest known active-model context window at least this (unknown never matches) | — |
 | `status` | `active` \| `discontinued` \| `all` | `active` |
-| `authType` | `api-key` \| `oauth` \| `none` \| `cookie` \| `unknown` | — |
+| `authType` | comma-separated `api-key` \| `oauth` \| `none` \| `cookie` \| `unknown`, OR | — |
 | `source` | `ts-omniroute` \| `mnfst` \| `manual` \| … | — |
 | `connected` | `true` \| `false` | — |
+| `sort` | `category` (active, category strength, name) \| `name` \| `models` (largest active roster first) \| `recent` (freshest `lastSeen` first); name breaks ties so pages are stable | `category` |
+| `limit` | integer 1–500 | — (whole filtered list) |
+| `offset` | non-negative integer | `0` |
+| `includeModels` | `false` empties `models[]` for grid-card summaries (counts/tags/capabilities/quota still describe the full entry; fetch detail for the roster) | `true` |
 | `includeDiscontinuedModels` | `true` keeps retired models in list payloads (implied when `status` is not `active`) | `false` |
 
-Invalid `status`/`category` values are a 400, not an empty list.
+Filters combine with AND across parameters. Invalid enum/numeric
+values are a 400, not an empty list; open vocabularies (`tag`,
+`gate`, `noGate`, `freeType`, `source`) are not validated — an
+unknown value matches nothing. Capability/context/key/card filters
+only match *known* values: unknown never matches a positive filter,
+it has its own explicit bucket where tri-state.
 
-Response: `{ "providers": [ … ], "meta": { … } }`, providers sorted
-active-first, then category strength, then name.
+Response: `{ "providers": [ … ], "meta": { … } }`. Pagination echoes
+in meta: `totalCount` (filtered, before paging), `returnedCount`
+(this page), `limit` (null when unset), `offset`, `hasMore`.
 
 ### `GET /v1/free-catalog/providers/{id}`
 
@@ -160,9 +182,19 @@ Response: `{ "provider": { … }, "meta": { … } }`.
 `overlayGeneratedAt`, `overlayFetchedAt`, `hasOverlay`,
 `hasLocalOverrides`, `syncEnabled` (the persisted phase-3 opt-in), `sources`
 (attribution with license + curated date + model count),
-`providerCount`, `returnedCount`, `providersByCategory`,
-`providersByStatus`, `modelsByCategory`, `modelsByStatus`,
-`tombstonedProviders`, `tombstonedModels`, `warnings`.
+`providerCount`, `returnedCount`, `totalCount`, `limit`, `offset`,
+`hasMore`, `facets`, `providersByCategory`, `providersByStatus`,
+`modelsByCategory`, `modelsByStatus`, `tombstonedProviders`,
+`tombstonedModels`, `warnings`.
+
+`meta.facets` is the filter-chip count set, counted over the
+providers matching the request's `status` filter only (the
+unfiltered browse set; `active` on the meta/detail endpoints), so
+counts stay stable while other chips narrow the list:
+`{categories, authTypes, tos, tags, capabilities, gates, freeTypes,
+keyRequired: {true,false,unknown}, cardRequired: {true,false,unknown}}`,
+each a value→count map. Unknown facts count only in their explicit
+`unknown` buckets, never as a positive tag.
 
 ### Provider object
 
@@ -179,6 +211,77 @@ registry already knows this provider id), `stale`, `modelCount`,
 `openai-compatible-<id>`-style family name, or by base-URL host — so a
 hand-added compatible connection to 100milionseek shows as connected
 even though the registry does not know it.
+
+Derived browsing fields (computed from stated catalog facts only;
+unknown is `null`/absent, never guessed):
+
+- `tags[]` — flat filter chips: `categories` verbatim,
+  `key-required`/`no-key` and `card-required`/`no-card` (only when
+  known), known-true `vision`/`thinking`/`tools`, non-text modalities
+  as `modality:image` etc., signup gates as `gate:<gate>`, stated ToS
+  as `tos:<posture>`. Runtime state is not a tag.
+- `keyRequired` — tri-state: `true` only for `authType: "api-key"`,
+  `false` only for `"none"`, else `null` (oauth/cookie/unknown).
+  Stricter than the `keyless` category: AI Horde badges keyless yet
+  takes an api-key. Baseline: 62 true / 4 false / 29 unknown of 95
+  active (27 unknown-auth + 2 cookie providers).
+- `cardRequired` — tri-state: `true` when a source states a `card`
+  gate, `false` only when the curated description explicitly says no
+  card is required, else `null`. Absence of a gate is not "no card".
+- `capabilities` — `{tools, vision, thinking, modalities[],
+  maxContext, maxOutput}` rolled up over active models. Flags are
+  tri-state (any known-true wins; `false` only when every active
+  model explicitly says no; else `null`). Coverage is sparse —
+  vision known for 33/459 active models, thinking 18, tools 0,
+  context 79 — so `null` is the normal case and must not render as
+  "no". Empty `modalities` means unknown, not text-only.
+- `freeTypes[]` — source-native offer kinds among active models.
+- `region` — always `null` today: no source names a region.
+  `regionGated` is `true` when a `region`/`regional-identity` gate
+  is stated, else `null` (absence is not proof of worldwide access).
+- `description` is `null` for 37 of 95 active providers; present
+  ones run median ~101 chars, p90 ~181, max 612 — clamp in CSS, do
+  not expect a backend summary.
+- `quota` — structured provider quota (next section).
+- `resolvedBaseUrl` / `resolvedBaseUrlSource` /
+  `baseUrlUnknownReason` — base-URL resolution (below). `baseUrl`
+  itself stays the catalog value, `null` when uncatalogued (74 of 95
+  active providers).
+
+### Structured quota and base URLs
+
+`quota`: `{tokensPerMinute, tokensPerDay, tokensPerMonth,
+creditTokens, neuronsPerDay, requestsPerMinute, requestsPerHour,
+requestsPerDay, resetPeriods[], sharedPool, uncertain,
+cardRequired, unknownReason}`. Each number is the largest *stated*
+single-model/shared-pool budget in that dimension from mnfst/TS
+`quotaHint`s — never a sum (pool members share one budget).
+`resetPeriods` (`daily`|`monthly`|`one-time`) derives from stated
+`freeType`/budget dimensions; empty means unpublished, not "never
+resets". Only 52 of 95 active providers state any numeric quota and
+10 state request limits, so `null` + `unknownReason` (renderable
+verbatim) is a first-class state. `uncertain: true` means sources
+conflict; the reason says so.
+
+Base URLs are filled only from verifiable sources, never guessed:
+`resolvedBaseUrl` is the catalog `baseUrl` when stated
+(`resolvedBaseUrlSource: "catalog"`), else the gateway registry's
+own endpoint for registry-known providers (`"registry"` — note this
+may be a full chat-completions URL, not an API root; do not append
+paths blindly, onboarding handles both), else `null` with
+`baseUrlUnknownReason` naming the operator action. There is no
+hostname guessing from website/signup URLs.
+
+Agnes AI is the canonical ambiguous detail: its description claims
+"permanently free, no credit card" (`cardRequired: false`), the TS
+source retired every model (`status: "discontinued"`, quota all
+`null`, `unknownReason` says retired), mnfst does not carry it, and
+the catalog states no base URL (`resolvedBaseUrl` comes from the
+registry). Checked 2026-12-19, Agnes's own pricing page lists only
+`agnes-3.0-flash` at a $0 trial price with no quota/reset/card
+terms, so the catalog deliberately does not resurrect it as
+permanent-free; render it retired/ambiguous, not as a free badge,
+until a source the catalog trusts restates the offer.
 
 ### Model object
 
