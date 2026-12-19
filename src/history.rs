@@ -271,6 +271,39 @@ pub struct HistoryStats {
     pub backend: &'static str,
 }
 
+/// Filters for the durable half of `GET /v1/logs`, mirroring the ring
+/// predicates in `dashboard::log_matches` exactly (AND across facets, OR
+/// within a comma-separated facet) so both halves describe one set.
+#[derive(Debug, Default, Clone)]
+pub struct LogFilter {
+    pub providers: Vec<String>,
+    pub combos: Vec<String>,
+    pub endpoints: Vec<String>,
+    pub accounts: Vec<String>,
+    pub requesters: Vec<String>,
+    /// Lowercased substring of model or routed model.
+    pub model: Option<String>,
+    /// Lowercased substring across model/routed/provider/combo/account/
+    /// requester/endpoint, or an exact status code.
+    pub q: Option<String>,
+    pub statuses: Vec<u16>,
+    pub classes: Vec<u16>,
+    pub errors_only: bool,
+    pub stream: Option<bool>,
+    pub since_ms: Option<u128>,
+    pub until_ms: Option<u128>,
+    pub min_latency_ms: Option<u64>,
+}
+
+/// One durable logs result: newest-first candidate rows (capped by the
+/// caller's fetch bound), the true matched total, and facet counts over
+/// the whole matched set as `(dimension, [(value, count)])`.
+pub struct LogPage {
+    pub rows: Vec<HistoryRecord>,
+    pub total: usize,
+    pub facets: Vec<(&'static str, Vec<(String, u64)>)>,
+}
+
 #[derive(Debug, Default)]
 struct Counters {
     written: AtomicU64,
@@ -564,6 +597,25 @@ impl HistoryWriter {
         (entries, total)
     }
 
+    /// Durable half of `GET /v1/logs`: filtered page candidates, total and
+    /// facets from SQL, so imported/persisted rows show even when the live
+    /// ring is empty (restart, fresh import). `until_inclusive_ms` bounds
+    /// the durable slice to rows at or before the oldest ring row; the
+    /// caller dedupes same-millisecond ring twins on that boundary.
+    /// `None` when not in SQLite mode (caller serves the ring alone).
+    pub fn logs_page(
+        &self,
+        filter: &LogFilter,
+        until_inclusive_ms: Option<u128>,
+        fetch: usize,
+    ) -> Option<LogPage> {
+        let store = self.store.as_ref()?;
+        let conn = store.conn.lock().ok()?;
+        query_logs_page(&conn, filter, until_inclusive_ms, fetch)
+            .map_err(|e| tracing::warn!(error = %e, "logs page query failed"))
+            .ok()
+    }
+
     /// Drain the writer queue and commit what is pending (shutdown hook).
     /// Bounded wait: a wedged disk must not hang shutdown.
     pub fn flush(&self) {
@@ -727,6 +779,12 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
              ON history (provider, ts_ms);
          CREATE INDEX IF NOT EXISTS history_combo_ts
              ON history (combo, ts_ms);
+         CREATE INDEX IF NOT EXISTS history_status_ts
+             ON history (status, ts_ms);
+         CREATE INDEX IF NOT EXISTS history_endpoint_ts
+             ON history (endpoint, ts_ms);
+         CREATE INDEX IF NOT EXISTS history_log_facets
+             ON history (provider, combo, endpoint, status, stream, ts_ms);
          CREATE UNIQUE INDEX IF NOT EXISTS history_source_key
              ON history (source_key) WHERE source_key IS NOT NULL;
          CREATE INDEX IF NOT EXISTS audit_ts ON audit (ts_ms);
@@ -1109,6 +1167,159 @@ fn query_filtered(
         row_to_record,
     )?;
     Ok((rows.collect::<Result<_, _>>()?, total.max(0) as usize))
+}
+
+fn query_logs_page(
+    conn: &Connection,
+    f: &LogFilter,
+    until_inclusive_ms: Option<u128>,
+    fetch: usize,
+) -> rusqlite::Result<LogPage> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: Vec<rusqlite::types::Value> = Vec::new();
+    let mut bind = |params: &mut Vec<rusqlite::types::Value>,
+                    clauses: &mut Vec<String>,
+                    clause: &str,
+                    value: rusqlite::types::Value| {
+        params.push(value);
+        clauses.push(format!("{clause} ?{}", params.len()));
+    };
+    let mut in_list = |params: &mut Vec<rusqlite::types::Value>,
+                       clauses: &mut Vec<String>,
+                       column: &str,
+                       values: &[String]| {
+        if values.is_empty() {
+            return;
+        }
+        let marks: Vec<String> = values
+            .iter()
+            .map(|v| {
+                params.push(v.clone().into());
+                format!("?{}", params.len())
+            })
+            .collect();
+        clauses.push(format!("{column} IN ({})", marks.join(",")));
+    };
+    in_list(&mut params, &mut clauses, "provider", &f.providers);
+    in_list(&mut params, &mut clauses, "combo", &f.combos);
+    in_list(&mut params, &mut clauses, "endpoint", &f.endpoints);
+    in_list(&mut params, &mut clauses, "account", &f.accounts);
+    in_list(&mut params, &mut clauses, "requester", &f.requesters);
+    if let Some(m) = &f.model {
+        params.push(m.clone().into());
+        let n = params.len();
+        clauses.push(format!(
+            "(instr(lower(model), ?{n}) > 0 \
+              OR instr(lower(coalesce(routed_model,'')), ?{n}) > 0)"
+        ));
+    }
+    if let Some(text) = &f.q {
+        params.push(text.clone().into());
+        let n = params.len();
+        clauses.push(format!(
+            "(instr(lower(model || ' ' || coalesce(routed_model,'') || ' ' \
+              || coalesce(provider,'') || ' ' || coalesce(combo,'') || ' ' \
+              || coalesce(account,'') || ' ' || coalesce(requester,'') || ' ' \
+              || endpoint), ?{n}) > 0 OR CAST(status AS TEXT) = ?{n})"
+        ));
+    }
+    if !f.statuses.is_empty() {
+        let marks: Vec<String> = f
+            .statuses
+            .iter()
+            .map(|s| {
+                params.push((*s as i64).into());
+                format!("?{}", params.len())
+            })
+            .collect();
+        clauses.push(format!("status IN ({})", marks.join(",")));
+    }
+    if !f.classes.is_empty() {
+        let marks: Vec<String> = f
+            .classes
+            .iter()
+            .map(|c| {
+                params.push((*c as i64).into());
+                format!("?{}", params.len())
+            })
+            .collect();
+        clauses.push(format!("status / 100 IN ({})", marks.join(",")));
+    }
+    if f.errors_only {
+        clauses.push("status >= 400".to_string());
+    }
+    if let Some(stream) = f.stream {
+        bind(&mut params, &mut clauses, "stream =", (stream as i64).into());
+    }
+    if let Some(since) = f.since_ms {
+        bind(&mut params, &mut clauses, "ts_ms >=", i64_of(since).into());
+    }
+    if let Some(until) = f.until_ms {
+        bind(&mut params, &mut clauses, "ts_ms <=", i64_of(until).into());
+    }
+    if let Some(bound) = until_inclusive_ms {
+        bind(&mut params, &mut clauses, "ts_ms <=", i64_of(bound).into());
+    }
+    if let Some(min) = f.min_latency_ms {
+        bind(&mut params, &mut clauses, "latency_ms >=", (min as i64).into());
+    }
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    };
+
+    // One grouped scan yields the total and every facet dimension;
+    // aggregating the (bounded) group rows in Rust beats five scans of a
+    // 283k-row imported history on every dashboard poll.
+    let mut facet_maps: [std::collections::HashMap<String, u64>; 5] =
+        Default::default();
+    let mut total: u64 = 0;
+    {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT coalesce(provider,'(unrouted)'), coalesce(combo,'(none)'), \
+             CASE WHEN endpoint = '' THEN '(unknown)' ELSE endpoint END, \
+             CAST(status / 100 AS TEXT) || 'xx', \
+             CASE WHEN stream THEN 'true' ELSE 'false' END, COUNT(*) \
+             FROM history{where_sql} GROUP BY 1,2,3,4,5"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })?;
+        for row in rows {
+            let (provider, combo, endpoint, class, stream, count) = row?;
+            let count = count.max(0) as u64;
+            total += count;
+            for (map, value) in facet_maps.iter_mut().zip([provider, combo, endpoint, class, stream]) {
+                *map.entry(value).or_default() += count;
+            }
+        }
+    }
+    let dims = ["provider", "combo", "endpoint", "status_class", "stream"];
+    let facets = dims
+        .into_iter()
+        .zip(facet_maps)
+        .map(|(dim, map)| (dim, map.into_iter().collect()))
+        .collect();
+
+    params.push((fetch as i64).into());
+    let mut stmt = conn.prepare(&format!(
+        "{HISTORY_SELECT}{where_sql} ORDER BY ts_ms DESC, id DESC LIMIT ?{}",
+        params.len()
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_to_record)?;
+    Ok(LogPage {
+        rows: rows.collect::<Result<_, _>>()?,
+        total: total as usize,
+        facets,
+    })
 }
 
 fn row_to_audit(row: &rusqlite::Row) -> rusqlite::Result<AuditEntry> {
@@ -2080,6 +2291,48 @@ mod tests {
         let audit = w.audit_recent(10);
         assert_eq!(audit.len(), 2, "tail imported, head not duplicated");
         assert_eq!(audit[0].action, "key.create");
+    }
+
+    /// Pedro-scale gate, run explicitly:
+    /// `cargo test --lib logs_page_perf -- --ignored --nocapture`
+    #[test]
+    #[ignore = "perf gate: seeds 283k imported rows"]
+    fn logs_page_perf_at_imported_scale() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let records: Vec<HistoryRecord> = (0..283_166u64)
+            .map(|i| {
+                let mut e = entry(
+                    now - (283_166 - i) as u128 * 1000,
+                    if i % 17 == 0 { 429 } else { 200 },
+                    100,
+                    50,
+                );
+                e.provider = Some(format!("provider-{}", i % 120));
+                e.account = Some(format!("acct-{}", i % 174));
+                e.combo = Some(format!("combo-{}", i % 35));
+                let mut record = HistoryRecord::from_entry(&e, i, 7);
+                record.source_key = Some(format!("ts-import:perf-{i}"));
+                record
+            })
+            .collect();
+        for chunk in records.chunks(50_000) {
+            import_history_rows(dir.path(), chunk, false).unwrap();
+        }
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        for (label, filter) in [
+            ("unfiltered", LogFilter::default()),
+            ("provider", LogFilter { providers: vec!["provider-7".into()], ..Default::default() }),
+            ("errors", LogFilter { errors_only: true, ..Default::default() }),
+            ("q", LogFilter { q: Some("provider-7".into()), ..Default::default() }),
+        ] {
+            let started = std::time::Instant::now();
+            let page = w.logs_page(&filter, None, 100).expect("sqlite logs page");
+            let elapsed = started.elapsed();
+            println!("logs_page {label}: total={} rows={} in {elapsed:?}", page.total, page.rows.len());
+            assert_eq!(page.rows.len(), 100);
+            assert!(elapsed < std::time::Duration::from_millis(500), "{label} took {elapsed:?}");
+        }
     }
 
     #[test]
