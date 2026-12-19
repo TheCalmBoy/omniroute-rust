@@ -277,9 +277,36 @@
         : p && p.cardRequired === false ? 'No card required' : 'Card requirement unknown';
       const keyLine = (p) => p && p.keyRequired === true ? 'API key required'
         : p && p.keyRequired === false ? 'No key needed' : 'Key requirement unknown';
-      const baseLine = (p) => (p && p.resolvedBaseUrl)
-        ? p.resolvedBaseUrl + (p.resolvedBaseUrlSource ? ' (' + p.resolvedBaseUrlSource + ')' : '')
-        : ((p && p.baseUrlUnknownReason) || 'Base URL not catalogued — asked for when adding');
+      // Executor-only providers (DuckDuckGo web chat and friends) have no
+      // OpenAI-compatible API root to paste: the backend flags them
+      // requiresExecutor, or their base-URL provenance kind is executor.
+      // They must never read as "operator must supply a base URL".
+      const provOf = (p) => (p && p.baseUrlProvenance
+        && typeof p.baseUrlProvenance === 'object') ? p.baseUrlProvenance : null;
+      const executorOnly = (p) => !!(p && (p.requiresExecutor === true
+        || p.kind === 'executor' || p.baseUrlKind === 'executor'
+        || (provOf(p) && provOf(p).kind === 'executor')));
+      const executorLine = 'Executor required — this provider has no '
+        + 'OpenAI-compatible API root to paste. It needs a dedicated gateway '
+        + 'executor, so it cannot be added as a base-URL connection yet.';
+      const fmtVerified = (v) => { if (v == null || v === '') return '';
+        const d = typeof v === 'number' ? new Date(v < 1e12 ? v * 1000 : v)
+          : new Date(String(v));
+        return Number.isNaN(d.getTime()) ? String(v) : d.toISOString().slice(0, 10); };
+      // Provenance for a catalogued base URL: where it came from, how much
+      // to trust it, and when it was last verified. Absent fields stay
+      // absent — nothing is invented to fill the line.
+      const provenanceLine = (p) => { const pr = provOf(p); if (!pr) return '';
+        const parts = [];
+        if (pr.source) parts.push('source: ' + pr.source);
+        if (pr.confidence) parts.push(pr.confidence + ' confidence');
+        const verified = fmtVerified(pr.verifiedAt);
+        if (verified) parts.push('verified ' + verified);
+        return parts.join(' · '); };
+      const baseLine = (p) => executorOnly(p) ? executorLine
+        : (p && p.resolvedBaseUrl)
+          ? p.resolvedBaseUrl + (p.resolvedBaseUrlSource ? ' (' + p.resolvedBaseUrlSource + ')' : '')
+          : ((p && p.baseUrlUnknownReason) || 'Base URL not catalogued — asked for when adding');
       const catTone = (c) => (c === 'permanent' || c === 'keyless') ? 'ok'
         : (c === 'credits' || c === 'trial') ? 'warn' : '';
       const catLabel = (c) => ({ permanent:'permanent free', keyless:'keyless', credits:'credits',
@@ -364,6 +391,10 @@
         return r; };
       const catalogAddClick = (p) => {
         if (p.status === 'discontinued') return;
+        // Executor-only: no key/base-URL form can onboard it, and a keyless
+        // one-click add must never fire. Open the detail modal, which
+        // explains the executor state instead.
+        if (executorOnly(p)) { catalogDetailClick(p); return; }
         if (p.authType === 'oauth' || p.authType === 'cookie') { openDetail(p.id); return; }
         if (p.keyRequired === false && p.resolvedBaseUrl) {
           act('cat-add-' + p.id, async () => {
@@ -373,10 +404,12 @@
               + ' models' + (counts.verified ? ', ' + counts.verified + ' verified' : '')); });
           return; }
         setOnboard({ p, mode:'add', detail:null, detailLoading:false, key:'',
-          base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null }); };
+          base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null,
+          showRetired:false }); };
       const catalogDetailClick = async (p) => {
         setOnboard({ p, mode:'detail', detail:null, detailLoading:true, key:'',
-          base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null });
+          base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null,
+          showRetired:false });
         try {
           const d = await api('/v1/free-catalog/providers/' + encodeURIComponent(p.id));
           setOnboard((o) => o && o.p.id === p.id
@@ -650,14 +683,24 @@
       }
 
       function OnboardModal() {
-        const o = onboard; const p = o.detail || o.p;
+        const o = onboard;
+        // Detail fields win, but list-row fields the detail payload does
+        // not repeat (executor/ToS/provenance during rollout) stay visible.
+        const p = { ...o.p, ...(o.detail || {}) };
         const close = () => setOnboard(null);
         const setO = (patch) => setOnboard((x) => x ? { ...x, ...patch } : x);
-        const needsKey = p.authType !== 'none' && p.keyRequired !== false;
-        const needsBase = !p.resolvedBaseUrl;
+        const executor = executorOnly(p);
+        const needsKey = !executor && p.authType !== 'none' && p.keyRequired !== false;
+        const needsBase = !executor && !p.resolvedBaseUrl;
         const signup = typeof safeHttpUrl === 'function'
           ? safeHttpUrl(p.signupUrl || p.websiteUrl) : null;
+        const tosEvidence = typeof safeHttpUrl === 'function'
+          ? safeHttpUrl(p.tosEvidenceUrl)
+          : (/^https?:\/\//.test(String(p.tosEvidenceUrl || '')) ? p.tosEvidenceUrl : null);
+        const hasTosDetail = !!(p.tosReason || tosEvidence);
+        const provLine = provenanceLine(p);
         const submit = async () => {
+          if (executor) { setO({ error:executorLine }); return; }
           if (needsKey && !o.key.trim()) { setO({ error:'Paste your API key first — or get one from the signup link.' }); return; }
           if (needsBase && !o.base.trim()) { setO({ error:'This provider has no catalogued base URL — paste its API root.' }); return; }
           setO({ busy:true, error:'' });
@@ -677,15 +720,32 @@
           <dt>Reset</dt><dd>${resetLine(p)}</dd>
           <dt>Card</dt><dd>${cardLine(p)}</dd>
           <dt>Key</dt><dd>${keyLine(p)}${p.authType ? ' (' + p.authType + ')' : ''}</dd>
-          <dt>Base URL</dt><dd class="ui-mono">${baseLine(p)}</dd>
+          ${hasTosDetail && html`<dt>ToS</dt><dd>ToS: ${p.tos || 'see reason'}${p.tosReason
+            ? ' — ' + p.tosReason : ''}${tosEvidence
+            ? html` (<a href=${tosEvidence} target="_blank" rel="noreferrer"
+                title=${tosEvidence}>source</a>)` : ''}</dd>`}
+          <dt>Base URL</dt><dd>${executor
+            ? html`<span>${executorLine}</span>${(provOf(p) && provOf(p).root) || p.resolvedBaseUrl
+                ? html`<br /><span class="ui-small ui-muted">Catalogued endpoint:{' '}
+                    <span class="ui-mono">${(provOf(p) && provOf(p).root) || p.resolvedBaseUrl}</span></span>` : ''}`
+            : html`<span class="ui-mono">${baseLine(p)}</span>`}${provLine
+            ? html`<br /><span class="ui-small ui-muted">${provLine}</span>` : ''}</dd>
           <dt>Free models</dt><dd>${num(p.activeModelCount)} active${p.modelCount != null && num(p.modelCount) !== num(p.activeModelCount)
             ? ' of ' + num(p.modelCount) + ' catalogued' : ''}</dd>
-          ${arr(p.tags).length > 0 && html`<dt>Tags</dt><dd>${arr(p.tags).map(tagLabel).join(' · ')}</dd>`}
+          ${arr(p.tags).filter((t) => !(hasTosDetail && String(t).indexOf('tos:') === 0)).length > 0
+            && html`<dt>Tags</dt><dd>${arr(p.tags)
+              .filter((t) => !(hasTosDetail && String(t).indexOf('tos:') === 0))
+              .map(tagLabel).join(' · ')}</dd>`}
           ${signup && html`<dt>Signup</dt><dd><a href=${signup} target="_blank" rel="noreferrer">${signup}</a></dd>`}
         </dl>`;
         const models = arr(p.models).slice().sort((a, b) =>
           (a.status === 'discontinued') - (b.status === 'discontinued')
           || String(a.id).localeCompare(String(b.id)));
+        // Retired models stay in the detail payload for provenance, but
+        // are hidden by default so the list shows what can actually run.
+        const retiredModels = models.filter((m) => m.status === 'discontinued');
+        const visibleModels = o.showRetired ? models
+          : models.filter((m) => m.status !== 'discontinued');
         const result = o.result;
         const counts = (result && result.probeBudget && result.probeBudget.counts) || {};
         return html`<div class="pv2-modal-scrim"
@@ -707,15 +767,24 @@
             ${o.detailLoading && html`<p class="ui-small ui-muted">Loading catalog detail…</p>`}
             ${facts}
             ${o.mode === 'detail' && models.length > 0 && html`<div>
-              <div class="ui-eyebrow">Catalog models (${models.length})</div>
-              <div class="pv2-modal-models">${models.slice(0, 60).map((m) => html`
-                <div key=${m.id}><span class="ui-mono">${m.id}</span>
-                  <span class="ui-muted"> · ${m.status === 'discontinued' ? 'retired' : catLabel(m.category)}
-                  ${m.context ? ' · ctx ' + fmtCompactN(m.context) : ''}
-                  ${m.vision === true ? ' · vision' : ''}${m.thinking === true ? ' · thinking' : ''}</span></div>`)}
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap">
+                <div class="ui-eyebrow">Catalog models (${visibleModels.length})</div>
+                ${retiredModels.length > 0 && html`<button type="button" class="pv2-fchip"
+                    aria-pressed=${o.showRetired ? 'true' : 'false'}
+                    onClick=${() => setO({ showRetired:!o.showRetired })}>
+                    ${o.showRetired ? 'Hide retired' : 'Show retired'} (${retiredModels.length})</button>`}
               </div>
-              ${models.length > 60 && html`<span class="ui-small ui-muted">
-                …and ${models.length - 60} more in the catalog.</span>`}
+              ${visibleModels.length > 0
+                ? html`<div class="pv2-modal-models">${visibleModels.slice(0, 60).map((m) => html`
+                    <div key=${m.id}><span class="ui-mono">${m.id}</span>
+                      <span class="ui-muted"> · ${m.status === 'discontinued' ? 'retired' : catLabel(m.category)}
+                      ${m.context ? ' · ctx ' + fmtCompactN(m.context) : ''}
+                      ${m.vision === true ? ' · vision' : ''}${m.thinking === true ? ' · thinking' : ''}</span></div>`)}
+                  </div>`
+                : html`<p class="ui-small ui-muted" style="margin:0">No active catalog models —
+                    ${retiredModels.length} retired hidden.</p>`}
+              ${visibleModels.length > 60 && html`<span class="ui-small ui-muted">
+                …and ${visibleModels.length - 60} more in the catalog.</span>`}
             </div>`}
             ${o.error && html`<div class="ui-error" role="alert">${o.error}</div>`}
             ${result && html`<div class="pv2-verdict" role="status">
@@ -729,7 +798,9 @@
                   typeof u === 'string' ? u
                     : fmtCompactN(u.amount) + ' ' + (u.kind || '') + (u.note ? ' — ' + u.note : '')).join('; ')}</span>`}
             </div>`}
-            ${o.mode === 'add' && !result && html`<div class="pv2-stack">
+            ${o.mode === 'add' && !result && executor
+              && html`<div class="pv2-verdict" role="status"><span>${executorLine}</span></div>`}
+            ${o.mode === 'add' && !result && !executor && html`<div class="pv2-stack">
               ${needsKey && html`<${Field} id="pv2-ob-key" label="API key"
                   help=${'Paste your ' + (p.name || p.id) + ' key. It is stored with the connection, never shown again in full, and used to discover and probe models before anything routes to them.'}>
                   <input class="ui-input" id="pv2-ob-key" type="password" autocomplete="off"
@@ -770,10 +841,14 @@
                           close(); openDetail(grp ? grp.id : p.id); }}>Open provider<//>`
                       : p.status === 'discontinued'
                         ? html`<${Button} variant="primary" disabled>Retired — cannot add<//>`
-                        : html`<${Button} variant="primary" icon="add"
-                            onClick=${() => { close(); catalogAddClick(p); }}>Add provider<//>`)
-                  : html`<${Button} variant="primary" icon="add" disabled=${o.busy} onClick=${submit}>
-                      ${o.busy ? 'Adding — discovering and probing…' : 'Add provider'}<//>`}
+                        : executor
+                          ? html`<${Button} variant="primary" disabled>Executor required — cannot add yet<//>`
+                          : html`<${Button} variant="primary" icon="add"
+                              onClick=${() => { close(); catalogAddClick(p); }}>Add provider<//>`)
+                  : executor
+                    ? html`<${Button} variant="primary" disabled>Executor required — cannot add yet<//>`
+                    : html`<${Button} variant="primary" icon="add" disabled=${o.busy} onClick=${submit}>
+                        ${o.busy ? 'Adding — discovering and probing…' : 'Add provider'}<//>`}
             </div>
           </div>
         </div>`;
