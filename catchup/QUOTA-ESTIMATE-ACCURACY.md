@@ -195,11 +195,18 @@ alone.
   but none counts as ground truth until verified to return settled
   totals rather than its own estimate — that verification is part of
   P0, not an assumption in it.
-- **Safety-margin posture**: Pedro's call, put to him explicitly.
-  Eris's recommendation: false-headroom ≈ 0 wins, hold back
-  max(~2% of cap, one typical request) until calibration data says
-  it can shrink. Don't build the margin knob's default until Pedro
-  answers; the rest of P0 doesn't depend on it.
+- **Safety-margin posture**: Pedro decided 2026-12-19 — squeeze
+  until the provider 429s, **0% margin** (`QUOTA_SAFETY_MARGIN_FRACTION
+  = 0.0` in `src/upstream_quota.rs`), superseding eris's ~2% holdback
+  recommendation and an interim 1% answer. Pedro then set the
+  per-window-type policy (the original question was too generic):
+  **per-minute windows are NOT squeezed — pace smoothly**
+  (`Dimension::paced()` in `src/router/ratelimit.rs`, smooth
+  window/cap spacing at 95% of the proven lower bound);
+  **hourly/daily/weekly/monthly windows squeeze until 429** — no
+  pacing block, headroom scoring only. Metrics (bias, false-headroom
+  rate, median error vs settled truth) still reported honestly so
+  the cost of squeezing is visible.
 - **Critiques adopted for scoring**: (a) typical-request conversion
   uses a conservative percentile (p75-ish) for requests-left, median
   for the cost estimate itself; score both in replay, data picks.

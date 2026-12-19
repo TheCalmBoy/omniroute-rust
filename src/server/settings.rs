@@ -197,7 +197,8 @@ impl Default for PromptCache {
 pub struct ProxyDefaults {
     /// one of `crate::router::combo::STRATEGIES`
     pub default_strategy: String,
-    /// seconds a session stays pinned to one account (0 = sticky off)
+    /// seconds a session stays pinned to one account (0 = no Routing
+    /// override; the selection affinity TTL stands)
     pub sticky_session_window_seconds: u64,
     /// outbound egress URL for upstream traffic (`http://`/`socks5://`)
     pub egress_proxy_url: Option<String>,
@@ -642,13 +643,17 @@ pub async fn patch_settings(
     match store(&state).replace(next) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
+            state.audit("settings.patch", "settings document patched", true);
             (StatusCode::OK, axum::Json(view(&saved))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            state.audit("settings.patch", "persist failed", false);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -691,13 +696,17 @@ pub async fn replace_settings(
     match store(&state).replace(incoming) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
+            state.audit("settings.replace", "settings document replaced", true);
             (StatusCode::OK, axum::Json(view(&saved))).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": e })),
-        )
-            .into_response(),
+        Err(e) => {
+            state.audit("settings.replace", "persist failed", false);
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": e })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -825,14 +834,11 @@ pub fn seed_inert_groups(state: &AppState, doc: &mut Settings) {
     }
     if !doc.group_live("proxy_defaults") {
         doc.proxy_defaults.default_strategy = "priority".into();
-        // Seed the sticky window from the live affinity TTL so that
-        // activating this group (e.g. by editing the strategy) does not
-        // silently change session pinning.
-        doc.proxy_defaults.sticky_session_window_seconds = state
-            .selection_config
-            .read()
-            .map(|c| c.affinity_ttl_seconds)
-            .unwrap_or(1_800);
+        // Sticky 0 = no Routing override, so activating this group
+        // (e.g. by editing the strategy) leaves the selection group's
+        // affinity pin lifetime in charge instead of freezing a copy
+        // of it here that later affinity edits could not move.
+        doc.proxy_defaults.sticky_session_window_seconds = 0;
         doc.proxy_defaults.egress_proxy_url = None;
     }
     if !doc.group_live("runtime_limits") {

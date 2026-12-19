@@ -1066,12 +1066,8 @@ mod tests {
 
     #[test]
     fn ttl_expiry_and_persistence_round_trip() {
-        let dir = std::env::temp_dir().join(format!(
-            "omniroute-selection-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         let config = SelectionConfig {
             affinity_ttl_seconds: 60,
             ..SelectionConfig::default()
@@ -1091,7 +1087,6 @@ mod tests {
         // Past TTL: pin gone, treated as new.
         let (_, reason) = store.select(&config, "p", "m", &k, 50_000, &pool, 0, 200_000);
         assert_eq!(reason, SelectionReason::NewConversation);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

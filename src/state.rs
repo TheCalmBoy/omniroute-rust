@@ -99,6 +99,13 @@ impl AccountCredential {
 /// One request-log entry (dashboard/logs view).
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RequestLogEntry {
+    /// Stable row identity (`<boot_ms>-<seq>`, or the import source key
+    /// for imported rows): the same value in the ring, the durable
+    /// history and every `/v1/logs` page, so a client can key rows and
+    /// dedupe across polls. Assigned by `log_request`; empty only on
+    /// rows constructed outside that funnel (tests, legacy shapes).
+    #[serde(default)]
+    pub id: String,
     pub ts_ms: u128,
     /// The model string the *client* asked for. When it named a combo this
     /// is the combo's name, not a model — the one that actually served is
@@ -327,10 +334,11 @@ pub struct AppState {
     request_log: std::sync::Mutex<std::collections::VecDeque<RequestLogEntry>>,
     /// Short-TTL cache for expensive dashboard aggregate responses
     /// (usage analytics / provider stats over the full durable history).
-    /// Key -> (stored at, JSON body). Bodies are small; the entries they
-    /// summarize are not retained.
+    /// Key -> (stored at, serialised JSON body). Serialised bytes, not
+    /// a Value tree: a cache hit used to clone the whole tree
+    /// (analytics body ~110KB, tree several times that) per request.
     pub dashboard_cache: std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::Instant, serde_json::Value)>,
+        std::collections::HashMap<String, (std::time::Instant, bytes::Bytes)>,
     >,
     /// management-action audit ring (parity: audit-log page), cap 500
     audit_log: std::sync::Mutex<std::collections::VecDeque<AuditEntry>>,
@@ -409,6 +417,14 @@ pub struct AppState {
     /// it (`live_groups`); a pristine or pre-migration document must not
     /// override boot config (env/toml) with built-in defaults.
     pub settings: std::sync::RwLock<crate::server::settings::Settings>,
+    /// Single-flight gate for state-replacing applies (backup restore /
+    /// sqlite import) on THIS gateway instance. It must not be a
+    /// process-wide static: parallel tests each run their own gateway
+    /// with its own data dir, and a global gate made one test's restore
+    /// answer a sibling's with 409 in_progress — the recurring
+    /// one-green-one-red CI failure. Two applies on the same instance
+    /// still conflict, which is the operator-facing contract.
+    pub backup_apply: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Upstream timeouts actually in force for a dispatch: the live
@@ -422,15 +438,20 @@ pub struct EffectiveTimeouts {
 }
 
 /// Selection config with the proxy-defaults sticky window folded in:
-/// once `proxy_defaults` is live, `sticky_session_window_seconds` is
-/// how long a session stays pinned to its account — exactly the
-/// affinity-pin TTL, with 0 turning stickiness off. Before that group
-/// is live, the selection group's own TTL stands.
+/// once `proxy_defaults` is live and its sticky window is positive, that
+/// window is how long a session stays pinned to its account — exactly
+/// the affinity-pin TTL. A sticky window of 0 means "no Routing
+/// override" (the dashboard's own wording), so the selection group's
+/// affinity TTL stands: editing Routing (e.g. only the strategy) must
+/// not silently kill affinity pins. Disabling pinning is the selection
+/// group's `affinity_ttl_seconds = 0`.
 pub fn effective_selection_config(
     settings: &crate::server::settings::Settings,
 ) -> crate::router::selection::SelectionConfig {
     let mut config = settings.selection.clone();
-    if settings.group_live("proxy_defaults") {
+    if settings.group_live("proxy_defaults")
+        && settings.proxy_defaults.sticky_session_window_seconds > 0
+    {
         config.affinity_ttl_seconds = settings.proxy_defaults.sticky_session_window_seconds;
     }
     config
@@ -602,7 +623,7 @@ impl AppState {
         // explicitly enables dump via POST /v1/compression.
         let auth_store = crate::server::security::AuthStore::new(
             &config.data_dir,
-            std::env::var("OMNIROUTE_ADMIN_PASSWORD").ok(),
+            config.admin_password.clone(),
         );
         let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
         let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
@@ -621,10 +642,8 @@ impl AppState {
         let history_retention_days = if settings_doc.group_live("log_retention") {
             u64::from(settings_doc.log_retention.max_age_days).max(1)
         } else {
-            std::env::var("OMNIROUTE_HISTORY_RETENTION_DAYS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|d| *d > 0)
+            config
+                .history_retention_days
                 .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS)
         };
         let history = crate::history::HistoryWriter::start(
@@ -646,6 +665,11 @@ impl AppState {
             upstream.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
             proxy_pool.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
         }
+        let quota_overrides =
+            crate::server::combos_admin::QuotaStore::new(&data_dir_for_stores);
+        // Operator quota cutoffs are real per-account rpm caps in the
+        // tracker (see QuotaTracker::set_provider_cutoffs), from boot.
+        quota.set_provider_cutoffs(quota_overrides.cutoffs());
         let aggregates_file = data_dir_for_stores.join("model-aggregates.json");
         let model_aggregates = load_model_aggregates(&aggregates_file, &history);
         let audit_log = load_audit_log(&history);
@@ -675,9 +699,7 @@ impl AppState {
             provider_connections: connection_store,
             proxies: crate::server::proxies_admin::ProxyStore::new(&data_dir_for_stores),
             combos: crate::server::combos_admin::ComboStore::new(&data_dir_for_stores),
-            quota_overrides: crate::server::combos_admin::QuotaStore::new(
-                &data_dir_for_stores.clone(),
-            ),
+            quota_overrides,
             capability_overrides:
                 crate::server::capability_overrides::CapabilityOverrideStore::new(
                     &data_dir_for_stores,
@@ -697,6 +719,7 @@ impl AppState {
             selection,
             selection_config: std::sync::RwLock::new(selection_config),
             settings: std::sync::RwLock::new(settings_doc),
+            backup_apply: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -813,6 +836,8 @@ impl AppState {
             tuning: std::collections::HashMap::new(),
             combos,
             log_level: "info".into(),
+            admin_password: None,
+            history_retention_days: None,
         };
         // Tests produce hundreds of synthetic requests; persisting them would
         // litter the temp dir and slow every suite. API parity is preserved by
@@ -992,7 +1017,7 @@ impl AppState {
     /// logged exactly once, so pricing its usage here attributes cost to
     /// the admitting API key. A `noLog` key's entry is dropped after
     /// accounting — no ring row, no history line, no per-request metadata.
-    pub fn log_request(&self, entry: RequestLogEntry) {
+    pub fn log_request(&self, mut entry: RequestLogEntry) {
         let mut no_log = false;
         if let Some(key_id) = entry.api_key_id.as_deref() {
             if let Some(key) = self.api_keys.by_id(key_id) {
@@ -1075,7 +1100,7 @@ impl AppState {
         }
         // Durable copy first: the ring may evict this entry, and this call
         // is a non-blocking channel push (see `crate::history`).
-        self.history.record(&entry);
+        self.history.record_assigning_id(&mut entry);
         let capacity = self.request_log_capacity();
         if let Ok(mut q) = self.request_log.lock() {
             q.push_back(entry);
@@ -1100,6 +1125,16 @@ impl AppState {
         self.history.recent(days)
     }
 
+    /// Stream durable history rows without materialising them (see
+    /// `HistoryWriter::for_each_recent`).
+    pub fn for_each_recent_history(
+        &self,
+        days: u64,
+        f: &mut dyn FnMut(&crate::history::HistoryRecord),
+    ) {
+        self.history.for_each_recent(days, f)
+    }
+
     /// Filtered durable history, newest first with pre-cap total
     /// (`/v1/history`); predicates run in SQL when SQLite is live.
     pub fn history_query(
@@ -1115,6 +1150,27 @@ impl AppState {
             .query(days, provider, combo, model_substr_lower, errors_only, limit)
     }
 
+    /// Durable half of `/v1/logs` from SQL; `None` when SQLite history is
+    /// not live (caller serves the ring alone).
+    pub fn history_logs_page(
+        &self,
+        filter: &crate::history::LogFilter,
+        until_inclusive_ms: Option<u128>,
+        fetch: usize,
+    ) -> Option<crate::history::LogPage> {
+        self.history.logs_page(filter, until_inclusive_ms, fetch)
+    }
+
+    /// Rows-only durable logs query for the boundary twin check.
+    pub fn history_logs_rows(
+        &self,
+        filter: &crate::history::LogFilter,
+        until_inclusive_ms: Option<u128>,
+        fetch: usize,
+    ) -> Option<Vec<crate::history::HistoryRecord>> {
+        self.history.logs_rows(filter, until_inclusive_ms, fetch)
+    }
+
     /// Filtered audit page from SQL when available; `None` means the
     /// caller pages the in-memory ring (JSONL fallback / tests).
     pub fn audit_page(
@@ -1126,6 +1182,55 @@ impl AppState {
         limit: usize,
     ) -> Option<(Vec<AuditEntry>, usize)> {
         self.history.audit_page(actions, ok, text, offset, limit)
+    }
+
+    /// Exclude-own-dimension audit facets from SQL; `None` in ring mode.
+    pub fn audit_facets(
+        &self,
+        actions: &[&str],
+        ok: Option<bool>,
+        text: Option<&str>,
+    ) -> Option<crate::history::AuditFacets> {
+        self.history.audit_facets(actions, ok, text)
+    }
+
+    /// Every matching audit row from SQL (export-all); `None` in ring mode.
+    pub fn audit_export(
+        &self,
+        actions: &[&str],
+        ok: Option<bool>,
+        text: Option<&str>,
+    ) -> Option<Vec<AuditEntry>> {
+        self.history.audit_export(actions, ok, text)
+    }
+
+    /// Connection id -> account label (the connection's display name,
+    /// falling back to the id): cooldown/resilience rows carry ids,
+    /// and an id alone does not tell the operator whose account is
+    /// parked.
+    pub fn connection_labels(&self) -> std::collections::HashMap<String, String> {
+        self.provider_connections
+            .all_unmasked()
+            .into_iter()
+            .map(|c| {
+                let label = if c.name.trim().is_empty() { c.id.clone() } else { c.name.clone() };
+                (c.id, label)
+            })
+            .collect()
+    }
+
+    /// Which stable log row ids already exist in durable history.
+    pub fn existing_log_ids(
+        &self,
+        ids: &[String],
+    ) -> std::collections::HashSet<String> {
+        self.history.existing_log_ids(ids)
+    }
+
+    /// Compression + prompt-cache totals over retained durable history
+    /// (includes TS-imported rows; the ring alone misses both).
+    pub fn compression_cache_stats(&self) -> crate::history::CompressionCacheStats {
+        self.history.compression_cache_stats()
     }
 
     /// Writer health: lines written, lines dropped, files pruned.
@@ -1228,6 +1333,17 @@ impl AppState {
     /// `request_log_total`, which keeps counting after eviction).
     pub fn request_log_len(&self) -> usize {
         self.request_log.lock().map(|q| q.len()).unwrap_or(0)
+    }
+
+    /// Request-log ring occupancy without cloning it: `(entries,
+    /// oldest_ts_ms, newest_ts_ms)` from the true ring ends — not from
+    /// a capped sample, whose oldest row is younger than the ring's
+    /// whenever the ring outgrows the sample.
+    pub fn request_log_occupancy(&self) -> (usize, Option<u128>, Option<u128>) {
+        self.request_log
+            .lock()
+            .map(|q| (q.len(), q.front().map(|e| e.ts_ms), q.back().map(|e| e.ts_ms)))
+            .unwrap_or((0, None, None))
     }
 
     /// Audit-ring occupancy without cloning it: `(entries, oldest_ts_ms,
@@ -1607,6 +1723,12 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    /// Re-fold the operator quota cutoffs into the quota tracker after
+    /// an override edit, so the cutoff gates admission immediately.
+    pub fn sync_quota_cutoffs(&self) {
+        self.quota.set_provider_cutoffs(self.quota_overrides.cutoffs());
+    }
+
     /// Publish a just-saved settings document to every live consumer:
     /// selection, provider timeouts, compression defaults, prompt-cache
     /// preserve flag and log retention. Proxy defaults and the remaining
@@ -1636,25 +1758,32 @@ impl AppState {
             self.history
                 .set_retention_days(u64::from(settings.log_retention.max_age_days));
         }
-        if settings.group_live("compression_defaults") {
+        if settings.group_live("compression_defaults") || settings.group_live("prompt_cache") {
             // Compression defaults land in the live compression config and
             // persist to omniroute.toml, the same store POST /v1/compression
             // writes, so a restart keeps them without re-applying settings.
+            // `preserve_system_prompt` lives in the prompt_cache group but
+            // is consumed through the compression config, so editing that
+            // group alone must apply (and persist) it too — gating it on
+            // compression_defaults being live made a lone Prompt-cache
+            // edit a silent no-op.
             let applied = if let Ok(mut c) = self.compression_config.write() {
-                let d = &settings.compression_defaults;
-                c.enabled = d.enabled;
-                if let Some(mode) =
-                    crate::compression::CompressionMode::parse(&d.default_mode)
-                {
-                    c.default_mode = mode;
-                    if let Some(profile) =
-                        crate::compression::CompressionMode::legacy_profile(&d.default_mode)
+                if settings.group_live("compression_defaults") {
+                    let d = &settings.compression_defaults;
+                    c.enabled = d.enabled;
+                    if let Some(mode) =
+                        crate::compression::CompressionMode::parse(&d.default_mode)
                     {
-                        c.lrc_profile = profile.to_string();
+                        c.default_mode = mode;
+                        if let Some(profile) =
+                            crate::compression::CompressionMode::legacy_profile(&d.default_mode)
+                        {
+                            c.lrc_profile = profile.to_string();
+                        }
                     }
+                    c.auto_trigger_tokens = d.auto_trigger_tokens;
+                    c.min_message_length = d.min_message_length;
                 }
-                c.auto_trigger_tokens = d.auto_trigger_tokens;
-                c.min_message_length = d.min_message_length;
                 if settings.group_live("prompt_cache") {
                     c.preserve_system_prompt =
                         settings.prompt_cache.preserve_system_prompt;
@@ -2045,6 +2174,7 @@ mod tests {
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         for i in 0..1_000 {
             state.log_request(RequestLogEntry {
+                id: String::new(),
                 ts_ms: i as u128,
                 model: "m".into(),
                 combo: Some("c".into()),
@@ -2093,6 +2223,7 @@ mod tests {
 
     fn combo_entry(status: u16) -> RequestLogEntry {
         RequestLogEntry {
+            id: String::new(),
             ts_ms: 1,
             model: "m".into(),
             combo: Some("c".into()),
@@ -2529,6 +2660,7 @@ mod tests {
     fn a_log_entry_can_name_the_serving_account() {
         let (_dir, state) = two_accounts();
         state.log_request(RequestLogEntry {
+            id: String::new(),
             ts_ms: 1,
             model: "combo-x".into(),
             combo: Some("combo-x".into()),
@@ -2572,6 +2704,7 @@ mod tests {
     #[test]
     fn an_accountless_log_entry_omits_the_field() {
         let row = RequestLogEntry {
+            id: String::new(),
             ts_ms: 1,
             model: "m".into(),
             combo: None,
@@ -2884,6 +3017,7 @@ mod tests {
             true, false, false, None, None, false, None,
         );
         let entry = |api_key_id: Option<String>| RequestLogEntry {
+            id: String::new(),
             ts_ms: 1,
             model: "m".into(),
             combo: None,
@@ -2979,5 +3113,46 @@ mod tests {
         assert!(seeded.proxy_defaults.egress_proxy_url.is_none());
         assert!(!seeded.prompt_cache.cache_tool_definitions);
         assert!(seeded.live_groups.is_empty(), "seeding must not activate");
+    }
+
+    /// Editing Prompt cache alone (compression group never touched)
+    /// must apply preserve_system_prompt live.
+    #[test]
+    fn preserve_system_prompt_applies_when_prompt_cache_edited_alone() {
+        let (_dir, state) = two_accounts();
+        let before = state.compression_config.read().unwrap().preserve_system_prompt;
+        let mut doc = state.settings();
+        doc.mark_group_live("prompt_cache");
+        doc.prompt_cache.preserve_system_prompt = !before;
+        state.refresh_settings(&doc);
+        assert_eq!(
+            state.compression_config.read().unwrap().preserve_system_prompt,
+            !before
+        );
+    }
+
+    /// A Routing edit with sticky window 0 ("no override") must not
+    /// kill the selection group's affinity pin lifetime; a positive
+    /// sticky window still wins.
+    #[test]
+    fn affinity_pin_survives_routing_edit_with_zero_sticky() {
+        let (_dir, state) = two_accounts();
+        let mut doc = state.settings();
+        doc.selection.affinity_ttl_seconds = 1_800;
+        doc.mark_group_live("proxy_defaults");
+        doc.proxy_defaults.default_strategy = "round-robin".into();
+        doc.proxy_defaults.sticky_session_window_seconds = 0;
+        state.refresh_settings(&doc);
+        assert_eq!(
+            state.selection_config.read().unwrap().affinity_ttl_seconds,
+            1_800,
+            "sticky 0 leaves the affinity lifetime in charge"
+        );
+        doc.proxy_defaults.sticky_session_window_seconds = 900;
+        state.refresh_settings(&doc);
+        assert_eq!(
+            state.selection_config.read().unwrap().affinity_ttl_seconds,
+            900
+        );
     }
 }

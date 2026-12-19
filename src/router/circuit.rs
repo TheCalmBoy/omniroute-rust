@@ -645,10 +645,19 @@ impl CircuitStore {
     }
 
     /// Operator reset (resilience surface): clear cooldowns/breakers/backoff
-    /// matching the optional provider/model filters; no filter clears all.
-    /// In-flight counts and last-success are live state, never touched.
-    /// Returns how many entries were cleared.
-    pub fn reset_cooldowns(&self, provider: Option<&str>, model: Option<&str>) -> usize {
+    /// matching the optional provider/model/connection filters; no
+    /// filter clears all. A connection filter narrows to that one
+    /// account: its circuit entry and its account-model cooldowns,
+    /// never siblings and never provider-wide model cooldowns/bans
+    /// (those are not the connection's to clear). In-flight counts and
+    /// last-success are live state, never touched. Returns how many
+    /// entries were cleared.
+    pub fn reset_cooldowns(
+        &self,
+        provider: Option<&str>,
+        model: Option<&str>,
+        connection: Option<&str>,
+    ) -> usize {
         let mut cleared = 0usize;
         // Model-scoped entries are removed outright; provider entries keep
         // their in-flight accounting with the penalty fields cleared.
@@ -657,22 +666,32 @@ impl CircuitStore {
             .iter()
             .filter(|e| {
                 let key = e.key();
+                // (provider, model, connection) — connection is Some
+                // only for account-model rows; provider-wide rows have
+                // none, so a connection-scoped reset cannot match them.
                 let scoped = if let Some(rest) =
                     key.strip_prefix("cool:").or_else(|| key.strip_prefix("ban:"))
                 {
-                    rest.split_once('|').map(|(p, m)| (p.to_string(), m.to_string()))
+                    rest.split_once('|')
+                        .map(|(p, m)| (p.to_string(), m.to_string(), None))
                 } else if let Some(rest) = key.strip_prefix("mcool-acc:") {
                     rest.split_once('|').and_then(|(p, rest)| {
-                        rest.rsplit_once('|')
-                            .map(|(m, _)| (p.to_string(), m.to_string()))
+                        rest.rsplit_once('|').map(|(m, circuit)| {
+                            (
+                                p.to_string(),
+                                m.to_string(),
+                                circuit.split_once('#').map(|(_, c)| c.to_string()),
+                            )
+                        })
                     })
                 } else {
                     None
                 };
                 match scoped {
-                    Some((p, m)) => {
+                    Some((p, m, conn)) => {
                         provider.is_none_or(|want| want == p)
                             && model.is_none_or(|want| want == m)
+                            && connection.is_none_or(|want| conn.as_deref() == Some(want))
                     }
                     None => false,
                 }
@@ -695,8 +714,14 @@ impl CircuitStore {
                 {
                     continue;
                 }
-                let entry_provider = key.split_once('#').map(|(p, _)| p).unwrap_or(&key);
+                let (entry_provider, entry_connection) = match key.split_once('#') {
+                    Some((p, c)) => (p, Some(c)),
+                    None => (key.as_str(), None),
+                };
                 if provider.is_some_and(|want| want != entry_provider) {
+                    continue;
+                }
+                if connection.is_some_and(|want| entry_connection != Some(want)) {
                     continue;
                 }
                 if e.cooldown_until.is_some()
@@ -861,19 +886,47 @@ mod tests {
         assert!(models.iter().any(|r| r.kind == "model-ban" && r.model == "gone"));
 
         // Model-scoped reset leaves the provider cooldown alone.
-        assert_eq!(store.reset_cooldowns(Some("alpha"), Some("m1")), 1);
+        assert_eq!(store.reset_cooldowns(Some("alpha"), Some("m1"), None), 1);
         assert!(!store.is_model_cooling("alpha", "m1"));
         assert_eq!(store.cooldown_snapshot().len(), 1);
 
         // Provider reset clears that provider's account + model entries.
-        assert_eq!(store.reset_cooldowns(Some("beta"), None), 2);
+        assert_eq!(store.reset_cooldowns(Some("beta"), None, None), 2);
         assert!(store.model_cooldown_snapshot().is_empty());
 
         // Unfiltered reset clears the rest; in-flight is never touched.
         store.begin_request("alpha#conn-1");
-        assert_eq!(store.reset_cooldowns(None, None), 1);
+        assert_eq!(store.reset_cooldowns(None, None, None), 1);
         assert!(store.cooldown_snapshot().is_empty());
         assert_eq!(store.inflight("alpha#conn-1"), 1);
+    }
+
+    #[test]
+    fn connection_scoped_reset_clears_only_that_account() {
+        let store = CircuitStore::new();
+        store.record_failure("alpha#conn-1", FailureKind::Auth, false, AuthType::ApiKey);
+        store.record_failure("alpha#conn-2", FailureKind::Auth, false, AuthType::ApiKey);
+        store.record_account_model_failure("alpha", "m1", "alpha#conn-1", FailureKind::RateLimit, false);
+        store.record_account_model_failure("alpha", "m1", "alpha#conn-2", FailureKind::RateLimit, false);
+        store.record_model_failure("alpha", "m2", FailureKind::Server, false);
+        store.ban_model("alpha", "gone");
+
+        // conn-1's circuit + its account-model row; nothing else.
+        assert_eq!(store.reset_cooldowns(None, None, Some("conn-1")), 2);
+        let cooling = store.cooldown_snapshot();
+        assert_eq!(cooling.len(), 1);
+        assert_eq!(cooling[0].connection_id.as_deref(), Some("conn-2"));
+        let models = store.model_cooldown_snapshot();
+        assert_eq!(models.len(), 3, "{models:?}");
+        assert!(models.iter().any(|r| {
+            r.kind == "account-model-cooldown"
+                && r.connection_id.as_deref() == Some("conn-2")
+        }));
+        assert!(
+            models.iter().any(|r| r.kind == "model-cooldown" && r.model == "m2"),
+            "provider-wide model cooldown is not the connection's to clear"
+        );
+        assert!(models.iter().any(|r| r.kind == "model-ban" && r.model == "gone"));
     }
 
     #[test]

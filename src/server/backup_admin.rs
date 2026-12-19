@@ -72,7 +72,11 @@ pub struct SnapshotList {
 /// dashboard and every hand-written `curl` sends, and serde's `bool` would
 /// reject both with a bare 400 that looks like the flag is unsupported. Only
 /// well-formed spellings pass; `full=maybe` is a 400, not a silent `false`.
+/// Unknown params are rejected, not ignored: a typo'd filter
+/// (`document=settings.json`) must fail closed with a 400 instead of
+/// silently exporting every document, secrets and history included.
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 pub struct FullQuery {
     #[serde(default)]
     pub full: String,
@@ -345,14 +349,20 @@ fn require_operator(
 /// One state-replacing apply at a time across backup restore and sqlite
 /// import: two tabs (or an import racing a restore) must not interleave
 /// document writes. Previews/dry-runs are read-only and stay lock-free.
-static APPLY_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-struct ApplyGuard;
+///
+/// The gate lives on the `AppState`, not in a process-wide static: each
+/// gateway instance owns its data dir, so an apply on one instance must
+/// never answer another instance's restore with 409. (The static version
+/// did exactly that to parallel tests, each with its own gateway —
+/// the recurring one-green-one-red CI failure.)
+struct ApplyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl ApplyGuard {
-    fn acquire() -> Result<Self, ApiError> {
+    fn acquire(
+        gate: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Self, ApiError> {
         use std::sync::atomic::Ordering;
-        if APPLY_LOCK
+        if gate
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
@@ -361,13 +371,13 @@ impl ApplyGuard {
                 "another backup restore or sqlite import is already applying (in_progress)",
             ));
         }
-        Ok(Self)
+        Ok(Self(gate.clone()))
     }
 }
 
 impl Drop for ApplyGuard {
     fn drop(&mut self) {
-        APPLY_LOCK.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -418,6 +428,11 @@ pub async fn create(
             tracing::info!(target: "backup", pruned = removed.len(), keep, "snapshot store pruned");
         }
     }
+    state.audit(
+        "backup.create",
+        format!("id={} mode={} full={full}", snap.id, snap.mode),
+        true,
+    );
     Ok((StatusCode::CREATED, Json(snap)))
 }
 
@@ -459,6 +474,9 @@ pub async fn export_current(
     let documents = q.documents()?;
     let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
         .map_err(bad_request)?;
+    // A full export carries every credential: the read itself is
+    // audited, like a key reveal.
+    state.audit("backup.export", format!("full={full}"), true);
     download_response(&backup)
 }
 
@@ -624,12 +642,26 @@ async fn sqlite_restore(
     .map_err(|e| internal(format_args!("sqlite restore task failed: {e}")))?;
     match result {
         Ok(report) => {
+            if !dry_run {
+                state.audit(
+                    "backup.restore_sqlite",
+                    format!("mode={mode:?}"),
+                    true,
+                );
+            }
             let mut value = serde_json::to_value(&report)
                 .map_err(|e| internal(format_args!("serialize import report: {e}")))?;
             value["format"] = serde_json::json!("sqlite");
             Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
         }
         Err(err) => {
+            if !dry_run {
+                state.audit(
+                    "backup.restore_sqlite",
+                    format!("mode={mode:?} failed status={}", err.status),
+                    false,
+                );
+            }
             if let Some(report) = &err.report {
                 let mut value = serde_json::to_value(report).unwrap_or_default();
                 if let Some(object) = value.as_object_mut() {
@@ -711,7 +743,7 @@ pub async fn restore_upload(
     let guard = if dry_run {
         None
     } else {
-        match ApplyGuard::acquire() {
+        match ApplyGuard::acquire(&state.backup_apply) {
             Ok(g) => Some(g),
             Err(_) => {
                 return Ok(no_store(axum::response::IntoResponse::into_response((
@@ -751,6 +783,11 @@ pub async fn restore_upload(
     }
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
         .map_err(bad_request)?;
+    state.audit(
+        "backup.restore",
+        format!("format=json mode={}", backup.mode),
+        true,
+    );
     Ok(no_store(axum::response::IntoResponse::into_response(Json(
         serde_json::json!({
             "format": "json",
@@ -785,9 +822,14 @@ pub async fn restore_saved(
             "history_db_pending_restart": backup.history_db.is_some(),
         })));
     }
-    let _guard = ApplyGuard::acquire()?;
+    let _guard = ApplyGuard::acquire(&state.backup_apply)?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
     .map_err(bad_request)?;
+    state.audit(
+        "backup.restore",
+        format!("format=snapshot id={id} mode={}", backup.mode),
+        true,
+    );
     Ok(Json(serde_json::json!({
         "ok": true,
         "restart_required": true,
@@ -805,9 +847,27 @@ pub async fn get_snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxPath(id): AxPath<String>,
+    Query(q): Query<FullQuery>,
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
     let backup = load_snapshot(&state.config.data_dir, &id)?;
+    // `documents=` narrows the download server-side exactly like export:
+    // unselected secret documents and an unselected history snapshot are
+    // dropped here, never transferred to be filtered by the client.
+    // `full=` is meaningless for a stored snapshot (its mode was fixed at
+    // creation); a mismatched request fails closed instead of implying
+    // redaction or elevation that did not happen.
+    if q.full()? && backup.is_redacted() {
+        return Err(ApiError::new(
+            400,
+            "this snapshot was stored redacted; full=1 cannot unmask it",
+        ));
+    }
+    let backup = match q.documents()? {
+        Some(documents) => backup.filtered(&documents).map_err(bad_request)?,
+        None => backup,
+    };
+    state.audit("backup.export", format!("snapshot id={id}"), true);
     download_response(&backup)
 }
 
@@ -828,6 +888,7 @@ pub async fn delete_snapshot(
             ApiError::new(500, format!("delete backup '{id}': {e}"))
         }
     })?;
+    state.audit("backup.delete", format!("id={id}"), true);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -886,4 +947,31 @@ fn _route_names_are_stable() {
         "/v1/backup/{id}",
         "/v1/backup/{id}/restore",
     ];
+}
+
+#[cfg(test)]
+mod apply_guard_tests {
+    use super::ApplyGuard;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    /// The gate is scoped to one gateway instance: holding it must not
+    /// block a different instance (the parallel-test 409 flake), while a
+    /// second apply on the same instance still conflicts, and dropping
+    /// the guard releases it.
+    #[test]
+    fn apply_gate_is_per_instance_not_process_wide() {
+        let a = Arc::new(AtomicBool::new(false));
+        let b = Arc::new(AtomicBool::new(false));
+        let guard_a = ApplyGuard::acquire(&a).expect("first apply on a");
+        let guard_b = ApplyGuard::acquire(&b).expect("sibling instance must not conflict");
+        assert_eq!(
+            ApplyGuard::acquire(&a).map(|_| ()).unwrap_err().status,
+            409,
+            "second apply on the same instance conflicts"
+        );
+        drop(guard_a);
+        let _again = ApplyGuard::acquire(&a).expect("released gate re-acquires");
+        drop(guard_b);
+    }
 }
