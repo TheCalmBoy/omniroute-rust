@@ -64,6 +64,18 @@ pub const PRICE_TTL_MS: u128 = 6 * 3_600_000;
 /// Assumed shape of one "typical request" for remaining-request estimates.
 pub const EST_INPUT_TOKENS: f64 = 1_000.0;
 pub const EST_OUTPUT_TOKENS: f64 = 500.0;
+/// Fraction of an account's cap held back from selection headroom.
+/// Pedro's per-window policy (2026-12-19): hourly/daily/weekly
+/// windows squeeze until the provider 429s — 0% margin here (this
+/// module's window is daily). Per-minute windows are NOT squeezed;
+/// they pace smoothly in `router::ratelimit` instead.
+pub const QUOTA_SAFETY_MARGIN_FRACTION: f64 = 0.0;
+
+/// Selection headroom after the safety margin: the raw remaining
+/// fraction minus the margin fraction of cap, floored at zero.
+pub fn margin_adjusted_headroom(remaining_fraction: f64) -> f64 {
+    (remaining_fraction - QUOTA_SAFETY_MARGIN_FRACTION).clamp(0.0, 1.0)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -422,8 +434,8 @@ pub fn build_reading(
         last_local_usage_at_ms: 0,
         estimated_used_today: used_today,
         estimated_remaining_today: remaining,
-        estimated_headroom: (remaining / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0),
-        headroom: (remaining / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0),
+        estimated_headroom: margin_adjusted_headroom(remaining / CF_FREE_NEURONS_PER_DAY),
+        headroom: margin_adjusted_headroom(remaining / CF_FREE_NEURONS_PER_DAY),
         resets_at_ms: next_utc_midnight_ms(now),
         fetched_at_ms: now,
         prices_fetched_at_ms,
@@ -580,7 +592,7 @@ fn apply_anchor(reading: &mut QuotaReading, anchor: &Anchor) {
     reading.estimated_used_today = anchor.estimated_used();
     reading.estimated_remaining_today = anchor.estimated_remaining();
     reading.estimated_headroom =
-        (reading.estimated_remaining_today / CF_FREE_NEURONS_PER_DAY).clamp(0.0, 1.0);
+        margin_adjusted_headroom(reading.estimated_remaining_today / CF_FREE_NEURONS_PER_DAY);
     reading.headroom = reading.estimated_headroom;
     let mut per: Vec<ModelUsage> = anchor
         .local_per_model
@@ -1188,6 +1200,14 @@ mod tests {
     }
 
     #[test]
+    fn safety_margin_default_is_zero_squeeze() {
+        assert_eq!(QUOTA_SAFETY_MARGIN_FRACTION, 0.0);
+        assert_eq!(margin_adjusted_headroom(0.423942), 0.423942);
+        assert_eq!(margin_adjusted_headroom(0.0), 0.0);
+        assert_eq!(margin_adjusted_headroom(1.5), 1.0);
+    }
+
+    #[test]
     fn reconcile_never_double_counts_when_analytics_catches_up() {
         let now = crate::usage_probe::now_ms();
         let key = format!("reconcile-key-{now}");
@@ -1213,8 +1233,8 @@ mod tests {
     #[test]
     fn anchor_persists_and_reloads_same_day() {
         let now = crate::usage_probe::now_ms();
-        let dir = std::env::temp_dir().join(format!("uq-anchor-test-{now}"));
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
         init(&dir);
         let key = format!("persist-key-{now}");
         let cred = crate::usage_probe::credential_id(&key);
@@ -1231,7 +1251,6 @@ mod tests {
         assert_eq!(a.anchor_used, 2_000.0);
         assert_eq!(a.local_delta_neurons, 250.0);
         assert_eq!(a.estimated_remaining(), 7_750.0);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

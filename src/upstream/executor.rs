@@ -1289,13 +1289,10 @@ mod egress_dispatch_tests {
         // only reads the two timeouts, so a tempdir + load is the cheapest
         // honest construction (the same shape the sibling `cfg()` uses).
         let dir = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str());
-        }
-        let mut c = Config::load(None).unwrap();
-        unsafe {
-            std::env::remove_var("OMNIROUTE_DATA_DIR");
-        }
+        // Explicit dir + pinned-empty process env: mutating
+        // OMNIROUTE_DATA_DIR raced parallel config tests in this binary.
+        let mut c =
+            Config::load_with_process_env(dir.path().to_path_buf(), None, &|_| None).unwrap();
         let _ = &mut c;
         c
     }
@@ -1536,13 +1533,10 @@ mod tests {
 
     fn cfg() -> Config {
         let dir = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::set_var("OMNIROUTE_DATA_DIR", dir.path().as_os_str());
-        }
-        let mut c = Config::load(None).unwrap();
-        unsafe {
-            std::env::remove_var("OMNIROUTE_DATA_DIR");
-        }
+        // Explicit dir + pinned-empty process env: mutating
+        // OMNIROUTE_DATA_DIR raced parallel config tests in this binary.
+        let mut c =
+            Config::load_with_process_env(dir.path().to_path_buf(), None, &|_| None).unwrap();
         // `openai-compatible-acme` is dynamic: the registry only knows the ids
         // that `static_registry()` lists, so a plain `openai-compatible-*` name
         // is not registered until someone adds one the way admin does.

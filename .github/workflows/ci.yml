@@ -29,6 +29,34 @@ jobs:
       - name: Run test suite
         run: cargo test --locked --all-features
 
+  perf_gate:
+    name: Heavy-load perf gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build release binary
+        run: cargo build --release --locked --all-features
+      # Pedro mandate 2026-12-19: every feature tested under heavy
+      # load before release. Seeds 250 accounts / 10k models / 400k
+      # history rows, hammers dashboard endpoints concurrently,
+      # fails on p95 budget breach. Budgets in tools/load_perf.py;
+      # tighten as fixes land, never loosen to pass.
+      - name: Run heavy-load perf gate
+        run: python3 tools/load_perf.py --json perf-report.json
+      - name: Upload perf report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: perf-report
+          path: perf-report.json
+          if-no-files-found: ignore
+          retention-days: 30
+
   arch_bin:
     name: Build Arch Linux binary package
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'

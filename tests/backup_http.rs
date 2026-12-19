@@ -386,26 +386,14 @@ async fn restore_refuses_redacted_unless_allowed() {
     assert_eq!(s, 400, "redacted restore must be refused: {b}");
     assert!(b.contains("redacted"), "refusal should say why: {b}");
 
-    // Apply is single-flight across parallel tests in this binary; a 409
-    // in_progress from a sibling restore is transient, retry briefly.
-    let mut s = 0;
-    let mut b = String::new();
-    for _ in 0..50 {
-        let (status, _, body) = gw
-            .call(
-                reqwest::Method::POST,
-                "/v1/backup/restore?allow_redacted=1",
-                Some(&token),
-                Some(payload.clone()),
-            )
-            .await;
-        s = status.as_u16();
-        b = body;
-        if s != 409 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/restore?allow_redacted=1",
+            Some(&token),
+            Some(payload.clone()),
+        )
+        .await;
     assert_eq!(s, 200, "{b}");
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["restart_required"], true);
@@ -465,26 +453,14 @@ async fn restore_writes_the_document_and_reports_written_files() {
     })
     .to_string();
 
-    // Apply is single-flight across parallel tests in this binary; a 409
-    // in_progress from a sibling restore is transient, retry briefly.
-    let mut s = 0;
-    let mut b = String::new();
-    for _ in 0..50 {
-        let (status, _, body) = gw
-            .call(
-                reqwest::Method::POST,
-                "/v1/backup/restore?allow_redacted=1",
-                Some(&token),
-                Some(payload.clone()),
-            )
-            .await;
-        s = status.as_u16();
-        b = body;
-        if s != 409 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/restore?allow_redacted=1",
+            Some(&token),
+            Some(payload.clone()),
+        )
+        .await;
     assert_eq!(s, 200, "{b}");
     assert_eq!(
         std::fs::read_to_string(gw._dir.path().join("settings.json")).unwrap(),
@@ -623,8 +599,6 @@ async fn create_prunes_snapshots_past_the_default_keep() {
             .call(reqwest::Method::PUT, "/v1/backup?full=1", Some(token.as_str()), None)
             .await;
         assert_eq!(s, 201, "create #{i} should succeed, got {s}: {b}");
-        // created_at_ms is the sort key and only has millisecond resolution.
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
     }
 
     let on_disk = std::fs::read_dir(gw._dir.path().join("backups"))
@@ -863,4 +837,46 @@ async fn export_filter_and_no_store_headers() {
         )
         .await;
     assert_eq!(s, 200, "redacted dry-run with flag: {b}");
+}
+
+/// Regression for the recurring one-green-one-red CI failure: the apply
+/// single-flight gate used to be a process-wide static, so parallel tests
+/// (each its own gateway + data dir) answered each other's restores with
+/// 409 in_progress, and `restore_refuses_redacted_unless_allowed` failed
+/// whenever a sibling held the gate. The gate is per-gateway now: two
+/// gateways restoring at the same time both succeed, no retry loop.
+#[tokio::test]
+async fn concurrent_restores_on_separate_gateways_do_not_conflict() {
+    let payload = serde_json::json!({
+        "format_version": 1,
+        "mode": "redacted",
+        "created_at_ms": 1,
+        "app_version": "test",
+        "files": [
+            {"name": "settings.json", "present": true, "json": "{\"b\":2}"}
+        ]
+    })
+    .to_string();
+
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let payload = payload.clone();
+        handles.push(tokio::spawn(async move {
+            let gw = spawn().await;
+            let token = gw.login().await;
+            let (s, _, b) = gw
+                .call(
+                    reqwest::Method::POST,
+                    "/v1/backup/restore?allow_redacted=1",
+                    Some(&token),
+                    Some(payload),
+                )
+                .await;
+            (s.as_u16(), b)
+        }));
+    }
+    for h in handles {
+        let (s, b) = h.await.unwrap();
+        assert_eq!(s, 200, "a sibling gateway's restore must not 409 this one: {b}");
+    }
 }

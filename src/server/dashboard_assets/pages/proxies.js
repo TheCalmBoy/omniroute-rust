@@ -100,7 +100,8 @@
     error: null,
     proxies: [],
     assignments: {},
-    upstream: null, // {enabled, proxy_id, proxy(masked)|null, limits[]}
+    upstream: null,
+    proxiesEnabled: true, // {enabled, proxy_id, proxy(masked)|null, limits[]}
     loadError: null,
     upDraft: null, // unsaved {enabled, proxy_id}; survives list repaints
     upSaving: false,
@@ -339,6 +340,9 @@
             ? `Stored exit (chain off): <b>${esc(cur.name || cur.id)}</b> · <span class="ui-mono">${esc(cur.url || '—')}</span>`
             : 'No chain exit stored.')}</div>
         <div class="px-up-row">
+          <label class="px-check" for="px-master-enabled"><input type="checkbox" id="px-master-enabled" data-act-change="master-toggle"${state.proxiesEnabled ? ' checked' : ''}>Proxies enabled (master switch — assignments stay stored while off)</label>
+        </div>
+        <div class="px-up-row">
           <label class="px-check" for="px-up-enabled"><input type="checkbox" id="px-up-enabled"${draft.enabled ? ' checked' : ''}>Enabled</label>
           <label class="sr-only" for="px-up-proxy">Chain proxy</label>
           <select class="ui-select" id="px-up-proxy" ${state.proxies.length ? '' : 'disabled'}>${options}</select>
@@ -435,6 +439,7 @@
       state.proxies = pickProxies(res);
       state.assignments = (res && res.provider_assignments) || {};
       state.upstream = (res && res.upstream) || null;
+      state.proxiesEnabled = !res || res.proxies_enabled !== false;
       state.loadError = (res && res.load_error) || null;
       if (!upstreamDirty()) state.upDraft = null; // resync; keep unsaved edits
     } catch (e) {
@@ -801,6 +806,14 @@
     batch: () => openBatchDrawer(),
     'test-all': () => testAll(),
     'upstream-save': () => saveUpstream(),
+    'master-toggle': async (el) => {
+      try {
+        const res = await api('/v1/proxies/enabled', { method: 'PUT', body: { enabled: !!el.checked } });
+        state.proxiesEnabled = !res || res.proxies_enabled !== false;
+        say(state.proxiesEnabled ? 'Proxies enabled' : 'Proxies off — assignments preserved, traffic direct');
+      } catch (e) { say((e && e.message) || 'Update failed', false); }
+      await refresh();
+    },
     'upstream-reset': () => { state.upDraft = null; paint(); },
     'clear-filters': () => {
       state.q = '';
@@ -877,6 +890,7 @@
     root.addEventListener('change', (e) => {
       const el = e.target;
       if (!el) return;
+      if (el.id === 'px-master-enabled') acts['master-toggle'](el);
       if (el.id === 'px-up-enabled') { upstreamDraft().enabled = !!el.checked; syncUpstreamCard(); }
       if (el.id === 'px-up-proxy') { upstreamDraft().proxy_id = el.value || ''; syncUpstreamCard(); }
     });

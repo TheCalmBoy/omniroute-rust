@@ -459,6 +459,8 @@ fn base_config(dir: &std::path::Path, upstream: &Upstream) -> Config {
         tuning: std::collections::HashMap::new(),
         combos: Vec::new(),
         log_level: "info".into(),
+        admin_password: None,
+        history_retention_days: None,
     };
     cfg.credentials.insert(
         "opencode-zen".into(),

@@ -47,6 +47,8 @@ aes-gcm = "0.10"
 
 [dev-dependencies]
 tempfile = "3"
+# Paused (virtual) time for timer tests: wall-clock sleeps coalesce on
+# loaded CI runners and flake. Test-only feature, release unaffected.
 tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]

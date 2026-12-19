@@ -1559,6 +1559,9 @@ impl EgressPlan {
         provider: &str,
         account_proxy_url: Option<&str>,
     ) -> Result<Self, String> {
+        if !store.proxies_enabled() {
+            return Ok(Self::default());
+        }
         let mut plan = Self::default();
         match account_proxy_url.map(str::trim).filter(|url| !url.is_empty()) {
             Some(url) => {
