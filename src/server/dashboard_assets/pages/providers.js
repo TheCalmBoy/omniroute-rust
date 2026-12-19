@@ -540,10 +540,17 @@
         const [msort, setMsort] = useState('name'); const [mlimit, setMlimit] = useState(24);
         const [proxySel, setProxySel] = useState(null); // {list, value, note}
         const [upstream, setUpstream] = useState(null); const [uqBusy, setUqBusy] = useState(false);
-        const [selMode, setSelMode] = useState(null);
+        const [selMode, setSelMode] = useState(null); // {mode,effective,global}
+        const [reorderLimit, setReorderLimit] = useState(50);
         useEffect(() => { let alive = true;
-          api('/v1/quota/selection').then((d) => { if (alive) setSelMode((d && d.mode) || 'smart'); })
-            .catch(() => { if (alive) setSelMode('smart'); });
+          api('/v1/providers/' + encodeURIComponent(g.id) + '/selection')
+            .then((d) => { if (alive) setSelMode({ mode:(d && d.mode) || '',
+              effective:(d && d.effective_mode) || 'smart', global:(d && d.global_mode) || 'smart' }); })
+            .catch(() => api('/v1/quota/selection')
+              .then((d) => { if (alive) setSelMode({ mode:((d && d.providerModes) || {})[g.id] || '',
+                effective:((d && d.providerModes) || {})[g.id] || (d && d.mode) || 'smart',
+                global:(d && d.mode) || 'smart' }); })
+              .catch(() => { if (alive) setSelMode({ mode:'', effective:'smart', global:'smart' }); }));
           api('/v1/quota/upstream').then((d) => { if (alive) setUpstream(d || {}); })
             .catch(() => { if (alive) setUpstream({}); });
           return () => { alive = false; }; }, [g.id]);
@@ -587,8 +594,10 @@
           for (const c of selConns) { try { await fn(c); ok++; } catch (e) { fail++; } }
           say(done + ': ' + ok + ' ok' + (fail ? ' · ' + fail + ' failed' : ''), !fail);
           setSel(new Set()); reload(); });
+        const orderedConns = g.conns.slice().sort((a, b2) =>
+          (a.priority == null ? 1e9 : a.priority) - (b2.priority == null ? 1e9 : b2.priority));
         const moveConn = (c, dir) => doAct('reorder', async () => {
-          const ids = g.conns.map((x) => x.id);
+          const ids = orderedConns.map((x) => x.id);
           const i = ids.indexOf(c.id), j = i + dir;
           if (i < 0 || j < 0 || j >= ids.length) return;
           [ids[i], ids[j]] = [ids[j], ids[i]];
@@ -765,11 +774,24 @@
             <div class="pv2-route-grid">
               <div class="pv2-route-card">
                 <h3>Which account serves a request</h3>
-                <span class="pv2-actual">Actual now: <b>${selMode ? selMode + ' (gateway default, inherited)' : 'reading…'}</b></span>
+                <span class="pv2-actual">Actual now: <b>${selMode
+                  ? selMode.effective + (selMode.mode ? ' (this provider)' : ' (gateway default, inherited)')
+                  : 'reading…'}</b></span>
                 <${Field} id="pv2-strategy" label="Account strategy for this provider"
-                  help="Inherit uses the gateway-wide mode from Settings. Per-provider override is pending backend support (flagged for eris) — disabled until the gateway can store and enforce it, so it never pretends to save.">
-                  <select class="ui-select" id="pv2-strategy" aria-label="Account strategy for this provider (pending backend support)" disabled>
-                    <option value="">Inherit gateway default${selMode ? ' — currently ' + selMode : ''}</option>
+                  help="Inherit uses the gateway-wide mode from Settings. Choosing a mode here overrides it for this provider only and saves immediately. Combo step pins still win.">
+                  <select class="ui-select" id="pv2-strategy" aria-label="Account strategy for this provider"
+                    disabled=${!selMode || b === 'selection'} value=${selMode ? selMode.mode : ''}
+                    onChange=${(e) => { const v = e.currentTarget.value;
+                      doAct('selection', async () => {
+                        const d = await api('/v1/providers/' + encodeURIComponent(g.id) + '/selection',
+                          { method:'PUT', headers:{ 'content-type':'application/json' },
+                            body: JSON.stringify({ mode: v || null }) });
+                        setSelMode({ mode:(d && d.mode) || '',
+                          effective:(d && d.effective_mode) || v || (selMode && selMode.global) || 'smart',
+                          global:(d && d.global_mode) || (selMode && selMode.global) || 'smart' });
+                        say(v ? 'Account strategy for this provider: ' + v
+                          : 'Account strategy inherits the gateway default'); }); }}>
+                    <option value="">Inherit gateway default${selMode ? ' — currently ' + selMode.global : ''}</option>
                     <option value="smart">Smart — cache affinity + quota headroom + load</option>
                     <option value="headroom">Headroom — most quota left first</option>
                     <option value="round-robin">Round-robin — rotate accounts in order</option>
@@ -867,13 +889,18 @@
                 <div>Priority order for this provider — #1 is preferred when accounts are otherwise
                 near-equal. Cooling, out-of-quota and auth-rejected accounts are still skipped, and a
                 warm cache can still win. Saved immediately.</div>
-                ${g.conns.map((c, i) => html`<div key=${c.id} style="display:flex;gap:8px;align-items:center;margin-top:6px">
+                ${orderedConns.slice(0, reorderLimit).map((c, i) => { const st = rowStatus(c, p);
+                  return html`<div key=${c.id} style="display:flex;gap:8px;align-items:center;margin-top:6px">
                   <span class="ui-mono">#${i + 1}</span><span class="pv2-grow">${c.name || c.id}</span>
+                  ${(st.k === 'auth' || st.k === 'credits') && html`<${Badge} tone="err">${st.label}<//>`}
                   <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' up'}
                     disabled=${i === 0 || b === 'reorder'} onClick=${() => moveConn(c, -1)}><${Icon} name="arrow_upward" /></button>
                   <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' down'}
-                    disabled=${i === g.conns.length - 1 || b === 'reorder'} onClick=${() => moveConn(c, 1)}><${Icon} name="arrow_downward" /></button>
-                </div>`)}
+                    disabled=${i === orderedConns.length - 1 || b === 'reorder'} onClick=${() => moveConn(c, 1)}><${Icon} name="arrow_downward" /></button>
+                </div>`; })}
+                ${orderedConns.length > reorderLimit && html`<div style="margin-top:8px">
+                  <${Button} variant="ghost" sm onClick=${() => setReorderLimit(reorderLimit + 50)}>
+                    Show more (${orderedConns.length - reorderLimit} left)<//></div>`}
               </div>`}
             </div>
             ${conns.length ? (aview === 'cards'
@@ -1559,14 +1586,20 @@
           contextWindow: num(meta0.contextWindow) || '',
           maxOutputTokens: num(meta0.maxOutputTokens) || '',
           reasoning: tri(meta0.supportsReasoning), inputTouched: false,
+          tools: tri(meta0.supportsTools != null ? meta0.supportsTools : meta0.supports_tools),
+          structured: tri(meta0.supportsStructuredOutput != null
+            ? meta0.supportsStructuredOutput : meta0.supports_structured_output),
           efforts: arr(meta0.reasoningEfforts).join(', '),
           input: arr(meta0.input).length ? arr(meta0.input) : ['text'],
+          output: arr(meta0.output), outputTouched: false,
         });
         const [busy2, setBusy2] = useState(false);
         const [f0] = useState(f);
         const set = (k, v) => setF((s) => ({ ...s, [k]: v }));
         const toggleInput = (m) => setF((s) => ({ ...s, inputTouched: true,
           input: s.input.includes(m) ? s.input.filter((x) => x !== m) : [...s.input, m] }));
+        const toggleOutput = (m) => setF((s) => ({ ...s, outputTouched: true,
+          output: s.output.includes(m) ? s.output.filter((x) => x !== m) : [...s.output, m] }));
         const save = async () => {
           const body = { provider: dr.provider, model: dr.model };
           if (f.contextWindow !== f0.contextWindow && f.contextWindow) body.contextWindow = num(f.contextWindow);
@@ -1577,6 +1610,10 @@
           if (f.inputTouched) { body.input = f.input;
             body.supportsVision = f.input.includes('image');
             body.supportsPdf = f.input.includes('pdf'); }
+          if (f.outputTouched) body.output = f.output;
+          if (f.tools !== f0.tools && f.tools) body.supportsTools = f.tools === 'yes';
+          if (f.structured !== f0.structured && f.structured)
+            body.supportsStructuredOutput = f.structured === 'yes';
           setBusy2(true);
           try {
             await api('/v1/model-capability-overrides', { method:'POST',
@@ -1602,9 +1639,9 @@
           ['vision','Vision chat',['text','image','pdf'],['text']],
           ['omni','Omni',['text','image','pdf','audio','video'],['text','audio']],
           ['image','Image gen',['text','image'],['image']],
-          ['embedding','Embedding',['text'],['embeddings']],
-          ['rerank','Rerank',['text'],['reranking']],
-          ['tts','Voice (TTS)',['text'],['voice']],
+          ['embedding','Embedding',['text'],['embedding']],
+          ['rerank','Rerank',['text'],['rerank']],
+          ['tts','Voice (TTS)',['text'],['audio']],
           ['stt','Transcription',['audio'],['text']],
           ['video','Video',['text','image'],['video']],
           ['music','Music',['text'],['music']],
@@ -1613,8 +1650,7 @@
         const [kind, setKind] = useState('');
         const applyKind = (k) => { setKind(k[0]);
           setF((s) => ({ ...s, input:k[2].filter((m) => ['text','image','pdf','audio','video'].includes(m)),
-            inputTouched:true })); };
-        const creates = (KINDS.find((k) => k[0] === kind) || [null,null,null,[]])[3];
+            inputTouched:true, output:k[3].slice(), outputTouched:true })); };
         return html`<${Drawer} open title=${'Edit details · ' + dr.model}
           onClose=${() => setDrawer(null)}
           footer=${html`<span class="pv2-bulk">
@@ -1637,23 +1673,22 @@
               <legend>Capabilities</legend>
               <div class="pv2-matrix" role="group" aria-label="Modality matrix">
                 <span class="h">Modality</span><span class="h">Understands</span><span class="h">Creates</span>
-                ${[['text','Text'],['image','Images'],['pdf','PDF'],['audio','Audio'],['video','Video'],
-                   ['voice','Voice'],['music','Music'],['embeddings','Embeddings'],
-                   ['reranking','Reranking'],['search','Search']].map(([m,label]) => html`
+                ${[['text','Text'],['image','Images'],['pdf','PDF'],['audio','Audio / voice'],['video','Video'],
+                   ['music','Music'],['embedding','Embeddings'],
+                   ['rerank','Reranking'],['search','Search']].map(([m,label]) => html`
                   <span key=${m + '-l'}>${label}</span>
                   ${['text','image','pdf','audio','video'].includes(m)
                     ? html`<label key=${m + '-in'}><input type="checkbox"
                         aria-label=${'Understands ' + label}
                         checked=${f.input.includes(m)} onChange=${() => toggleInput(m)} /></label>`
                     : html`<span key=${m + '-in'} class="ui-muted">—</span>`}
-                  <label key=${m + '-out'}><input type="checkbox" disabled
-                    aria-label=${'Creates ' + label + ' (pending backend)'}
-                    checked=${creates.includes(m)} /></label>`)}
+                  <label key=${m + '-out'}><input type="checkbox"
+                    aria-label=${'Creates ' + label}
+                    checked=${f.output.includes(m)} onChange=${() => toggleOutput(m)} /></label>`)}
               </div>
-              <span class="ui-small ui-muted">Understands is saved and drives directional tags
-                (image-in = vision, audio-in = transcription). Creates is pending backend
-                output-kind support — shown from the kind preset, disabled rather than
-                pretending to save. Flagged for eris.</span>
+              <span class="ui-small ui-muted">Both columns save as a manual override and drive
+                directional tags (image-in = vision, audio-in = transcription, audio-out = voice).
+                Untouched columns stay catalogue/inferred; unknown output is never guessed.</span>
             </fieldset>
             <div class="pv2-limits">
               <${Field} id="pv2-me-ctx" label="Context window (tokens)">
@@ -1676,9 +1711,19 @@
                   placeholder="low, medium, high" value=${f.efforts}
                   onInput=${(e) => set('efforts', e.currentTarget.value)} /><//>
             </div>
-            <div style="display:flex;gap:var(--sp-4);flex-wrap:wrap">
-              <label class="pv2-check"><input type="checkbox" disabled />Tool calling (pending backend)</label>
-              <label class="pv2-check"><input type="checkbox" disabled />Structured / JSON output (pending backend)</label>
+            <div class="pv2-limits">
+              <${Field} id="pv2-me-tools" label="Tool calling">
+                <select class="ui-select" id="pv2-me-tools" value=${f.tools}
+                  onChange=${(e) => set('tools', e.currentTarget.value)}>
+                  <option value="">Inferred / unknown</option>
+                  <option value="yes">Yes</option><option value="no">No</option>
+                </select><//>
+              <${Field} id="pv2-me-structured" label="Structured / JSON output">
+                <select class="ui-select" id="pv2-me-structured" value=${f.structured}
+                  onChange=${(e) => set('structured', e.currentTarget.value)}>
+                  <option value="">Inferred / unknown</option>
+                  <option value="yes">Yes</option><option value="no">No</option>
+                </select><//>
             </div>
           </div>
         <//>`;

@@ -349,12 +349,13 @@
     if (inHas('video') || has('video-understanding','video-to-text')) add('video-in');
     if (outHas('video') || has('text-to-video','video-generation')) add('video-out · generation');
     if (inHas('pdf') || m.supportsPdf || caps.supportsPdf) add('pdf-in');
-    if (has('embedding','embeddings','embed')) add('embedding');
-    if (has('rerank','reranker')) add('rerank');
-    if (has('music','music-generation')) add('music-out');
-    if (has('search','websearch','web-search')) add('search');
+    if (outHas('embedding','embeddings') || has('embedding','embeddings','embed')) add('embedding');
+    if (outHas('rerank','reranking') || has('rerank','reranker')) add('rerank');
+    if (outHas('music') || has('music','music-generation')) add('music-out');
+    if (outHas('search') || has('search','websearch','web-search')) add('search');
     if (m.supportsReasoning || m.reasoning || m.supportsThinking || caps.supportsReasoning || caps.supportsThinking) add('thinking');
-    if (m.supportsTools || m.tools || caps.supportsTools || caps.tools || has('tools','tool-use','function-calling')) add('tools');
+    if (m.supportsTools || m.supports_tools || m.tools || caps.supportsTools || caps.supports_tools || caps.tools || has('tools','tool-use','function-calling')) add('tools');
+    if (m.supportsStructuredOutput || m.supports_structured_output || caps.supportsStructuredOutput || caps.supports_structured_output) add('structured');
     if (has('chat','llm') || inHas('text') || outHas('text')) add('chat');
     if (has('code','coding')) add('code');
     const guess = (re, label) => { if (!seen.has(label) && re.test(id)) add(label, true); };
