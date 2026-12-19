@@ -902,6 +902,7 @@ pub async fn provider_connections_create(
     }
     if is_new {
         inherit_hidden_models(&state, &mut conn, requested_hidden);
+        inherit_sibling_endpoint(&state, &mut conn);
     } else if let Some(explicit) = requested_hidden {
         conn.hidden_models = explicit;
     }
@@ -1115,7 +1116,7 @@ pub async fn provider_connections_update(
 /// which is how the dashboard's "show all" clears the mask). `requested` is
 /// `None` when the field was absent, which is exactly the "new account, no
 /// opinion yet" case that should inherit.
-fn inherit_hidden_models(
+pub(crate) fn inherit_hidden_models(
     state: &Arc<AppState>,
     conn: &mut ProviderConnection,
     requested: Option<Vec<String>>,
@@ -1145,6 +1146,66 @@ fn inherit_hidden_models(
         "new account inherits the provider's hidden models"
     );
     conn.hidden_models = unique;
+}
+
+/// A brand-new account of a custom provider inherits the endpoint
+/// definition its siblings already carry.
+///
+/// Batch-add (and any add-account call that only names provider + key)
+/// sends no `custom_kind` / base URL: for a short-slug custom provider
+/// that left the new account with `customKind: null` and no endpoint —
+/// stored, enabled, and unroutable, with the key never reaching the
+/// upstream the operator configured. The endpoint is a property of the
+/// provider, not of one key, so missing fields copy from a sibling
+/// (the disabled keyless setup record first, matching where the
+/// dashboard seeds its form). Explicit fields always win, catalogue
+/// providers never inherit (a sibling's base-URL override is that
+/// account's choice, and copying it would send this key there), and
+/// updates never pass through here, so clearing a base URL on PATCH
+/// still clears it.
+pub(crate) fn inherit_sibling_endpoint(state: &Arc<AppState>, conn: &mut ProviderConnection) {
+    let blank = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or_default().is_empty();
+    if !blank(&conn.custom_kind)
+        && !blank(&conn.base_url)
+        && !blank(&conn.api_type)
+        && !blank(&conn.chat_path)
+    {
+        return;
+    }
+    let mut siblings: Vec<ProviderConnection> = state
+        .provider_connections
+        .all_unmasked()
+        .into_iter()
+        .filter(|other| other.provider == conn.provider && other.id != conn.id)
+        .collect();
+    let custom = conn.effective_custom_kind().is_some()
+        || siblings.iter().any(|s| s.effective_custom_kind().is_some());
+    if !custom || siblings.is_empty() {
+        return;
+    }
+    // Setup record (disabled, keyless, carrying the base URL) first.
+    siblings.sort_by_key(|s| {
+        !(!s.enabled
+            && s.api_key.as_deref().map(str::trim).unwrap_or_default().is_empty()
+            && !blank(&s.base_url))
+    });
+    let pick = |get: &dyn Fn(&ProviderConnection) -> Option<String>| {
+        siblings.iter().find_map(|s| get(s).filter(|v| !v.trim().is_empty()))
+    };
+    if blank(&conn.custom_kind) && crate::registry::legacy_custom_kind(&conn.provider).is_none() {
+        conn.custom_kind = pick(&|s| {
+            s.effective_custom_kind().map(|k| k.as_str().to_string())
+        });
+    }
+    if blank(&conn.base_url) {
+        conn.base_url = pick(&|s| s.base_url.clone());
+    }
+    if blank(&conn.api_type) {
+        conn.api_type = pick(&|s| s.api_type.clone());
+    }
+    if blank(&conn.chat_path) {
+        conn.chat_path = pick(&|s| s.chat_path.clone());
+    }
 }
 
 /// Register/refresh a connection in the live registry + credential overlay.

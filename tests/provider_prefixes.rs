@@ -255,3 +255,89 @@ async fn short_custom_provider_ids_and_legacy_migration_aliases() {
     assert_eq!(node["customKind"], "openai");
     assert!(node["capabilityTags"].is_array());
 }
+
+#[tokio::test]
+async fn batch_import_inherits_custom_endpoint_and_mints_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    state.config.api_key = Some("test-key".into());
+    let state = Arc::new(state);
+    let gw = spawn(state.clone()).await;
+    let client = reqwest::Client::new();
+    let mgmt = |req: reqwest::RequestBuilder| req.bearer_auth("test-key");
+
+    // The configured short-slug custom provider BatchAdd adds keys to.
+    let r = mgmt(client.post(format!("{gw}/v1/provider-connections")))
+        .json(&json!({
+            "id": "conn-ew", "provider": "ew", "custom_kind": "openai",
+            "name": "ew account", "api_key": "sk-first",
+            "base_url": "http://127.0.0.1:9/v1", "models": ["m1"],
+            "hidden_models": ["m-hidden"], "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "seed custom provider");
+
+    // Exactly the BatchAdd payload: provider + name + key, no id, no
+    // custom_kind, no base URL.
+    let r = mgmt(client.post(format!("{gw}/v1/provider-connections/import")))
+        .json(&json!({"connections": [
+            {"provider": "ew", "name": "acct 1", "api_key": "sk-batch-1"},
+            {"provider": "ew", "name": "acct 2", "api_key": "sk-batch-2"}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["imported"], 2, "{v}");
+    assert_eq!(v["errors"].as_array().unwrap().len(), 0, "{v}");
+
+    // Both keys survive as distinct accounts (no empty-id overwrite)
+    // carrying the sibling endpoint, so they can actually route.
+    let conns = state.provider_connections.all_unmasked();
+    let batch: Vec<_> = conns.iter().filter(|c| c.name.starts_with("acct ")).collect();
+    assert_eq!(batch.len(), 2, "both batch accounts stored");
+    assert_ne!(batch[0].id, batch[1].id);
+    for conn in &batch {
+        assert!(!conn.id.is_empty());
+        assert_eq!(conn.custom_kind.as_deref(), Some("openai"), "{}", conn.name);
+        assert_eq!(conn.base_url.as_deref(), Some("http://127.0.0.1:9/v1"));
+        assert_eq!(conn.hidden_models, ["m-hidden".to_string()]);
+    }
+
+    // The list echo agrees: no customKind: null on the batch accounts.
+    let v: Value = mgmt(client.get(format!("{gw}/v1/provider-connections")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rows = v["connections"].as_array().unwrap();
+    for name in ["acct 1", "acct 2"] {
+        let row = rows.iter().find(|r| r["name"] == name).unwrap();
+        assert_eq!(row["customKind"], "openai", "{name}");
+        assert_eq!(row["baseUrl"], "http://127.0.0.1:9/v1", "{name}");
+    }
+
+    // Explicit fields in an import entry still win over inheritance.
+    let r = mgmt(client.post(format!("{gw}/v1/provider-connections/import")))
+        .json(&json!({"connections": [{
+            "provider": "ew", "name": "acct explicit", "api_key": "sk-batch-3",
+            "customKind": "anthropic", "baseUrl": "http://127.0.0.1:10/v1"
+        }]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let explicit = state
+        .provider_connections
+        .all_unmasked()
+        .into_iter()
+        .find(|c| c.name == "acct explicit")
+        .unwrap();
+    assert_eq!(explicit.custom_kind.as_deref(), Some("anthropic"));
+    assert_eq!(explicit.base_url.as_deref(), Some("http://127.0.0.1:10/v1"));
+}

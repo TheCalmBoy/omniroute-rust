@@ -1712,6 +1712,35 @@ pub async fn provider_connections_import(
                 if conn.name.is_empty() {
                     conn.name = conn.provider.clone();
                 }
+                // Batch-add sends provider + name + key only, no id:
+                // mint one per entry, or every key upserts over the
+                // same empty id and only the last account survives
+                // while `imported` still counts them all.
+                if conn.id.is_empty() {
+                    conn.id = format!("conn-{}", crate::server::security::random_id(8));
+                }
+                let is_new = state.provider_connections.get(&conn.id).is_none();
+                if is_new {
+                    // A new account of a custom provider inherits the
+                    // sibling endpoint (custom_kind / base URL / ...)
+                    // and hidden-model mask, exactly like single
+                    // create; explicit fields in the entry win.
+                    let requested_hidden = item
+                        .get("hidden_models")
+                        .or_else(|| item.get("hiddenModels"))
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|m| m.as_str().map(str::to_string))
+                                .collect()
+                        });
+                    crate::server::admin::inherit_hidden_models(
+                        &state,
+                        &mut conn,
+                        requested_hidden,
+                    );
+                    crate::server::admin::inherit_sibling_endpoint(&state, &mut conn);
+                }
                 // Priority is local operator state stamped by reorder:
                 // keep this gateway's rank for a known id, never import one.
                 conn.priority = state
