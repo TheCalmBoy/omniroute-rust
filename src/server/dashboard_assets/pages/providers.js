@@ -225,7 +225,7 @@
       const [cat, setCat] = useState({ loading:true, error:null, providers:[], facets:null,
         total:0, hasMore:false, offset:0, moreBusy:false });
       const [catF, setCatF] = useState({ q:'', cats:[], caps:[], tags:[], key:'', card:'',
-        sort:'category', status:'active', hideConnected:false });
+        sort:'category', status:'active', hideConnected:true });
       const [onboard, setOnboard] = useState(null);
       const idx = new Map(data.catalog.map((p) => [p.id, p]));
       const meta = (id) => idx.get(id) || data.compat.find((n) => n.id === id)
@@ -382,7 +382,8 @@
       // mount, chips/search/sort refetch from offset 0, Show more appends.
       const catalogQuery = (f, offset) => { const qs = new URLSearchParams({
           includeModels:'false', limit:'24', offset:String(offset), sort:f.sort, status:f.status });
-        if (f.q.trim()) qs.set('search', f.q.trim());
+        const term = f.q.trim() || q.trim();
+        if (term) qs.set('search', term);
         if (f.cats.length) qs.set('category', f.cats.join(','));
         if (f.caps.length) qs.set('capability', f.caps.join(','));
         if (f.tags.length) qs.set('tag', f.tags.join(','));
@@ -404,7 +405,7 @@
           setCat((c) => ({ ...c, loading:false, moreBusy:false,
             error:(e && e.message) || String(e) })); } };
       useEffect(() => { const t = setTimeout(() => loadCatalog(catF, 0, false), 200);
-        return () => clearTimeout(t); }, [JSON.stringify(catF)]);
+        return () => clearTimeout(t); }, [JSON.stringify(catF), q]);
       const toggleIn = (list, v) => list.includes(v) ? list.filter((x) => x !== v) : list.concat(v);
       // One-click onboarding, directly: a keyless provider with a known base
       // URL adds in one click from the card, no dialog at all. Anything that
@@ -661,7 +662,7 @@
               () => setCatF({ ...catF, status: catF.status === 'active' ? 'all' : 'active' }))}
             ${fcount2 > 0 && html`<${Button} variant="ghost" sm
               onClick=${() => setCatF({ q:'', cats:[], caps:[], tags:[], key:'', card:'',
-                sort:'category', status:'active', hideConnected:false })}>
+                sort:'category', status:'active', hideConnected:true })}>
               Clear filters (${fcount2})<//>`}
           </div>
           <div class="pv2-chiprow" role="group" aria-label="Filter by free terms">
@@ -698,7 +699,7 @@
                 ? html`<${Empty} icon="search_off" text="No catalog provider matches these chips."
                     action=${html`<${Button} variant="ghost"
                       onClick=${() => setCatF({ q:'', cats:[], caps:[], tags:[], key:'', card:'',
-                        sort:'category', status:'active', hideConnected:false })}>Clear filters<//>`} />`
+                        sort:'category', status:'active', hideConnected:true })}>Clear filters<//>`} />`
                 : html`<div>
                     <div class="pv2-cat-grid">${cat.providers.map(card)}</div>
                     <div class="pv2-pager" style="border-top:0">
@@ -992,10 +993,11 @@
             ${lastErr && html`<div class="pv2-err" title=${lastErr}>${lastErr}</div>`}
             </div>
             <div class="pv2-foot pv2-prov-foot"><span class="ui-small ui-muted who" title=${names.join(', ')}>
-                ${p.freeTier ? 'free tier' : 'paid'}${names.length ? ' · ' + names.slice(0, 2).join(', ')
+                ${names.length ? names.slice(0, 2).join(', ')
                   + (names.length > 2 ? ' +' + (names.length - 2) : '') : ''}</span>
               <span style="display:flex;gap:8px;align-items:center;flex:0 0 auto">
                 ${tagsOf(p).length ? html`<span class="pv2-caps">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ')}</span>` : null}
+                ${(p.freeTier || modelList.some((m) => /(:free|-free)$/.test(m))) ? html`<${Badge} tone="ok">Free<//>` : null}
                 ${p.deprecated ? html`<${Badge} tone="warn">deprecated<//>` : null}
                 <${Button} variant="ghost" sm disabled=${busy === 'testall'}
                   onClick=${() => batchTest('provider', g.id)}>Test<//></span></div>
@@ -1044,7 +1046,7 @@
                 <span class="ui-small ui-muted">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ')}</span></div>
                 <${Icon} name="add" /></div>
               <p class="pv2-add-desc" title=${p.freeNote || ''}>${p.freeNote || 'No free-tier note in the catalogue for this provider.'}</p>
-              <div class="pv2-chips pv2-add-chips">${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
+              <div class="pv2-chips pv2-add-chips">${p.freeTier && html`<${Badge} tone="ok">Free<//>`}
                 ${p.deprecated && html`<${Badge} tone="warn">deprecated<//>`}
                 ${authLabel && html`<${Badge}>${authLabel}<//>`}
                 ${p.category && p.category !== 'apikey' && html`<${Badge}>${p.category}<//>`}</div>

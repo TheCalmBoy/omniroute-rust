@@ -2339,8 +2339,13 @@
           setWarnings(arr(r.warnings).map(String));
           if (r.sync) setSync(r.sync);
           const n = FT_SECTIONS.reduce((a, [k]) => a + N(obj(obj(r.diff).counts)[k]), 0);
-          setNotice(n ? `Checked — ${fmtExact(n)} change${n === 1 ? '' : 's'} waiting for your review below. Nothing applied yet.`
-            : 'Checked — the source matches your catalog. Nothing to apply.');
+          if (n && r.previewId) {
+            const a = obj(await ftCall('/v1/free-catalog/sync/apply', { previewId: r.previewId }));
+            if (a.sync) setSync(a.sync);
+            setApplied(true);
+            setNotice(`Catalog updated — ${fmtExact(n)} change${n === 1 ? '' : 's'} applied. New providers are listed below; local overrides still win.`);
+            load.reload();
+          } else setNotice('Checked — the source matches your catalog. Nothing to apply.');
         } catch (e) {
           setActionError(/409/.test((e && e.message) || '')
             ? 'Sync is off, so nothing was fetched. Turn it on first.'
@@ -2440,7 +2445,7 @@
         </div>
         ${arr(meta.warnings).map((w, i) => html`<div class="ui-error ft-warn" role="alert" key=${i}>${String(w)}</div>`)}` : null}
         <${Card} title="Catalog updates" labelledBy="ft-sync-h"
-          sub="Opt-in sync from a public free-provider list — you review every change before it applies"
+          sub="Sync pulls new free providers into this catalog automatically"
           chip=${html`<span class="lb3-chips">
             <${Badge} tone=${enabled ? 'ok' : ''}>${enabled ? 'sync on' : 'sync off'}<//>
             ${pending ? html`<${Badge} tone="warn">update waiting for review<//>` : null}
@@ -2450,10 +2455,10 @@
             <input type="checkbox" id="ft-enabled" checked=${enabled} disabled=${!!busy}
               onChange=${(e) => toggle(e.currentTarget.checked)} />
             <span>Check for catalog updates</span></label>`}>
-          <p class="ft-brief">Off by default. When on, the gateway <b>fetches</b> the free-provider list from
+          <p class="ft-brief">When on, the gateway <b>fetches</b> the free-provider list from
             ${' '}${srcUrl ? html`<a href=${srcUrl} target="_blank" rel="noopener noreferrer">${src.name || 'mnfst/awesome-free-llm-apis'}</a>`
               : (src.name || 'mnfst')} (${src.license || 'CC0-1.0'}) at most once a day and stages it for your review.
-            It <b>never applies on its own</b> — you see exactly what would change first, and your local
+            New providers appear in this catalog automatically; your local
             overrides always win over anything sync brings in.</p>
           <p class="ft-brief ui-muted">${s.privacy || 'GET-only; no prompts, credentials, config, or telemetry are sent'}
             — the source only sees your IP address.
@@ -2520,19 +2525,20 @@
 
     function FreeTiers() {
       const [q, setQ] = useState(''); const [cat, setCat] = useState('all');
-      const [conn, setConn] = useState('all');
       const [probeFor, setProbeFor] = useState(null);
       const [probeModel, setProbeModel] = useState('');
       const [probeBusy, setProbeBusy] = useState(false);
       const [probeResult, setProbeResult] = useState(null);
+      const [addFor, setAddFor] = useState(null);
+      const [addBusy, setAddBusy] = useState('');
+      const [addError, setAddError] = useState('');
       const tiersLoad = useLoad(async () => obj(await api('/v1/free-tiers')));
       const discLoad = useLoad(async () => obj(await apiDetailed('/v1/discovery/candidates')));
       const tiers = arr(tiersLoad.data && tiersLoad.data.tiers).map(obj);
       const summary = obj(tiersLoad.data && tiersLoad.data.summary);
       const byCat = obj(summary.byCategory);
       const cats = ['all', ...Object.keys(byCat).sort()];
-      const shown = tiers.filter((t) => (cat === 'all' || t.category === cat)
-        && (conn === 'all' || (conn === 'connected') === !!t.connected)
+      const shown = tiers.filter((t) => !t.connected && (cat === 'all' || t.category === cat)
         && (!q.trim() || ((t.name || '') + ' ' + (t.provider || '') + ' ' + arr(t.models).join(' '))
           .toLowerCase().includes(q.trim().toLowerCase())));
       const candidates = arr(discLoad.data && discLoad.data.candidates).map(obj);
@@ -2554,6 +2560,40 @@
         } catch (e) {}
         if (typeof setPage === 'function') setPage('providers');
       };
+      async function onboard(tier, body) {
+        const r = obj(await apiDetailed('/v1/free-catalog/providers/'
+          + encodeURIComponent(tier.provider) + '/onboarding/add', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body || {}) }));
+        toast((tier.name || tier.provider) + ' added to your providers');
+        setAddFor(null); tiersLoad.reload();
+        return r;
+      }
+      async function addClick(tier) {
+        if (addBusy) return;
+        setAddBusy(tier.provider); setAddError('');
+        try {
+          const d = obj(await apiDetailed('/v1/free-catalog/providers/' + encodeURIComponent(tier.provider)));
+          const p = obj(d.provider);
+          if (p.requiresExecutor) { setAddFor({ tier, p, executor: true }); return; }
+          if (p.authType === 'oauth' || p.authType === 'cookie') { openProviders(tier.provider); return; }
+          if (p.keyRequired === false && p.resolvedBaseUrl) { await onboard(tier, {}); return; }
+          setAddFor({ tier, p, base: p.resolvedBaseUrl || '' });
+        } catch (e) { toast(ftScrub(e), false); }
+        finally { setAddBusy(''); }
+      }
+      async function addSubmit() {
+        if (!addFor || addBusy) return;
+        const keyEl = document.getElementById('ft-add-key');
+        const baseEl = document.getElementById('ft-add-base');
+        const body = {};
+        if (keyEl && keyEl.value.trim()) body.apiKey = keyEl.value.trim();
+        if (baseEl && baseEl.value.trim()) body.baseUrl = baseEl.value.trim();
+        setAddBusy(addFor.tier.provider); setAddError('');
+        try { await onboard(addFor.tier, body); }
+        catch (e) { setAddError(ftScrub(e)); }
+        finally { if (keyEl) keyEl.value = ''; setAddBusy(''); }
+      }
       async function refreshDiscovery() {
         try {
           const j = obj(await apiDetailed('/v1/discovery/candidates?refresh=1'));
@@ -2609,8 +2649,8 @@
         }
       }
       const probeModels = probeFor ? arr(probeFor.models).map(String).filter(Boolean) : [];
-      return html`<${Shell} title="Free tiers"
-        sub="Providers with a free tier, from the gateway catalog — connected ones first"
+      return html`<${Shell} title="Free Tier Catalog"
+        sub="Free providers not in your catalog yet — Add onboards in one click"
         actions=${html`<${Button} variant="primary" icon="refresh" onClick=${() => { tiersLoad.reload(); discLoad.reload(); }}>Refresh<//>`}>
         <${Toolbar} label="Free tier controls" standalone wrap>
           <div class="lb3-search"><${Search} id="lb3-ft-q" label="Search free providers"
@@ -2620,11 +2660,8 @@
               onChange=${(e) => setCat(e.currentTarget.value)}>
               ${cats.map((c) => html`<option key=${c} value=${c}>${c} (${c === 'all' ? tiers.length : byCat[c]})</option>`)}
             </select><//>
-          <${Segmented} label="Connection" value=${conn} onChange=${setConn}
-            options=${[{ value: 'all', label: 'All' }, { value: 'connected', label: 'Connected' },
-              { value: 'not', label: 'Not connected' }]} />
           <${Spacer} />
-          <span class="ui-small ui-muted" role="status">${shown.length} of ${tiers.length} providers</span>
+          <span class="ui-small ui-muted" role="status">${shown.length} not yet added</span>
         <//>
         <${CatalogSync} />
         ${tiersLoad.error ? html`<${ErrorBox} message=${tiersLoad.error} onRetry=${tiersLoad.reload} />`
@@ -2632,7 +2669,7 @@
         : html`
           <div class="lb3-kpis">
             <${Kpi} icon="request_quote" label="Free-tier providers" value=${fmtExact(summary.freeProviders ?? tiers.length)}
-              sub=${fmtExact(summary.connected || 0) + ' connected'} />
+              sub=${fmtExact(summary.connected || 0) + ' already in your catalog (hidden)'} />
             <${Kpi} icon="link" label="Enabled accounts"
               value=${fmtExact(tiers.reduce((a, t) => a + N(t.enabledConnections), 0))}
               sub=${'of ' + fmtExact(tiers.reduce((a, t) => a + N(t.totalConnections), 0)) + ' total accounts'} />
@@ -2652,30 +2689,29 @@
                 <div class="lb3-cardtitle">
                   <span class="lb3-avatar" aria-hidden="true">${String(t.iconText || (t.name || t.provider || '?').slice(0, 1)).slice(0, 2)}</span>
                   <b>${t.name || t.provider}</b><${Spacer} />
-                  <${Badge} status=${t.connected ? 'ok' : ''} dot>${t.connected ? 'connected' : 'not connected'}<//>
+                  <${Badge} tone="ok">Free<//>
                 </div>
                 <p class="lb3-note">${t.freeNote || 'Free tier available — see the provider site for current quotas.'}</p>
                 <div class="lb3-chips">
                   <${Badge} tone="accent">${t.category || 'apikey'}<//>
                   ${arr(t.capabilityTags).map((k) => html`<${Badge} key=${k}>${k}<//>`)}
-                  <${Badge}>${fmtExact(t.enabledConnections)} of ${fmtExact(t.totalConnections)} accounts enabled<//>
                   <${Badge}>${models.length} models<//>
                 </div>
                 ${models.length ? html`<details><summary aria-label=${models.length + ' models for ' + (t.name || t.provider)}>
                     ${models.length} models</summary>
-                    <ul class="lb3-models">${models.slice(0, 20).map((m) => html`<li key=${m}>${m}</li>`)}
-                    ${models.length > 20 ? html`<li class="lb3-detail">+${models.length - 20} more</li>` : null}</ul>
+                    <ul class="lb3-models" style="max-height:180px;overflow-y:auto">${models.map((m) => html`<li key=${m}>${m}</li>`)}</ul>
                   </details>` : null}
                 <div class="lb3-actions">
                   ${extLink(t.website, 'Site')}
-                  <${Button} variant="ghost" sm onClick=${() => openProviders(t.provider)}>Open in Providers<//>
+                  <${Button} variant="primary" sm disabled=${!!addBusy}
+                    onClick=${() => addClick(t)}>${addBusy === t.provider ? 'Adding…' : 'Add'}<//>
                 </div>
               </div>
             </article>`;
           })}</div>`
           : html`<${Empty} icon="request_quote" title="No free-tier providers match"
               text="Clear the search or filters."
-              action=${html`<${Button} variant="ghost" onClick=${() => { setQ(''); setCat('all'); setConn('all'); }}>Clear filters<//>`} />`}`}
+              action=${html`<${Button} variant="ghost" onClick=${() => { setQ(''); setCat('all'); }}>Clear filters<//>`} />`}`}
         <${Card} title="Discovered candidates"
           sub="Free providers found in external catalogs — candidates only, never auto-enabled"
           actions=${html`<${Button} variant="ghost" icon="refresh" onClick=${refreshDiscovery}>Refresh catalogs<//>`}>
@@ -2717,8 +2753,7 @@
                 if (col.key === 'quota') return html`<span class="lb3-detail">${quotaText(c.quota)}</span>`;
                 if (col.key === 'models') return models.length
                   ? html`<details><summary aria-label=${models.length + ' models for ' + (c.name || c.id)}>${models.length} models</summary>
-                      <ul class="lb3-models">${models.slice(0, 12).map((m) => html`<li key=${m}>${m}</li>`)}
-                      ${models.length > 12 ? html`<li class="lb3-detail">+${models.length - 12} more</li>` : null}</ul></details>`
+                      <ul class="lb3-models" style="max-height:180px;overflow-y:auto">${models.map((m) => html`<li key=${m}>${m}</li>`)}</ul></details>`
                   : '—';
                 if (col.key === 'eligibility') return html`<div class="lb3-chips">
                   <${Badge} status=${c.auto_free_eligible ? 'ok' : ''}>${c.auto_free_eligible ? 'auto-free eligible' : 'not auto-free eligible'}<//>
@@ -2736,6 +2771,23 @@
                 return html`<${Button} variant="ghost" sm ariaLabel=${'Probe ' + (c.name || c.id)}
                   onClick=${() => { setProbeFor(c); setProbeModel(models[0] || ''); setProbeResult(null); }}>Probe<//>`;
               }} />`}
+        <//>
+        <${Drawer} open=${!!addFor} title=${addFor ? 'Add — ' + (addFor.tier.name || addFor.tier.provider) : 'Add'}
+          onClose=${() => setAddFor(null)}
+          footer=${addFor && !addFor.executor ? html`<div class="lb3-actions">
+            <${Button} variant="ghost" onClick=${() => setAddFor(null)}>Cancel<//>
+            <${Button} variant="primary" disabled=${!!addBusy} onClick=${addSubmit}>${addBusy ? 'Adding…' : 'Add provider'}<//>
+          </div>` : null}>
+          ${addFor ? html`<div class="lb3-form">
+            ${addFor.executor ? html`<p class="lb3-note">This provider has no OpenAI-compatible API root — it needs a dedicated executor and cannot be added yet.</p>`
+            : html`
+            <p class="lb3-note">One click adds the connection with catalog quota defaults and keeps only models that answer.</p>
+            ${addFor.p.keyRequired !== false ? html`<${Field} id="ft-add-key" label="API key">
+              <input class="ui-input" type="password" id="ft-add-key" autocomplete="off" /><//>` : null}
+            ${!addFor.p.resolvedBaseUrl ? html`<${Field} id="ft-add-base" label="Base URL">
+              <input class="ui-input" id="ft-add-base" autocomplete="off" placeholder="https://…/v1" /><//>` : null}
+            ${addError ? html`<div class="ui-error" role="alert">${addError}</div>` : null}`}
+          </div>` : null}
         <//>
         <${Drawer} open=${!!probeFor} title=${probeFor ? 'Probe — ' + (probeFor.name || probeFor.id) : 'Probe'}
           onClose=${() => { const i = document.getElementById('lb3-probe-key'); if (i) i.value = ''; setProbeFor(null); }}
