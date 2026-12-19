@@ -9,19 +9,32 @@ optimize until prove cannot optimize anymore."
 ## Harness
 
 `tools/load_perf.py` seeds a throwaway data dir above Pedro scale
-(250 accounts vs his 174, 10k models, 400k history rows vs his 283k),
-boots the real release binary, logs in, warms up, then hammers every
-dashboard surface concurrently (16 workers x 3 rounds x 14 endpoints
-= 672 requests) and fails on any p95 budget breach or error.
+(250 accounts vs his 174, 10k models, 35 combos, 400k history rows
+vs his 283k), boots the real release binary against a local mock
+upstream, logs in, warms up, then hammers every dashboard/home
+surface plus chat dispatch concurrently (16 workers x 3 rounds x
+23 tasks = 1104 requests) and fails on any p95 budget breach, any
+error, chat not reaching the mock, or peak RSS over 150MB
+(sampled from `/proc/<pid>/status` through the hammer phase;
+warm/peak/after recorded in the report's `_rss`).
+
+Chat tasks: direct, streaming, and via `combo-0`, each a 26-message
+body against the mock (zero artificial upstream latency, so the
+budget is gateway overhead: resolve, translate, compress, dispatch,
+history/quota writes). Rate pacing is raised in the gate env --
+pacing is policy, not performance -- and background auto-updates
+are off so the gate dials nothing but the mock.
 
 CI: `perf_gate` job in `.github/workflows/ci.yml` runs it on every
 push/PR and uploads `perf-report.json`. Budgets live in the harness;
 tighten as fixes land, never loosen to pass.
 
-Surfaces gated: healthz, dashboard shell, home stats, models,
-providers, provider-connections, provider-catalog, account-quotas,
-quotas, usage analytics (30d), stats/providers, logs, combos,
-settings.
+Surfaces gated: healthz, dashboard shell, home stats,
+provider-quotas, combo-health, cache/health, history (days=1,
+limit=500 -- the exact home sample), opencode-usage, opencode-free,
+models, providers, provider-connections, provider-catalog,
+account-quotas, quotas, usage analytics (30d), stats/providers,
+logs, combos, settings, chat completions x3.
 
 ## Findings / fixes
 
@@ -37,3 +50,12 @@ Measured numbers are recorded here after each gate run that changes
 budgets or fixes a surface. Local VM is 1.5 shared CPUs with several
 parallel cargo builds, so local absolutes are pessimistic; CI runner
 numbers are the gate of record.
+
+2026-12-19 budget tightening: worst p95 across the first four CI
+`perf-report` artifacts (incl. catchup/main b17fdec) was healthz 40,
+dashboard 41, stats 39, models 97, providers 46,
+provider-connections 73, provider-catalog 56, account-quotas 43,
+quotas 33, analytics 29, stats/providers 28, logs 26, combos 26,
+settings 25ms. Budgets cut from 200-1000ms to 100-300ms (~3-4x
+worst observed). New home/chat surfaces start at 100-250ms and get
+the same treatment from their first CI artifacts.

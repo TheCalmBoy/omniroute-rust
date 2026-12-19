@@ -42,10 +42,12 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --all-features
       # Pedro mandate 2026-12-19: every feature tested under heavy
-      # load before release. Seeds 250 accounts / 10k models / 400k
-      # history rows, hammers dashboard endpoints concurrently,
-      # fails on p95 budget breach. Budgets in tools/load_perf.py;
-      # tighten as fixes land, never loosen to pass.
+      # load before release, on barely any resources. Seeds 250
+      # accounts / 10k models / 35 combos / 400k history rows,
+      # hammers dashboard+home endpoints and chat dispatch (mock
+      # upstream) concurrently, fails on p95 or peak-RSS (150MB)
+      # budget breach. Budgets in tools/load_perf.py; tighten as
+      # fixes land, never loosen to pass.
       - name: Run heavy-load perf gate
         run: python3 tools/load_perf.py --json perf-report.json
       - name: Upload perf report
