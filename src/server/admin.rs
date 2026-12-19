@@ -2726,51 +2726,60 @@ pub async fn provider_connection_model_delete(
 
 /// `POST /v1/admin/service/restart` — restart the gateway process.
 ///
-/// Parity: the original sidebar's 重启服务 action. Under systemd
-/// (`Restart=on-failure`) a non-zero exit triggers an automatic restart, so we
-/// abort after the response is flushed.
+/// Parity: the original sidebar's 重启服务 action. The serve loop drains
+/// in-flight requests and flushes state exactly like SIGTERM, then
+/// re-execs this binary (same PID and arguments), so restart works the
+/// same standalone, under systemd, and under the Tauri shell — and picks
+/// up a package-upgraded binary. The previous implementation called
+/// `std::process::abort()` to trip systemd's `Restart=on-failure`, which
+/// dumped core (SIGABRT) on every dashboard Restart.
 pub async fn service_restart(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
-        return e.into();
-    }
-    state.audit("service.restart", "requested from dashboard", true);
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        eprintln!(
-            "[SERVICE] restart requested from the dashboard — exiting for systemd to restart"
-        );
-        std::process::abort();
-    });
-    (
-        axum::http::StatusCode::ACCEPTED,
-        axum::Json(json!({"ok": true, "action": "restart", "message": "restarting"})),
-    )
-        .into_response()
+    service_action(&state, &headers, crate::service_control::ServiceAction::Restart)
 }
 
 /// `POST /v1/admin/service/stop` — stop the gateway process.
 ///
-/// Parity: the original sidebar's 停止服务 action. A clean exit(0) makes
-/// systemd (`Restart=on-failure`) leave the unit stopped.
+/// Parity: the original sidebar's 停止服务 action. Same graceful drain
+/// and flush as SIGTERM, then a clean exit(0): systemd
+/// (`Restart=on-failure`) leaves the unit stopped, and the Tauri shell
+/// treats a clean exit as intentional rather than a crash to respawn.
 pub async fn service_stop(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
-    if let Err(e) = crate::server::auth::require_management(&state, &headers) {
+    service_action(&state, &headers, crate::service_control::ServiceAction::Stop)
+}
+
+fn service_action(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    action: crate::service_control::ServiceAction,
+) -> axum::response::Response {
+    if let Err(e) = crate::server::auth::require_management(state, headers) {
         return e.into();
     }
-    state.audit("service.stop", "requested from dashboard", true);
-    tokio::spawn(async {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        eprintln!("[SERVICE] stop requested from the dashboard — exiting");
-        std::process::exit(0);
-    });
+    let (name, message) = match action {
+        crate::service_control::ServiceAction::Restart => ("restart", "restarting"),
+        crate::service_control::ServiceAction::Stop => ("stop", "stopping"),
+    };
+    if !crate::service_control::request(action) {
+        return crate::errors::ApiError::new(
+            501,
+            "service actions are unavailable: no serve loop is registered",
+        )
+        .into();
+    }
+    state.audit(
+        &format!("service.{name}"),
+        "requested from dashboard",
+        true,
+    );
     (
         axum::http::StatusCode::ACCEPTED,
-        axum::Json(json!({"ok": true, "action": "stop", "message": "stopping"})),
+        axum::Json(json!({"ok": true, "action": name, "message": message})),
     )
         .into_response()
 }

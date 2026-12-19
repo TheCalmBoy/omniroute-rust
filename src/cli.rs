@@ -164,25 +164,48 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     let listener = listener.tap_io(|stream| {
         let _ = stream.set_nodelay(true);
     });
-    // SIGTERM/SIGINT: stop accepting, drain in-flight requests for up to
-    // the grace period, then force-close whatever is left (a long-lived
-    // SSE stream must not hang shutdown until the supervisor SIGKILLs us
-    // and the flush below never runs). A second signal forces immediate
+    // SIGTERM/SIGINT and dashboard Restart/Shutdown share one graceful
+    // path: stop accepting, drain in-flight requests for up to the grace
+    // period, then force-close whatever is left (a long-lived SSE stream
+    // must not hang shutdown until the supervisor SIGKILLs us and the
+    // flush below never runs). A second signal/action forces immediate
     // exit. Contract: catchup/TAURI-HEALTH-CONTRACT.md.
     let grace = shutdown_grace();
     let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
     let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
     let (force_tx, force_rx) = tokio::sync::oneshot::channel::<()>();
+    let requested_action = std::sync::Arc::new(std::sync::Mutex::new(
+        None::<crate::service_control::ServiceAction>,
+    ));
+    let coordinator_action = requested_action.clone();
+    let mut control_rx = crate::service_control::register();
     tokio::spawn(async move {
-        shutdown_signal().await;
-        tracing::info!(
-            "shutdown signal received; draining in-flight requests for up to {}s",
-            grace.as_secs()
-        );
+        let first = tokio::select! {
+            _ = shutdown_signal() => None,
+            action = control_rx.recv() => action,
+        };
+        if let Some(action) = first {
+            *coordinator_action
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(action);
+            tracing::info!(
+                ?action,
+                "service action requested from dashboard; draining in-flight requests for up to {}s",
+                grace.as_secs()
+            );
+        } else {
+            tracing::info!(
+                "shutdown signal received; draining in-flight requests for up to {}s",
+                grace.as_secs()
+            );
+        }
         let _ = graceful_tx.send(());
         let _ = drain_tx.send(());
-        shutdown_signal().await;
-        tracing::warn!("second shutdown signal; forcing exit now");
+        tokio::select! {
+            _ = shutdown_signal() => {},
+            _ = control_rx.recv() => {},
+        }
+        tracing::warn!("second shutdown signal/action; forcing exit now");
         let _ = force_tx.send(());
         // Hold the senders so a dropped channel can never look like a signal.
         std::future::pending::<()>().await;
@@ -205,15 +228,51 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
             );
         }
     }
-    // Flush the last few seconds of budget accounting before leaving; the
-    // background saver already wrote the rest.
+    // Flush everything the background savers may not have written yet:
+    // history/audit, aggregates, quota and selection usage, free-lane
+    // budget and session memo. This is the final state flush the drain
+    // grace exists to protect.
+    state.flush_persisted_state();
     let _ = crate::opencode_free_budget::save_disk(&state.config.data_dir);
     let _ = crate::opencode_free::save_sessions_disk(
         &state.config.data_dir,
         &state.config.opencode_free_session_memo_file,
     );
+    let action = *requested_action
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if action == Some(crate::service_control::ServiceAction::Restart) {
+        // Re-exec in place: same PID (supervisors see no crash, systemd
+        // sees no failure), same arguments and environment, and a binary
+        // upgraded on disk since boot is picked up. The pidfile stays —
+        // the new image rewrites it with the same pid.
+        tracing::info!("restarting gateway (re-exec)");
+        return restart_self();
+    }
     let _ = std::fs::remove_file(pid_file());
     Ok(())
+}
+
+/// Replace this process image with a fresh copy of the gateway binary,
+/// preserving the original command line. Only returns on failure; the
+/// error makes `main` exit non-zero so a supervisor can still restart us.
+fn restart_self() -> anyhow::Result<()> {
+    let exe = std::env::current_exe().context("locating gateway binary for restart")?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new(&exe).args(&args).exec();
+        Err(err).with_context(|| format!("re-exec {} for restart", exe.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::Command::new(&exe)
+            .args(&args)
+            .spawn()
+            .with_context(|| format!("respawn {} for restart", exe.display()))?;
+        Ok(())
+    }
 }
 
 async fn shutdown_signal() {
