@@ -131,6 +131,7 @@ jobs:
         env:
           PKGVER: ${{ steps.version.outputs.pkgver }}
         run: |
+          sudo chown -R "$(id -u)" dist
           mkdir -p dist/release-gui
           cp dist/arch-gui/*.pkg.tar.zst dist/release-gui/
           (cd dist/release-gui && sha256sum *.pkg.tar.zst > omniroute-rust-gui-${PKGVER}-x86_64.pkg.tar.zst.sha256)
