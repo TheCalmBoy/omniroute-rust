@@ -637,7 +637,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       ['usage-combos', 'combohealth', 'Usage · Combos', 'Combo health section', 'analytics'],
       ['usage-compression', 'compressionstats', 'Usage · Compression & cache', 'Savings section', 'analytics'],
       ['usage-utilization', 'utilization', 'Usage · Utilization', 'Rate-limit windows', 'analytics'],
-      ['combos-live', 'combostudio', 'Combos · Live cascade', 'Resolved chain', 'layers'],
+      ['combos-live', 'combostudio', 'Combos · Live routing', 'Resolved chain cascade', 'layers'],
       ['endpoints-connect', 'clicode', 'Endpoints · Connect a client', 'CLI Code catalog', 'terminal'],
       ['playground-translator', 'translator', 'Playground · Translator probe', 'Format conversion', 'translate'],
       ['batch-files', 'batchfiles', 'Batch · Upload files', 'Files API', 'folder'],
@@ -766,7 +766,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       row.setAttribute('role', 'option');
       row.setAttribute('aria-selected', i === 0 ? 'true' : 'false');
       row.innerHTML = `<span class="material-symbols-outlined" aria-hidden="true" style="color:${esc(itemAccent(e.id))}">${esc(e.icon)}</span>` +
-        `<span><b>${esc(e.label)}</b>${e.sub ? `<div class="shell-pal-sub">${esc(e.sub)}</div>` : ''}</span>` +
+        `<span><b>${esc(e.label)}</b></span>` +
         `<span class="shell-pal-sec">${esc(e.section)}</span>`;
       list.appendChild(row);
     });

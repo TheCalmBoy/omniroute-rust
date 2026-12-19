@@ -10,8 +10,7 @@
  *        &class&errors&stream&since_ms   { logs[], total, returned, offset,
  *        has_more, next_offset, facets{provider|combo|endpoint|status_class|
  *        stream:{values[{value,count}],distinct}}, scanned, ring_entries,
- *        ring_capacity, scan_truncated }  (#138; older gateways return only
- *        {logs[]} — labelled sample fallback)
+ *        ring_capacity, scan_truncated }
  *   GET /v1/usage/analytics?range=1|7|all
  *                                      { summary{…no totalCost}, dailyTrend[],
  *                                       byModel[]/byProvider[], byApiKey[]
@@ -252,8 +251,6 @@ html[data-theme="light"] .ua-section .s-err { color:var(--ui-err); }
 .ua-week .wv { display: block; color: var(--color-text-main); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ua-week .wn { display: block; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ua-week-note { margin-top: var(--sp-2); }
-.ua-tier-note { padding: var(--sp-3) var(--sp-4); font-size: var(--fs-2); color: var(--color-text-muted); line-height: 1.55; }
-.ua-tier-note b { color: var(--color-text-main); font-weight: 600; }
 .ua-last { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ua-last small { display: block; color: var(--color-text-muted); font-size: var(--fs-1); }
 @media (max-width: 560px) { .ua-week .wn { display: none; } }
@@ -349,7 +346,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
         await navigator.clipboard.writeText(text);
-        toast('copied to clipboard', true);
+        toast('copied', true);
         return;
       }
       throw new Error('no clipboard');
@@ -364,7 +361,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         ta.select();
         const ok = document.execCommand('copy');
         ta.remove();
-        toast(ok ? 'copied to clipboard' : 'copy failed', ok);
+        toast(ok ? 'copied' : 'copy failed', ok);
       } catch (e2) {
         toast('copy failed', false);
       }
@@ -376,11 +373,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
    * via dynamic import — no new page file, so no dashboard.rs embed trap.
    * Table-first: full-width table, filters in a popover, detail in the kit
    * drawer, OK/ERR counters inline. Search/filters/facets/pagination are
-   * server-side over the live ring merged with durable history.db
-   * (imported usage included): one page per fetch, facet
+   * server-side: one page per fetch, facet
    * counts and totals over the whole matched set. Column sort is within
    * the loaded page only (the endpoint is newest-first, no sort param).
-   * A gateway without the #138 fields degrades to a labelled sample page.
    * Export via GET /v1/logs/export with the same filters. */
 
   const UI_PREFS = (() => { try {
@@ -521,8 +516,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               ringCapacity: o.ring_capacity, scanTruncated: !!o.scan_truncated,
               durableTotal: o.durable_total ?? null, ringMatched: o.ring_matched ?? null });
           } else {
-            /* Older gateway: no totals/facets — one labelled sample page,
-               counts computed over just these rows. */
             setMeta({ server: false, total: logs.length, returned: logs.length,
               offset: 0, hasMore: false, nextOffset: null, facets: null,
               scanned: logs.length, ringEntries: null, ringCapacity: null,
@@ -580,8 +573,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         setPage: (n) => setPage(Math.max(0, Math.min(pages - 1, n))),
         from: total ? page * LOG_PAGE + 1 : 0,
         to: Math.min(total, page * LOG_PAGE + shown.length), total };
-      /* OK/ERR over the whole matched set from the status-class facet;
-         sample fallback counts just the loaded rows. */
+      /* OK/ERR over the whole matched set from the status-class facet. */
       const classFacet = server && meta.facets ? (meta.facets.status_class || {}) : null;
       const okN = classFacet
         ? (classFacet.values || []).filter((v) => N(String(v.value).charAt(0)) < 4)
@@ -822,7 +814,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                 onClick=${() => copyText(JSON.stringify(res, null, 2))} /></div>
             <pre tabindex="0" aria-label="Response JSON">${JSON.stringify(res, null, 2)}</pre>
           </div>
-          <div class="obs-note">Record halves only — bodies are never stored.</div>
           <div class="lg-drawer-actions">
             <${Button} icon="content_copy"
               onClick=${() => copyText(JSON.stringify({ request: req, response: res }, null, 2))}>
@@ -861,7 +852,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${kv('Tokens saved', N(r.tokens_saved) ? fmtExact(r.tokens_saved) : '—')}
             ${kv('Compressed', r.compressed ? `yes · ${fmtExact(r.tokens_saved)} tokens saved` : 'no')}
           </div>
-          <div class="obs-note" style="margin-top:var(--sp-3)">Message bodies are not stored in the log — this is everything recorded about the exchange.</div>
+          <div class="obs-note" style="margin-top:var(--sp-3)">Message bodies are not stored.</div>
           <div class="obs-sec-h">Timing <span class="obs-note">across ${fmtExact(stats.n)} requests on this page</span></div>
           <div class="obs-kv">
             ${kv('Total latency', nMs(lat))}
@@ -894,7 +885,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       return html`
         <div class="ui-page lg" id="lg-page">
           <${PageHeader} title="Logs"
-            sub="Every request in the gateway ring, newest first. Search, filters, facet counts and paging run on the gateway."
             actions=${html`
               <button type="button" class=${'ui-btn lg-live'} aria-pressed=${String(live)}
                 title="Auto-refresh the unfiltered first page every 3s; pauses while filters or paging are active"
@@ -940,11 +930,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                       <span class="lbl">Stream only</span>
                       ${streamCount != null ? html`<span class="n">${fmtExact(streamCount)}</span>` : null}
                     </label>
-                    <span class="obs-note">Model, API key and account filter via search or a request's detail — the gateway returns no facet counts for them.</span>
                     <div class="lg-filters-foot">
-                      <span class="obs-note">${server
-                        ? 'Counts cover every matching request in the ring, not just this page.'
-                        : 'Older gateway: counts cover this sample page only.'}</span>
                       <span class="ui-spacer"></span>
                       <${Button} variant="ghost" sm onClick=${clearAll}>Clear all</${Button}>
                       <${Button} variant="primary" sm onClick=${() => setFiltersOpen(false)}>Done</${Button}>
@@ -993,7 +979,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               </button>` : null}
             ${error && !meta
               ? html`<div class="lg-state"><${ErrorBox}
-                  message=${'Could not load requests from /v1/logs — ' + error}
+                  message=${'Could not load requests — ' + error}
                   onRetry=${load} /></div>`
               : loading && !meta
                 ? html`<div class="lg-state"><${Skeleton} rows=${8} label="Loading requests" /></div>`
@@ -1004,7 +990,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                         Clear filters</${Button}>`} /></div>`
                   : !shown.length
                     ? html`<div class="lg-state"><${Empty} icon="inbox"
-                        text="No requests recorded yet — send a request through the gateway, or import usage history."
+                        text="No requests recorded yet."
                         action=${html`<${Button} variant="ghost" icon="refresh"
                           onClick=${load}>Refresh</${Button}>`} /></div>`
                     : html`
@@ -1067,14 +1053,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                       </div>`}
             <div class="lg-foot">
               <span>${total ? fmtExact(paged.from) + '–' + fmtExact(paged.to) + ' of ' + fmtExact(total) + ' matching' : '0 matching'}</span>
-              ${server
-                ? html`<span>· live ring ${fmtExact(meta.ringEntries)}${meta.ringCapacity ? ' / ' + fmtExact(meta.ringCapacity) : ''}${meta.durableTotal != null ? ' · durable history ' + fmtExact(meta.durableTotal) + ' matching' : ''}</span>
-                    ${meta.scanTruncated
-                      ? html`<span>· scan capped — totals cover the newest ${fmtExact(meta.scanned)} of ${fmtExact(meta.ringEntries)} ring entries</span>` : null}
-                    <span>· filters and facets run on the gateway</span>`
-                : meta
-                  ? html`<span>· older gateway — sample page only; totals, facets and paging need the newer /v1/logs</span>`
-                  : null}
+              ${server && meta.scanTruncated
+                ? html`<span>· totals cover the newest ${fmtExact(meta.scanned)} of ${fmtExact(meta.ringEntries)}</span>` : null}
               ${(sort.key !== 'ts' || sort.dir !== 'desc')
                 ? html`<span>· sorted within this page</span>` : null}
               <span class="sp">${loadedAt ? 'updated ' + clockOf(loadedAt) : ''}</span>
@@ -1142,7 +1122,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                           ? [...x.cols, c] : x.cols.filter((v) => v !== c) }))} />
                       <span class="lbl ui-mono">${c}</span></label>`)}
                 </div>
-                <span class="obs-note">Same filters as the logs page (search, endpoint, account, API key and window included), run over durable history; columns are applied to the download.</span>
               </div>
             </div>
           </${Drawer}>
@@ -1206,14 +1185,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const span = A.windowStart && A.windowEnd
       ? ` · ${String(A.windowStart).slice(0, 16).replace('T', ' ')} → ${String(A.windowEnd).slice(0, 16).replace('T', ' ')} UTC`
       : '';
-    const source = (src.durable != null || src.ringOnly != null)
-      ? ` · ${nInt(src.durable)} durable + ${nInt(src.ringOnly)} ring-only entries` : '';
     if (range === 'all') {
-      return `all = everything still retained${src.retentionDays ? ` · ${nInt(src.retentionDays)}d retention` : ''}${source}`;
+      return `all retained${src.retentionDays ? ` · ${nInt(src.retentionDays)}d retention` : ''}`;
     }
-    const human = range === '1d' || range === '24h' ? 'last 24 hours (rolling)'
+    const human = range === '1d' || range === '24h' ? 'last 24 hours'
       : range === '7d' ? 'last 7 days' : 'range ' + range;
-    return human + span + source;
+    return human + span;
   }
   const rangeChip = () => {
     const A = U.data || {};
@@ -1382,7 +1359,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         <div class="ua-readout" id="ua-readout"></div>
       </div>
       <div class="ui-card-foot ua-foot">
-        <span id="ua-chart-note">${U.days.length} day${U.days.length === 1 ? '' : 's'} with traffic · daily buckets from <span class="ui-mono">/v1/usage/analytics</span></span>
+        <span id="ua-chart-note">${U.days.length} day${U.days.length === 1 ? '' : 's'} with traffic</span>
       </div>
     </div>`;
   }
@@ -1441,7 +1418,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const chip = document.getElementById('ua-range-chip');
     if (chip) chip.textContent = rangeChip();
     const note = document.getElementById('ua-chart-note');
-    if (note) note.innerHTML = `${U.days.length} day${U.days.length === 1 ? '' : 's'} with traffic · daily buckets from <span class="ui-mono">/v1/usage/analytics?range=${esc(String(U.range))}</span> · ${esc(windowLabel())}`;
+    if (note) note.textContent = `${U.days.length} day${U.days.length === 1 ? '' : 's'} with traffic · ${windowLabel()}`;
     wireChart();
   }
 
@@ -1537,7 +1514,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       <thead><tr>${sortTh('key', 'name', 'API key')}${sortTh('key', 'requests', 'Requests (lifetime)', 1)}${sortTh('key', 'cost', 'Cost (lifetime)', 1)}${sortTh('key', 'lastUsed', 'Last used')}</tr></thead>
       <tbody>${rows.map((r) => `<tr><td><b>${esc(r.name)}</b></td>
         <td class="num" title="${fmtTitle(r.requests)}">${fmtN(r.requests)}</td>
-        <td class="num">${r.cost > 0 ? '$' + r.cost.toFixed(2) : '<span class="ui-muted">not tracked</span>'}</td>
+        <td class="num">${r.cost > 0 ? '$' + r.cost.toFixed(2) : '—'}</td>
         <td>${r.lastUsed ? esc(String(r.lastUsed).slice(0, 10)) : '<span class="ui-muted">never</span>'}</td></tr>`).join('')}</tbody></table>`;
     return tblWrap(html, 'Usage by API key, scrollable');
   }
@@ -1575,41 +1552,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       tblWrap(html, 'Errors by type, scrollable'));
   }
 
-  /* byServiceTier is currently one hard-coded standard/0 row in the backend.
-     Show that honestly instead of inventing a tier split or savings figure;
-     if real tiers ever arrive, render them as a table. */
-  function serviceTierCard() {
-    const rows = ((U.data && U.data.byServiceTier) || []).filter((t) => t && typeof t === 'object');
-    const nameOf = (t) => String(t.label || t.serviceTier || 'unknown');
-    const anySavings = rows.some((t) => N(t.usageSavingsTokens) > 0);
-    const onlyStandard = rows.length <= 1 &&
-      rows.every((t) => String(t.serviceTier || t.label || 'standard').toLowerCase() === 'standard');
-    if (!rows.length || (onlyStandard && !anySavings)) {
-      const reqs = rows.length ? N(rows[0].requests) : 0;
-      return cardHtml('Service tier', windowLabel(),
-        `<div class="ua-tier-note"><b>Not tracked.</b> The gateway reports a single
-          “standard” bucket${reqs ? ` (${fmtN(reqs)} requests)` : ''} with no per-tier
-          breakdown, so there is no tier split to show.</div>`);
-    }
-    const total = Math.max(1, rows.reduce((a, t) => a + N(t.requests), 0));
-    const sorted = sortRows(rows.map((t) => ({
-      name: nameOf(t), requests: N(t.requests),
-      share: (N(t.requests) / total) * 100,
-      savedTokens: N(t.usageSavingsTokens),
-    })), 'tier');
-    const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by service tier</caption>
-      <thead><tr>${sortTh('tier', 'name', 'Tier')}${sortTh('tier', 'requests', 'Requests', 1)}<th class="num">Share</th>${anySavings ? sortTh('tier', 'savedTokens', 'Tokens saved', 1) : ''}</tr></thead>
-      <tbody>${sorted.map((r) => `<tr>
-        <td><b>${esc(r.name)}</b></td>
-        <td class="num" title="${fmtTitle(r.requests)}">${fmtN(r.requests)}</td>
-        <td class="num">${uiH() ? uiH().shareBar({ label: r.name + ' share', pct: r.share, inline: true }) : ''}<span class="ui-small ui-muted">${r.share.toFixed(1)}%</span></td>
-        ${anySavings ? `<td class="num">${r.savedTokens > 0 ? fmtN(r.savedTokens) : '—'}</td>` : ''}
-      </tr>`).join('')}</tbody></table>`;
-    return cardHtml('Service tier', windowLabel(),
-      tblWrap(html, 'Usage by service tier, scrollable'),
-      anySavings ? '' : 'Token savings are not tracked by the gateway.');
-  }
-
   function heatLevel(v, max) {
     if (!v || !max) return '';
     const f = v / max;
@@ -1623,7 +1565,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       : (U.data && U.data.dailyTrend || []).map((d) => ({ date: d.date, tokens: N(d.totalTokens) }));
     entries.sort((a, b) => a.date.localeCompare(b.date));
     const recent = entries.slice(-182);
-    if (!recent.length) return cardHtml('Activity', 'Tokens per day', `<div class="ua-pad"><div class="ui-empty"><span class="material-symbols-outlined">calendar_month</span><div>No daily activity yet.</div></div></div>`);
+    if (!recent.length) return cardHtml('Activity', '', `<div class="ua-pad"><div class="ui-empty"><span class="material-symbols-outlined">calendar_month</span><div>No daily activity yet.</div></div></div>`);
     // Pad to whole weeks (columns), Sunday-first rows.
     const first = new Date(recent[0].date + 'T00:00:00Z');
     const pad = Number.isFinite(first.getTime()) ? first.getUTCDay() : 0;
@@ -1700,21 +1642,21 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           <span class="wv">${w.count ? fmtN(w.avgTokens) + ' avg' : '—'}</span>
           <span class="wn">${w.count ? fmtN(w.count) + ' req' : 'no requests'}</span>
         </div>`).join('')}</div>
-      <div class="ui-small ui-muted ua-week-note">Weekday pattern (this window): ${fmtN(wTotalTokens)} tokens over ${fmtN(wTotalCount)} requests${wTotalCount ? ` · ${fmtN(Math.round(wTotalTokens / wTotalCount))} avg tokens/request` : ''}. Cell shading is total tokens; “avg” is tokens per request that weekday.</div>` : ''}
+      <div class="ui-small ui-muted ua-week-note">${fmtN(wTotalTokens)} tokens over ${fmtN(wTotalCount)} requests${wTotalCount ? ` · ${fmtN(Math.round(wTotalTokens / wTotalCount))} avg tokens/request` : ''}</div>` : ''}
     </div>`;
-    return cardHtml('Activity', 'Tokens per day · copper scale', body);
+    return cardHtml('Activity', '', body);
   }
 
   function shareCard() {
     const rows = providerRows().slice().sort((a, b) => N(b.totalTokens) - N(a.totalTokens)).slice(0, 7);
-    if (!rows.length) return cardHtml('Share by provider', 'Token share', `<div class="ua-pad"><div class="ui-empty"><div>No provider traffic yet.</div></div></div>`);
+    if (!rows.length) return cardHtml('Share by provider', '', `<div class="ua-pad"><div class="ui-empty"><div>No provider traffic yet.</div></div></div>`);
     const total = Math.max(1, rows.reduce((s, r) => s + N(r.totalTokens), 0));
     const body = `<div class="ua-pad ua-share-list">${rows.map((r) => {
       const pct = (N(r.totalTokens) / total) * 100;
       return uiH() ? uiH().shareBar({ label: r.provider, value: fmtN(r.totalTokens) + ' · ' + pct.toFixed(1) + '%', pct })
         : `<div>${esc(r.provider)} ${pct.toFixed(1)}%</div>`;
     }).join('')}</div>`;
-    return cardHtml('Share by provider', 'Token share, top providers', body);
+    return cardHtml('Share by provider', '', body);
   }
 
   function statSection(title, items) {
@@ -1745,15 +1687,15 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
     if (U.loading && !U.data) {
       host.innerHTML = usageSkeleton();
-      if (sub) sub.textContent = 'reading the analytics aggregate…';
+      if (sub) sub.textContent = 'Loading…';
       return;
     }
     if (U.error) {
       host.innerHTML = `<div class="ui-card"><div class="ui-card-body">
-        <div class="ui-error" role="alert">Could not load analytics from /v1/usage/analytics — ${esc(U.error)}
+        <div class="ui-error" role="alert">Could not load analytics — ${esc(U.error)}
         <button type="button" class="ui-btn" data-act="reload"><span class="material-symbols-outlined">refresh</span>Retry</button></div>
       </div></div>`;
-      if (sub) sub.textContent = 'analytics unavailable';
+      if (sub) sub.textContent = 'Unavailable';
       return;
     }
 
@@ -1778,7 +1720,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     if (!reqs && !U.days.length) {
       host.innerHTML = `<div class="ui-card"><div class="ui-card-body">${
         window.uiPrimitives
-          ? window.uiPrimitives.stateEmpty('monitoring', 'No usage recorded yet — send a request through the gateway, then refresh.',
+          ? window.uiPrimitives.stateEmpty('monitoring', 'No usage recorded yet.',
               uiH() ? uiH().btn('Refresh', { icon: 'refresh', attrs: ' data-act="reload"' }) : '')
           : '<div class="ui-empty"><div>No usage recorded yet.</div></div>'
       }</div></div>`;
@@ -1796,10 +1738,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const modelSrc = A.byModel || [];
     const topModel = modelSrc.slice().sort((a, b) => N(b.requests) - N(a.requests))[0];
     const topProv = provRows.slice().sort((a, b) => N(b.requests) - N(a.requests))[0];
-    const totalProvReq = Math.max(1, provRows.reduce((a, r) => a + N(r.requests), 0));
-    let entropy = 0;
-    for (const r of provRows) { const p = N(r.requests) / totalProvReq; if (p > 0) entropy -= p * Math.log(p); }
-    const diversity = provRows.length > 1 ? (entropy / Math.log(provRows.length)) * 100 : (provRows.length ? 100 : 0);
     const fallback = s.fallbackCount != null ? N(s.fallbackCount) : breakdownErrs;
     const fallbackRate = reqs ? (fallback / reqs) * 100 : 0;
     const busiest = U.days.slice().sort((a, b) => N(b.totalTokens) - N(a.totalTokens))[0];
@@ -1825,7 +1763,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         { icon: 'star', label: 'Top model', value: topModel ? topModel.model : '—', title: topModel ? fmtTitle(topModel.requests) + ' requests' : '' },
         { icon: 'dns', label: 'Top provider', value: topProv ? topProv.provider : '—', title: topProv ? fmtTitle(topProv.requests) + ' requests' : '' },
         { icon: 'calendar_month', label: 'Busiest day', value: busiest ? busiest.date : '—', title: busiest ? fmtTitle(busiest.totalTokens) + ' tokens' : '' },
-        { icon: 'groups', label: 'Provider diversity', value: diversity.toFixed(0) + '%' },
         { icon: 'alt_route', label: 'Fallback rate', value: fallbackRate.toFixed(1) + '%', title: fmtTitle(fallback) + ' fallback/error requests' },
       ])}
     </div></div>`;
@@ -1836,11 +1773,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
     host.innerHTML = `
       <div class="ua-kpis">
-        ${kpiCard('Total tokens', fmtN(toks), fmtN(reqs) + ' requests', spark('totalTokens'), { icon: 'token', title: fmtTitle(toks) + ' tokens' })}
+        ${kpiCard('Total tokens', fmtN(toks), '', spark('totalTokens'), { icon: 'token', title: fmtTitle(toks) + ' tokens' })}
         ${kpiCard('Input', fmtN(prompt), toks ? (prompt / toks * 100).toFixed(0) + '% of total' : '—', spark('promptTokens'), { icon: 'input', title: fmtTitle(prompt) })}
-        ${kpiCard('Output', fmtN(completion), io ? 'I/O ' + io.toFixed(1) + '×' : '—', spark('completionTokens'), { icon: 'output', title: fmtTitle(completion) })}
+        ${kpiCard('Output', fmtN(completion), '', spark('completionTokens'), { icon: 'output', title: fmtTitle(completion) })}
         ${kpiCard('Requests', fmtN(reqs), rangeChip(), spark('requests'), { icon: 'receipt_long', title: fmtTitle(reqs) + ' requests · ' + winLabel })}
-        ${kpiCard('Avg latency', s.avgLatencyMs != null && reqs ? nMs(s.avgLatencyMs) : '—', 'mean over window', null, { icon: 'timer', title: 'mean latency over this window' })}
+        ${kpiCard('Avg latency', s.avgLatencyMs != null && reqs ? nMs(s.avgLatencyMs) : '—', '', null, { icon: 'timer', title: 'mean latency over this window' })}
         ${kpiCard('Error rate', reqs ? errRate.toFixed(1) + '%' : '—',
           fmtN(errs) + ' errors' + (s.successRatePct != null && N(s.totalRequests)
             ? ' · ' + N(s.successRatePct).toFixed(1) + '% success' : ''),
@@ -1851,14 +1788,13 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       ${cardHtml('At a glance', winLabel, statsBody)}
       <div class="ua-two">${heatmapCard()}${shareCard()}</div>
       <div id="ua-chart-card">${chartCard()}${srTable}</div>
-      <div class="ua-two">${errorCard()}${serviceTierCard()}</div>
-      ${cardHtml('By provider', winLabel, providerTable(),
-          U.provs && N(U.provs.sampled) ? `${nInt(U.provs.sampled)} entries in window · circuit state is live` : '')}
+      ${errorCard()}
+      ${cardHtml('By provider', winLabel, providerTable())}
       ${cardHtml('By model', winLabel, modelTable())}
-      ${cardHtml('By API key', 'Lifetime totals' + (A.byApiKeyScope ? ` (byApiKeyScope: ${A.byApiKeyScope})` : '') + '; not range-scoped', keyTable())}
+      ${cardHtml('By API key', 'Lifetime totals', keyTable())}
       <div class="ui-card"><div class="ui-card-foot ua-foot">
-        <span>Gateway since boot: ${U.stats ? nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · ' + nInt(U.stats.providers_with_keys) + ' providers · ' + nInt(U.stats.models) + ' models' : 'runtime stats unavailable'}</span>
-        <span class="ui-muted">${esc(winLabel)} · peak ${fmtN(peak.requests)} requests on ${esc(peak.date)}</span>
+        <span>Since boot: ${U.stats ? nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · ' + nInt(U.stats.providers_with_keys) + ' providers · ' + nInt(U.stats.models) + ' models' : 'unavailable'}</span>
+        <span class="ui-muted">peak ${fmtN(peak.requests)} requests on ${esc(peak.date)}</span>
       </div></div>`;
     paintChart();
   }
@@ -2050,11 +1986,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         <div class="ui-phead obs-phead">
           <div class="ui-phead-main">
             <h2>Usage analytics</h2>
-            <div class="ui-phead-sub" id="ua-sub">reading the analytics aggregate…</div>
+            <div class="ui-phead-sub" id="ua-sub">Loading…</div>
           </div>
           <div class="ui-phead-actions" id="ua-actions">
             ${seg('fmt', [['compact', 'Compact', U.fmt === 'compact'], ['exact', 'Exact', U.fmt === 'exact']], 'Number format')}
-            ${seg('range', [['1', '1D', String(U.range) === '1'], ['7', '7D', String(U.range) === '7'], ['all', 'All', U.range === 'all']], 'Window: 1D is a rolling 24 hours, 7D is 7 days, All is everything still retained — applied by the gateway')}
+            ${seg('range', [['1', '1D', String(U.range) === '1'], ['7', '7D', String(U.range) === '7'], ['all', 'All', U.range === 'all']], 'Time window')}
             ${window.ui ? window.ui.btn('Refresh', { kind: 'primary', icon: 'refresh', attrs: ' data-act="reload"' })
               : '<button type="button" class="ui-btn primary" data-act="reload"><span class="material-symbols-outlined">refresh</span>Refresh</button>'}
           </div>
