@@ -271,10 +271,48 @@ fn usage_rows(
             } => (format!("exhausted:{limit}"), retry_after_ms),
             Verdict::Busy { retry_after_ms } => ("busy".to_string(), retry_after_ms),
         };
+        // Windows with real numbers for the quota page: one entry per
+        // configured budget, deduped by construction (each limit once).
+        let limits_doc = tracker.limits();
+        let windows: Vec<Value> = match limits_doc.resolve(provider, connection_id) {
+            Some(set) => {
+                let fields: [(&'static str, &str, &str, Option<u64>); 12] = [
+                    ("rps", "per second", "requests", set.rps),
+                    ("tps", "per second", set.unit.as_str(), set.tps),
+                    ("rpm", "per minute", "requests", set.rpm),
+                    ("tpm", "per minute", set.unit.as_str(), set.tpm),
+                    ("rph", "per hour", "requests", set.rph),
+                    ("tph", "per hour", set.unit.as_str(), set.tph),
+                    ("rpd", "daily", "requests", set.rpd),
+                    ("tpd", "daily", set.unit.as_str(), set.tpd),
+                    ("rpw", "weekly", "requests", set.rpw),
+                    ("tpw", "weekly", set.unit.as_str(), set.tpw),
+                    ("rp_month", "monthly", "requests", set.rp_month),
+                    ("tp_month", "monthly", set.unit.as_str(), set.tp_month),
+                ];
+                fields.into_iter().filter_map(|(name, kind, unit, limit)| {
+                    let limit = limit.filter(|l| *l > 0)?;
+                    let raw_used = tracker.used(provider, connection_id, name, now).unwrap_or(0);
+                    // Converted units count milli-units internally.
+                    let (used_v, limit_v) = if name.starts_with('t') && set.unit.milli_scaled() {
+                        (raw_used as f64 / 1000.0, limit as f64)
+                    } else { (raw_used as f64, limit as f64) };
+                    let remaining = (limit_v - used_v).max(0.0);
+                    Some(json!({
+                        "name": name, "kind": kind, "unit": unit,
+                        "used": used_v, "limit": limit_v, "remaining": remaining,
+                        "remainingPercent": if limit_v > 0.0 { (remaining / limit_v * 100.0).clamp(0.0, 100.0) } else { 100.0 },
+                        "source": "local",
+                    }))
+                }).collect()
+            }
+            None => Vec::new(),
+        };
         rows.push(json!({
             "provider": provider,
             "connection_id": connection_id,
             "name": name,
+            "windows": windows,
             "requests": {
                 "s": used("rps"), "m": used("rpm"), "h": used("rph"),
                 "d": used("rpd"), "w": used("rpw"), "month": used("rp_month"),
@@ -1488,6 +1526,9 @@ mod tests {
         assert_eq!(rows[0]["requests"]["h"], 0, "rph is not configured");
         assert_eq!(rows[0]["tokens"]["m"], 0);
         assert_eq!(rows[0]["verdict"], "exhausted:rpm");
+        assert_eq!(rows[0]["windows"][0]["name"], "rpm");
+        assert_eq!(rows[0]["windows"][0]["used"], 1.0);
+        assert_eq!(rows[0]["windows"][0]["remaining"], 0.0);
         assert!(rows[0]["retry_after_ms"].as_u64().unwrap() > 0);
     }
 
