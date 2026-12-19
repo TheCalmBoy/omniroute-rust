@@ -3252,31 +3252,40 @@ PAGES.compressionstats = {
     const aw = (k, fb) => T('analytics.' + k) || fb;
     return `
     <h2>${esc(T('sidebar.analyticsCompression') || aw('compressionAnalyticsTitle', 'Compression'))}</h2>
-    <p class="muted small">${esc(aw('compressionSubtitle', 'Tokens saved by the compression engines over the request ring'))}</p>
+    <p class="muted small">${esc(aw('compressionSubtitle', 'Tokens saved by compression over all retained request history, imported rows included'))}</p>
     <div class="cards" id="cs-cards"></div>
     <table><thead><tr><th>${esc(aw('compressionEngineCol', 'model'))}</th><th>${esc(aw('compressionAnalyticsTotalRequests', 'requests'))}</th><th>${esc(aw('compressionSaved', 'saved'))}</th></tr></thead><tbody id="cs-rows"></tbody></table>`;
   },
   after: async () => {
     const aw = (k, fb) => T('analytics.' + k) || fb;
-    const logs = (await readLogs({ limit: 500 })).logs;
-    const compressed = logs.filter((l) => l.compressed);
-    const saved = logs.reduce((a, l) => a + (l.tokens_saved || 0), 0);
-    const cfg = obj(await api('/v1/compression').catch(() => null));
-    $('cs-cards').innerHTML = [
-      [compressed.length, aw('compressionRequestsWith', 'requests with compression')],
-      [logs.length, aw('compressionSampled', 'requests sampled')],
+    const cards = $('cs-cards'); const rows = $('cs-rows');
+    if (!cards || !rows) return;
+    // Durable-history aggregate: the old readLogs sample covered only
+    // the last day / in-memory ring, so imported history read as zero.
+    const [health, cfg] = await Promise.all([
+      api('/v1/cache/health').catch(() => null),
+      api('/v1/compression').catch(() => null),
+    ]);
+    if (!cards.isConnected || !rows.isConnected) return; // tab switched mid-load
+    const comp = obj(obj(health).compression);
+    const n = (v) => (Number.isFinite(+v) ? +v : 0);
+    const compressed = n(comp.requestsCompressed);
+    const total = n(comp.totalRequests);
+    const saved = n(comp.tokensSaved);
+    cards.innerHTML = [
+      [compactNum(compressed), aw('compressionRequestsWith', 'requests with compression')],
+      [compactNum(total), aw('compressionSampled', 'requests in history')],
       [compactNum(saved), aw('compressionSaved', 'tokens saved')],
-      [compressed.length ? compactNum(Math.round(saved / compressed.length)) : '—', aw('compressionAvgSaved', 'avg saved / request')],
-      [logs.length ? Math.round((compressed.length / logs.length) * 100) + '%' : '—', aw('compressionShare', 'requests compressed')],
-      [cfg.default_mode || '—', aw('compressionCurrentEngine', 'current default engine')],
+      [compressed ? compactNum(Math.round(saved / compressed)) : '—', aw('compressionAvgSaved', 'avg saved / request')],
+      [total ? Math.round((compressed / total) * 100) + '%' : '—', aw('compressionShare', 'requests compressed')],
+      [obj(cfg).default_mode || '—', aw('compressionCurrentEngine', 'current default engine')],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
-    const byModel = {};
-    compressed.forEach((l) => { const m = l.routed_model || l.model || '(unknown)';
-      byModel[m] = byModel[m] || { n: 0, saved: 0 }; byModel[m].n += 1; byModel[m].saved += l.tokens_saved || 0; });
-    $('cs-rows').innerHTML = compressed.length
-      ? Object.entries(byModel).sort((a, b) => b[1].saved - a[1].saved)
-          .map(([m, v]) => `<tr><td>${esc(m)}</td><td title="${v.n}">${compactNum(v.n)}</td><td title="${v.saved}">${compactNum(v.saved)}</td></tr>`).join('')
-      : `<tr><td colspan="3" class="muted small">${esc(aw('compressionNoCompressed', 'no compressed requests yet'))}</td></tr>`;
+    const byModel = arr(comp.byModel).map(obj);
+    rows.innerHTML = byModel.length
+      ? byModel.map((m) => `<tr><td>${esc(m.model)}</td><td title="${n(m.requests)}">${compactNum(m.requests)}</td><td title="${n(m.tokensSaved)}">${compactNum(m.tokensSaved)}</td></tr>`).join('')
+      : `<tr><td colspan="3" class="muted small">${esc(total
+          ? aw('compressionNoCompressed', 'no compressed requests in retained history')
+          : aw('compressionNoHistory', 'no request history yet — stats appear after traffic or a backup import'))}</td></tr>`;
   },
 };
 
@@ -3293,9 +3302,12 @@ PAGES.providerstats = {
     <p class="muted small" id="ps-note"></p>`;
   },
   after: async () => {
+    const rowsEl = $('ps-rows');
+    if (!rowsEl) return;
     const v = obj(await api('/v1/stats/providers').catch(() => null));
+    if (!rowsEl.isConnected) return; // tab switched mid-load; host was replaced
     const providers = arr(v.providers).map(obj);
-    $('ps-rows').innerHTML = providers.length
+    rowsEl.innerHTML = providers.length
       ? providers.map((p) => `<tr>
           <td>${esc(p.provider)}${p.has_key ? '' : ` <span class="badge">${esc(T('common.noKey', 'no key'))}</span>`}</td>
           <td class="muted small">${esc(p.format)}</td><td title="${p.requests}">${compactNum(p.requests)}</td>
@@ -3770,26 +3782,34 @@ PAGES.cachehealth = {
     const cw2 = (k, fb) => T('cache.' + k) || fb;
     return `
     <h2>${esc(T('sidebar.cache') || 'Cache health')}</h2>
-    <p class="muted small">${esc(cw2('description', 'Semantic cache and dedup/compression effectiveness'))}</p>
+    <p class="muted small">${esc(cw2('description', 'Provider prompt-cache reuse and compression savings over retained request history, imported rows included'))}</p>
     <div class="cards" id="ch2-cards"></div>
     <div id="ch2-note" class="na-note" style="margin-top:12px"></div>`;
   },
   after: async () => {
-    let v = await api('/v1/cache/health').catch(() => null);
-    if (!v) { $('ch2-cards').innerHTML = `<div class="na-note">${esc(T('common.unavailable') || 'unavailable')}</div>`; return; }
-    v = obj(v);
-    const hits = v.semanticCache?.hits ?? 0, misses = v.semanticCache?.misses ?? 0;
-    $('ch2-cards').innerHTML = [
-      [compactNum(hits), T('cache.cacheHits') || 'cache hits'],
-      [compactNum(misses), T('cache.misses') || 'cache misses'],
-      [(hits + misses) ? Math.round((hits / (hits + misses)) * 100) + '%' : '—', T('cache.hitRate') || 'hit rate'],
+    const cards = $('ch2-cards'); const note = $('ch2-note');
+    if (!cards || !note) return;
+    const v = obj(await api('/v1/cache/health').catch(() => null));
+    if (!cards.isConnected || !note.isConnected) return; // tab switched mid-load
+    if (!v.promptCache && !v.compression) {
+      cards.innerHTML = `<div class="na-note">${esc(T('common.unavailable') || 'unavailable')}</div>`;
+      return;
+    }
+    const pc = obj(v.promptCache);
+    const readReq = Number(pc.readRequests) || 0;
+    const total = Number(obj(v.compression).totalRequests) || 0;
+    cards.innerHTML = [
+      [compactNum(readReq), T('cache.cacheHits') || 'requests with cache reads'],
+      [compactNum(pc.readTokens), 'cache-read tokens'],
+      [pc.promptTokens ? (Number(pc.reuseRatioPct) || 0) + '%' : '—', T('cache.hitRate') || 'cache reuse of prompt tokens'],
+      [compactNum(pc.writeTokens), 'cache-write tokens'],
       [compactNum(v.dedup?.requestsCompressed ?? 0), T('cache.requestsCompressed') || 'requests compressed'],
-      [compactNum(v.dedup?.tokensSaved ?? 0), T('cache.tokensSaved') || 'tokens saved by dedup'],
-      [v.semanticCache?.enabled ? compactNum(v.semanticCache?.entries ?? 0) : 'off', T('cache.entries') || 'semantic cache entries'],
+      [compactNum(v.dedup?.tokensSaved ?? 0), T('cache.tokensSaved') || 'tokens saved by compression'],
+      ['off', T('cache.entries') || 'semantic cache entries'],
     ].map(([n, l]) => `<div class="card"><div class="n">${esc(String(n))}</div><div class="l">${esc(l)}</div></div>`).join('');
-    $('ch2-note').textContent = (v.semanticCache?.reason || '')
-      + (v.dedup ? ` · ${v.dedup.savedRatioPct ?? 0}% of sampled prompt tokens saved` : '')
-      + (v.sampled != null ? ` · ${compactNum(v.sampled)} requests sampled` : '');
+    note.textContent = total
+      ? `Semantic cache is not part of the Rust build — the numbers above are provider prompt-cache and compression totals over ${compactNum(total)} retained requests.`
+      : 'No request history yet — prompt-cache and compression stats appear after traffic or a backup import. Semantic cache is not part of the Rust build.';
   },
 };
 
