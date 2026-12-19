@@ -386,14 +386,26 @@ async fn restore_refuses_redacted_unless_allowed() {
     assert_eq!(s, 400, "redacted restore must be refused: {b}");
     assert!(b.contains("redacted"), "refusal should say why: {b}");
 
-    let (s, _, b) = gw
-        .call(
-            reqwest::Method::POST,
-            "/v1/backup/restore?allow_redacted=1",
-            Some(&token),
-            Some(payload),
-        )
-        .await;
+    // Apply is single-flight across parallel tests in this binary; a 409
+    // in_progress from a sibling restore is transient, retry briefly.
+    let mut s = 0;
+    let mut b = String::new();
+    for _ in 0..50 {
+        let (status, _, body) = gw
+            .call(
+                reqwest::Method::POST,
+                "/v1/backup/restore?allow_redacted=1",
+                Some(&token),
+                Some(payload.clone()),
+            )
+            .await;
+        s = status.as_u16();
+        b = body;
+        if s != 409 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     assert_eq!(s, 200, "{b}");
     let v: Value = serde_json::from_str(&b).unwrap();
     assert_eq!(v["restart_required"], true);
@@ -453,14 +465,26 @@ async fn restore_writes_the_document_and_reports_written_files() {
     })
     .to_string();
 
-    let (s, _, b) = gw
-        .call(
-            reqwest::Method::POST,
-            "/v1/backup/restore?allow_redacted=1",
-            Some(&token),
-            Some(payload),
-        )
-        .await;
+    // Apply is single-flight across parallel tests in this binary; a 409
+    // in_progress from a sibling restore is transient, retry briefly.
+    let mut s = 0;
+    let mut b = String::new();
+    for _ in 0..50 {
+        let (status, _, body) = gw
+            .call(
+                reqwest::Method::POST,
+                "/v1/backup/restore?allow_redacted=1",
+                Some(&token),
+                Some(payload.clone()),
+            )
+            .await;
+        s = status.as_u16();
+        b = body;
+        if s != 409 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     assert_eq!(s, 200, "{b}");
     assert_eq!(
         std::fs::read_to_string(gw._dir.path().join("settings.json")).unwrap(),
