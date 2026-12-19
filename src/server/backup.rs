@@ -162,6 +162,11 @@ const TRACKED: &[TrackedFile] = &[
         text: false,
     },
     TrackedFile {
+        name: "model-aliases.json",
+        secret: false,
+        text: false,
+    },
+    TrackedFile {
         name: "free-catalog-local.json",
         secret: false,
         text: false,
@@ -1099,6 +1104,15 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                         "invalid provider prefixes document: prefix '{prefix}' is claimed twice"
                     ));
                 }
+            }
+            Ok(())
+        }
+        "model-aliases.json" => {
+            let doc: std::collections::BTreeMap<String, String> = serde_json::from_str(text)
+                .map_err(|e| format!("invalid model aliases document: {e}"))?;
+            for (alias, target) in &doc {
+                crate::server::model_aliases::validate_alias(alias, target)
+                    .map_err(|e| format!("invalid model aliases document: {e}"))?;
             }
             Ok(())
         }

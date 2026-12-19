@@ -2264,34 +2264,109 @@ pub fn history_import_preview(
     if !has_source_key || source_keys.is_empty() {
         return Ok((existing.max(0) as usize, 0));
     }
-    // Chunked IN lists keep parameter counts bounded on huge imports.
-    let mut duplicates = 0usize;
-    for chunk in source_keys.chunks(500) {
-        let marks = vec!["?"; chunk.len()].join(",");
-        let sql = format!("SELECT COUNT(*) FROM history WHERE source_key IN ({marks})");
-        let n: i64 = conn
-            .query_row(&sql, rusqlite::params_from_iter(chunk.iter()), |r| r.get(0))
+    // One temp-table join instead of hundreds of chunked IN queries
+    // (283k keys = 566 round trips before). The temp database is
+    // writable even on a read-only connection.
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS import_keys (source_key TEXT PRIMARY KEY); \
+         DELETE FROM import_keys;",
+    )
+    .map_err(|e| format!("history.db could not be read: {e}"))?;
+    {
+        let tx = conn
+            .unchecked_transaction()
             .map_err(|e| format!("history.db could not be read: {e}"))?;
-        duplicates += n.max(0) as usize;
+        {
+            let mut stmt = tx
+                .prepare_cached("INSERT OR IGNORE INTO import_keys VALUES (?)")
+                .map_err(|e| format!("history.db could not be read: {e}"))?;
+            for key in source_keys {
+                stmt.execute([key])
+                    .map_err(|e| format!("history.db could not be read: {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("history.db could not be read: {e}"))?;
     }
-    Ok((existing.max(0) as usize, duplicates))
+    let duplicates: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM import_keys k \
+             JOIN history h ON h.source_key = k.source_key",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("history.db could not be read: {e}"))?;
+    Ok((existing.max(0) as usize, duplicates.max(0) as usize))
 }
+
+/// Secondary indexes + facet trigger maintained per inserted row.
+/// Dropping them for a bulk import and rebuilding once at the end is
+/// the difference between ~20s and ~5s at 283k rows (profiled
+/// 2026-12-20): each row otherwise updates seven B-trees and an
+/// upsert trigger. The two unique indexes stay: they are the dedupe
+/// mechanism (`INSERT OR IGNORE` on boot/seq and source_key).
+const DEFERRED_INDEXES: &[(&str, &str)] = &[
+    ("history_ts", "CREATE INDEX history_ts ON history (ts_ms)"),
+    (
+        "history_provider_ts",
+        "CREATE INDEX history_provider_ts ON history (provider, ts_ms)",
+    ),
+    (
+        "history_combo_ts",
+        "CREATE INDEX history_combo_ts ON history (combo, ts_ms)",
+    ),
+    (
+        "history_status_ts",
+        "CREATE INDEX history_status_ts ON history (status, ts_ms)",
+    ),
+    (
+        "history_endpoint_ts",
+        "CREATE INDEX history_endpoint_ts ON history (endpoint, ts_ms)",
+    ),
+    (
+        "history_log_facets",
+        "CREATE INDEX history_log_facets \
+         ON history (provider, combo, endpoint, status, stream, ts_ms)",
+    ),
+];
 
 /// Insert imported usage rows in one transaction. Merge keeps existing
 /// rows and dedupes on `source_key`; replace deletes existing history
 /// rows first (audit is untouched either way). Returns
 /// `(inserted, duplicates, deleted)`. Safe against the live writer:
 /// WAL + busy timeout arbitrate, same as audit inserts.
+///
+/// Bulk path: secondary indexes and the facet trigger are dropped
+/// inside the transaction and rebuilt before commit (a crash rolls
+/// the whole thing back, indexes included), rows land through one
+/// prepared statement in multi-row batches, and the facet aggregate
+/// is recomputed with one GROUP BY instead of 283k trigger upserts.
 pub fn import_history_rows(
     data_dir: &Path,
     records: &[HistoryRecord],
     replace: bool,
+) -> Result<(usize, usize, usize), String> {
+    import_history_rows_progress(data_dir, records, replace, &mut |_, _| {})
+}
+
+pub fn import_history_rows_progress(
+    data_dir: &Path,
+    records: &[HistoryRecord],
+    replace: bool,
+    progress: &mut dyn FnMut(usize, usize),
 ) -> Result<(usize, usize, usize), String> {
     let path = data_dir.join(DB_FILE);
     let conn = open_connection(&path)
         .map_err(|e| format!("history.db could not be opened for import: {e}"))?;
     ensure_schema(&conn).map_err(|e| format!("history.db schema failed: {e}"))?;
     let _ = crate::set_file_mode_600(&path);
+    // Import-sized page cache (the live writer keeps its 4MB cap; this
+    // connection is short-lived) and in-memory temp b-trees for the
+    // index rebuild sorts.
+    let _ = conn.execute_batch(
+        "PRAGMA cache_size = -65536; PRAGMA temp_store = MEMORY; \
+         PRAGMA mmap_size = 268435456;",
+    );
     let tx = conn
         .unchecked_transaction()
         .map_err(|e| format!("history import transaction failed: {e}"))?;
@@ -2301,13 +2376,143 @@ pub fn import_history_rows(
     } else {
         0
     };
-    let mut inserted = 0usize;
-    for record in records {
-        if insert_history(&tx, record)
-            .map_err(|e| format!("history import insert failed: {e}"))?
-        {
-            inserted += 1;
+    // Only defer when the batch is big enough to pay for the rebuild;
+    // small imports keep the maintained-index path.
+    let defer = records.len() >= 5_000;
+    if defer {
+        let mut ddl = String::from(
+            "DROP TRIGGER IF EXISTS history_log_facets_ins; \
+             DROP TRIGGER IF EXISTS history_log_facets_del;",
+        );
+        for (name, _) in DEFERRED_INDEXES {
+            ddl.push_str(&format!(" DROP INDEX IF EXISTS {name};"));
         }
+        tx.execute_batch(&ddl)
+            .map_err(|e| format!("history import index deferral failed: {e}"))?;
+    }
+    let mut inserted = 0usize;
+    {
+        // Multi-row VALUES batches through one prepared statement per
+        // batch size: 27 columns x 200 rows = 5400 params, well under
+        // SQLite's limit, and ~1400 statements for 283k rows instead
+        // of 283k prepare/execute round trips.
+        const BATCH: usize = 200;
+        let columns = INSERT_HISTORY
+            .split("VALUES")
+            .next()
+            .expect("insert template has VALUES")
+            .trim_end();
+        let one_row = format!("({})", vec!["?"; 27].join(","));
+        let mut done = 0usize;
+        for chunk in records.chunks(BATCH) {
+            let sql = format!(
+                "{columns} VALUES {}",
+                vec![one_row.as_str(); chunk.len()].join(",")
+            );
+            let mut stmt = tx
+                .prepare_cached(&sql)
+                .map_err(|e| format!("history import insert failed: {e}"))?;
+            let params: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .flat_map(|r| {
+                    [
+                        rusqlite::types::Value::Integer(r.v as i64),
+                        rusqlite::types::Value::Integer(i64_of(r.seq as u128)),
+                        rusqlite::types::Value::Integer(i64_of(r.boot)),
+                        rusqlite::types::Value::Integer(i64_of(r.ts_ms)),
+                        rusqlite::types::Value::Text(r.model.clone()),
+                        r.combo.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                        rusqlite::types::Value::Integer(r.combo_known as i64),
+                        r.routed_model.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                        r.provider.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                        r.account.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                        r.requester.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                        rusqlite::types::Value::Text(r.endpoint.clone()),
+                        r.reasoning_effort.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                        r.client_ip.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                        rusqlite::types::Value::Integer(r.status as i64),
+                        rusqlite::types::Value::Integer(i64_of(r.latency_ms as u128)),
+                        rusqlite::types::Value::Integer(r.tokens_saved),
+                        rusqlite::types::Value::Integer(r.compressed as i64),
+                        rusqlite::types::Value::Integer(i64_of(r.prompt_tokens as u128)),
+                        rusqlite::types::Value::Integer(i64_of(r.completion_tokens as u128)),
+                        rusqlite::types::Value::Integer(i64_of(r.cache_read_tokens as u128)),
+                        rusqlite::types::Value::Integer(i64_of(r.cache_write_tokens as u128)),
+                        rusqlite::types::Value::Integer(i64_of(r.reasoning_tokens as u128)),
+                        rusqlite::types::Value::Real(r.neurons),
+                        rusqlite::types::Value::Integer(r.stream as i64),
+                        r.selection_reason.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                        r.source_key.clone().map_or(
+                            rusqlite::types::Value::Null,
+                            rusqlite::types::Value::Text,
+                        ),
+                    ]
+                })
+                .collect();
+            inserted += stmt
+                .execute(rusqlite::params_from_iter(params.iter()))
+                .map_err(|e| format!("history import insert failed: {e}"))?;
+            done += chunk.len();
+            progress(done, records.len());
+        }
+    }
+    if defer {
+        let mut ddl = String::new();
+        for (_, create) in DEFERRED_INDEXES {
+            ddl.push_str(create);
+            ddl.push(';');
+        }
+        // Facet aggregate recomputed in one pass, then the triggers
+        // that keep it exact go back on.
+        ddl.push_str(
+            "DELETE FROM log_facets; \
+             INSERT INTO log_facets \
+             SELECT coalesce(provider,''), coalesce(combo,''), endpoint, \
+                    status, stream, COUNT(*) FROM history \
+             GROUP BY 1,2,3,4,5; \
+             CREATE TRIGGER history_log_facets_ins \
+             AFTER INSERT ON history BEGIN \
+                 INSERT INTO log_facets VALUES ( \
+                     coalesce(NEW.provider,''), coalesce(NEW.combo,''), \
+                     NEW.endpoint, NEW.status, NEW.stream, 1) \
+                 ON CONFLICT(provider, combo, endpoint, status, stream) \
+                 DO UPDATE SET n = n + 1; \
+             END; \
+             CREATE TRIGGER history_log_facets_del \
+             AFTER DELETE ON history BEGIN \
+                 UPDATE log_facets SET n = n - 1 \
+                 WHERE provider = coalesce(OLD.provider,'') \
+                   AND combo = coalesce(OLD.combo,'') \
+                   AND endpoint = OLD.endpoint AND status = OLD.status \
+                   AND stream = OLD.stream; \
+             END;",
+        );
+        tx.execute_batch(&ddl)
+            .map_err(|e| format!("history import index rebuild failed: {e}"))?;
     }
     tx.commit()
         .map_err(|e| format!("history import commit failed: {e}"))?;

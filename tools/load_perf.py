@@ -358,8 +358,8 @@ def rss_mb(pid):
     return None
 
 
-def request(port, path, cookie=None, method="GET", body=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+def request(port, path, cookie=None, method="GET", body=None, timeout=30):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     headers = {}
     if cookie:
         headers["Cookie"] = cookie
@@ -380,6 +380,56 @@ def p95(values):
     return values[min(len(values) - 1, int(len(values) * 0.95))]
 
 
+def import_scenario(port, cookie, rows):
+    """TS sqlite import at Pedro scale: preview + apply of `rows` usage
+    rows against the already-seeded history. Returns (preview_s,
+    apply_s, imported). The 2026-12-20 profile: per-row index/trigger
+    maintenance made apply ~20s+ at 283k rows; deferred indexes +
+    batched inserts bring the pair under the budget below."""
+    fd, path = tempfile.mkstemp(suffix=".sqlite")
+    os.close(fd)
+    try:
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE provider_connections (id TEXT PRIMARY KEY, "
+            "provider TEXT, name TEXT, api_key TEXT)")
+        conn.execute(
+            "INSERT INTO provider_connections VALUES "
+            "('imp-1','anthropic','Import','sk-import')")
+        conn.execute(
+            "CREATE TABLE usage_history (id INTEGER PRIMARY KEY, "
+            "timestamp TEXT, provider TEXT, model TEXT, "
+            "requested_model TEXT, combo_name TEXT, connection_id TEXT, "
+            "endpoint TEXT, status INTEGER, latency_ms INTEGER, "
+            "tokens_input INTEGER, tokens_output INTEGER, "
+            "tokens_cache_read INTEGER, tokens_cache_creation INTEGER, "
+            "tokens_reasoning INTEGER, tokens_compressed INTEGER)")
+        conn.executemany(
+            "INSERT INTO usage_history VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [(i, f"2026-12-{(i % 28) + 1:02d}T{(i % 24):02d}:{(i % 60):02d}:00Z",
+              f"prov-{i % 20}", f"model-{i % 50}", f"model-{i % 50}",
+              None, f"acct-{i % 174}", "/v1/chat/completions", 200, 500,
+              1000, 500, 200, 0, 0, 0) for i in range(rows)])
+        conn.commit()
+        conn.close()
+        with open(path, "rb") as f:
+            payload = f.read()
+    finally:
+        os.unlink(path)
+    timings = []
+    imported = 0
+    for path_q in ("/v1/backup/inspect", "/v1/backup/restore?mode=merge"):
+        start = time.perf_counter()
+        status, _, data, _ = request(port, path_q, cookie, "POST", payload, timeout=300)
+        timings.append(time.perf_counter() - start)
+        if status != 200:
+            raise RuntimeError(
+                f"import {path_q} -> {status}: {data[:400]!r}")
+        imported = json.loads(data).get("imported", {}).get(
+            "usage_history", imported)
+    return timings[0], timings[1], imported
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--binary", default="target/release/omniroute")
@@ -394,6 +444,10 @@ def main():
     ap.add_argument("--rss-budget-mb", type=float, default=150.0,
                     help="peak RSS budget (Pedro resource mandate)")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--import-rows", type=int, default=283_166,
+                    help="usage rows in the TS-import scenario")
+    ap.add_argument("--import-budget-s", type=float, default=30.0,
+                    help="preview+apply budget seconds (x --scale)")
     args = ap.parse_args()
 
     if not os.path.exists(args.binary):
@@ -586,6 +640,30 @@ def main():
             # /proc unavailable (non-Linux): say so, never fake a pass
             # number. CI is Linux, where this always measures.
             print("RSS: unavailable on this platform (no /proc)")
+
+        # Import scenario last: it mutates history (283k more rows),
+        # which must not pollute the endpoint budgets above.
+        try:
+            preview_s, apply_s, imported = import_scenario(
+                port, cookie, args.import_rows)
+            total_s = preview_s + apply_s
+            budget_s = args.import_budget_s * args.scale
+            flag = ""
+            if total_s > budget_s or imported != args.import_rows:
+                flag = "  FAIL"
+                failures.append("sqlite-import")
+            print(f"sqlite import {args.import_rows} usage rows: "
+                  f"preview {preview_s:.1f}s + apply {apply_s:.1f}s "
+                  f"= {total_s:.1f}s (budget {budget_s:.0f}s), "
+                  f"imported {imported}{flag}")
+            report["_import"] = {"rows": args.import_rows,
+                                 "preview_s": preview_s,
+                                 "apply_s": apply_s,
+                                 "budget_s": budget_s,
+                                 "imported": imported}
+        except Exception as e:
+            print(f"sqlite import scenario failed: {e}", file=sys.stderr)
+            failures.append("sqlite-import")
 
         if args.json:
             with open(args.json, "w") as f:

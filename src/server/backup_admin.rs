@@ -150,6 +150,11 @@ pub struct RestoreQuery {
     pub mode: String,
     #[serde(default)]
     pub allow_without_credentials: String,
+    /// Sqlite restore only: comma-separated import categories
+    /// (accounts,combos,api_keys,usage,proxies,settings,aliases,models,
+    /// compression). Absent = import everything the database carries.
+    #[serde(default)]
+    pub categories: String,
 }
 
 impl RestoreQuery {
@@ -624,6 +629,14 @@ async fn sqlite_restore(
 ) -> Result<Response, ApiError> {
     let allow_without = bool_flag(&q.allow_without_credentials)?;
     let mode = crate::server::sqlite_import::ImportMode::parse(&q.mode).map_err(bad_request)?;
+    let categories = if q.categories.trim().is_empty() {
+        None
+    } else {
+        Some(
+            crate::server::sqlite_import::ImportCategory::parse(&q.categories)
+                .map_err(bad_request)?,
+        )
+    };
     let secrets = storage_secrets(headers)?;
     let data_dir = state.config.data_dir.clone();
     // Guard + temp file move into the blocking task: if the client
@@ -632,8 +645,14 @@ async fn sqlite_restore(
     let result = tokio::task::spawn_blocking(move || {
         let _guard = guard;
         let path = upload.path.clone();
-        let result = crate::server::sqlite_import::import_sqlite_path(
-            &data_dir, &path, &secrets, mode, dry_run, allow_without,
+        let result = crate::server::sqlite_import::import_sqlite_path_selected(
+            &data_dir,
+            &path,
+            &secrets,
+            mode,
+            dry_run,
+            allow_without,
+            categories.as_ref(),
         );
         drop(upload);
         result
@@ -910,6 +929,19 @@ pub async fn import_sqlite(
 ///
 /// Kept as a function so the test can build a router with a temp data dir and
 /// exercise the whole path without touching the live data directory.
+/// `GET /v1/backup/import-progress` — live phase/rows for the import
+/// the dashboard is waiting on (polled while apply is in flight).
+pub async fn import_progress(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    require_operator(&state, &headers)?;
+    let progress = crate::server::sqlite_import::import_progress();
+    Ok(no_store(axum::response::IntoResponse::into_response(Json(
+        serde_json::to_value(progress).unwrap_or_default(),
+    ))))
+}
+
 pub fn router() -> axum::Router<Arc<AppState>> {
     use axum::routing::{get, post};
 
@@ -928,6 +960,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
             "/v1/backup/import-sqlite",
             post(import_sqlite).layer(axum::extract::DefaultBodyLimit::disable()),
         )
+        .route("/v1/backup/import-progress", get(import_progress))
         .route("/v1/backup/{id}/restore", post(restore_saved))
         .route("/v1/backup/{id}", get(get_snapshot).delete(delete_snapshot))
 }

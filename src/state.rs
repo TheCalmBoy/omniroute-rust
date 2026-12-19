@@ -340,6 +340,9 @@ pub struct AppState {
     pub dashboard_cache: std::sync::Mutex<
         std::collections::HashMap<String, (std::time::Instant, bytes::Bytes)>,
     >,
+    /// Operator model aliases (`model-aliases.json`); consulted first by
+    /// every model-string parse.
+    pub model_aliases: crate::server::model_aliases::ModelAliasStore,
     /// management-action audit ring (parity: audit-log page), cap 500
     audit_log: std::sync::Mutex<std::collections::VecDeque<AuditEntry>>,
     /// Cumulative `(combo, routed model)` counters, appended on every request
@@ -708,6 +711,7 @@ impl AppState {
                 crate::server::provider_prefixes::ProviderPrefixStore::new(
                     &data_dir_for_stores,
                 ),
+            model_aliases: crate::server::model_aliases::ModelAliasStore::new(&data_dir_for_stores),
             system_prompt: RwLock::new(load_custom_system_prompt(&data_dir_for_stores)),
             credentials_overlay: std::sync::RwLock::new(credential_overlays),
             account_pools: std::sync::RwLock::new(account_pools),
@@ -729,6 +733,23 @@ impl AppState {
     /// This is the one parse every request entry point must use, so a
     /// prefix the dashboard displays is a prefix that routes.
     pub fn parse_model(&self, input: &str) -> crate::model::ParsedModel {
+        // Operator aliases win over every other resolution: that is what
+        // they are for. The `[1m]` suffix rides through the rewrite.
+        let (base, extended) = crate::model::strip_context_window_suffix(input);
+        if let Some(target) = self.model_aliases.resolve(&base) {
+            let rewritten = if extended {
+                format!("{target}[1m]")
+            } else {
+                target
+            };
+            let mut parsed = self.parse_model_unaliased(&rewritten);
+            parsed.is_alias = true;
+            return parsed;
+        }
+        self.parse_model_unaliased(input)
+    }
+
+    fn parse_model_unaliased(&self, input: &str) -> crate::model::ParsedModel {
         crate::model::parse_model_resolved(input, |token| {
             self.provider_prefixes
                 .resolve(token)
@@ -1656,9 +1677,10 @@ impl AppState {
         required_proxy_url: Option<&str>,
         correlation_id: Option<&str>,
     ) -> Result<Option<crate::upstream::egress::ResolvedEgress>, ApiError> {
-        match crate::upstream::egress::EgressPlan::resolve_parts(
+        match crate::upstream::egress::EgressPlan::resolve_parts_account(
             &self.proxies,
             provider,
+            Some(connection_id),
             required_proxy_url,
         ) {
             Ok(plan) if plan.is_direct() => {}
@@ -1920,9 +1942,10 @@ impl AppState {
         // Plan tiers: account pin > provider assignment, composed with the
         // global chain. A tier that is configured but cannot be built fails
         // the request closed — it never degrades to a direct dial.
-        let resolved_plan = crate::upstream::egress::EgressPlan::resolve_parts(
+        let resolved_plan = crate::upstream::egress::EgressPlan::resolve_parts_account(
             &self.proxies,
             provider,
+            Some(connection_id),
             required_proxy_url,
         );
         // Settings `proxy_defaults.egress_proxy_url` is the fallback egress

@@ -331,6 +331,12 @@ pub(crate) struct StoreFile {
     /// provider id → proxy id, the provider-level tier.
     #[serde(default)]
     pub(crate) provider_proxies: BTreeMap<String, String>,
+    /// connection id → proxy id, the account-level tier. This is how a
+    /// Cloudflare relay pins one account: a relay has no tunnel URL to
+    /// copy onto the connection's `proxy_url`, so the pin references the
+    /// stored record (token included) by id instead.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) account_proxies: BTreeMap<String, String>,
     #[serde(default)]
     pub(crate) upstream: UpstreamChain,
     /// Master proxy switch (TS `proxyEnabled`). Assignments stay stored
@@ -348,6 +354,7 @@ impl Default for StoreFile {
         Self {
             proxies: Vec::new(),
             provider_proxies: BTreeMap::new(),
+            account_proxies: BTreeMap::new(),
             upstream: UpstreamChain::default(),
             proxies_enabled: true,
         }
@@ -648,6 +655,7 @@ impl ProxyStore {
         for provider in &unassigned {
             file.provider_proxies.remove(provider);
         }
+        file.account_proxies.retain(|_, proxy_id| proxy_id != id);
         let mut chain_disabled = false;
         if file.upstream.proxy_id.as_deref() == Some(id) {
             file.upstream = UpstreamChain::default();
@@ -700,6 +708,47 @@ impl ProxyStore {
             }
             None => {
                 file.provider_proxies.remove(provider);
+            }
+        }
+        self.persist(&file)?;
+        *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
+        Ok(())
+    }
+
+    pub fn account_proxy(&self, connection_id: &str) -> Option<String> {
+        self.snapshot().account_proxies.get(connection_id).cloned()
+    }
+
+    pub fn account_assignments(&self) -> BTreeMap<String, String> {
+        self.snapshot().account_proxies
+    }
+
+    /// Assign (or, with `None`, clear) one connection's stored-proxy pin.
+    /// The proxy must exist, so a pin can never be born dangling. Any kind
+    /// may pin an account; relays are the case `proxy_url` cannot express.
+    pub fn set_account_proxy(
+        &self,
+        connection_id: &str,
+        proxy_id: Option<&str>,
+    ) -> Result<(), String> {
+        let _guard = self.lock_writes();
+        self.ensure_writable()?;
+        let connection_id = connection_id.trim();
+        if connection_id.is_empty() {
+            return Err("connection_id is required".to_string());
+        }
+        reject_controls("connection_id", connection_id)?;
+        let mut file = self.snapshot();
+        match proxy_id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                if file.get(id).is_none() {
+                    return Err(format!("proxy '{id}' not found"));
+                }
+                file.account_proxies
+                    .insert(connection_id.to_string(), id.to_string());
+            }
+            None => {
+                file.account_proxies.remove(connection_id);
             }
         }
         self.persist(&file)?;
@@ -971,6 +1020,10 @@ pub fn router() -> axum::Router<Arc<crate::server::AppState>> {
             "/v1/providers/{provider}/proxy",
             get(provider_proxy_get).put(provider_proxy_put),
         )
+        .route(
+            "/v1/proxies/account/{connection_id}",
+            get(account_proxy_get).put(account_proxy_put),
+        )
 }
 
 /// The upstream-chain view: what is stored, what it resolves to (masked), and
@@ -1024,6 +1077,7 @@ pub async fn proxies_list(
             "proxies": store.list_masked(),
             "load_error": store.load_error(),
             "provider_assignments": store.provider_assignments(),
+            "account_assignments": store.account_assignments(),
             "upstream": upstream_json(store),
             "proxies_enabled": store.proxies_enabled(),
         })),
@@ -1563,6 +1617,79 @@ pub async fn provider_proxy_put(
             state.audit(
                 "proxy.provider_assign",
                 format!("provider={provider} failed"),
+                false,
+            );
+            bad_request(error)
+        }
+    }
+}
+
+/// pin (the tier a Cloudflare relay needs; a tunnel can also ride the
+/// connection's own `proxy_url`, which outranks the pin when set).
+pub async fn account_proxy_get(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(connection_id): Path<String>,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let proxy_id = state.proxies.account_proxy(&connection_id);
+    let proxy = proxy_id
+        .as_deref()
+        .and_then(|id| state.proxies.get(id))
+        .map(|record| record.masked());
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({
+            "connection_id": connection_id,
+            "proxy_id": proxy_id,
+            "proxy": proxy,
+        })),
+    )
+        .into_response()
+}
+
+/// `PUT /v1/proxies/account/{connection_id}` — `{proxy_id: "proxy-…" | null}`.
+pub async fn account_proxy_put(
+    State(state): State<Arc<crate::server::AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(connection_id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = require_management_or_reply(&state, &headers) {
+        return response;
+    }
+    let body: serde_json::Value = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(error) => return bad_request(format!("invalid body: {error}")),
+    };
+    let proxy_id = match body.get("proxy_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => match value.as_str().map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => Some(id.to_string()),
+            None => return bad_request("proxy_id must be a string or null"),
+        },
+    };
+    match state
+        .proxies
+        .set_account_proxy(&connection_id, proxy_id.as_deref())
+    {
+        Ok(()) => {
+            state.audit(
+                "proxy.account_assign",
+                format!(
+                    "connection={connection_id} proxy_id={}",
+                    proxy_id.as_deref().unwrap_or("-")
+                ),
+                true,
+            );
+            account_proxy_get(State(state), headers, Path(connection_id)).await
+        }
+        Err(error) => {
+            state.audit(
+                "proxy.account_assign",
+                format!("connection={connection_id} failed"),
                 false,
             );
             bad_request(error)

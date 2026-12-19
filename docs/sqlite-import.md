@@ -63,6 +63,49 @@ listed in the report.
 - Stop the TS gateway (or checkpoint) before copying `storage.sqlite`:
   in WAL mode the newest rows may live in `storage.sqlite-wal`. The
   preview warns when the upload is a WAL database.
-- Settings with no equivalent here, and `key_value` namespaces other than
-  settings/system-prompt, are counted and reported, not silently dropped.
-- Upload cap is 256 MiB; the database is read read-only in memory.
+- `key_value` namespaces with an equivalent here import:
+  `modelAliases` (into `model-aliases.json`; `GET|PUT /v1/model-aliases`
+  manages them, and an alias name routes exactly like the model it names),
+  `customModels` and `modelCompatOverrides` (model list, hidden flags,
+  and capability hints on the provider's connections),
+  `syncedAvailableModels` (seeds each connection's synced model list),
+  `compression` (the settings this gateway has equivalents for, into
+  `omniroute.toml`), and legacy `proxyConfig` global/provider entries
+  where the proxy registry assigned nothing.
+- Runtime caches (`providerLimitsCache`, `lkgp`, discovery state, thought
+  signatures, …) are reported as not imported: they rebuild from live
+  traffic, and a stale quota snapshot must not become a hard limit. Host
+  identity and secret namespaces (`secrets`, `chatgpt`, `proxyTraffic`)
+  are never imported. Everything else with no equivalent is counted and
+  named in the report, not silently dropped.
+- An account-scope Cloudflare relay assignment pins that one connection
+  to the relay by proxy id (`account_proxies` in `proxies.json`,
+  `GET|PUT /v1/proxies/account/{connection_id}`); it outranks the
+  provider assignment, and a hand-set `proxy_url` on the connection
+  outranks the pin.
+- There is no upload size cap; the database streams to a temp file and
+  is read read-only from disk.
+
+## Selective import
+
+Preview (`POST /v1/backup/inspect`) returns `categories`: every
+selectable slice with its would-import count and `selected` flag —
+`accounts`, `combos`, `api_keys`, `usage`, `proxies`, `settings`,
+`aliases`, `models`, `compression`. Apply accepts
+`?categories=accounts,aliases,...` on inspect/restore; only selected
+categories import, block on undecryptable credentials, or delete in
+replace mode. Absent parameter imports everything.
+
+## Progress
+
+`GET /v1/backup/import-progress` (operator session) reports the live
+import: `active`, `dry_run`, `phase`
+(`reading|mapping_usage|writing_config|writing_usage|done`), `done`,
+`total`, `started_at_ms`. Poll it while an inspect/restore request is
+in flight.
+
+Usage rows land in one transaction with secondary indexes and the
+log-facet trigger deferred and rebuilt before commit, in multi-row
+batches — at 283k rows this is roughly 4x faster than per-row
+maintained indexes (profiled 2026-12-20). The heavy-load perf gate
+(`tools/load_perf.py`) budgets preview+apply of 283,166 usage rows.
