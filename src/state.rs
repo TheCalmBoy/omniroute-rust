@@ -1100,6 +1100,16 @@ impl AppState {
         self.history.recent(days)
     }
 
+    /// Stream durable history rows without materialising them (see
+    /// `HistoryWriter::for_each_recent`).
+    pub fn for_each_recent_history(
+        &self,
+        days: u64,
+        f: &mut dyn FnMut(&crate::history::HistoryRecord),
+    ) {
+        self.history.for_each_recent(days, f)
+    }
+
     /// Filtered durable history, newest first with pre-cap total
     /// (`/v1/history`); predicates run in SQL when SQLite is live.
     pub fn history_query(
@@ -1126,12 +1136,6 @@ impl AppState {
         limit: usize,
     ) -> Option<(Vec<AuditEntry>, usize)> {
         self.history.audit_page(actions, ok, text, offset, limit)
-    }
-
-    /// Compression + prompt-cache totals over retained durable history
-    /// (includes TS-imported rows; the ring alone misses both).
-    pub fn compression_cache_stats(&self) -> crate::history::CompressionCacheStats {
-        self.history.compression_cache_stats()
     }
 
     /// Writer health: lines written, lines dropped, files pruned.

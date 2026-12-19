@@ -44,6 +44,21 @@ logs, combos, settings, chat completions x3.
    dedupe the <=500-entry ring. Replaced with a field hash
    (`twin_key`, no allocation). Same count-matching semantics.
 
+2. **Analytics cache stampede (found by the expanded gate, first
+   CI run: RSS peak 805MB, p95s 0.5-4.2s).** `/v1/usage/analytics`
+   and `/v1/stats/providers` materialised the full durable history
+   (400k rows -> Vec of records -> Vec of cloned ring entries) per
+   cache miss. The 5s dashboard cache hid it while the old hammer
+   finished inside the TTL; the expanded hammer outlived the TTL
+   and 16 concurrent requests stampeded the scan, saturating tokio
+   workers so even `/healthz` queued. Fixes: analytics folds
+   streaming rows straight from SQLite (borrowed `AnalyticsRow`,
+   no Vec, no per-row `ts_iso`), reads use fresh WAL read-only
+   connections instead of one shared mutex, and cached dashboard
+   computes are single-flight on a blocking thread
+   (`cached_dashboard_body`; combo-health joins the 5s cache).
+   `/v1/history` SQL also moved to a blocking thread.
+
 ## Evidence
 
 Measured numbers are recorded here after each gate run that changes
