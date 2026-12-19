@@ -1303,7 +1303,7 @@
           <${Card} title="Secret redaction" sub="Hide API keys and other secrets from providers">
             <p class="sys-note">${redactReady
               ? 'Secrets are replaced with short labels before a request leaves this gateway. The real value is restored only in the final answer to you.'
-              : 'Pending backend support, so these controls stay disabled rather than pretend to save. secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
+              : 'Pending backend support, so these controls stay disabled rather than pretend to save. Secrets are replaced with short labels before a request leaves this gateway; the real value is restored only in the final answer to you.'}</p>
             <div class="sys-redact">
               <section class="sys-redact-card"><h3>Masking</h3><div class="sys-form">
                 <${SwitchField} id="sys-redact-on" label="Mask secrets in prompts"
