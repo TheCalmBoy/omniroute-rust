@@ -2555,10 +2555,22 @@
     "status": "active",
     "connected": false,
     "connectionIds": [],
-    "activeModelCount": 12,
+    "activeModelCount": 11,
     "modelCount": 12,
     "stale": false,
-    "models": []
+    "models": [],
+    "baseUrlProvenance": {
+     "root": "https://api.groq.com/openai/v1",
+     "kind": "api-root",
+     "source": "catalog",
+     "evidenceUrl": "https://example.com",
+     "confidence": "high",
+     "probe": {
+      "outcome": "auth-required",
+      "status": 401
+     },
+     "verifiedAt": "2026-12-19"
+    }
    },
    {
     "id": "llm7",
@@ -2747,35 +2759,112 @@
     "modelCount": 5,
     "stale": false,
     "models": []
+   },
+   {
+    "id": "duckduckgo-web",
+    "name": "DuckDuckGo AI Chat",
+    "category": "keyless",
+    "categories": [
+     "keyless"
+    ],
+    "signupUrl": null,
+    "websiteUrl": "https://duckduckgo.com/duckchat",
+    "baseUrl": null,
+    "authType": "none",
+    "description": "Free \u2014 anonymous access to multiple AI models via DuckDuckGo.",
+    "tos": "avoid",
+    "tosReason": "Duck.ai terms prohibit automated querying, developing or offering AI services, and circumventing rate limits or safeguards; there is no public API.",
+    "tosEvidenceUrl": "https://duckduckgo.com/duckai/privacy-terms",
+    "gates": [],
+    "tags": [
+     "keyless",
+     "no-key",
+     "tos:avoid"
+    ],
+    "keyRequired": false,
+    "cardRequired": false,
+    "capabilities": {
+     "tools": null,
+     "vision": null,
+     "thinking": null,
+     "modalities": [
+      "text"
+     ],
+     "maxContext": null,
+     "maxOutput": null
+    },
+    "freeTypes": [],
+    "region": null,
+    "regionGated": null,
+    "quota": {
+     "tokensPerMinute": null,
+     "tokensPerDay": null,
+     "tokensPerMonth": null,
+     "creditTokens": null,
+     "neuronsPerDay": null,
+     "requestsPerMinute": null,
+     "requestsPerHour": null,
+     "requestsPerDay": null,
+     "resetPeriods": [],
+     "sharedPool": false,
+     "uncertain": false,
+     "cardRequired": false,
+     "unknownReason": "No numeric quota published by the source."
+    },
+    "resolvedBaseUrl": null,
+    "resolvedBaseUrlSource": null,
+    "baseUrlUnknownReason": "no base URL in the catalog sources and the provider is not in the gateway registry; the operator must supply one at onboarding",
+    "requiresExecutor": true,
+    "baseUrlProvenance": {
+     "root": "https://duck.ai/duckchat/v1/chat",
+     "kind": "executor",
+     "source": "ts-registry",
+     "evidenceUrl": "https://duckduckgo.com/duckchat",
+     "confidence": "high",
+     "probe": {
+      "outcome": "skipped",
+      "status": null
+     },
+     "verifiedAt": "2026-12-19"
+    },
+    "status": "active",
+    "connected": false,
+    "connectionIds": [],
+    "activeModelCount": 2,
+    "modelCount": 3,
+    "stale": false,
+    "models": []
    }
   ],
   "meta": {
-   "totalCount": 4,
-   "returnedCount": 4,
+   "totalCount": 5,
+   "returnedCount": 5,
    "limit": 24,
    "offset": 0,
    "hasMore": false,
    "facets": {
     "categories": {
      "permanent": 1,
-     "keyless": 1,
+     "keyless": 2,
      "credits": 1,
      "trial": 1,
      "unknown": 1
     },
     "authTypes": {
      "api-key": 2,
-     "none": 1,
+     "none": 2,
      "unknown": 1
     },
     "tos": {
-     "ok": 4
+     "ok": 4,
+     "avoid": 1
     },
     "tags": {
      "permanent": 1,
-     "keyless": 1,
+     "keyless": 2,
      "vision": 3,
-     "gate:card": 1
+     "gate:card": 1,
+     "tos:avoid": 1
     },
     "capabilities": {
      "vision": 3,
@@ -2785,7 +2874,7 @@
      "audio": 0,
      "video": 0,
      "embeddings": 0,
-     "text": 4
+     "text": 5
     },
     "gates": {
      "card": 1
@@ -2795,12 +2884,12 @@
     },
     "keyRequired": {
      "true": 2,
-     "false": 1,
+     "false": 2,
      "unknown": 1
     },
     "cardRequired": {
      "true": 1,
-     "false": 1,
+     "false": 2,
      "unknown": 2
     }
    }
@@ -2866,7 +2955,7 @@
    "status": "active",
    "connected": false,
    "connectionIds": [],
-   "activeModelCount": 12,
+   "activeModelCount": 11,
    "modelCount": 12,
    "stale": false,
    "models": [
@@ -2886,7 +2975,19 @@
      "vision": null,
      "thinking": null
     }
-   ]
+   ],
+   "baseUrlProvenance": {
+    "root": "https://api.groq.com/openai/v1",
+    "kind": "api-root",
+    "source": "catalog",
+    "evidenceUrl": "https://example.com",
+    "confidence": "high",
+    "probe": {
+     "outcome": "auth-required",
+     "status": 401
+    },
+    "verifiedAt": "2026-12-19"
+   }
   },
   "meta": {}
  },
@@ -2956,6 +3057,109 @@
    "modelCount": 12,
    "stale": false,
    "models": []
+  },
+  "meta": {}
+ },
+ "/v1/free-catalog/providers/duckduckgo-web": {
+  "provider": {
+   "id": "duckduckgo-web",
+   "name": "DuckDuckGo AI Chat",
+   "category": "keyless",
+   "categories": [
+    "keyless"
+   ],
+   "signupUrl": null,
+   "websiteUrl": "https://duckduckgo.com/duckchat",
+   "baseUrl": null,
+   "authType": "none",
+   "description": "Free \u2014 anonymous access to multiple AI models via DuckDuckGo.",
+   "tos": "avoid",
+   "tosReason": "Duck.ai terms prohibit automated querying, developing or offering AI services, and circumventing rate limits or safeguards; there is no public API.",
+   "tosEvidenceUrl": "https://duckduckgo.com/duckai/privacy-terms",
+   "gates": [],
+   "tags": [
+    "keyless",
+    "no-key",
+    "tos:avoid"
+   ],
+   "keyRequired": false,
+   "cardRequired": false,
+   "capabilities": {
+    "tools": null,
+    "vision": null,
+    "thinking": null,
+    "modalities": [
+     "text"
+    ],
+    "maxContext": null,
+    "maxOutput": null
+   },
+   "freeTypes": [],
+   "region": null,
+   "regionGated": null,
+   "quota": {
+    "tokensPerMinute": null,
+    "tokensPerDay": null,
+    "tokensPerMonth": null,
+    "creditTokens": null,
+    "neuronsPerDay": null,
+    "requestsPerMinute": null,
+    "requestsPerHour": null,
+    "requestsPerDay": null,
+    "resetPeriods": [],
+    "sharedPool": false,
+    "uncertain": false,
+    "cardRequired": false,
+    "unknownReason": "No numeric quota published by the source."
+   },
+   "resolvedBaseUrl": null,
+   "resolvedBaseUrlSource": null,
+   "baseUrlUnknownReason": "no base URL in the catalog sources and the provider is not in the gateway registry; the operator must supply one at onboarding",
+   "requiresExecutor": true,
+   "baseUrlProvenance": {
+    "root": "https://duck.ai/duckchat/v1/chat",
+    "kind": "executor",
+    "source": "ts-registry",
+    "evidenceUrl": "https://duckduckgo.com/duckchat",
+    "confidence": "high",
+    "probe": {
+     "outcome": "skipped",
+     "status": null
+    },
+    "verifiedAt": "2026-12-19"
+   },
+   "status": "active",
+   "connected": false,
+   "connectionIds": [],
+   "activeModelCount": 2,
+   "modelCount": 3,
+   "stale": false,
+   "models": [
+    {
+     "id": "gpt-5.4-mini",
+     "category": "keyless",
+     "status": "active",
+     "context": null,
+     "vision": null,
+     "thinking": null
+    },
+    {
+     "id": "mistral-small-2603",
+     "category": "keyless",
+     "status": "active",
+     "context": null,
+     "vision": null,
+     "thinking": null
+    },
+    {
+     "id": "retired-web-model",
+     "category": null,
+     "status": "discontinued",
+     "context": null,
+     "vision": null,
+     "thinking": null
+    }
+   ]
   },
   "meta": {}
  }
