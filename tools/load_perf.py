@@ -44,28 +44,32 @@ import tempfile
 import threading
 import time
 
-# endpoint -> p95 budget ms (concurrent, Pedro-scale seed)
+# endpoint -> p95 budget ms (concurrent, Pedro-scale seed).
+# Tightened 2026-12-19 from CI artifacts: after the stampede/RSS
+# fixes every p95 measured <=44ms across runs (most <=15ms), so
+# budgets sit ~3x the worst observed p95 -- a regression that
+# doubles latency fails, CI noise does not.
 BUDGETS = {
-    "/healthz": 100,
-    "/dashboard": 150,
-    "/v1/stats": 150,                      # home
-    "/v1/provider-quotas": 200,            # home + quota page
-    "/v1/combo-health": 250,               # home (35 seeded combos)
-    "/v1/cache/health": 100,               # home
-    "/v1/history?days=1&limit=500": 250,   # home sample, 400k rows
-    "/v1/opencode-usage": 100,             # home
-    "/v1/opencode-free": 100,              # home
-    "/v1/models": 300,
-    "/v1/providers": 150,
-    "/v1/provider-connections": 250,       # providers page
-    "/v1/provider-catalog": 200,
-    "/v1/account-quotas": 150,             # quota page
-    "/v1/quotas": 120,
-    "/v1/usage/analytics?range=30d": 100,  # usage page
-    "/v1/stats/providers": 100,
-    "/v1/logs?limit=100": 100,             # logs page
-    "/v1/combos": 100,
-    "/v1/settings": 100,
+    "/healthz": 50,
+    "/dashboard": 50,
+    "/v1/stats": 50,                       # home
+    "/v1/provider-quotas": 50,             # home + quota page
+    "/v1/combo-health": 60,                # home (35 seeded combos)
+    "/v1/cache/health": 50,                # home
+    "/v1/history?days=1&limit=500": 150,   # home sample, 400k rows
+    "/v1/opencode-usage": 50,              # home
+    "/v1/opencode-free": 60,               # home
+    "/v1/models": 150,
+    "/v1/providers": 80,
+    "/v1/provider-connections": 100,        # providers page
+    "/v1/provider-catalog": 80,
+    "/v1/account-quotas": 60,              # quota page
+    "/v1/quotas": 50,
+    "/v1/usage/analytics?range=30d": 50,   # usage page
+    "/v1/stats/providers": 50,
+    "/v1/logs?limit=100": 50,              # logs page
+    "/v1/combos": 50,
+    "/v1/settings": 50,
 }
 
 # Chat dispatch through the mock upstream: label -> (budget ms, body).
@@ -79,13 +83,13 @@ for _i in range(12):
         {"role": "assistant", "content": f"reply {_i}: " + "detail " * 40})
 _CHAT_MESSAGES.append({"role": "user", "content": "final question?"})
 CHAT_TASKS = {
-    "POST /v1/chat/completions": (200, {
+    "POST /v1/chat/completions": (60, {
         "model": "openai-compatible-loadmock/load-model",
         "messages": _CHAT_MESSAGES, "max_tokens": 16}),
-    "POST /v1/chat/completions (stream)": (200, {
+    "POST /v1/chat/completions (stream)": (60, {
         "model": "openai-compatible-loadmock/load-model",
         "messages": _CHAT_MESSAGES, "max_tokens": 16, "stream": True}),
-    "POST /v1/chat/completions (combo)": (250, {
+    "POST /v1/chat/completions (combo)": (80, {
         "model": "combo-0",
         "messages": _CHAT_MESSAGES, "max_tokens": 16}),
 }

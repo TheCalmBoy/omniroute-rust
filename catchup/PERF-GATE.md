@@ -74,3 +74,37 @@ quotas 33, analytics 29, stats/providers 28, logs 26, combos 26,
 settings 25ms. Budgets cut from 200-1000ms to 100-300ms (~3-4x
 worst observed). New home/chat surfaces start at 100-250ms and get
 the same treatment from their first CI artifacts.
+
+3. **RSS: allocator arenas, not live data (peak 805 -> 113MB).**
+   After the stampede fix, warm RSS was ~77MB but the hammer left
+   peak/settled at 168-238MB. Live data was small (biggest
+   responses: connections 271KB, history 267KB, catalog 255KB);
+   the retention was mimalloc eagerly committing arenas and
+   delaying purge, plus per-request Value-tree clones. Fixes:
+   dashboard cache stores serialised bytes, embedded provider
+   catalog parsed once, catalog/combo-health join the single-flight
+   cache (keys carry connection/combo/prefix generations so edits
+   show immediately), connections/history serialise borrowed rows
+   on a blocking thread, SQLite read connections use a 256KB page
+   cache and the analytics scan drops its ORDER BY, tokio threads
+   capped (<=4 workers, 8 blocking), and mimalloc is tuned at
+   startup via `mi_option_set_default` (arena_eager_commit=0,
+   purge_delay=0, arena_purge_mult=1; operator MIMALLOC_* env
+   still wins -- setting env in main was too late, the allocator
+   reads it before main).
+
+## Final evidence (2026-12-19, CI run 50527229331, PR #217)
+
+All 23 tasks, 1104 requests, 0 errors, mock hits 147/147.
+Worst p95 27ms (models, provider-connections); history 26ms;
+chat direct/stream/combo p95 11/9/9ms; home endpoints p95
+7-14ms. RSS warm 51MB, peak 113MB, settled 94MB (budget 150MB).
+Budgets then tightened again to ~3x worst observed p95 across
+the fix runs (most surfaces 50-80ms, history/models 150ms,
+chat 60-80ms).
+
+Known seed-realism gaps: `loadprov-*` providers are not registry
+providers, so provider-quotas/account-quotas/combos/models
+responses are smaller than Pedro's real ones (564B/13B/13B/32KB).
+The compute paths are exercised; payload-size realism for those
+four is a follow-up if they ever regress.
