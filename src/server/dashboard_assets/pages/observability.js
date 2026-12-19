@@ -39,7 +39,21 @@
 
 /* ── logs: table-first (Preact, slice 4) ──────────────────────────────── */
 .ui-page.lg { max-width: none; }
-.lg-card { display: flex; flex-direction: column; min-width: 0; }
+.lg-card { display: flex; flex-direction: column; min-width: 0; overflow: visible; }
+.lg-card > .ui-toolbar { border-radius: var(--r-2) var(--r-2) 0 0; }
+.lg-card > .lg-table-wrap, .lg-card > .lg-state { border-radius: 0 0 var(--r-2) var(--r-2); }
+.lg-quick { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--sp-3); padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }
+.lg-qgroup { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.lg-qlabel { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); font-weight: 650; margin-right: 2px; }
+.lg-qchip { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 2px 9px; border: 1px solid var(--color-border); border-radius: 999px; background: var(--color-bg-alt); color: var(--color-text-muted); font: inherit; font-size: var(--fs-2); cursor: pointer; max-width: 190px; }
+.lg-qchip .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lg-qchip .n { font-size: var(--fs-1); font-variant-numeric: tabular-nums; opacity: .75; }
+.lg-qchip:hover:not(:disabled) { color: var(--color-text-main); border-color: var(--color-text-muted); }
+.lg-qchip[aria-pressed="true"] { color: var(--color-primary); border-color: color-mix(in srgb, var(--color-primary) 55%, transparent); background: color-mix(in srgb, var(--color-primary) 12%, transparent); font-weight: 600; }
+.lg-qchip:disabled { opacity: .45; cursor: not-allowed; }
+.lg-qchip:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2px; }
+.lg-qmore { background: none; border: 0; color: var(--color-text-muted); font: inherit; font-size: var(--fs-2); cursor: pointer; padding: 2px 4px; text-decoration: underline; text-underline-offset: 3px; }
+.lg-qmore:hover { color: var(--color-primary); }
 .lg-toolbar { flex-wrap: wrap; overflow: visible; row-gap: var(--sp-2); }
 .lg-toolbar .ui-search { flex: 1 1 220px; max-width: 420px; }
 .lg-live-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--color-text-muted); display: inline-block; }
@@ -576,7 +590,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
       const FACET_KEY = { status: 'status_class', provider: 'provider',
         combo: 'combo', endpoint: 'endpoint' };
-      const facetEntries = (group) => {
+      const facetEntries = (group, ignoreQ) => {
         let entries;
         if (server && meta.facets && meta.facets[FACET_KEY[group]]) {
           entries = (meta.facets[FACET_KEY[group]].values || [])
@@ -597,7 +611,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         for (const v of filters[group]) {
           if (!entries.some(([k]) => k === v)) entries.unshift([v, 0]);
         }
-        return entries.filter(([k]) => !facetQ ||
+        return entries.filter(([k]) => ignoreQ || !facetQ ||
           k.toLowerCase().includes(facetQ.trim().toLowerCase()));
       };
       const facetDistinct = (group) => (server && meta.facets && meta.facets[FACET_KEY[group]]
@@ -711,6 +725,36 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${distinct > 50 ? html`<span class="lg-facet-note">top 50 of ${fmtExact(distinct)} values</span>` : null}
           </div>
         </div>`;
+      };
+
+      /* Quick filters: the values people reach for most, inline as toggle
+         chips instead of buried in the Filters popover (which keeps the
+         full searchable lists + endpoint). Top values by count; selected
+         values always stay visible. */
+      const quickGroup = (group, label, cap) => {
+        const all = facetEntries(group, true)
+          .filter(([k]) => !BUCKETS.includes(k));
+        const shownQ = all.slice(0, cap);
+        for (const v of filters[group]) {
+          if (!shownQ.some(([k]) => k === v)) {
+            shownQ.push(all.find(([k]) => k === v) || [v, 0]);
+          }
+        }
+        if (!shownQ.length) return null;
+        const more = Math.max(0, facetDistinct(group) - shownQ.length,
+          all.length - shownQ.length);
+        return html`<span class="lg-qgroup" role="group" aria-label=${label + ' quick filter'}>
+          <span class="lg-qlabel">${label}</span>
+          ${shownQ.map(([k, n]) => html`
+            <button type="button" class="lg-qchip" key=${k} title=${k}
+              aria-pressed=${String(filters[group].includes(k))}
+              disabled=${n === 0 && !filters[group].includes(k)}
+              onClick=${() => toggleFacet(group, k, !filters[group].includes(k))}>
+              <span class="lbl">${k}</span><span class="n">${fmtExact(n)}</span>
+            </button>`)}
+          ${more > 0 ? html`<button type="button" class="lg-qmore"
+            onClick=${() => setFiltersOpen(true)}>+${fmtExact(more)} more</button>` : null}
+        </span>`;
       };
 
       const chips = [
@@ -913,6 +957,19 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               </span>
               <${Button} variant="primary" icon="download" onClick=${openExport}>Export</${Button}>
             </${Toolbar}>
+            <div class="lg-quick" aria-label="Quick filters">
+              ${quickGroup('status', 'Status', 4)}
+              ${quickGroup('provider', 'Provider', 6)}
+              ${quickGroup('combo', 'Combo', 4)}
+              <span class="lg-qgroup" role="group" aria-label="Stream quick filter">
+                <button type="button" class="lg-qchip"
+                  aria-pressed=${String(filters.streamOnly)}
+                  onClick=${() => { setPage(0); setFilters((f) => ({ ...f, streamOnly: !f.streamOnly })); }}>
+                  <span class="lbl">Stream only</span>
+                  ${streamCount != null ? html`<span class="n">${fmtExact(streamCount)}</span>` : null}
+                </button>
+              </span>
+            </div>
             ${chips.length ? html`
               <div class="lg-chips" aria-label="Active filters">
                 ${chips.map(([group, value]) => html`

@@ -184,8 +184,10 @@
   font-size: var(--fs-3);
   outline: none;
   width: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
 }
-.ui-search .material-symbols-outlined { font-size: 16px; color: var(--color-text-muted); }
+.ui-search .material-symbols-outlined { font-size: 16px; color: var(--color-text-muted); flex: 0 0 auto; }
 
 /* segmented control — replaces pill walls */
 .ui-seg {
@@ -754,7 +756,7 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):disabled {
 /* ── popover (kit Popover; filters live here, never as a pill wall) ─────── */
 .ui-popover {
   position: absolute; top: calc(100% + 6px); left: 0; z-index: 50;
-  width: min(560px, calc(100vw - 32px)); max-height: min(70vh, 560px); overflow: auto;
+  width: min(560px, calc(100vw - 32px)); max-height: min(70vh, 560px); overflow: auto; overscroll-behavior: contain;
   background: var(--color-surface); border: 1px solid var(--color-border);
   border-radius: var(--r-2); box-shadow: var(--ui-shadow-dialog);
   padding: var(--sp-4);
