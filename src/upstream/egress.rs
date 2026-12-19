@@ -1591,17 +1591,53 @@ impl EgressPlan {
         provider: &str,
         account_proxy_url: Option<&str>,
     ) -> Result<Self, String> {
+        Self::resolve_parts_account(store, provider, None, account_proxy_url)
+    }
+
+    /// [`Self::resolve_parts`] plus the account tier stored by proxy id
+    /// (`account_proxies` in `proxies.json`). Precedence for the layer:
+    /// the connection's own `proxy_url` (a hand-set tunnel always wins, so
+    /// editing it in the dashboard is never shadowed by a stale pin), then
+    /// the account pin — the only way a Cloudflare relay, which has no
+    /// tunnel URL, can pin one account — then the provider assignment.
+    pub fn resolve_parts_account(
+        store: &crate::server::proxies_admin::ProxyStore,
+        provider: &str,
+        connection_id: Option<&str>,
+        account_proxy_url: Option<&str>,
+    ) -> Result<Self, String> {
         if !store.proxies_enabled() {
             return Ok(Self::default());
         }
         let mut plan = Self::default();
-        match account_proxy_url.map(str::trim).filter(|url| !url.is_empty()) {
+        match account_proxy_url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
             Some(url) => {
                 plan.layer = Some(Hop::from_url(url)?);
                 plan.source = EgressSource::Account;
             }
             None => {
-                if let Some(proxy_id) = store.provider_proxy(provider) {
+                let account_pin = connection_id
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .and_then(|id| store.account_proxy(id).map(|proxy_id| (id, proxy_id)));
+                if let Some((connection_id, proxy_id)) = account_pin {
+                    let record = store.get(&proxy_id).ok_or_else(|| {
+                        format!(
+                            "connection '{connection_id}' is assigned proxy '{proxy_id}', which is no \
+                             longer in the store"
+                        )
+                    })?;
+                    if !record.enabled {
+                        return Err(format!(
+                            "connection '{connection_id}' is assigned proxy '{proxy_id}', which is disabled"
+                        ));
+                    }
+                    plan.layer = Some(Hop::from_record(&record)?);
+                    plan.source = EgressSource::Account;
+                } else if let Some(proxy_id) = store.provider_proxy(provider) {
                     let record = store.get(&proxy_id).ok_or_else(|| {
                         format!(
                             "provider '{provider}' is assigned proxy '{proxy_id}', which is no \
@@ -1620,11 +1656,14 @@ impl EgressPlan {
         }
         let chain = store.upstream();
         if chain.enabled {
-            let proxy_id = chain.proxy_id.as_deref().ok_or_else(|| {
-                "the upstream chain is enabled but names no proxy".to_string()
-            })?;
+            let proxy_id = chain
+                .proxy_id
+                .as_deref()
+                .ok_or_else(|| "the upstream chain is enabled but names no proxy".to_string())?;
             let record = store.get(proxy_id).ok_or_else(|| {
-                format!("the upstream chain names proxy '{proxy_id}', which is no longer in the store")
+                format!(
+                    "the upstream chain names proxy '{proxy_id}', which is no longer in the store"
+                )
             })?;
             if !record.enabled {
                 return Err(format!(
@@ -1756,7 +1795,12 @@ impl Egress {
         provider: &str,
         account: &crate::state::AccountCredential,
     ) -> Result<EgressPlan, String> {
-        EgressPlan::resolve_parts(&state.proxies, provider, account.proxy_url.as_deref())
+        EgressPlan::resolve_parts_account(
+            &state.proxies,
+            provider,
+            Some(&account.connection_id),
+            account.proxy_url.as_deref(),
+        )
     }
 }
 
@@ -2384,6 +2428,55 @@ mod plan_tests {
         // Account still wins over the chain when the two can compose; here both
         // are tunnels, so the plan refuses rather than dropping one silently.
         assert!(EgressPlan::resolve_parts(&store, "openai", Some("http://127.0.0.1:7890")).is_err());
+    }
+
+    #[test]
+    fn an_account_relay_pin_beats_the_provider_assignment() {
+        let (_dir, store) = store();
+        store
+            .upsert(record(
+                "proxy-provider",
+                StoredKind::Http,
+                "http://10.0.0.2:3128",
+            ))
+            .unwrap();
+        let mut relay = record("proxy-relay", StoredKind::CfRelay, "https://relay.example");
+        relay.relay_token = Some("token".to_string());
+        store.upsert(relay).unwrap();
+        store
+            .set_provider_proxy("openai", Some("proxy-provider"))
+            .unwrap();
+        store
+            .set_account_proxy("conn-1", Some("proxy-relay"))
+            .unwrap();
+
+        let pinned =
+            EgressPlan::resolve_parts_account(&store, "openai", Some("conn-1"), None).unwrap();
+        assert_eq!(pinned.source, EgressSource::Account);
+        assert_eq!(
+            pinned.relay().map(|(origin, _)| origin),
+            Some("https://relay.example")
+        );
+
+        // Another account of the same provider keeps the provider exit.
+        let other =
+            EgressPlan::resolve_parts_account(&store, "openai", Some("conn-2"), None).unwrap();
+        assert_eq!(other.source, EgressSource::Provider);
+
+        // A hand-set tunnel URL on the account outranks the pin.
+        let tunnel = EgressPlan::resolve_parts_account(
+            &store,
+            "openai",
+            Some("conn-1"),
+            Some("socks5h://127.0.0.1:1080"),
+        )
+        .unwrap();
+        assert_eq!(tunnel.proxy_url(), Some("socks5h://127.0.0.1:1080"));
+        assert_eq!(tunnel.relay().map(|(origin, _)| origin), None);
+
+        // Deleting the pinned proxy clears the pin instead of failing closed.
+        store.remove("proxy-relay").unwrap();
+        assert_eq!(store.account_proxy("conn-1"), None);
     }
 
     #[test]
