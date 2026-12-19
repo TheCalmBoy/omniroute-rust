@@ -191,6 +191,15 @@ pub fn require_operator(
     if state.config.api_key.is_none() && keys_empty && !state.auth.login_enabled {
         return Ok(()); // local-dev default, same policy as management
     }
+    // An invalid/expired session token is 401 (log in again); a
+    // non-session credential is 403 (right kind of login, wrong
+    // credential class for this surface).
+    if session_token(headers).is_some() {
+        return Err(crate::errors::ApiError::new(
+            401,
+            format!("session expired for {surface}: log in via /v1/auth/login"),
+        ));
+    }
     Err(crate::errors::ApiError::new(
         if bearer(headers).is_some() { 403 } else { 401 },
         if bearer(headers).is_some() {
@@ -207,4 +216,42 @@ pub fn require_management(
     headers: &HeaderMap,
 ) -> Result<(), crate::errors::ApiError> {
     management_allowed(state, headers)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with_bearer(value: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(v) = value {
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {v}").parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn operator_gate_distinguishes_expired_session_from_api_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        // Expired/invalid session: 401 so the dashboard prompts re-login.
+        let err = require_operator(&state, &headers_with_bearer(Some("sess_expired")), "vault passphrase")
+            .unwrap_err();
+        assert_eq!(err.status, 401);
+        assert!(err.message.contains("session expired"), "{}", err.message);
+        // Non-session credential: 403, API keys never reach this surface.
+        let err = require_operator(&state, &headers_with_bearer(Some("sk-admin")), "vault passphrase")
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        // No credential at all: 401.
+        let err = require_operator(&state, &headers_with_bearer(None), "vault passphrase")
+            .unwrap_err();
+        assert_eq!(err.status, 401);
+    }
 }
