@@ -157,6 +157,26 @@
     return flat.filter(Boolean).map((target) => ({ target, weight: 0, quota: false, hidden: false, label: '', enabled: true, schedule: null, connectionId: '', allowedConnectionIds: [] }));
   }
 
+  // Display-only shortening: imported targets can embed scaffolding like
+  // "dpsk-b-model-1-dpsk-deepseek-v4-1-flash-free-<uuid>". Show the short
+  // provider/model form; the full target stays in the tooltip and in the
+  // expanded step editor, and routing/saving always use the raw target.
+  function shortTarget(target) {
+    let t = String(target || '').trim()
+      .replace(/[-_/][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, '');
+    if (!t.includes('/')) {
+      const m = t.match(/^(.+?)-model-\d+-(.+)$/);
+      if (m) {
+        let model = m[2];
+        const head = m[1].split('-')[0];
+        if (head && model.startsWith(head + '-')) model = model.slice(head.length + 1);
+        t = `${m[1]}/${model}`;
+      }
+    }
+    return t;
+  }
+  const stepTitle = (t) => (t.label ? `${t.label} · ` : '') + shortTarget(t.target);
+
   // ── nested combos ───────────────────────────────────────────────────
   // A step may name another combo (bare name or combo/<name>) or an auto/*
   // virtual combo. Backend expands it, but today only the outermost
@@ -464,7 +484,7 @@
       ${targets.length ? `<ol class="cb-steps-preview">${preview.map((t, i) => {
         const flags = stepFlags(t);
         return `<li><span class="cb-step-no">${i + 1}</span>
-          <span class="cb-step-target" title="${esc(t.target)}">${esc(t.label || t.target)}</span>
+          <span class="cb-step-target" title="${esc(t.target)}">${esc(stepTitle(t))}</span>
           ${flags.length ? `<span class="ui-chip">${esc(flags.join(' · '))}</span>` : ''}</li>`;
       }).join('')}${targets.length > preview.length ? `<li class="cb-step-more">+${targets.length - preview.length} more steps${enabled.length !== targets.length ? ` · ${enabled.length} on` : ''}</li>` : ''}</ol>`
         : '<div class="ui-small ui-muted">No steps yet — this combo routes to nothing.</div>'}
@@ -1047,7 +1067,7 @@
         ${warnings.length ? html`<div class="ui-error" role="status"><ul>${warnings.map((w) => html`<li>${w}</li>`)}</ul></div>` : null}
         ${ctxDistinct.length > 1 ? html`<div class="ui-error" role="status">
           Mixed context windows across ${ctxSteps.length} step${ctxSteps.length === 1 ? '' : 's'}: ${ctxDistinct.map((v) => `${fmtCtx(v)} ctx ×${ctxSteps.filter((x) => x.ctx === v).length}`).join(' · ')}
-          (smallest first: ${ctxSteps.slice().sort((a, b) => a.ctx - b.ctx).slice(0, 3).map((x) => `step ${x.i + 1} (${x.target}) ${fmtCtx(x.ctx)}`).join(' · ')}${ctxSteps.length > 3 ? ` · +${ctxSteps.length - 3} more` : ''}).
+          (smallest first: ${ctxSteps.slice().sort((a, b) => a.ctx - b.ctx).slice(0, 3).map((x) => `step ${x.i + 1} (${shortTarget(x.target)}) ${fmtCtx(x.ctx)}`).join(' · ')}${ctxSteps.length > 3 ? ` · +${ctxSteps.length - 3} more` : ''}).
           Requests larger than the smaller window (${fmtCtx(ctxDistinct[0])}) skip that step; if a request also exceeds the larger window (${fmtCtx(ctxDistinct[ctxDistinct.length - 1])}) it fails — there is no truncation or compression escalation to make it fit.
         </div>` : ctxSteps.length ? html`<div class="ui-small ui-muted" role="status">
           Assumed context window ${fmtCtx(ctxDistinct[0])} ctx on ${ctxSteps.length} step${ctxSteps.length === 1 ? '' : 's'}.
@@ -1131,7 +1151,7 @@
               onDrop=${(e) => { e.preventDefault(); dropOn(t.uid); }}>
               <div class="cb-step-head">
                 <span class="cb-grip" title="Drag to reorder"><${Icon} name="drag_indicator" /><b class="cb-ord">${i + 1}</b></span>
-                <code class="cb-target" title=${t.target}>${t.label ? `${t.label} · ` : ''}${t.target}</code>
+                <code class="cb-target" title=${t.target}>${stepTitle(t)}</code>
                 ${capChips(t.target)}
                 ${(() => { const n = nestedOf(t.target); if (!n) return null;
                   return html`<span class="cb-nested">
@@ -1178,7 +1198,7 @@
                 return html`<div class="cb-nested-members">
                   <div class="ui-small"><b>${n.name}</b> · ${stratLabel(n.strategy)} · ${n.combo.enabled === false ? 'disabled (does not resolve as a step)' : 'enabled'}</div>
                   ${n.strategy !== 'priority' ? html`<div class="cb-nested-warn" role="status">“${n.name}” routes its own members by ${stratLabel(n.strategy)} when this combo reaches it.</div>` : null}
-                  ${n.members.length ? html`<ol>${n.members.slice(0, 50).map((m) => html`<li><code>${m.target}</code>${m.enabled === false ? ' (disabled)' : ''}${nestedOf(m.target) ? ` — nested combo, ${stratLabel(nestedOf(m.target).strategy)}` : ''}</li>`)}</ol>
+                  ${n.members.length ? html`<ol>${n.members.slice(0, 50).map((m) => html`<li><code title=${m.target}>${stepTitle(m)}</code>${m.enabled === false ? ' (disabled)' : ''}${nestedOf(m.target) ? ` — nested combo, ${stratLabel(nestedOf(m.target).strategy)}` : ''}</li>`)}</ol>
                     ${n.members.length > 50 ? html`<div class="ui-small ui-muted">+${n.members.length - 50} more members — open that combo to see them all.</div>` : null}`
                     : html`<div class="ui-small ui-muted">No members saved on this combo.</div>`}
                 </div>`; })()}
