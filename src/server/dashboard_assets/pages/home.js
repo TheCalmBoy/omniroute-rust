@@ -51,10 +51,19 @@ const percentile = (sorted, p) => {
 };
 
 const providerStatus = (r) => {
-  if (r.enabled === false || r.active === false || r.hasKey === false || r.has_key === false) return 'disabled';
+  const req = numOr(r.requests, 0), err = numOr(r.errors, 0);
+  // A keyless-but-connected provider (local/base-url connection) is not
+  // disabled, and neither is one that has actually served traffic in the
+  // window; only a no-key, unconnected, idle row is.
+  if (r.enabled === false || r.active === false) return 'disabled';
+  if ((r.hasKey === false || r.has_key === false) && r.connected !== true && req === 0) {
+    return 'disabled';
+  }
   if (numOr(r.cooldownMs ?? r.cooldown_ms, 0) > 0) return 'cooldown';
+  // /v1/stats/providers reports an errors count, not last_error: a provider
+  // whose every request failed is erroring, not "active".
   if (r.last_error || r.error || r.health === 'error' || r.connected === false ||
-      r.status === 'error' || r.status === 'failed') return 'error';
+      r.status === 'error' || r.status === 'failed' || (req > 0 && err >= req)) return 'error';
   return 'ok';
 };
 const STATUS_ORDER = { error: 0, cooldown: 1, ok: 2, disabled: 3 };
@@ -236,7 +245,10 @@ function Overview() {
     } else if (r._status === 'error') {
       attention.push({ tone: 'err', icon: 'error',
         text: `${r.provider || r.name || r.id} erroring`,
-        sub: String(r.last_error || r.error || 'see providers').slice(0, 64) });
+        sub: String(r.last_error || r.error ||
+          (numOr(r.errors, 0) > 0
+            ? `${fmtExact(r.errors)} of ${fmtExact(r.requests)} requests failed`
+            : 'see providers')).slice(0, 64) });
     }
   }
   if (lowestRemaining != null && lowestRemaining < 25) {
@@ -246,7 +258,7 @@ function Overview() {
   }
   if (gatedMs > 0) {
     attention.push({ tone: 'warn', icon: 'pause_circle',
-      text: 'opencode subscription quota gated',
+      text: 'OpenCode subscription quota gated',
       sub: `parked for ${fmtDur(gatedMs)}` });
   }
   if (freeExhausted) {
@@ -294,8 +306,12 @@ function Overview() {
   const loadingMain = analytics.loading && !analytics.data;
   const copyEndpoint = async () => {
     const url = location.origin + '/v1';
-    try { await navigator.clipboard.writeText(url); } catch (e) { /* toast below still names it */ }
-    if (typeof window.toast === 'function') window.toast('endpoint copied: ' + url, true);
+    let copied = false;
+    try { await navigator.clipboard.writeText(url); copied = true; } catch (e) { copied = false; }
+    if (typeof window.toast === 'function') {
+      window.toast(copied ? 'endpoint copied: ' + url
+        : 'could not copy — endpoint is ' + url, copied);
+    }
   };
   const grid2 = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:12px';
 
@@ -405,7 +421,7 @@ function Overview() {
                       error=${a.error}
                       windows=${a.windows.map((w) => ({ kind: w.kind, left: w.remainingPercent, resets: w.resetsAtMs }))} />`)}
                   ${subWindows.length ? html`
-                    <${QuotaTile} title="opencode · subscription"
+                    <${QuotaTile} title="OpenCode · subscription"
                       meta=${sub?.fetchedAtMs || sub?.fetched_at_ms
                         ? 'read ' + agoLabel(sub.fetchedAtMs ?? sub.fetched_at_ms) : null}
                       badge=${gatedMs > 0 ? html`<${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}
@@ -488,6 +504,9 @@ function Overview() {
                     </div>
                     <span style="margin-left:auto"><${Badge} tone=${a.tone}>${a.tone === 'err' ? 'error' : 'warning'}</${Badge}></span>
                   </div>`)}
+                ${attention.length > 6
+                  ? html`<div class="ui-small ui-muted">+${fmtExact(attention.length - 6)} more — see provider health and quota below</div>`
+                  : null}
               </div>`
             : html`<${Empty} icon="check_circle"
                 text="Nothing needs attention — no cooldowns, quota warnings, gated lanes or degraded combos." />`}
@@ -584,16 +603,24 @@ function Overview() {
                     numOr(r.completion_tokens ?? r.completionTokens, 0);
                   return html`<span title=${fmtExact(t)}>${t ? fmtCompact(t) : '—'}</span>`;
                 }
-                if (c.key === 'latency') return msLabel(r.avg_latency_ms ?? r.avgLatencyMs);
+                if (c.key === 'latency') {
+                  return numOr(r.requests, 0) > 0 || r.requests == null
+                    ? msLabel(r.avg_latency_ms ?? r.avgLatencyMs) : '—';
+                }
                 if (c.key === 'detail') {
                   if (r._status === 'cooldown') {
                     return html`<span class="ui-small ui-muted">
                       ${fmtDur(numOr(r.cooldownMs ?? r.cooldown_ms, 0))} cooldown</span>`;
                   }
                   const e = r.last_error || r.error;
-                  return e
-                    ? html`<span class="ui-small ui-muted" title=${String(e)}>${String(e).slice(0, 48)}</span>`
-                    : html`<span class="ui-small ui-muted">ready</span>`;
+                  if (e) return html`<span class="ui-small ui-muted" title=${String(e)}>${String(e).slice(0, 48)}</span>`;
+                  if (numOr(r.errors, 0) > 0) {
+                    return html`<span class="ui-small ui-muted">${fmtExact(r.errors)} of ${fmtExact(r.requests)} failed</span>`;
+                  }
+                  if (r._status === 'disabled') {
+                    return html`<span class="ui-small ui-muted">${r.hasKey === false || r.has_key === false ? 'no key configured' : 'disabled'}</span>`;
+                  }
+                  return html`<span class="ui-small ui-muted">ready</span>`;
                 }
                 return null;
               }} />`}
@@ -613,7 +640,7 @@ function Overview() {
                 { key: 'latency', label: 'Latency', align: 'right', width: '92px' },
               ]}
               rows=${recentErrors}
-              rowKey=${(r, i) => r.seq ?? i}
+              rowKey=${(r) => `${r.boot ?? ''}-${r.seq ?? r.ts_ms ?? ''}`}
               render=${(r, c) => {
                 if (c.key === 'when') return html`<span class="ui-muted">${agoLabel(r.ts_ms)}</span>`;
                 if (c.key === 'status') return html`
