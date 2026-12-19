@@ -298,6 +298,7 @@ pub struct LogFilter {
 /// One durable logs result: newest-first candidate rows (capped by the
 /// caller's fetch bound), the true matched total, and facet counts over
 /// the whole matched set as `(dimension, [(value, count)])`.
+#[derive(Clone)]
 pub struct LogPage {
     pub rows: Vec<HistoryRecord>,
     pub total: usize,
@@ -340,7 +341,10 @@ pub struct HistoryWriter {
     seq: Arc<AtomicU64>,
     backend: Backend,
     store: Option<Arc<Store>>,
-}
+    /// 2s logs-page cache: live-tail polls and concurrent dashboard
+    /// loads repeat the same facet scan over up to 400k rows; the ring
+    /// half stays live, durable history changes at writer-flush cadence.
+    logs_cache: Arc<Mutex<Option<(String, std::time::Instant, LogPage)>>>,
 
 impl HistoryWriter {
     /// A writer that persists no request history. Used by
@@ -358,6 +362,7 @@ impl HistoryWriter {
             seq: Arc::new(AtomicU64::new(0)),
             backend: Backend::Disabled,
             store: None,
+            logs_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -408,6 +413,7 @@ impl HistoryWriter {
                             seq: Arc::new(AtomicU64::new(0)),
                             backend: Backend::Sqlite,
                             store: Some(store),
+                            logs_cache: Arc::new(Mutex::new(None)),
                         };
                     }
                     Err(e) => {
@@ -471,6 +477,7 @@ impl HistoryWriter {
             seq: Arc::new(AtomicU64::new(0)),
             backend: Backend::Jsonl,
             store: None,
+            logs_cache: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -615,6 +622,14 @@ impl HistoryWriter {
         fetch: usize,
     ) -> Option<LogPage> {
         let store = self.store.as_ref()?;
+        let cache_key = format!("{filter:?}|{until_inclusive_ms:?}|{fetch}");
+        if let Ok(cache) = self.logs_cache.lock() {
+            if let Some((key, at, page)) = cache.as_ref() {
+                if *key == cache_key && at.elapsed() < std::time::Duration::from_secs(2) {
+                    return Some(page.clone());
+                }
+            }
+        }
         let conn = store
             .readers
             .lock()
@@ -630,6 +645,11 @@ impl HistoryWriter {
         if let Ok(mut pool) = store.readers.lock() {
             if pool.len() < 4 {
                 pool.push(conn);
+            }
+        }
+        if let Some(page) = &result {
+            if let Ok(mut cache) = self.logs_cache.lock() {
+                *cache = Some((cache_key, std::time::Instant::now(), page.clone()));
             }
         }
         result
