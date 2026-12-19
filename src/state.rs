@@ -409,6 +409,14 @@ pub struct AppState {
     /// it (`live_groups`); a pristine or pre-migration document must not
     /// override boot config (env/toml) with built-in defaults.
     pub settings: std::sync::RwLock<crate::server::settings::Settings>,
+    /// Single-flight gate for state-replacing applies (backup restore /
+    /// sqlite import) on THIS gateway instance. It must not be a
+    /// process-wide static: parallel tests each run their own gateway
+    /// with its own data dir, and a global gate made one test's restore
+    /// answer a sibling's with 409 in_progress — the recurring
+    /// one-green-one-red CI failure. Two applies on the same instance
+    /// still conflict, which is the operator-facing contract.
+    pub backup_apply: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Upstream timeouts actually in force for a dispatch: the live
@@ -602,7 +610,7 @@ impl AppState {
         // explicitly enables dump via POST /v1/compression.
         let auth_store = crate::server::security::AuthStore::new(
             &config.data_dir,
-            std::env::var("OMNIROUTE_ADMIN_PASSWORD").ok(),
+            config.admin_password.clone(),
         );
         let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
         let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
@@ -621,10 +629,8 @@ impl AppState {
         let history_retention_days = if settings_doc.group_live("log_retention") {
             u64::from(settings_doc.log_retention.max_age_days).max(1)
         } else {
-            std::env::var("OMNIROUTE_HISTORY_RETENTION_DAYS")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|d| *d > 0)
+            config
+                .history_retention_days
                 .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS)
         };
         let history = crate::history::HistoryWriter::start(
@@ -697,6 +703,7 @@ impl AppState {
             selection,
             selection_config: std::sync::RwLock::new(selection_config),
             settings: std::sync::RwLock::new(settings_doc),
+            backup_apply: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -813,6 +820,8 @@ impl AppState {
             tuning: std::collections::HashMap::new(),
             combos,
             log_level: "info".into(),
+            admin_password: None,
+            history_retention_days: None,
         };
         // Tests produce hundreds of synthetic requests; persisting them would
         // litter the temp dir and slow every suite. API parity is preserved by
