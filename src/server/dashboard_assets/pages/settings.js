@@ -1986,7 +1986,7 @@
 .lb3-avatar{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;flex:0 0 auto;background:var(--ci-color-accent-surface-subtle);color:var(--color-primary);font-weight:650}
 .lb3-linkbtn{background:none;border:0;padding:4px 2px;min-height:24px;font:inherit;font-weight:650;color:var(--color-primary);text-decoration:underline;cursor:pointer;text-align:left;overflow-wrap:anywhere}
 .lb3-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.lb3-models{margin:6px 0 0;padding-left:18px;max-height:180px;overflow:auto}
+.lb3-models{margin:6px 0 0;padding:6px 6px 6px 24px;height:180px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;border:1px solid var(--color-border);border-radius:8px}
 .lb3-share{min-width:130px}
 @media(max-width:720px){.lb3-search{max-width:none}.lb3-grid{grid-template-columns:1fr}}
 `;
@@ -2186,7 +2186,7 @@
       return html`<${Shell} title="Local services"
         sub="Local inference providers (Ollama, LM Studio…) and bundled executors. Connections are managed on Providers; this is the live status view."
         actions=${html`<span class="lb3-actions">
-          <${Button} variant="ghost" icon="dns" onClick=${() => { if (typeof setPage === 'function') setPage('providers'); }}>Manage connections<//>
+          <${Button} variant="ghost" icon="dns" onClick=${() => { if (typeof setPage === 'function') setPage('providers', { push: true }); }}>Manage connections<//>
           <${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//></span>`}>
         ${load.data && !local.length && !execs.length ? null : html`<${Toolbar} label="Embedded service controls" standalone wrap>
           <div class="lb3-search"><${Search} id="lb3-es-q" label="Search embedded services"
@@ -2547,12 +2547,10 @@
       };
       const verdictTone = (v) => (v === 'free' ? 'ok' : v === 'paid_or_invalid' ? 'err' : 'warn');
       const openProviders = (provider) => {
-        try {
-          const u = new URL(location.href);
-          u.searchParams.set('search', provider);
-          history.replaceState(history.state, '', u.toString());
-        } catch (e) {}
-        if (typeof setPage === 'function') setPage('providers');
+        // Push a new history entry: replacing the Free Tiers entry made
+        // Back skip it and land on whatever tab came before.
+        window.__hostTab = { ...(window.__hostTab || {}), providers: null };
+        if (typeof setPage === 'function') setPage('providers', { push: true, search: provider });
       };
       async function refreshDiscovery() {
         try {
@@ -2659,12 +2657,11 @@
                   <${Badge} tone="accent">${t.category || 'apikey'}<//>
                   ${arr(t.capabilityTags).map((k) => html`<${Badge} key=${k}>${k}<//>`)}
                   <${Badge}>${fmtExact(t.enabledConnections)} of ${fmtExact(t.totalConnections)} accounts enabled<//>
-                  <${Badge}>${models.length} models<//>
+                  <${Badge}>${models.length} free models<//>
                 </div>
-                ${models.length ? html`<details><summary aria-label=${models.length + ' models for ' + (t.name || t.provider)}>
-                    ${models.length} models</summary>
-                    <ul class="lb3-models">${models.slice(0, 20).map((m) => html`<li key=${m}>${m}</li>`)}
-                    ${models.length > 20 ? html`<li class="lb3-detail">+${models.length - 20} more</li>` : null}</ul>
+                ${models.length ? html`<details><summary aria-label=${models.length + ' free models for ' + (t.name || t.provider)}>
+                    ${models.length} free models</summary>
+                    <ul class="lb3-models" tabindex="0">${models.map((m) => html`<li key=${m}>${m}</li>`)}</ul>
                   </details>` : null}
                 <div class="lb3-actions">
                   ${extLink(t.website, 'Site')}
@@ -2717,8 +2714,7 @@
                 if (col.key === 'quota') return html`<span class="lb3-detail">${quotaText(c.quota)}</span>`;
                 if (col.key === 'models') return models.length
                   ? html`<details><summary aria-label=${models.length + ' models for ' + (c.name || c.id)}>${models.length} models</summary>
-                      <ul class="lb3-models">${models.slice(0, 12).map((m) => html`<li key=${m}>${m}</li>`)}
-                      ${models.length > 12 ? html`<li class="lb3-detail">+${models.length - 12} more</li>` : null}</ul></details>`
+                      <ul class="lb3-models" tabindex="0">${models.map((m) => html`<li key=${m}>${m}</li>`)}</ul></details>`
                   : '—';
                 if (col.key === 'eligibility') return html`<div class="lb3-chips">
                   <${Badge} status=${c.auto_free_eligible ? 'ok' : ''}>${c.auto_free_eligible ? 'auto-free eligible' : 'not auto-free eligible'}<//>

@@ -1647,7 +1647,7 @@
             const combo = card && C.combos.find((c) => c.id === card.dataset.id);
             if (!combo) return;
             const act = btn.dataset.act;
-            if (act === 'open') { focusCombo = combo.name; setPage('combostudio'); return; }
+            if (act === 'open') { focusCombo = combo.name; setPage('combostudio', { push: true }); return; }
             if (act === 'edit') { if (combo.source !== 'config') openEditor(combo); return; }
             if (act === 'dup') { openEditor({ ...combo, id: '', name: `${combo.name}-copy`, source: 'managed' }); return; }
             if (act === 'test') { openTest(combo); return; }
@@ -1749,7 +1749,7 @@
         }
 
         const liveBtn = $('cb-live');
-        if (liveBtn) liveBtn.addEventListener('click', () => setPage('combostudio'));
+        if (liveBtn) liveBtn.addEventListener('click', () => setPage('combostudio', { push: true }));
         const newBtn = $('cb-new');
         if (newBtn) newBtn.addEventListener('click', () => openEditor(null));
 

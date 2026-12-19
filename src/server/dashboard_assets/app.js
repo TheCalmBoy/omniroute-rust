@@ -572,7 +572,7 @@ function pageFromPath() {
 
 // Sync the URL to the entry the user is on, replacing it in place (no history
 // bloat from re-renders) and pushing a real entry on actual navigation.
-function syncPath(id, itemId, { push = false } = {}) {
+function syncPath(id, itemId, { push = false, search = null } = {}) {
   let target = itemId;
   if (!target) {
     const it = navItemFor(id, null);
@@ -586,7 +586,7 @@ function syncPath(id, itemId, { push = false } = {}) {
   if (tabQ) want += '?tab=' + encodeURIComponent(tabQ);
   // A provider detail is a sub-route of Providers: re-rendering the page
   // (language switch, refresh) must not rewrite its URL back to the list.
-  const searchQ = id === 'providers' ? new URLSearchParams(location.search).get('search') : null;
+  const searchQ = id === 'providers' ? (search ?? new URLSearchParams(location.search).get('search')) : null;
   if (searchQ && !tabQ) want += '?search=' + encodeURIComponent(searchQ);
   if (!push && id === 'providers' && /^\/dashboard\/providers\/[^/]+\/?$/.test(location.pathname)
       && !location.pathname.endsWith('/services')) want = location.pathname;
@@ -667,7 +667,7 @@ function wrapHostTabs(id) {
   };
 }
 
-function setPage(id, { sync = true, itemId = null, push = false } = {}) {
+function setPage(id, { sync = true, itemId = null, push = false, search = null } = {}) {
   if (ANALYTICS_SECTION_BY_PAGE[id]) {
     window.__analyticsSection = ANALYTICS_SECTION_BY_PAGE[id];
     id = 'usage'; itemId = 'analytics';
@@ -732,7 +732,7 @@ function setPage(id, { sync = true, itemId = null, push = false } = {}) {
   // Write the URL from the entry we actually resolved (`it`), not the raw
   // argument — on a deep link like /dashboard/logs/activity the caller passes
   // only the page id, and using that would drop the item segment.
-  if (sync) syncPath(id, (it && it.id) || itemId, { push });
+  if (sync) syncPath(id, (it && it.id) || itemId, { push, search });
   // The active row lives in the sidebar DOM; rebuild it whenever the
   // current item may have changed (Back/Forward, deep links).
   const nav = document.getElementById('sidebar-nav');
