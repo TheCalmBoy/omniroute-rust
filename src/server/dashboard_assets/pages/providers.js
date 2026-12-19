@@ -1196,7 +1196,7 @@
               <${Badge} tone=${st.tone} dot>${st.label}<//>
             </div>
             <div class="pv2-chips">${quotaChip(c)}
-              <${Badge} title="Priority within provider">#${g.conns.indexOf(c) + 1}<//>
+              <${Badge} title=${c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)'}>#${g.conns.indexOf(c) + 1}<//>
               <${Badge} tone=${st.k === 'ok' ? 'ok' : st.tone}>health: ${st.k === 'ok' ? 'passing' : st.label.toLowerCase()}<//>
               ${cProxy(c) ? html`<${Badge} title="Sticky per-account egress">per-key proxy: ${cProxy(c)}<//>` : html`<${Badge}>per-key proxy: none<//>`}
               <${Badge}>${models2} models<//>
