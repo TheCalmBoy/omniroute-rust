@@ -142,13 +142,15 @@ pub async fn read_response_error_text(
 /// `apiType` blank and silently disable the feature.
 pub fn should_force_responses_upstream(
     provider: &str,
+    is_compatible: bool,
     api_type: Option<&str>,
     body: &Value,
 ) -> bool {
-    use crate::registry::{get_openai_compatible_type, OPENAI_COMPATIBLE_PREFIX};
+    use crate::registry::get_openai_compatible_type;
 
-    // Only the compatible family is eligible.
-    if !provider.starts_with(OPENAI_COMPATIBLE_PREFIX) {
+    // Only custom compatible endpoints are eligible (short-slug ids
+    // included; the entry flag, not the id spelling, decides).
+    if !is_compatible {
         return false;
     }
     // Objects only — arrays and null are not records.
@@ -208,7 +210,7 @@ pub fn with_forced_responses_upstream(
     body: &Value,
     operator_forced: bool,
 ) -> Option<Format> {
-    let forced = operator_forced || should_force_responses_upstream(provider, api_type, body);
+    let forced = operator_forced || should_force_responses_upstream(provider, entry.is_compatible, api_type, body);
     if !forced {
         return None;
     }
@@ -2346,14 +2348,14 @@ mod tests {
     }
 
     #[test]
-    fn force_responses_needs_the_compatible_family() {
+    fn force_responses_needs_a_compatible_endpoint() {
         assert!(!should_force_responses_upstream(
-            "openai",
+            "openai", false,
             None,
             &mcp_body()
         ));
         assert!(should_force_responses_upstream(
-            "openai-compatible-acme",
+            "openai-compatible-acme", true,
             None,
             &mcp_body()
         ));
@@ -2366,14 +2368,14 @@ mod tests {
             "tools": [{"type": "namespace", "name": "mcp"}]
         });
         assert!(!should_force_responses_upstream(
-            "openai-compatible-acme",
+            "openai-compatible-acme", true,
             None,
             &chat_shaped
         ));
         // `null` counts as present, matching JS `!== undefined`.
         let null_reasoning = json!({"reasoning": null, "tools": [{"type": "namespace"}]});
         assert!(should_force_responses_upstream(
-            "openai-compatible-acme",
+            "openai-compatible-acme", true,
             None,
             &null_reasoning
         ));
@@ -2386,7 +2388,7 @@ mod tests {
             "tools": [{"type": "function", "function": {"name": "f"}}]
         });
         assert!(!should_force_responses_upstream(
-            "openai-compatible-acme",
+            "openai-compatible-acme", true,
             None,
             &plain
         ));
@@ -2395,7 +2397,7 @@ mod tests {
             "tools": [{"type": "tool_search_web"}]
         });
         assert!(should_force_responses_upstream(
-            "openai-compatible-acme",
+            "openai-compatible-acme", true,
             None,
             &search
         ));
@@ -2405,7 +2407,7 @@ mod tests {
     fn force_responses_honours_the_chat_opt_out() {
         // The operator explicitly picked the chat wire: do not override.
         assert!(!should_force_responses_upstream(
-            "openai-compatible-acme",
+            "openai-compatible-acme", true,
             Some("chat"),
             &mcp_body()
         ));
@@ -2414,7 +2416,7 @@ mod tests {
     #[test]
     fn force_responses_skips_connections_already_on_responses() {
         assert!(!should_force_responses_upstream(
-            "openai-compatible-acme",
+            "openai-compatible-acme", true,
             Some("responses"),
             &mcp_body()
         ));

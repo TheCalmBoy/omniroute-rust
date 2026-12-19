@@ -245,26 +245,26 @@ fn parse_request(body: &[u8]) -> Result<OnboardingRequest, String> {
 // Small helpers
 // ---------------------------------------------------------------------------
 
-/// Registry id a catalog provider's connection lives under: the catalog id
-/// itself when the gateway already knows it, else an
-/// `openai-compatible-<id>` family (which is also how the catalog's
-/// connected-state matching recognises it).
+/// Registry id a catalog provider's connection lives under: the
+/// catalog id itself, slugified — short ids only, no
+/// `openai-compatible-` family prefix. Unknown ids declare
+/// `custom_kind: openai` on the connection instead (legacy
+/// `openai-compatible-<id>` connections still match and route).
 fn connection_provider_id(state: &AppState, catalog_id: &str) -> String {
     if state.registry.contains(catalog_id) {
-        catalog_id.to_string()
-    } else {
-        let slug: String = catalog_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect();
-        format!("openai-compatible-{}", slug.trim_matches('-'))
+        return catalog_id.to_string();
     }
+    let slug: String = catalog_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    slug.trim_matches('-').to_string()
 }
 
 /// Remove the operator's key (and anything that looks like a bearer token
@@ -1399,6 +1399,11 @@ async fn run(
     let mut conn = target.clone().unwrap_or_default();
     conn.id = planned_id.clone();
     conn.provider = connection_provider.clone();
+    if !state.registry.contains(&provider.id)
+        && !crate::registry::is_compatible_id(&connection_provider)
+    {
+        conn.custom_kind = Some("openai".to_string());
+    }
     conn.name = name.clone();
     conn.api_key = effective_key.clone();
     conn.base_url = base_url.clone();

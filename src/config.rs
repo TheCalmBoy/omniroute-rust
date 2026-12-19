@@ -1228,6 +1228,7 @@ impl Config {
                     c.model_list.clone(),
                     crate::registry::DynamicFlags {
                         requires_plain_string_content: c.requires_plain_string_content,
+                        ..Default::default()
                     },
                 );
             }
@@ -1255,6 +1256,7 @@ impl Config {
                     t.models.clone(),
                     crate::registry::DynamicFlags {
                         requires_plain_string_content: t.requires_plain_string_content,
+                        ..Default::default()
                     },
                 );
             }
