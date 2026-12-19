@@ -2751,12 +2751,33 @@ async fn health_endpoints_and_404_and_401() {
     let gw = spawn_gateway(Arc::new(AppState::new(test_config(&mock_base, vec![])))).await;
 
     let client = reqwest::Client::new();
-    assert_eq!(client.get(format!("{gw}/healthz")).send().await.unwrap().text().await.unwrap(), "ok\n");
+    // Backward compatible: plain probe still gets exactly `ok\n`...
+    let plain = client.get(format!("{gw}/healthz")).send().await.unwrap();
+    assert_eq!(plain.headers()["x-omniroute-service"], "omniroute-rust");
+    assert_eq!(plain.headers()["x-omniroute-version"], VERSION);
+    let instance_id = plain.headers()["x-omniroute-instance-id"].to_str().unwrap().to_string();
+    assert!(!instance_id.is_empty());
+    assert_eq!(plain.text().await.unwrap(), "ok\n");
+    // ...and `Accept: application/json` gets the identity payload the
+    // Tauri shell verifies (service/version/instance_id, stable per process).
+    let ident = client.get(format!("{gw}/healthz"))
+        .header("accept", "application/json")
+        .send().await.unwrap()
+        .json::<Value>().await.unwrap();
+    assert_eq!(ident["ok"], true);
+    assert_eq!(ident["service"], "omniroute-rust");
+    assert_eq!(ident["version"], VERSION);
+    assert_eq!(ident["instance_id"], instance_id);
+    let head = client.head(format!("{gw}/healthz")).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_eq!(head.headers()["x-omniroute-instance-id"], instance_id);
     assert_eq!(client.get(format!("{gw}/readyz")).send().await.unwrap().status(), 200);
     assert_eq!(client.get(format!("{gw}/livez")).send().await.unwrap().status(), 200);
     let h = client.get(format!("{gw}/api/health")).send().await.unwrap().json::<Value>().await.unwrap();
     assert_eq!(h["ok"], true);
     assert_eq!(h["version"], VERSION);
+    assert_eq!(h["service"], "omniroute-rust");
+    assert_eq!(h["instance_id"], instance_id);
 
     // 404 JSON shape (never HTML)
     let r = client.get(format!("{gw}/v1/nope")).send().await.unwrap();

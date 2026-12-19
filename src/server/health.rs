@@ -1,42 +1,161 @@
 //! Health endpoints (parity: `/healthz`, `/readyz`, `/livez`,
 //! `/api/health(/ping)` in `src/app/healthz/route.ts`).
+//!
+//! Identity contract (for the Tauri shell, see
+//! `catchup/TAURI-HEALTH-CONTRACT.md`): a bare 200 on `/healthz` proves
+//! only that *something* is listening on the port. Every health response
+//! therefore also carries identity headers, and `/healthz` returns a JSON
+//! identity payload when the caller asks for JSON:
+//!
+//! ```http
+//! GET /healthz HTTP/1.1
+//! Accept: application/json
+//!
+//! HTTP/1.1 200 OK
+//! x-omniroute-service: omniroute-rust
+//! x-omniroute-version: 1.2.3
+//! x-omniroute-instance-id: <uuid, stable for the life of the process>
+//!
+//! {"ok":true,"status":"ok","service":"omniroute-rust",
+//!  "version":"1.2.3","instance_id":"<same uuid>"}
+//! ```
+//!
+//! Backward compatibility: without `Accept: application/json` the body is
+//! still exactly `ok\n`, so existing status-code/body probes (systemd,
+//! `omniroute status`, older shells) keep working unchanged; they may
+//! additionally verify the identity headers. `instance_id` is minted once
+//! per process, so a changed value means the gateway restarted (or a
+//! different process now owns the port).
 
 use crate::state::AppState;
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::response::IntoResponse;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-/// `GET /healthz` and `GET /readyz` → `ok\n` (200).
-pub async fn healthz() -> impl IntoResponse {
-    (StatusCode::OK, "ok\n")
+/// Stable service name reported in health identity payloads/headers.
+/// The shell must compare this exactly; do not rename casually.
+pub const SERVICE: &str = "omniroute-rust";
+
+/// Per-process instance id: minted on first use, stable until exit.
+pub fn instance_id() -> &'static str {
+    static INSTANCE_ID: OnceLock<String> = OnceLock::new();
+    INSTANCE_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
 }
 
-/// `HEAD /healthz` → 200 empty.
-pub async fn healthz_head() -> impl IntoResponse {
-    StatusCode::OK
+fn identity_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-omniroute-service", HeaderValue::from_static(SERVICE));
+    headers.insert(
+        "x-omniroute-version",
+        HeaderValue::from_static(crate::VERSION),
+    );
+    if let Ok(v) = HeaderValue::from_str(instance_id()) {
+        headers.insert("x-omniroute-instance-id", v);
+    }
+    headers
 }
 
-/// `GET /livez` → process liveness, always `ok\n` (200).
-pub async fn livez() -> impl IntoResponse {
-    (StatusCode::OK, "ok\n")
+fn wants_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|accept| {
+            accept.split(',').any(|part| {
+                part.split(';')
+                    .next()
+                    .map(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
 }
 
-/// `GET /api/health` → JSON status.
-pub async fn api_health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+fn identity_json(status: &str) -> serde_json::Value {
+    json!({
+        "ok": true,
+        "status": status,
+        "service": SERVICE,
+        "version": crate::VERSION,
+        "instance_id": instance_id(),
+    })
+}
+
+/// `GET /healthz` and `GET /readyz` → `ok\n` (200), or the JSON identity
+/// payload when `Accept: application/json`. Identity headers always.
+pub async fn healthz(headers: HeaderMap) -> Response {
+    if wants_json(&headers) {
+        (StatusCode::OK, identity_headers(), axum::Json(identity_json("ok"))).into_response()
+    } else {
+        (StatusCode::OK, identity_headers(), "ok\n").into_response()
+    }
+}
+
+/// `HEAD /healthz` → 200 empty, identity headers present.
+pub async fn healthz_head() -> Response {
+    (StatusCode::OK, identity_headers()).into_response()
+}
+
+/// `GET /livez` → process liveness, always `ok\n` (200) + identity headers.
+pub async fn livez() -> Response {
+    (StatusCode::OK, identity_headers(), "ok\n").into_response()
+}
+
+/// `GET /api/health` → JSON status (identity fields are additive).
+pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
     let _ = state;
     (
         StatusCode::OK,
-        axum::Json(json!({
-            "ok": true,
-            "status": "healthy",
-            "version": crate::VERSION,
-        })),
+        identity_headers(),
+        axum::Json(identity_json("healthy")),
     )
+        .into_response()
 }
 
 /// `GET /api/health/ping` → DB-readiness probe; gateway has no DB, so 200.
 pub async fn api_health_ping() -> impl IntoResponse {
     (StatusCode::OK, axum::Json(json!({"ok": true, "pong": true})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn accept(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT, HeaderValue::from_str(value).unwrap());
+        headers
+    }
+
+    #[test]
+    fn json_only_when_explicitly_accepted() {
+        assert!(wants_json(&accept("application/json")));
+        assert!(wants_json(&accept("text/html, application/json;q=0.9")));
+        assert!(wants_json(&accept("Application/JSON; charset=utf-8")));
+        // Default probes (curl/reqwest/browsers/systemd) keep `ok\n`.
+        assert!(!wants_json(&accept("*/*")));
+        assert!(!wants_json(&accept("text/html,application/xhtml+xml")));
+        assert!(!wants_json(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn instance_id_is_stable_and_uuid_shaped() {
+        let a = instance_id();
+        assert_eq!(a, instance_id());
+        assert!(uuid::Uuid::parse_str(a).is_ok(), "{a}");
+    }
+
+    #[test]
+    fn identity_payload_and_headers_agree() {
+        let body = identity_json("ok");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["service"], SERVICE);
+        assert_eq!(body["version"], crate::VERSION);
+        assert_eq!(body["instance_id"], instance_id());
+        let headers = identity_headers();
+        assert_eq!(headers["x-omniroute-service"], SERVICE);
+        assert_eq!(headers["x-omniroute-version"], crate::VERSION);
+        assert_eq!(headers["x-omniroute-instance-id"], instance_id());
+    }
 }
