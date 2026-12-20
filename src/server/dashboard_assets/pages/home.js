@@ -22,7 +22,7 @@
 // this by serving from disk).
 
 import {
-  html, useState, useApi, useApiOptional,
+  html, useState, useEffect, useApi, useApiOptional,
   PageHeader, Card, Button, Badge, DataTable, Empty, ErrorBox, Skeleton,
   Icon, Kpi, ShareBar, BarChart, CompactStat, CompactStatSection,
   fmtCompact, fmtExact, fmtPct,
@@ -119,7 +119,7 @@ const QuotaTile = ({ title, meta, badge, error, windows }) => {
 function Overview() {
   const analytics = useApi('/v1/usage/analytics');
   const stats = useApiOptional('/v1/stats');
-  const providerStats = useApiOptional('/v1/stats/providers');
+  const providerStats = useApiOptional('/v1/stats/providers?range=7');
   const providers = useApiOptional('/v1/providers');
   const quotas = useApiOptional('/v1/provider-quotas');
   const accountQuotas = useApiOptional('/v1/account-quotas');
@@ -130,12 +130,23 @@ function Overview() {
   const comboHealth = useApiOptional('/v1/combo-health');
   const history = useApiOptional('/v1/history?days=1&limit=500');
   const [showAllProviders, setShowAllProviders] = useState(false);
+  const [updatedAt, setUpdatedAt] = useState(0);
   const reloadAll = () => {
+    setUpdatedAt(Date.now());
     analytics.reload(); stats.reload(); providerStats.reload(); providers.reload();
     quotas.reload(); accountQuotas.reload(); opencodeUsage.reload();
     opencodeFree.reload(); lanes.reload(); cacheHealth.reload();
     comboHealth.reload(); history.reload();
   };
+  /* Home is a live board: refresh every 30s while visible instead of
+     silently going stale until a manual Refresh. reload() bypasses the
+     10s client cache, so each tick is a real fetch. */
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (!document.hidden) reloadAll();
+    }, 30000);
+    return () => clearInterval(t);
+  }, []);
 
   const trend = arr(analytics.data?.dailyTrend);
   const today = trend[trend.length - 1] || null;
@@ -182,12 +193,19 @@ function Overview() {
 
   const statRows = arr(providerStats.data?.providers);
   const listRows = arr(providers.data?.providers || providers.data);
-  const healthRows = (statRows.length ? statRows : listRows)
+  /* Idle-but-configured providers have no 7d traffic row; keep them
+     visible instead of silently dropping them from health. */
+  const statNames = new Set(statRows.map((r) => r.provider || r.name || r.id));
+  const idleRows = statRows.length
+    ? listRows.filter((r) => !statNames.has(r.provider || r.name || r.id)) : [];
+  const healthRows = (statRows.length ? statRows.concat(idleRows) : listRows)
     .map((r) => ({ ...r, _status: providerStatus(r) }))
     .sort((a, b) => STATUS_ORDER[a._status] - STATUS_ORDER[b._status] ||
       (numOr(b.requests, 0) - numOr(a.requests, 0)));
   const visibleProviders = showAllProviders ? healthRows : healthRows.slice(0, 6);
-  const activeCount = healthRows.filter((r) => r._status === 'ok' || r._status === 'cooldown').length;
+  const activeCount = healthRows.filter((r) => r._status === 'ok').length;
+  const cooldownCount = healthRows.filter((r) => r._status === 'cooldown').length;
+  const healthFromList = !statRows.length && listRows.length > 0;
   const inFlight = healthRows.reduce((s, r) =>
     s + numOr(r.in_flight ?? r.inFlight ?? r.concurrent, 0), 0);
 
@@ -285,6 +303,18 @@ function Overview() {
       sub: `${fmtExact(live60.err)} errors — open logs` });
   }
 
+  /* Optional endpoints that failed: their sections are unknown, not
+     healthy/clear. Name them instead of rendering empty-as-good. */
+  const failedParts = [
+    ['gateway stats', stats], ['provider traffic (7d)', providerStats],
+    ['provider list', providers], ['provider quotas', quotas],
+    ['account quotas', accountQuotas], ['OpenCode usage', opencodeUsage],
+    ['OpenCode free lane', opencodeFree], ['quota lanes', lanes],
+    ['cache health', cacheHealth], ['combo health', comboHealth],
+    ['recent history', history],
+  ].filter(([, r]) => r.failed).map(([name]) => name);
+  const attentionUnknown = failedParts.length > 0;
+
   const summary = analytics.data?.summary || {};
   const periodTokens = trend.reduce((s2, d) => s2 + numOr(d.totalTokens, 0), 0);
   const periodReqs = trend.reduce((s2, d) => s2 + numOr(d.requests, 0), 0);
@@ -301,7 +331,7 @@ function Overview() {
     .sort((a, b) => numOr(b.totalTokens, 0) - numOr(a.totalTokens, 0))[0] || null;
   const topModels = arr(analytics.data?.byModel)
     .slice().sort((a, b) => numOr(b.totalTokens, 0) - numOr(a.totalTokens, 0)).slice(0, 5);
-  const modelTotal = topModels.reduce((s, m) => s + numOr(m.totalTokens, 0), 0);
+  const modelTotal = arr(analytics.data?.byModel).reduce((s, m) => s + numOr(m.totalTokens, 0), 0);
   const uptime = numOr(stats.data?.uptime_s);
   const loadingMain = analytics.loading && !analytics.data;
   const copyEndpoint = async () => {
@@ -318,7 +348,8 @@ function Overview() {
   return html`
     <div class="ui-page">
       <${PageHeader} title="Overview"
-        sub=${[(uptime != null ? `up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m` : null),
+        sub=${[(updatedAt ? `updated ${new Date(updatedAt).toLocaleTimeString()} · auto-refresh 30s` : 'auto-refresh 30s'),
+          (uptime != null ? `up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m` : null),
           (today ? `${fmtCompact(today.requests)} requests, ${fmtCompact(today.totalTokens)} tokens on ${today.date}` : null)]
           .filter(Boolean).join(' · ') || null}
         actions=${html`
@@ -330,6 +361,13 @@ function Overview() {
       ${analytics.error
         ? html`<${ErrorBox} message=${'Could not load usage — ' + analytics.error}
             onRetry=${analytics.reload} />`
+        : null}
+
+      ${failedParts.length
+        ? html`<${ErrorBox}
+            message=${'Some data could not load (' + failedParts.join(', ') +
+              ') — those sections are unknown, not clear.'}
+            onRetry=${reloadAll} />`
         : null}
 
       <div class="ui-kpi-grid" aria-label="Live traffic">
@@ -451,24 +489,28 @@ function Overview() {
               <${Kpi} icon="savings" label="Tokens saved"
                 value=${fmtCompact(dedup?.tokensSaved ?? sampleSaved)}
                 title=${fmtExact(dedup?.tokensSaved ?? sampleSaved)}
-                sub=${dedup ? 'compression + dedup' : null} />
+                sub=${dedup ? 'all retained history · compression + dedup'
+                  : `last ${fmtExact(entries.length)} sampled requests`} />
               <${Kpi} icon="compress" label="Requests compressed"
                 value=${fmtCompact(dedup?.requestsCompressed ?? sampleCompressed)}
                 title=${fmtExact(dedup?.requestsCompressed ?? sampleCompressed)}
-                sub=${`of ${fmtExact(cacheHealth.data?.sampled ?? entries.length)} sampled`} />
+                sub=${dedup ? 'all retained history'
+                  : `of last ${fmtExact(entries.length)} sampled requests`} />
               <${Kpi} icon="cached" label="Cache read"
-                value=${fmtCompact(sampleCacheRead)} title=${fmtExact(sampleCacheRead)} />
+                value=${fmtCompact(sampleCacheRead)} title=${fmtExact(sampleCacheRead)}
+                sub=${`last ${fmtExact(entries.length)} sampled requests`} />
               <${Kpi} icon="local_fire_department" label="Burn"
                 value=${fmtCompact(Math.round(live15.tok)) + '/min'}
                 title=${fmtExact(Math.round(live15.tok)) + ' tokens/min'}
-                sub="last 15 min" />
+                sub=${live15.floor ? 'last 15 min · sample-capped floor' : 'last 15 min'} />
               <${Kpi} icon="trending_up" label="Projected next 24h"
                 value=${fmtCompact(live15.tok * 1440)}
-                title=${fmtExact(Math.round(live15.tok * 1440))} />
+                title=${fmtExact(Math.round(live15.tok * 1440))}
+                sub="estimate if the last 15 min continued" />
             </div>
             ${dedup?.savedRatioPct != null
               ? html`<${ShareBar} label="Saved ratio"
-                  value=${fmtPct(dedup.savedRatioPct) + ' of prompt tokens'}
+                  value=${fmtPct(dedup.savedRatioPct) + ' saved vs prompt + saved (estimate)'}
                   pct=${numOr(dedup.savedRatioPct, 0)} />`
               : null}
           </div>
@@ -477,7 +519,9 @@ function Overview() {
         <${Card} title="Needs attention"
           chip=${attention.length
             ? html`<${Badge} tone="warn">${attention.length}</${Badge}>`
-            : html`<${Badge} tone="ok">clear</${Badge}>`}>
+            : attentionUnknown
+              ? html`<${Badge} tone="warn">unknown</${Badge}>`
+              : html`<${Badge} tone="ok">clear</${Badge}>`}>
           ${attention.length
             ? html`<div class="ui-stack">
                 ${attention.slice(0, 6).map((a, i) => html`
@@ -493,8 +537,11 @@ function Overview() {
                   ? html`<div class="ui-small ui-muted">+${fmtExact(attention.length - 6)} more</div>`
                   : null}
               </div>`
-            : html`<${Empty} icon="check_circle"
-                text="Nothing needs attention." />`}
+            : attentionUnknown
+              ? html`<${Empty} icon="help"
+                  text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load.'} />`
+              : html`<${Empty} icon="check_circle"
+                  text="Nothing needs attention." />`}
         </${Card}>
       </div>
 
@@ -520,7 +567,8 @@ function Overview() {
               ? html`<${BarChart} bars=${hourBars} height=${110}
                   label=${`requests per hour today, last ${fmtExact(entries.length)} requests`} />
                 <div class="ui-small ui-muted" style="display:flex;justify-content:space-between">
-                  <span>00:00</span><span>last ${fmtExact(entries.length)} requests</span><span>23:00</span>
+                  <span>00:00</span><span>last ${fmtExact(entries.length)} requests${entries.length >= 500
+                    ? ' (sample cap — earlier hours may be missing)' : ''}</span><span>23:00</span>
                 </div>`
               : html`<${Empty} icon="bar_chart" text="No requests today yet." />`}
         </${Card}>
@@ -538,11 +586,13 @@ function Overview() {
                       pct=${modelTotal ? (numOr(m.totalTokens, 0) / modelTotal) * 100 : 0} />`)}
                 </div>`
               : html`<${Empty} icon="model_training" text="No model usage yet." />`}
+          ${topModels.length ? html`<div class="ui-small ui-muted" style="margin-top:8px">
+            top ${topModels.length} models · share of all model tokens</div>` : null}
         </${Card}>
       </div>
 
-      <${Card} title="Provider health" flush
-        chip=${html`<${Badge}>${activeCount} active</${Badge}>`}
+      <${Card} title="Provider health · last 7 days" flush
+        chip=${html`<${Badge}>${activeCount} active${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}</${Badge}>`}
         actions=${html`<${Button} variant="ghost" sm icon="dns"
           onClick=${go('/dashboard/providers')}>Manage</${Button}>`}
         footer=${healthRows.length > 6
@@ -554,10 +604,14 @@ function Overview() {
               </${Button}>
             </div>`
           : null}>
+        ${healthFromList
+          ? html`<div class="ui-small ui-muted" style="padding:8px 14px">
+              Traffic stats unavailable — showing configured providers, not 7-day traffic.</div>`
+          : null}
         ${(providerStats.loading || providers.loading) && !healthRows.length
           ? html`<${Skeleton} rows=${4} />`
           : html`<${DataTable}
-              caption="Provider health, worst first"
+              caption="Provider health over the last 7 days, worst first"
               cols=${[
                 { key: 'name', label: 'Provider' },
                 { key: 'status', label: 'Status' },

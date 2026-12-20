@@ -304,6 +304,18 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
   }
   const dayOf = (ms) => { const p = parts(ms); return p.y + '-' + p.mo + '-' + p.da; };
   const clockOf = (ms) => { const p = parts(ms); return p.h + ':' + p.mi + ':' + p.s; };
+  /* Log rows show local time with the date: a bare UTC clock reads hours
+     off for most users and hides which day a row belongs to. */
+  const localParts = (ms) => { const d = new Date(N(ms)); return {
+    y: d.getFullYear(), mo: pad2(d.getMonth() + 1), da: pad2(d.getDate()),
+    h: pad2(d.getHours()), mi: pad2(d.getMinutes()), s: pad2(d.getSeconds()) }; };
+  const localClockOf = (ms) => { const p = localParts(ms);
+    return p.mo + '-' + p.da + ' ' + p.h + ':' + p.mi + ':' + p.s; };
+  const localStampOf = (ms) => { const p = localParts(ms);
+    const off = -new Date(N(ms)).getTimezoneOffset();
+    const sign = off < 0 ? '-' : '+', a = Math.abs(off);
+    return p.y + '-' + p.mo + '-' + p.da + ' ' + p.h + ':' + p.mi + ':' + p.s +
+      ' (UTC' + sign + pad2(Math.floor(a / 60)) + ':' + pad2(a % 60) + ')'; };
   const stampOf = (ms) => dayOf(ms) + ' ' + clockOf(ms);
   function agoOf(ms) {
     const s = Math.max(0, Math.round((Date.now() - N(ms)) / 1000));
@@ -400,7 +412,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
   };
   const provHue = (name) => { let h = 0; const s = String(name || '');
     for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) % 360; return h; };
-  const keyOf = (r) => String(N(r.ts_ms)) + '|' + modelOf(r) + '|' + N(r.status) + '|' + providerOf(r);
+  const keyOf = (r) => (r.id != null && r.id !== '' ? 'id:' + r.id
+    : [N(r.ts_ms), modelOf(r), N(r.status), providerOf(r), accountOf(r),
+       requesterOf(r), N(r.latency_ms)].join('|'));
 
   async function mountLogs(host) {
     const kit = await import('../ui/kit.js');
@@ -413,7 +427,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     } = kit;
 
     const COLS = [
-      { key: 'ts', label: 'Time', sortable: true },
+      { key: 'ts', label: 'Time (local)', sortable: true },
       { key: 'status', label: 'Status', sortable: true },
       { key: 'model', label: 'Model', sortable: true },
       { key: 'provider', label: 'Provider', sortable: true, cls: 'c-prov' },
@@ -461,6 +475,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         cols:['ts_ms','model','routed_model','provider','combo','status','latency_ms',
           'prompt_tokens','completion_tokens','cache_read_tokens','tokens_saved','stream'] });
       const seqRef = useRef(0);
+      const failRef = useRef(0);
       const wrapRef = useRef(null);
       const stateRef = useRef({});
       const facetCount = filters.status.length + filters.provider.length +
@@ -503,7 +518,13 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         const p = filterParams();
         p.set('limit', String(LOG_PAGE));
         p.set('offset', String(page * LOG_PAGE));
-        api('/v1/logs?' + p.toString()).then((res) => {
+        (() => { const url = '/v1/logs?' + p.toString();
+          /* Bypass the 10s client GET cache so Live/Refresh are real.
+             (api()'s {cache:false} leaks into fetch() as an invalid
+             RequestCache in app.js — shared-file ask; evict + no-store
+             achieves the same from this file.) */
+          if (window.__apiCache) window.__apiCache.delete(url);
+          return api(url, { cache: 'no-store' }); })().then((res) => {
           if (seq !== seqRef.current) return;
           const o = (res && typeof res === 'object') ? res : {};
           const logs = Array.isArray(o.logs) ? o.logs : [];
@@ -513,7 +534,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               nextOffset: o.next_offset ?? null, facets: o.facets,
               scanned: o.scanned, ringEntries: o.ring_entries,
               ringCapacity: o.ring_capacity, scanTruncated: !!o.scan_truncated,
-              durableTotal: o.durable_total ?? null, ringMatched: o.ring_matched ?? null });
+              durableTotal: o.durable_total ?? null, ringMatched: o.ring_matched ?? null,
+              durableAvailable: o.durable_available, source: o.source || null });
           } else {
             setMeta({ server: false, total: logs.length, returned: logs.length,
               offset: 0, hasMore: false, nextOffset: null, facets: null,
@@ -522,10 +544,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           }
           setRows(logs.slice().sort((a, b) => N(b.ts_ms) - N(a.ts_ms)));
           setLoadedAt(Date.now());
+          failRef.current = 0;
           setError(null);
           setPending(false);
         }).catch((e) => {
-          if (seq === seqRef.current) setError((e && e.message) || 'request failed');
+          if (seq === seqRef.current) {
+            failRef.current += 1;
+            setError((e && e.message) || 'request failed');
+          }
         }).finally(() => {
           if (seq === seqRef.current) setLoading(false);
         });
@@ -538,7 +564,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       }, [qInput]);
       useEffect(() => {
         if (!live) return undefined;
+        let tick = 0;
         const t = setInterval(() => {
+          tick += 1;
+          const backoff = Math.min(16, 2 ** Math.min(4, failRef.current));
+          if (failRef.current && tick % backoff !== 0) return;
           if (!document.contains(host)) { clearInterval(t); return; }
           if (typeof CURRENT_PAGE === 'string' && CURRENT_PAGE !== 'logs') { clearInterval(t); return; }
           if (document.hidden || !stateRef.current.liveEligible) return;
@@ -568,17 +598,41 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         return sort.dir === 'asc' ? c : -c;
       });
       const pages = Math.max(1, Math.ceil(total / LOG_PAGE));
-      const paged = { page: Math.min(page, pages - 1), pages,
+      const effPage = Math.min(page, pages - 1);
+      const paged = { page: effPage, pages,
         setPage: (n) => setPage(Math.max(0, Math.min(pages - 1, n))),
-        from: total ? page * LOG_PAGE + 1 : 0,
-        to: Math.min(total, page * LOG_PAGE + shown.length), total };
-      /* OK/ERR over the whole matched set from the status-class facet. */
+        from: total && shown.length ? effPage * LOG_PAGE + 1 : 0,
+        to: Math.min(total, effPage * LOG_PAGE + shown.length), total };
+      /* Total shrank under the current page: step back to the last real
+         page instead of showing a false empty state. */
+      useEffect(() => {
+        if (meta && !loading && total > 0 && page > pages - 1) setPage(pages - 1);
+      }, [meta, loading, total, page, pages]);
+      /* OK/ERR over the matched set. The status-class facet excludes its
+         own dimension, so under a status filter it counts rows the filter
+         removed — deriving OK from it lied (90 OK shown for 10 errors).
+         When status filtering is active the split is known from the
+         filter itself; otherwise the facet split is the matched split.
+         Backend ask (eris): return matched ok/err totals so mixed class
+         selections need no client derivation. */
       const classFacet = server && meta.facets ? (meta.facets.status_class || {}) : null;
-      const okN = classFacet
-        ? (classFacet.values || []).filter((v) => N(String(v.value).charAt(0)) < 4)
-            .reduce((a, v) => a + N(v.count), 0)
-        : rows.filter((r) => N(r.status) < 400).length;
-      const errN = Math.max(0, total - okN);
+      const facetCountFor = (pred) => (classFacet
+        ? (classFacet.values || []).filter((v) => pred(String(v.value)))
+            .reduce((a, v) => a + N(v.count), 0) : null);
+      let okN, errN;
+      if (seg === 'errors') { okN = 0; errN = total; }
+      else if (seg === 'success') { okN = total; errN = 0; }
+      else if (filters.status.length) {
+        const sel = new Set(filters.status);
+        okN = facetCountFor((v) => sel.has(v) && N(v.charAt(0)) < 4);
+        errN = facetCountFor((v) => sel.has(v) && N(v.charAt(0)) >= 4);
+        if (okN == null || errN == null) { okN = rows.filter((r) => N(r.status) < 400).length; errN = Math.max(0, total - okN); }
+      } else {
+        okN = facetCountFor((v) => N(v.charAt(0)) < 4);
+        if (okN == null) okN = rows.filter((r) => N(r.status) < 400).length;
+        okN = Math.min(okN, total);
+        errN = Math.max(0, total - okN);
+      }
       const selected = sel ? rows.find((r) => keyOf(r) === sel) : null;
 
       const FACET_KEY = { status: 'status_class', provider: 'provider',
@@ -626,9 +680,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         : { key, dir: ['model', 'provider', 'combo', 'requester', 'account', 'endpoint'].includes(key) ? 'asc' : 'desc' });
 
       const openExport = () => { setExp((x) => ({ ...x,
-        provider: filters.provider.length ? filters.provider.join(',') : x.provider,
-        model: filters.model[0] || x.model,
-        combo: filters.combo.length ? filters.combo.join(',') : x.combo,
+        /* Initialise from the page every open — stale modal values from a
+           previous open must not silently widen/narrow the export. */
+        provider: filters.provider.join(','),
+        model: filters.model[0] || '',
+        combo: filters.combo.join(','),
+        cls: filters.status.length === 1 ? filters.status[0].replace('xx', '') : '',
         errors: seg === 'errors',
         stream: filters.streamOnly })); setExportOpen(true); };
       const doExport = async () => {
@@ -638,7 +695,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         const p = filterParams();
         p.set('limit', exp.limit || '1000');
         p.set('format', 'json');
-        p.set('durable', '1');
         p.set('days', exp.days || '7');
         if (exp.provider.trim()) p.set('provider', exp.provider.trim()); else p.delete('provider');
         if (exp.model.trim()) p.set('model', exp.model.trim()); else p.delete('model');
@@ -646,20 +702,29 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         if (exp.cls) p.set('class', exp.cls);
         if (exp.errors) p.set('errors', 'true'); else p.delete('errors');
         if (exp.stream) p.set('stream', 'true'); else p.delete('stream');
+        if (!exp.cols.length) {
+          if (typeof toast === 'function') toast('pick at least one column to export', false);
+          return;
+        }
         try {
+          const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = ctl ? setTimeout(() => ctl.abort(), 60000) : null;
           const r = await fetch('/v1/logs/export?' + p.toString(), {
             headers: { authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') },
-          });
+            signal: ctl ? ctl.signal : undefined,
+          }).finally(() => { if (timer) clearTimeout(timer); });
+          if (r.status === 401) throw new Error('session expired — sign in again');
           if (!r.ok) throw new Error('HTTP ' + r.status);
           const rows = await r.json();
-          const cols = exp.cols.length ? exp.cols : ['ts_ms','model','status'];
+          const cols = exp.cols;
           let text, type;
           if (exp.format === 'json') {
             text = JSON.stringify(rows.map((row) => Object.fromEntries(
               cols.map((c) => [c, row[c] ?? null]))), null, 2);
             type = 'application/json';
           } else {
-            const cell = (v) => { const t = v == null ? '' : String(v);
+            const cell = (v) => { let t = v == null ? '' : String(v);
+              if (/^[=+\-@\t\r]/.test(t)) t = "'" + t; // spreadsheet formula guard
               return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t; };
             text = [cols.join(',')].concat(rows.map((row) =>
               cols.map((c) => cell(row[c])).join(','))).join('\n') + '\n';
@@ -671,7 +736,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           a.click();
           URL.revokeObjectURL(a.href);
           setExportOpen(false);
-          if (typeof toast === 'function') toast('export downloaded · ' + rows.length + ' rows');
+          if (typeof toast === 'function') toast('export downloaded · ' + rows.length + ' rows' +
+              (rows.length >= N(exp.limit || 1000)
+                ? ' (hit the ' + fmtExact(N(exp.limit || 1000)) + '-row cap; ' +
+                  fmtExact(total) + ' match on the page)' : ''));
         } catch (e) {
           if (typeof toast === 'function') toast('export failed: ' + (e.message || e), false);
         }
@@ -714,7 +782,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                   <span class="lbl" title=${k}>${k}</span>
                   <span class="n">${fmtExact(n)}</span>
                 </label>`; })
-              : html`<span class="obs-note">no values match</span>`}
+              : html`<span class="obs-note">no values match${distinct > 50
+                ? ' in the top 50 — narrower values are not searchable here yet' : ''}</span>`}
             ${distinct > 50 ? html`<span class="lg-facet-note">top 50 of ${fmtExact(distinct)} values</span>` : null}
           </div>
         </div>`;
@@ -773,6 +842,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           ? Math.round(N(r.completion_tokens) / (lat / 1000)) : 0;
         const pos = (v) => Math.max(0, Math.min(100, (N(v) / max) * 100)).toFixed(1) + '%';
         const req = { ts: stampOf(r.ts_ms), model: r.model };
+        if (r.id != null) req.id = r.id;
+        if (r.api_key_id != null) req.api_key_id = r.api_key_id;
         if (r.combo) req.combo = r.combo;
         if (r.endpoint) req.endpoint = r.endpoint;
         req.stream = !!r.stream;
@@ -789,6 +860,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           reasoning_tokens: N(r.reasoning_tokens),
         };
         if (N(r.tokens_saved)) res.tokens_saved = N(r.tokens_saved);
+        if (r.selection_reason) res.selection_reason = r.selection_reason;
+        if (r.neurons != null) res.neurons = r.neurons;
         if (r.compressed) res.compressed = true;
         const kv = (label, value) => html`<span>${label}</span><b>${value}</b>`;
         const related = rows.filter((x) => keyOf(x) !== keyOf(r) &&
@@ -822,7 +895,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           ${related.length ? html`<div class="lg-related">${related.map((x) => html`
             <button type="button" key=${keyOf(x)} onClick=${() => { setSel(keyOf(x)); setDetailTab('overview'); }}>
               <span class=${'lg-pill ' + chipCls(N(x.status))}>${N(x.status)}</span>
-              <span class="ui-mono">${clockOf(x.ts_ms)}</span>
+              <span class="ui-mono">${localClockOf(x.ts_ms)}</span>
               <span class="lg-pill"><span class="lg-prov-dot" style=${'background:hsl(' + provHue(providerOf(x)) + ' 55% 62%)'}></span>${providerOf(x)}</span>
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${modelOf(x)}</span>
               <span class="ui-spacer"></span><span>${nMs(x.latency_ms)}</span>
@@ -831,7 +904,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         return html`${tabBar}
           <div class="obs-kv">
             ${kv('Status', html`<span class=${'lg-pill ' + chipCls(st)}>${st} ${STATUS_TEXT[st] || ''}</span>`)}
-            ${kv('When', clockOf(r.ts_ms) + ' · ' + agoOf(r.ts_ms))}
+            ${kv('When', localStampOf(r.ts_ms) + ' · ' + agoOf(r.ts_ms))}
             ${kv('Endpoint', r.endpoint || '—')}
             ${kv('Model asked', r.model || '—')}
             ${r.routed_model && r.routed_model !== r.model ? kv('Served as', r.routed_model) : null}
@@ -839,6 +912,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${kv('Account', r.account || '—')}
             ${kv('Combo', r.combo || '—')}
             ${kv('API key', r.requester || '—')}
+            ${r.id != null ? kv('Request id', String(r.id)) : null}
+            ${r.api_key_id != null ? kv('API key id', String(r.api_key_id)) : null}
+            ${r.selection_reason ? kv('Why this account', String(r.selection_reason)) : null}
+            ${r.neurons != null ? kv('Neurons', fmtExact(r.neurons)) : null}
             ${kv('Client IP', maskIp(r.client_ip))}
             ${kv('Reasoning effort', r.reasoning_effort || '—')}
             ${kv('Stream', r.stream ? 'yes' : 'no')}
@@ -974,15 +1051,25 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${pending ? html`
               <button type="button" class="ui-btn lg-new"
                 onClick=${() => { if (wrapRef.current) wrapRef.current.scrollTop = 0; setPending(false); load(); }}>
-                New requests — back to top and resume live tail
+                Live tail paused while scrolled — back to top and resume
               </button>` : null}
+            ${error && meta
+              ? html`<div class="lg-state" role="alert"><${ErrorBox}
+                  message=${'Showing the last loaded rows — refresh failed: ' + error}
+                  onRetry=${load} /></div>` : null}
             ${error && !meta
               ? html`<div class="lg-state"><${ErrorBox}
                   message=${'Could not load requests — ' + error}
                   onRetry=${load} /></div>`
               : loading && !meta
                 ? html`<div class="lg-state"><${Skeleton} rows=${8} label="Loading requests" /></div>`
-                : !shown.length && filtersActive
+                : !shown.length && total > 0
+                  ? html`<div class="lg-state"><${Empty} icon="last_page"
+                      text="This page is past the end of the matching requests."
+                      action=${html`<${Button} variant="ghost"
+                        onClick=${() => setPage(Math.max(0, pages - 1))}>
+                        Go to last page</${Button}>`} /></div>`
+                  : !shown.length && filtersActive
                   ? html`<div class="lg-state"><${Empty} icon="filter_alt_off"
                       text="No request matches these filters."
                       action=${html`<${Button} variant="ghost" onClick=${clearAll}>
@@ -1016,15 +1103,15 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                               return html`
                                 <tr key=${keyOf(r) + ':' + i} data-i=${i}
                                   aria-current=${isSel ? 'true' : null}
-                                  aria-label=${`${clockOf(r.ts_ms)} status ${st} ${providerOf(r)} ${modelOf(r)}`}
+                                  aria-label=${`${localClockOf(r.ts_ms)} status ${st} ${providerOf(r)} ${modelOf(r)}`}
                                   tabindex=${isSel || (i === 0 && !sel) ? '0' : '-1'}
                                   onClick=${() => setSel(keyOf(r))}
                                   onKeyDown=${(e) => onRowKey(e, i)}>
-                                  <td class="t">${clockOf(r.ts_ms)}</td>
+                                  <td class="t" title=${localStampOf(r.ts_ms)}>${localClockOf(r.ts_ms)}</td>
                                   <td><span class=${'lg-pill ' + chipCls(st)} title=${STATUS_TEXT[st] || ''}>${st}${st >= 400 && STATUS_TEXT[st] ? ' ' + STATUS_TEXT[st] : ''}</span></td>
                                   <td class="model" title=${modelOf(r)}>
-                                    ${modelOf(r).split('/').pop()}
-                                    ${r.routed_model && r.model && r.routed_model.split('/').pop() !== r.model.split('/').pop()
+                                    ${modelOf(r)}
+                                    ${r.routed_model && r.model && r.routed_model !== r.model
                                       ? html`<small>asked ${r.model}</small>` : null}
                                   </td>
                                   <td class="prov" title=${providerOf(r)}><span class="lg-pill"><span class="lg-prov-dot" style=${'background:hsl(' + provHue(providerOf(r)) + ' 55% 62%)'}></span>${providerOf(r)}</span></td>
@@ -1052,11 +1139,13 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                       </div>`}
             <div class="lg-foot">
               <span>${total ? fmtExact(paged.from) + '–' + fmtExact(paged.to) + ' of ' + fmtExact(total) + ' matching' : '0 matching'}</span>
+              ${server && meta.durableAvailable === false
+                ? html`<span>· durable history unavailable — ring only</span>` : null}
               ${server && meta.scanTruncated
-                ? html`<span>· totals cover the newest ${fmtExact(meta.scanned)} of ${fmtExact(meta.ringEntries)}</span>` : null}
+                ? html`<span>· ring scan covered the newest ${fmtExact(meta.scanned)} of ${fmtExact(meta.ringEntries)} ring entries; durable history still counted in full</span>` : null}
               ${(sort.key !== 'ts' || sort.dir !== 'desc')
                 ? html`<span>· sorted within this page</span>` : null}
-              <span class="sp">${loadedAt ? 'updated ' + clockOf(loadedAt) : ''}</span>
+              <span class="sp">${loadedAt ? 'updated ' + localClockOf(loadedAt) : ''}</span>
             </div>
             <${Pager} paged=${paged} label="Request log pages" />
           </div>
@@ -1067,10 +1156,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               <div class="lg-exp-grid">
                 <label class="ui-small">Time range
                   <select class="ui-select" aria-label="Export time range" value=${exp.days}
+                    disabled=${win !== 'all'} title=${win !== 'all'
+                      ? 'The page time window already limits this export' : ''}
                     onChange=${(e) => setExp((x) => ({ ...x, days:e.currentTarget.value }))}>
                     <option value="1">Last day</option><option value="7">Last 7 days</option>
                     <option value="30">Last 30 days</option>
                   </select></label>
+                ${win !== 'all' ? html`<span class="ui-small ui-muted">
+                  Page window (${win}) limits this export; time range is ignored.</span>` : null}
                 <label class="ui-small">Format
                   <select class="ui-select" aria-label="Export format" value=${exp.format}
                     onChange=${(e) => setExp((x) => ({ ...x, format:e.currentTarget.value }))}>
@@ -1112,9 +1205,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               <div>
                 <div class="obs-sec-h" style="margin-top:0">Columns</div>
                 <div class="lg-exp-cols">
-                  ${['ts_ms','model','routed_model','provider','combo','account','requester','endpoint',
+                  ${['id','ts_ms','model','routed_model','provider','combo','account','requester','api_key_id','endpoint',
                      'status','latency_ms','prompt_tokens','completion_tokens','cache_read_tokens',
-                     'cache_write_tokens','reasoning_tokens','tokens_saved','compressed','stream']
+                     'cache_write_tokens','reasoning_tokens','tokens_saved','compressed','stream',
+                     'selection_reason','neurons']
                     .map((c) => html`<label class="lg-check" key=${c}>
                       <input type="checkbox" checked=${exp.cols.includes(c)}
                         onChange=${(e) => setExp((x) => ({ ...x, cols: e.currentTarget.checked
@@ -1187,8 +1281,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     if (range === 'all') {
       return `all retained${src.retentionDays ? ` · ${nInt(src.retentionDays)}d retention` : ''}`;
     }
+    const m = /^(\d+)d$/.exec(range);
     const human = range === '1d' || range === '24h' ? 'last 24 hours'
-      : range === '7d' ? 'last 7 days' : 'range ' + range;
+      : m ? 'last ' + m[1] + ' days' : 'range ' + range;
     return human + span;
   }
   const rangeChip = () => {
@@ -1196,6 +1291,27 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const range = A.range || (U.range === 'all' ? 'all' : U.range + 'd');
     return range === 'all' ? 'all retained' : range === '1d' ? 'last 24h' : 'last ' + range;
   };
+
+  /* dailyTrend only carries days with traffic; plotting it raw squeezes
+     a month-long gap into one step. Zero-fill calendar days (bounded). */
+  function zeroFillDays(days) {
+    const rows = (days || []).filter((d) => d && d.date)
+      .slice().sort((a, b) => String(a.date).localeCompare(String(b.date)));
+    if (rows.length < 2) return rows;
+    const byDate = new Map(rows.map((d) => [String(d.date), d]));
+    const start = Date.parse(rows[0].date + 'T00:00:00Z');
+    const end = Date.parse(rows[rows.length - 1].date + 'T00:00:00Z');
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return rows;
+    const span = Math.round((end - start) / 86400000) + 1;
+    if (span > 400 || span <= rows.length) return rows;
+    const out = [];
+    for (let i = 0; i < span; i++) {
+      const date = new Date(start + i * 86400000).toISOString().slice(0, 10);
+      out.push(byDate.get(date) || { date, requests: 0, totalTokens: 0,
+        promptTokens: 0, completionTokens: 0 });
+    }
+    return out;
+  }
 
   function sparkSvg(values, opts) {
     const o = opts || {};
@@ -1358,7 +1474,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         <div class="ua-readout" id="ua-readout"></div>
       </div>
       <div class="ui-card-foot ua-foot">
-        <span id="ua-chart-note">${U.days.length} day${U.days.length === 1 ? '' : 's'} with traffic</span>
+        <span id="ua-chart-note">${U.days.length} calendar days · ${U.activeDays || 0} with traffic</span>
       </div>
     </div>`;
   }
@@ -1417,7 +1533,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const chip = document.getElementById('ua-range-chip');
     if (chip) chip.textContent = rangeChip();
     const note = document.getElementById('ua-chart-note');
-    if (note) note.textContent = `${U.days.length} day${U.days.length === 1 ? '' : 's'} with traffic · ${windowLabel()}`;
+    if (note) note.textContent = `${U.days.length} calendar day${U.days.length === 1 ? '' : 's'} · ${U.activeDays || 0} with traffic · ${windowLabel()}`;
     wireChart();
   }
 
@@ -1563,7 +1679,22 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       ? Object.entries(map).map(([date, tokens]) => ({ date, tokens: N(tokens) }))
       : (U.data && U.data.dailyTrend || []).map((d) => ({ date: d.date, tokens: N(d.totalTokens) }));
     entries.sort((a, b) => a.date.localeCompare(b.date));
-    const recent = entries.slice(-182);
+    /* Zero-fill so cells land on their real weekday/month. */
+    const filled = (() => {
+      if (!entries.length) return entries;
+      const byDate = new Map(entries.map((e) => [e.date, e]));
+      const end = Date.parse(entries[entries.length - 1].date + 'T00:00:00Z');
+      const first = Date.parse(entries[0].date + 'T00:00:00Z');
+      if (!Number.isFinite(end) || !Number.isFinite(first)) return entries;
+      const start = Math.max(first, end - 181 * 86400000);
+      const out = [];
+      for (let t = start; t <= end; t += 86400000) {
+        const date = new Date(t).toISOString().slice(0, 10);
+        out.push(byDate.get(date) || { date, tokens: 0 });
+      }
+      return out;
+    })();
+    const recent = filled.slice(-182);
     if (!recent.length) return cardHtml('Activity', '', `<div class="ua-pad"><div class="ui-empty"><span class="material-symbols-outlined">calendar_month</span><div>No daily activity yet.</div></div></div>`);
     // Pad to whole weeks (columns), Sunday-first rows.
     const first = new Date(recent[0].date + 'T00:00:00Z');
@@ -1647,15 +1778,17 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
   }
 
   function shareCard() {
-    const rows = providerRows().slice().sort((a, b) => N(b.totalTokens) - N(a.totalTokens)).slice(0, 7);
+    const all = providerRows().slice().sort((a, b) => N(b.totalTokens) - N(a.totalTokens));
+    const rows = all.slice(0, 7);
     if (!rows.length) return cardHtml('Share by provider', '', `<div class="ua-pad"><div class="ui-empty"><div>No provider traffic yet.</div></div></div>`);
-    const total = Math.max(1, rows.reduce((s, r) => s + N(r.totalTokens), 0));
+    const total = Math.max(1, all.reduce((s, r) => s + N(r.totalTokens), 0));
     const body = `<div class="ua-pad ua-share-list">${rows.map((r) => {
       const pct = (N(r.totalTokens) / total) * 100;
       return uiH() ? uiH().shareBar({ label: r.provider, value: fmtN(r.totalTokens) + ' · ' + pct.toFixed(1) + '%', pct })
         : `<div>${esc(r.provider)} ${pct.toFixed(1)}%</div>`;
     }).join('')}</div>`;
-    return cardHtml('Share by provider', '', body);
+    return cardHtml('Share by provider',
+      all.length > rows.length ? `top ${rows.length} of ${all.length} providers · share of all provider tokens` : 'share of all provider tokens', body);
   }
 
   function statSection(title, items) {
@@ -1700,7 +1833,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
     const A = U.data || {};
     const s = A.summary || {};
-    U.days = (A.dailyTrend || []).slice();
+    U.activeDays = (A.dailyTrend || []).length;
+    U.days = zeroFillDays(A.dailyTrend || []);
     /* Range is applied by the gateway (#137) — every figure below is the
        returned window's aggregate, no client-side sample filtering. No
        USD cost card: summary.totalCost was removed backend-side. */
@@ -1746,23 +1880,20 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         { icon: 'dns', label: 'Providers', value: nInt(s.uniqueAccounts) },
         { icon: 'model_training', label: 'Models', value: nInt(s.uniqueModels) },
         { icon: 'key', label: 'API keys (enabled)', value: nInt(s.uniqueApiKeys != null ? s.uniqueApiKeys : (A.byApiKey || []).length) },
-        { icon: 'receipt_long', label: 'Requests', value: fmtN(reqs), title: fmtTitle(reqs) },
         { icon: 'schedule', label: 'First request in window', value: stampLabel(s.firstRequest), title: s.firstRequest ? String(s.firstRequest) : 'no requests in this window' },
         { icon: 'schedule', label: 'Last request in window', value: stampLabel(s.lastRequest), title: s.lastRequest ? String(s.lastRequest) : 'no requests in this window' },
       ])}
       ${statSection('Performance', [
         { icon: 'check_circle', label: 'Success rate', value: s.successRatePct != null && N(s.totalRequests) ? N(s.successRatePct).toFixed(1) + '%' : '—', title: s.successfulRequests != null ? fmtTitle(s.successfulRequests) + ' of ' + fmtTitle(s.totalRequests) + ' requests succeeded' : '' },
-        { icon: 'timer', label: 'Avg latency', value: s.avgLatencyMs != null && N(s.totalRequests) ? nMs(s.avgLatencyMs) : '—', title: 'mean latency over this window' },
         { icon: 'token', label: 'Avg tokens / request', value: reqs ? fmtN(Math.round(toks / reqs)) : '—' },
         { icon: 'compare_arrows', label: 'Input / output', value: io ? io.toFixed(1) + '×' : '—' },
-        { icon: 'error', label: 'Errors', value: fmtN(errs), title: fmtTitle(errs) + ' failed requests in this window' },
-        { icon: 'alt_route', label: 'Fallbacks', value: fmtN(fallback), title: fmtTitle(fallback) + ' fallback/error requests' },
+        { icon: 'alt_route', label: 'Failed (fallback count)', value: fmtN(fallback), title: fmtTitle(fallback) + ' error responses — the gateway counts errors here; it does not track fallbacks separately yet' },
       ])}
       ${statSection('Highlights', [
         { icon: 'star', label: 'Top model', value: topModel ? topModel.model : '—', title: topModel ? fmtTitle(topModel.requests) + ' requests' : '' },
         { icon: 'dns', label: 'Top provider', value: topProv ? topProv.provider : '—', title: topProv ? fmtTitle(topProv.requests) + ' requests' : '' },
         { icon: 'calendar_month', label: 'Busiest day', value: busiest ? busiest.date : '—', title: busiest ? fmtTitle(busiest.totalTokens) + ' tokens' : '' },
-        { icon: 'alt_route', label: 'Fallback rate', value: fallbackRate.toFixed(1) + '%', title: fmtTitle(fallback) + ' fallback/error requests' },
+        { icon: 'alt_route', label: 'Failed rate (fallback count)', value: fallbackRate.toFixed(1) + '%', title: fmtTitle(fallback) + ' error responses — no separate fallback signal yet' },
       ])}
     </div></div>`;
 
@@ -1989,7 +2120,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           </div>
           <div class="ui-phead-actions" id="ua-actions">
             ${seg('fmt', [['compact', 'Compact', U.fmt === 'compact'], ['exact', 'Exact', U.fmt === 'exact']], 'Number format')}
-            ${seg('range', [['1', '1D', String(U.range) === '1'], ['7', '7D', String(U.range) === '7'], ['all', 'All', U.range === 'all']], 'Time window')}
+            ${seg('range', [['1', '1D', String(U.range) === '1'], ['7', '7D', String(U.range) === '7'], ['30', '30D', String(U.range) === '30'], ['90', '90D', String(U.range) === '90'], ['all', 'All', U.range === 'all']], 'Time window')}
             ${window.ui ? window.ui.btn('Refresh', { kind: 'primary', icon: 'refresh', attrs: ' data-act="reload"' })
               : '<button type="button" class="ui-btn primary" data-act="reload"><span class="material-symbols-outlined">refresh</span>Refresh</button>'}
           </div>
