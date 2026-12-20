@@ -837,7 +837,7 @@
       kit = await import('../ui/kit.js');
       ({ render } = await import('preact'));
     } catch (e) {
-      host.innerHTML = `<div class="ui-page"><div class="ui-error">Editor failed to load — ${esc((e && e.message) || e)}</div></div>`;
+      host.innerHTML = `<div class="ui-page"><div class="ui-error" role="alert">Editor failed to load — ${esc((e && e.message) || e)} <button type="button" class="ui-btn ghost" onclick="location.reload()">Retry</button></div></div>`;
       return;
     }
     const { html, useState, useEffect, useRef, PageHeader, Card, Button, Badge, Empty, ErrorBox, Icon, ShareBar, SwitchField } = kit;
@@ -2413,7 +2413,7 @@
         loadCombos();
       } catch (e) {
         const host = $('cb-body');
-        if (host) host.innerHTML = `<div style="padding:var(--sp-4)"><div class="ui-error">Combos page failed to start — ${esc((e && e.message) || e)}</div></div>`;
+        if (host) host.innerHTML = `<div style="padding:var(--sp-4)"><div class="ui-error" role="alert">Combos page failed to start — ${esc((e && e.message) || e)} <button type="button" class="ui-btn ghost" onclick="location.reload()">Retry</button></div></div>`;
       }
     },
   };
@@ -2479,7 +2479,7 @@
         loadStudio();
       } catch (e) {
         const host = $('cs-cols');
-        if (host) host.innerHTML = `<div class="cs-col" style="grid-column:1/-1"><div class="ui-error">Combo Studio failed to start — ${esc((e && e.message) || e)}</div></div>`;
+        if (host) host.innerHTML = `<div class="cs-col" style="grid-column:1/-1"><div class="ui-error" role="alert">Combo Studio failed to start — ${esc((e && e.message) || e)} <button type="button" class="ui-btn ghost" onclick="location.reload()">Retry</button></div></div>`;
       }
     },
   };

@@ -97,7 +97,7 @@ fn account_card_actions_wrap_inside_card_bounds() {
     // a 300px card; nowrap pushed them past the card edge.
     // Eli grid polish: 320px cards, footer actions one nowrap row
     // inside bounds (hit-tested rendered), label hidden on narrow.
-    assert!(PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:12px;justify-content:flex-start;flex-wrap:nowrap;gap:3px;min-width:0;align-items:center}"));
+    assert!(PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:12px;justify-content:flex-start;flex-wrap:wrap;gap:3px;min-width:0;align-items:center}"));
     assert!(PROVIDERS_JS.contains(".pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}"));
 }
 

@@ -2172,8 +2172,14 @@ label.keys-opt {
                  title="${esc(cw('copy', 'Copy'))}" aria-label="${esc(cw('copy', 'Copy'))} ${esc(label)}">${ICON('content_copy')}</button>`
             : '<span></span>'}
          </div>`;
+      // active.public echoes the Host header: opened via loopback it
+      // is a loopback URL, and labelling that "public" invites copying
+      // an address no other device can reach.
+      const pubLoopback = /^(?:https?:\/\/)?(?:127\.\d+\.\d+\.\d+|localhost|\[::1\]|0\.0\.0\.0)(?::\d+)?(?:\/|$)/i.test(pub);
       connEl.innerHTML =
-        row('public', pub, !!pub) +
+        row('public', pubLoopback
+          ? 'not set \u2014 open the dashboard via its LAN or tunnel address to get a shareable URL'
+          : pub, !!pub && !pubLoopback) +
         row('local', loc, !!loc) +
         `<div class="keys-row">
            <span class="ui-eyebrow">server</span>
