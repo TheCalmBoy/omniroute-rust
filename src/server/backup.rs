@@ -1752,12 +1752,22 @@ mod backup_tests {
             .contains("format version"));
 
         // Redacted without the flag; with it, the same backup validates.
-        let mut redacted = backup_with(vec![]);
+        // The refusal is scoped to secret-bearing documents: an empty
+        // or non-secret-only redacted plan writes no placeholders, so
+        // it validates without the flag.
+        let mut redacted = backup_with(vec![BackupFile {
+            name: "settings.json".into(),
+            json: Some(r#"{"b":2}"#.into()),
+            present: true,
+        }]);
         redacted.mode = "redacted".into();
-        assert!(validate_backup(&redacted, false)
-            .unwrap_err()
-            .contains("redacted"));
+        let err = validate_backup(&redacted, false).unwrap_err();
+        assert!(err.contains("redacted"), "{err}");
+        assert!(err.contains("settings.json"), "{err}");
         assert!(validate_backup(&redacted, true).is_ok());
+        let mut redacted_empty = backup_with(vec![]);
+        redacted_empty.mode = "redacted".into();
+        assert!(validate_backup(&redacted_empty, false).is_ok());
 
         // Unknown mode.
         let mut weird = backup_with(vec![]);
