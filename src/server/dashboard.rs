@@ -2061,7 +2061,7 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                         v["baseUrl"] = serde_json::json!(reg.as_ref().map(|e| e.base_url.clone()).filter(|b| !b.is_empty()));
                         v["requiresBaseUrl"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.requires_base_url));
                         v["isLocal"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.is_local));
-                        v["keyRequired"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.auth_type != crate::registry::AuthType::Local));
+                        v["keyRequired"] = match reg.as_ref() { None => serde_json::Value::Null, Some(e) => serde_json::json!(e.auth_type != crate::registry::AuthType::Local) };
                     }
                     v["connected"] = serde_json::json!(connected > 0);
                     v["hasKey"] = serde_json::json!(has_key);
