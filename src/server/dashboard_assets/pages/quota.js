@@ -9,8 +9,12 @@
 //   GET  /v1/provider-quotas              {accounts:[…], totals:{total,critical,warning,healthy}}
 //   GET  /v1/quota/usage                  {accounts:[{provider,connection_id,name,windows:[…]}]}
 //   GET  /v1/account-quotas               upstream per-credential windows (often percent-only)
-// All three merge into ONE section per provider: combined bars once per
-// name+kind+unit+source, then compact per-account rows. Nothing repeats.
+// All three merge into ONE compact card per provider: one line per limit
+// (bold label, left / total, thin bar, % left), slow limits first and
+// per-minute pace last. Per-account numbers live in the Accounts drawer:
+// the sum first, reporting accounts one line each, no-reading accounts
+// grouped. Unknown is a dash on a hatched bar, never 0; estimates are
+// striped and marked approx; free and paid are never added together.
 //   POST /v1/provider-quotas/{provider}   {cutoff?, balance?, currency?, tier?, note?}
 //
 // One row is one connected provider (or one override whose provider has no live
@@ -26,107 +30,77 @@
 #pq-page { padding: 0 0 var(--sp-6); max-width: none; }
 #pq-toolbar { position: relative; overflow: visible; border-bottom: 0; flex-wrap: nowrap; }
 .pq-search { flex: 1 1 220px; max-width: 340px; min-width: 0; }
-.pq-name { display: block; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pq-col-num { width: 92px; text-align: right; }
-.pq-col-sev { width: 118px; }
-.pq-col-acts { width: 96px; }
-.pq-acts { display: flex; justify-content: flex-end; gap: 2px; }
-.ui-tbl tbody tr:hover .pq-acts, .ui-tbl tbody tr:focus-within .pq-acts { opacity: 1; }
-.pq-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin-bottom: var(--sp-3); }
-.pq-kpi { border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface); padding: 10px 12px; }
-.pq-kpi dt { font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); margin: 0; }
-.pq-kpi dd { margin: 2px 0 0; font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.pq-kpi.critical dd { color: var(--ui-err); }
-.pq-kpi.warning dd { color: var(--ui-warn); }
-.pq-kpi.healthy dd { color: var(--ui-ok); }
-.pq-bar { display: block; width: 74px; height: 5px; border-radius: 3px; background: var(--color-bg-alt); overflow: hidden; margin-left: auto; }
-.pq-bar > span { display: block; height: 100%; background: var(--color-primary); }
-.pq-bar.critical > span { background: var(--ui-err); }
-.pq-bar.warning > span { background: var(--ui-warn); }
+.pq-acts { display: flex; justify-content: flex-end; gap: 4px; flex-wrap: wrap; }
+.pq-summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: var(--sp-3); }
+.pq-sum { border: 1px solid var(--color-border); border-radius: 9px; background: var(--color-surface); padding: 7px 12px; color: var(--color-text-muted); font-size: var(--fs-2); }
+.pq-sum b { color: var(--color-text-main); font-size: 16px; font-weight: 700; margin-right: 5px; font-variant-numeric: tabular-nums; }
+.pq-sum.critical b { color: var(--ui-err); } .pq-sum.warning b { color: var(--ui-warn); } .pq-sum.healthy b { color: var(--ui-ok); }
 .pq-empty-actions { display: flex; gap: var(--sp-2); justify-content: center; margin-top: var(--sp-1); }
-.pq-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-3); color: var(--color-text-main); }
-.pq-check input[type="checkbox"] { accent-color: var(--color-primary); }
 .pq-detail { display: grid; gap: var(--sp-4); margin-top: var(--sp-4); }
 .pq-section { display: grid; gap: var(--sp-3); }
 .pq-section-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-top: var(--sp-2); }
 .pq-section-head h2 { margin: 0; font-size: var(--fs-5); }
 .pq-section-head .ui-muted { font-size: var(--fs-2); }
-.pq-source { margin-left: auto; }
-.pq-provider { display: flex; gap: 10px; align-items: center; min-width: 0; }
-.pq-provider-mark { width: 34px; height: 34px; flex: none; display: grid; place-items: center; border-radius: 9px; background: var(--ci-color-accent-surface-subtle); color: var(--color-primary); font-weight: 750; text-transform: uppercase; }
-.pq-acct-left { font-size: var(--fs-6); font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.15; }
-.pq-acct-left small { font-size: var(--fs-2); font-weight: 500; color: var(--color-text-muted); }
-.pq-acct-left.critical { color: var(--ui-err); } .pq-acct-left.warning { color: var(--ui-warn); }
+.pq-provider-mark { width: 28px; height: 28px; flex: none; display: grid; place-items: center; border-radius: 7px; background: var(--ci-color-accent-surface-subtle); color: var(--color-primary); font-weight: 800; font-size: 11px; text-transform: uppercase; }
 .pq-agg { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px,100%),1fr)); gap: var(--sp-3); }
-.pq-agg-card { border: 1px solid var(--color-border); border-radius: 6px; padding: 10px 12px; display: grid; gap: 6px; }
-.pq-agg-card .pq-bar { margin-left: 0; width: 100%; height: 8px; }
+.pq-agg-card { border: 1px solid var(--color-border); border-radius: 10px; padding: 11px 13px; display: grid; gap: 6px; min-width: 0; }
 .pq-acct-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .pq-acct-tools .ui-search { flex: 1 1 220px; max-width: 340px; }
-
 .pq-pool { display: grid; gap: 6px; }
-.pq-pool .pq-bar { margin-left: 0; width: min(340px,100%); height: 8px; }
-.pq-pool-wins { display: grid; grid-template-columns: repeat(auto-fill,minmax(150px,220px)); gap: 14px; }
-.pq-pool-win .pq-bar { width: 100%; margin: 3px 0; }
-.pq-pool-models { display: grid; gap: 4px; font-size: var(--fs-2); }
-.pq-pool-model { display: flex; gap: 8px; flex-wrap: wrap; align-items: baseline; }
-.pq-pool-model .num { margin-left: auto; font-variant-numeric: tabular-nums; }
-
-.pq-prov { border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-surface); padding: 12px; display: grid; gap: 10px; }
-.pq-prov-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; min-width: 0; }
-.pq-prov-head .pq-acts { margin-left: auto; align-items: center; }
-.pq-combined { display: grid; gap: 6px; }
-.pq-comb { display: grid; grid-template-columns: minmax(130px,190px) minmax(80px,1fr) auto; gap: 10px; align-items: center; }
-.pq-comb .pq-bar { width: 100%; margin-left: 0; height: 8px; }
-.pq-comb-nums { text-align: right; font-variant-numeric: tabular-nums; font-size: var(--fs-2); }
-.pq-acct-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(340px,100%),1fr)); gap: var(--sp-3); }
-.pq-acct-row { border: 1px solid var(--color-border); border-radius: 6px; padding: 10px 12px; display: grid; gap: 6px; align-content: start; min-width: 0; }
+.pq-pool .pq-rows { max-width: 640px; }
+/* Compact cards pack by height (masonry columns), one line per limit:
+   bold label | left / total | thin bar | % left. Same columns everywhere. */
+.pq-tiles { columns: 3; column-gap: 10px; }
+.pq-tile { break-inside: avoid; margin-bottom: 10px; border: 1px solid var(--color-border); border-radius: 11px; background: var(--color-surface); padding: 11px 13px; display: grid; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
+.pq-tile.critical { border-color: color-mix(in srgb, var(--ui-err) 55%, var(--color-border)); }
+.pq-tile.warning { border-color: color-mix(in srgb, var(--ui-warn) 50%, var(--color-border)); }
+.pq-tile-head { display: flex; gap: 8px; align-items: center; min-width: 0; }
+.pq-tile-head .pq-acts { margin-left: auto; flex: none; flex-wrap: nowrap; }
+.pq-tile-head h3 { margin: 0; font-size: 14.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pq-meta { display: block; color: var(--color-text-muted); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pq-tile-head > span:nth-child(2) { flex: 1 1 auto; min-width: 0; }
+.pq-health { display: flex; gap: 5px; flex-wrap: wrap; }
+.pq-rows { display: grid; }
+.pq-row { display: grid; grid-template-columns: 104px minmax(0,1fr) 60px 44px; gap: 9px; align-items: center; padding: 6px 0; border-top: 1px solid var(--table-cell-border, var(--color-border)); }
+.pq-row > * { min-width: 0; }
+.pq-label { font-weight: 650; font-size: 12.5px; line-height: 1.2; }
+.pq-label small { display: block; color: var(--color-text-muted); font-weight: 400; font-size: 10.5px; }
+.pq-nums { font-variant-numeric: tabular-nums; font-weight: 750; font-size: 13.5px; overflow-wrap: anywhere; }
+.pq-nums span { color: var(--color-text-muted); font-weight: 400; font-size: 11.5px; }
+.pq-bar { display: block; height: 5px; border-radius: 9px; background: var(--color-bg-alt); overflow: hidden; }
+.pq-bar > span { display: block; height: 100%; border-radius: 9px; background: var(--ui-ok); }
+.pq-bar.warning > span { background: var(--ui-warn); }
+.pq-bar.critical > span { background: var(--ui-err); }
+.pq-bar.est > span { background: repeating-linear-gradient(45deg, var(--color-primary) 0 6px, color-mix(in srgb, var(--color-primary) 45%, transparent) 6px 12px); }
+.pq-bar.unknown > span { width: 100%; background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--color-text-muted) 45%, transparent) 0 5px, transparent 5px 10px); }
+.pq-pct { text-align: right; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pq-pct.critical { color: var(--ui-err); } .pq-pct.warning { color: var(--ui-warn); }
+.pq-pct small { display: block; font-size: 7.5px; font-weight: 600; color: var(--color-text-muted); letter-spacing: .02em; }
+.pq-foot { color: var(--color-text-muted); font-size: 11.5px; margin: 2px 0 0; }
+.pq-unknown { border: 1px dashed var(--color-border); border-radius: 11px; padding: 12px 14px; display: grid; gap: 10px; }
+.pq-unknown-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.pq-unknown-head .ui-btn { margin-left: auto; }
+.pq-unknown-grid { columns: 3; column-gap: 10px; }
+.pq-sumbox { border: 1px solid var(--color-border); border-radius: 9px; padding: 4px 12px; }
+.pq-acct { padding: 8px 2px; border-bottom: 1px solid var(--table-cell-border, var(--color-border)); display: grid; gap: 2px; min-width: 0; }
 .pq-acct-head { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; min-width: 0; }
-.pq-win-line { display: grid; grid-template-columns: minmax(96px,140px) minmax(56px,1fr) auto; gap: 8px; align-items: center; font-size: var(--fs-2); }
-.pq-win-line .pq-bar { width: 100%; margin-left: 0; }
-.pq-win-nums { text-align: right; font-variant-numeric: tabular-nums; }
-.pq-density-compact .pq-prov { padding: 8px; gap: 6px; }
-.pq-density-compact .pq-acct-row { padding: 6px 8px; gap: 3px; }
-.pq-density-compact .pq-win-line { font-size: 11px; }
-.pq-kpi.unknown dd { color: var(--color-text-muted); }
-.pq-kpi small { display:block; font-size:11px; color:var(--color-text-muted); margin-top:2px; font-weight:500; }
-.pq-tiles { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(360px,100%),1fr)); gap:var(--sp-3); align-items:start; }
-.pq-tile { border:1px solid var(--color-border); border-radius:10px; background:var(--color-surface); padding:14px; display:grid; gap:10px; min-width:0; }
-.pq-tile.open { grid-column:1/-1; }
-.pq-tile.critical { border-color:color-mix(in srgb,var(--ui-err) 55%,var(--color-border)); }
-.pq-tile.warning { border-color:color-mix(in srgb,var(--ui-warn) 50%,var(--color-border)); }
-.pq-tile-head { display:flex; gap:10px; align-items:center; min-width:0; }
-.pq-tile-head .pq-acts { margin-left:auto; }
-.pq-big { display:flex; align-items:baseline; gap:8px; }
-.pq-big b { font-size:34px; line-height:1; font-variant-numeric:tabular-nums; }
-.pq-big.critical b { color:var(--ui-err); } .pq-big.warning b { color:var(--ui-warn); } .pq-big.healthy b { color:var(--ui-ok); }
-.pq-big span { color:var(--color-text-muted); font-size:var(--fs-2); }
-.pq-tile .pq-comb { grid-template-columns:minmax(92px,130px) minmax(60px,1fr); }
-.pq-tile .pq-comb-nums { grid-column:1/-1; text-align:left; color:var(--color-text-muted); }
-.pq-unknown { border:1px dashed var(--color-border); border-radius:10px; padding:12px 14px; display:grid; gap:10px; }
-.pq-unknown-head { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-.pq-unknown-head .ui-btn { margin-left:auto; }
-.pq-unknown-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr)); gap:8px; }
-.pq-unknown-tile { border:1px solid var(--color-border); border-radius:8px; padding:9px 10px; display:grid; gap:5px; min-width:0; background:var(--color-surface); }
-.pq-unknown-tile.open { grid-column:1/-1; }
-.pq-unknown-tile .pq-acts { justify-content:flex-start; flex-wrap:wrap; }
-.pq-unknown-tile.critical { border-color:color-mix(in srgb,var(--ui-err) 55%,var(--color-border)); }
-.pq-unknown-tile.warning { border-color:color-mix(in srgb,var(--ui-warn) 50%,var(--color-border)); }
-.pq-tile, .pq-unknown-tile, .pq-acct-row, .pq-agg-card, .pq-pool { overflow-wrap:anywhere; }
-.pq-big { flex-wrap:wrap; }
-.pq-tile-head .pq-acts { flex-wrap:wrap; justify-content:flex-end; }
-.pq-table-wrap { overflow-x:auto; max-width:100%; }
-.pq-table-wrap .ui-tbl { min-width:560px; }
-.pq-pool-wins { grid-template-columns:repeat(auto-fill,minmax(min(150px,100%),220px)); }
-@media (max-width: 700px) {
-  .pq-comb, .pq-win-line { grid-template-columns: 1fr; gap: 3px; }
-  .pq-comb-nums, .pq-win-nums { text-align: left; }
-}
+.pq-acct .pq-row, .pq-sumbox .pq-row { grid-template-columns: 104px minmax(0,1fr) 52px 44px; }
+.pq-acct .pq-row:first-of-type { border-top: 0; }
+.pq-group { border: 1px solid color-mix(in srgb, var(--ui-warn) 40%, var(--color-border)); border-radius: 9px; padding: 10px 12px; display: grid; gap: 6px; }
+.pq-group-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.pq-group-head .ui-btn { margin-left: auto; }
+.pq-table-wrap { overflow-x: auto; max-width: 100%; }
+.pq-table-wrap .ui-tbl { min-width: 560px; }
+@media (max-width: 1100px) { .pq-tiles, .pq-unknown-grid { columns: 2; } }
 @media (max-width: 860px) {
   #pq-toolbar { flex-wrap: wrap; }
   .pq-search { flex: 1 1 100%; max-width: none; }
-  .pq-hide-sm { display: none !important; }
-  .pq-col-acts { width: auto; }
-  .pq-name { max-width: 44vw; }
+}
+@media (max-width: 640px) {
+  .pq-tiles, .pq-unknown-grid { columns: 1; }
+  .pq-row, .pq-acct .pq-row, .pq-sumbox .pq-row { grid-template-columns: 84px minmax(0,1fr) 40px 40px; gap: 7px; }
+  #pq-toolbar .ui-seg { flex-wrap: wrap; }
+  .pq-section-head .ui-btn { max-width: 100%; }
 }
 `;
 
@@ -151,13 +125,9 @@
     detailError: null,
     detailBusy: '',
     acctSort: 'critical',
-    density: 'comfortable',
     listShown: 50,
-    openGroups: {},
-    groupShown: {},
-    openWindows: {},
+    visibleRows: {},
     unknownOpen: false,
-    openCombined: {},
     selection: null,
     learned: null,
     pools: null,
@@ -199,18 +169,18 @@
     return counts;
   }
 
-  function kpiHtml() {
-    // Same merged rows the tiles and severity filter use, so the counts
+  function summaryHtml() {
+    // Same merged rows the cards and severity filter use, so the counts
     // cannot disagree with what is shown below. The provider-quotas summary
     // only measures request hits against the cutoff, not quota left.
     const t = quotaCounts();
-    const cell = (label, val, cls, sub) => `<dl class="pq-kpi ${cls || ''}"><dt>${esc(label)}</dt><dd class="num">${Number(val) || 0}${sub ? `<small>${esc(sub)}</small>` : ''}</dd></dl>`;
-    return `<div class="pq-kpis">
-      ${cell('Accounts', t.total, '', t.reporting + ' with a quota window · ' + (t.total - t.reporting) + ' without' + (t.synthetic ? ' · ' + t.synthetic + ' synthetic row' + (t.synthetic===1?'':'s') + ' not counted' : ''))}
-      ${cell('Critical', t.critical, 'critical', '≤10% left or near cutoff')}
-      ${cell('Warning', t.warning, 'warning', '≤25% left or near cutoff')}
-      ${cell('Healthy', t.healthy, 'healthy')}
-      ${cell('Unknown', t.unknown, 'unknown')}
+    const cell = (val, label, cls) => `<div class="pq-sum ${cls || ''}"><b>${Number(val) || 0}</b>${esc(label)}</div>`;
+    return `<div class="pq-summary">
+      ${cell(t.total, 'accounts · ' + t.reporting + ' reporting' + (t.synthetic ? ' · ' + t.synthetic + ' synthetic not counted' : ''))}
+      ${cell(t.critical, 'critical', 'critical')}
+      ${cell(t.warning, 'warning', 'warning')}
+      ${cell(t.healthy, 'healthy', 'healthy')}
+      ${cell(t.unknown, 'unknown — not 0')}
     </div>`;
   }
 
@@ -241,11 +211,7 @@
   function subLine() {
     if (state.loading) return 'Reading quota state…';
     if (state.error) return state.detail ? 'Quota partially unavailable — provider quotas failed to load' : 'Quota unavailable';
-    const t = quotaCounts();
-    const parts = [t.total + (t.total === 1 ? ' account' : ' accounts')];
-    if (t.critical) parts.push(t.critical + ' critical');
-    if (t.warning) parts.push(t.warning + ' warning');
-    return parts.join(' · ');
+    return 'Sums per provider · left / total · % left';
   }
 
   function resetText(ms) {
@@ -280,11 +246,10 @@
         const u = uRaw != null && Number.isFinite(uRaw) ? uRaw : null;
         const pctLeft = lim > 0 && u != null ? Math.min(100, Math.max(0, Math.round((1 - u / lim) * 100))) : null;
         const winUnit = k.startsWith('t') ? unit : 'requests';
-        const tone = pctLeft != null && pctLeft <= 10 ? 'critical' : pctLeft != null && pctLeft <= 25 ? 'warning' : '';
-        return `<div class="pq-pool-win"><div class="ui-small ui-muted">${esc(label)}</div>
-          <div class="pq-acct-left ${tone}">${pctLeft == null ? '—' : pctLeft + '%'}<small> left</small></div>
-          <span class="pq-bar ${tone}" aria-hidden="true"><span style="width:${pctLeft == null ? 0 : pctLeft}%"></span></span>
-          <div class="ui-small ui-muted num">${u == null ? 'usage unknown · budget ' + fmt(lim) + ' ' + esc(winUnit) : fmt(Math.max(0, lim - u)) + ' / ' + fmt(lim) + ' ' + esc(winUnit) + ' left · ' + fmt(u) + ' used'}</div></div>`;
+        return lineHtml({ label, sub: 'shared pool', order: 0,
+          left: u == null ? null : fmt(Math.max(0, lim - u)),
+          tail: '/ ' + fmt(lim) + ' ' + winUnit + (u == null ? ' · usage unknown' : ' left · ' + fmt(u) + ' used'),
+          pct: pctLeft });
       }).join('');
       return `<div class="pq-agg-card pq-pool">
         <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
@@ -298,7 +263,7 @@
             <button class="ui-btn ghost sm" data-act="pool-delete" data-pool="${esc(pool.id)}">Delete</button>
           </span>
         </div>
-        ${wins ? `<div class="pq-pool-wins">${wins}</div>` : '<div class="ui-muted ui-small">No budgets set.</div>'}
+        ${wins ? `<div class="pq-rows">${wins}</div>` : '<div class="ui-muted ui-small">No budgets set.</div>'}
         ${members.length ? `<div class="ui-muted ui-small">Members: ${members.slice(0, 12).map((m) => esc(typeof m === 'object' ? ((m.provider ? m.provider + '/' : '') + (m.connection_id || '')) : m)).join(', ')}${members.length > 12 ? ' +' + (members.length - 12) + ' more' : ''}</div>` : ''}
       </div>`;
     }).join('');
@@ -342,11 +307,11 @@
     const reasons = s.reasonCounts && typeof s.reasonCounts === 'object'
       ? Object.entries(s.reasonCounts).filter(([, v]) => Number(v) > 0)
         .sort((a, b) => Number(b[1]) - Number(a[1])) : [];
-    const cell = (label, val) => `<dl class="pq-kpi"><dt>${esc(label)}</dt><dd class="num">${esc(val)}</dd></dl>`;
+    const cell = (label, val) => `<div class="pq-sum"><b>${esc(val)}</b>${esc(label)}</div>`;
     return `<div class="ui-card"><div class="ui-card-head"><h2>Account selection</h2>
       <span class="ui-muted ui-small">mode ${esc(s.mode || 'smart')}</span></div>
       <div class="ui-card-body">
-      <div class="pq-kpis">
+      <div class="pq-summary">
         ${cell('Selections', fmtInt(s.selections))}
         ${cell('Affinity hit rate', pct == null ? '—' : pct + '%')}
         ${cell('Pinned conversations', fmtInt(s.pins))}
@@ -418,8 +383,11 @@
   // (upstream windows, often percent-only), quota/usage (local windows with
   // real numbers). Matched by provider-scoped connection id, then
   // name+provider only when that cannot merge distinct connections.
-  const KIND_ORDER = { 'per second': 0, 'per minute': 1, rolling: 2, 'per hour': 3,
-    daily: 4, weekly: 5, monthly: 6 };
+  // Slow limits first, pace last: a monthly cap decides the month, a
+  // per-minute cap refills before you finish reading the card.
+  const SLOW_ORDER = { monthly: 0, weekly: 10, daily: 20, rolling: 30,
+    'per hour': 40, 'per minute': 50, 'per second': 60 };
+  const slowOf = (kind) => SLOW_ORDER[kind] ?? 35;
   const fmtNum = (n) => {
     const v = Number(n) || 0;
     return v.toLocaleString('en-US',
@@ -449,7 +417,8 @@
     if (pct != null) pct = Math.min(100, Math.max(0, pct));
     return { name: w.name || '', kind: w.kind || 'window', unit: w.unit || '',
       used, limit, remaining, pct, resetsAtMs: finiteOrNull(w.resetsAtMs || w.resetAtMs),
-      status: w.status || '', source: w.source || source, sharedKey: w.sharedKey || null };
+      status: w.status || '', source: w.source || source, sharedKey: w.sharedKey || null,
+      estimated: !!w.estimated };
   }
 
   function windowSource(a) {
@@ -484,7 +453,7 @@
         row.windows[at] = w;
       } else if (w.sharedKey && !old.sharedKey) old.sharedKey = w.sharedKey;
     }
-    row.windows.sort((a, b) => (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
+    row.windows.sort((a, b) => slowOf(a.kind) - slowOf(b.kind)
       || (a.name || '').localeCompare(b.name || '')
       || a.unit.localeCompare(b.unit) || a.source.localeCompare(b.source));
   }
@@ -542,7 +511,7 @@
       if (!a || typeof a !== 'object') continue;
       const provider = a.provider || 'unknown';
       const row = rowFor(provider, a.connectionId || a.connection_id, a.name || a.account);
-      Object.assign(row, { severity: a.severity, concurrent: a.concurrent,
+      Object.assign(row, { severity: a.severity, tier: a.tier || row.tier, concurrent: a.concurrent,
         cooldownMs: a.cooldownMs, format: a.format, authKind: a.authKind,
         hasKey: a.hasKey, enabled: a.enabled, note: a.note,
         overrideBalance: a.balance, currency: a.currency || row.currency, cutoff: Number(a.cutoff) || 0 });
@@ -591,7 +560,7 @@
           upstreamReading: true, credential: r.credential || null,
           source: 'upstream', fetchedAtMs: r.fetchedAtMs,
           error: trusted ? null : (r.error || 'no trusted reading (anchor over 6h old)'),
-          windows: trusted ? [{ kind: 'daily', unit: r.unit || 'units',
+          windows: trusted ? [{ kind: 'daily', unit: r.unit || 'units', estimated: true,
             used: r.estimatedUsedToday, limit: r.allocationPerDay,
             remaining: r.estimatedRemainingToday,
             remainingPercent: r.estimatedHeadroom != null ? Number(r.estimatedHeadroom) * 100 : null,
@@ -607,7 +576,7 @@
       const gated0 = Number(d.opencodeUsage && d.opencodeUsage.gatedForMs) || 0;
       upstream.push({ synthetic: true, accounts: [{ account: 'subscription' }], providers: ['opencode'],
         probe: 'opencode',
-        source: gated0 > 0 ? 'gated ' + Math.ceil(gated0 / 60000) + ' min' : 'upstream',
+        source: 'subscription' + (gated0 > 0 ? ' · gated ' + Math.ceil(gated0 / 60000) + ' min' : ''),
         fetchedAtMs: sub0.fetchedAtMs || sub0.fetchedAt, windows: wins, error: sub0.error });
     }
     const free0 = d.opencodeFree || null;
@@ -732,15 +701,20 @@
           g.maxCooldown = Math.max(g.maxCooldown, Number(row.cooldownMs));
         }
         for (const w of row.windows) {
-          const key = [w.name || '', w.kind, w.unit, w.source].join('\u0000');
+          // Free and paid never sum together: the bucket is part of the
+          // combined key, so a free lane and a paid balance/window on the
+          // same provider stay separate lines.
+          const bucket = /^free lane/.test(w.source) || row.tier === 'free' ? 'free'
+            : row.tier === 'paid' ? 'paid' : '';
+          const key = [bucket, w.name || '', w.kind, w.unit, w.source].join('\u0000');
           // Shared-credential window shown on several rows: count the
           // accounts, sum the numbers once.
           const sharedSeen = w.sharedKey && combinedShared.has(w.sharedKey);
           if (w.sharedKey) combinedShared.add(w.sharedKey);
           if (!combined.has(key)) {
             combined.set(key, { name: w.name || '', kind: w.kind, unit: w.unit,
-              source: w.source, used: 0, limit: 0, remaining: 0, numeric: 0,
-              pcts: [], accounts: 0, lowest: null, earliestReset: null });
+              source: w.source, bucket, used: 0, limit: 0, remaining: 0, numeric: 0,
+              estimated: 0, pcts: [], accounts: 0, lowest: null, earliestReset: null });
           }
           const c = combined.get(key);
           c.accounts++;
@@ -751,6 +725,7 @@
           }
           if (w.limit != null && w.used != null && w.remaining != null) {
             c.numeric++;
+            if (w.estimated) c.estimated++;
             c.used += w.used;
             c.limit += w.limit;
             c.remaining += w.remaining;
@@ -763,7 +738,7 @@
         }
       }
       g.combined = [...combined.values()].sort((a, b) =>
-        (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
+        slowOf(a.kind) - slowOf(b.kind)
         || a.name.localeCompare(b.name)
         || a.unit.localeCompare(b.unit) || a.source.localeCompare(b.source));
       g.worst = Math.min(...g.rows.map((r) => r.worst).filter((v) => v != null), 101);
@@ -794,65 +769,206 @@
     return list;
   }
 
-  function windowNums(w) {
-    const reset = resetText(w.resetsAtMs);
-    const tail = (reset ? ' · ' + reset : '') + (w.status ? ' · ' + w.status : '');
-    if (w.limit != null) {
-      if (w.used == null || w.remaining == null) {
-        return 'usage unknown · limit ' + fmtNum(w.limit) + (w.unit ? ' ' + w.unit : '')
-          + (w.pct == null ? '' : ' · ' + Math.round(w.pct) + '% left') + tail;
-      }
-      return fmtNum(w.used) + ' used · ' + fmtNum(w.remaining) + ' left of '
-        + fmtNum(w.limit) + (w.unit ? ' ' + w.unit : '')
-        + (w.pct == null ? '' : ' · ' + Math.round(w.pct) + '% left') + tail;
-    }
-    return (w.pct == null ? 'no reading' : Math.round(w.pct) + '% left')
-      + ' · percent-only' + tail;
+  // ── one line per limit ───────────────────────────────────────────────────
+  // A line is {label, sub, left, tail, pct, tone, est, order, bucket}.
+  // left is the bold number (null renders a dash); pct is % left or null
+  // for unknown — a hatched bar and a dash, never 0%.
+  const KIND_LABEL = { monthly: 'Monthly', weekly: 'Weekly', daily: 'Daily',
+    rolling: 'Rolling window', 'per hour': 'Hourly', 'per minute': 'Per minute',
+    'per second': 'Per second', window: 'Window' };
+  const NAME_CODES = new Set(['rps', 'tps', 'rpm', 'tpm', 'rph', 'tph',
+    'rpd', 'tpd', 'rpw', 'tpw', 'rp_month', 'tp_month']);
+
+  function sourcePlain(source) {
+    const raw = String(source || '');
+    if (raw === 'upstream reading') return 'upstream';
+    if (raw === 'upstream (no reading)') return 'upstream · no reading';
+    if (raw === 'upstream (read failed)') return 'upstream · read failed';
+    return raw;
   }
 
-  function combinedHtml(g, cap) {
-    if (!g.combined.length) return '';
-    const openAll = !!state.openCombined[g.provider];
-    const list = cap && !openAll ? g.combined.slice(0, cap) : g.combined;
-    const hidden = g.combined.length - list.length;
-    return '<div class="pq-combined" aria-label="Combined quota for ' + esc(g.provider) + '">'
-      + list.map((c) => {
-        const numeric = c.numeric > 0;
-        const pct = numeric
-          ? (c.limit ? c.remaining / c.limit * 100 : null)
-          : (c.pcts.length ? Math.min(...c.pcts) : null); // lowest, never an average that hides an empty account
-        const reset = resetText(c.earliestReset);
-        let nums;
-        if (numeric) {
-          nums = fmtNum(c.used) + ' used · ' + fmtNum(c.remaining) + ' left of '
-            + fmtNum(c.limit) + (c.unit ? ' ' + c.unit : '')
-            + (pct == null ? '' : ' · ' + Math.round(pct) + '% left')
-            + (c.accounts > 1 && c.lowest != null
-              ? ' · lowest ' + Math.round(c.lowest) + '%' : '')
-            + (c.pcts.length ? ' · +' + c.pcts.length + ' percent-only' : '')
-            + (c.unknownNums ? ' · ' + c.unknownNums + ' with unknown usage not summed' : '')
-            + (c.numeric > 1 ? ' · summed across accounts' : '');
-        } else {
-          nums = (pct == null ? 'no reading'
-            : Math.round(pct) + '% left' + (c.pcts.length > 1 ? ' (lowest of ' + c.pcts.length + ' accounts)' : ''))
-            + ' · percent-only';
+  function windowLabel(kind, name, unit) {
+    if (name && !NAME_CODES.has(name) && name !== kind) return name;
+    const base = KIND_LABEL[kind] || kind;
+    const pace = kind === 'per minute' || kind === 'per second';
+    return unit && !pace && kind !== 'rolling' ? base + ' ' + unit : base;
+  }
+
+  function lineHtml(line) {
+    const pct = line.pct == null ? null : Math.min(100, Math.max(0, line.pct));
+    const tone = line.tone || toneOf(pct);
+    const barCls = pct == null ? 'unknown' : (line.est ? 'est' : tone);
+    const width = pct == null ? 100 : pct;
+    return `<div class="pq-row">
+      <div class="pq-label">${esc(line.label)}${line.sub ? `<small>${esc(line.sub)}</small>` : ''}</div>
+      <div class="pq-nums">${line.left == null ? '—' : esc((line.est ? '≈' : '') + line.left)}${line.tail ? ` <span>${esc(line.tail)}</span>` : ''}</div>
+      <span class="pq-bar ${barCls}" aria-hidden="true"><span style="width:${width}%"></span></span>
+      <div class="pq-pct ${tone}">${pct == null ? '—' : Math.round(pct) + '%'}<small>${pct == null ? 'UNKNOWN' : 'LEFT'}</small></div>
+    </div>`;
+  }
+
+  function combinedLine(c, g) {
+    const numeric = c.numeric > 0;
+    const pct = numeric
+      ? (c.limit ? c.remaining / c.limit * 100 : null)
+      : (c.pcts.length ? Math.min(...c.pcts) : null); // lowest, never an average that hides an empty account
+    const est = c.estimated > 0;
+    const reset = resetText(c.earliestReset);
+    const pace = c.kind === 'per minute' || c.kind === 'per second';
+    const sub = [est ? '≈ estimate' : null, sourcePlain(c.source),
+      pace && c.unit ? c.unit : null,
+      c.numeric > 1 ? 'sum of ' + c.numeric : null,
+      c.sharedAccounts > 1 ? 'shared credential' : null]
+      .filter(Boolean).join(' · ');
+    let noReading = c.accounts - c.numeric - c.pcts.length;
+    // Upstream readings name only reporting accounts; the rest of the
+    // provider is no-reading, not zero (Cloudflare: 6 of 30 reporting).
+    if (g && c.source === 'upstream reading') {
+      noReading += Math.max(0, g.rows.filter((r) => !r.synthetic).length - c.accounts);
+    }
+    const notes = [
+      c.accounts > 1 && c.lowest != null && numeric && Math.round(c.lowest) !== Math.round(pct ?? -1)
+        ? 'lowest ' + Math.round(c.lowest) + '%' : null,
+      c.pcts.length && numeric ? '+' + c.pcts.length + ' percent-only' : null,
+      c.unknownNums ? c.unknownNums + ' usage unknown, not summed' : null,
+      noReading > 0 ? '+' + noReading + ' no reading, not counted as 0' : null,
+      reset ? (c.accounts > 1 ? 'earliest ' : '') + reset : null,
+    ].filter(Boolean).join(' · ');
+    let left = null; let tail;
+    if (numeric) {
+      left = fmtNum(c.remaining);
+      tail = '/ ' + fmtNum(c.limit) + (c.unit ? ' ' + c.unit : '') + ' left'
+        + (notes ? ' · ' + notes : '');
+    } else if (c.pcts.length) {
+      tail = 'percent only' + (c.pcts.length > 1 ? ' · lowest of ' + c.pcts.length + ' accounts' : '')
+        + (notes ? ' · ' + notes : '');
+    } else {
+      tail = (c.limit != null && c.unknownNums
+        ? 'usage unknown · limit ' + fmtNum(c.limit) + (c.unit ? ' ' + c.unit : '')
+        : 'no reading') + (notes ? ' · ' + notes : '');
+    }
+    return { label: windowLabel(c.kind, c.name, c.unit), sub, left, tail, pct,
+      tone: toneOf(pct),
+      est, order: slowOf(c.kind), bucket: c.bucket || '' };
+  }
+
+  const fmtMoney = (v, currency) => {
+    const cur = String(currency || '').toUpperCase();
+    return cur === 'USD' || !cur ? '$' + fmtNum(v) : fmtNum(v) + ' ' + cur;
+  };
+
+  // Every limit line for a provider card / drawer sum, slow first.
+  // Balances are their own lines and never merge with free windows.
+  function limitLines(g) {
+    const lines = g.combined.map((c) => combinedLine(c, g));
+    // Your per-minute cutoff, unless the local per-minute window already
+    // shows the same cap (the cutoff is that window's limit).
+    const hasLocalPace = g.combined.some((c) => c.kind === 'per minute'
+      && c.unit === 'requests' && c.source === 'local');
+    if (g.cutoff > 0 && !hasLocalPace) {
+      const left = Math.max(0, g.cutoff - g.hits);
+      lines.push({ label: 'Local cutoff',
+        sub: 'your limit · per minute · ' + g.cutoffAccounts + ' account'
+          + (g.cutoffAccounts === 1 ? '' : 's') + ' · ' + fmtNum(g.cutoffPerAccount) + '/account',
+        left: fmtNum(left),
+        tail: '/ ' + fmtNum(g.cutoff) + ' requests before cutoff · ' + fmtNum(g.hits) + ' used last minute',
+        pct: g.cutoff ? left / g.cutoff * 100 : null,
+        order: SLOW_ORDER['per minute'], bucket: '' });
+    }
+    // Upstream balances, summed per currency across reporting accounts.
+    const balances = new Map();
+    let balanceRows = 0;
+    for (const r of g.rows) {
+      if (r.balance == null || !Number.isFinite(Number(r.balance))) continue;
+      const cur = String(r.currency || '').toUpperCase();
+      balances.set(cur, (balances.get(cur) || 0) + Number(r.balance));
+      balanceRows++;
+    }
+    const tier = (g.rows.find((r) => r.tier === 'free' || r.tier === 'paid') || {}).tier || '';
+    for (const [cur, total] of balances) {
+      lines.push({ label: 'Balance', sub: 'reporting · no total',
+        left: fmtMoney(total, cur),
+        tail: 'left' + (balanceRows > 1 ? ' · sum of ' + balanceRows + ' accounts' : ''),
+        pct: null, order: 35, bucket: tier === 'free' ? 'free' : 'paid', balance: true });
+    }
+    const manualRow = g.rows.find((r) => (r.manualBalance != null ? r.manualBalance : r.overrideBalance) != null);
+    const manualVal = manualRow
+      ? Number(manualRow.manualBalance != null ? manualRow.manualBalance : manualRow.overrideBalance) : null;
+    const upstreamTotal = [...balances.values()].reduce((a, b) => a + b, 0);
+    if (manualVal != null && Number.isFinite(manualVal)
+        && (!balances.size || manualVal !== upstreamTotal)) {
+      lines.push({ label: 'Manual balance', sub: 'set by you · no total',
+        left: fmtMoney(manualVal, manualRow.currency), tail: 'left',
+        pct: null, order: 36, bucket: tier === 'free' ? 'free' : 'paid', balance: true });
+    }
+    if (balances.size) {
+      const unknownBal = g.rows.filter((r) => r.balance == null && !r.windows.length && !r.synthetic).length;
+      if (unknownBal) {
+        lines.push({ label: 'Balance unknown', sub: 'no reading',
+          left: null, tail: unknownBal + ' account' + (unknownBal === 1 ? '' : 's') + ', not $0',
+          pct: null, order: 37, bucket: tier === 'free' ? 'free' : 'paid', balance: true });
+      }
+    }
+    // Free is always named; Paid is named when free is also on the card,
+    // so the split is explicit exactly where it could be confused.
+    const buckets = new Set(lines.map((l) => l.bucket).filter(Boolean));
+    if (buckets.has('free')) {
+      for (const l of lines) {
+        if (!l.bucket) continue;
+        const word = l.bucket === 'free' ? 'Free' : 'Paid';
+        if (l.balance && l.label === 'Balance') l.label = word + ' credits';
+        else if (!l.label.toLowerCase().startsWith(word.toLowerCase())) {
+          l.label = word + ' ' + l.label.charAt(0).toLowerCase() + l.label.slice(1);
         }
-        nums += ' · ' + c.accounts + ' account' + (c.accounts === 1 ? '' : 's')
-          + (c.sharedAccounts > 1 ? ' sharing one credential — counted once' : '')
-          + (reset ? ' · earliest ' + reset : '');
-        return `<div class="pq-comb">
-          <div><b>${esc(c.kind)}</b>${c.name && c.name !== c.kind ? ' <span class="ui-muted">' + esc(c.name) + '</span>' : ''}${c.unit ? ' <span class="ui-muted">' + esc(c.unit) + '</span>' : ''}
-            <span class="ui-muted ui-small">${esc(c.source)}</span></div>
-          <span class="pq-bar ${toneOf(c.lowest != null ? c.lowest : pct)}" aria-hidden="true"><span style="width:${Math.max(0, Math.min(100, pct || 0))}%"></span></span>
-          <div class="pq-comb-nums">${esc(nums)}</div></div>`;
-      }).join('')
-      + (cap && g.combined.length > cap
-        ? `<div><button class="ui-btn ghost sm" data-act="combined-toggle" data-group="${esc(g.provider)}" aria-expanded="${openAll}">${openAll ? 'Show fewer windows' : '+' + hidden + ' more window' + (hidden === 1 ? '' : 's')}</button></div>`
+      }
+    }
+    lines.sort((a, b) => a.order - b.order
+      || (a.bucket === 'free' ? 0 : 1) - (b.bucket === 'free' ? 0 : 1)
+      || ((a.pct ?? 101) - (b.pct ?? 101)) || a.label.localeCompare(b.label));
+    return lines;
+  }
+
+  function rowsHtml(g, cap) {
+    const lines = limitLines(g);
+    if (!lines.length) {
+      return '<div class="pq-rows">' + lineHtml({ label: 'Quota', sub: 'no reading',
+        left: null, tail: 'unknown — not 0', pct: null, order: 0, bucket: '' }) + '</div>';
+    }
+    const shown = cap ? lines.slice(0, cap) : lines;
+    const hidden = lines.length - shown.length;
+    return '<div class="pq-rows">' + shown.map(lineHtml).join('')
+      + (hidden > 0
+        ? `<div class="pq-row"><div class="pq-label">+${hidden} more limit${hidden === 1 ? '' : 's'}<small>in Accounts</small></div><div></div><div></div><div></div></div>`
         : '')
       + '</div>';
   }
 
-  function acctRowHtml(r, showManual) {
+  function acctLine(w) {
+    const reset = resetText(w.resetsAtMs);
+    const pace = w.kind === 'per minute' || w.kind === 'per second';
+    const sub = [w.estimated ? '≈ estimate' : null, sourcePlain(w.source),
+      pace && w.unit ? w.unit : null, w.status || null].filter(Boolean).join(' · ');
+    let left = null; let tail;
+    if (w.limit != null && w.remaining != null) {
+      left = fmtNum(w.remaining);
+      tail = '/ ' + fmtNum(w.limit) + (w.unit ? ' ' + w.unit : '') + ' left'
+        + (w.used != null ? ' · ' + fmtNum(w.used) + ' used' : '')
+        + (reset ? ' · ' + reset : '');
+    } else if (w.pct != null) {
+      tail = 'percent only' + (reset ? ' · ' + reset : '');
+    } else if (w.limit != null) {
+      tail = 'usage unknown · limit ' + fmtNum(w.limit) + (w.unit ? ' ' + w.unit : '');
+    } else {
+      tail = 'no reading';
+    }
+    return { label: windowLabel(w.kind, w.name, w.unit), sub, left, tail,
+      pct: w.pct, est: !!w.estimated, order: slowOf(w.kind), bucket: '' };
+  }
+
+  const acctReporting = (r) => r.windows.length > 0 || r.balance != null
+    || r.manualBalance != null || r.overrideBalance != null;
+
+  function acctRowHtml(r) {
     const meta = [r.format, r.authKind, r.sources.join(', ') || null,
       r.fetchedAtMs ? 'read ' + relTime(r.fetchedAtMs) : null,
       r.aliases.length ? 'also ' + r.aliases.join(', ') : null,
@@ -865,89 +981,62 @@
       r.hasKey === false ? 'no key' : null,
       r.enabled === false ? 'disabled' : null,
       r.note || null].filter(Boolean).join(' · ');
-    const bal = r.balance != null
-      ? `<span class="ui-chip">balance ${esc(fmtNum(r.balance))}${r.currency ? ' ' + esc(r.currency) : ''}</span>` : '';
+    const lines = r.windows.map(acctLine);
+    if (r.balance != null && Number.isFinite(Number(r.balance))) {
+      lines.push({ label: 'Balance', sub: 'reporting · no total',
+        left: fmtMoney(r.balance, r.currency), tail: 'left', pct: null, order: 35, bucket: '' });
+    }
     const manualVal = r.manualBalance != null ? r.manualBalance : r.overrideBalance;
-    const manual = showManual !== false && manualVal != null && manualVal !== r.balance
-      ? `<span class="ui-chip">manual ${esc(fmtNum(manualVal))}${r.currency ? ' ' + esc(r.currency) : ''}</span>` : '';
-    const tightest = [...r.windows].sort((a, b) =>
-      ((a.pct ?? 101) - (b.pct ?? 101))
-      || (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
-      || (a.name || '').localeCompare(b.name || '')
-      || a.unit.localeCompare(b.unit) || a.source.localeCompare(b.source));
-    const winKey = encodeURIComponent(r.provider + '\u0000' + (r.connectionId || r.name));
-    const winsOpen = !!state.openWindows[winKey];
-    const shownWins = winsOpen ? tightest : tightest.slice(0, 4);
-    const hiddenWins = tightest.length - shownWins.length;
-    const wins = shownWins.map((w) => `<div class="pq-win-line">
-        <div>${esc(w.kind)}${w.name && w.name !== w.kind ? ' <span class="ui-muted">' + esc(w.name) + '</span>' : ''}${w.unit ? ' <span class="ui-muted">' + esc(w.unit) + '</span>' : ''}
-          <span class="ui-muted">${esc(w.source)}</span></div>
-        <span class="pq-bar ${toneOf(w.pct)}" aria-hidden="true"><span style="width:${Math.max(0, Math.min(100, w.pct || 0))}%"></span></span>
-        <div class="pq-win-nums">${esc(windowNums(w))}</div></div>`).join('');
-    const winsToggle = tightest.length > 4
-      ? `<div><button class="ui-btn ghost sm" data-act="acct-windows-toggle"
-          data-acct="${esc(winKey)}" aria-expanded="${winsOpen}">${winsOpen
-            ? 'Show fewer windows'
-            : '+' + hiddenWins + ' more window' + (hiddenWins === 1 ? '' : 's')}</button></div>`
-      : '';
-    return `<div class="pq-acct-row">
-      <div class="pq-acct-head"><b>${esc(r.name)}</b>${sevChip(r.health)}${bal}${manual}</div>
+    if (manualVal != null && manualVal !== r.balance) {
+      lines.push({ label: 'Manual balance', sub: 'set by you',
+        left: fmtMoney(manualVal, r.currency), tail: 'left', pct: null, order: 36, bucket: '' });
+    }
+    lines.sort((a, b) => a.order - b.order || ((a.pct ?? 101) - (b.pct ?? 101)));
+    const shown = lines.slice(0, 4);
+    const hidden = lines.slice(4);
+    return `<div class="pq-acct">
+      <div class="pq-acct-head"><b>${esc(r.name)}</b>${sevChip(r.health)}</div>
       ${meta ? `<div class="ui-small ui-muted">${esc(meta)}</div>` : ''}
       ${r.error ? `<div class="ui-error ui-small">${esc(r.error)}</div>` : ''}
-      ${wins || '<div class="ui-muted ui-small">No quota windows reported.</div>'}
-      ${winsToggle}
+      ${shown.length ? `<div class="pq-rows">${shown.map(lineHtml).join('')}</div>`
+        : '<div class="ui-muted ui-small">No quota windows reported.</div>'}
+      ${hidden.length ? `<div class="pq-rows" hidden data-acct-more>${hidden.map(lineHtml).join('')}</div>
+        <div><button class="ui-btn ghost sm" data-act="acct-more" aria-expanded="false">+${hidden.length} more limit${hidden.length === 1 ? '' : 's'}</button></div>` : ''}
     </div>`;
   }
 
   function providerHtml(g, shownRows) {
-    const open = state.openGroups[g.provider] !== undefined
-      ? state.openGroups[g.provider] : false;
-    const shownN = state.groupShown[g.provider] || 25;
-    const chips = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => g.counts[k])
-      .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}">${g.counts[k]} ${k}</span>`).join('');
+    const realRows = g.rows.filter((r) => !r.synthetic);
+    const countRows = realRows.length ? realRows : g.rows;
+    const counts = { critical: 0, warning: 0, healthy: 0, unknown: 0 };
+    for (const r of countRows) counts[r.health] = (counts[r.health] || 0) + 1;
+    const chips = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => counts[k])
+      .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}"><span class="ui-dot ${SEV_CLS[k] || ''}"></span>${counts[k]} ${k}</span>`).join('');
     const freshest = Math.max(0, ...g.rows.map((r) => Number(r.fetchedAtMs) || 0));
-    const meta = [g.rows.length + ' account' + (g.rows.length === 1 ? '' : 's'),
-      freshest ? 'read ' + relTime(freshest) : null,
+    const reporting = countRows.filter(acctReporting).length;
+    const meta = [countRows.length + ' account' + (countRows.length === 1 ? '' : 's'),
+      reporting && reporting !== countRows.length ? reporting + ' reporting' : null,
+      countRows.length - reporting ? (countRows.length - reporting) + ' no reading' : null,
       g.flightKnown && g.flight ? g.flight + ' in flight' : null,
       g.cooling ? g.cooling + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : null,
-      g.cutoff ? 'local ' + fmtNum(g.hits) + '/' + fmtNum(g.cutoff) + ' req last 60s across '
-        + g.cutoffAccounts + ' account' + (g.cutoffAccounts === 1 ? '' : 's')
-        + ' · cutoff ' + fmtNum(g.cutoffPerAccount) + '/account' : null,
-      shownRows.length !== g.rows.length
-        ? 'showing ' + shownRows.length + ' of ' + g.rows.length + ' accounts' : null,
+      freshest ? 'read ' + relTime(freshest) : null,
+      shownRows.filter((r) => !r.synthetic).length !== countRows.length
+        ? 'showing ' + shownRows.filter((r) => !r.synthetic).length + ' of ' + countRows.length + ' accounts' : null,
     ].filter(Boolean).join(' · ');
     const acts = `<span class="pq-acts">
-          <button class="ui-btn ghost sm" data-act="group-toggle" data-group="${esc(g.provider)}"
-            aria-expanded="${open}">${open ? 'Hide accounts' : 'Accounts'}</button>
+          <button class="ui-btn ghost sm" data-act="accounts" data-group="${esc(g.provider)}">Accounts</button>
           ${g.editable ? `<button class="ui-btn ghost sm" data-act="edit" data-p="${esc(g.provider)}"
             title="Edit per-account cutoff / balance override">${icon('edit')}Cutoffs</button>` : ''}
         </span>`;
-    const accounts = open ? `<div class="pq-acct-grid">${shownRows.slice(0, shownN).map((r, i) => acctRowHtml(r, i === 0)).join('')}</div>
-        ${shownRows.length > shownN ? `<div><button class="ui-btn ghost" data-act="group-more"
-          data-group="${esc(g.provider)}">Show ${Math.min(50, shownRows.length - shownN)} more of ${shownRows.length} accounts</button></div>` : ''}` : '';
-    if (!g.combined.length) {
-      return `<section class="pq-unknown-tile ${esc(g.sev)}${open ? ' open' : ''}" aria-label="${esc(g.provider)} quota">
-        <div class="pq-tile-head"><span class="pq-provider-mark" aria-hidden="true">${esc(g.provider.slice(0, 2))}</span>
-          <span style="min-width:0"><span class="pq-name"><b>${esc(g.provider)}</b></span>
-          <span class="ui-small ui-muted">${esc(meta)}</span></span></div>
-        <div style="display:flex;gap:4px;flex-wrap:wrap">${chips}</div>
-        ${acts}${accounts}</section>`;
-    }
-    const worst = g.worst <= 100 ? Math.round(g.worst) : null;
-    const resets = g.combined.map((c) => c.earliestReset).filter(Boolean);
-    const reset = resets.length ? resetText(Math.min(...resets)) : '';
-    return `<section class="pq-tile ${esc(g.sev)}${open ? ' open' : ''}" aria-label="${esc(g.provider)} quota">
+    return `<section class="pq-tile ${esc(g.sev)}" aria-label="${esc(g.provider)} quota">
       <div class="pq-tile-head">
         <span class="pq-provider-mark" aria-hidden="true">${esc(g.provider.slice(0, 2))}</span>
-        <span style="min-width:0"><span class="pq-name"><b>${esc(g.provider)}</b></span>
-          <span class="ui-small ui-muted">${esc(meta)}</span></span>
+        <span style="min-width:0"><h3>${esc(g.provider)}</h3>
+          <span class="pq-meta">${esc(meta)}</span></span>
         ${acts}
       </div>
-      <div class="pq-big ${esc(g.sev)}"><b>${worst == null ? '—' : worst + '%'}</b>
-        <span>tightest window left${reset ? ' · earliest ' + esc(reset) : ''}</span>
-        <span style="margin-left:auto;display:flex;gap:4px;flex-wrap:wrap">${chips}</span></div>
-      ${combinedHtml(g, open ? 0 : 3)}
-      ${accounts}
+      <div class="pq-health">${chips}</div>
+      ${rowsHtml(g, 4)}
     </section>`;
   }
 
@@ -956,10 +1045,6 @@
         <div class="ui-seg" role="group" aria-label="Account sort">
           <button data-act="acct-sort" data-sort="critical" aria-pressed="${state.acctSort === 'critical'}">Critical first</button>
           <button data-act="acct-sort" data-sort="name" aria-pressed="${state.acctSort === 'name'}">Name</button>
-        </div>
-        <div class="ui-seg" role="group" aria-label="Density">
-          <button data-act="density" data-density="comfortable" aria-pressed="${state.density === 'comfortable'}">Comfortable</button>
-          <button data-act="density" data-density="compact" aria-pressed="${state.density === 'compact'}">Compact</button>
         </div>
         ${!state.detail && !state.detailError ? '<span class="ui-muted ui-small">Reading quota…</span>' : ''}
       </div>`;
@@ -972,7 +1057,7 @@
       ${state.error ? `<div class="ui-error" role="alert">Provider quotas could not be read — ${esc(state.error)}. Showing partial data from other sources only; cutoff editing is unavailable until this loads. <button class="ui-btn ghost sm" data-act="retry">${icon('refresh')}Retry</button></div>` : ''}
       ${state.detailError ? `<div class="ui-error" role="alert">${esc(state.detailError)}</div>` : ''}
       ${tools}
-      <div class="pq-density-${esc(state.density)}" style="display:grid;gap:var(--sp-3)">${inner}</div>
+      <div style="display:grid;gap:var(--sp-3)">${inner}</div>
     </section>`;
 
     if (state.loading && !state.accounts.length && !state.detail) return shell(skeleton());
@@ -997,9 +1082,9 @@
         <div class="pq-empty-actions"><button class="ui-btn" data-act="clear-filters">Clear filters</button></div>
         </div></div>`);
     }
-    const totalRows = groups.reduce((x, g) => x + g.rows.length, 0);
-    const shownRows = visibleGroups.reduce((x, v) => x + v.rows.length, 0);
-    const hasSignal = (g) => g.combined.length || g.counts.critical || g.counts.warning
+    const totalRows = groups.reduce((x, g) => x + g.rows.filter((r) => !r.synthetic).length, 0);
+    const shownRows = visibleGroups.reduce((x, v) => x + v.rows.filter((r) => !r.synthetic).length, 0);
+    const hasSignal = (g) => limitLines(g).length > 0 || g.counts.critical || g.counts.warning
       || g.rows.some((r) => r.error);
     const known = visibleGroups.filter(({ g }) => hasSignal(g));
     const unknown = visibleGroups.filter(({ g }) => !hasSignal(g));
@@ -1013,9 +1098,12 @@
           ${forceUnknown ? '' : `<button class="ui-btn ghost sm" data-act="unknown-toggle" aria-expanded="${unknownOpen}">${unknownOpen ? 'Collapse' : 'Show providers'}</button>`}</div>
         ${unknownOpen ? `<div class="pq-unknown-grid">${unknown.map(({ g, rows }) => providerHtml(g, rows)).join('')}</div>` : ''}
       </section>` : '';
+    state.visibleRows = {};
+    for (const { g, rows } of visibleGroups) state.visibleRows[g.provider] = rows;
     return shell(
       (shownKnown.length ? `<div class="pq-tiles">${shownKnown.map(({ g, rows }) => providerHtml(g, rows)).join('')}</div>` : '')
       + unknownHtml
+      + `<p class="pq-foot">Every row: <b>left / total</b>, bar, <b>% left</b> — same columns on every provider. Slow limits first, per-minute pace last. Unknown is —, never 0%. Striped ≈ is an estimate. Free and paid are never added together.</p>`
       + `<div class="ui-small ui-muted">${visibleGroups.length} of ${groups.length} providers · `
       + `${shownRows} of ${totalRows} accounts</div>`
       + (known.length > shownKnown.length
@@ -1029,9 +1117,9 @@
       ${providersHtml()}
       ${pools ? `<section class="pq-section" aria-labelledby="pq-pools-title">
         <div class="pq-section-head"><h2 id="pq-pools-title">Shared pools</h2></div>${pools}</section>` : ''}
-      <section class="pq-section" aria-labelledby="pq-routing-title">
+      ${(state.selection || state.learned) ? `<section class="pq-section" aria-labelledby="pq-routing-title">
         <div class="pq-section-head"><h2 id="pq-routing-title">Routing</h2></div>
-        ${selectionHtml()}${learnedHtml()}</section>
+        ${selectionHtml()}${learnedHtml()}</section>` : ''}
     </div>`;
   }
 
@@ -1098,8 +1186,8 @@
     if (det0 && det0.open) formOpen = true;
     const sub = document.getElementById('pq-sub');
     if (sub) sub.textContent = subLine();
-    const kpis = document.getElementById('pq-kpis');
-    if (kpis && !state.loading) kpis.innerHTML = state.error && !state.accounts.length ? '' : kpiHtml();
+    const summaryEl = document.getElementById('pq-summary-wrap');
+    if (summaryEl && !state.loading) summaryEl.innerHTML = state.error && !state.accounts.length ? '' : summaryHtml();
     const det = document.getElementById('pq-detail');
     if (det) {
       det.innerHTML = detailHtml(); // R-01: bind only the page root (renderTab), never nested
@@ -1188,6 +1276,32 @@
     return scrim;
   }
 
+  // Accounts drawer: the provider sum first, then reporting accounts one
+  // line per limit, then no-reading accounts grouped so they do not bury
+  // the reporting ones. Unknown accounts are not counted as 0.
+  function openAccountsDrawer(provider) {
+    const g = buildProvidersCached().find((x) => x.provider === provider);
+    if (!g) return;
+    const rows = state.visibleRows[provider] || g.rows;
+    const reporting = rows.filter(acctReporting);
+    const unknown = rows.filter((r) => !acctReporting(r));
+    const body = `
+      <div class="ui-small ui-muted">${rows.length} account${rows.length === 1 ? '' : 's'} · reporting first${rows.length !== g.rows.length ? ' · filtered from ' + g.rows.length : ''}</div>
+      <div class="pq-sumbox">${rowsHtml(g, 0)}</div>
+      ${reporting.length ? `<div>${reporting.map(acctRowHtml).join('')}</div>`
+        : '<div class="ui-muted ui-small">No account is reporting quota.</div>'}
+      ${unknown.length ? `<div class="pq-group">
+        <div class="pq-group-head"><b>${unknown.length} account${unknown.length === 1 ? '' : 's'} · no reading</b>
+          <button class="ui-btn ghost sm" data-act="unknown-accts" aria-expanded="false">Show ${unknown.length}</button></div>
+        <div class="ui-small ui-muted">Unknown — not counted as 0, still route. Grouped so they do not bury the reporting accounts.</div>
+        <div hidden data-unknown-accts>${unknown.map(acctRowHtml).join('')}</div>
+      </div>` : ''}
+      <p class="pq-foot">The card shows the sum only. Per-account numbers live here, one line each.</p>`;
+    const foot = `<button class="ui-btn ghost" data-act="close">Close</button>
+      <button class="ui-btn primary" data-act="open-provider" data-p="${esc(g.provider)}">Open provider accounts</button>`;
+    openDrawer({ title: g.provider + ' — accounts', body, foot });
+  }
+
   function openQuotaDrawer(a) {
     const body = `
       <div class="ui-eyebrow">Identity</div>
@@ -1263,6 +1377,22 @@
   const drawerActs = {
     close: () => closeDrawer(),
     'quota-save': (el, root) => saveQuota(el, root),
+    'open-provider': (el) => { location.pathname = '/dashboard/providers/' + encodeURIComponent(el.dataset.p); },
+    'unknown-accts': (el, root) => {
+      const box = root.querySelector('[data-unknown-accts]');
+      if (!box) return;
+      box.hidden = !box.hidden;
+      el.setAttribute('aria-expanded', String(!box.hidden));
+      el.textContent = box.hidden ? el.textContent.replace('Hide', 'Show') : el.textContent.replace('Show', 'Hide');
+    },
+    'acct-more': (el) => {
+      const box = el.closest('.pq-acct') && el.closest('.pq-acct').querySelector('[data-acct-more]');
+      if (!box) return;
+      box.hidden = !box.hidden;
+      el.setAttribute('aria-expanded', String(!box.hidden));
+      el.textContent = box.hidden ? el.textContent.replace('Show fewer limits', el.dataset.more || 'More limits')
+        : (el.dataset.more = el.textContent, 'Show fewer limits');
+    },
   };
 
   // ── interactions ─────────────────────────────────────────────────────────
@@ -1279,18 +1409,9 @@
     sev: (el) => { state.severity = el.dataset.sev || ''; paint(); },
     'refresh-usage': () => refreshDetail('usage'),
     'acct-sort': (el) => { state.acctSort = el.dataset.sort || 'critical'; paint(); },
-    density: (el) => { state.density = el.dataset.density || 'comfortable'; paint(); },
-    'group-toggle': (el) => { const g = el.dataset.group;
-      state.openGroups[g] = !(state.openGroups[g] !== undefined ? state.openGroups[g] : el.getAttribute('aria-expanded') === 'true');
-      paint(); },
-    'group-more': (el) => { const g = el.dataset.group;
-      state.groupShown[g] = (state.groupShown[g] || 25) + 50; paint(); },
-    'acct-windows-toggle': (el) => { const k = el.dataset.acct;
-      state.openWindows[k] = !state.openWindows[k]; paint(); },
+    accounts: (el) => openAccountsDrawer(el.dataset.group),
     'list-more': () => { state.listShown += 50; paint(); },
     'unknown-toggle': () => { state.unknownOpen = !state.unknownOpen; paint(); },
-    'combined-toggle': (el) => { const g = el.dataset.group;
-      state.openCombined[g] = !state.openCombined[g]; paint(); },
     'refresh-free': () => refreshDetail('free'),
     'pool-toggle': async (el) => {
       if (el.disabled) return; el.disabled = true;
@@ -1433,7 +1554,7 @@
           <button class="ui-btn ghost" data-act="clear-filters">${icon('filter_alt_off')}Clear</button>
           <button class="ui-btn primary" data-act="clear">${icon('refresh')}Refresh</button>
         </div>
-        <div id="pq-kpis">${state.loading && !state.accounts.length ? '' : kpiHtml()}</div>
+        <div id="pq-summary-wrap">${state.loading && !state.accounts.length ? '' : summaryHtml()}</div>
         <div id="pq-detail">${detailHtml()}</div>`;
     },
     async after() {
