@@ -29,9 +29,9 @@ fn open_in_providers_pushes_history() {
 fn free_tiers_models_are_free_only_and_fully_listed() {
     // Backend filters the synced (paid-included) list to free models.
     assert!(DASHBOARD_RS.contains("fn free_tier_models("));
-    assert!(DASHBOARD_RS.contains(
-        "let models = free_tier_models(&merged_free, id, models, &catalog_free);"
-    ));
+    // Connected providers: visible models only, catalogue seed excluded
+    // so hidden free models cannot leak back in.
+    assert!(DASHBOARD_RS.contains("if matching.is_empty() { &catalog_free } else { &empty }"));
     // UI lists every free model in a fixed-height internally scrolling
     // grid/list instead of truncating with a dead "+N more".
     assert!(SETTINGS_JS.contains("${models.map((m) => html`<li key=${m}>${m}</li>`)}"));
