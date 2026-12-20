@@ -25,7 +25,7 @@ fn capability_overrides_live_only_in_providers_drawer_with_scope() {
 
 #[test]
 fn service_worker_cache_bumped_for_dashboard_changes() {
-    assert!(SW_JS.contains("omniroute-dashboard-v148"));
+    assert!(SW_JS.contains("omniroute-dashboard-v149"));
 }
 
 const APP_JS: &str = include_str!("../src/server/dashboard_assets/app.js");

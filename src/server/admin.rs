@@ -1902,8 +1902,37 @@ pub(crate) fn is_retired_probe_model(provider: &str, model: &str) -> bool {
 /// rejection and must never hide a model.
 pub(crate) fn classify_test_failure(status: Option<u16>, detail: &str) -> &'static str {
     let lower = detail.to_ascii_lowercase();
-    if lower.contains("security policy") || lower.contains("egress_blocked") {
+    if lower.contains("key not proven") {
+        return "not_proven";
+    }
+    // Egress/region/WAF blocks say where the request left from, not
+    // that the model or key is gone: never auto-hide. Specific
+    // phrases only — a bare 403 stays permanent per Pedro's set.
+    if lower.contains("security policy")
+        || lower.contains("egress_blocked")
+        || lower.contains("unsupported_country")
+        || lower.contains("country_not_supported")
+        || lower.contains("region_not_supported")
+        || lower.contains("not available in your country")
+        || lower.contains("not available in your region")
+        || lower.contains("error 1010")
+        || lower.contains("error 1020")
+        || lower.contains("attention required")
+        || lower.contains("blocked by firewall")
+        || lower.contains("freetiererror")
+    {
         return "egress_blocked";
+    }
+    // Quota wording on a 403 is a rate limit wearing a 403: stays
+    // visible like a 429. Terminal billing phrases below still hide.
+    if matches!(status, Some(403))
+        && (lower.contains("quota exceeded")
+            || lower.contains("rate limit")
+            || lower.contains("too many requests"))
+        && !lower.contains("insufficient credits")
+        && !lower.contains("credits exhausted")
+    {
+        return "rate_limited";
     }
     match status {
         Some(429) => "rate_limited",
@@ -1911,6 +1940,8 @@ pub(crate) fn classify_test_failure(status: Option<u16>, detail: &str) -> &'stat
         Some(500..=599) => "transient",
         _ if lower.contains("insufficient credits")
             || lower.contains("credits exhausted")
+            || lower.contains("insufficient_quota")
+            || lower.contains("payment required")
             || lower.contains("billing") =>
         {
             "permanent"
@@ -2556,7 +2587,7 @@ pub async fn probe_connection_with_model(
                                                 retry_latency,
                                                 format!(
                                                     "HTTP {retry_status}: {}",
-                                                    retry_text.chars().take(200).collect::<String>()
+                                                    retry_text.chars().take(2000).collect::<String>()
                                                 ),
                                             )
                                         }
@@ -2575,7 +2606,7 @@ pub async fn probe_connection_with_model(
                             latency,
                             format!(
                                 "HTTP {status}: {}",
-                                text.chars().take(200).collect::<String>()
+                                text.chars().take(2000).collect::<String>()
                             ),
                         )
                     }
@@ -2612,6 +2643,10 @@ pub(crate) fn record_probe_verdict(
     detail: &str,
     auth_type: crate::registry::AuthType,
 ) {
+    if !ok && classify_test_failure(status_from_detail(detail), detail) == "not_proven" {
+        // Inconclusive is not a failure: health stays untouched.
+        return;
+    }
     let circuit_key = format!("{}#{}", conn.provider, conn.id);
     state.circuits.record_probe(&circuit_key, ok, detail);
     if ok {
@@ -2621,7 +2656,7 @@ pub(crate) fn record_probe_verdict(
         state.circuits.record_probe(&circuit_key, true, detail);
         return;
     }
-    if detail.to_lowercase().contains("security policy") {
+    if classify_test_failure(status_from_detail(detail), detail) == "egress_blocked" {
         return;
     }
     if let Some(status) = detail
@@ -2653,6 +2688,11 @@ pub(crate) async fn test_key_connection(
 ) -> (bool, u64, String, Option<u16>) {
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
+    if key.is_none() && matches!(entry.auth_type, crate::registry::AuthType::ApiKey) {
+        // A public listing answering proves reachability, not a key
+        // that does not exist.
+        return (false, 0, "no API key stored on this account".into(), None);
+    }
     let Some(base) = base else {
         return (
             false,
@@ -2665,11 +2705,16 @@ pub(crate) async fn test_key_connection(
         );
     };
     // Quota/usage endpoint first: it proves the key and reads quota.
+    let mut quota_error: Option<(bool, u64, String, Option<u16>)> = None;
     if let Some(probe) = crate::usage_probe::probe_for(&conn.provider) {
         let urls = probe.usage_urls(&base);
         let mut last: (bool, u64, String, Option<u16>) =
             (false, 0, "quota endpoint unreachable".into(), None);
-        for url in urls {
+        // First auth/payment verdict wins: a fallback URL answering
+        // 404/500/network must not erase a definitive 401, and the
+        // public models listing must not resurrect a dead key.
+        let mut auth_verdict: Option<(bool, u64, String, Option<u16>)> = None;
+        for url in &urls {
             let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
                 &state.config,
                 &state.registry,
@@ -2688,7 +2733,7 @@ pub(crate) async fn test_key_connection(
                 &conn.provider,
                 &conn.id,
                 conn.proxy_url.as_deref(),
-                &url,
+                url,
                 reqwest::Method::GET,
                 hdrs,
                 None,
@@ -2701,12 +2746,43 @@ pub(crate) async fn test_key_connection(
                     let status = resp.status().as_u16();
                     let latency = started.elapsed().as_millis() as u64;
                     if (200..300).contains(&status) {
-                        return (
-                            true,
+                        // A 200 proves nothing until the body parses
+                        // as usage/balance: login pages and
+                        // {success:false} answer 200 too.
+                        let text = resp
+                            .text_capped(crate::upstream::executor::MAX_SUCCESS_BODY_BYTES)
+                            .await
+                            .unwrap_or_default();
+                        let parsed = serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|body| match probe.shape() {
+                                crate::usage_probe::UsageShape::Windowed => {
+                                    crate::opencode_quota::parse_usage(
+                                        &conn.provider, url, &body,
+                                    )
+                                }
+                                crate::usage_probe::UsageShape::Balance => {
+                                    probe.parse_balance(&conn.provider, url, &body)
+                                }
+                            });
+                        if parsed.is_some() {
+                            return (
+                                true,
+                                latency,
+                                "key ok · auth + quota endpoint answered (no inference)"
+                                    .into(),
+                                Some(status),
+                            );
+                        }
+                        last = (
+                            false,
                             latency,
-                            "key ok · auth + quota endpoint answered (no inference)".into(),
+                            format!(
+                                "HTTP {status}: quota payload carried no usage/balance; key not proven"
+                            ),
                             Some(status),
                         );
+                        continue;
                     }
                     let text = resp.error_text().await.unwrap_or_default();
                     last = (
@@ -2714,10 +2790,16 @@ pub(crate) async fn test_key_connection(
                         latency,
                         format!(
                             "HTTP {status}: {}",
-                            text.chars().take(200).collect::<String>()
+                            text.chars().take(2000).collect::<String>()
                         ),
                         Some(status),
                     );
+                    if auth_verdict.is_none()
+                        && matches!(status, 401 | 402 | 403)
+                        && classify_test_failure(Some(status), &last.2) == "permanent"
+                    {
+                        auth_verdict = Some(last.clone());
+                    }
                 }
                 Err(e) => {
                     last = (
@@ -2729,14 +2811,20 @@ pub(crate) async fn test_key_connection(
                 }
             }
         }
-        // Auth/payment verdicts from the quota endpoint are definitive;
-        // anything else falls through to the models listing.
-        if matches!(last.3, Some(401) | Some(402) | Some(403)) {
-            return last;
+        if let Some(verdict) = auth_verdict {
+            return verdict;
         }
+        quota_error = Some(last);
     }
     if models_listing_url(conn, &base).is_some() {
         return match fetch_models_listing(state, conn, entry, &base, key).await {
+            Ok((models, _)) if models.is_empty() => (
+                false,
+                started.elapsed().as_millis() as u64,
+                "models listing answered with no models; key not proven, use Test message"
+                    .into(),
+                Some(200),
+            ),
             Ok((models, _)) => (
                 true,
                 started.elapsed().as_millis() as u64,
@@ -2762,6 +2850,11 @@ pub(crate) async fn test_key_connection(
                 )
             }
         };
+    }
+    // Search/fetch with a wired quota probe that failed: report that
+    // error, not a generic shrug that erases status and class.
+    if let Some(error) = quota_error {
+        return error;
     }
     (
         false,
@@ -2819,7 +2912,7 @@ async fn probe_search_connection(
                     latency,
                     format!(
                         "HTTP {status}: {}",
-                        text.chars().take(200).collect::<String>()
+                        text.chars().take(2000).collect::<String>()
                     ),
                     Some(status),
                 )
@@ -2901,7 +2994,18 @@ pub async fn provider_connections_test(
         let status = status_from_detail(&detail);
         (ok, latency, detail, status, Some(probed_model))
     };
-    record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
+    // Per-model tests pass recordVerdict:false — a model verdict
+    // must not brand the account (last finisher wins the chip).
+    if test_body.get("recordVerdict").and_then(|v| v.as_bool()) != Some(false) {
+        record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
+    }
+    let failure_class = if ok {
+        Value::Null
+    } else {
+        json!(classify_test_failure(status, &detail))
+    };
+    // Classify on the full detail; display a bounded copy.
+    let detail: String = detail.chars().take(300).collect();
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
@@ -2912,7 +3016,7 @@ pub async fn provider_connections_test(
             "latency_ms": latency,
             "detail": detail,
             "httpStatus": status,
-            "failureClass": if ok { Value::Null } else { json!(classify_test_failure(status, &detail)) },
+            "failureClass": failure_class,
         })),
     )
         .into_response()
@@ -3752,6 +3856,28 @@ mod tests {
             "egress_blocked"
         );
         assert_eq!(classify_test_failure(None, "request timed out"), "transient");
+        // Egress/region/WAF and quota-403 stay visible; not-proven is
+        // inconclusive, never the auto-hide class.
+        assert_eq!(
+            classify_test_failure(Some(403), "unsupported_country"),
+            "egress_blocked"
+        );
+        assert_eq!(
+            classify_test_failure(Some(403), "Error 1020: access denied"),
+            "egress_blocked"
+        );
+        assert_eq!(
+            classify_test_failure(Some(403), "quota exceeded for today"),
+            "rate_limited"
+        );
+        assert_eq!(
+            classify_test_failure(Some(404), "key not proven, use Test message"),
+            "not_proven"
+        );
+        assert_eq!(
+            classify_test_failure(Some(429), "insufficient_quota"),
+            "rate_limited"
+        );
         assert!(is_retired_probe_model("groq", "llama-3.1-8b-instant"));
         assert!(!is_retired_probe_model("groq", "openai/gpt-oss-20b"));
     }

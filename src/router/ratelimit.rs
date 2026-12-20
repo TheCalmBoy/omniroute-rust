@@ -156,10 +156,12 @@ impl RateLimitSignal {
     /// Absolute instant the key may be tried again, if stated.
     pub fn cooldown_until_ms(&self, now_ms: u64) -> Option<u64> {
         let from_retry = self.retry_after_ms.map(|ms| now_ms.saturating_add(ms));
-        match (from_retry, self.reset_at_ms) {
+        let until = match (from_retry, self.reset_at_ms) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
-        }
+        };
+        // Belt and braces: no signal bans longer than a month.
+        until.map(|u| u.min(now_ms.saturating_add(31 * 86_400_000)))
     }
 }
 
@@ -171,7 +173,8 @@ fn parse_u64(value: &str) -> Option<u64> {
 fn parse_duration_ms(value: &str) -> Option<u64> {
     let v = value.trim().to_ascii_lowercase();
     if let Ok(secs) = v.parse::<f64>() {
-        return (secs >= 0.0).then_some((secs * 1000.0) as u64);
+        return (secs.is_finite() && secs >= 0.0)
+            .then_some(((secs * 1000.0) as u64).min(31 * 86_400_000));
     }
     let mut total = 0f64;
     let mut num = String::new();
@@ -200,10 +203,10 @@ fn parse_duration_ms(value: &str) -> Option<u64> {
         total += n * mult;
         any = true;
     }
-    if !num.is_empty() || !any {
+    if !num.is_empty() || !any || !total.is_finite() {
         return None;
     }
-    Some(total as u64)
+    Some((total as u64).min(31 * 86_400_000))
 }
 
 /// Days from civil date (Howard Hinnant's algorithm, inverse of the
@@ -260,20 +263,28 @@ pub fn parse_retry_after(value: &str, now_ms: u64) -> Option<u64> {
 
 /// Parse a reset header value: epoch seconds/ms, ISO-8601, or duration.
 fn parse_reset_ms(value: &str, now_ms: u64) -> Option<u64> {
+    // A reset further out than a month is a broken header, not a
+    // quota window: clamp so inf/huge epochs cannot ban an
+    // account+model forever across restarts.
+    const MAX_RESET_AHEAD_MS: u64 = 31 * 86_400_000;
+    let clamp = |until: u64| until.min(now_ms.saturating_add(MAX_RESET_AHEAD_MS));
     let v = value.trim();
     if let Ok(n) = v.parse::<f64>() {
+        if !n.is_finite() || n < 0.0 {
+            return None;
+        }
         if n > 1e12 {
-            return Some(n as u64); // epoch ms
+            return Some(clamp(n as u64)); // epoch ms
         }
         if n > 1e9 {
-            return Some((n * 1000.0) as u64); // epoch s
+            return Some(clamp((n * 1000.0) as u64)); // epoch s
         }
-        return Some(now_ms.saturating_add((n * 1000.0) as u64)); // seconds from now
+        return Some(clamp(now_ms.saturating_add((n * 1000.0) as u64))); // seconds from now
     }
     if let Some(ms) = parse_iso8601_ms(v) {
-        return Some(ms);
+        return Some(clamp(ms));
     }
-    parse_duration_ms(v).map(|d| now_ms.saturating_add(d))
+    parse_duration_ms(v).map(|d| clamp(now_ms.saturating_add(d)))
 }
 
 /// Minimal ISO-8601 `YYYY-MM-DDTHH:MM:SS(.fff)?(Z|±HH:MM)?` parser.
@@ -449,7 +460,10 @@ fn parse_body_signal(body: Option<&Value>, body_text: &str, signal: &mut RateLim
                                     }
                                 } else if let Some(secs) = value.as_f64() {
                                     if signal.retry_after_ms.is_none() {
-                                        signal.retry_after_ms = Some((secs * 1000.0) as u64);
+                                        if secs.is_finite() && secs >= 0.0 {
+                                            signal.retry_after_ms =
+                                                Some(((secs * 1000.0) as u64).min(31 * 86_400_000));
+                                        }
                                     }
                                 }
                             }
@@ -1346,6 +1360,15 @@ mod tests {
             Some(30_000)
         );
         assert_eq!(parse_retry_after("soon", now), None);
+        // Broken reset headers cannot ban forever.
+        assert_eq!(parse_reset_ms("inf", now), None);
+        assert_eq!(parse_reset_ms("1e999", now), None);
+        assert_eq!(parse_reset_ms("-5", now), None);
+        assert_eq!(
+            parse_reset_ms("99999999999999", now),
+            Some(now + 31 * 86_400_000)
+        );
+        assert_eq!(parse_duration_ms("inf"), None);
     }
 
     #[test]

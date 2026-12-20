@@ -2254,6 +2254,8 @@ pub async fn providers_test_batch(
         }
         let dtype = if ok {
             serde_json::Value::Null
+        } else if detail.to_lowercase().contains("key not proven") {
+            serde_json::json!({"type": "not_proven"})
         } else if detail.to_lowercase().contains("security policy") {
             serde_json::json!({"type": "egress_blocked"})
         } else if detail.contains("401") || detail.contains("403") || detail.to_lowercase().contains("auth") {
@@ -2270,6 +2272,7 @@ pub async fn providers_test_batch(
             "connectionId": conn.id,
             "connectionName": if conn.name.is_empty() { conn.provider.clone() } else { conn.name.clone() },
             "valid": ok,
+            "failureClass": if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
             "latencyMs": latency,
             "error": if ok { serde_json::Value::Null } else { serde_json::Value::String(detail.clone()) },
             "diagnosis": dtype,
@@ -2459,6 +2462,7 @@ pub async fn provider_connections_test_all(
         }
         results.push(serde_json::json!({
             "id": conn.id, "provider": conn.provider, "ok": ok,
+            "failureClass": if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
             "latency_ms": latency, "detail": detail,
         }));
     }

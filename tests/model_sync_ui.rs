@@ -58,7 +58,15 @@ fn key_and_message_tests_are_distinct_and_models_auto_hide_permanent_only() {
     assert!(PROVIDERS_JS.contains("Test all keys"));
     assert!(PROVIDERS_JS.contains("no messages sent"));
     // Model tests name the model and run as messages.
-    assert!(PROVIDERS_JS.contains("body: JSON.stringify({ mode:'message', model:m })"));
+    assert!(PROVIDERS_JS.contains("body: JSON.stringify({ mode:'message', model:m, recordVerdict:false })"));
+    // Sequential account preflight: dead accounts never test a model,
+    // no working account hides nothing, cancel hides nothing.
+    assert!(PROVIDERS_JS.contains("const preflightAccount = async (onTry) => {"));
+    assert!(PROVIDERS_JS.contains("No working account — "));
+    assert!(PROVIDERS_JS.contains("no models tested, nothing hidden"));
+    assert!(PROVIDERS_JS.contains("const permanent = run.cancelled ? [] :"));
+    assert!(PROVIDERS_JS.contains("Checking account "));
+    assert!(PROVIDERS_JS.contains("first working account"));
     assert!(PROVIDERS_JS.contains("Test all models (${modelRows.length} shown)"));
     assert!(PROVIDERS_JS.contains("Auto-hide permanently failed"));
     assert!(PROVIDERS_JS.contains("const [autoHideFailed, setAutoHideFailed] = useState(true);"));
