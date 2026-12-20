@@ -57,30 +57,193 @@ pub(crate) fn host_of(url: &str) -> Option<String> {
     }
 }
 
-/// Connection state for one catalog provider. A connection counts when it
-/// names the provider id (directly or as an `openai-compatible-<id>`
-/// family) or when its base URL host matches the catalog base URL host —
-/// the latter is how a hand-added compatible connection to a provider the
-/// registry does not know (e.g. 100milionseek) still shows as connected.
+/// Stored onboarding provenance: which catalog provider each
+/// onboarding-created connection belongs to, keyed by connection id.
+/// This is what lets a collision-fallback connection (`cf-free` for
+/// catalog `cf`) be recognised as that provider's on re-add without
+/// ever guessing from a name suffix or a shared host. A record only
+/// counts while the live connection still carries the recorded
+/// connection-provider id, so a reused connection id cannot inherit
+/// another connection's provenance. Missing/corrupt file = no
+/// provenance (fail closed: exact-id matching still works).
+pub(crate) const ONBOARDING_PROVENANCE_FILE: &str = "free-catalog-onboarding.json";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ProvenanceEntry {
+    pub catalog_provider: String,
+    pub connection_provider: String,
+}
+
+pub(crate) type OnboardingProvenance = BTreeMap<String, ProvenanceEntry>;
+
+pub(crate) fn load_onboarding_provenance(
+    data_dir: &std::path::Path,
+) -> (OnboardingProvenance, Option<String>) {
+    let path = data_dir.join(ONBOARDING_PROVENANCE_FILE);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (BTreeMap::new(), None),
+        Err(e) => {
+            return (
+                BTreeMap::new(),
+                Some(format!("onboarding provenance ignored: {path:?}: {e}")),
+            )
+        }
+    };
+    let parsed: Result<Value, _> = serde_json::from_str(&text);
+    let mut out = BTreeMap::new();
+    match parsed {
+        Ok(value) if value.get("schemaVersion").and_then(Value::as_u64) == Some(1) => {
+            if let Some(connections) = value.get("connections").and_then(Value::as_object) {
+                for (id, entry) in connections {
+                    if let (Some(catalog), Some(connection)) = (
+                        entry.get("catalogProvider").and_then(Value::as_str),
+                        entry.get("connectionProvider").and_then(Value::as_str),
+                    ) {
+                        out.insert(
+                            id.clone(),
+                            ProvenanceEntry {
+                                catalog_provider: catalog.to_string(),
+                                connection_provider: connection.to_string(),
+                            },
+                        );
+                    }
+                }
+            }
+            (out, None)
+        }
+        _ => (
+            BTreeMap::new(),
+            Some("onboarding provenance ignored: unparsable or unsupported schema".to_string()),
+        ),
+    }
+}
+
+/// Persist the provenance map atomically (tmp + rename in the data
+/// dir), so a crash mid-write cannot leave a half-written record that
+/// a later add would misread.
+pub(crate) fn save_onboarding_provenance(
+    data_dir: &std::path::Path,
+    provenance: &OnboardingProvenance,
+) -> Result<(), String> {
+    let connections: Map<String, Value> = provenance
+        .iter()
+        .map(|(id, entry)| {
+            (
+                id.clone(),
+                json!({
+                    "catalogProvider": entry.catalog_provider,
+                    "connectionProvider": entry.connection_provider,
+                }),
+            )
+        })
+        .collect();
+    let doc = json!({ "schemaVersion": 1, "connections": connections });
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = data_dir.join(format!(
+        "{ONBOARDING_PROVENANCE_FILE}.tmp-{}-{nonce}",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, text).map_err(|e| format!("write provenance: {e}"))?;
+    std::fs::rename(&tmp, data_dir.join(ONBOARDING_PROVENANCE_FILE))
+        .map_err(|e| format!("rename provenance: {e}"))
+}
+
+/// Exact identity: the connection names the catalog provider id
+/// itself, or a legacy compatible-family id whose slug is exactly
+/// that id (`openai-compatible-<id>` — stored provenance in the id).
+/// A `-<id>` suffix on some other name (`evil-<id>`, `<other>-<id>`)
+/// is NOT identity, however suggestive.
+pub(crate) fn exact_connection_match(
+    catalog_id: &str,
+    connection: &crate::server::providers_admin::ProviderConnection,
+) -> bool {
+    connection.provider == catalog_id
+        || (crate::registry::legacy_custom_kind(&connection.provider).is_some()
+            && crate::registry::short_provider_slug(&connection.provider) == catalog_id)
+}
+
+/// Stored-provenance identity (see [`load_onboarding_provenance`]).
+fn provenance_match(
+    provider: &CatalogProvider,
+    connection: &crate::server::providers_admin::ProviderConnection,
+    provenance: &OnboardingProvenance,
+) -> bool {
+    provenance.get(&connection.id).is_some_and(|entry| {
+        entry.catalog_provider == provider.id
+            && entry.connection_provider == connection.provider
+    })
+}
+
+/// Whether a connection may be treated as this catalog provider's —
+/// the only connections onboarding may write to and the only ones
+/// that count as connected: exact id or stored provenance, never a
+/// suffix/host resemblance.
+pub(crate) fn owned_connection_match(
+    provider: &CatalogProvider,
+    connection: &crate::server::providers_admin::ProviderConnection,
+    provenance: &OnboardingProvenance,
+) -> bool {
+    exact_connection_match(&provider.id, connection)
+        || provenance_match(provider, connection, provenance)
+}
+
+/// Hint-only resemblance: a `-<id>` name suffix or a shared base-URL
+/// host. Useful to tell the operator "this existing connection might
+/// be the same upstream" — never a write target and never counted as
+/// connected, because an unrelated connection can share a host (every
+/// tenant of a gateway) or end in the same suffix by accident.
+pub(crate) fn hint_connection_match(
+    provider: &CatalogProvider,
+    connection: &crate::server::providers_admin::ProviderConnection,
+    provenance: &OnboardingProvenance,
+) -> bool {
+    if owned_connection_match(provider, connection, provenance) {
+        return false;
+    }
+    if connection.provider.ends_with(&format!("-{}", provider.id)) {
+        return true;
+    }
+    let catalog_host = provider.base_url.as_deref().and_then(host_of);
+    match (catalog_host, connection.base_url.as_deref().and_then(host_of)) {
+        (Some(want), Some(got)) => want == got,
+        _ => false,
+    }
+}
+
+/// Connection state for one catalog provider: owned connections only
+/// (exact id / stored provenance). Hint matches are reported
+/// separately ([`connection_hints`]) and never inflate this.
 pub(crate) fn connection_state(
     provider: &CatalogProvider,
     connections: &[crate::server::providers_admin::ProviderConnection],
+    provenance: &OnboardingProvenance,
 ) -> (Vec<String>, usize, usize) {
-    let catalog_host = provider.base_url.as_deref().and_then(host_of);
     let matching: Vec<_> = connections
         .iter()
-        .filter(|c| {
-            c.provider == provider.id
-                || c.provider.ends_with(&format!("-{}", provider.id))
-                || match (&catalog_host, c.base_url.as_deref().and_then(host_of)) {
-                    (Some(want), Some(got)) => *want == got,
-                    _ => false,
-                }
-        })
+        .filter(|c| owned_connection_match(provider, c, provenance))
         .collect();
     let ids = matching.iter().map(|c| c.id.clone()).collect();
     let enabled = matching.iter().filter(|c| c.enabled).count();
     (ids, enabled, matching.len())
+}
+
+/// Ids of hint-only connections (suffix/host resemblance), for
+/// display as "possibly the same upstream" — never written to.
+pub(crate) fn connection_hints(
+    provider: &CatalogProvider,
+    connections: &[crate::server::providers_admin::ProviderConnection],
+    provenance: &OnboardingProvenance,
+) -> Vec<String> {
+    connections
+        .iter()
+        .filter(|c| hint_connection_match(provider, c, provenance))
+        .map(|c| c.id.clone())
+        .collect()
 }
 
 /// Render one provider with the runtime annotations the dashboard needs.
@@ -92,6 +255,7 @@ pub(crate) fn render_provider(
     state: &AppState,
     provider: &CatalogProvider,
     connections: &[crate::server::providers_admin::ProviderConnection],
+    provenance: &OnboardingProvenance,
     include_discontinued_models: bool,
     include_models: bool,
     today: &str,
@@ -109,11 +273,17 @@ pub(crate) fn render_provider(
         "registryKnown".into(),
         json!(state.registry.contains(&provider.id)),
     );
-    let (ids, enabled, total) = connection_state(provider, connections);
+    let (ids, enabled, total) = connection_state(provider, connections, provenance);
     obj.insert("connected".into(), json!(enabled > 0));
     obj.insert("connectionIds".into(), json!(ids));
     obj.insert("enabledConnections".into(), json!(enabled));
     obj.insert("totalConnections".into(), json!(total));
+    // Hint-only resemblances (suffix/host): shown so the operator can
+    // recognise a hand-added connection to the same upstream, but they
+    // are not connected state and never an onboarding write target.
+    let hints = connection_hints(provider, connections, provenance);
+    obj.insert("possibleConnections".into(), json!(hints.len()));
+    obj.insert("possibleConnectionIds".into(), json!(hints));
     // Derived browsing fields (see free_catalog::provider_tags): only
     // stated facts become tags; unknowns stay null / absent.
     obj.insert("tags".into(), json!(provider_tags(provider)));
@@ -456,13 +626,14 @@ pub async fn catalog_list(
     };
     let include_discontinued = q.include_discontinued_models || status != "active";
     let connections = state.provider_connections.all_unmasked();
+    let (provenance, _) = load_onboarding_provenance(&state.config.data_dir);
     let today = today_iso();
     let want_connected = params.get("connected").map(|v| truthy(Some(v)));
 
     let mut filtered: Vec<&CatalogProvider> = query(&merged.providers, &q)
         .into_iter()
         .filter(|p| match want_connected {
-            Some(want) => (connection_state(p, &connections).1 > 0) == want,
+            Some(want) => (connection_state(p, &connections, &provenance).1 > 0) == want,
             None => true,
         })
         .collect();
@@ -477,6 +648,7 @@ pub async fn catalog_list(
                 &state,
                 p,
                 &connections,
+                &provenance,
                 include_discontinued,
                 include_models,
                 &today,
@@ -561,6 +733,7 @@ pub async fn catalog_provider(
     }
     let merged = merged_from_data_dir(&state.config.data_dir);
     let connections = state.provider_connections.all_unmasked();
+    let (provenance, _) = load_onboarding_provenance(&state.config.data_dir);
     let Some(provider) = resolve_catalog_provider(&merged, &connections, &id) else {
         return crate::errors::ApiError::new(
             404,
@@ -575,7 +748,7 @@ pub async fn catalog_provider(
         offset: 0,
     };
     Json(json!({
-        "provider": render_provider(&state, provider, &connections, true, true, &today),
+        "provider": render_provider(&state, provider, &connections, &provenance, true, true, &today),
         "meta": meta(&merged, 1, &page, "active", crate::free_catalog_sync::load_state(&state.config.data_dir).enabled),
     }))
     .into_response()
@@ -596,4 +769,73 @@ pub async fn catalog_meta(State(state): State<Arc<AppState>>, headers: HeaderMap
     let mut body = Map::new();
     body.insert("meta".into(), meta(&merged, total, &page, "active", crate::free_catalog_sync::load_state(&state.config.data_dir).enabled));
     Json(Value::Object(body)).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::providers_admin::ProviderConnection;
+
+    fn provider() -> CatalogProvider {
+        CatalogProvider {
+            id: "seek".to_string(),
+            base_url: Some("https://api.seek.example/v1".to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn conn(id: &str, provider: &str, base_url: Option<&str>) -> ProviderConnection {
+        ProviderConnection {
+            id: id.to_string(),
+            provider: provider.to_string(),
+            base_url: base_url.map(str::to_string),
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn suffix_and_host_matches_are_hints_never_owned() {
+        let provider = provider();
+        let connections = vec![
+            conn("exact", "seek", None),
+            conn("legacy", "openai-compatible-seek", None),
+            conn("suffix", "evil-seek", None),
+            conn("host", "unrelated", Some("https://api.seek.example/other")),
+            conn("none", "other", Some("https://elsewhere.example/v1")),
+        ];
+        let provenance = OnboardingProvenance::new();
+        let (ids, enabled, total) = connection_state(&provider, &connections, &provenance);
+        assert_eq!(ids, ["exact", "legacy"]);
+        assert_eq!((enabled, total), (2, 2));
+        assert_eq!(
+            connection_hints(&provider, &connections, &provenance),
+            ["suffix", "host"],
+            "suffix/host resemblance is a display hint only"
+        );
+    }
+
+    #[test]
+    fn stored_provenance_owns_the_fallback_slug_and_only_while_it_matches() {
+        let provider = provider();
+        let fallback = conn("c1", "seek-free", None);
+        let mut provenance = OnboardingProvenance::new();
+        // Without a record, the fallback slug is not identity.
+        assert!(!owned_connection_match(&provider, &fallback, &provenance));
+        provenance.insert(
+            "c1".to_string(),
+            ProvenanceEntry {
+                catalog_provider: "seek".to_string(),
+                connection_provider: "seek-free".to_string(),
+            },
+        );
+        assert!(owned_connection_match(&provider, &fallback, &provenance));
+        // A reused connection id under a different provider does not
+        // inherit the record.
+        let reused = conn("c1", "someone-else", None);
+        assert!(!owned_connection_match(&provider, &reused, &provenance));
+        // Nor does a record for a different catalog provider.
+        provenance.get_mut("c1").unwrap().catalog_provider = "other".to_string();
+        assert!(!owned_connection_match(&provider, &fallback, &provenance));
+    }
 }

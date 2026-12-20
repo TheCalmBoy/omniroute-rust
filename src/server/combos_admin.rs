@@ -625,9 +625,19 @@ impl ComboStore {
         &self,
         apply: impl FnOnce(&mut Vec<ManagedCombo>) -> Option<T>,
     ) -> Result<Option<T>, String> {
+        self.mutate_checked(|list| Ok(apply(list)))
+    }
+
+    /// [`Self::mutate`] with a validation error channel: the check runs
+    /// under the same write lock as the mutation (no check-then-act race),
+    /// and a rejected mutation neither persists nor bumps the generation.
+    fn mutate_checked<T>(
+        &self,
+        apply: impl FnOnce(&mut Vec<ManagedCombo>) -> Result<Option<T>, String>,
+    ) -> Result<Option<T>, String> {
         let mut list = self.combos.write().unwrap_or_else(|e| e.into_inner());
         let backup = list.clone();
-        let Some(out) = apply(&mut list) else {
+        let Some(out) = apply(&mut list)? else {
             return Ok(None);
         };
         if let Err(e) = self.persist(&list) {
@@ -662,12 +672,26 @@ impl ComboStore {
             combo.created_at_ms = crate::server::security::now_ms();
         }
         let saved = self
-            .mutate(|list| {
+            .mutate_checked(|list| {
+                // Names are the routing key: a second combo with the same
+                // name makes every name lookup (dispatch, toggle, delete)
+                // ambiguous, so reject it instead of storing a shadow.
+                // Updating the same combo (same id) under its own name, or
+                // renaming onto a free name, stays allowed.
+                if list
+                    .iter()
+                    .any(|c| c.id != combo.id && c.name.trim() == combo.name)
+                {
+                    return Err(format!(
+                        "a combo named '{}' already exists",
+                        combo.name
+                    ));
+                }
                 match list.iter_mut().find(|c| c.id == combo.id) {
                     Some(slot) => *slot = combo.clone(),
                     None => list.push(combo.clone()),
                 }
-                Some(combo)
+                Ok(Some(combo))
             })?
             .expect("upsert always applies");
         Ok(saved)
@@ -689,9 +713,15 @@ impl ComboStore {
     pub fn remove(&self, id: &str) -> Result<bool, String> {
         Ok(self
             .mutate(|list| {
-                let before = list.len();
-                list.retain(|c| c.id != id && c.name != id);
-                (list.len() != before).then_some(())
+                // Exactly one combo goes: an exact id match wins over a
+                // name match, and legacy duplicate names on disk lose one
+                // entry per delete instead of all of them at once.
+                let position = list
+                    .iter()
+                    .position(|c| c.id == id)
+                    .or_else(|| list.iter().position(|c| c.name == id))?;
+                list.remove(position);
+                Some(())
             })?
             .is_some())
     }
@@ -699,8 +729,11 @@ impl ComboStore {
     pub fn set_enabled(&self, id: &str, enabled: bool) -> Result<bool, String> {
         Ok(self
             .mutate(|list| {
-                let combo = list.iter_mut().find(|x| x.id == id || x.name == id)?;
-                combo.enabled = enabled;
+                let position = list
+                    .iter()
+                    .position(|x| x.id == id)
+                    .or_else(|| list.iter().position(|x| x.name == id))?;
+                list[position].enabled = enabled;
                 Some(())
             })?
             .is_some())
@@ -1221,5 +1254,51 @@ mod validation_tests {
         assert_eq!(saved.targets[0].label.as_deref(), Some("first"));
         assert_eq!(saved.member_specs(), vec!["alpha/m", "gamma/m"]);
         assert!(saved.target_for("gamma/m").is_some());
+    }
+
+    #[test]
+    fn duplicate_combo_names_are_rejected_and_delete_removes_exactly_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ComboStore::new(dir.path());
+        let first = store
+            .try_upsert(combo("coding", vec![step("alpha/m")]))
+            .unwrap();
+        // A second combo under the same name (even padded) is refused and
+        // nothing is stored.
+        let err = store
+            .try_upsert(combo(" coding ", vec![step("beta/m")]))
+            .expect_err("duplicate name must be rejected");
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(store.list().len(), 1);
+        // Updating the same combo under its own name still works, as does
+        // renaming it onto a free name.
+        let mut update = first.clone();
+        update.targets = vec![step("beta/m")];
+        store.try_upsert(update).unwrap();
+        let mut renamed = first.clone();
+        renamed.name = "writing".into();
+        store.try_upsert(renamed).unwrap();
+        assert_eq!(store.list()[0].name, "writing");
+
+        // Legacy duplicates already on disk: delete-by-name removes one
+        // entry per call, never all of them.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let dup = |id: &str| {
+            let mut c = combo("dup", vec![step("alpha/m")]);
+            c.id = id.to_string();
+            c
+        };
+        std::fs::write(
+            legacy_dir.path().join("combos.json"),
+            serde_json::to_string(&vec![dup("combo_a"), dup("combo_b")]).unwrap(),
+        )
+        .unwrap();
+        let legacy = ComboStore::new(legacy_dir.path());
+        assert_eq!(legacy.list().len(), 2);
+        assert!(legacy.remove("dup").unwrap());
+        assert_eq!(legacy.list().len(), 1, "exactly one deleted");
+        assert!(legacy.remove("dup").unwrap());
+        assert!(legacy.list().is_empty());
+        assert!(!legacy.remove("dup").unwrap());
     }
 }

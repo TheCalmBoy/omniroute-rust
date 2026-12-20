@@ -59,8 +59,117 @@ fn probe_timeouts(connect_timeout_ms: u64, request_timeout_ms: u64) -> (u64, u64
     (connect, request)
 }
 
-/// Probe target. A 204 endpoint keeps the check cheap and status-only.
+/// Probe target. A 204 endpoint keeps the check cheap; the verdict
+/// still validates the response shape (see [`validate_probe_response`]).
 pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
+
+/// Judge a probe response by status *and* body shape. Any 2xx/3xx used
+/// to brand the exit `ok`, so a relay error page, a captive portal, or
+/// a login redirect answering in place of the target distributed a
+/// broken exit as Alive. Rules:
+///
+/// * A `generate_204` target must answer exactly `204` with an empty
+///   body — anything else (a 200 HTML error page above all) is some
+///   intermediary answering, not the target.
+/// * A final 3xx is not proof of reachability: same-origin redirects
+///   are already followed by the client, so what remains is a bounce
+///   elsewhere (login, portal, relay landing page).
+/// * A 2xx carrying an error shape — a JSON `error` / `success: false`
+///   / `ok: false` envelope, or an HTML error/challenge page — is a
+///   relay/upstream error, not a working exit.
+///
+/// The body itself is never echoed into the error (it is untrusted and
+/// the message is persisted as `last_error`); only its shape is named.
+fn validate_probe_response(
+    probe_url: &str,
+    status: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+    truncated: bool,
+) -> Result<u16, String> {
+    let expects_204 = reqwest::Url::parse(probe_url.trim())
+        .map(|url| url.path().trim_end_matches('/').ends_with("/generate_204"))
+        .unwrap_or(false);
+    if expects_204 {
+        if status == 204 && !truncated && body.iter().all(|b| b.is_ascii_whitespace()) {
+            return Ok(status);
+        }
+        return Err(format!(
+            "probe expected HTTP 204 with an empty body from the generate_204 target, \
+             got HTTP {status} with {} body bytes; an error or captive page answering \
+             in place of the target is not a working exit",
+            body.len()
+        ));
+    }
+    if (300..400).contains(&status) {
+        return Err(format!(
+            "probe got HTTP {status} redirect; a redirect (login/portal/relay landing) \
+             is not proof the target is reachable through this exit"
+        ));
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("probe got HTTP {status}"));
+    }
+    if let Some(shape) = probe_error_shape(content_type, body) {
+        return Err(format!(
+            "probe got HTTP {status} with an error body ({shape}); \
+             a relay/upstream error page is not a working exit"
+        ));
+    }
+    Ok(status)
+}
+
+/// Name the error shape in a 2xx probe body, if it carries one.
+fn probe_error_shape(content_type: Option<&str>, body: &[u8]) -> Option<&'static str> {
+    let text = String::from_utf8_lossy(body);
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(object) = value.as_object() {
+                let has_error = object.get("error").is_some_and(|error| {
+                    !error.is_null()
+                        && error.as_str().is_none_or(|message| !message.trim().is_empty())
+                });
+                let has_errors = object
+                    .get("errors")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|errors| !errors.is_empty());
+                if has_error || has_errors {
+                    return Some("JSON error envelope");
+                }
+                if object.get("success") == Some(&serde_json::Value::Bool(false))
+                    || object.get("ok") == Some(&serde_json::Value::Bool(false))
+                {
+                    return Some("JSON success/ok=false envelope");
+                }
+            }
+        }
+    }
+    let looks_html = content_type.is_some_and(|value| {
+        value.to_ascii_lowercase().contains("text/html")
+    }) || trimmed.starts_with('<');
+    if looks_html {
+        let lowered = text.to_ascii_lowercase();
+        const ERROR_MARKERS: [&str; 10] = [
+            "bad gateway",
+            "gateway timeout",
+            "origin dns error",
+            "origin is unreachable",
+            "web server is down",
+            "relay error",
+            "proxy error",
+            "attention required",
+            "just a moment",
+            "error 1016",
+        ];
+        if ERROR_MARKERS.iter().any(|marker| lowered.contains(marker))
+            || (lowered.contains("cloudflare") && lowered.contains("error"))
+        {
+            return Some("HTML error/challenge page");
+        }
+    }
+    None
+}
 
 /// How long a successful probe stays "ok" in the masked row view. Past this
 /// the derived `probe_state` is `stale`: a success from long ago is history,
@@ -1138,17 +1247,47 @@ impl ProxyStore {
             for (name, value) in envelope {
                 request = request.header(name, value);
             }
-            let response = request
+            let mut response = request
                 .timeout(std::time::Duration::from_millis(request_timeout_ms))
                 .send()
                 .await
                 .map_err(|e| format!("probe failed: {}", mask_proxy_url_error(&e)))?;
             let status = response.status().as_u16();
-            if response.status().is_success() || response.status().is_redirection() {
-                Ok(status)
-            } else {
-                Err(format!("probe got HTTP {status}"))
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string);
+            // Read a bounded prefix of the body: the verdict is about
+            // the response *shape*, not just the status line. A relay
+            // (or captive portal / intercepting proxy) error page can
+            // answer 200 in place of the target, and branding that
+            // `ok` distributes a broken exit as Alive.
+            const PROBE_BODY_CAP: usize = 64 * 1024;
+            let mut body: Vec<u8> = Vec::new();
+            let mut truncated = false;
+            loop {
+                match response.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if body.len() + chunk.len() > PROBE_BODY_CAP {
+                            body.extend_from_slice(
+                                &chunk[..PROBE_BODY_CAP - body.len().min(PROBE_BODY_CAP)],
+                            );
+                            truncated = true;
+                            break;
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        return Err(format!(
+                            "probe failed reading the response body: {}",
+                            mask_proxy_url_error(&e)
+                        ));
+                    }
+                }
             }
+            validate_probe_response(probe_url, status, content_type.as_deref(), &body, truncated)
         }
         .await;
         Ok((result, started.elapsed().as_millis() as u64))
@@ -1634,6 +1773,42 @@ fn upstream_json(store: &ProxyStore) -> serde_json::Value {
     })
 }
 
+/// How many enabled accounts carry their exit on the connection itself
+/// (`proxy_url`, e.g. from a distribute) rather than in the store's
+/// assignment maps, split by hop kind. The chain-clash check can see
+/// provider/account assignments in this response, but distributed
+/// accounts were invisible to it: enabling a tunnel chain over
+/// tunnel `proxy_url`s (or a relay chain over relay ones) then failed
+/// every such account closed at compose time with no warning. Counts
+/// cover enabled connections only — a disabled account does not dial,
+/// so it cannot clash — and an unclassifiable non-empty `proxy_url`
+/// counts as `invalid` (it already fails closed on its own).
+fn account_proxy_url_counts<'a>(
+    connections: impl IntoIterator<Item = (bool, Option<&'a str>)>,
+) -> serde_json::Value {
+    use crate::upstream::egress::ProxyKind as UrlKind;
+    let (mut tunnel, mut relay, mut invalid) = (0usize, 0usize, 0usize);
+    for (enabled, proxy_url) in connections {
+        if !enabled {
+            continue;
+        }
+        let Some(url) = proxy_url.map(str::trim).filter(|url| !url.is_empty()) else {
+            continue;
+        };
+        match crate::upstream::egress::classify_kind(url) {
+            Some(UrlKind::Http | UrlKind::Socks5) => tunnel += 1,
+            Some(UrlKind::CfWorker) => relay += 1,
+            None => invalid += 1,
+        }
+    }
+    serde_json::json!({
+        "tunnel": tunnel,
+        "relay": relay,
+        "invalid": invalid,
+        "total": tunnel + relay + invalid,
+    })
+}
+
 fn require_management_or_reply(
     state: &Arc<crate::server::AppState>,
     headers: &axum::http::HeaderMap,
@@ -1662,6 +1837,17 @@ pub async fn proxies_list(
         return response;
     }
     let store = &state.proxies;
+    // Distributed accounts carry their exit on the connection, outside
+    // the assignment maps; surface their tunnel/relay counts so the
+    // chain-clash warning can see them (see `account_proxy_url_counts`).
+    // Borrowed under the read lock, never cloned whole.
+    let account_proxy_url_counts = state.provider_connections.with_connections(|connections| {
+        account_proxy_url_counts(
+            connections
+                .iter()
+                .map(|conn| (conn.enabled, conn.proxy_url.as_deref())),
+        )
+    });
     (
         axum::http::StatusCode::OK,
         Json(serde_json::json!({
@@ -1669,6 +1855,7 @@ pub async fn proxies_list(
             "load_error": store.load_error(),
             "provider_assignments": store.provider_assignments(),
             "account_assignments": store.account_assignments(),
+            "account_proxy_url_counts": account_proxy_url_counts,
             "upstream": upstream_json(store),
             "proxies_enabled": store.proxies_enabled(),
         })),
@@ -2656,6 +2843,12 @@ mod store_tests {
     /// A throwaway origin that answers any request with 204 and closes. Enough
     /// to prove a probe went through the proxy without touching the network.
     fn spawn_http_proxy_stub() -> u16 {
+        spawn_http_proxy_stub_response(
+            b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+    }
+
+    fn spawn_http_proxy_stub_response(response: &'static [u8]) -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -2664,9 +2857,7 @@ mod store_tests {
                 let Ok(mut stream) = stream else { continue };
                 let mut buffer = [0u8; 2048];
                 let _ = stream.read(&mut buffer);
-                let _ = stream.write_all(
-                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                );
+                let _ = stream.write_all(response);
                 let _ = stream.flush();
             }
         });
@@ -3175,6 +3366,115 @@ mod store_tests {
         assert_eq!(probe_timeouts(2_000, 1_000), (1_000, 1_000));
         assert!(PROBE_CONNECT_TIMEOUT_MS < PROBE_TIMEOUT_MS);
         assert!(PROBE_TIMEOUT_MS <= 3_000, "dead proxies must fail fast");
+    }
+
+    #[test]
+    fn probe_verdict_validates_body_shape_not_just_status() {
+        // The default generate_204 target: only 204 + empty is ok. A
+        // 200 error/captive page answering in its place is a failure.
+        assert_eq!(
+            validate_probe_response(DEFAULT_PROBE_URL, 204, None, b"", false).unwrap(),
+            204
+        );
+        for (status, body) in [
+            (200, b"<html>Bad Gateway</html>".as_slice()),
+            (200, b"".as_slice()),
+            (204, b"not empty".as_slice()),
+            (302, b"".as_slice()),
+        ] {
+            let err =
+                validate_probe_response(DEFAULT_PROBE_URL, status, Some("text/html"), body, false)
+                    .unwrap_err();
+            assert!(err.contains("generate_204"), "{status}: {err}");
+        }
+        // Custom targets: plain 2xx is ok, error shapes are not, and a
+        // final redirect proves nothing.
+        let custom = "http://probe.invalid/health";
+        assert_eq!(validate_probe_response(custom, 200, None, b"ok", false).unwrap(), 200);
+        assert_eq!(validate_probe_response(custom, 204, None, b"", false).unwrap(), 204);
+        assert_eq!(
+            validate_probe_response(custom, 200, Some("application/json"), br#"{"ok":true}"#, false)
+                .unwrap(),
+            200
+        );
+        for (status, content_type, body) in [
+            (200, Some("application/json"), br#"{"error":"relay unavailable"}"#.as_slice()),
+            (200, Some("application/json"), br#"{"success":false,"errors":[{"code":1}]}"#.as_slice()),
+            (200, Some("application/json"), br#"{"ok":false}"#.as_slice()),
+            (200, Some("text/html"), b"<html><title>502 Bad Gateway</title></html>".as_slice()),
+            (302, None, b"".as_slice()),
+            (503, None, b"".as_slice()),
+        ] {
+            assert!(
+                validate_probe_response(custom, status, content_type, body, false).is_err(),
+                "HTTP {status} with {body:?} must not brand ok"
+            );
+        }
+        // The body is never echoed into the persisted error.
+        let err = validate_probe_response(
+            custom,
+            200,
+            Some("application/json"),
+            br#"{"error":"canary-body-secret"}"#,
+            false,
+        )
+        .unwrap_err();
+        assert!(!err.contains("canary-body-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_relay_error_page_brands_the_record_failed_not_ok() {
+        // The exit answers 200 with a JSON error envelope in place of
+        // the target: the probe must fail and brand the record, never
+        // report ok on the status line alone.
+        let port = spawn_http_proxy_stub_response(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 29\r\nConnection: close\r\n\r\n{\"error\":\"relay unavailable\"}",
+        );
+        let (_dir, store) = temp_store();
+        store
+            .upsert(record(
+                "proxy-error-page",
+                ProxyKind::Http,
+                &format!("http://127.0.0.1:{port}"),
+            ))
+            .unwrap();
+        let outcome = store
+            .probe(
+                "proxy-error-page",
+                "http://probe.invalid/health",
+                PROBE_TIMEOUT_MS,
+                PROBE_TIMEOUT_MS,
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.ok, "error page branded ok: {outcome:?}");
+        assert_eq!(outcome.state, "failed");
+        let view = &store.list_masked()[0];
+        assert_eq!(view["probe_state"], "failed");
+        assert_eq!(view["probe_ok"], false);
+        assert!(view["last_error"]
+            .as_str()
+            .is_some_and(|error| error.contains("error body")));
+    }
+
+    #[test]
+    fn account_proxy_url_counts_split_tunnel_relay_and_invalid() {
+        // Distributed accounts are invisible in the assignment maps;
+        // these counts are what the chain-clash warning reads.
+        let counts = account_proxy_url_counts([
+            (true, Some("http://user:pw@exit.example:8080")),
+            (true, Some("socks5h://exit.example:1080")),
+            (true, Some("cfworker://relay.example.workers.dev")),
+            (true, Some("ftp://not-a-proxy.example")),
+            (true, None),
+            (true, Some("  ")),
+            // Disabled accounts do not dial, so they cannot clash.
+            (false, Some("http://exit.example:8080")),
+        ]);
+        assert_eq!(counts["tunnel"], 2);
+        assert_eq!(counts["relay"], 1);
+        assert_eq!(counts["invalid"], 1);
+        assert_eq!(counts["total"], 4);
     }
 
     #[tokio::test]

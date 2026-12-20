@@ -4146,6 +4146,9 @@ fn import_from_conn(
             ImportMode::Replace => existing_proxy_store.clone(),
         };
         let mut id_remap: HashMap<String, String> = HashMap::new();
+        // Records whose exit changed under an existing id: their probe
+        // metadata describes the old exit and must go with the verdict.
+        let mut reset_probe_ids: Vec<String> = Vec::new();
         for mut proxy in mapped.proxies.into_iter().chain(mapped.legacy_proxies) {
             // Credentials are part of the exit identity: a same-origin
             // relay carrying a *different* token is a different exit, not
@@ -4155,46 +4158,68 @@ fn import_from_conn(
             let credential_compatible = |stored: &Option<String>, imported: &Option<String>| {
                 stored.is_none() || imported.is_none() || stored == imported
             };
-            if let Some(existing) = store.proxies.iter_mut().find(|e| {
-                e.id != proxy.id
-                    && e.kind == proxy.kind
-                    && e.url == proxy.url
-                    && e.username == proxy.username
-                    && credential_compatible(&e.password, &proxy.password)
-                    && credential_compatible(&e.relay_token, &proxy.relay_token)
-            }) {
+            let position = store
+                .proxies
+                .iter()
+                .position(|e| {
+                    e.id != proxy.id
+                        && e.kind == proxy.kind
+                        && e.url == proxy.url
+                        && e.username == proxy.username
+                        && credential_compatible(&e.password, &proxy.password)
+                        && credential_compatible(&e.relay_token, &proxy.relay_token)
+                })
+                .or_else(|| store.proxies.iter().position(|e| e.id == proxy.id));
+            let Some(position) = position else {
+                store.proxies.push(proxy);
+                continue;
+            };
+            let existing = store.proxies[position].clone();
+            if existing.id != proxy.id {
                 id_remap.insert(proxy.id.clone(), existing.id.clone());
                 proxy.id = existing.id.clone();
-                // Keep probe history of the surviving record.
-                proxy.last_ok_ms = existing.last_ok_ms;
-                proxy.latency_ms = existing.latency_ms;
-                if proxy.relay_token.is_none() {
-                    proxy.relay_token = existing.relay_token.clone();
-                }
-                if proxy.password.is_none() {
-                    proxy.password = existing.password.clone();
-                }
-                *existing = proxy;
-            } else if let Some(existing) = store.proxies.iter_mut().find(|e| e.id == proxy.id) {
-                proxy.last_ok_ms = existing.last_ok_ms;
-                proxy.latency_ms = existing.latency_ms;
-                // An import that could not decrypt a credential (explicit
-                // allow-without-credentials) must not wipe the working
-                // one already stored here — that turned a re-import into
-                // a relay that only answers 401.
-                if proxy.relay_token.is_none() {
-                    proxy.relay_token = existing.relay_token.clone();
-                }
-                if proxy.password.is_none() {
-                    proxy.password = existing.password.clone();
-                }
-                if proxy.username.is_none() {
-                    proxy.username = existing.username.clone();
-                }
-                *existing = proxy;
-            } else {
-                store.proxies.push(proxy);
             }
+            // An import that could not decrypt a credential (explicit
+            // allow-without-credentials) must not wipe the working
+            // one already stored here — that turned a re-import into
+            // a relay that only answers 401.
+            if proxy.relay_token.is_none() {
+                proxy.relay_token = existing.relay_token.clone();
+            }
+            if proxy.password.is_none() {
+                proxy.password = existing.password.clone();
+            }
+            if proxy.username.is_none() {
+                proxy.username = existing.username.clone();
+            }
+            // A probe verdict describes the exit that was dialled. The
+            // imported record carries no verdict of its own, so an
+            // unchanged exit keeps the stored one whole — success
+            // *and* failure (copying only `last_ok_ms` cleared a known
+            // failure and resurrected a dead exit as Alive) — while a
+            // changed exit (new host/kind/credential, including a
+            // credential the stored record lacked) resets to untested
+            // instead of inheriting the old exit's Alive verdict and
+            // being distributed on it.
+            let exit_changed = existing.kind != proxy.kind
+                || existing.url != proxy.url
+                || existing.username != proxy.username
+                || existing.password != proxy.password
+                || existing.relay_token != proxy.relay_token;
+            if exit_changed {
+                proxy.last_ok_ms = None;
+                proxy.last_error = None;
+                proxy.latency_ms = None;
+                reset_probe_ids.push(proxy.id.clone());
+            } else {
+                proxy.last_ok_ms = existing.last_ok_ms;
+                proxy.last_error = existing.last_error.clone();
+                proxy.latency_ms = existing.latency_ms;
+            }
+            store.proxies[position] = proxy;
+        }
+        for id in &reset_probe_ids {
+            store.probe_meta.remove(id);
         }
         let resolve_id = |id: &str| id_remap.get(id).cloned().unwrap_or_else(|| id.to_string());
         for (provider, proxy_id) in &mapped.provider_proxies {
@@ -5206,6 +5231,73 @@ mod sqlite_import_tests {
         assert_eq!(
             store.provider_proxies.get("anthropic").map(String::as_str),
             Some("manual-1")
+        );
+    }
+
+    #[test]
+    fn proxy_import_changed_exit_resets_verdict_same_exit_keeps_failure() {
+        let bytes = proxy_fixture_db(false);
+        let secrets = vec![SECRET.to_string()];
+        let now = crate::server::security::now_ms() as u64;
+
+        // Same id, different exit: the stored record probed ok (then
+        // failed) at the *old* host. The import must not inherit that
+        // verdict onto the new exit — untested, probe metadata gone —
+        // or distribute would hand it out as Alive.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("proxies.json"),
+            json!({"proxies": [{"id": "px-http", "name": "Old", "kind": "http",
+                    "url": "http://old.example:3128", "username": "alice",
+                    "password": "proxy-pass", "enabled": true,
+                    "last_ok_ms": now, "last_error": "connection refused",
+                    "latency_ms": 42}],
+                   "provider_proxies": {}, "upstream": {"enabled": false},
+                   "probe_meta": {"px-http": {"last_probe_ms": now, "state": "failed"}}})
+            .to_string(),
+        )
+        .unwrap();
+        import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false).unwrap();
+        let store: ProxyStoreFile = read_doc(dir.path(), "proxies.json").unwrap().unwrap();
+        let http = store.proxies.iter().find(|p| p.id == "px-http").unwrap();
+        assert_eq!(http.url, "http://proxy.example:8080");
+        assert_eq!(http.last_ok_ms, None, "changed exit inherited the old verdict");
+        assert_eq!(http.last_error, None);
+        assert_eq!(http.latency_ms, None);
+        assert!(
+            !store.probe_meta.contains_key("px-http"),
+            "changed exit kept the old probe metadata"
+        );
+
+        // Same exit under a hand-made id, known dead: the failure (and
+        // its probe metadata) survives the re-import instead of being
+        // cleared into a fresh-looking Alive.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("proxies.json"),
+            json!({"proxies": [{"id": "manual-1", "name": "Mine", "kind": "http",
+                    "url": "http://proxy.example:8080", "username": "alice",
+                    "password": "proxy-pass", "enabled": true,
+                    "last_ok_ms": now, "last_error": "connection refused",
+                    "latency_ms": 42}],
+                   "provider_proxies": {}, "upstream": {"enabled": false},
+                   "probe_meta": {"manual-1": {"last_probe_ms": now, "state": "failed"}}})
+            .to_string(),
+        )
+        .unwrap();
+        import_sqlite(dir.path(), &bytes, &secrets, ImportMode::Merge, false, false).unwrap();
+        let store: ProxyStoreFile = read_doc(dir.path(), "proxies.json").unwrap().unwrap();
+        let manual = store.proxies.iter().find(|p| p.id == "manual-1").unwrap();
+        assert_eq!(manual.last_ok_ms, Some(now));
+        assert_eq!(
+            manual.last_error.as_deref(),
+            Some("connection refused"),
+            "same-exit re-import cleared the known failure"
+        );
+        assert_eq!(manual.latency_ms, Some(42));
+        assert_eq!(
+            store.probe_meta.get("manual-1").map(|m| m.state.as_str()),
+            Some("failed")
         );
     }
 

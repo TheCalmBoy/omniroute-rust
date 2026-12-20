@@ -351,13 +351,16 @@ may contain further slashes).
 ## Onboarding API (phase 2)
 
 Management-gated like the read API. Both endpoints take the same JSON
-body; preview is the dry run, add performs the writes. The wizard flow:
+body; preview is the dry run, add performs discovery/probes and the
+writes. A preview never probes, never discovers, and writes nothing —
+no network traffic leaves and the key is never sent. Request fields
+are strictly typed: a wrong-typed field (`dryRun: "true"`,
+`probe: "false"`) is a 400, never a silent default. The wizard flow:
 preview (optionally before a key exists, to render the plan) → collect
 key / base URL if `requiresApiKey` / `requiresBaseUrl` (or stop at the
-`requiresExecutor` state) → preview again to
-show probe verdicts → add, passing the preview's `connection.id` back as
-`connectionId` so a retry updates the same connection instead of
-duplicating it.
+`requiresExecutor` state) → add, passing the preview's `connection.id`
+back as `connectionId` so a retry updates the same connection instead
+of duplicating it. Probe verdicts arrive in the add response.
 
 ### `POST /v1/free-catalog/providers/{id}/onboarding/preview`
 ### `POST /v1/free-catalog/providers/{id}/onboarding/add`
@@ -403,25 +406,37 @@ of 20 + `extraModelCount`) — reported, never auto-added, because nothing
 proves an unlisted model is free. Probes run at concurrency 4, leave
 through the same egress resolution as real requests (account pin >
 provider assignment > chain > pool, fail-closed), and classify per
-model: `verified` (2xx), `quota-blocked` (429/402 — a real model whose
-budget is spent), `auth-failed` (401/403), `failed` (anything else),
-`skipped` (beyond the 20-model budget), `unprobed` (probing off or
-inputs missing). Upstream error snippets are scrubbed of the key.
+model: `verified` (2xx), `quota-blocked` (429 — credential accepted,
+budget spent), `payment-required` (402 — not free for this account),
+`auth-failed` (401/403), `failed` (anything else), `skipped` (beyond
+the probe budget), `unprobed` (preview, probing off, or inputs
+missing). Upstream error snippets are scrubbed of the key. Only
+probed-ok models (`verified` / `quota-blocked`) are `routable`.
 
 Add semantics:
 
-- Connection provider id is the catalog id when `registryKnown`, else
-  `openai-compatible-{id}`. Verified/quota-blocked/unprobed/skipped
-  models land in the connection's model list; failed/auth-failed models
-  are excluded and hidden. Discovered ids are stored as synced models.
+- Connection provider id is the catalog id (slugified, with a `-free`
+  fallback when the slug would collide). Only routable models land in
+  the connection's model list; unprobed/skipped/failed/auth-failed/
+  payment-required models are excluded and hidden. Discovered ids are
+  stored as synced models. `probe: false` is the explicit force:
+  selected models are stored unverified (`stored: true`,
+  `routable: false`) and stay out of combos.
 - If every probed model rejects the credential, add is 422 and stores
   nothing (wrong key/base pair); retry with `probe: false` to force.
-  Same when no selected model is routable.
-- Idempotent: same `connectionId`, or same key already stored for this
-  catalog provider, updates that connection (models union, failed models
-  hidden, re-verified models unhidden). A second key is a second
-  connection — one account per provider is the operator's call, the
-  catalog copy keeps the don't-abuse warning.
+  Same when no selected model is routable and probing was on.
+- Idempotent: same `connectionId`, or same key already stored on a
+  connection this catalog provider owns, updates that connection
+  (models union, non-routable models hidden, re-verified models
+  unhidden). Ownership is exact provider id, a legacy
+  `openai-compatible-{id}` family id, or stored onboarding provenance
+  (`free-catalog-onboarding.json` in the data dir, which is how
+  `-free` fallback connections are recognised). A `-{id}` name suffix
+  or shared base-URL host is only a hint (`possibleConnectionIds` on
+  the read API, a warning on add) — never connected state and never a
+  write target, so an unrelated connection is never overwritten. A
+  second key is a second connection — one account per provider is the
+  operator's call, the catalog copy keeps the don't-abuse warning.
 - Rollback: if the quota document or combo cannot be written after the
   connection, the connection, registry entry, credential overlay, quota
   document and combo are restored to their prior state and the error
@@ -464,14 +479,16 @@ Response shape (preview and add; add is 201, preview 200):
   "connection": {"id": "conn-…", "provider": "groq", "name": "Groq",
     "baseUrl": "https://api.groq.com/openai/v1", "enabled": true,
     "existing": false, "created": true, "apiKeyMasked": "gsk_••••…",
-    "models": ["…routable…"], "hiddenModels": ["…failed…"]},
+    "models": ["…stored…"], "routableModels": ["…routable…"],
+    "hiddenModels": ["…not stored…"]},
   "baseUrl": "…", "baseUrlSource": "catalog",
   "requiresBaseUrl": false, "requiresApiKey": false,
   "authType": "api-key", "signupUrl": "…",
   "discovery": {"attempted": true, "ok": true, "latencyMs": 120,
     "modelCount": 12, "extraModels": [], "extraModelCount": 0, "error": null},
   "models": [{"id": "…", "source": "catalog", "category": "permanent",
-    "poolKey": null, "discovered": true, "selected": true, "routable": true,
+    "poolKey": null, "discovered": true, "selected": true,
+    "routable": true, "stored": true,
     "probe": {"status": "verified", "httpStatus": 200, "latencyMs": 300,
               "detail": "connection ok"}}],
   "probeBudget": {"limit": 20, "probed": 5, "maxModels": 20,
@@ -487,7 +504,8 @@ Response shape (preview and add; add is 201, preview 200):
 ```
 
 Limits, stated plainly: at most 20 models probed per call (the rest are
-`skipped`, still added), ≤16 output tokens per probe, 200 selected
+`skipped` and not added — select a subset or re-add to verify them),
+≤16 output tokens per probe, 200 selected
 models, 500 synced models, 64 combo targets. Probing spends a little of
 the operator's free quota — that is the price of proof, and `probe:
 false` skips it.

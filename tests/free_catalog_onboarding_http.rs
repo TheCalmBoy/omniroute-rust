@@ -214,7 +214,7 @@ fn add_body() -> Value {
 
 #[tokio::test]
 async fn preview_is_a_dry_run_and_add_is_idempotent() {
-    let (upstream, _calls) = spawn_upstream().await;
+    let (upstream, calls) = spawn_upstream().await;
     let dir = tempfile::tempdir().unwrap();
     write_local_catalog(dir.path(), &upstream);
     let state = test_state(dir.path().to_path_buf());
@@ -227,7 +227,8 @@ async fn preview_is_a_dry_run_and_add_is_idempotent() {
     let (status, _, _) = post(&client, &preview_url, None, add_body()).await;
     assert_eq!(status, 401);
 
-    // Preview: discovery + probes + plan, no writes, key nowhere.
+    // Preview: plan only. No discovery, no probes, no writes, no
+    // network at all — the key is never sent anywhere.
     let (status, body, text) = post(&client, &preview_url, Some(MASTER), add_body()).await;
     assert_eq!(status, 200, "{body}");
     assert!(!text.contains(PROVIDER_KEY), "key leaked into preview");
@@ -235,25 +236,33 @@ async fn preview_is_a_dry_run_and_add_is_idempotent() {
     assert_eq!(body["applied"], false);
     assert_eq!(body["baseUrlSource"], "catalog");
     assert_eq!(body["requiresBaseUrl"], false);
-    assert_eq!(body["discovery"]["ok"], true);
-    assert_eq!(body["discovery"]["extraModels"], json!(["paid-extra-model"]));
+    assert_eq!(body["discovery"]["attempted"], false);
+    assert_eq!(body["discovery"]["extraModels"], json!([]));
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "preview must not probe");
     let statuses: Vec<(&str, &str)> = body["models"]
         .as_array()
         .unwrap()
         .iter()
         .map(|m| (m["id"].as_str().unwrap(), m["probe"]["status"].as_str().unwrap()))
         .collect();
-    // The merge engine sorts catalog models by id.
+    // The merge engine sorts catalog models by id; nothing is probed,
+    // so nothing is routable or stored yet.
     assert_eq!(
         statuses,
         [
-            ("bad-model", "failed"),
-            ("ok-model", "verified"),
-            ("quota-model", "quota-blocked"),
-            ("second-model", "verified"),
+            ("bad-model", "unprobed"),
+            ("ok-model", "unprobed"),
+            ("quota-model", "unprobed"),
+            ("second-model", "unprobed"),
         ]
     );
-    assert_eq!(body["probeBudget"]["probed"], 4);
+    assert!(body["models"].as_array().unwrap().iter().all(|m| {
+        m["routable"] == false && m["stored"] == false
+    }));
+    assert_eq!(body["connection"]["models"], json!([]));
+    assert_eq!(body["connection"]["routableModels"], json!([]));
+    assert_eq!(body["comboOffer"]["targets"], json!([]));
+    assert_eq!(body["probeBudget"]["probed"], 0);
     assert_eq!(body["quota"]["accountLimits"]["rpm"], 5);
     let pools = body["quota"]["pools"].as_array().unwrap();
     assert_eq!(pools.len(), 1);
@@ -433,6 +442,12 @@ async fn all_auth_failure_stores_nothing_and_keyless_adds_without_a_key() {
     .await;
     assert_eq!(status, 201, "{body}");
     assert_eq!(body["requiresApiKey"], false);
+    // Explicit probe:false force stores the model unverified: on the
+    // roster, but not routable and in no combo.
+    assert_eq!(body["connection"]["models"], json!(["ok-model"]));
+    assert_eq!(body["connection"]["routableModels"], json!([]));
+    assert_eq!(body["models"][0]["routable"], false);
+    assert_eq!(body["models"][0]["stored"], true);
     assert_eq!(state.provider_connections.all_unmasked().len(), 1);
 }
 
@@ -533,6 +548,33 @@ async fn colliding_catalog_slug_falls_back_instead_of_400() {
     assert_eq!(conns[0].provider, "cf-free");
     assert_eq!(conns[0].custom_kind.as_deref(), Some("openai"));
 
+    // Stored provenance recognises the fallback connection as cf's:
+    // connected state shows it, and a re-add updates it instead of
+    // minting cf-free-2.
+    let (status, detail) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/cf"),
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["provider"]["connected"], true, "{detail}");
+    let first_id = conns[0].id.clone();
+    assert_eq!(detail["provider"]["connectionIds"], json!([first_id]));
+    let (status, readded, _) = post(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/cf/onboarding/add"),
+        Some(MASTER),
+        json!({
+            "apiKey": PROVIDER_KEY, "allowInternal": true,
+            "probe": false, "discover": false
+        }),
+    )
+    .await;
+    assert_eq!(status, 201, "{readded}");
+    assert_eq!(readded["connection"]["id"], first_id);
+    assert_eq!(readded["connection"]["existing"], true);
+    assert_eq!(state.provider_connections.all_unmasked().len(), 1);
+
     // Detail lookup by the fallback slug (what the provider group
     // shows) resolves back to the catalog entry via the base host,
     // and by the legacy family spelling via the stripped slug.
@@ -591,4 +633,120 @@ async fn executor_only_and_anonymous_key_states_are_distinct() {
     let conns = state.provider_connections.all_unmasked();
     assert_eq!(conns.len(), 1);
     assert_eq!(conns[0].api_key.as_deref(), Some("0000000000"));
+}
+
+#[tokio::test]
+async fn wrong_typed_flags_are_400_and_hint_connections_are_never_overwritten() {
+    let (upstream, calls) = spawn_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_local_catalog(dir.path(), &upstream);
+    let state = test_state(dir.path().to_path_buf());
+    // An unrelated connection that resembles mockfree by suffix AND
+    // host AND carries the same key: the old matching adopted it as
+    // the write target and overwrote name/base/models/hidden.
+    state
+        .provider_connections
+        .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+            id: "unrelated".into(),
+            provider: "evil-mockfree".into(),
+            name: "Unrelated".into(),
+            api_key: Some(PROVIDER_KEY.into()),
+            base_url: Some(upstream.clone()),
+            model_list: vec!["keep-me".into()],
+            hidden_models: vec!["keep-hidden".into()],
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let add_url = format!("{gw}/v1/free-catalog/providers/mockfree/onboarding/add");
+    let preview_url = format!("{gw}/v1/free-catalog/providers/mockfree/onboarding/preview");
+
+    // Wrong-typed flags are a 400, never a default: "true" dryRun
+    // must not write, "false" probe must not probe.
+    for (url, body) in [
+        (&add_url, json!({"apiKey": PROVIDER_KEY, "dryRun": "true"})),
+        (&add_url, json!({"apiKey": PROVIDER_KEY, "probe": "false"})),
+        (&preview_url, json!({"apiKey": PROVIDER_KEY, "probe": "false"})),
+    ] {
+        let (status, body, _) = post(&client, url, Some(MASTER), body).await;
+        assert_eq!(status, 400, "{body}");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0, "no probe may have run");
+    assert_eq!(state.provider_connections.all_unmasked().len(), 1);
+
+    // The catalog view names the resemblance as a hint, not connected.
+    let (status, detail) = get(&client, &format!("{gw}/v1/free-catalog/providers/mockfree")).await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["provider"]["connected"], false, "{detail}");
+    assert_eq!(detail["provider"]["connectionIds"], json!([]));
+    assert_eq!(detail["provider"]["possibleConnectionIds"], json!(["unrelated"]));
+
+    // Same-key add creates its own connection; the hint is untouched.
+    let (status, body, _) = post(
+        &client,
+        &add_url,
+        Some(MASTER),
+        json!({"apiKey": PROVIDER_KEY, "allowInternal": true}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(body["connection"]["provider"], "mockfree");
+    assert_ne!(body["connection"]["id"], "unrelated");
+    let conns = state.provider_connections.all_unmasked();
+    assert_eq!(conns.len(), 2);
+    let unrelated = conns.iter().find(|c| c.id == "unrelated").unwrap();
+    assert_eq!(unrelated.name, "Unrelated");
+    assert_eq!(unrelated.provider, "evil-mockfree");
+    assert_eq!(unrelated.model_list, ["keep-me"]);
+    assert_eq!(unrelated.hidden_models, ["keep-hidden"]);
+
+    // Explicitly naming the hint connection is still refused.
+    let (status, body, _) = post(
+        &client,
+        &add_url,
+        Some(MASTER),
+        json!({"apiKey": PROVIDER_KEY, "allowInternal": true, "connectionId": "unrelated"}),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+}
+
+#[tokio::test]
+async fn keyless_add_never_adopts_a_hint_connection() {
+    let (upstream, _calls) = spawn_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    write_local_catalog(dir.path(), &upstream);
+    let state = test_state(dir.path().to_path_buf());
+    // Keyless providers used to adopt the first matching connection;
+    // a suffix/host hint must not become that target.
+    state
+        .provider_connections
+        .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+            id: "unrelated".into(),
+            provider: "evil-keylessfree".into(),
+            name: "Unrelated".into(),
+            base_url: Some(upstream.clone()),
+            model_list: vec!["keep-me".into()],
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let (status, body, _) = post(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/keylessfree/onboarding/add"),
+        Some(MASTER),
+        json!({"allowInternal": true, "probe": false, "discover": false}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    assert_ne!(body["connection"]["id"], "unrelated");
+    let conns = state.provider_connections.all_unmasked();
+    assert_eq!(conns.len(), 2);
+    let unrelated = conns.iter().find(|c| c.id == "unrelated").unwrap();
+    assert_eq!(unrelated.name, "Unrelated");
+    assert_eq!(unrelated.model_list, ["keep-me"]);
 }
