@@ -743,6 +743,13 @@ impl ProviderConnection {
 }
 
 pub struct ProviderConnectionStore {
+    /// Serializes every roster/extras mutation. Snapshot writers
+    /// (upsert/remove/set_extras) clone, persist, then install, and
+    /// write-lock writers (reorder, batch visibility, OAuth
+    /// rotation) persist under the roster lock; without one lock
+    /// across both styles, concurrent writers lose each other's
+    /// accounts. Always taken before the roster/extras locks.
+    mutate: std::sync::Mutex<()>,
     connections: std::sync::RwLock<Vec<ProviderConnection>>,
     extras: std::sync::RwLock<std::collections::HashMap<String, ConnectionExtras>>,
     path: std::path::PathBuf,
@@ -763,6 +770,7 @@ impl ProviderConnectionStore {
         id: &str,
         oauth: crate::oauth::OAuthCredentials,
     ) -> Result<bool, String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = connections.iter_mut().find(|c| c.id == id) else {
             return Ok(false);
@@ -782,6 +790,7 @@ impl ProviderConnectionStore {
         id: &str,
         project: String,
     ) -> Result<Option<crate::oauth::OAuthCredentials>, String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = connections.iter_mut().find(|c| c.id == id) else {
             return Ok(None);
@@ -825,6 +834,7 @@ impl ProviderConnectionStore {
             })
             .unwrap_or_default();
         Self {
+            mutate: std::sync::Mutex::new(()),
             connections: std::sync::RwLock::new(connections),
             extras: std::sync::RwLock::new(extras),
             path,
@@ -892,12 +902,12 @@ impl ProviderConnectionStore {
     }
 
     pub fn get(&self, id: &str) -> Option<ProviderConnection> {
-        let snapshot = self
-            .connections
+        self.connections
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        snapshot.into_iter().find(|x| x.id == id)
+            .iter()
+            .find(|x| x.id == id)
+            .cloned()
     }
 
     /// The connection's extras (headers + timeout). An unknown id reads as
@@ -916,6 +926,7 @@ impl ProviderConnectionStore {
     /// here too so no caller can overwrite a secret with its own mask.
     pub fn set_extras(&self, id: &str, extras: ConnectionExtras) -> Result<(), String> {
         reject_masked_header_values(&extras.headers)?;
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut snapshot = self
             .extras
             .read()
@@ -944,6 +955,7 @@ impl ProviderConnectionStore {
         models: &[String],
         selector: &BatchVisibilitySelector,
     ) -> Result<Vec<BatchVisibilityOutcome>, BatchVisibilityError> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let targets: Vec<usize> = match selector {
             BatchVisibilitySelector::Connections(ids) => {
@@ -1028,6 +1040,7 @@ impl ProviderConnectionStore {
     /// Other providers keep their positions in the file. The in-memory
     /// list is only replaced after the persist succeeds.
     pub fn reorder(&self, provider: &str, ids: &[String]) -> Result<(), String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let current: Vec<String> = connections
             .iter()
@@ -1085,6 +1098,7 @@ impl ProviderConnectionStore {
     }
 
     pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut snapshot = self
             .connections
             .read()
@@ -1103,6 +1117,7 @@ impl ProviderConnectionStore {
     /// Remove the connection and everything keyed to it, so a re-created id
     /// does not inherit a dead account's headers.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut snapshot = self
             .connections
             .read()

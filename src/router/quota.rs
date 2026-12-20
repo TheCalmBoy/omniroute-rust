@@ -734,6 +734,11 @@ impl PersistedWindow {
 
 struct TrackerInner {
     limits: RwLock<QuotaLimits>,
+    /// Serializes limits read-modify-write cycles (pool CRUD, limits
+    /// document PUT, free-catalog onboarding): each clones the current
+    /// document, edits it, saves and installs it, so two concurrent
+    /// editors otherwise lose whichever write lands first.
+    limits_update: Mutex<()>,
     /// Operator per-provider quota cutoffs (dashboard quota page),
     /// folded into each account's own set as an rpm cap. Not persisted
     /// here: the source of truth is `quotas.json`, re-folded at boot
@@ -769,6 +774,7 @@ impl QuotaTracker {
         Self {
             inner: Arc::new(TrackerInner {
                 limits: RwLock::new(limits),
+                limits_update: Mutex::new(()),
                 provider_cutoffs: RwLock::new(HashMap::new()),
                 state: Mutex::new(HashMap::new()),
                 persist: Mutex::new(PersistState::default()),
@@ -945,6 +951,16 @@ impl QuotaTracker {
 
     pub fn set_limits(&self, limits: QuotaLimits) {
         *self.inner.limits.write().unwrap_or_else(|e| e.into_inner()) = limits;
+    }
+
+    /// Hold across a limits read-modify-write cycle (clone via
+    /// [`Self::limits`], edit, save to disk, [`Self::set_limits`]) so a
+    /// concurrent editor cannot be silently overwritten.
+    pub fn lock_limits_update(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner
+            .limits_update
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Replace the operator cutoff map (provider -> requests/minute

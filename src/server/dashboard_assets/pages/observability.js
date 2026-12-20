@@ -479,15 +479,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
       /* One query builder for the page fetch and the export, so both
          describe the same matched set. Absent-value buckets ((unrouted) /
-         (none) / (unknown)) are never sent: the server filters on the real
-         field, where an absent value matches nothing. */
+         (none) / (unknown)) are sent as-is: the server matches them
+         against rows with no value recorded. */
       const filterParams = () => {
         const p = new URLSearchParams();
         if (q.trim()) p.set('q', q.trim());
-        const real = (list) => list.filter((v) => !['(unrouted)', '(none)', '(unknown)'].includes(v));
-        if (real(filters.provider).length) p.set('provider', real(filters.provider).join(','));
-        if (real(filters.combo).length) p.set('combo', real(filters.combo).join(','));
-        if (real(filters.endpoint).length) p.set('endpoint', real(filters.endpoint).join(','));
+        if (filters.provider.length) p.set('provider', filters.provider.join(','));
+        if (filters.combo.length) p.set('combo', filters.combo.join(','));
+        if (filters.endpoint.length) p.set('endpoint', filters.endpoint.join(','));
         if (filters.account.length) p.set('account', filters.account.join(','));
         if (filters.requester.length) p.set('requester', filters.requester.join(','));
         if (filters.model.length) p.set('model', filters.model[0]);
@@ -716,9 +715,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                   const bucket = BUCKETS.includes(k);
                   return html`
                 <label class="lg-check" key=${k}
-                  title=${bucket ? 'Rows with no ' + label.toLowerCase() + ' recorded — counted here, but the gateway cannot filter to absent values' : k}>
+                  title=${bucket ? 'Rows with no ' + label.toLowerCase() + ' recorded' : k}>
                   <input type="checkbox" checked=${filters[group].includes(k)}
-                    disabled=${bucket || (n === 0 && !filters[group].includes(k))}
+                    disabled=${n === 0 && !filters[group].includes(k)}
                     onChange=${(e) => toggleFacet(group, k, e.currentTarget.checked)} />
                   <span class="lbl" title=${k}>${k}</span>
                   <span class="n">${fmtExact(n)}</span>

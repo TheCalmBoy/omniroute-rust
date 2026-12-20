@@ -1680,27 +1680,39 @@ fn log_filter_clauses(
         params.push(value);
         clauses.push(format!("{clause} ?{}", params.len()));
     };
+    // Facet absent-value buckets ((unrouted)/(none)/(unknown)/(no key))
+    // are filterable values: they match rows where the column is NULL
+    // or empty, exactly the rows the facet counts under that label.
     let in_list = |params: &mut Vec<rusqlite::types::Value>,
                        clauses: &mut Vec<String>,
                        column: &str,
+                       bucket: &str,
                        values: &[String]| {
         if values.is_empty() {
             return;
         }
-        let marks: Vec<String> = values
-            .iter()
-            .map(|v| {
-                params.push(v.clone().into());
-                format!("?{}", params.len())
-            })
-            .collect();
-        clauses.push(format!("{column} IN ({})", marks.join(",")));
+        let real: Vec<&String> = values.iter().filter(|v| v.as_str() != bucket).collect();
+        let mut parts: Vec<String> = Vec::new();
+        if !real.is_empty() {
+            let marks: Vec<String> = real
+                .iter()
+                .map(|v| {
+                    params.push((*v).clone().into());
+                    format!("?{}", params.len())
+                })
+                .collect();
+            parts.push(format!("{column} IN ({})", marks.join(",")));
+        }
+        if values.iter().any(|v| v == bucket) {
+            parts.push(format!("({column} IS NULL OR {column} = '')"));
+        }
+        clauses.push(format!("({})", parts.join(" OR ")));
     };
-    in_list(&mut params, &mut clauses, "provider", &f.providers);
-    in_list(&mut params, &mut clauses, "combo", &f.combos);
-    in_list(&mut params, &mut clauses, "endpoint", &f.endpoints);
-    in_list(&mut params, &mut clauses, "account", &f.accounts);
-    in_list(&mut params, &mut clauses, "requester", &f.requesters);
+    in_list(&mut params, &mut clauses, "provider", "(unrouted)", &f.providers);
+    in_list(&mut params, &mut clauses, "combo", "(none)", &f.combos);
+    in_list(&mut params, &mut clauses, "endpoint", "(unknown)", &f.endpoints);
+    in_list(&mut params, &mut clauses, "account", "(none)", &f.accounts);
+    in_list(&mut params, &mut clauses, "requester", "(no key)", &f.requesters);
     if let Some(m) = &f.model {
         params.push(m.clone().into());
         let n = params.len();
