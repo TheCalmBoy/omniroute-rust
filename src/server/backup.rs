@@ -1754,8 +1754,14 @@ mod backup_tests {
             .unwrap_err()
             .contains("format version"));
 
-        // Redacted without the flag; with it, the same backup validates.
-        let mut redacted = backup_with(vec![]);
+        // Redacted secret-bearing document without the flag; with it,
+        // the same backup validates. (Redacted with no secret document
+        // in the plan is fine without the flag.)
+        let mut redacted = backup_with(vec![BackupFile {
+            name: "settings.json".into(),
+            json: Some("{}".into()),
+            present: true,
+        }]);
         redacted.mode = "redacted".into();
         assert!(validate_backup(&redacted, false)
             .unwrap_err()
