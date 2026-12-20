@@ -86,15 +86,15 @@ fn only_appearance_and_session_stay_browser_local() {
     // Backend-owned: presets, hidden/pinned nav, dashboard prefs.
     for needle in [
         "window.__backendUi",
-        "compression_presets: list",
-        "hidden_nav: [...set]",
+        "mutateList('compression_presets'",
+        "mutateList('hidden_nav'",
         "Saved on the gateway",
     ] {
         assert!(APP_JS.contains(needle), "app.js missing {needle}");
     }
     assert!(!APP_JS.contains("Stored in this browser only"));
     assert!(!SETTINGS_JS.contains("omniroute_ui_prefs"));
-    assert!(SHELL_JS.contains("shell_pins: next"));
+    assert!(SHELL_JS.contains("mutateList('shell_pins'"));
     // Migration reads then removes the old local copies.
     assert!(APP_JS.contains("storeRemove(k)"));
 }

@@ -4044,7 +4044,7 @@ async fn dashboard_shell_served() {
     // the sidebar must be built during boot (regression: it was only built by the
     // language switcher, so a fresh load rendered an empty sidebar).
     assert!(
-        js.contains("await setLang(savedLocale)") || js.contains("await setLang(detectLocale())"),
+        js.contains("await setLang(gatewayLang || detectLocale(), { patch: false })"),
         "boot restores locale + builds sidebar"
     );
     assert!(js.matches("buildSidebar(").count() >= 2, "buildSidebar defined and called");
