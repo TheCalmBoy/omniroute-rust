@@ -211,37 +211,35 @@ def seed(data_dir, accounts, models_per, history_rows, mock_port):
         CREATE INDEX history_combo_ts ON history (combo, ts_ms);
         CREATE INDEX history_status_ts ON history (status, ts_ms);
         CREATE INDEX history_endpoint_ts ON history (endpoint, ts_ms);
-        CREATE INDEX history_log_facets
-            ON history (provider, combo, endpoint, status, stream, ts_ms);
+        CREATE INDEX history_log_facets_v2
+            ON history (provider, combo, endpoint, status, stream,
+                        routed_model, model, account, requester,
+                        ts_ms, latency_ms);
+        CREATE INDEX history_ts_cursor
+            ON history (ts_ms DESC,
+                        (coalesce(source_key, boot || '-' || seq)) DESC);
         CREATE UNIQUE INDEX history_source_key
             ON history (source_key) WHERE source_key IS NOT NULL;
         CREATE INDEX audit_ts ON audit (ts_ms);
         CREATE INDEX audit_action_ts ON audit (action, ts_ms);
-        CREATE TABLE log_facets (
-            provider TEXT NOT NULL, combo TEXT NOT NULL,
-            endpoint TEXT NOT NULL, status INTEGER NOT NULL,
-            stream INTEGER NOT NULL, n INTEGER NOT NULL,
-            PRIMARY KEY (provider, combo, endpoint, status, stream));
-        INSERT INTO log_facets
-            SELECT coalesce(provider,''), coalesce(combo,''), endpoint,
-                   status, stream, COUNT(*)
-            FROM history GROUP BY 1,2,3,4,5;
-        CREATE TRIGGER history_log_facets_ins
-        AFTER INSERT ON history BEGIN
-            INSERT INTO log_facets VALUES (
-                coalesce(NEW.provider,''), coalesce(NEW.combo,''),
-                NEW.endpoint, NEW.status, NEW.stream, 1)
-            ON CONFLICT(provider, combo, endpoint, status, stream)
-            DO UPDATE SET n = n + 1;
-        END;
-        CREATE TRIGGER history_log_facets_del
-        AFTER DELETE ON history BEGIN
-            UPDATE log_facets SET n = n - 1
-            WHERE provider = coalesce(OLD.provider,'')
-              AND combo = coalesce(OLD.combo,'')
-              AND endpoint = OLD.endpoint AND status = OLD.status
-              AND stream = OLD.stream;
-        END;
+        CREATE TABLE log_facet_counts (
+            dim TEXT NOT NULL, value TEXT NOT NULL, n INTEGER NOT NULL,
+            PRIMARY KEY (dim, value));
+        INSERT INTO log_facet_counts
+            SELECT 'provider', coalesce(nullif(provider,''),'(unrouted)'), COUNT(*) FROM history GROUP BY 2
+            UNION ALL SELECT 'combo', coalesce(nullif(combo,''),'(none)'), COUNT(*) FROM history GROUP BY 2
+            UNION ALL SELECT 'endpoint', coalesce(nullif(endpoint,''),'(unknown)'), COUNT(*) FROM history GROUP BY 2
+            UNION ALL SELECT 'status_class', (status/100)||'xx', COUNT(*) FROM history GROUP BY 2
+            UNION ALL SELECT 'stream', CASE WHEN stream!=0 THEN 'true' ELSE 'false' END, COUNT(*) FROM history GROUP BY 2
+            UNION ALL SELECT 'model', coalesce(nullif(routed_model,''),nullif(model,''),'(none)'), COUNT(*) FROM history GROUP BY 2
+            UNION ALL SELECT 'account', coalesce(nullif(account,''),'(none)'), COUNT(*) FROM history GROUP BY 2
+            UNION ALL SELECT 'api_key', coalesce(nullif(requester,''),'(no key)'), COUNT(*) FROM history GROUP BY 2;
+        CREATE VIRTUAL TABLE history_search USING fts5(
+            model, routed_model, provider, combo, account, requester,
+            endpoint, status, content='history', content_rowid='id',
+            tokenize='trigram');
+        INSERT INTO history_search(history_search) VALUES ('rebuild');
+        INSERT INTO meta VALUES ('history_search_v1', '1');
         """
     )
     db.commit()
