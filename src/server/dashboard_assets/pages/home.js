@@ -22,7 +22,7 @@
 // this by serving from disk).
 
 import {
-  html, useState, useEffect, useApi, useApiOptional,
+  html, useState, useEffect, useRef,
   PageHeader, Card, Button, Badge, DataTable, Empty, ErrorBox, Skeleton,
   Icon, Kpi, ShareBar, BarChart, CompactStat, CompactStatSection,
   fmtCompact, fmtExact, fmtPct,
@@ -116,28 +116,92 @@ const QuotaTile = ({ title, meta, badge, error, windows }) => {
   </article>`;
 };
 
+/* Home data hook. kit's useApi has no timeout and treats an HTTP 200
+   {"error": ...} compute-failure body as data, so a hung endpoint stacked
+   a new fetch every 30s tick and a failed compute rendered as an empty
+   gateway. This hook stays in this file (kit is shared): 20s abort,
+   one in-flight request per endpoint (reload while loading is a no-op),
+   error bodies and malformed payloads land in the error state, and the
+   previous data is kept so stale sections stay visible under the banner. */
+const HOME_TIMEOUT_MS = 20000;
+function useHomeApi(path, validate) {
+  const [state, setState] = useState({ data: null, error: null, loading: true });
+  const inFlight = useRef(false);
+  const seq = useRef(0);
+  const load = () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    const my = ++seq.current;
+    setState((st) => ({ ...st, loading: true }));
+    let token = null;
+    try { token = localStorage.getItem('omniroute_session'); } catch (e) { /* storage blocked */ }
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), HOME_TIMEOUT_MS) : null;
+    fetch(path, {
+      headers: token ? { authorization: 'Bearer ' + token } : {},
+      signal: ctl ? ctl.signal : undefined,
+    }).then((r) => {
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+      return r.json();
+    }).then((data) => {
+      if (data && typeof data.error === 'string' && data.error) throw new Error(data.error);
+      const bad = validate ? validate(data) : null;
+      if (bad) throw new Error(bad);
+      if (my === seq.current) setState({ data, error: null, loading: false });
+    }).catch((e) => {
+      const msg = e && e.name === 'AbortError'
+        ? 'timed out after ' + (HOME_TIMEOUT_MS / 1000) + 's'
+        : (e && e.message) || 'request failed';
+      if (my === seq.current) {
+        setState((st) => ({ data: st.data, error: msg, loading: false }));
+      }
+    }).finally(() => {
+      if (timer) clearTimeout(timer);
+      if (my === seq.current) inFlight.current = false;
+    });
+  };
+  useEffect(() => { load(); return () => { seq.current += 1; inFlight.current = false; }; }, []);
+  return { ...state, failed: !!state.error, reload: load };
+}
+const needEntries = (d) => (d && Array.isArray(d.entries) ? null : 'history unavailable');
+const needAnalytics = (d) => (d && (Array.isArray(d.dailyTrend) ||
+  (d.summary && typeof d.summary === 'object')) ? null : 'analytics unavailable');
+
 function Overview() {
-  const analytics = useApi('/v1/usage/analytics');
-  const stats = useApiOptional('/v1/stats');
-  const providerStats = useApiOptional('/v1/stats/providers?range=7');
-  const providers = useApiOptional('/v1/providers');
-  const quotas = useApiOptional('/v1/provider-quotas');
-  const accountQuotas = useApiOptional('/v1/account-quotas');
-  const opencodeUsage = useApiOptional('/v1/opencode-usage');
-  const opencodeFree = useApiOptional('/v1/opencode-free');
-  const lanes = useApiOptional('/v1/quotas');
-  const cacheHealth = useApiOptional('/v1/cache/health');
-  const comboHealth = useApiOptional('/v1/combo-health');
-  const history = useApiOptional('/v1/history?days=1&limit=500');
+  const analytics = useHomeApi('/v1/usage/analytics', needAnalytics);
+  const stats = useHomeApi('/v1/stats');
+  const providerStats = useHomeApi('/v1/stats/providers?range=7');
+  const providers = useHomeApi('/v1/providers');
+  const quotas = useHomeApi('/v1/provider-quotas');
+  const accountQuotas = useHomeApi('/v1/account-quotas');
+  const opencodeUsage = useHomeApi('/v1/opencode-usage');
+  const opencodeFree = useHomeApi('/v1/opencode-free');
+  const lanes = useHomeApi('/v1/quotas');
+  const cacheHealth = useHomeApi('/v1/cache/health');
+  const comboHealth = useHomeApi('/v1/combo-health');
+  /* days counts whole UTC days (1 = today UTC): east of UTC the last
+     hour of traffic is still "yesterday" for the first hours after local
+     midnight, so days=1 read zero every night. Fetch 2 UTC days and let
+     the client-side time filters below pick the real windows; the
+     500-row newest-first cap is unchanged. */
+  const history = useHomeApi('/v1/history?days=2&limit=500', needEntries);
   const [showAllProviders, setShowAllProviders] = useState(false);
   const [updatedAt, setUpdatedAt] = useState(0);
-  const reloadAll = () => {
-    setUpdatedAt(Date.now());
-    analytics.reload(); stats.reload(); providerStats.reload(); providers.reload();
-    quotas.reload(); accountQuotas.reload(); opencodeUsage.reload();
-    opencodeFree.reload(); lanes.reload(); cacheHealth.reload();
-    comboHealth.reload(); history.reload();
-  };
+  const parts = [analytics, stats, providerStats, providers, quotas,
+    accountQuotas, opencodeUsage, opencodeFree, lanes, cacheHealth,
+    comboHealth, history];
+  const anyLoading = parts.some((r) => r.loading);
+  const reloadAll = () => { parts.forEach((r) => r.reload()); };
+  /* The stamp advances when a load cycle settles with at least the core
+     usage/history data fresh — never at reload start, and never when
+     everything failed (the banner says unknown instead). */
+  const wasLoading = useRef(true);
+  useEffect(() => {
+    if (wasLoading.current && !anyLoading && (!analytics.error || !history.error)) {
+      setUpdatedAt(Date.now());
+    }
+    wasLoading.current = anyLoading;
+  }, [anyLoading]);
   /* Home is a live board: refresh every 30s while visible instead of
      silently going stale until a manual Refresh. reload() bypasses the
      10s client cache, so each tick is a real fetch. */
@@ -187,6 +251,8 @@ function Overview() {
     return bars;
   })();
   const recentErrors = entries.filter((e) => numOr(e.status, 0) >= 400).slice(0, 5);
+  const todayStart = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })();
+  const todayCount = entries.filter((e) => numOr(e.ts_ms, 0) >= todayStart).length;
   const sampleCacheRead = entries.reduce((s, e) => s + numOr(e.cache_read_tokens, 0), 0);
   const sampleSaved = entries.reduce((s, e) => s + numOr(e.tokens_saved, 0), 0);
   const sampleCompressed = entries.filter((e) => e.compressed).length;
@@ -348,9 +414,9 @@ function Overview() {
   return html`
     <div class="ui-page">
       <${PageHeader} title="Overview"
-        sub=${[(updatedAt ? `updated ${new Date(updatedAt).toLocaleTimeString()} · auto-refresh 30s` : 'auto-refresh 30s'),
+        sub=${[(updatedAt ? `updated ${new Date(updatedAt).toLocaleTimeString()}${failedParts.length ? ' (partial)' : ''} · auto-refresh 30s` : 'auto-refresh 30s'),
           (uptime != null ? `up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m` : null),
-          (today ? `${fmtCompact(today.requests)} requests, ${fmtCompact(today.totalTokens)} tokens on ${today.date}` : null)]
+          (today ? `${fmtCompact(today.requests)} requests, ${fmtCompact(today.totalTokens)} tokens on ${today.date} UTC` : null)]
           .filter(Boolean).join(' · ') || null}
         actions=${html`
           <${Button} icon="refresh" onClick=${reloadAll}>Refresh</${Button}>
@@ -373,6 +439,8 @@ function Overview() {
       <div class="ui-kpi-grid" aria-label="Live traffic">
         ${history.loading && !history.data
           ? html`<${Skeleton} rows=${2} /><${Skeleton} rows=${2} /><${Skeleton} rows=${2} /><${Skeleton} rows=${2} />`
+          : history.error && !history.data
+            ? html`<${Empty} icon="error" text="Live traffic unavailable — recent history failed to load." />`
           : html`
             <${Kpi} icon="compare_arrows" label="Requests / min"
               value=${(live15.floor ? '≥' : '') + (live15.req < 10 ? live15.req.toFixed(1) : fmtCompact(Math.round(live15.req)))}
@@ -399,11 +467,11 @@ function Overview() {
           : trend.length
             ? html`<div class="ui-stack">
                 <div class="ui-kpi-grid" aria-label="Usage summary">
-                  <${Kpi} icon="token" label=${today ? `Tokens · ${today.date}` : 'Tokens'}
+                  <${Kpi} icon="token" label=${today ? `Tokens · ${today.date} UTC` : 'Tokens'}
                     value=${fmtCompact(today?.totalTokens)} title=${fmtExact(today?.totalTokens)}
                     sub=${`${fmtCompact(periodTokens)} in window · in ${fmtCompact(periodIn)} · out ${fmtCompact(periodOut)}`}
                     spark=${trend.map((d) => numOr(d.totalTokens, 0))} />
-                  <${Kpi} icon="compare_arrows" label=${today ? `Requests · ${today.date}` : 'Requests'}
+                  <${Kpi} icon="compare_arrows" label=${today ? `Requests · ${today.date} UTC` : 'Requests'}
                     value=${fmtCompact(today?.requests)} title=${fmtExact(today?.requests)}
                     sub=${`${fmtCompact(periodReqs)} in window${summary.successRatePct != null ? ' · ' + fmtPct(summary.successRatePct) + ' success' : ''}`}
                     spark=${trend.map((d) => numOr(d.requests, 0))} />
@@ -432,7 +500,8 @@ function Overview() {
                   </div>
                 </${CompactStatSection}>
               </div>`
-            : html`<${Empty} icon="analytics" text="No usage yet." />`}
+            : html`<${Empty} icon="analytics"
+                text=${analytics.error ? 'Usage unavailable — analytics failed to load.' : 'No usage yet.'} />`}
       </${Card}>
 
       <div style=${grid2}>
@@ -563,11 +632,11 @@ function Overview() {
             onClick=${go('/dashboard/analytics')}>Usage</${Button}>`}>
           ${history.loading && !history.data
             ? html`<${Skeleton} rows=${3} />`
-            : entries.length
+            : todayCount
               ? html`<${BarChart} bars=${hourBars} height=${110}
                   label=${`requests per hour today, last ${fmtExact(entries.length)} requests`} />
                 <div class="ui-small ui-muted" style="display:flex;justify-content:space-between">
-                  <span>00:00</span><span>last ${fmtExact(entries.length)} requests${entries.length >= 500
+                  <span>00:00</span><span>${fmtExact(todayCount)} today · last ${fmtExact(entries.length)} requests${entries.length >= 500
                     ? ' (sample cap — earlier hours may be missing)' : ''}</span><span>23:00</span>
                 </div>`
               : html`<${Empty} icon="bar_chart" text="No requests today yet." />`}
@@ -581,7 +650,7 @@ function Overview() {
             : topModels.length
               ? html`<div class="ui-stack">
                   ${topModels.map((m) => html`
-                    <${ShareBar} key=${m.model} label=${m.model}
+                    <${ShareBar} key=${(m.provider || '') + '/' + m.model} label=${m.model}
                       value=${`${fmtCompact(m.totalTokens)} · ${modelTotal ? fmtPct((numOr(m.totalTokens, 0) / modelTotal) * 100, 0) : '—'}`}
                       pct=${modelTotal ? (numOr(m.totalTokens, 0) / modelTotal) * 100 : 0} />`)}
                 </div>`

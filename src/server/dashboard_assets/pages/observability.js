@@ -558,6 +558,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           return api(url, { cache: 'no-store' }); })().then((res) => {
           if (seq !== seqRef.current) return;
           const o = (res && typeof res === 'object') ? res : {};
+          if (typeof o.error === 'string' && o.error) {
+            failRef.current += 1;
+            setError(o.error);
+            setPending(false);
+            return;
+          }
           const logs = Array.isArray(o.logs) ? o.logs : [];
           if (typeof o.total === 'number' && o.facets) {
             setMeta({ server: true, total: o.total, returned: o.returned ?? logs.length,
@@ -750,15 +756,28 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         ? { key, dir: s.dir === 'asc' ? 'desc' : 'asc' }
         : { key, dir: ['model', 'provider', 'combo', 'requester', 'account', 'endpoint'].includes(key) ? 'asc' : 'desc' });
 
-      const openExport = () => { setExp((x) => ({ ...x,
+      const openExport = () => {
         /* Initialise from the page every open — stale modal values from a
-           previous open must not silently widen/narrow the export. */
-        provider: filters.provider.join(','),
-        model: filters.model.join(','),
-        combo: filters.combo.join(','),
-        cls: filters.status.length === 1 ? filters.status[0].replace('xx', '') : '',
-        errors: seg === 'errors',
-        stream: filters.streamOnly })); setExportOpen(true); };
+           previous open must not silently widen/narrow the export. The
+           status select must name the page's effective classes exactly:
+           Success segment = 2,3 and multi-class facets stay combined
+           (previously both showed "Any status" while the export silently
+           kept the page class filter). */
+        let classes = filters.status.map((v) => v.replace('xx', ''));
+        if (seg === 'success') {
+          classes = classes.length ? classes.filter((c) => c === '2' || c === '3') : ['2', '3'];
+          if (!classes.length) classes = ['9']; // success ∩ 4xx/5xx facet = empty set
+        }
+        if (seg === 'errors') classes = [];
+        setExp((x) => ({ ...x,
+          provider: filters.provider.join(','),
+          model: filters.model.join(','),
+          combo: filters.combo.join(','),
+          cls: classes.join(','),
+          errors: seg === 'errors',
+          stream: filters.streamOnly }));
+        setExportOpen(true);
+      };
       const doExport = async () => {
         /* Same matched set as the page: start from the live filter params
            (search, endpoint, account, API key, status class, window), then
@@ -770,7 +789,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         if (exp.provider.trim()) p.set('provider', exp.provider.trim()); else p.delete('provider');
         if (exp.model.trim()) p.set('model_exact', exp.model.trim()); else p.delete('model_exact');
         if (exp.combo.trim()) p.set('combo', exp.combo.trim()); else p.delete('combo');
-        if (exp.cls) p.set('class', exp.cls);
+        if (exp.cls) p.set('class', exp.cls); else p.delete('class');
         if (exp.errors) p.set('errors', 'true'); else p.delete('errors');
         if (exp.stream) p.set('stream', 'true'); else p.delete('stream');
         if (!exp.cols.length) {
@@ -787,6 +806,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           if (r.status === 401) throw new Error('session expired — sign in again');
           if (!r.ok) throw new Error('HTTP ' + r.status);
           const rows = await r.json();
+          if (!Array.isArray(rows)) {
+            throw new Error((rows && rows.error) || 'export returned no rows');
+          }
           const cols = exp.cols;
           let text, type;
           if (exp.format === 'json') {
@@ -809,8 +831,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           setExportOpen(false);
           if (typeof toast === 'function') toast('export downloaded · ' + rows.length + ' rows' +
               (rows.length >= N(exp.limit || 1000)
-                ? ' (hit the ' + fmtExact(N(exp.limit || 1000)) + '-row cap; ' +
-                  fmtExact(total) + ' match on the page)' : ''));
+                ? ' (hit the ' + fmtExact(N(exp.limit || 1000)) +
+                  '-row cap — narrow the range or filters for the rest)' : ''));
         } catch (e) {
           if (typeof toast === 'function') toast('export failed: ' + (e.message || e), false);
         }
@@ -1108,7 +1130,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               </span>
               <span class="ui-spacer"></span>
               <span class="lg-counters ui-small ui-muted" aria-live="polite">
-                ${loading && !meta ? 'loading…'
+                ${error && !meta ? 'unavailable'
+                  : loading && !meta ? 'loading…'
                   : html`${fmtExact(total)} matching · <span class="ok">${fmtExact(okN)} OK</span> · <span class="err">${fmtExact(errN)} ERR</span>${loading ? ' · updating…' : ''}`}
               </span>
               <${Button} variant="primary" icon="download" onClick=${openExport}>Export</${Button}>
@@ -1269,9 +1292,16 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                   </select></label>
                 <label class="ui-small">Status class
                   <select class="ui-select" aria-label="Export status class" value=${exp.cls}
-                    onChange=${(e) => setExp((x) => ({ ...x, cls:e.currentTarget.value }))}>
+                    onChange=${(e) => setExp((x) => ({ ...x, cls:e.currentTarget.value,
+                      errors: e.currentTarget.value ? false : x.errors }))}>
                     <option value="">Any status</option><option value="2">2xx success</option>
+                    <option value="3">3xx redirects</option>
                     <option value="4">4xx client errors</option><option value="5">5xx server errors</option>
+                    ${exp.cls && !['2', '3', '4', '5'].includes(exp.cls)
+                      ? html`<option value=${exp.cls}>${exp.cls === '9'
+                          ? 'No status matches the page filters'
+                          : exp.cls.split(',').map((c) => c + 'xx').join(' + ') + ' (page filter)'}</option>`
+                      : null}
                   </select></label>
                 <label class="ui-small">Provider
                   <input class="ui-input" aria-label="Export provider filter" value=${exp.provider}
@@ -1288,7 +1318,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               </div>
               <div style="display:flex;gap:var(--sp-4);flex-wrap:wrap">
                 <label class="lg-check"><input type="checkbox" checked=${exp.errors}
-                  onChange=${(e) => setExp((x) => ({ ...x, errors:e.currentTarget.checked }))} />
+                  onChange=${(e) => setExp((x) => ({ ...x, errors:e.currentTarget.checked,
+                    cls: e.currentTarget.checked ? '' : x.cls }))} />
                   <span class="lbl">Errors only</span></label>
                 <label class="lg-check"><input type="checkbox" checked=${exp.stream}
                   onChange=${(e) => setExp((x) => ({ ...x, stream:e.currentTarget.checked }))} />
@@ -1355,6 +1386,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     days: [], loading: true, error: null, seq: 0,
     range: 'all', fmt: 'compact', on: { requests: true, totalTokens: true },
     sort: { provider: ['requests', -1], model: ['requests', -1], key: ['requests', -1], error: ['count', -1] },
+    /* Rendered-row caps: sorting and share denominators always cover all
+       rows; only the DOM is windowed (thousands of provider+model pairs
+       at scale made every repaint build a multi-thousand-row table). */
+    caps: { provider: 50, model: 50, key: 50, error: 50 },
     tab: 'overview',
     wired: false, resizeT: null,
   };
@@ -1479,6 +1514,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     return `<span class="ua-last" title="${esc(stampOf(ms))} UTC">${esc(agoOf(ms))}<small>${esc(dayOf(ms))}</small></span>`;
   }
 
+  function capNote(table, shown, total) {
+    if (total <= shown) return '';
+    return `<div class="ua-pad ui-small ui-muted" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span>showing ${nInt(shown)} of ${nInt(total)} · sort and shares cover all ${nInt(total)}</span>
+      <button type="button" class="ui-btn" data-act="more" data-k="${table}">Show more</button></div>`;
+  }
   function tblWrap(html, label) {
     return uiH() ? uiH().tableWrap(html, { label }) : `<div class="ua-tbl-wrap">${html}</div>`;
   }
@@ -1504,7 +1545,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     }));
     const on = SERIES.filter((s) => U.on[s.key]);
     const leftMax = niceMax(Math.max(1, ...pts.map((p) => Math.max(
-      U.on.requests ? p.requests : 0, U.on.errs ? p.errs : 0))));
+      U.on.requests ? p.requests : 0))));
     const rightMax = niceMax(Math.max(1, ...pts.map((p) => (U.on.totalTokens ? p.totalTokens : 0))));
     const x = (i) => padL + (pts.length <= 1 ? iw / 2 : (i * iw) / (pts.length - 1));
     const yl = (v) => padT + ih - (N(v) / leftMax) * ih;
@@ -1527,7 +1568,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     }).join('');
 
     const lines = on.map((s) => `<path class="${s.cls}" d="${pathFor(s)}"></path>`).join('');
-    const dots = on.map((s) => pts.map((p, i) =>
+    /* Hover dots are 2 DOM nodes per day; past ~400 days they dominate
+       the chart DOM for a marker nobody can aim at. The line + readout
+       (crosshair) still cover every day. */
+    const dots = pts.length > 400 ? [] : on.map((s) => pts.map((p, i) =>
       `<circle class="dot" data-s="${s.key}" data-i="${i}" cx="${x(i).toFixed(1)}" cy="${yOf(s, p[s.key]).toFixed(1)}" r="3" fill="${s.sw === 'req' ? 'var(--color-primary)' : s.sw === 'tok' ? 'var(--color-text-muted)' : 'var(--ui-err)'}" visibility="hidden"></circle>`).join('')).join('');
 
     const xLabs = (() => {
@@ -1592,7 +1636,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       dots.forEach((d) => d.setAttribute('visibility', Number(d.dataset.i) === i ? 'visible' : 'hidden'));
       const day = U.days[i];
         const rows = SERIES.filter((s) => U.on[s.key]).map((s) => {
-        const v = s.key === 'errs' ? pd.errs : N(day[s.key]);
+        const v = N(day[s.key]);
         return `<div class="row"><i class="${s.sw}"></i><span>${esc(s.label)}</span><span class="v">${nCompact(v)}</span></div>`;
       }).join('');
       readout.innerHTML = `<b>${esc(day.date)}</b>${rows}`;
@@ -1663,9 +1707,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const rows = sortRows(providerRows(), 'provider');
     if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">dns</span><div>No provider has served a request in this window.</div></div>`;
     const total = Math.max(1, rows.reduce((s, r) => s + N(r.requests), 0));
+    const shown = rows.slice(0, U.caps.provider);
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by provider</caption>
       <thead><tr>${sortTh('provider', 'provider', 'Provider')}${sortTh('provider', 'requests', 'Requests', 1)}<th class="num">Share</th>${sortTh('provider', 'errors', 'Errors', 1)}${sortTh('provider', 'avgLatencyMs', 'Avg latency', 1)}${sortTh('provider', 'totalTokens', 'Tokens in / out', 1)}${sortTh('provider', 'lastUsedMs', 'Last used', 1)}<th>Circuit</th></tr></thead>
-      <tbody>${rows.map((r) => {
+      <tbody>${shown.map((r) => {
         const c = r.circuit, cool = c ? N(c.cooldown_ms) : 0;
         const chip = !c ? '<span class="ui-muted">—</span>'
           : cool > 0 ? (uiH() ? uiH().badge('cooling ' + Math.round(cool / 1000) + 's', 'warn', { dot: true }) : 'cooling')
@@ -1681,7 +1726,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           <td class="num">${lastUsedCell(r.lastUsedMs)}</td>
           <td>${chip}${c && N(c.in_flight) ? ` <span class="ui-muted ui-small">${N(c.in_flight)} in flight</span>` : ''}</td></tr>`;
       }).join('')}</tbody></table>`;
-    return tblWrap(html, 'Usage by provider, scrollable');
+    return tblWrap(html, 'Usage by provider, scrollable') + capNote('provider', shown.length, rows.length);
   }
 
   function modelTable() {
@@ -1698,9 +1743,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     })).sort((a, b) => (a.provider + ' ' + a.model).localeCompare(b.provider + ' ' + b.model)), 'model');
     if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">model_training</span><div>No model usage in this window.</div></div>`;
     const total = Math.max(1, rows.reduce((s, r) => s + N(r.totalTokens), 0));
+    const shown = rows.slice(0, U.caps.model);
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by model</caption>
       <thead><tr>${sortTh('model', 'model', 'Model')}${sortTh('model', 'provider', 'Provider')}${sortTh('model', 'requests', 'Requests', 1)}${sortTh('model', 'promptTokens', 'Input', 1)}${sortTh('model', 'completionTokens', 'Output', 1)}${sortTh('model', 'totalTokens', 'Total', 1)}<th class="num">Share</th>${sortTh('model', 'avgLatencyMs', 'Avg latency', 1)}${sortTh('model', 'lastUsedMs', 'Last used', 1)}</tr></thead>
-      <tbody>${rows.map((r) => {
+      <tbody>${shown.map((r) => {
         const share = (N(r.totalTokens) / total) * 100;
         return `<tr><td><b>${esc(r.model)}</b></td><td>${esc(r.provider || '—')}</td>
           <td class="num" title="${fmtTitle(r.requests)}">${fmtN(r.requests)}</td>
@@ -1711,7 +1757,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           <td class="num">${r.avgLatencyMs ? nMs(r.avgLatencyMs) : '—'}</td>
           <td class="num">${lastUsedCell(r.lastUsedMs)}</td></tr>`;
       }).join('')}</tbody></table>`;
-    return tblWrap(html, 'Usage by model, scrollable');
+    return tblWrap(html, 'Usage by model, scrollable') + capNote('model', shown.length, rows.length);
   }
 
   function keyTable() {
@@ -1720,13 +1766,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       cost: k.cost == null ? null : N(k.cost), lastUsed: k.lastUsed || '',
     })), 'key');
     if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">key</span><div>No API keys reported by the gateway.</div></div>`;
+    const shown = rows.slice(0, U.caps.key);
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by API key, lifetime totals</caption>
       <thead><tr>${sortTh('key', 'name', 'API key')}${sortTh('key', 'requests', 'Requests (lifetime)', 1)}${sortTh('key', 'cost', 'Cost (lifetime)', 1)}${sortTh('key', 'lastUsed', 'Last used')}</tr></thead>
-      <tbody>${rows.map((r) => `<tr><td><b>${esc(r.name)}</b></td>
+      <tbody>${shown.map((r) => `<tr><td><b>${esc(r.name)}</b></td>
         <td class="num" title="${fmtTitle(r.requests)}">${fmtN(r.requests)}</td>
         <td class="num">${r.cost > 0 ? '$' + r.cost.toFixed(2) : '—'}</td>
         <td>${r.lastUsed ? esc(String(r.lastUsed).slice(0, 10)) : '<span class="ui-muted">never</span>'}</td></tr>`).join('')}</tbody></table>`;
-    return tblWrap(html, 'Usage by API key, scrollable');
+    return tblWrap(html, 'Usage by API key, scrollable') + capNote('key', shown.length, rows.length);
   }
 
   /* errorBreakdown: [{ errorType: 'http_429' | 'unclassified', count }] over
@@ -1753,9 +1800,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       share: totalErrs ? (N(e.count) / totalErrs) * 100 : 0,
       ofReqs: totalReqs ? (N(e.count) / totalReqs) * 100 : null,
     })), 'error');
+    const shown = rows.slice(0, U.caps.error);
     const html = `<table class="ui-tbl"><caption class="ua-sr">Errors by type</caption>
       <thead><tr>${sortTh('error', 'errorType', 'Error type')}${sortTh('error', 'count', 'Count', 1)}${sortTh('error', 'share', 'Share of errors', 1)}<th class="num">Of requests</th></tr></thead>
-      <tbody>${rows.map((r) => `<tr>
+      <tbody>${shown.map((r) => `<tr>
         <td><b>${esc(labelOf(r.errorType))}</b></td>
         <td class="num" title="${fmtTitle(r.count)}"><span class="ua-err-num">${fmtN(r.count)}</span></td>
         <td class="num">${uiH() ? uiH().shareBar({ label: labelOf(r.errorType) + ' share of errors', pct: r.share, inline: true }) : ''}<span class="ui-small ui-muted">${r.share.toFixed(1)}%</span></td>
@@ -1763,7 +1811,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       </tr>`).join('')}</tbody></table>`;
     return cardHtml('Errors by type',
       `${fmtN(totalErrs)} errors · ${windowLabel()}`, 
-      tblWrap(html, 'Errors by type, scrollable'));
+      tblWrap(html, 'Errors by type, scrollable') + capNote('error', shown.length, rows.length));
   }
 
   function heatLevel(v, max) {
@@ -1998,9 +2046,23 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       ])}
     </div></div>`;
 
-    const srTable = `<table class="ua-sr"><caption>Daily throughput data</caption>
-      <thead><tr><th>Date</th><th>Requests</th><th>Tokens</th></tr></thead>
-      <tbody>${U.days.map((d) => `<tr><td>${esc(d.date)}</td><td>${nInt(d.requests)}</td><td>${nInt(d.totalTokens)}</td></tr>`).join('')}</tbody></table>`;
+    /* Screen-reader data table: daily rows up to a quarter, monthly sums
+       past that — all-retained ranges otherwise render 1,000+ hidden rows
+       on every repaint. */
+    const srMonthly = U.days.length > 92;
+    const srRows = srMonthly
+      ? [...U.days.reduce((m, d) => {
+          const k = String(d.date).slice(0, 7);
+          const cur = m.get(k) || { date: k, requests: 0, totalTokens: 0 };
+          cur.requests += N(d.requests); cur.totalTokens += N(d.totalTokens);
+          m.set(k, cur); return m;
+        }, new Map()).values()]
+      : U.days;
+    const srTable = `<table class="ua-sr"><caption>${srMonthly
+        ? 'Monthly throughput data, aggregated from ' + U.days.length + ' days'
+        : 'Daily throughput data'}</caption>
+      <thead><tr><th>${srMonthly ? 'Month' : 'Date'}</th><th>Requests</th><th>Tokens</th></tr></thead>
+      <tbody>${srRows.map((d) => `<tr><td>${esc(d.date)}</td><td>${nInt(d.requests)}</td><td>${nInt(d.totalTokens)}</td></tr>`).join('')}</tbody></table>`;
 
     host.innerHTML = `
       <div class="ua-kpis">
@@ -2020,7 +2082,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       <div class="ua-two">${heatmapCard()}${shareCard()}</div>
       <div id="ua-chart-card">${chartCard()}${srTable}</div>
       ${errorCard()}
-      ${cardHtml('By provider', winLabel, providerTable())}
+      ${cardHtml('By provider', winLabel + (U.provsError
+        ? ' · provider error/circuit stats unavailable' : ''), providerTable())}
       ${cardHtml('By model', winLabel, modelTable())}
       ${cardHtml('By API key', 'Lifetime totals', keyTable())}
       <div class="ui-card"><div class="ui-card-foot ua-foot">
@@ -2045,9 +2108,16 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         api('/v1/stats').catch(() => null),
       ]);
       if (seq !== U.seq) return;
+      /* Compute failure arrives as HTTP 200 {"error": ...} (and a bare {}
+         on serialise failure): that is unavailable, not an empty gateway. */
+      if (!A || typeof A !== 'object' || A.error ||
+          !(Array.isArray(A.dailyTrend) || (A.summary && typeof A.summary === 'object'))) {
+        throw new Error((A && A.error) || 'analytics unavailable');
+      }
       U.data = A;
-      U.provs = P;
-      U.stats = S;
+      U.provsError = P && P.error ? String(P.error) : null;
+      U.provs = U.provsError ? null : P;
+      U.stats = S && !S.error ? S : null;
       U.error = null;
     } catch (e) {
       if (seq !== U.seq) return;
@@ -2084,6 +2154,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       const next = t.dataset.range === 'all' ? 'all' : N(t.dataset.range);
       if (next === U.range && U.data) return;
       U.range = next;
+      U.caps = { provider: 50, model: 50, key: 50, error: 50 };
       document.querySelectorAll('#ua-page [data-range]').forEach((b) => {
         b.setAttribute('aria-pressed', String(b.dataset.range === String(U.range)));
       });
@@ -2093,6 +2164,11 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       return;
     }
     switch (t.dataset.act) {
+      case 'more': {
+        const k = t.dataset.k;
+        if (U.caps[k] != null) { U.caps[k] += 100; paintUsage(); }
+        break;
+      }
       case 'series': {
         const k = t.dataset.k;
         const shown = SERIES.filter((s) => U.on[s.key]).length;
