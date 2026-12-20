@@ -65,12 +65,12 @@ pub fn preview_sample() -> String {
     tool.push_str("test result: ok. 240 passed; 0 failed; finished in 12.40s");
     format!(
         "[system] You are a careful coding assistant. Always explain your reasoning briefly, cite file paths, and never invent APIs that do not exist in the codebase.\n\n\
-         [user] The dashboard feels slow and the providers page only covers half my screen. Can you look into it please? It would be really great if you could also check the compression settings while you are there, because I honestly do not understand half of the options and I would like to know what each one actually does before I change anything.\n\n\
-         [assistant reasoning] The user is asking about two separate things. First, the providers page width: probably a max-width container somewhere in the CSS. Second, compression settings clarity. I should check the content max token, then look at how presets map to engines, then decide what to change. Let me start by running the test suite to get a baseline before touching anything.\n\n\
+         [user] The report page takes a long time to load and the table only covers half of the window. Can you look into it please? It would be really great if you could also check the export options while you are there, because I honestly do not understand half of the choices and I would like to know what each one actually does before I change anything.\n\n\
+         [assistant reasoning] The user is asking about two separate things. First, the report page width: probably a max-width container somewhere in the CSS. Second, the export options. I should check the layout cap, then look at how the options map to formats, then decide what to change. Let me start by running the test suite to get a baseline before touching anything.\n\n\
          [tool result] {tool}\n\n\
-         [assistant] Baseline is green: all 240 tests pass. Now checking the stylesheet cap that limits the providers grid.\n\n\
-         [user] Great, and what does the compression preset actually choose for tool descriptions?\n\n\
-         [assistant] The balanced preset shortens tool descriptions but keeps every tool listed; extreme prunes descriptions of tools that have not been used yet.\n\n\
+         [assistant] Baseline is green: all 240 tests pass. Now checking the stylesheet cap that limits the report table.\n\n\
+         [user] Great, and what does the export option actually choose for the file format?\n\n\
+         [assistant] The summary option keeps every column but shortens long text fields; the full option includes the complete notes for each row.\n\n\
          [user] Thanks. Now fix both and show me a before/after example.\n\n\
          [assistant] Will do — raising the content cap first, then wiring the preview to the full stack.\n\n\
          [user] Perfect, go ahead."
@@ -887,6 +887,9 @@ mod tests {
         // Regression: the old dashboard sample's ~9-line tool result
         // was under RTK's 120-line cap, so preview showed 0%.
         let sample = preview_sample();
+        for personal in ["dashboard feels slow", "providers page", "compression settings"] {
+            assert!(!sample.contains(personal), "fixture must stay generic: {personal}");
+        }
         let messages = sample_to_messages(&sample);
         let tool = messages
             .iter()

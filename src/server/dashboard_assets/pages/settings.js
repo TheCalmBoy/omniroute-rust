@@ -745,11 +745,9 @@
         api('/v1/quotas'),
         api('/v1/resilience/cooldowns').catch(() => null),
         api('/v1/resilience/model-cooldowns').catch(() => null),
-        api('/v1/model-capability-overrides').catch(() => null),
-      ]).then(([quotas, cd, mcd, ovr]) => ({ quotas: obj(quotas),
-        cooldowns: arr(obj(cd).cooldowns).map(obj), modelCooldowns: arr(obj(mcd).modelCooldowns).map(obj),
-        overrides: arr(obj(ovr).overrides).map(obj) })));
-      const d = load.data || { quotas: {}, cooldowns: [], modelCooldowns: [], overrides: [] };
+      ]).then(([quotas, cd, mcd]) => ({ quotas: obj(quotas),
+        cooldowns: arr(obj(cd).cooldowns).map(obj), modelCooldowns: arr(obj(mcd).modelCooldowns).map(obj) })));
+      const d = load.data || { quotas: {}, cooldowns: [], modelCooldowns: [] };
       const post = (path, body, method) => api(path, { method: method || 'POST',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
       const reset = async (scope, label, btn) => {
@@ -837,25 +835,7 @@
                       onClick=${(e) => reset({ provider: r.provider, model: r.model }, r.model, e.currentTarget)}>Reset<//>`} />
             <//>
           </div>
-          <${Card} title="Model capability overrides"
-            sub="Read-only here — edit them in Providers, on the model's details. Blank provider means every provider.">
-            <${DataTable} caption="Capability overrides" wrapLabel="Capability overrides, scrollable"
-              cols=${[{ key: 'model', label: 'Model' }, { key: 'caps', label: 'Override' }]}
-              rows=${d.overrides} rowKey=${(r) => (r.provider || '*') + '/' + r.model}
-              empty=${html`<${Empty} icon="tune" text="No overrides." />`}
-              render=${(r, c) => c.key === 'model' ? ((r.provider && r.provider !== '*') ? r.provider + '/' : '') + r.model
-                : c.key === 'caps' ? (() => { const ctx = r.contextWindow ?? r.context_window;
-                    const out = r.maxOutputTokens ?? r.max_output_tokens;
-                    const vis = r.supportsVision ?? r.supports_vision;
-                    const pdf = r.supportsPdf ?? r.supports_pdf;
-                    const rsn = r.supportsReasoning ?? r.supports_reasoning;
-                    return [ctx ? fmtExact(ctx) + ' ctx' : null,
-                      out ? fmtExact(out) + ' out' : null,
-                      vis != null ? 'vision ' + (vis ? 'yes' : 'no') : null,
-                      pdf != null ? 'pdf ' + (pdf ? 'yes' : 'no') : null,
-                      rsn != null ? 'reasoning ' + (rsn ? 'yes' : 'no') : null,
-                    ].filter(Boolean).join(' · ') || '—'; })() : ''} />
-          <//>`}
+`}
       <//>`;
     }
 
