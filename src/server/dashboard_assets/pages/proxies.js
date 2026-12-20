@@ -31,29 +31,65 @@
 
   // ── page stylesheet (scoped .px-*; providers.js keeps its own pv-*) ───────
   const CSS = `
-#px-page { padding: 0 0 var(--sp-6); max-width: none; }
-#px-toolbar { position: relative; overflow: visible; border-bottom: 0; flex-wrap: nowrap; }
-.px-search { flex: 1 1 220px; max-width: 340px; min-width: 0; }
-.px-name { display: block; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.px-url { max-width: 270px; }
-.px-url .ui-mono { display: block; max-width: 270px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--color-text-muted); }
-.px-table-wrap { overflow-x: auto; }
-.px-col-kind { width: 132px; white-space: nowrap; }
-.px-col-state { width: 176px; }
-.px-col-used { width: 132px; }
-.px-col-used > span { display: block; max-width: 132px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.px-col-acts { width: 128px; }
-.px-acts { display: flex; justify-content: flex-end; gap: 2px; opacity: .5; }
-.ui-tbl tbody tr:hover .px-acts, .ui-tbl tbody tr:focus-within .px-acts { opacity: 1; }
-.px-probe-err { display: block; max-width: 176px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.px-state { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; }
+#px-page { padding: 0 0 var(--sp-6); max-width: none; display: grid; gap: var(--sp-3); }
+#px-page > * { min-width: 0; }
+#px-filter { overflow-x: auto; max-width: 100%; }
+#px-filter button { padding: 0 9px; white-space: nowrap; }
+#px-toolbar { position: relative; overflow: visible; border-bottom: 0; flex-wrap: wrap; }
+.px-search { flex: 1 1 170px; max-width: 230px; min-width: 0; }
+.px-topbar { display: flex; gap: var(--sp-3); }
+.px-panel { flex: 1; min-width: 0; display: flex; align-items: center; gap: var(--sp-3); padding: 10px 14px; }
+.px-panel-main { flex: 1; min-width: 0; }
+.px-panel-t { font-weight: 700; font-size: var(--fs-3); white-space: nowrap; }
+.px-panel-d { color: var(--color-text-muted); font-size: var(--fs-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.px-summary { display: flex; padding: 9px 6px; }
+.px-sumcell { flex: 1; min-width: 0; padding: 0 12px; border-right: 1px solid var(--table-cell-border); }
+.px-sumcell:last-child { border-right: 0; }
+.px-sl { font-size: 10px; letter-spacing: .05em; text-transform: uppercase; color: var(--color-text-muted); white-space: nowrap; }
+.px-sv { font-size: 17px; font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.px-sv small { font-size: 11px; color: var(--color-text-muted); font-weight: 500; }
+.px-sv.ok { color: var(--ui-ok); } .px-sv.err { color: var(--ui-err); } .px-sv.accent { color: var(--color-primary); }
+.px-batch { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 12px; border-color: color-mix(in srgb, var(--color-primary) 45%, transparent); }
+.px-batch-n { font-weight: 750; color: var(--color-primary); font-size: var(--fs-2); white-space: nowrap; }
+.px-head, .px-row { display: grid; grid-template-columns: 30px minmax(200px,1.5fr) minmax(180px,1.3fr) 140px 220px 92px 152px; gap: 12px; align-items: center; padding: 0 14px; }
+.px-head { min-height: 34px; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--color-text-muted); border-bottom: 1px solid var(--table-cell-border); font-weight: 700; }
+.px-row { min-height: 56px; border-bottom: 1px solid var(--table-cell-border); padding-top: 7px; padding-bottom: 7px; }
+.px-row:last-child { border-bottom: 0; }
+.px-row:hover { background: var(--table-row-hover); }
+.px-row.sel { background: var(--color-bg-alt); box-shadow: inset 2px 0 var(--color-primary); }
+.px-row.disabled { opacity: .55; filter: grayscale(.7); }
+.px-row > * { min-width: 0; }
+.px-nm { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.px-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--color-text-muted); }
+.px-dot.ok { background: var(--ui-ok); } .px-dot.err { background: var(--ui-err); } .px-dot.warn { background: var(--ui-warn); }
+.px-name { font-weight: 650; font-size: var(--fs-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.px-kind-relay { color: var(--color-primary); background: var(--ci-color-accent-surface-subtle); border-color: transparent; }
+.px-addr { font-family: ui-monospace, monospace; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.px-addr small, .px-used small { display: block; font-family: inherit; color: var(--color-text-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.px-used { font-size: var(--fs-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.px-ping { display: flex; align-items: center; gap: 9px; white-space: nowrap; min-width: 0; }
+.px-hit-dots { display: inline-flex; gap: 3px; flex: none; }
+.px-hit-dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(127,127,127,.35); }
+.px-hit-dot.ok { background: var(--ui-ok); }
+.px-hit-dot.err { background: var(--ui-err); }
+.px-hit-dot.warn { background: var(--ui-warn); }
+.px-hit-dot.live { background: var(--color-primary); }
+.px-pnum { font-variant-numeric: tabular-nums; min-width: 0; }
+.px-pnum b { font-size: 14px; }
+.px-pnum small { display: block; color: var(--color-text-muted); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.px-pfail { color: var(--ui-err); font-weight: 650; font-size: var(--fs-2); min-width: 0; }
+.px-pfail small { display: block; color: var(--color-text-muted); font-weight: 400; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.px-pwarn { color: var(--ui-warn); font-weight: 650; font-size: var(--fs-2); min-width: 0; }
+.px-pwarn small { display: block; color: var(--color-text-muted); font-weight: 400; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.px-when { color: var(--color-text-muted); font-size: var(--fs-2); white-space: nowrap; }
+.px-acts { display: flex; justify-content: flex-end; align-items: center; gap: 2px; }
+.px-acts .ui-switch input { width: 34px; height: 19px; flex: none; }
 .px-empty-actions { display: flex; gap: var(--sp-2); justify-content: center; margin-top: var(--sp-1); }
 .px-assign-empty { padding: var(--sp-3) var(--sp-4); }
 .px-assign-note { padding: var(--sp-2) var(--sp-4) var(--sp-3); }
 .px-check { display: flex; align-items: center; gap: 6px; font-size: var(--fs-3); color: var(--color-text-main); }
 .px-check input[type="checkbox"] { accent-color: var(--color-primary); }
 .px-switch-row { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-3); color: var(--color-text-main); }
-.px-switch-row .ui-help { margin-left: auto; }
 .px-banner { display: flex; gap: var(--sp-2); align-items: flex-start; padding: var(--sp-3) var(--sp-4); }
 .px-banner .material-symbols-outlined { color: var(--ui-err); flex: none; }
 .px-banner-detail { overflow-wrap: anywhere; }
@@ -63,30 +99,31 @@
 .px-up-limits { margin: 0; padding-left: 18px; display: grid; gap: 2px; }
 .px-up-current { overflow-wrap: anywhere; }
 .px-del-list { margin: var(--sp-2) 0 0; padding-left: 18px; display: grid; gap: 2px; overflow-wrap: anywhere; }
-.px-test-progress { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-3); }
+.px-test-progress { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4); }
 .px-test-head { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
 .px-test-head b { font-size: var(--fs-3); }
-.px-test-bar { height: 8px; border-radius: 999px; background: var(--color-bg-muted, rgba(127,127,127,.25)); overflow: hidden; }
+.px-test-bar { height: 8px; border-radius: 999px; background: rgba(127,127,127,.25); overflow: hidden; }
 .px-test-bar > span { display: block; height: 100%; background: var(--color-primary); transition: width .2s ease; }
-.px-hit-dots { display: inline-flex; gap: 3px; vertical-align: middle; }
-.px-hit-dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(127,127,127,.35); }
-.px-hit-dot.ok { background: var(--ui-ok, #2e9e5b); }
-.px-hit-dot.err { background: var(--ui-err, #d64545); }
-.px-hit-dot.warn { background: var(--ui-warn, #c98a1b); }
-.px-hit-dot.live { background: var(--color-primary); }
-
-@media (max-width: 860px) {
-  #px-toolbar { flex-wrap: wrap; }
+@media (max-width: 1180px) {
+  .px-head, .px-row { grid-template-columns: 30px minmax(180px,1.4fr) minmax(160px,1.2fr) 210px 152px; }
+  .px-used, .px-when, .px-head-used, .px-head-when { display: none; }
+}
+@media (max-width: 760px) {
+  .px-topbar { flex-direction: column; }
+  .px-panel-d { white-space: normal; }
+  .px-summary { flex-wrap: wrap; }
+  .px-sumcell { flex: 1 1 30%; }
+  .px-head { display: none; }
+  .px-row { grid-template-columns: 24px 1fr auto; grid-template-areas: "cb nm acts" "cb addr addr" "cb ping ping"; row-gap: 4px; }
+  .px-cb { grid-area: cb; align-self: start; padding-top: 2px; } .px-nm { grid-area: nm; flex-wrap: wrap; } .px-addr { grid-area: addr; }
+  .px-ping { grid-area: ping; } .px-acts { grid-area: acts; }
   .px-search { flex: 1 1 100%; max-width: none; }
-  .px-hide-sm { display: none !important; }
-  .px-col-acts { width: auto; }
-  .px-name { max-width: 42vw; }
-  .px-url, .px-url .ui-mono { max-width: 46vw; }
 }
 @media (max-width: 560px) {
   .ui-phead-actions .ui-btn span:not(.material-symbols-outlined) { display: none; }
 }
 `;
+
 
   function injectCss() {
     if (typeof window.uiStyle === 'function') {
@@ -128,7 +165,10 @@
     upDraft: null, // unsaved {enabled, proxy_id}; survives list repaints
     upSaving: false,
     q: '',
-    kind: '', // '' = All
+    filter: '', // '' | alive | failed | relays | http | socks5 | unused | disabled
+    selected: new Set(),
+    chainOpen: false,
+    batchBusy: false,
     testing: new Set(),
     masterSaving: false,
     testRun: null, // {total, done, currentId, currentName, hit, hitsPerProxy, cancelled, finished}
@@ -140,6 +180,7 @@
   const TEST_CONCURRENCY = 6; // bounded: 300 dead proxies must not take 15 min sequential, nor stampede
 
   const say = (m, ok) => { try { toast(m, ok !== false); } catch (e) { /* headless */ } };
+  const sayUndo = (m, fn) => { try { toast(m, true, 'Undo', fn); } catch (e) { say(m); } };
   const write = (path, opts) => (typeof apiDetailed === 'function' ? apiDetailed(path, opts) : api(path, opts));
   const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 
@@ -276,10 +317,39 @@
     return 'other';
   }
 
+  // Effective verdict: a finished test run this session beats the stored
+  // probe; gates/chain states are neither alive nor failed.
+  function effectiveState(p) {
+    const r = state.testResults.get(p.id);
+    if (r && r.done && r.hits.length) {
+      const c = resultClass(r);
+      return c === 'ok' ? 'ok' : c === 'failed' ? 'failed' : 'other';
+    }
+    return rowProbe(p).st;
+  }
+  const isAlive = (p) => !!p.enabled && effectiveState(p) === 'ok';
+  const isFailed = (p) => !!p.enabled && effectiveState(p) === 'failed';
+  const failedProxies = () => state.proxies.filter(isFailed);
+  function isUnused(p) {
+    return !usedBy(p.id).length && !pinsBy(p.id).length
+      && !(state.upstream && state.upstream.proxy_id === p.id);
+  }
+  function matchesFilter(p) {
+    switch (state.filter) {
+      case 'alive': return isAlive(p);
+      case 'failed': return isFailed(p);
+      case 'relays': return p.kind === 'cf_relay';
+      case 'http': return p.kind === 'http';
+      case 'socks5': return p.kind === 'socks5';
+      case 'unused': return isUnused(p);
+      case 'disabled': return !p.enabled;
+      default: return true;
+    }
+  }
   function visibleProxies() {
     const q = state.q.trim().toLowerCase();
     return state.proxies.filter((p) => {
-      if (state.kind && p.kind !== state.kind) return false;
+      if (!matchesFilter(p)) return false;
       if (!q) return true;
       return [p.name, p.id, p.url, p.kind, KIND_LABEL[p.kind]].concat(usedBy(p.id), pinsBy(p.id)).some((x) => x && String(x).toLowerCase().indexOf(q) >= 0);
     });
@@ -311,20 +381,12 @@
 
   function skeleton() {
     let rows = '';
-    for (let i = 0; i < 3; i += 1) {
-      rows += `<tr><td><span class="ui-skel" style="width:${120 + i * 40}px"></span></td>
-        <td><span class="ui-skel" style="width:56px"></span></td>
-        <td><span class="ui-skel" style="width:180px"></span></td>
-        <td><span class="ui-skel" style="width:96px"></span></td>
-        <td><span class="ui-skel" style="width:110px"></span></td>
-        <td><span class="ui-skel" style="width:80px"></span></td></tr>`;
+    for (let i = 0; i < 5; i += 1) {
+      rows += `<div class="px-row"><span></span><span class="ui-skel" style="width:${140 + i * 30}px"></span>
+        <span class="ui-skel" style="width:170px"></span><span class="ui-skel px-used" style="width:80px"></span>
+        <span class="ui-skel" style="width:150px"></span><span class="ui-skel px-when" style="width:60px"></span><span></span></div>`;
     }
-    return `<section class="ui-card"><div class="px-table-wrap" tabindex="0" aria-label="Proxies loading">
-      <table class="ui-tbl">
-        <thead><tr><th scope="col">Name</th><th scope="col">Kind</th><th scope="col">URL</th><th scope="col">Used by</th><th scope="col">State</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
-        <tbody>${rows}</tbody>
-      </table></div>
-    </section>`;
+    return `<section class="ui-card" aria-label="Proxies loading">${rows}</section>`;
   }
 
   function errorState() {
@@ -353,104 +415,72 @@
     </div></div>`;
   }
 
-  function testResultCell(p) {
+  // Ping column: dots + avg/range when this session tested it (the part
+  // worth keeping), otherwise the stored probe in one quiet line. Scope /
+  // target / exit live in the title, not as a truncated text wall.
+  function pingCell(p) {
     const r = state.testResults.get(p.id);
-    if (!r || !r.hits.length) return null;
-    const okHits = r.hits.filter((h) => h.ok);
-    const lat = okHits.map((h) => num(h.latency_ms)).filter((n) => n > 0);
-    const avg = lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : 0;
-    const running = !!(state.testRun && !state.testRun.finished && state.testing.has(p.id));
-    const lastBad = [...r.hits].reverse().find((h) => !h.ok);
-    // A run where every hit landed in the same non-ok state is named by
-    // that state ("Not probed — proxies off", "Chain proxy failed"), not
-    // flattened into "0/5 ok". Gates stop after one hit, so they get one
-    // neutral dot, not four fake pendings.
-    const uniformBad = !running && !okHits.length
-      && r.hits.every((h) => h.state === r.hits[0].state) ? r.hits[0].state : '';
-    const gated = r.hits.some((h) => isGateState(h.state));
-    // Fail-fast: a dead verdict stops the run for this proxy, so the
-    // skipped hits get no pending dots pretending they are still coming.
-    const stoppedEarly = !running && r.done && r.hits.length < TEST_HITS_PER_PROXY;
-    const dotCount = (gated || stoppedEarly) ? r.hits.length : TEST_HITS_PER_PROXY;
-    const dots = Array.from({ length: dotCount }, (_, i) => {
-      const h = r.hits[i];
-      const cls = h ? (h.ok ? 'ok' : isGateState(h.state) ? '' : isChainState(h.state) ? 'warn' : 'err')
-        : (running && i === r.hits.length ? 'live' : '');
-      const why = h ? [probeLabel(h.state), h.state === 'failed' ? h.error : '', h.detail,
-        num(h.latency_ms) ? num(h.latency_ms) + 'ms' : ''].filter(Boolean).join(' · ') : '';
-      const title = h ? 'hit ' + (i + 1) + ': ' + why : 'hit ' + (i + 1) + ': pending';
-      return `<span class="px-hit-dot ${cls}" title="${esc(title)}"></span>`;
-    }).join('');
-    const label = running
-      ? 'Testing ' + Math.min(r.hits.length + 1, TEST_HITS_PER_PROXY) + '/' + TEST_HITS_PER_PROXY
-      : uniformBad ? probeLabel(uniformBad)
-      : okHits.length + '/' + TEST_HITS_PER_PROXY + ' ok';
-    const cls = running ? 'warn'
-      : uniformBad ? probeCls(uniformBad)
-      : okHits.length === TEST_HITS_PER_PROXY ? 'ok'
-      : okHits.length ? 'warn'
-      : r.hits.some((h) => h.state === 'failed') ? 'err' : 'warn';
-    const detail = [
-      avg ? 'avg ' + avg + 'ms' : '',
-      lat.length > 1 ? Math.min(...lat) + '–' + Math.max(...lat) + 'ms' : '',
-      uniformBad && r.hits.length > 1 ? r.hits.length + ' hits, none ok' : '',
-      uniformBad && stoppedEarly && !gated ? 'remaining hits skipped' : '',
-      !running && lastBad && !uniformBad ? probeLabel(lastBad.state) : '',
-      // error is only set on a record failure; detail explains the rest.
-      !running && lastBad ? (lastBad.state === 'failed' ? (lastBad.error || lastBad.detail) : lastBad.detail) : '',
-    ].filter(Boolean).join(' · ');
-    // Scope / target / exit from the latest hit that carries them. A
-    // not-probed gate dialled nothing, so no target/exit is claimed.
-    const ctx = [...r.hits].reverse().find((h) => h.scope && h.scope !== 'not_probed');
-    const scopeLine = ctx ? [
-      scopeLabel(ctx.scope, ctx.chainId),
-      ctx.target ? 'target ' + ctx.target : '',
-      ctx.exit ? 'exit ' + ctx.exit : '',
-      ctx.chainExit && ctx.chainExit !== ctx.exit ? 'chain exit ' + ctx.chainExit : '',
-    ].filter(Boolean).join(' · ') : '';
-    return `<div class="px-state">${chip(label, cls, !!cls)}<span class="px-hit-dots" aria-label="${esc(label)}">${dots}</span>${detail ? `<span class="ui-small ui-muted px-probe-err" title="${esc(detail)}">${esc(detail)}</span>` : ''}${scopeLine ? `<span class="ui-small ui-muted px-probe-err" title="${esc(scopeLine)}">${esc(scopeLine)}</span>` : ''}</div>`;
-  }
-
-  function stateCell(p) {
-    const live = testResultCell(p);
-    if (live) return live;
-    if (state.testing.has(p.id)) {
-      return `<div class="px-state">${chip('Testing 1/' + TEST_HITS_PER_PROXY, 'warn', true)}</div>`;
-    }
-    const st = probeState(p);
     const rp = rowProbe(p);
-    if (rp.st === 'never_probed' && !rp.at) {
-      // Enabled: the chip already says it. Disabled: chip says Disabled,
-      // so the never-probed fact still gets its own line.
-      return `<div class="px-state">${chip(st.label, st.cls, !!st.cls)}${p.enabled ? '' : '<span class="ui-small ui-muted">never probed</span>'}</div>`;
+    if (r && r.hits.length) {
+      const okHits = r.hits.filter((h) => h.ok);
+      const lat = okHits.map((h) => num(h.latency_ms)).filter((n) => n > 0);
+      const avg = lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : 0;
+      const running = !!(state.testRun && !state.testRun.finished && state.testing.has(p.id));
+      const lastBad = [...r.hits].reverse().find((h) => !h.ok);
+      const uniformBad = !running && !okHits.length
+        && r.hits.every((h) => h.state === r.hits[0].state) ? r.hits[0].state : '';
+      const gated = r.hits.some((h) => isGateState(h.state));
+      const stoppedEarly = !running && r.done && r.hits.length < TEST_HITS_PER_PROXY;
+      const dotCount = (gated || stoppedEarly) ? r.hits.length : TEST_HITS_PER_PROXY;
+      const dots = Array.from({ length: dotCount }, (_, i) => {
+        const h = r.hits[i];
+        const cls = h ? (h.ok ? (num(h.latency_ms) > 1000 ? 'warn' : 'ok')
+          : isGateState(h.state) ? '' : isChainState(h.state) ? 'warn' : 'err')
+          : (running && i === r.hits.length ? 'live' : '');
+        const why = h ? [probeLabel(h.state), h.state === 'failed' ? h.error : '', h.detail,
+          num(h.latency_ms) ? num(h.latency_ms) + 'ms' : ''].filter(Boolean).join(' · ') : '';
+        return `<span class="px-hit-dot ${cls}" title="${esc(h ? 'hit ' + (i + 1) + ': ' + why : 'hit ' + (i + 1) + ': pending')}"></span>`;
+      }).join('');
+      const ctx = [...r.hits].reverse().find((h) => h.scope && h.scope !== 'not_probed');
+      const title = ctx ? [scopeLabel(ctx.scope, ctx.chainId),
+        ctx.target ? 'target ' + ctx.target : '', ctx.exit ? 'exit ' + ctx.exit : '',
+        ctx.chainExit && ctx.chainExit !== ctx.exit ? 'chain exit ' + ctx.chainExit : '']
+        .filter(Boolean).join(' · ') : '';
+      let main;
+      if (running) {
+        main = `<span class="px-pwarn">Testing ${Math.min(r.hits.length + 1, TEST_HITS_PER_PROXY)}/${TEST_HITS_PER_PROXY}<small>${avg ? 'avg ' + avg + 'ms so far' : 'probing…'}</small></span>`;
+      } else if (okHits.length) {
+        main = `<span class="px-pnum"><b>${avg} ms</b> avg<small>${lat.length > 1 ? Math.min(...lat) + '–' + Math.max(...lat) + ' ms · ' : ''}${okHits.length}/${TEST_HITS_PER_PROXY} ok${lastBad ? ' · ' + esc(probeLabel(lastBad.state)) : ''}</small></span>`;
+      } else if (uniformBad && isGateState(uniformBad)) {
+        main = `<span class="px-pnum"><b>—</b><small>${esc(probeLabel(uniformBad))}</small></span>`;
+      } else if (uniformBad && isChainState(uniformBad)) {
+        main = `<span class="px-pwarn">${esc(probeLabel(uniformBad))}<small>${esc((lastBad && (lastBad.detail || lastBad.error)) || 'not this proxy')}</small></span>`;
+      } else {
+        const why = (lastBad && (lastBad.error || lastBad.detail)) || 'no answer';
+        main = `<span class="px-pfail">Probe failed<small title="${esc(why)}">${esc(why)}${stoppedEarly ? ' · remaining hits skipped' : ''}</small></span>`;
+      }
+      return `<div class="px-ping" title="${esc(title)}"><span class="px-hit-dots">${dots}</span>${main}</div>`;
     }
-    const exit = exitText(p, 'last_probe_');
-    const target = targetText(p, 'last_probe_');
-    const detailText = p.last_probe_detail || (rp.st === 'failed' ? p.last_error : '') || '';
-    const chainId = p.last_probe_chain_proxy_id || '';
-    const line1 = [
-      rp.at ? relTime(rp.at) : '',
-      num(p.latency_ms) && (rp.st === 'ok' || rp.st === 'stale') ? num(p.latency_ms) + 'ms' : '',
-      exit ? 'exit ' + exit : target ? 'target ' + target : '',
-    ].filter(Boolean).join(' · ');
-    const line2 = [
-      rp.st !== 'ok' && rp.st !== 'stale' ? detailText : '',
-      chainId && chainId !== p.id ? 'via chain ' + chainName(chainId) : chainId ? 'global chain proxy' : '',
-      rp.st !== 'ok' && rp.st !== 'stale' && num(p.last_ok_ms) && num(p.last_ok_ms) !== rp.at
-        ? 'last ok ' + relTime(p.last_ok_ms) : '',
-      exit && target ? 'target ' + target : '',
-    ].filter(Boolean).join(' · ');
-    const title = [
-      rp.at ? 'Last probe: ' + absTime(rp.at) : '',
-      probeLabel(rp.st),
-      target ? 'target ' + (p.last_probe_target_url || target) : '',
-      exit ? 'exit ' + exit : '',
-      detailText,
-    ].filter(Boolean).join(' · ');
-    const lines = [line1, line2].filter(Boolean)
-      .map((l) => `<span class="ui-small ui-muted px-probe-err" title="${esc(title)}">${esc(l)}</span>`).join('');
-    return `<div class="px-state">${chip(st.label, st.cls, !!st.cls)}${lines}</div>`;
+    if (state.testing.has(p.id)) {
+      return `<div class="px-ping"><span class="px-pwarn">Testing 1/${TEST_HITS_PER_PROXY}<small>probing…</small></span></div>`;
+    }
+    const title = probeSummary(p);
+    if (!p.enabled) {
+      return `<div class="px-ping" title="${esc(title)}"><span class="px-pnum"><b>Disabled</b><small>${rp.at ? 'last probe ' + esc(relTime(rp.at)) + ' · ' + esc(probeLabel(rp.st)) : 'never probed'}</small></span></div>`;
+    }
+    if (rp.st === 'ok') {
+      return `<div class="px-ping" title="${esc(title)}"><span class="px-pnum"><b>${num(p.latency_ms) ? num(p.latency_ms) + ' ms' : 'OK'}</b><small>reachable at last probe</small></span></div>`;
+    }
+    if (rp.st === 'failed') {
+      const why = p.last_probe_detail || p.last_error || 'no answer';
+      return `<div class="px-ping" title="${esc(title)}"><span class="px-pfail">Probe failed<small>${esc(why)}</small></span></div>`;
+    }
+    if (rp.st === 'stale' || isChainState(rp.st)) {
+      return `<div class="px-ping" title="${esc(title)}"><span class="px-pwarn">${esc(probeLabel(rp.st))}<small>${num(p.latency_ms) && rp.st === 'stale' ? num(p.latency_ms) + 'ms when last ok' : esc(p.last_probe_detail || '')}</small></span></div>`;
+    }
+    return `<div class="px-ping" title="${esc(title)}"><span class="px-pnum"><b>—</b><small>${esc(probeLabel(rp.st))}</small></span></div>`;
   }
+  const stateCell = pingCell;
 
   function usedBy(proxyId) {
     return Object.keys(state.assignments || {}).filter((k) => state.assignments[k] === proxyId);
@@ -483,31 +513,56 @@
     if (p.has_username) creds.push('user');
     if (p.has_password) creds.push('password');
     if (p.has_relay_token) creds.push('relay token');
-    const credNote = creds.length
-      ? `<div class="ui-small ui-muted">${esc(creds.join(' · '))} set</div>`
-      : '';
+    const credNote = creds.length ? esc(creds.join(' · ')) + ' set' : 'no auth';
     const users = usedBy(p.id);
     const pins = pinsBy(p.id);
     const isUpstream = !!(state.upstream && state.upstream.proxy_id === p.id);
-    const usedParts = users.slice(0, 2)
-      .concat(pins.length ? [pins.length + ' pinned account' + (pins.length === 1 ? '' : 's')] : [])
-      .concat(isUpstream ? ['global chain'] : []);
-    const usedCell = usedParts.length
-      ? `<span title="${esc(users.concat(pins.map((id) => 'pinned: ' + id), isUpstream ? ['global upstream chain'] : []).join(', '))}">${esc(usedParts.join(', '))}${users.length > 2 ? ' +' + (users.length - 2) : ''}</span>`
-      : '<span class="ui-muted">—</span>';
-    return `<tr data-proxy="${esc(p.id)}">
-      <td><span class="px-name" title="${esc(p.id)}">${esc(p.name || p.id)}</span></td>
-      <td class="px-col-kind">${chip(KIND_LABEL[p.kind] || p.kind || '—')}</td>
-      <td class="px-url"><span class="ui-mono" title="${esc(p.url || '')}">${esc(p.url || '—')}</span>${credNote}</td>
-      <td class="px-col-used px-hide-sm">${usedCell}</td>
-      <td class="px-col-state">${stateCell(p)}</td>
-      <td class="px-col-acts"><div class="px-acts">
-        <button class="ui-iconbtn" data-act="test" data-id="${esc(p.id)}" title="Probe this proxy" aria-label="Probe ${esc(p.name || p.id)}" ${testing ? 'disabled' : ''}>${icon(testing ? 'hourglass_empty' : 'play_arrow')}</button>
-        <button class="ui-iconbtn" data-act="toggle" data-id="${esc(p.id)}" data-on="${p.enabled ? '1' : '0'}" title="${p.enabled ? 'Disable proxy' : 'Enable proxy'}" aria-label="${p.enabled ? 'Disable' : 'Enable'} ${esc(p.name || p.id)}" aria-pressed="${p.enabled ? 'true' : 'false'}">${icon(p.enabled ? 'toggle_on' : 'toggle_off')}</button>
+    const usedMain = users.length ? users.slice(0, 2).join(', ') + (users.length > 2 ? ' +' + (users.length - 2) : '')
+      : pins.length ? pins.length + ' account' + (pins.length === 1 ? '' : 's')
+      : isUpstream ? 'global chain' : '—';
+    const usedHow = [users.length ? 'provider assignment' : '',
+      pins.length ? pins.length + ' pinned account' + (pins.length === 1 ? '' : 's') : '',
+      isUpstream && users.length ? 'also global chain' : '',
+      !users.length && !pins.length && !isUpstream ? 'unused' : ''].filter(Boolean).join(' · ');
+    const eff = effectiveState(p);
+    const dotCls = !p.enabled ? '' : eff === 'ok' ? 'ok' : eff === 'failed' ? 'err'
+      : (eff === 'stale' || isChainState(eff)) ? 'warn' : '';
+    const kindCls = p.kind === 'cf_relay' ? 'px-kind-relay' : '';
+    const kindLabel = p.kind === 'cf_relay' ? 'CF relay' : (KIND_LABEL[p.kind] || p.kind || '—');
+    const sel = state.selected.has(p.id);
+    const rp = rowProbe(p);
+    const r = state.testResults.get(p.id);
+    const testedAt = (r && r.done && r.at) ? r.at : rp.at;
+    return `<div class="px-row${sel ? ' sel' : ''}${p.enabled ? '' : ' disabled'}" data-proxy="${esc(p.id)}">
+      <span class="px-cb"><input type="checkbox" data-select="${esc(p.id)}"${sel ? ' checked' : ''} aria-label="Select ${esc(p.name || p.id)}"></span>
+      <div class="px-nm"><span class="px-dot ${dotCls}" aria-hidden="true"></span><span class="px-name" title="${esc(p.id)}">${esc(p.name || p.id)}</span>${p.enabled ? chip(kindLabel, kindCls) : chip('disabled')}</div>
+      <div class="px-addr" title="${esc(p.url || '')}">${esc(p.url || '—')}<small>${credNote}</small></div>
+      <div class="px-used" title="${esc(users.concat(pins.map((id) => 'pinned: ' + id), isUpstream ? ['global upstream chain'] : []).join(', '))}">${esc(usedMain)}<small>${esc(usedHow)}</small></div>
+      ${pingCell(p)}
+      <div class="px-when" title="${esc(testedAt ? absTime(testedAt) : 'never')}">${esc(testedAt ? relTime(testedAt) : 'never')}</div>
+      <div class="px-acts">
+        <button class="ui-iconbtn" data-act="test" data-id="${esc(p.id)}" title="Probe this proxy" aria-label="Probe ${esc(p.name || p.id)}" ${testing || !p.enabled ? 'disabled' : ''}>${icon(testing ? 'hourglass_empty' : 'play_arrow')}</button>
         <button class="ui-iconbtn" data-act="edit" data-id="${esc(p.id)}" title="Edit proxy" aria-label="Edit ${esc(p.name || p.id)}">${icon('edit')}</button>
         <button class="ui-iconbtn" data-act="del" data-id="${esc(p.id)}" title="Delete proxy" aria-label="Delete ${esc(p.name || p.id)}">${icon('delete')}</button>
-      </div></td>
-    </tr>`;
+        <label class="ui-switch"><input type="checkbox" data-toggle="${esc(p.id)}"${p.enabled ? ' checked' : ''} aria-label="${p.enabled ? 'Disable' : 'Enable'} ${esc(p.name || p.id)}"></label>
+      </div>
+    </div>`;
+  }
+
+  function batchBar() {
+    const n = state.selected.size;
+    if (!n) return '';
+    const busy = state.batchBusy ? ' disabled' : '';
+    return `<section class="ui-card px-batch" aria-label="Batch actions">
+      <span class="px-batch-n">${n} selected</span>
+      <button class="ui-btn ghost sm" data-act="batch-test"${busy}>Test selected</button>
+      <button class="ui-btn ghost sm" data-act="batch-enable"${busy}>Enable selected</button>
+      <button class="ui-btn ghost sm" data-act="batch-disable"${busy}>Disable selected</button>
+      <button class="ui-btn danger sm" data-act="batch-delete"${busy}>Delete selected</button>
+      <span class="ui-spacer"></span>
+      <button class="ui-btn ghost sm" data-act="select-failed"${busy}>Select failed</button>
+      <button class="ui-btn ghost sm" data-act="select-clear"${busy}>Clear</button>
+    </section>`;
   }
 
   function poolCard(rows) {
@@ -515,24 +570,18 @@
     // was the scale jank. Exceptions stay reachable via search/filter;
     // Show more grows the window in bounded steps.
     const shown = rows.slice(0, state.poolShown);
-    const body = shown.map(rowHtml).join('');
-    return `<section class="ui-card"><div class="px-table-wrap" tabindex="0" aria-label="Proxy pool">
-      <table class="ui-tbl">
-        <thead><tr>
-          <th scope="col">Name</th>
-          <th scope="col" class="px-col-kind">Kind</th>
-          <th scope="col">URL</th>
-          <th scope="col" class="px-col-used px-hide-sm">Used by</th>
-          <th scope="col" class="px-col-state">State</th>
-          <th scope="col" class="px-col-acts"><span class="sr-only">Actions</span></th>
-        </tr></thead>
-        <tbody>${body}</tbody>
-      </table></div>
+    const shownSel = shown.filter((p) => state.selected.has(p.id)).length;
+    return `<section class="ui-card" aria-label="Proxy pool">
+      <div class="px-head"><span><input type="checkbox" id="px-select-all"${shown.length && shownSel === shown.length ? ' checked' : ''} aria-label="Select shown proxies"></span>
+        <span>Proxy</span><span>Address</span><span class="px-head-used">Used by</span>
+        <span>Ping · ${TEST_HITS_PER_PROXY} tries</span><span class="px-head-when">Tested</span>
+        <span style="text-align:right">Actions</span></div>
+      ${shown.map(rowHtml).join('')}
       <div class="ui-card-foot"><span>${shown.length < rows.length
-        ? 'Showing ' + shown.length + ' of ' + rows.length + ' matching proxies'
+        ? 'Showing ' + shown.length + ' of ' + rows.length + ' matching proxies · scroll loads the rest'
         : rows.length === state.proxies.length
         ? state.proxies.length + ' ' + (state.proxies.length === 1 ? 'proxy' : 'proxies')
-        : rows.length + ' of ' + state.proxies.length + ' proxies'}</span>
+        : rows.length + ' of ' + state.proxies.length + ' proxies'} · disabled proxies are greyed and skipped when distributing</span>
         ${shown.length < rows.length ? `<button class="ui-btn ghost sm" data-act="pool-more">Show more (${rows.length - shown.length} left)</button>` : ''}</div>
     </section>`;
   }
@@ -606,22 +655,75 @@
     </section>`;
   }
 
-  function masterCard() {
+  function masterPanel() {
     const provN = Object.keys(state.assignments || {}).length;
     const pinN = Object.keys(state.accountAssignments || {}).length;
     const chainOn = !!(state.upstream && state.upstream.enabled);
-    const scope = provN + ' provider assignment' + (provN === 1 ? '' : 's') + ', '
-      + pinN + ' pinned account' + (pinN === 1 ? '' : 's')
-      + ', global chain ' + (chainOn ? 'on' : 'off');
-    return `<section class="ui-card" aria-label="Proxies master switch"><div class="px-up-body">
-      <div class="px-up-row">
-        <label class="px-check" for="px-master-enabled"><input type="checkbox" id="px-master-enabled"${state.proxiesEnabled ? ' checked' : ''}${state.masterSaving ? ' disabled' : ''}><b>Proxies enabled (master switch)</b>${state.masterSaving ? ' · saving…' : ''}</label>
-        ${state.proxiesEnabled ? chip('on', 'ok', true) : chip('off — traffic direct', 'warn', true)}
-      </div>
-      <div class="ui-small ui-muted">${state.proxiesEnabled
-        ? 'Covers everything proxy-shaped: ' + esc(scope) + ', plus per-account proxy URLs. Turning it off sends all of that traffic direct.'
-        : 'Off: ' + esc(scope) + ' and per-account proxy URLs are all ignored — traffic goes direct. Stored assignments are kept.'}</div>
-    </div></section>`;
+    return `<section class="ui-card px-panel" aria-label="Proxies master switch">
+      <label class="ui-switch"><input type="checkbox" id="px-master-enabled"${state.proxiesEnabled ? ' checked' : ''}${state.masterSaving ? ' disabled' : ''} aria-label="Proxies enabled (master switch)"></label>
+      <div class="px-panel-main"><div class="px-panel-t">${state.proxiesEnabled ? 'Proxies on' : 'Proxies off'}${state.masterSaving ? ' · saving…' : ''}</div>
+      <div class="px-panel-d" title="Covers provider assignments, pinned accounts, the global chain and per-account proxy URLs. Off sends all of that traffic direct; stored assignments are kept.">${provN} provider assignment${provN === 1 ? '' : 's'} · ${pinN} pinned · chain ${chainOn ? 'on' : 'off'}</div></div>
+      <span class="ui-spacer"></span>
+      ${state.proxiesEnabled ? chip('on', 'ok', true) : chip('off — traffic direct', 'warn', true)}
+    </section>`;
+  }
+
+  function chainPanel() {
+    const up = state.upstream || { enabled: false, proxy_id: null, proxy: null };
+    const cur = up.proxy || null;
+    const missing = !!(up.proxy_id && !cur);
+    const desc = !state.proxiesEnabled ? 'Master switch off — traffic goes direct'
+      : missing ? 'Its proxy no longer exists — chain requests fail closed'
+      : up.enabled && cur && !cur.enabled ? esc(cur.name || cur.id) + ' is disabled — chain requests fail closed'
+      : up.enabled && cur ? 'Exit for requests with no proxy of their own · via ' + esc(cur.name || cur.id)
+      : cur ? 'Exit for requests with no proxy of their own · stored: ' + esc(cur.name || cur.id)
+      : 'Exit for requests with no proxy of their own · none selected';
+    return `<section class="ui-card px-panel" aria-label="Global upstream chain">
+      <div class="px-panel-main"><div class="px-panel-t">Global chain</div>
+      <div class="px-panel-d">${desc}</div></div>
+      <span class="ui-spacer"></span>
+      ${missing || (up.enabled && cur && !cur.enabled) ? chip('broken', 'err', true)
+        : up.enabled && state.proxiesEnabled ? chip('on', 'ok', true) : chip('off')}
+      <button class="ui-btn ghost sm" data-act="chain-toggle" aria-expanded="${chainEditorOpen() ? 'true' : 'false'}">${chainEditorOpen() ? 'Hide setup' : 'Set up'}</button>
+    </section>`;
+  }
+
+  // Editor opens on demand, but never hides an unsaved draft, a missing
+  // chain proxy, or a tunnel conflict behind the Set up button.
+  function chainEditorOpen() {
+    if (state.chainOpen || upstreamDirty()) return true;
+    const up = state.upstream || {};
+    if (up.proxy_id && !up.proxy) return true;
+    if (up.enabled && up.proxy && !up.proxy.enabled) return true;
+    if (up.enabled && up.proxy && up.proxy.kind !== 'cf_relay'
+      && (tunnelClashes().providers.length || tunnelClashes().pins.length)) return true;
+    return false;
+  }
+
+  function summaryHtml() {
+    const total = state.proxies.length;
+    const alive = state.proxies.filter(isAlive).length;
+    const failed = failedProxies().length;
+    const relays = state.proxies.filter((p) => p.kind === 'cf_relay').length;
+    const lats = state.proxies.map((p) => {
+      const r = state.testResults.get(p.id);
+      if (r && r.done) {
+        const ok = r.hits.filter((h) => h.ok).map((h) => num(h.latency_ms)).filter((n) => n > 0);
+        return ok.length ? Math.round(ok.reduce((a, b) => a + b, 0) / ok.length) : 0;
+      }
+      return effectiveState(p) === 'ok' ? num(p.latency_ms) : 0;
+    }).filter((n) => n > 0).sort((a, b) => a - b);
+    const fastest = lats.length ? lats[0] : 0;
+    const median = lats.length ? lats[Math.floor(lats.length / 2)] : 0;
+    const cell = (label, value, cls) => `<div class="px-sumcell"><div class="px-sl">${label}</div><div class="px-sv ${cls || ''}">${value}</div></div>`;
+    return `<section class="ui-card px-summary" aria-label="Proxy summary">
+      ${cell('Proxies', total)}
+      ${cell('Alive', alive + (total ? ' <small>· ' + Math.round((alive / total) * 100) + '%</small>' : ''), 'ok')}
+      ${cell('Failed last test', failed, failed ? 'err' : '')}
+      ${cell('Relays', relays, 'accent')}
+      ${cell('Fastest', fastest ? fastest + '<small> ms</small>' : '—')}
+      ${cell('Median ping', median ? median + '<small> ms</small>' : '—')}
+    </section>`;
   }
 
   function assignmentsCard() {
@@ -685,7 +787,9 @@
   function listHtml() {
     if (state.loading && !state.proxies.length) return skeleton();
     if (state.error) return errorState();
-    const head = testProgressHtml() + loadErrorBanner() + masterCard() + upstreamCard();
+    const head = testProgressHtml() + loadErrorBanner()
+      + '<div class="px-topbar">' + masterPanel() + chainPanel() + '</div>'
+      + (chainEditorOpen() ? upstreamCard() : '') + summaryHtml() + batchBar();
     const rows = visibleProxies();
     if (!state.proxies.length) {
       return head + emptyState('none') + assignmentsCard();
@@ -733,9 +837,23 @@
     if (testBtn && !(state.testRun && !state.testRun.finished)) {
       testBtn.innerHTML = icon('play_arrow') + esc(testAllLabel());
     }
-    root.querySelectorAll('#px-kind button').forEach((b) => {
-      b.setAttribute('aria-pressed', b.dataset.kind === state.kind ? 'true' : 'false');
+    root.querySelectorAll('#px-filter button').forEach((b) => {
+      b.setAttribute('aria-pressed', b.dataset.filter === state.filter ? 'true' : 'false');
     });
+    const dfBtn = root.querySelector('[data-act="disable-failed"]');
+    if (dfBtn && dfBtn.dataset.armed !== '1') {
+      const n = failedProxies().length;
+      dfBtn.innerHTML = icon('block') + 'Disable failed (' + n + ')';
+      dfBtn.disabled = !n || state.batchBusy;
+      dfBtn.title = n ? 'Turn off the ' + n + ' proxies whose last test failed — nothing is deleted, undo is offered'
+        : 'No enabled proxy failed its last test';
+    }
+    const all = document.getElementById('px-select-all');
+    if (all) {
+      const shown = visibleProxies().slice(0, state.poolShown);
+      const sel = shown.filter((x) => state.selected.has(x.id)).length;
+      all.indeterminate = sel > 0 && sel < shown.length;
+    }
   }
 
   // ── data ──────────────────────────────────────────────────────────────────
@@ -764,6 +882,7 @@
     } catch (e) {
       state.error = (e && e.message) || String(e);
     }
+    state.selected = new Set([...state.selected].filter((id) => state.proxies.some((x) => x.id === id)));
     state.loading = false;
   }
 
@@ -1168,9 +1287,9 @@
     }
     if (currentId) {
       const proxy = state.proxies.find((x) => x.id === currentId);
-      const row = document.querySelector('tr[data-proxy="' + window.CSS.escape(currentId) + '"]');
-      const cell = row && row.querySelector('.px-col-state');
-      if (proxy && cell) cell.innerHTML = stateCell(proxy);
+      const row = document.querySelector('[data-proxy="' + window.CSS.escape(currentId) + '"]');
+      const cell = row && row.querySelector('.px-ping');
+      if (proxy && cell) cell.outerHTML = pingCell(proxy);
       const testBtn = row && row.querySelector('[data-act="test"]');
       if (testBtn) {
         testBtn.disabled = state.testing.has(currentId);
@@ -1248,7 +1367,7 @@
         }
         state.testing.delete(proxy.id);
         if (!state.testRun.cancelled) {
-          result.done = true;
+          result.done = true; result.at = Date.now();
           state.testRun.done += 1;
         }
         updateTestUi(proxy.id);
@@ -1286,7 +1405,72 @@
   }
   function testAllLabel() {
     const shown = visibleProxies().filter((p) => p.enabled).length;
-    return 'Test ' + shown + ' matching · ' + TEST_HITS_PER_PROXY + ' hits each if alive, ' + TEST_CONCURRENCY + ' at a time';
+    return 'Test all';
+  }
+
+  // ── batch actions ─────────────────────────────────────────────────────────
+  const selectedProxies = () => state.proxies.filter((p) => state.selected.has(p.id));
+  function usedCount(rows) {
+    return rows.filter((p) => usedBy(p.id).length || pinsBy(p.id).length
+      || (state.upstream && state.upstream.proxy_id === p.id && state.upstream.enabled)).length;
+  }
+  async function setEnabledBatch(rows, enabled, verb) {
+    const targets = rows.filter((p) => !!p.enabled !== enabled);
+    if (!targets.length) { say('Nothing to ' + verb + ' — already ' + (enabled ? 'enabled' : 'disabled')); return; }
+    state.batchBusy = true; paint();
+    const done = []; let failed = 0;
+    for (const p of targets) {
+      try { await patchProxy(p.id, { enabled }); done.push(p); } catch (e) { failed += 1; }
+    }
+    state.batchBusy = false;
+    await refresh(true);
+    const msg = done.length + ' prox' + (done.length === 1 ? 'y' : 'ies') + ' ' + (enabled ? 'enabled' : 'disabled')
+      + (failed ? ' · ' + failed + ' failed' : '');
+    if (done.length) {
+      sayUndo(msg, async () => {
+        for (const p of done) { try { await patchProxy(p.id, { enabled: !enabled }); } catch (e) { /* reported on refresh */ } }
+        say('Undone — ' + done.length + ' prox' + (done.length === 1 ? 'y' : 'ies') + ' ' + (enabled ? 'disabled again' : 're-enabled'));
+        await refresh(true);
+      });
+    } else say(msg, false);
+  }
+  async function deleteBatch(rows) {
+    state.batchBusy = true; paint();
+    let deleted = 0; let failed = 0; let unassigned = 0; let chainOff = false;
+    for (const p of rows) {
+      try {
+        const res = await write('/v1/proxies/' + encodeURIComponent(p.id), { method: 'DELETE' });
+        deleted += 1;
+        state.selected.delete(p.id);
+        if (res && Array.isArray(res.unassigned_providers)) unassigned += res.unassigned_providers.length;
+        if (res && res.upstream_disabled) { chainOff = true; state.upDraft = null; }
+      } catch (e) { failed += 1; }
+    }
+    state.batchBusy = false;
+    await refresh(true);
+    say(deleted + ' prox' + (deleted === 1 ? 'y' : 'ies') + ' deleted'
+      + (unassigned ? ' · ' + unassigned + ' provider' + (unassigned === 1 ? '' : 's') + ' unassigned' : '')
+      + (chainOff ? ' · global chain disabled' : '')
+      + (failed ? ' · ' + failed + ' failed' : ''), !failed);
+  }
+  async function toggleOne(id, on, el) {
+    const p = state.proxies.find((x) => x.id === id);
+    if (!p) return;
+    if (!on) {
+      const users = usedBy(id); const pins = pinsBy(id);
+      const chain = !!(state.upstream && state.upstream.proxy_id === id && state.upstream.enabled);
+      if ((users.length || pins.length || chain)
+        && !await window.uiConfirmDialog('Disable this proxy?',
+          [users.length ? users.length + ' provider(s)' : '', pins.length ? pins.length + ' pinned account(s)' : '', chain ? 'the global chain' : '']
+            .filter(Boolean).join(', ') + ' will fail closed — no fallback.', 'Disable')) {
+        paint(); return;
+      }
+    }
+    try {
+      await patchProxy(id, { enabled: on });
+      say(on ? 'Proxy enabled' : 'Proxy disabled');
+    } catch (e) { say((e && e.message) || 'Update failed', false); }
+    await refresh();
   }
 
   const acts = {
@@ -1294,6 +1478,35 @@
     add: () => openProxyDrawer(null),
     batch: () => openBatchDrawer(),
     'test-all': () => testAll(),
+    'disable-failed': async (el) => {
+      const rows = failedProxies();
+      if (!rows.length || state.batchBusy) return;
+      const used = usedCount(rows);
+      if (used && !window.uiArmConfirm(el, 'Confirm disable ' + rows.length + ' — ' + used + ' in use will fail closed')) return;
+      await setEnabledBatch(rows, false, 'disable');
+    },
+    'select-failed': () => { failedProxies().forEach((p) => state.selected.add(p.id)); paint(); },
+    'select-clear': () => { state.selected.clear(); paint(); },
+    'batch-test': async () => {
+      const rows = selectedProxies();
+      const enabled = rows.filter((p) => p.enabled);
+      if (rows.length !== enabled.length) say('Skipping ' + (rows.length - enabled.length) + ' disabled prox' + (rows.length - enabled.length === 1 ? 'y' : 'ies'), true);
+      await runProxyTests(enabled);
+    },
+    'batch-enable': () => setEnabledBatch(selectedProxies(), true, 'enable'),
+    'batch-disable': async (el) => {
+      const rows = selectedProxies().filter((p) => p.enabled);
+      const used = usedCount(rows);
+      if (used && !window.uiArmConfirm(el, 'Confirm disable ' + rows.length + ' — ' + used + ' in use will fail closed')) return;
+      await setEnabledBatch(rows, false, 'disable');
+    },
+    'batch-delete': async (el) => {
+      const rows = selectedProxies();
+      if (!rows.length) return;
+      const used = usedCount(rows);
+      if (!window.uiArmConfirm(el, 'Confirm delete ' + rows.length + (used ? ' — ' + used + ' in use get unassigned' : ''))) return;
+      await deleteBatch(rows);
+    },
     'test-cancel': () => { if (state.testRun) { state.testRun.cancelled = true;
       if (state.testAbort) { try { state.testAbort.abort(); } catch (e) {} }
       updateTestUi(state.testRun.currentId); } },
@@ -1338,28 +1551,15 @@
     'upstream-reset': () => { state.upDraft = null; paint(); },
     'clear-filters': () => {
       state.q = '';
-      state.kind = '';
+      state.filter = '';
       const q = document.getElementById('px-q');
       if (q) q.value = '';
       paint();
     },
-    kind: (el) => { state.kind = el.dataset.kind || ''; state.poolShown = 100; paint(); },
+    filter: (el) => { state.filter = el.dataset.filter || ''; state.poolShown = 100; paint(); },
+    'chain-toggle': () => { state.chainOpen = !state.chainOpen; paint(); },
     'pool-more': () => { state.poolShown += 100; paint(); },
     test: (el) => testProxy(el.dataset.id),
-    toggle: async (el) => {
-      const on = el.dataset.on === '1';
-      if (on) {
-        const users = usedBy(el.dataset.id); const pins = pinsBy(el.dataset.id);
-        const chain = !!(state.upstream && state.upstream.proxy_id === el.dataset.id && state.upstream.enabled);
-        if ((users.length || pins.length || chain)
-          && !window.uiArmConfirm(el, 'Confirm disable — ' + [users.length ? users.length + ' provider(s)' : '', pins.length ? pins.length + ' pinned account(s)' : '', chain ? 'global chain' : ''].filter(Boolean).join(', ') + ' will fail closed')) return;
-      }
-      try {
-        await patchProxy(el.dataset.id, { enabled: !on });
-        say(on ? 'Proxy disabled' : 'Proxy enabled');
-      } catch (e) { say((e && e.message) || 'Update failed', false); }
-      await refresh();
-    },
     edit: (el) => {
       const p = state.proxies.find((x) => x.id === el.dataset.id);
       if (p) openProxyDrawer(p);
@@ -1424,6 +1624,16 @@
       const el = e.target;
       if (!el) return;
       if (el.id === 'px-master-enabled') acts['master-toggle'](el);
+      if (el.dataset && el.dataset.select) {
+        if (el.checked) state.selected.add(el.dataset.select); else state.selected.delete(el.dataset.select);
+        paint();
+      }
+      if (el.id === 'px-select-all') {
+        const shown = visibleProxies().slice(0, state.poolShown);
+        shown.forEach((x) => { if (el.checked) state.selected.add(x.id); else state.selected.delete(x.id); });
+        paint();
+      }
+      if (el.dataset && el.dataset.toggle) toggleOne(el.dataset.toggle, !!el.checked, el);
       if (el.id === 'px-up-enabled') { upstreamDraft().enabled = !!el.checked; syncUpstreamCard(); }
       if (el.id === 'px-up-proxy') { upstreamDraft().proxy_id = el.value || ''; syncUpstreamCard(); }
     });
@@ -1446,8 +1656,8 @@
     title: 'Proxies',
     body() {
       closeDrawer();
-      const kindBtn = (id, label) =>
-        `<button data-act="kind" data-kind="${esc(id)}" aria-pressed="${state.kind === id ? 'true' : 'false'}">${esc(label)}</button>`;
+      const filterBtn = (id, label) =>
+        `<button data-act="filter" data-filter="${esc(id)}" aria-pressed="${state.filter === id ? 'true' : 'false'}">${esc(label)}</button>`;
       return `<div class="ui-page" id="px-page">
         <div class="ui-phead">
           <div class="ui-phead-main">
@@ -1460,12 +1670,13 @@
             <span class="material-symbols-outlined" aria-hidden="true">search</span>
             <input id="px-q" type="search" aria-label="Search proxies by name, URL, kind or assigned provider" placeholder="Search name, URL, kind, provider" value="${esc(state.q)}" autocomplete="off" spellcheck="false">
           </label>
-          <div class="ui-seg" id="px-kind" role="group" aria-label="Proxy kind">
-            ${kindBtn('', 'All')}${kindBtn('http', 'HTTP')}${kindBtn('socks5', 'SOCKS5')}${kindBtn('cf_relay', 'Cloudflare relay')}
+          <div class="ui-seg" id="px-filter" role="group" aria-label="Proxy filter">
+            ${filterBtn('', 'All')}${filterBtn('alive', 'Alive')}${filterBtn('failed', 'Failed')}${filterBtn('relays', 'Relays')}${filterBtn('http', 'HTTP')}${filterBtn('socks5', 'SOCKS5')}${filterBtn('unused', 'Unused')}${filterBtn('disabled', 'Disabled')}
           </div>
           <span class="ui-spacer"></span>
-          <button class="ui-btn ghost" data-act="test-all" ${state.testRun && !state.testRun.finished ? 'disabled' : ''}>${icon(state.testRun && !state.testRun.finished ? 'hourglass_empty' : 'play_arrow')}${state.testRun && !state.testRun.finished ? 'Testing ' + state.testRun.done + '/' + state.testRun.total : esc(testAllLabel())}</button>
-          <button class="ui-btn ghost" data-act="batch">${icon('playlist_add')}Batch add</button>
+          <button class="ui-btn danger" data-act="disable-failed" ${failedProxies().length ? '' : 'disabled'}>${icon('block')}Disable failed (${failedProxies().length})</button>
+          <button class="ui-btn ghost" data-act="test-all" title="Probe every enabled proxy matching the filters — ${TEST_HITS_PER_PROXY} hits each if alive, ${TEST_CONCURRENCY} at a time" ${state.testRun && !state.testRun.finished ? 'disabled' : ''}>${icon(state.testRun && !state.testRun.finished ? 'hourglass_empty' : 'play_arrow')}${state.testRun && !state.testRun.finished ? 'Testing ' + state.testRun.done + '/' + state.testRun.total : esc(testAllLabel())}</button>
+          <button class="ui-btn ghost" data-act="batch">${icon('playlist_add')}Import</button>
           <button class="ui-btn primary" data-act="add">${icon('add')}Add proxy</button>
         </div>
         <div id="px-list">${state.loading ? skeleton() : listHtml()}</div>
