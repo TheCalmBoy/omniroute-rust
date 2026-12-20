@@ -495,8 +495,15 @@ async fn relay(
     headers: HeaderMap,
 ) -> axum::response::Response {
     let path = uri.path().to_string();
+    // The relay contract is a header envelope: the request lands on the
+    // relay endpoint itself and x-relay-path names the upstream path.
+    let relay_path = headers
+        .get("x-relay-path")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
     mock.requests.lock().unwrap().push((path.clone(), headers));
-    if path.ends_with("/models") {
+    if relay_path.contains("/models") {
         return Json(json!({"models":[{"slug":"gpt-5.4"}]})).into_response();
     }
     let events = [
@@ -514,6 +521,7 @@ async fn relay(
 async fn spawn_relay() -> (String, RelayMock, tokio::task::JoinHandle<()>) {
     let mock = RelayMock::default();
     let app = Router::new()
+        .route("/", axum::routing::any(relay))
         .route("/{*path}", axum::routing::any(relay))
         .with_state(mock.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -550,8 +558,8 @@ fn install_chain_relay(state: &AppState, relay_url: &str) {
 }
 
 /// Subscription chat and discovery must leave through the configured
-/// egress chain (relay rewrite + relay auth), not dial the upstream
-/// directly around it.
+/// egress chain (relay endpoint + x-relay-* envelope), not dial the
+/// upstream directly around it.
 #[tokio::test]
 async fn subscription_dispatch_honours_the_global_chain_relay() {
     let (state, _dir, mock, task) = setup("codex", false).await;
@@ -570,8 +578,13 @@ async fn subscription_dispatch_honours_the_global_chain_relay() {
         let requests = relay_mock.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
         let (path, headers) = &requests[0];
-        assert!(path.starts_with("/http/127.0.0.1:"), "relay rewrite path: {path}");
-        assert!(path.ends_with("/responses"), "relay rewrite path: {path}");
+        assert_eq!(path, "/", "the relay endpoint is addressed verbatim");
+        assert!(
+            headers["x-relay-target"].to_str().unwrap().starts_with("http://127.0.0.1:"),
+            "x-relay-target: {:?}",
+            headers["x-relay-target"]
+        );
+        assert!(headers["x-relay-path"].to_str().unwrap().ends_with("/responses"));
         assert_eq!(headers["x-relay-auth"], "relay-test-token");
         assert_eq!(headers["originator"], "codex_cli_rs");
         assert!(headers["authorization"].to_str().unwrap().starts_with("Bearer "));
@@ -586,7 +599,11 @@ async fn subscription_dispatch_honours_the_global_chain_relay() {
     assert!(mock.requests.lock().unwrap().is_empty());
     let requests = relay_mock.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
-    assert!(requests[1].0.ends_with("/models"), "discovery path: {}", requests[1].0);
+    assert!(
+        requests[1].1["x-relay-path"].to_str().unwrap().contains("/models"),
+        "discovery x-relay-path: {:?}",
+        requests[1].1["x-relay-path"]
+    );
     relay_task.abort();
     task.abort();
 }

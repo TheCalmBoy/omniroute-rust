@@ -1624,9 +1624,41 @@
           if (!firstConn) return;
           const r = await api('/v1/provider-connections/' + encodeURIComponent(firstConn.id) + '/sync-models', { method:'POST' });
           say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); });
+        // Alive-only selection, mirroring the backend distribute: a
+        // known-dead exit (last test failed) is never handed out;
+        // recently-ok exits win outright; stale/untested exits are used
+        // only when nothing is recently ok. Skips are counted so the UI
+        // can say what was left out and why.
+        const proxyLiveness = (x) => { const st = x && x.probe_state;
+          if (st === 'ok') return 'alive';
+          if (st === 'stale') return 'stale';
+          if (st === 'failed' || (x && x.last_error)) return 'dead';
+          const at = num(x && x.last_ok_ms);
+          if (at) return Date.now() - at <= (num(x.probe_ok_ttl_ms) || 86400e3) ? 'alive' : 'stale';
+          return 'untested'; };
+        const alivePool = (list) => { const tagged = list.map((x) => ({ x, live: proxyLiveness(x) }));
+          const alive = tagged.filter((t) => t.live === 'alive');
+          const usable = alive.length ? alive : tagged.filter((t) => t.live !== 'dead');
+          const skipped = { dead:0, stale:0, untested:0 };
+          tagged.forEach((t) => { if (!usable.includes(t)) skipped[t.live]++; });
+          return { usable: usable.map((t) => t.x),
+            fallback: !alive.length && usable.length > 0, skipped,
+            skippedTotal: skipped.dead + skipped.stale + skipped.untested }; };
+        const skippedText = (s) => { if (!s) return ''; const parts = [];
+          if (s.dead) parts.push(s.dead + ' dead');
+          if (s.stale) parts.push(s.stale + ' stale');
+          if (s.untested) parts.push(s.untested + ' untested');
+          if (s.invalid) parts.push(s.invalid + ' invalid URL');
+          const total = s.total != null ? num(s.total)
+            : (s.dead || 0) + (s.stale || 0) + (s.untested || 0) + (s.invalid || 0);
+          return total ? total + ' skipped (' + parts.join(' \u00b7 ') + ')' : ''; };
         const randomProxy = (c) => doAct('proxy' + c.id, async () => {
-          const pool = arr(proxySel && proxySel.list).filter((x) => x.enabled !== false);
-          if (!pool.length) { say('No enabled proxies in the pool', false); return; }
+          const enabled = arr(proxySel && proxySel.list).filter((x) => x.enabled !== false);
+          const { usable: pool, skipped } = alivePool(enabled);
+          if (!pool.length) { say(enabled.length
+            ? 'No alive proxies in the pool \u2014 ' + skippedText({ ...skipped, total: enabled.length })
+              + '; test them first'
+            : 'No enabled proxies in the pool', false); return; }
           const px = pool[Math.floor(Math.random() * pool.length)];
           if (px.kind === 'cf_relay') {
             await api('/v1/proxies/account/' + encodeURIComponent(c.id), { method:'PUT',
@@ -2178,16 +2210,19 @@
         // own text and are patched per account.
         const [rotate, setRotate] = useState(true);
         const [usePool, setUsePool] = useState(true);
-        const [pool, setPool] = useState(null); // {count, pins, masterOff, relays, disabled} | null = loading
+        const [pool, setPool] = useState(null); // {count, enabled, skipped, fallback, pins, masterOff, relays, disabled} | null = loading
         const [list, setList] = useState(''); const [out, setOut] = useState(''); const [busy2, setBusy2] = useState(false);
         const loadPool = () => { setPool(null);
           api('/v1/proxies').then((d) => { const all = arr(d && d.proxies);
-            setPool({ count: all.filter((x) => x.enabled !== false && x.kind !== 'cf_relay').length,
+            const tunnels = all.filter((x) => x.enabled !== false && x.kind !== 'cf_relay');
+            const sel = alivePool(tunnels);
+            setPool({ count: sel.usable.length, enabled: tunnels.length,
+              skipped: sel.skipped, skippedTotal: sel.skippedTotal, fallback: sel.fallback,
               relays: all.filter((x) => x.kind === 'cf_relay').length,
               disabled: all.filter((x) => x.enabled === false && x.kind !== 'cf_relay').length,
               masterOff: !!(d && d.proxies_enabled === false),
               pins: (d && d.account_assignments) || {} }); })
-            .catch(() => setPool({ count:0, pins:{}, failed:true })); };
+            .catch(() => setPool({ count:0, enabled:0, pins:{}, failed:true })); };
         useEffect(loadPool, []);
         const targets = g.conns.filter((c) => c.enabled);
         // One URL per line only: splitting on commas/spaces breaks
@@ -2213,11 +2248,17 @@
         const go = async () => {
           if (!targets.length) { setOut('No enabled accounts on this provider.'); return; }
           if (usePool) {
-            if (!pool || !pool.count) { setOut('No enabled proxies in the pool.'); return; }
+            if (!pool || !pool.count) { setOut(pool && pool.enabled
+              ? 'No alive proxies to distribute \u2014 ' + skippedText({ ...pool.skipped, total: pool.skippedTotal })
+                + '. Test the proxies or add a working one first; nothing was assigned.'
+              : 'No enabled proxies in the pool.'); return; }
             if (window.uiConfirmDialog && !await window.uiConfirmDialog('Distribute pool proxies?',
-              'Assign pool proxies to ' + targets.length + ' enabled account'
+              'Assign ' + (pool.fallback ? 'untested/stale (none recently tested ok)' : 'alive')
+              + ' pool proxies to ' + targets.length + ' enabled account'
               + (targets.length === 1 ? '' : 's') + (rotate ? ' round-robin' : ' (one proxy for all)')
-              + ', overwriting their current proxy assignment? Disabled accounts are untouched.',
+              + ', overwriting their current proxy assignment?'
+              + (pool.skippedTotal ? ' ' + skippedText({ ...pool.skipped, total: pool.skippedTotal }) + '.' : '')
+              + ' Disabled accounts are untouched.',
               'Distribute')) return;
             setBusy2(true); setOut('Distributing to ' + targets.length + ' accounts\u2026');
             try {
@@ -2225,8 +2266,13 @@
                 headers:{ 'content-type':'application/json' },
                 body: JSON.stringify({ connection_ids: targets.map((c) => c.id), rotate }) });
               const pinFail = await clearPins();
+              const skipped = skippedText(r && r.skipped);
               setOut(num(r && r.assigned) + ' accounts updated'
+                + (r && r.selection === 'not_known_dead'
+                  ? ' \u00b7 no recently-tested-ok proxies, used untested/stale ones' : '')
+                + (skipped ? ' \u00b7 ' + skipped : '')
                 + (pinFail ? ' \u00b7 ' + pinFail + ' pin(s) not cleared' : ''));
+              loadPool();
               reload();
             } catch (e) { setOut((e && e.message) || 'Distribute failed'); }
             setBusy2(false); return; }
@@ -2259,7 +2305,15 @@
           ${usePool
             ? html`<span class="ui-small ui-muted">${!pool ? 'Reading the pool\u2026'
                 : pool.failed ? 'Pool unavailable.'
-                : pool.count + ' enabled tunnel prox' + (pool.count === 1 ? 'y' : 'ies')
+                : !pool.enabled ? 'No enabled tunnel proxies in the pool.'
+                : !pool.count ? 'No alive tunnel proxies \u2014 '
+                    + skippedText({ ...pool.skipped, total: pool.skippedTotal })
+                    + '. Test them or add a working one first.'
+                : pool.count + (pool.fallback
+                    ? ' untested/stale tunnel prox' + (pool.count === 1 ? 'y' : 'ies')
+                      + ' (none recently tested ok)'
+                    : ' alive tunnel prox' + (pool.count === 1 ? 'y' : 'ies'))
+                  + (pool.skippedTotal ? ' \u00b7 ' + skippedText({ ...pool.skipped, total: pool.skippedTotal }) : '')
                   + (pool.relays ? ' \u00b7 ' + pool.relays + ' relay' + (pool.relays === 1 ? '' : 's') + ' excluded (relays pin per account, not distribute)' : '')
                   + (pool.disabled ? ' \u00b7 ' + pool.disabled + ' disabled' : '') + '.'}
                 ${pool && pool.failed && html` <${Button} variant="ghost" sm onClick=${loadPool}>Retry<//>`}</span>`
@@ -2272,7 +2326,9 @@
               Round-robin (otherwise one proxy for all)</label>
             <${Button} variant="ghost" sm
               title=${!targets.length ? 'No enabled accounts on this provider'
-                : usePool && !(pool && pool.count) ? 'No enabled tunnel proxies in the pool'
+                : usePool && !(pool && pool.count)
+                  ? (pool && pool.enabled ? 'No alive proxies in the pool \u2014 dead proxies are never distributed'
+                    : 'No enabled tunnel proxies in the pool')
                 : !usePool && !manualCount ? 'Paste at least one proxy URL' : ''}
               disabled=${busy2 || !targets.length || (usePool ? !(pool && pool.count) : !manualCount)}
               onClick=${go}>${busy2 ? 'Distributing\u2026' : 'Distribute'}<//></div>

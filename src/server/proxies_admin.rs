@@ -34,8 +34,30 @@ use crate::upstream::egress::mask_proxy_url;
 /// File name inside `$DATA_DIR`.
 pub const PROXY_STORE_FILE: &str = "proxies.json";
 
-/// Probe ceiling: a proxy that cannot answer in this window is "not working".
-pub const PROBE_TIMEOUT_MS: u64 = 5_000;
+/// Probe ceilings: a proxy that cannot answer in this window is "not
+/// working". Deliberately short — the probe target is a tiny 204, and a
+/// dead exit must fail fast instead of holding the sequential test run
+/// hostage. Dispatch timeouts never widen these (see [`probe_timeouts`]).
+pub const PROBE_CONNECT_TIMEOUT_MS: u64 = 2_000;
+pub const PROBE_TIMEOUT_MS: u64 = 3_000;
+
+/// Effective probe timeouts from the caller's (dispatch) values: capped at
+/// the probe ceilings, with 0 ("no timeout" in dispatch config) read as
+/// the ceiling rather than as an instant or infinite probe.
+fn probe_timeouts(connect_timeout_ms: u64, request_timeout_ms: u64) -> (u64, u64) {
+    let request = if request_timeout_ms == 0 {
+        PROBE_TIMEOUT_MS
+    } else {
+        request_timeout_ms.min(PROBE_TIMEOUT_MS)
+    };
+    let connect = if connect_timeout_ms == 0 {
+        PROBE_CONNECT_TIMEOUT_MS
+    } else {
+        connect_timeout_ms.min(PROBE_CONNECT_TIMEOUT_MS)
+    }
+    .min(request);
+    (connect, request)
+}
 
 /// Probe target. A 204 endpoint keeps the check cheap and status-only.
 pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
@@ -50,14 +72,15 @@ pub const PROBE_OK_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
 pub const UPSTREAM_CHAIN_LIMITS: [&str; 3] = [
     "the chain is one hop: the HTTP client applies exactly one proxy per request, so a second-layer \
      http/socks5 tunnel cannot be nested on top of it",
-    "a Cloudflare relay in the chain composes with a second-layer relay rewrite only when the chain \
-     itself is an http tunnel, because then the relay URL is what the tunnel dials",
+    "a Cloudflare relay composes with one tunnel hop on either side (the request is addressed to \
+     the relay endpoint and dialled through the tunnel), but two relays cannot nest",
     "socks5 exits need a build with the reqwest 'socks' feature; without it a socks5 record fails \
      closed at dial time instead of degrading to a direct connect",
 ];
 
-/// Stored exit kind. `CfRelay` is a URL-prefix relay (`<origin>/<scheme>/<host>…`),
-/// not a tunnel, so it composes with a real proxy differently.
+/// Stored exit kind. `CfRelay` is a header-envelope relay (request addressed
+/// to the relay origin, target in `x-relay-*` headers), not a tunnel, so it
+/// composes with a real proxy differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProxyKind {
     #[serde(rename = "http", alias = "http_connect", alias = "https")]
@@ -1100,24 +1123,23 @@ impl ProxyStore {
         connect_timeout_ms: u64,
         request_timeout_ms: u64,
     ) -> Result<(Result<u16, String>, u64), String> {
-        let client = self.client_for(
-            plan,
-            connect_timeout_ms.min(PROBE_TIMEOUT_MS),
-            request_timeout_ms.min(PROBE_TIMEOUT_MS),
-        )?;
+        let (connect_timeout_ms, request_timeout_ms) =
+            probe_timeouts(connect_timeout_ms, request_timeout_ms);
+        let client = self.client_for(plan, connect_timeout_ms, request_timeout_ms)?;
         // Fail closed: falling back to the raw probe URL would send the
         // relay token straight to the probe target, around the relay.
+        // A relay plan addresses the relay endpoint verbatim; the probe
+        // target rides in the x-relay-* envelope, as in real dispatch.
         let target = plan.relay_url_for(probe_url)?;
+        let envelope = plan.headers_for(probe_url)?;
         let started = std::time::Instant::now();
         let result = async {
             let mut request = client.get(&target);
-            for (name, value) in plan.headers() {
+            for (name, value) in envelope {
                 request = request.header(name, value);
             }
             let response = request
-                .timeout(std::time::Duration::from_millis(
-                    request_timeout_ms.min(PROBE_TIMEOUT_MS).max(1),
-                ))
+                .timeout(std::time::Duration::from_millis(request_timeout_ms))
                 .send()
                 .await
                 .map_err(|e| format!("probe failed: {}", mask_proxy_url_error(&e)))?;
@@ -1375,7 +1397,7 @@ impl ProxyStore {
     ) -> Result<reqwest::Client, String> {
         const MAX_CLIENTS: usize = 256;
         // Timeouts are baked into the client, so they are part of its
-        // identity: a probe's 5s-capped client must not be handed to a
+        // identity: a probe's short-capped client must not be handed to a
         // chat dispatch (or a 600s dispatch client to a probe).
         let key = format!(
             "{}|{connect_timeout_ms}|{request_timeout_ms}",
@@ -1751,6 +1773,140 @@ pub fn plan_distribute(
         .collect()
 }
 
+/// Whether a stored exit is fit to hand out in a distribute, from its last
+/// probe verdict. `Alive` is a success inside [`PROBE_OK_TTL_MS`]; `Dead` is
+/// a last verdict of failure; `Stale` (success older than the TTL) and
+/// `Untested` (never branded either way) are not known dead, just unproven.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyLiveness {
+    Alive,
+    Stale,
+    Untested,
+    Dead,
+}
+
+impl Proxy {
+    fn liveness_at(&self, meta: Option<&ProbeMeta>, now_ms: u64) -> ProxyLiveness {
+        if let Some(meta) = meta {
+            match meta.state.as_str() {
+                "failed" => return ProxyLiveness::Dead,
+                "ok" => {
+                    return if now_ms.saturating_sub(meta.last_probe_ms) <= PROBE_OK_TTL_MS {
+                        ProxyLiveness::Alive
+                    } else {
+                        ProxyLiveness::Stale
+                    };
+                }
+                // Gated and chain verdicts never branded the record itself
+                // (see `ProbeBranding`), so they say nothing about this
+                // exit; fall through to the row's own evidence. A
+                // `chain_failed` record that proved reachable alone has a
+                // fresh `last_ok_ms` and reads Alive, as it should: the
+                // distribute assigns its tunnel URL directly.
+                _ => {}
+            }
+        }
+        // Success clears `last_error` and failure sets it, so a stored error
+        // means the last branded verdict was a failure — including legacy
+        // rows with no probe metadata and records gated since failing.
+        if self.last_error.is_some() {
+            return ProxyLiveness::Dead;
+        }
+        match self.last_ok_ms {
+            Some(at) if now_ms.saturating_sub(at) <= PROBE_OK_TTL_MS => ProxyLiveness::Alive,
+            Some(_) => ProxyLiveness::Stale,
+            None => ProxyLiveness::Untested,
+        }
+    }
+}
+
+/// Distribute candidates left out, by reason, so the result can say what was
+/// skipped instead of silently handing out fewer (or deader) exits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DistributeSkipped {
+    pub dead: usize,
+    pub stale: usize,
+    pub untested: usize,
+    pub invalid: usize,
+}
+
+impl DistributeSkipped {
+    pub fn total(&self) -> usize {
+        self.dead + self.stale + self.untested + self.invalid
+    }
+
+    /// `"2 dead, 1 stale"` — only the reasons that actually occurred.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.dead > 0 {
+            parts.push(format!("{} dead", self.dead));
+        }
+        if self.stale > 0 {
+            parts.push(format!("{} stale", self.stale));
+        }
+        if self.untested > 0 {
+            parts.push(format!("{} untested", self.untested));
+        }
+        if self.invalid > 0 {
+            parts.push(format!("{} invalid URL", self.invalid));
+        }
+        if parts.is_empty() {
+            "none".to_string()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// The exits a distribute may use, plus what was skipped and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistributeSelection {
+    pub proxies: Vec<(String, String)>,
+    pub skipped: DistributeSkipped,
+    /// True when no recently-ok exit existed and stale/untested exits were
+    /// used instead. The result names this rather than implying the exits
+    /// were proven alive.
+    pub fallback: bool,
+}
+
+/// Pick the exits a distribute may hand out. Known-dead exits (last verdict
+/// failed) are never distributed. Recently-ok exits win outright: when any
+/// exist, stale and untested exits are skipped too. Only when nothing is
+/// recently ok do stale/untested (not known dead) exits get used, so a
+/// freshly imported, never-tested pool still distributes — and when every
+/// candidate is dead the selection is empty and the handler errors with the
+/// skipped counts instead of silently assigning a dead exit.
+pub fn select_distribute_proxies(
+    candidates: Vec<(String, String, ProxyLiveness)>,
+) -> DistributeSelection {
+    let any_alive = candidates
+        .iter()
+        .any(|(_, _, liveness)| *liveness == ProxyLiveness::Alive);
+    let mut selection = DistributeSelection {
+        proxies: Vec::new(),
+        skipped: DistributeSkipped::default(),
+        fallback: !any_alive,
+    };
+    for (id, url, liveness) in candidates {
+        let use_it = match liveness {
+            ProxyLiveness::Alive => true,
+            ProxyLiveness::Stale | ProxyLiveness::Untested => !any_alive,
+            ProxyLiveness::Dead => false,
+        };
+        if use_it {
+            selection.proxies.push((id, url));
+        } else {
+            match liveness {
+                ProxyLiveness::Dead => selection.skipped.dead += 1,
+                ProxyLiveness::Stale => selection.skipped.stale += 1,
+                ProxyLiveness::Untested => selection.skipped.untested += 1,
+                ProxyLiveness::Alive => unreachable!("alive exits are always used"),
+            }
+        }
+    }
+    selection
+}
+
 fn id_list(body: &serde_json::Value, keys: &[&str]) -> Result<Option<Vec<String>>, String> {
     for key in keys {
         match body.get(*key) {
@@ -1781,7 +1937,12 @@ fn id_list(body: &serde_json::Value, keys: &[&str]) -> Result<Option<Vec<String>
 /// Body: `{connection_ids: [...], proxy_ids?: [...], rotate?: bool}` or
 /// `{provider: "...", ...}` to target every connection of one provider.
 /// Omitting `proxy_ids` uses the enabled tunnel pool (cf_relay entries are
-/// not per-account exits and are excluded). The real dial URL is resolved
+/// not per-account exits and are excluded). Either way only alive exits are
+/// distributed — see [`select_distribute_proxies`]: known-dead exits are
+/// always skipped, recently-ok exits beat stale/untested ones, and when
+/// nothing usable remains the request errors naming the skipped counts
+/// instead of assigning a dead exit. The response carries the same counts
+/// under `skipped`. The real dial URL is resolved
 /// from the registry here and written to each account's `proxy_url`; it
 /// never crosses the wire in either direction — a client only ever holds
 /// the masked display form, and PATCHing that back would destroy the
@@ -1855,14 +2016,19 @@ pub async fn proxies_distribute(
         Ok(ids) => ids,
         Err(error) => return bad_request(error),
     };
-    let mut proxies: Vec<(String, String)> = Vec::new();
+    // One snapshot for rows + probe metadata, so liveness is judged on the
+    // same state the dial URLs come from.
+    let store_file = state.proxies.snapshot();
+    let now = now_ms();
+    let mut candidates: Vec<(String, String, ProxyLiveness)> = Vec::new();
+    let mut skipped_invalid = 0usize;
     match &proxy_ids {
         Some(ids) => {
             if ids.is_empty() {
                 return bad_request("proxy_ids must name at least one proxy");
             }
             for id in ids {
-                let Some(proxy) = state.proxies.get(id) else {
+                let Some(proxy) = store_file.get(id) else {
                     return not_found(format!("proxy '{id}' not found"));
                 };
                 if !proxy.enabled {
@@ -1874,24 +2040,52 @@ pub async fn proxies_distribute(
                     ));
                 }
                 match proxy.dial_url() {
-                    Ok(url) => proxies.push((proxy.id.clone(), url)),
+                    Ok(url) => candidates.push((
+                        proxy.id.clone(),
+                        url,
+                        proxy.liveness_at(store_file.probe_meta.get(&proxy.id), now),
+                    )),
                     Err(error) => return bad_request(format!("proxy '{id}': {error}")),
                 }
             }
         }
         None => {
-            for proxy in state.proxies.all_unmasked() {
+            for proxy in &store_file.proxies {
                 if proxy.enabled && proxy.kind.is_tunnel() {
-                    if let Ok(url) = proxy.dial_url() {
-                        proxies.push((proxy.id.clone(), url));
+                    match proxy.dial_url() {
+                        Ok(url) => candidates.push((
+                            proxy.id.clone(),
+                            url,
+                            proxy.liveness_at(store_file.probe_meta.get(&proxy.id), now),
+                        )),
+                        Err(_) => skipped_invalid += 1,
                     }
                 }
             }
-            if proxies.is_empty() {
+            if candidates.is_empty() && skipped_invalid == 0 {
                 return bad_request("proxy pool is empty: no enabled tunnel proxies stored");
             }
         }
     }
+    let mut selection = select_distribute_proxies(candidates);
+    selection.skipped.invalid = skipped_invalid;
+    if selection.proxies.is_empty() {
+        state.audit(
+            "proxy.distribute",
+            format!(
+                "assigned=0 no alive proxies skipped={}",
+                selection.skipped.describe()
+            ),
+            false,
+        );
+        return bad_request(format!(
+            "no alive proxies to distribute: {} skipped ({}); nothing was assigned \
+             — test the proxies or add a working one first",
+            selection.skipped.total(),
+            selection.skipped.describe()
+        ));
+    }
+    let proxies = selection.proxies;
     let targets: Vec<(String, String)> = connections
         .iter()
         .map(|conn| (conn.id.clone(), conn.provider.clone()))
@@ -1937,9 +2131,11 @@ pub async fn proxies_distribute(
     state.audit(
         "proxy.distribute",
         format!(
-            "assigned={} proxies={} rotate={rotate}",
+            "assigned={} proxies={} rotate={rotate} skipped={} fallback={}",
             applied.len(),
-            proxies.len()
+            proxies.len(),
+            selection.skipped.describe(),
+            selection.fallback
         ),
         true,
     );
@@ -1948,6 +2144,14 @@ pub async fn proxies_distribute(
         Json(serde_json::json!({
             "assigned": applied.len(),
             "rotate": rotate,
+            "selection": if selection.fallback { "not_known_dead" } else { "recently_ok" },
+            "skipped": {
+                "total": selection.skipped.total(),
+                "dead": selection.skipped.dead,
+                "stale": selection.skipped.stale,
+                "untested": selection.skipped.untested,
+                "invalid": selection.skipped.invalid,
+            },
             "assignments": applied.iter().map(|a| serde_json::json!({
                 "connection_id": a.connection_id,
                 "provider": a.provider,
@@ -2029,8 +2233,8 @@ pub async fn proxies_delete(
         .into_response()
 }
 
-/// `POST /v1/proxies/{id}/test` — GET a probe URL through the proxy, 5 s
-/// ceiling, and persist what happened (latency on success, error on failure,
+/// `POST /v1/proxies/{id}/test` — GET a probe URL through the proxy (2 s connect /
+/// 3 s total ceiling, whatever the dispatch timeouts say), and persist what happened (latency on success, error on failure,
 /// `last_probe_ms` + state always). A proxy that is not in service — master
 /// switch off, record disabled, chain disabled/unavailable — is not dialled
 /// and never reported `ok`; see [`ProbeOutcome`] for the state/scope fields.
@@ -2297,6 +2501,106 @@ mod store_tests {
         assert!(shared.iter().all(|a| a.proxy_id == "proxy-a"));
         assert!(plan_distribute(&conns, &[], true).is_empty());
         assert!(plan_distribute(&[], &proxies, true).is_empty());
+    }
+
+    fn probe_meta(state: &str, last_probe_ms: u64) -> ProbeMeta {
+        ProbeMeta {
+            last_probe_ms,
+            state: state.to_string(),
+            target_url: None,
+            target_host: None,
+            exit_host: None,
+            exit_ip: None,
+            chain_proxy_id: None,
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn liveness_reads_the_last_verdict() {
+        let now = 10 * PROBE_OK_TTL_MS;
+        let mut proxy = record("proxy-a", ProxyKind::Http, "http://127.0.0.1:3128");
+        // Never branded either way.
+        assert_eq!(proxy.liveness_at(None, now), ProxyLiveness::Untested);
+        assert_eq!(
+            proxy.liveness_at(Some(&probe_meta("proxies_disabled", now)), now),
+            ProxyLiveness::Untested,
+            "a gated probe says nothing about the record"
+        );
+        // Recent success is alive, old success is stale.
+        proxy.last_ok_ms = Some(now - 1_000);
+        assert_eq!(proxy.liveness_at(None, now), ProxyLiveness::Alive);
+        assert_eq!(
+            proxy.liveness_at(Some(&probe_meta("chain_failed", now)), now),
+            ProxyLiveness::Alive,
+            "reachable alone, only the chain path failed"
+        );
+        proxy.last_ok_ms = Some(now - PROBE_OK_TTL_MS - 1);
+        assert_eq!(proxy.liveness_at(None, now), ProxyLiveness::Stale);
+        assert_eq!(
+            proxy.liveness_at(Some(&probe_meta("ok", now - PROBE_OK_TTL_MS - 1)), now),
+            ProxyLiveness::Stale
+        );
+        // A failure verdict is dead even with an older success on the row,
+        // and a later gated probe does not wash it off.
+        proxy.last_error = Some("connection refused".to_string());
+        assert_eq!(proxy.liveness_at(None, now), ProxyLiveness::Dead);
+        assert_eq!(
+            proxy.liveness_at(Some(&probe_meta("proxies_disabled", now)), now),
+            ProxyLiveness::Dead
+        );
+        assert_eq!(
+            proxy.liveness_at(Some(&probe_meta("failed", now)), now),
+            ProxyLiveness::Dead
+        );
+        // A fresh ok verdict supersedes a stored error.
+        assert_eq!(
+            proxy.liveness_at(Some(&probe_meta("ok", now)), now),
+            ProxyLiveness::Alive
+        );
+    }
+
+    #[test]
+    fn distribute_selection_never_hands_out_dead_exits() {
+        let candidate = |id: &str, liveness: ProxyLiveness| {
+            (id.to_string(), format!("http://{id}.example:3128"), liveness)
+        };
+        // Recently-ok wins outright; dead, stale and untested are skipped
+        // and counted by reason.
+        let selection = select_distribute_proxies(vec![
+            candidate("dead", ProxyLiveness::Dead),
+            candidate("alive", ProxyLiveness::Alive),
+            candidate("stale", ProxyLiveness::Stale),
+            candidate("untested", ProxyLiveness::Untested),
+        ]);
+        assert_eq!(
+            selection.proxies,
+            [("alive".to_string(), "http://alive.example:3128".to_string())]
+        );
+        assert!(!selection.fallback);
+        assert_eq!(selection.skipped.total(), 3);
+        assert_eq!(selection.skipped.describe(), "1 dead, 1 stale, 1 untested");
+
+        // Nothing recently ok: stale/untested (not known dead) are used so a
+        // never-tested pool still distributes, dead still skipped.
+        let selection = select_distribute_proxies(vec![
+            candidate("dead", ProxyLiveness::Dead),
+            candidate("stale", ProxyLiveness::Stale),
+            candidate("untested", ProxyLiveness::Untested),
+        ]);
+        assert_eq!(selection.proxies.len(), 2);
+        assert!(selection.fallback);
+        assert_eq!(selection.skipped.describe(), "1 dead");
+
+        // All dead: empty selection, counts name why. The handler turns
+        // this into an error instead of assigning a dead exit.
+        let selection = select_distribute_proxies(vec![
+            candidate("dead-a", ProxyLiveness::Dead),
+            candidate("dead-b", ProxyLiveness::Dead),
+        ]);
+        assert!(selection.proxies.is_empty());
+        assert_eq!(selection.skipped.total(), 2);
+        assert_eq!(selection.skipped.describe(), "2 dead");
     }
 
     #[test]
@@ -2851,6 +3155,64 @@ mod store_tests {
         // The stored error must not carry the proxy credential.
         let error = row.last_error.unwrap();
         assert!(!error.contains("hunter2"), "{error}");
+    }
+
+    #[test]
+    fn probe_timeouts_fail_fast_whatever_dispatch_says() {
+        // Dispatch defaults (30 s connect / 600 s request) cap hard.
+        assert_eq!(
+            probe_timeouts(30_000, 600_000),
+            (PROBE_CONNECT_TIMEOUT_MS, PROBE_TIMEOUT_MS)
+        );
+        // 0 means "no timeout" for dispatch, never for a probe.
+        assert_eq!(
+            probe_timeouts(0, 0),
+            (PROBE_CONNECT_TIMEOUT_MS, PROBE_TIMEOUT_MS)
+        );
+        // A caller asking for less keeps less; connect never outlives
+        // the whole probe.
+        assert_eq!(probe_timeouts(500, 1_000), (500, 1_000));
+        assert_eq!(probe_timeouts(2_000, 1_000), (1_000, 1_000));
+        assert!(PROBE_CONNECT_TIMEOUT_MS < PROBE_TIMEOUT_MS);
+        assert!(PROBE_TIMEOUT_MS <= 3_000, "dead proxies must fail fast");
+    }
+
+    #[tokio::test]
+    async fn a_hanging_proxy_fails_at_the_probe_ceiling_not_the_dispatch_one() {
+        // Accepts TCP, then never answers: the classic dead exit that
+        // used to hold each of five sequential hits for the full cap.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming().take(2) {
+                if let Ok(stream) = stream {
+                    held.push(stream);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            drop(held);
+        });
+        let (_dir, store) = temp_store();
+        store
+            .upsert(record(
+                "proxy-hangs",
+                ProxyKind::Http,
+                &format!("http://127.0.0.1:{port}"),
+            ))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let outcome = store
+            .probe("proxy-hangs", "http://probe.invalid/health", 30_000, 600_000)
+            .await
+            .unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.state, "failed");
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(PROBE_TIMEOUT_MS + 2_000),
+            "hanging proxy took {:?}, ceiling is {PROBE_TIMEOUT_MS}ms",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

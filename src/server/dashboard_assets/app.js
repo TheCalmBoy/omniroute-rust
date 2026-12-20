@@ -166,7 +166,11 @@ async function apiUncached(path, opts = {}) {
   // A hung endpoint must surface as an error, not an eternal spinner:
   // reads time out by default, writes only when the caller opts in
   // (opts.timeoutMs, 0 disables). Caller signals still win.
-  const { timeoutMs, ...rest } = opts;
+  const { timeoutMs, cache, ...rest } = opts;
+  // cache:false means "bypass the shared GET cache" (handled in api());
+  // it is not a valid RequestCache, so it must never reach fetch().
+  // String values ('no-store' etc.) are real fetch options: keep them.
+  if (typeof cache === 'string') rest.cache = cache;
   const limit = timeoutMs !== undefined ? timeoutMs
     : (!rest.method || rest.method === 'GET') ? 20000 : 0;
   let signal = rest.signal;

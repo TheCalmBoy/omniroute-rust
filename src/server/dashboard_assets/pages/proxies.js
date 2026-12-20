@@ -365,7 +365,10 @@
     const uniformBad = !running && !okHits.length
       && r.hits.every((h) => h.state === r.hits[0].state) ? r.hits[0].state : '';
     const gated = r.hits.some((h) => isGateState(h.state));
-    const dotCount = gated ? r.hits.length : TEST_HITS_PER_PROXY;
+    // Fail-fast: a dead verdict stops the run for this proxy, so the
+    // skipped hits get no pending dots pretending they are still coming.
+    const stoppedEarly = !running && r.done && r.hits.length < TEST_HITS_PER_PROXY;
+    const dotCount = (gated || stoppedEarly) ? r.hits.length : TEST_HITS_PER_PROXY;
     const dots = Array.from({ length: dotCount }, (_, i) => {
       const h = r.hits[i];
       const cls = h ? (h.ok ? 'ok' : isGateState(h.state) ? '' : isChainState(h.state) ? 'warn' : 'err')
@@ -388,6 +391,7 @@
       avg ? 'avg ' + avg + 'ms' : '',
       lat.length > 1 ? Math.min(...lat) + '–' + Math.max(...lat) + 'ms' : '',
       uniformBad && r.hits.length > 1 ? r.hits.length + ' hits, none ok' : '',
+      uniformBad && stoppedEarly && !gated ? 'remaining hits skipped' : '',
       !running && lastBad && !uniformBad ? probeLabel(lastBad.state) : '',
       // error is only set on a record failure; detail explains the rest.
       !running && lastBad ? (lastBad.state === 'failed' ? (lastBad.error || lastBad.detail) : lastBad.detail) : '',
@@ -646,7 +650,8 @@
     if (!run) return '';
     const totalHits = run.total * run.hitsPerProxy;
     const doneHits = run.doneHits;
-    const pct = totalHits ? Math.round((doneHits / totalHits) * 100) : 100;
+    const skippedHits = run.skippedHits || 0;
+    const pct = totalHits ? Math.round(((doneHits + skippedHits) / totalHits) * 100) : 100;
     const results = [...state.testResults.values()];
     const okProxies = results.filter((r) => r.done && resultClass(r) === 'ok').length;
     const failedProxies = results.filter((r) => r.done && resultClass(r) === 'failed').length;
@@ -656,13 +661,13 @@
       : 'Testing proxies — ' + run.currentName + ' · hit ' + run.hit + '/' + run.hitsPerProxy;
     return `<section class="ui-card px-test-progress" id="px-test-progress" aria-label="Proxy test progress">
       <div class="px-test-head"><b>${esc(title)}</b>
-        <span class="ui-small ui-muted" role="status">${run.done}/${run.total} proxies · ${doneHits}/${totalHits} hits · ${okProxies} reachable${failedProxies ? ' · ' + failedProxies + ' failed' : ''}${otherProxies ? ' · ' + otherProxies + ' not probed or chain issue' : ''}</span>
+        <span class="ui-small ui-muted" role="status">${run.done}/${run.total} proxies · ${doneHits}/${totalHits} hits${skippedHits ? ' · ' + skippedHits + ' skipped (dead)' : ''} · ${okProxies} reachable${failedProxies ? ' · ' + failedProxies + ' failed' : ''}${otherProxies ? ' · ' + otherProxies + ' not probed or chain issue' : ''}</span>
         <span class="ui-spacer"></span>
         ${run.finished
           ? '<button class="ui-btn ghost" data-act="test-clear">Dismiss</button>'
           : '<button class="ui-btn ghost" data-act="test-cancel">Cancel</button>'}
       </div>
-      <div class="px-test-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${totalHits}" aria-valuenow="${doneHits}" aria-label="Proxy test hits completed"><span style="width:${pct}%"></span></div>
+      <div class="px-test-bar" role="progressbar" aria-valuemin="0" aria-valuemax="${totalHits}" aria-valuenow="${doneHits + skippedHits}" aria-label="Proxy test hits completed"><span style="width:${pct}%"></span></div>
     </section>`;
   }
 
@@ -1163,15 +1168,17 @@
     }
   }
 
-  // Sequential by design: one proxy at a time, five hits each, with the
-  // progress card and that proxy's row updated after every hit. A single
-  // hit proves almost nothing about a flaky exit; five show the pattern.
+  // Sequential by design: one proxy at a time, with the progress card and
+  // that proxy's row updated after every hit. A live exit gets all five
+  // hits (one proves almost nothing about a flaky exit; five show the
+  // pattern), but a dead verdict before any success stops that proxy at
+  // once — re-dialling a corpse four more times only burns timeouts.
   async function runProxyTests(rows) {
     if (state.testRun && !state.testRun.finished) return;
     if (!rows.length) { say('Nothing to test', false); return; }
     state.testResults = new Map();
     state.testRun = {
-      total: rows.length, done: 0, doneHits: 0,
+      total: rows.length, done: 0, doneHits: 0, skippedHits: 0,
       currentId: null, currentName: '', hit: 0,
       hitsPerProxy: TEST_HITS_PER_PROXY, cancelled: false, finished: false,
     };
@@ -1210,12 +1217,15 @@
         }
         state.testRun.doneHits += 1;
         updateTestUi(proxy.id);
-        // Gates never dialled and chain config states will not change
-        // between hits; one hit says it. Ok/failed/chain-failed/path
-        // failures still get all five.
+        // Fail fast: until a hit succeeds, any non-ok verdict — failed,
+        // chain/path failure, a gate that never dialled — is the answer
+        // for this proxy; skip its remaining hits and move on. Once one
+        // hit is ok the exit is alive and earns the full five.
         const lastHit = result.hits[result.hits.length - 1];
-        if (lastHit && (isGateState(lastHit.state) || lastHit.scope === 'not_probed'
-          || lastHit.state === 'chain_unavailable' || lastHit.state === 'chain_incompatible')) break;
+        if (lastHit && !lastHit.ok && !result.hits.some((h) => h.ok)) {
+          state.testRun.skippedHits += TEST_HITS_PER_PROXY - hit;
+          break;
+        }
       }
       result.done = true;
       state.testing.delete(proxy.id);
@@ -1249,7 +1259,7 @@
   }
   function testAllLabel() {
     const shown = visibleProxies().filter((p) => p.enabled).length;
-    return 'Test ' + shown + ' shown · ' + TEST_HITS_PER_PROXY + ' hits each, sequential';
+    return 'Test ' + shown + ' shown · ' + TEST_HITS_PER_PROXY + ' hits each if alive, sequential';
   }
 
   const acts = {

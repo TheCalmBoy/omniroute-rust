@@ -320,3 +320,95 @@ async fn backup_filter_is_server_side_and_typo_fails_closed() {
         .await;
     assert_eq!(status, 400);
 }
+
+#[tokio::test]
+async fn distribute_only_hands_out_alive_proxies_and_names_skips() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    // One dead (last verdict failed), one recently ok, one never tested.
+    for (id, url, extra) in [
+        (
+            "proxy-dead",
+            "http://user:canary-dead@127.0.0.1:3128",
+            json!({ "last_error": "connection refused" }),
+        ),
+        (
+            "proxy-alive",
+            "http://user:canary-alive@127.0.0.1:3129",
+            json!({ "last_ok_ms": now_ms }),
+        ),
+        ("proxy-untested", "http://user:canary-new@127.0.0.1:3130", json!({})),
+    ] {
+        let mut body = json!({ "id": id, "kind": "http", "url": url });
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let (status, resp) = gw
+            .call(reqwest::Method::POST, "/v1/proxies", Some(&token), Some(body))
+            .await;
+        assert_eq!(status, 201, "{resp}");
+    }
+    for id in ["conn-1", "conn-2"] {
+        gw.make_conn(&token, id, true).await;
+    }
+
+    // Pool distribute: only the recently-ok exit is handed out; the dead
+    // and untested ones are skipped and counted in the response.
+    let (status, body) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/proxies/distribute",
+            Some(&token),
+            Some(json!({ "connection_ids": ["conn-1", "conn-2"], "rotate": true })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["selection"], "recently_ok");
+    assert_eq!(body["skipped"]["total"], 2);
+    assert_eq!(body["skipped"]["dead"], 1);
+    assert_eq!(body["skipped"]["untested"], 1);
+    let assigned: Vec<&str> = body["assignments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["proxy_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(assigned, ["proxy-alive", "proxy-alive"]);
+
+    // Naming only a dead proxy is an honest error, nothing assigned.
+    let (status, body) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/proxies/distribute",
+            Some(&token),
+            Some(json!({ "connection_ids": ["conn-1"], "proxy_ids": ["proxy-dead"] })),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let message = body.to_string();
+    assert!(message.contains("no alive proxies"), "{body}");
+    assert!(message.contains("1 dead"), "{body}");
+    let stored = std::fs::read_to_string(gw.dir.path().join("provider-connections.json")).unwrap();
+    assert!(!stored.contains("canary-dead"), "dead exit never assigned: {stored}");
+    assert!(stored.contains("canary-alive"), "{stored}");
+
+    // No recently-ok candidate named: the untested exit is used (not known
+    // dead), the dead one still skipped, and the fallback is named.
+    let (status, body) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/proxies/distribute",
+            Some(&token),
+            Some(json!({
+                "connection_ids": ["conn-1"],
+                "proxy_ids": ["proxy-untested", "proxy-dead"],
+            })),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["selection"], "not_known_dead");
+    assert_eq!(body["skipped"]["dead"], 1);
+    assert_eq!(body["assignments"][0]["proxy_id"], "proxy-untested");
+}
