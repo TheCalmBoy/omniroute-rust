@@ -117,7 +117,7 @@
 .pv2-acct .pv2-chips{flex-wrap:wrap;overflow:hidden;min-height:22px;gap:6px}
 .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
 .pv2-acct .pv2-proxybadge{flex:0 1 auto;min-width:0}
-.pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:12px;justify-content:flex-start;flex-wrap:nowrap;gap:3px;min-width:0;align-items:center}
+.pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:12px;justify-content:flex-start;flex-wrap:wrap;gap:3px;min-width:0;align-items:center}
 .pv2-acct .pv2-acts .ui-btn{padding:0 6px;flex:0 0 auto;border-radius:8px;font-size:12.5px} .pv2-acct .pv2-acts .ui-iconbtn{flex:0 0 auto;width:24px;height:28px;border-radius:8px}
 .pv2-acct .ui-switch{margin-left:auto;gap:5px;font-size:12.5px;color:var(--color-text-muted);white-space:nowrap}
 .pv2-acct .ui-switch input{width:34px;height:19px;flex:none} .pv2-acct .ui-switch input::after{width:13px;height:13px} .pv2-acct .ui-switch input:checked::after{transform:translateX(15px)} .pv2-acct .ui-switch input:checked{background:#249e5f;border-color:#249e5f} .pv2-acct .ui-switch input:checked::after{background:#fff}
@@ -313,7 +313,7 @@
   async function mount(host) {
     const my = ++seq; let kit, render;
     try { kit = await import('../ui/kit.js'); ({ render } = await import('preact')); }
-    catch (e) { host.innerHTML = '<div class="ui-page"><div class="ui-error">Providers failed to load</div></div>'; return; }
+    catch (e) { host.innerHTML = '<div class="ui-page"><div class="ui-error" role="alert">Providers failed to load <button type="button" class="ui-btn ghost" onclick="location.reload()">Retry</button></div></div>'; return; }
     if (my !== seq) return;
     const { html, useState, useEffect, useRef, Icon, Badge, Button, IconButton, PageHeader, Card,
       Toolbar, Spacer, Search, Segmented, Drawer, Field, Empty, ErrorBox, Skeleton, TableWrap, fmtExact } = kit;

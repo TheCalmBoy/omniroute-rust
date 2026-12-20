@@ -118,6 +118,7 @@ async function apiDetailed(path, opts = {}) {
 // a key missing from a translation falls back to English instead of vanishing.
 let PACK = null;
 let BASE_PACK = null;
+let LANGSGLOBAL = null;
 async function loadPack(code) {
   PACK = null;
   try {
@@ -570,11 +571,13 @@ function buildSidebar(filter) {
   const expanded = loadExpanded();
   const hiddenIds = (window.__backendUi && window.__backendUi.cache
     && window.__backendUi.cache.hidden_nav) || [];
+  let anyItem = false;
   NAV.forEach((sec, si) => {
     const items = visibleItems(sec)
       .filter((it) => it.id === 'home' || it.id === 'settings-general' || !hiddenIds.includes(it.id))
       .filter((it) => !q || (it.label + ' ' + (it.sub || '') + ' ' + (label(it.k, ''))).toLowerCase().includes(q));
     if (!items.length) return;
+    anyItem = true;
     const isExp = q ? true : (sec.hideTitle ? true : expanded.has(si));
     if (sec.title) {
       const btn = document.createElement('button');
@@ -628,6 +631,13 @@ function buildSidebar(filter) {
     }
     nav.appendChild(wrap);
   });
+  if (q && !anyItem) {
+    const none = document.createElement('div');
+    none.className = 'grp';
+    none.setAttribute('role', 'status');
+    none.textContent = 'No pages match \u201c' + filter.trim() + '\u201d';
+    nav.appendChild(none);
+  }
 }
 
 
@@ -776,6 +786,9 @@ let CURRENT_PAGE = 'home';
 // alone fired ~48 API calls. Until BOOT_READY, setPage only records the
 // target; the boot sequence flips it and renders once.
 let BOOT_READY = false;
+let resolveHomeModule = null;
+window.__homeModuleReady = new Promise((r) => { resolveHomeModule = r; });
+window.__pageRegistered = (id) => { if (id === 'home' && resolveHomeModule) resolveHomeModule(); };
 // The specific sidebar entry the user landed on, when one is known. Needed
 // because several entries share one page (three '#logs' items); highlighting by
 // page id alone lights up all of them.
@@ -1044,6 +1057,7 @@ function toast(msg, ok = true, actionLabel, onAction) {
 // ── pages ──
 PAGES.home = {
   title: 'Home',
+  legacyHome: true,
   body: () => {
     const tw = (k, fb) => T('sidebar.' + k) || fb;
     const hw = (k, fb) => T('home.' + k) || fb;
@@ -1054,6 +1068,10 @@ PAGES.home = {
         <div><b>${esc(title)}</b><span>${desc}</span></div>
       </button>`;
     const base = location.origin + '/v1/';
+    // Locale strings carry rich-text tags (<endpoint>\u2026</endpoint>) and a
+    // {url} placeholder for the real renderer; the legacy fallback must
+    // not flash them verbatim.
+    const clean = (s) => esc(String(s).replace(/<\/?[a-z]+>/gi, '').replace('{url}', base));
     return `
       <div class="qs-card">
         <div class="qs-head">
@@ -1066,10 +1084,10 @@ PAGES.home = {
           </a>
         </div>
         <div class="qs-grid">
-          ${step(1, 'vpn_key', 'var(--color-accent-light)', 'apikeys', hw('step1Title', '1. Create an API key'), hw('step1Desc', 'Go to <endpoint>API Manager</endpoint> and issue one key per environment.'))}
-          ${step(2, 'dns', '#38d39f', 'providers', hw('step2Title', '2. Connect a provider'), hw('step2Desc', 'Add an account under Providers. OAuth, API key and free tiers are supported.'))}
-          ${step(3, 'terminal', '#f59e0b', 'endpoints', hw('step3Title', '3. Configure your client'), hw('step3Desc', 'Point your IDE or API client at <code>' + base + '</code>.'))}
-          ${step(4, 'monitoring', 'var(--color-primary)', 'logs', hw('step4Title', '4. Monitor &amp; optimise'), hw('step4Desc', 'Track tokens, cost and errors in the request log and analytics.'))}
+          ${step(1, 'vpn_key', 'var(--color-accent-light)', 'apikeys', hw('step1Title', '1. Create an API key'), clean(hw('step1Desc', 'Go to <endpoint>API Manager</endpoint> and issue one key per environment.')))}
+          ${step(2, 'dns', '#38d39f', 'providers', hw('step2Title', '2. Connect a provider'), clean(hw('step2Desc', 'Add an account under Providers. OAuth, API key and free tiers are supported.')))}
+          ${step(3, 'terminal', '#f59e0b', 'endpoints', hw('step3Title', '3. Configure your client'), clean(hw('step3Desc', 'Point your IDE or API client at <code>' + base + '</code>.')))}
+          ${step(4, 'monitoring', 'var(--color-primary)', 'logs', hw('step4Title', '4. Monitor &amp; optimise'), clean(hw('step4Desc', 'Track tokens, cost and errors in the request log and analytics.')))}
         </div>
       </div>
       <div class="panels panels-stack">
@@ -4126,9 +4144,14 @@ PAGES.playground = {
       status.textContent = text || '';
       if (prim && text) prim.announce(text);
     }
+    const promptBlank = () => !$('pg-prompt').value.trim();
+    function syncSend() {
+      sendBtn.disabled = busy || !models.length || promptBlank();
+      sendBtn.title = promptBlank() ? 'Write a prompt first' : '';
+    }
     function setBusy(on) {
       busy = on;
-      sendBtn.disabled = on || !models.length;
+      syncSend();
       out.setAttribute('aria-busy', on ? 'true' : 'false');
     }
 
@@ -4172,6 +4195,7 @@ PAGES.playground = {
       el.textContent = row ? capabilityText(row) : '';
     }
     modelSel.addEventListener('change', drawCaps);
+    $('pg-prompt').addEventListener('input', syncSend);
 
     async function loadModels() {
       const state = $('pg-state');
@@ -4210,7 +4234,7 @@ PAGES.playground = {
       drawCaps();
       modelSel.disabled = !models.length;
       drawCaps();
-      sendBtn.disabled = busy || !models.length;
+      syncSend();
       $('pg-summary').textContent = models.length
         ? `${models.length} ${gw('model', 'model')}${models.length === 1 ? '' : 's'}`
         : '—';
@@ -4233,6 +4257,7 @@ PAGES.playground = {
 
     async function send() {
       if (busy || !modelSel.value) return;
+      if (promptBlank()) { setStatus('Write a prompt first.'); $('pg-prompt').focus(); return; }
       const body = {
         model: modelSel.value,
         messages: [
@@ -4859,6 +4884,7 @@ async function bootAuth() {
     for (const sec of NAV) for (const it of visibleItems(sec)) if (!it.grp && !it.href) items.push({ it, sec });
     const render = (q) => {
       box.innerHTML = '';
+      let shown = 0;
       for (const { it, sec } of items) {
         const l = label(it.k, it.label);
         if (q && !(l + ' ' + (it.sub || '')).toLowerCase().includes(q)) continue;
@@ -4868,6 +4894,15 @@ async function bootAuth() {
           `<b style="font-weight:500">${esc(l)}</b><span class="muted small" style="margin-left:auto">${esc(sec.title ? label(sec.k, sec.title) : '')}</span>`;
         row.addEventListener('click', () => { $('modal').style.display = 'none'; setPage(it.p, { push: true }); });
         box.appendChild(row);
+        shown += 1;
+      }
+      if (q && !shown) {
+        const none = document.createElement('div');
+        none.className = 'muted small';
+        none.style.cssText = 'padding:10px 12px';
+        none.setAttribute('role', 'status');
+        none.textContent = 'No pages match \u201c' + q + '\u201d';
+        box.appendChild(none);
       }
     };
     inp.addEventListener('input', () => render(inp.value.toLowerCase().trim()));
@@ -4960,6 +4995,14 @@ async function bootAuth() {
   }
   pollHealth();
   setInterval(pollHealth, 5000);
+  // Home is a deferred module: rendering the legacy fallback first and
+  // remounting when it registers flashes the old page (raw {url} and
+  // all) and refetches everything. Give the module a short window;
+  // the legacy page remains the fallback if it never arrives.
+  if (authed && CURRENT_PAGE === 'home' && PAGES.home && PAGES.home.legacyHome) {
+    await Promise.race([window.__homeModuleReady,
+      new Promise((r) => setTimeout(r, 1000))]);
+  }
   BOOT_READY = true;
   if (authed) setPage(CURRENT_PAGE);
   // Back/forward re-resolves the page from the path. `/dashboard` itself is a

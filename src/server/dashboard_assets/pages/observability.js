@@ -1366,7 +1366,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         await mountLogs(host);
       } catch (e) {
         host.innerHTML = '<div class="ui-page lg"><div class="ui-error" role="alert">' +
-          'Could not load the logs page — ' + esc((e && e.message) || e) + '</div></div>';
+          'Could not load the logs page — ' + esc((e && e.message) || e) +
+          ' <button type="button" class="ui-btn ghost" onclick="location.reload()">Retry</button></div></div>';
       }
     },
   };
@@ -2249,7 +2250,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         console.error('analytics section failed:', id, e);
         if (gen === sectionGen && host.isConnected) {
           host.insertAdjacentHTML('beforeend',
-            `<div class="ui-error" role="alert">Could not load ${esc((PAGES[id] || {}).title || id)} — request failed. Reload to retry.</div>`);
+            `<div class="ui-error" role="alert">Could not load ${esc((PAGES[id] || {}).title || id)} — request failed. <button type="button" class="ui-btn ghost" onclick="location.reload()">Retry</button></div>`);
         }
       }
       if (gen !== sectionGen || U.tab !== tab) return; // user switched away mid-load

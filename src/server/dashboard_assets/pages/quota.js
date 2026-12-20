@@ -180,7 +180,7 @@
       ${cell(t.critical, 'critical', 'critical')}
       ${cell(t.warning, 'warning', 'warning')}
       ${cell(t.healthy, 'healthy', 'healthy')}
-      ${cell(t.unknown, 'unknown — not 0')}
+      ${cell(t.unknown, 'no reading yet')}
     </div>`;
   }
 
@@ -211,7 +211,7 @@
   function subLine() {
     if (state.loading) return 'Reading quota state…';
     if (state.error) return state.detail ? 'Quota partially unavailable — provider quotas failed to load' : 'Quota unavailable';
-    return 'Sums per provider · left / total · % left';
+    return 'Provider totals \u2014 amount left of each limit, and percent left';
   }
 
   function resetText(ms) {
@@ -932,7 +932,7 @@
     const lines = limitLines(g);
     if (!lines.length) {
       return '<div class="pq-rows">' + lineHtml({ label: 'Quota', sub: 'no reading',
-        left: null, tail: 'unknown — not 0', pct: null, order: 0, bucket: '' }) + '</div>';
+        left: null, tail: 'no reading yet', pct: null, order: 0, bucket: '' }) + '</div>';
     }
     const shown = cap ? lines.slice(0, cap) : lines;
     const hidden = lines.length - shown.length;
@@ -1055,7 +1055,7 @@
         <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh free-lane list</button>
       </div>
       ${state.error ? `<div class="ui-error" role="alert">Provider quotas could not be read — ${esc(state.error)}. Showing partial data from other sources only; cutoff editing is unavailable until this loads. <button class="ui-btn ghost sm" data-act="retry">${icon('refresh')}Retry</button></div>` : ''}
-      ${state.detailError ? `<div class="ui-error" role="alert">${esc(state.detailError)}</div>` : ''}
+      ${state.detailError ? `<div class="ui-error" role="alert">${esc(state.detailError)} <button class="ui-btn ghost sm" data-act="retry">${icon('refresh')}Retry</button></div>` : ''}
       ${tools}
       <div style="display:grid;gap:var(--sp-3)">${inner}</div>
     </section>`;

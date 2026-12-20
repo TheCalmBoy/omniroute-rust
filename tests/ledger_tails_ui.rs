@@ -25,5 +25,32 @@ fn capability_overrides_live_only_in_providers_drawer_with_scope() {
 
 #[test]
 fn service_worker_cache_bumped_for_dashboard_changes() {
-    assert!(SW_JS.contains("omniroute-dashboard-v143"));
+    assert!(SW_JS.contains("omniroute-dashboard-v144"));
+}
+
+const APP_JS: &str = include_str!("../src/server/dashboard_assets/app.js");
+const KEYS_JS: &str = include_str!("../src/server/dashboard_assets/pages/keys.js");
+const QUOTA_JS: &str = include_str!("../src/server/dashboard_assets/pages/quota.js");
+
+#[test]
+fn ui_audit_top_fixes_stay_fixed() {
+    // languages boot: LANGSGLOBAL must be declared or the catch path
+    // throws ReferenceError and aborts boot.
+    assert!(APP_JS.contains("let LANGSGLOBAL = null;"));
+    // Legacy home flash: rich tags stripped, {url} substituted, and
+    // boot waits briefly for the home module instead of remounting.
+    assert!(APP_JS.contains("legacyHome: true"));
+    assert!(APP_JS.contains("replace('{url}', base)"));
+    assert!(APP_JS.contains("__homeModuleReady"));
+    // Sidebar / palette no-match is a message, not a blank nav.
+    assert!(APP_JS.contains("No pages match"));
+    // Playground refuses an empty prompt.
+    assert!(APP_JS.contains("promptBlank"));
+    assert!(APP_JS.contains("Write a prompt first"));
+    // Endpoints: a loopback Host is never labelled public.
+    assert!(KEYS_JS.contains("pubLoopback"));
+    assert!(KEYS_JS.contains("not set"));
+    // Quota copy says what the numbers are.
+    assert!(!QUOTA_JS.contains("unknown \u{2014} not 0"));
+    assert!(QUOTA_JS.contains("no reading yet"));
 }

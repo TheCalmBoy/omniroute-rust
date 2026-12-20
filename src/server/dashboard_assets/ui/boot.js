@@ -542,6 +542,7 @@
   window.PAGES = PAGES;
   window.registerPage = function (id, page) {
     PAGES[id] = page;
+    if (window.__pageRegistered) window.__pageRegistered(id);
     try {
       if (typeof CURRENT_PAGE === 'string' && CURRENT_PAGE === id && typeof setPage === 'function') {
         setPage(id, { sync: false });
