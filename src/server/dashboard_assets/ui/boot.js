@@ -39,17 +39,23 @@
   // (keys 70, palette 90, boot 60+depth*10), so a confirm opened from the
   // keys modal painted *behind* it and Escape closed the form underneath.
   const overlayStack = [];
+  // Monotonic z: deriving it from stack length reuses a live entry's
+  // z-index after a mid-stack release, so the newest overlay can paint
+  // under an older one while owning Escape. Reset only when empty.
+  let overlayZ = 80;
   window.uiOverlay = {
     push(el, kind) {
       const entry = { el: el || null, kind: kind || 'modal' };
       overlayStack.push(entry);
-      if (el && el.style) el.style.zIndex = String(80 + (overlayStack.length - 1) * 10);
+      if (el && el.style) el.style.zIndex = String(overlayZ);
+      overlayZ += 10;
       return {
         entry,
         isTop: () => overlayStack[overlayStack.length - 1] === entry,
         release: () => {
           const i = overlayStack.indexOf(entry);
           if (i >= 0) overlayStack.splice(i, 1);
+          if (!overlayStack.length) overlayZ = 80;
         },
       };
     },
@@ -73,7 +79,12 @@
     st.scrim.remove();
     if (!dialogStack.length) document.documentElement.style.overflow = st.prevOverflow || '';
     if (st.onClose) { try { st.onClose(); } catch (e) { console.error('dialog onClose failed', e); } }
-    if (st.prevFocus && st.prevFocus.focus) { try { st.prevFocus.focus(); } catch (e) { /* gone */ } }
+    // A select list opened inside the dialog lives on <body>; never orphan it.
+    if (window.uiCloseSelects) window.uiCloseSelects();
+    if (st.prevFocus && st.prevFocus.focus && st.prevFocus.isConnected
+        && st.prevFocus.offsetParent !== null) {
+      try { st.prevFocus.focus(); } catch (e) { /* gone */ }
+    }
   }
 
   // openDialog({ kind: 'drawer'|'modal', title, body, foot, mount, onClose,
@@ -309,9 +320,16 @@
     const o = opts || {};
     const helpId = o.help && o.id ? o.id + '-help' : null;
     const errId = o.error && o.id ? o.id + '-error' : null;
+    // Wire help/error to the control so they are announced, not just shown.
+    let control = o.control || '';
+    const describedBy = [helpId, errId].filter(Boolean).join(' ');
+    if (describedBy && control && control.indexOf('aria-describedby') < 0) {
+      control = control.replace(/<(input|select|textarea)\b/i,
+        '<$1 aria-describedby="' + describedBy + '"');
+    }
     return '<div class="ui-field">' +
       (o.label ? '<label' + attr('for', o.id) + '>' + escHtml(o.label) + '</label>' : '') +
-      (o.control || '') +
+      control +
       (o.help ? '<span class="ui-help"' + attr('id', helpId) + '>' + escHtml(o.help) + '</span>' : '') +
       (o.error ? '<span class="ui-field-error" role="alert"' + attr('id', errId) + '>' + escHtml(o.error) + '</span>' : '') +
       '</div>';
@@ -442,6 +460,7 @@
       btn.classList.remove('ui-armed');
       if (btn.dataset.armHtml != null) { btn.innerHTML = btn.dataset.armHtml; delete btn.dataset.armHtml; }
       if (btn.dataset.armLabel != null) { btn.setAttribute('aria-label', btn.dataset.armLabel); delete btn.dataset.armLabel; }
+      if (btn._armKeyOff) { btn._armKeyOff(); delete btn._armKeyOff; }
       return true;
     }
     btn.dataset.armed = '1';
@@ -449,15 +468,28 @@
     btn.dataset.armLabel = btn.getAttribute('aria-label') || '';
     btn.classList.add('ui-armed');
     btn.textContent = label || 'Confirm delete';
-    btn.setAttribute('aria-label', (label || 'Confirm delete') + ' — click again to confirm');
-    announce((label || 'Confirm delete') + ' — click again within 4 seconds to confirm, or it cancels.', true);
+    // Keep the original named label ("Delete key — alpha…") in the armed
+    // state: a bare "Confirm delete" does not say what is being deleted.
+    const named = btn.dataset.armLabel
+      ? (label || 'Confirm delete') + ' — ' + btn.dataset.armLabel
+      : (label || 'Confirm delete');
+    btn.setAttribute('aria-label', named + ' — click again to confirm');
+    announce(named + ' — click again within 4 seconds to confirm, or it cancels.', true);
     const disarm = () => {
       if (btn.dataset.armed !== '1') return;
       delete btn.dataset.armed; delete btn.dataset.armTimer;
       btn.classList.remove('ui-armed');
       if (btn.dataset.armHtml != null) { btn.innerHTML = btn.dataset.armHtml; delete btn.dataset.armHtml; }
       if (btn.dataset.armLabel != null) { btn.setAttribute('aria-label', btn.dataset.armLabel); delete btn.dataset.armLabel; }
+      document.removeEventListener('keydown', onArmKey, true);
     };
+    const onArmKey = (e) => {
+      if (e.key === 'Escape' && btn.dataset.armed === '1') {
+        e.preventDefault(); e.stopPropagation(); disarm();
+      }
+    };
+    document.addEventListener('keydown', onArmKey, true);
+    btn._armKeyOff = () => document.removeEventListener('keydown', onArmKey, true);
     btn.dataset.armTimer = String(setTimeout(disarm, 4000));
     btn.addEventListener('blur', () => setTimeout(disarm, 150), { once: true });
     return false;
@@ -518,12 +550,57 @@
   };
 
 
+  // ── boot / session guards ─────────────────────────────────────────────
+  // app.js owns showLogin(); this watcher is the safety net for the two
+  // states it does not clean up: (1) the 8s watchdog card must disappear
+  // once boot eventually succeeds, and (2) when the login screen appears
+  // (401 / logout) no dialog, select list or legacy modal may stay painted
+  // over it — a revealed secret must not outlive the session. Keys dialogs
+  // register their own purge (window.__keysPurgeSecrets) because only
+  // keys.js can restore its overflow/focus bookkeeping.
+  function syncBootGuards() {
+    const shown = (id) => {
+      const el = document.getElementById(id);
+      return !!el && getComputedStyle(el).display !== 'none';
+    };
+    const login = shown('login-screen');
+    if (login || shown('app')) {
+      const err = document.getElementById('boot-error');
+      if (err && err.style.display !== 'none') err.style.display = 'none';
+    }
+    if (login) {
+      while (dialogStack.length) closeDialog();
+      if (window.uiCloseSelects) window.uiCloseSelects();
+      if (window.__keysPurgeSecrets) { try { window.__keysPurgeSecrets(); } catch (e) { /* noop */ } }
+      const legacy = document.getElementById('modal');
+      if (legacy && legacy.style.display !== 'none') legacy.style.display = 'none';
+      if (document.documentElement.style.overflow === 'hidden'
+          && !overlayStack.length) document.documentElement.style.overflow = '';
+    }
+  }
+  window.uiSyncBootGuards = syncBootGuards;
+  ['login-screen', 'app', 'boot-error'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) new MutationObserver(syncBootGuards)
+      .observe(el, { attributes: true, attributeFilter: ['style', 'class'] });
+  });
+  // Back/Forward must not leave a boot dialog floating over the page the
+  // history landed on (dialogs do not push history entries of their own).
+  window.addEventListener('popstate', () => {
+    while (dialogStack.length) closeDialog();
+    if (window.uiCloseSelects) window.uiCloseSelects();
+  });
+
   // ── custom select dropdowns (design system, everywhere) ────────────────
   // Native <select> popups cannot be styled and clash with the charcoal/
   // copper system, so every select is enhanced in place: the native element
   // stays in the DOM (value, change events, form semantics untouched) and a
   // styled button + listbox drives it. Works for classic and Preact pages.
   let cselectSeq = 0;
+  const cselectClosers = new Set();
+  // Dialog close / login / popstate purge any open select list: it lives on
+  // <body>, so removing its dialog would otherwise orphan it on screen.
+  window.uiCloseSelects = () => { [...cselectClosers].forEach((fn) => fn()); };
   function enhanceSelect(sel) {
     if (!sel || sel.dataset.uiCselect || sel.multiple || sel.size > 1) return;
     sel.dataset.uiCselect = '1';
@@ -551,6 +628,7 @@
     btn.append(text, chev);
     wrap.appendChild(btn);
     let list = null;
+    let listOverlay = null;
     const sync = () => {
       const opt = sel.options[sel.selectedIndex];
       text.textContent = opt ? opt.textContent.trim() : '';
@@ -559,6 +637,8 @@
     };
     const close = () => {
       if (list) { list.remove(); list = null; }
+      if (listOverlay) { listOverlay.release(); listOverlay = null; }
+      cselectClosers.delete(close);
       btn.setAttribute('aria-expanded', 'false');
       document.removeEventListener('pointerdown', onDoc, true);
     };
@@ -591,6 +671,10 @@
         list.appendChild(item);
       });
       document.body.appendChild(list);
+      // Register in the overlay stack: Escape/Tab then belong to the list,
+      // not to a dialog underneath it, and paint order follows open order.
+      listOverlay = window.uiOverlay.push(list, 'popover');
+      cselectClosers.add(close);
       const r = btn.getBoundingClientRect();
       list.style.left = Math.max(8, Math.min(r.left, innerWidth - r.width - 8)) + 'px';
       list.style.minWidth = r.width + 'px';
@@ -609,7 +693,8 @@
       list.addEventListener('keydown', (e) => {
         const items = [...list.querySelectorAll('.ui-cselect-item:not([disabled])')];
         const i = items.indexOf(document.activeElement);
-        if (e.key === 'Escape') { e.preventDefault(); close(); btn.focus(); }
+        if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); btn.focus(); }
+        else if (e.key === 'Tab') { close(); btn.focus(); }
         else if (e.key === 'ArrowDown') { e.preventDefault(); (items[i + 1] || items[0]).focus(); }
         else if (e.key === 'ArrowUp') { e.preventDefault(); (items[i - 1] || items[items.length - 1]).focus(); }
         else if (e.key === 'Home') { e.preventDefault(); items[0].focus(); }

@@ -261,6 +261,7 @@ label.keys-opt {
 .keys-opt .ui-chip { margin-left: auto; flex: none; }
 .keys-opt.is-hidden, .keys-group.is-hidden { display: none; }
 .keys-emptyline { padding: var(--sp-3); font-size: var(--fs-2); color: var(--color-text-muted); }
+.keys-winnote { padding: 6px var(--sp-3); font-size: var(--fs-2); color: var(--color-text-muted); border-top: 1px solid var(--table-cell-border); }
 .keys-addnote { padding: var(--sp-3); font-size: var(--fs-2); color: var(--ui-err); }
 
 .keys-bare { display: flex; gap: 6px; margin-top: var(--sp-2); }
@@ -526,7 +527,7 @@ label.keys-opt {
   // Wire an expiryFieldHtml block; returns a getter yielding epoch ms, or
   // null for no-expiry. Throws (with a displayable message) on a half-set
   // value, so a save can never silently drop an intended expiry.
-  function wireExpiry(root, prefix) {
+  function wireExpiry(root, prefix, initialMs) {
     const input = qs(root, '#' + prefix + '-expiry');
     const none = qs(root, '#' + prefix + '-noexpiry');
     const clear = qs(root, '#' + prefix + '-expiry-clear');
@@ -547,7 +548,16 @@ label.keys-opt {
       sync();
     });
     sync();
+    // The input only carries minute precision; an untouched field must
+    // hand back the exact stored ms (seconds included), not a truncated
+    // rewrite of it on an unrelated save.
+    const initialValue = input ? input.value : '';
+    const initialNone = !!(none && none.checked);
     return () => {
+      if (input && input.value === initialValue
+          && !!(none && none.checked) === initialNone) {
+        return initialMs || null;
+      }
       if (!input || (none && none.checked)) return null;
       if (!input.value) throw new Error(aw('expiryPick', 'Pick an expiry date, or tick “No expiry”.'));
       const ms = new Date(input.value).getTime();
@@ -633,14 +643,32 @@ label.keys-opt {
     const st = dlg;
     dlg = null;
     if (st && st.overlay) st.overlay.release();
+    if (window.uiCloseSelects) window.uiCloseSelects();
     if (root) root.innerHTML = '';
     document.removeEventListener('keydown', onDialogKey, true);
     if (st) {
       try { document.documentElement.style.overflow = st.prevOverflow || ''; } catch (e) {}
       if (st.onClose) { try { st.onClose(); } catch (e) {} }
-      if (st.prevFocus && st.prevFocus.focus) { try { st.prevFocus.focus(); } catch (e) {} }
+      // The opener row is often redrawn by the save's reload, detaching
+      // prevFocus; fall back to the same action on the same row.
+      let target = (st.prevFocus && st.prevFocus.isConnected) ? st.prevFocus : null;
+      if (!target && st.prevFocusSel) target = document.querySelector(st.prevFocusSel);
+      if (target && target.focus) { try { target.focus(); } catch (e) {} }
     }
   }
+
+  // Back/Forward or session loss must close the dialog through the same
+  // path as Escape (overflow, overlay, onClose), never orphan it.
+  window.addEventListener('popstate', () => { if (dlg) closeDialog(); });
+  window.__keysPurgeSecrets = () => {
+    if (dlg) closeDialog();
+    document.querySelectorAll('#keys-rows code.is-shown').forEach((code) => {
+      code.textContent = code.dataset.mask || '';
+      code.classList.remove('is-shown');
+      code.removeAttribute('title');
+      code.onclick = null; code.onkeydown = null;
+    });
+  };
 
   /**
    * openDialog({ title, body, foot, width, bodyClass, mount, onClose })
@@ -666,7 +694,12 @@ label.keys-opt {
        </div>`;
     const modal = root.querySelector('.keys-modal');
     const overlay = window.uiOverlay ? window.uiOverlay.push(root.querySelector('[data-scrim]'), 'modal') : null;
-    dlg = { modal, onClose: opts.onClose, prevFocus, prevOverflow, overlay };
+    const prevTr = prevFocus && prevFocus.closest ? prevFocus.closest('tr[data-id]') : null;
+    const prevFocusSel = prevTr && prevFocus.dataset && prevFocus.dataset.act
+      ? 'tr[data-id="' + window.CSS.escape(prevTr.dataset.id) + '"] [data-act="'
+        + window.CSS.escape(prevFocus.dataset.act) + '"]'
+      : null;
+    dlg = { modal, onClose: opts.onClose, prevFocus, prevFocusSel, prevOverflow, overlay };
     try { document.documentElement.style.overflow = 'hidden'; } catch (e) {}
     document.addEventListener('keydown', onDialogKey, true);
     root.querySelector('[data-dlg-close]').addEventListener('click', closeDialog);
@@ -692,7 +725,8 @@ label.keys-opt {
   function openScopePicker(opts) {
     const selModels = new Set(opts.models || []);
     const selCombos = new Set(opts.combos || []);
-    let mode = opts.mode === 'restricted' ? 'restricted' : 'all';
+    // Admin keys cannot be restricted (backend 400s); never offer it.
+    let mode = (!opts.admin && opts.mode === 'restricted') ? 'restricted' : 'all';
     let catalog = opts.catalog || null;
     const isAdmin = !!opts.admin;
 
@@ -700,13 +734,15 @@ label.keys-opt {
       `<div class="keys-modal-bar">
          <div class="ui-seg" id="ks-mode" role="group" aria-label="${esc(aw('accessMode', 'Access mode'))}">
            <button type="button" data-mode="all">${esc(aw('accessAll', 'All models &amp; combos').replace('&amp;', '&'))}</button>
-           <button type="button" data-mode="restricted">${esc(aw('accessRestricted', 'Restricted'))}</button>
+           <button type="button" data-mode="restricted"${isAdmin ? ' disabled title="Admin keys reach every model"' : ''}>${esc(aw('accessRestricted', 'Restricted'))}</button>
          </div>
          <label class="ui-search">${ICON('search')}
            <input type="search" id="ks-q" autocomplete="off" spellcheck="false"
+                  aria-label="${esc(aw('scopeSearch', 'Filter models and combos'))}"
                   placeholder="${esc(aw('scopeSearch', 'Filter models and combos'))}">
          </label>
          <span class="keys-count" id="ks-count" role="status"></span>
+         <button type="button" class="ui-btn ghost" id="ks-refresh" title="Refresh model list" aria-label="Refresh model list">${ICON('refresh')}</button>
          <button type="button" class="ui-btn ghost" id="ks-clear">${esc(aw('clearAll', 'Clear'))}</button>
        </div>
        <div class="keys-expiry-bar">
@@ -744,7 +780,7 @@ label.keys-opt {
            </div>
            <div class="keys-scroll" id="ks-combos" style="min-height:100px"></div>
            <div class="keys-bare">
-             <input class="ui-input" id="ks-bare" autocomplete="off" spellcheck="false"
+             <input class="ui-input" id="ks-bare" autocomplete="off" spellcheck="false" aria-label="Bare model id"
                     placeholder="${esc(aw('scopeBarePlaceholder', 'bare model id, e.g. deepseek-v4-flash'))}">
              <button type="button" class="ui-btn" id="ks-bare-add">${esc(aw('add', 'Add'))}</button>
            </div>
@@ -798,11 +834,18 @@ label.keys-opt {
       }
 
       function setMode(next) {
-        mode = next === 'restricted' ? 'restricted' : 'all';
+        mode = (!isAdmin && next === 'restricted') ? 'restricted' : 'all';
         qsa(m, '#ks-mode button').forEach((b) => {
           b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
         });
         syncModeControls();
+        // Disabling the focused control drops focus to <body> behind the
+        // modal; keep the keyboard inside the dialog.
+        if (mode === 'all' && m.contains(document.activeElement)
+            && document.activeElement.closest('#ks-cols, #ks-q, #ks-clear')) {
+          const allBtn = qs(m, '#ks-mode [data-mode="all"]');
+          if (allBtn) { try { allBtn.focus(); } catch (e) {} }
+        }
         refresh();
       }
 
@@ -826,7 +869,7 @@ label.keys-opt {
         hintEl.textContent = empty
           ? aw('scopeEmptyHint', 'No models or combos selected — this key would reach nothing.')
           : (isAdmin
-            ? aw('adminScopeHint', 'This key is an admin: the allow list is stored but bypassed.')
+            ? 'Admin keys reach every model and combo, so restricted access is not available for this key.'
             : '');
         hintEl.classList.toggle('warn', empty || isAdmin);
         drawChips();
@@ -840,12 +883,47 @@ label.keys-opt {
           .join('');
       }
 
-      function knownIds() {
+      // Windowed picker: at catalogue scale (thousands of models) only a
+      // capped slice reaches the DOM. Selection lives in the Sets, so a
+      // selected model filtered or windowed out of view stays saved; the
+      // note under each list says exactly what is and is not shown.
+      const MODEL_CAP = 40;
+      const COMBO_CAP = 20;
+      let modelRowsCache = null;
+      let modelRowsFor = null;
+      const query = () => (qEl.value || '').trim().toLowerCase();
+      const winNote = (shown, total, noun, hiddenSelected) => total > shown
+        ? `<div class="keys-winnote" role="status">Showing ${shown} of ${total} ${noun} — search to narrow.${
+            hiddenSelected ? ` ${hiddenSelected} selected ${noun} not shown here stay saved.` : ''}</div>`
+        : '';
+      const optRow = (kind, id, label, checked, stale) =>
+        `<label class="keys-opt">
+           <input type="checkbox" data-kind="${kind}" value="${esc(id)}"${checked ? ' checked' : ''}>
+           <span class="m" title="${esc(id)}">${esc(label)}</span>
+           ${stale ? `<span class="ui-chip warn">${esc(aw('notOffered', 'not offered now'))}</span>` : ''}
+         </label>`;
+
+      function modelRows() {
+        if (modelRowsFor === catalog && modelRowsCache) return modelRowsCache;
+        const rows = [];
         const known = new Set();
-        ((catalog && catalog.providers) || []).forEach((p) => {
-          (p.models || []).forEach((mm) => known.add(p.provider + '/' + mm));
+        ((catalog && catalog.providers) || []).forEach((prov) => {
+          (prov.models || []).forEach((mm) => {
+            const id = prov.provider + '/' + mm;
+            known.add(id);
+            rows.push({ id, short: mm, group: prov.provider,
+              connected: prov.connected !== false, stale: false,
+              search: id.toLowerCase() });
+          });
         });
-        return known;
+        Array.from(selModels)
+          .filter((v) => v.indexOf('/') > 0 && !known.has(v)).sort()
+          .forEach((id) => rows.push({ id, short: id,
+            group: aw('scopeOther', 'Saved — not offered now'),
+            connected: true, stale: true, search: id.toLowerCase() }));
+        modelRowsCache = rows;
+        modelRowsFor = catalog;
+        return rows;
       }
 
       function drawModels() {
@@ -858,49 +936,48 @@ label.keys-opt {
         }
         if (catalog.__error) {
           const saved = Array.from(selModels).filter((v) => v.indexOf('/') > 0).sort();
+          const shown = saved.slice(0, MODEL_CAP);
           modelsEl.innerHTML =
             `<div class="keys-addnote">${esc(aw('catalogError', 'The model catalog could not be loaded — only saved entries are shown.'))}</div>`
-            + saved.map((id) =>
-              `<label class="keys-opt" data-search="${esc(id.toLowerCase())}">
-                 <input type="checkbox" data-kind="model" value="${esc(id)}" checked>
-                 <span class="m" title="${esc(id)}">${esc(id)}</span>
-               </label>`).join('');
+            + shown.map((id) => optRow('model', id, id, true, false)).join('')
+            + winNote(shown.length, saved.length, 'models', 0);
           return;
         }
-        const known = knownIds();
-        const groups = [];
-        (catalog.providers || []).forEach((p) => {
-          const ids = (p.models || []).map((mm) => p.provider + '/' + mm);
-          if (ids.length) groups.push({ id: p.provider, label: p.provider, ids, connected: p.connected !== false });
-        });
-        const stale = Array.from(selModels)
-          .filter((v) => v.indexOf('/') > 0 && !known.has(v))
-          .sort();
-        if (stale.length) {
-          groups.push({ id: '__stale', label: aw('scopeOther', 'Saved — not offered now'), ids: stale, stale: true });
-        }
-        if (!groups.length) {
+        const all = modelRows();
+        if (!all.length) {
           modelsEl.innerHTML = `<div class="keys-emptyline">${esc(aw('noConnectedModels', 'No connected provider offers models yet.'))}</div>`;
           return;
         }
-        modelsEl.innerHTML = groups
-          .map((g) =>
-            `<div class="keys-group" data-group="${esc(g.id)}">
-               <div class="keys-grouphead">
-                 <span>${esc(g.label)}</span>
-                 ${g.stale
-                  ? `<span class="ui-chip warn">${esc(aw('notOffered', 'not offered now'))}</span>`
-                  : (!g.connected ? `<span class="ui-chip">${esc(aw('noConnection', 'no connection'))}</span>` : '')}
-               </div>
-               ${g.ids.map((id) => {
-                 const short = g.stale ? id : id.slice(g.label.length + 1);
-                 return `<label class="keys-opt" data-search="${esc(id.toLowerCase())}">
-                   <input type="checkbox" data-kind="model" value="${esc(id)}"${selModels.has(id) ? ' checked' : ''}>
-                   <span class="m" title="${esc(id)}">${esc(short)}</span>
-                 </label>`;
-               }).join('')}
-             </div>`)
-          .join('');
+        const q = query();
+        const matches = q ? all.filter((r) => r.search.indexOf(q) >= 0) : all;
+        if (!matches.length) {
+          modelsEl.innerHTML = `<div class="keys-emptyline">No models match this search.</div>`;
+          return;
+        }
+        // Selected first so the current scope is visible without hunting,
+        // then catalogue order up to the cap.
+        const picked = matches.filter((r) => selModels.has(r.id));
+        const rest = matches.filter((r) => !selModels.has(r.id));
+        const shown = picked.concat(rest).slice(0, MODEL_CAP);
+        const hiddenSelected = picked.length - shown.filter((r) => selModels.has(r.id)).length;
+        let html = '';
+        let lastGroup = null;
+        shown.forEach((r) => {
+          const group = selModels.has(r.id) && picked.length ? 'Selected' : r.group;
+          if (group !== lastGroup) {
+            if (lastGroup !== null) html += '</div>';
+            html += `<div class="keys-group"><div class="keys-grouphead"><span>${esc(group)}</span>${
+              r.stale && group !== 'Selected'
+                ? `<span class="ui-chip warn">${esc(aw('notOffered', 'not offered now'))}</span>`
+                : (!r.connected && group !== 'Selected'
+                  ? `<span class="ui-chip">${esc(aw('noConnection', 'no connection'))}</span>` : '')
+              }</div>`;
+            lastGroup = group;
+          }
+          html += optRow('model', r.id, (r.stale || group === 'Selected') ? r.id : r.short, selModels.has(r.id), r.stale && group === 'Selected');
+        });
+        if (lastGroup !== null) html += '</div>';
+        modelsEl.innerHTML = html + winNote(shown.length, matches.length, 'models', hiddenSelected);
       }
 
       function drawCombos() {
@@ -915,32 +992,35 @@ label.keys-opt {
         const stale = Array.from(selCombos).filter((c) => !offeredSet.has(c)).sort();
         const rows = offered.map((name) => ({ name, stale: false }))
           .concat(stale.map((name) => ({ name, stale: true })));
-        combosEl.innerHTML = rows.length
-          ? rows.map((c) =>
-              `<label class="keys-opt" data-search="${esc(c.name.toLowerCase())}">
-                 <input type="checkbox" data-kind="combo" value="${esc(c.name)}"${selCombos.has(c.name) ? ' checked' : ''}>
-                 <span class="m" title="${esc(c.name)}">${esc(c.name)}</span>
-                 ${c.stale ? `<span class="ui-chip warn">${esc(aw('notOffered', 'not offered now'))}</span>` : ''}
-               </label>`).join('')
-          : `<div class="keys-emptyline">${esc(aw('noCombos', 'No combos can resolve right now.'))}</div>`;
+        if (!rows.length) {
+          combosEl.innerHTML = `<div class="keys-emptyline">${esc(aw('noCombos', 'No combos can resolve right now.'))}</div>`;
+          return;
+        }
+        const q = query();
+        const matches = q ? rows.filter((c) => c.name.toLowerCase().indexOf(q) >= 0) : rows;
+        if (!matches.length) {
+          combosEl.innerHTML = `<div class="keys-emptyline">No combos match this search.</div>`;
+          return;
+        }
+        const picked = matches.filter((c) => selCombos.has(c.name));
+        const rest = matches.filter((c) => !selCombos.has(c.name));
+        const shown = picked.concat(rest).slice(0, COMBO_CAP);
+        const hiddenSelected = picked.length - shown.filter((c) => selCombos.has(c.name)).length;
+        combosEl.innerHTML = shown
+          .map((c) => optRow('combo', c.name, c.name, selCombos.has(c.name), c.stale)).join('')
+          + winNote(shown.length, matches.length, 'combos', hiddenSelected);
       }
 
+      // Search re-windows from data instead of walking thousands of DOM rows.
       function applyFilter() {
-        const q = (qEl.value || '').trim().toLowerCase();
-        qsa(m, '.keys-opt').forEach((row) => {
-          const hit = !q || (row.dataset.search || '').indexOf(q) >= 0;
-          row.classList.toggle('is-hidden', !hit);
-        });
-        qsa(m, '.keys-group').forEach((g) => {
-          const any = qsa(g, '.keys-opt').some((r) => !r.classList.contains('is-hidden'));
-          g.classList.toggle('is-hidden', !any);
-        });
+        drawModels();
+        drawCombos();
+        syncModeControls();
       }
 
       function draw() {
         drawModels();
         drawCombos();
-        applyFilter();
         syncModeControls();
         refresh();
       }
@@ -958,23 +1038,43 @@ label.keys-opt {
         refresh();
       });
 
-      qEl.addEventListener('input', applyFilter);
+      let qTimer = null;
+      qEl.addEventListener('input', () => {
+        clearTimeout(qTimer);
+        qTimer = setTimeout(applyFilter, 120);
+      });
+      qs(m, '#ks-refresh').addEventListener('click', async () => {
+        if (!opts.loadCatalogForce) return;
+        const btn = qs(m, '#ks-refresh');
+        btn.disabled = true;
+        try {
+          catalog = await opts.loadCatalogForce() || { providers: [], combos: [] };
+        } catch (e) {
+          catalog = { providers: [], combos: [], __error: true };
+        }
+        btn.disabled = false;
+        draw();
+      });
 
       qs(m, '#ks-clear').addEventListener('click', () => {
         selModels.clear();
         selCombos.clear();
-        qsa(m, 'input[data-kind]').forEach((x) => { x.checked = false; });
-        refresh();
+        modelRowsFor = null;
+        draw();
       });
 
       const bareEl = qs(m, '#ks-bare');
       const addBare = () => {
         const v = (bareEl.value || '').trim();
         if (!v) return;
+        if (/[\s/]/.test(v)) {
+          hintEl.textContent = 'A bare model id has no spaces or slashes — pick provider/model above to pin one pair.';
+          hintEl.classList.add('warn');
+          return;
+        }
         selModels.add(v);
         bareEl.value = '';
         refresh();
-        drawModels();
         applyFilter();
       };
       qs(m, '#ks-bare-add').addEventListener('click', addBare);
@@ -986,12 +1086,12 @@ label.keys-opt {
         const btn = e.target.closest('button[data-bare]');
         if (!btn) return;
         selModels.delete(btn.dataset.bare);
+        modelRowsFor = null;
         refresh();
-        drawModels();
         applyFilter();
       });
 
-      const readExpiry = wireExpiry(m, 'ks');
+      const readExpiry = wireExpiry(m, 'ks', opts.expiresAtMs || null);
 
       qs(m, '#ks-cancel').addEventListener('click', closeDialog);
       qs(m, '#ks-save').addEventListener('click', async () => {
@@ -999,7 +1099,7 @@ label.keys-opt {
         saveBtn.disabled = true;
         try {
           const expiresAtMs = readExpiry();
-          if (expiresAtMs && expiresAtMs <= Date.now()
+          if (expiresAtMs && expiresAtMs !== (opts.expiresAtMs || null) && expiresAtMs <= Date.now()
               && !await window.uiConfirmDialog('Expiry in the past', aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Save anyway?'), 'Save anyway')) {
             saveBtn.disabled = false;
             return;
@@ -1038,7 +1138,10 @@ label.keys-opt {
       }
       // Focus now, not when the catalogue lands: a late focus() would yank
       // the keyboard away from wherever the operator already tabbed to.
-      try { qEl.focus(); } catch (e) {}
+      try {
+        if (mode === 'all') qs(m, '#ks-mode [data-mode="all"]').focus();
+        else qEl.focus();
+      } catch (e) {}
     }
 
     return modal;
@@ -1189,11 +1292,9 @@ label.keys-opt {
 
   function keysBody() {
     injectCss();
-    // A dialog outlives #page (it lives on <body>); drop a stale one on render.
-    const stale = document.getElementById('keys-dlg-root');
-    if (stale) stale.innerHTML = '';
-    if (dlg && dlg.overlay) dlg.overlay.release();
-    dlg = null;
+    // A dialog outlives #page (it lives on <body>); close a stale one
+    // through the normal path so overflow/overlay/focus are restored.
+    if (dlg) closeDialog();
 
     return `<div class="ui-page" id="keys-page">
       <div class="ui-phead">
@@ -1248,13 +1349,13 @@ label.keys-opt {
           <table class="ui-tbl keys-tbl" id="keys-tbl">
             <thead>
               <tr>
-                <th>${esc(cw('name', 'Name'))}</th>
-                <th>${esc(aw('keyColumn', 'Key'))}</th>
-                <th>${esc(aw('permissions', 'Access'))}</th>
-                <th>${esc(cw('created', 'Created'))}</th>
-                <th>${esc(aw('expires', 'Expires'))}</th>
-                <th>${esc(aw('lastUsed', 'Last used'))}</th>
-                <th class="keys-a"><span class="sr-only">${esc(cw('actions', 'Actions'))}</span></th>
+                <th scope="col">${esc(cw('name', 'Name'))}</th>
+                <th scope="col">${esc(aw('keyColumn', 'Key'))}</th>
+                <th scope="col">${esc(aw('permissions', 'Access'))}</th>
+                <th scope="col">${esc(cw('created', 'Created'))}</th>
+                <th scope="col">${esc(aw('expires', 'Expires'))}</th>
+                <th scope="col">${esc(aw('lastUsed', 'Last used'))}</th>
+                <th scope="col" class="keys-a"><span class="sr-only">${esc(cw('actions', 'Actions'))}</span></th>
               </tr>
             </thead>
             <tbody id="keys-rows">${skeletonRows(5)}</tbody>
@@ -1285,6 +1386,7 @@ label.keys-opt {
     let pageNo = 0;
     let catalogCache = null;
     let catalogAt = 0;
+    let pendingFocusSel = null;
 
     // Status buckets come from the data, not from a fixed list: a build that
     // never expires keys should not paint an "Expired 0" segment.
@@ -1342,6 +1444,25 @@ label.keys-opt {
     }
 
     function draw() {
+      // A redraw replaces tbody/pager; keep the keyboard on the same row
+      // action instead of dropping focus to <body> after toggle/delete.
+      const ae = document.activeElement;
+      const aeTr = ae && ae.closest ? ae.closest('tr[data-id]') : null;
+      const focusSel = aeTr && ae.dataset && ae.dataset.act
+        ? 'tr[data-id="' + window.CSS.escape(aeTr.dataset.id) + '"] [data-act="'
+          + window.CSS.escape(ae.dataset.act) + '"]'
+        : (ae && pagerEl.contains(ae) && ae.dataset && ae.dataset.pager
+          ? '#keys-pager [data-pager="' + window.CSS.escape(ae.dataset.pager) + '"]' : null);
+      const restoreFocus = () => {
+        const sel = pendingFocusSel || focusSel;
+        pendingFocusSel = null;
+        if (!sel) return;
+        const t = document.querySelector(sel)
+          || qs(page, '#keys-new');
+        if (t && t.focus && document.activeElement !== t) {
+          try { t.focus(); } catch (e) {}
+        }
+      };
       syncChrome();
       if (loadError) {
         tbody.innerHTML =
@@ -1353,6 +1474,7 @@ label.keys-opt {
            </td></tr>`;
         foot.textContent = ''; pagerEl.innerHTML = '';
         wireRetry();
+        restoreFocus();
         return;
       }
       if (!all.length) {
@@ -1368,6 +1490,7 @@ label.keys-opt {
         if (b) b.addEventListener('click', openCreate);
         pagerEl.innerHTML = '';
         foot.textContent = '0 of 0 ' + cw('keys', 'keys');
+        restoreFocus();
         return;
       }
       const rows = visible();
@@ -1393,6 +1516,7 @@ label.keys-opt {
           setFilter('all');
         });
         foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys');
+        restoreFocus();
         return;
       }
       const win = window.ui.window(rows, pageNo, 50);
@@ -1401,6 +1525,7 @@ label.keys-opt {
       pagerEl.innerHTML = window.ui.pager(win, 'API key pages');
       foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys') +
         ' · ' + aw('revealNote', 'revealing a secret is audited');
+      restoreFocus();
     }
 
     function setFilter(next) {
@@ -1420,9 +1545,16 @@ label.keys-opt {
       const accessEl = qs(page, '#keys-f-access');
       if (!pop || !fbtn || !roleEl || !accessEl) return;
 
+      let popOverlay = null;
       const openPop = (on) => {
         pop.hidden = !on;
         fbtn.setAttribute('aria-expanded', String(on));
+        if (on && !popOverlay && window.uiOverlay) {
+          popOverlay = window.uiOverlay.push(pop, 'popover');
+        } else if (!on && popOverlay) {
+          popOverlay.release();
+          popOverlay = null;
+        }
       };
 
       fbtn.addEventListener('click', () => openPop(pop.hidden));
@@ -1453,7 +1585,8 @@ label.keys-opt {
           return;
         }
         if (e.type === 'keydown') {
-          if (e.key === 'Escape' && !pop.hidden) {
+          if (e.key === 'Escape' && !pop.hidden
+              && (!popOverlay || popOverlay.isTop())) {
             e.stopPropagation();
             openPop(false);
             try { fbtn.focus(); } catch (err) {}
@@ -1492,26 +1625,39 @@ label.keys-opt {
     }
 
     // ── reveal: audited POST, then click-to-copy, second click re-masks ──
+    function hideSecret(btn) {
+      const cell = btn.closest('.keys-key');
+      const code = cell && cell.querySelector('code');
+      const tr = btn.closest('tr');
+      if (btn._hideTimer) { clearTimeout(btn._hideTimer); btn._hideTimer = null; }
+      if (!code) return;
+      code.textContent = code.dataset.mask || code.textContent;
+      code.classList.remove('is-shown');
+      code.removeAttribute('title');
+      code.removeAttribute('role');
+      code.removeAttribute('tabindex');
+      code.removeAttribute('aria-label');
+      code.onclick = null;
+      code.onkeydown = null;
+      code.style.cursor = '';
+      btn.setAttribute('aria-pressed', 'false');
+      btn.querySelector('.material-symbols-outlined').textContent = 'lock';
+      btn.title = aw('reveal', 'Reveal the secret (audited)');
+      btn.setAttribute('aria-label',
+        btn.title + ' — ' + ((tr && tr.dataset.name) || ''));
+    }
+
     async function reveal(btn) {
       const cell = btn.closest('.keys-key');
       const code = cell.querySelector('code');
       const tr = btn.closest('tr');
       if (btn.getAttribute('aria-pressed') === 'true') {
-        code.textContent = code.dataset.mask || code.textContent;
-        code.classList.remove('is-shown');
-        code.removeAttribute('title');
-        code.removeAttribute('role');
-        code.removeAttribute('tabindex');
-        code.removeAttribute('aria-label');
-        code.onclick = null;
-        code.onkeydown = null;
-        code.style.cursor = '';
-        btn.setAttribute('aria-pressed', 'false');
-        btn.querySelector('.material-symbols-outlined').textContent = 'lock';
-        btn.title = aw('reveal', 'Reveal the secret (audited)');
-        btn.setAttribute('aria-label', btn.title);
+        hideSecret(btn);
         return;
       }
+      // One revealed secret at a time.
+      qsa(tbody, '[data-act="reveal"][aria-pressed="true"]')
+        .forEach((other) => { if (other !== btn) hideSecret(other); });
       btn.disabled = true;
       btn.classList.add('is-busy');
       try {
@@ -1531,7 +1677,11 @@ label.keys-opt {
         btn.setAttribute('aria-pressed', 'true');
         btn.querySelector('.material-symbols-outlined').textContent = 'lock_open';
         btn.title = aw('hide', 'Hide the secret');
-        btn.setAttribute('aria-label', btn.title);
+        btn.setAttribute('aria-label', btn.title + ' — ' + (tr.dataset.name || ''));
+        if (btn._hideTimer) clearTimeout(btn._hideTimer);
+        btn._hideTimer = setTimeout(() => {
+          if (btn.isConnected) hideSecret(btn);
+        }, 60000);
       } catch (e) {
         // Keep the masked value and say why, but stay retryable: a transient
         // failure must not brick reveal for this row until a page reload.
@@ -1577,6 +1727,7 @@ label.keys-opt {
         noLog: !!k.noLog,
         catalog: catalogCache,
         loadCatalog: () => loadCatalog(false),
+        loadCatalogForce: () => loadCatalog(true),
         onSave: async ({ mode, models, combos, expiresAtMs, dailyUsageLimitUsd, weeklyUsageLimitUsd, noLog }) => {
           // expiresAtMs must ride with the scoping fields: the PATCH handler
           // only applies update_fields (name/type/expiresAtMs) when a scoping
@@ -1641,7 +1792,7 @@ label.keys-opt {
             </label>
             <div class="ui-field">
               <span>${esc(aw('role', 'Role'))}</span>
-              <div class="ui-seg" id="kc-role" role="group">
+              <div class="ui-seg" id="kc-role" role="group" aria-label="${esc(aw('role', 'Role'))}">
                 <button type="button" data-role="default" aria-pressed="true">${esc(aw('roleStandard', 'Standard'))}</button>
                 <button type="button" data-role="admin" aria-pressed="false">${esc(aw('roleAdmin', 'Admin'))}</button>
               </div>
@@ -1649,7 +1800,7 @@ label.keys-opt {
             </div>
             <div class="ui-field">
               <span>${esc(aw('accessMode', 'Model access'))}</span>
-              <div class="ui-seg" id="kc-mode" role="group">
+              <div class="ui-seg" id="kc-mode" role="group" aria-label="${esc(aw('accessMode', 'Model access'))}">
                 <button type="button" data-mode="all" aria-pressed="true">${esc(aw('accessAllShort', 'All models & combos'))}</button>
                 <button type="button" data-mode="restricted" aria-pressed="false">${esc(aw('accessRestricted', 'Restricted'))}</button>
               </div>
@@ -1691,7 +1842,16 @@ label.keys-opt {
           qs(m, '[data-cancel]').addEventListener('click', closeDialog);
           qs(m, '#kc-create').addEventListener('click', async () => {
             const btn = qs(m, '#kc-create');
-            const name = (nameEl.value || '').trim() || 'default';
+            const name = (nameEl.value || '').trim();
+            if (!name) {
+              toast('Name the key first — the name is how you tell keys apart later.', false);
+              try { nameEl.focus(); } catch (e) {}
+              return;
+            }
+            if (all.some((x) => String(x.name || '').toLowerCase() === name.toLowerCase())
+                && !await window.uiConfirmDialog('Name already used',
+                  'Another key is already named "' + name + '". Create a second one with the same name?',
+                  'Create anyway')) return;
             let expiresAtMs;
             try { expiresAtMs = readExpiry(); } catch (e) { toast(errText(e), false); return; }
             if (expiresAtMs && expiresAtMs <= Date.now()
@@ -1708,30 +1868,17 @@ label.keys-opt {
                   modelAccessMode: mode,
                   allowedModels: [],
                   allowedCombos: [],
+                  // Create stores expiresAtMs atomically (admin.rs
+                  // parse_expires_at_ms); no follow-up PATCH window where
+                  // the key is live without its expiry.
+                  expiresAtMs: expiresAtMs || null,
                 }),
               });
               const created = (v && v.api_key) || null;
               if (!created || !created.key) throw new Error('the key was not returned');
-              // POST /v1/api-keys ignores expiresAtMs (create stores none), so
-              // set it with a follow-up scoping PATCH — the only PATCH shape
-              // that applies update_fields. A failure here must not swallow
-              // the one-time secret: surface it in the secret dialog instead.
-              let note = expiresAtMs
+              const note = expiresAtMs
                 ? expirySummary({ expiresAtMs })
                 : aw('neverExpiresLong', 'No expiry — this key does not expire.');
-              if (expiresAtMs) {
-                try {
-                  await patchKey(created.id, {
-                    model_access_mode: mode, allowed_models: [], allowed_combos: [],
-                    expiresAtMs,
-                  });
-                } catch (e) {
-                  note = aw('expirySetFailed', 'Key created, but its expiry could not be set')
-                    + ' (' + errText(e) + '). '
-                    + aw('expirySetFailedHint', 'Set it from Edit model access on the key row.');
-                  toast(note, false);
-                }
-              }
               closeDialog();
               toast(aw('created', 'key created'));
               await load();
@@ -1764,6 +1911,10 @@ label.keys-opt {
 
       if (btn.dataset.act === 'reveal') { reveal(btn); return; }
       if (!entry) return;
+      // Disabling the button drops focus before the reload redraws, so
+      // remember where the keyboard was for draw() to restore.
+      pendingFocusSel = 'tr[data-id="' + window.CSS.escape(id)
+        + '"] [data-act="' + window.CSS.escape(btn.dataset.act) + '"]';
 
       if (btn.dataset.act === 'toggle') {
         btn.disabled = true;
@@ -1778,7 +1929,7 @@ label.keys-opt {
       }
       if (btn.dataset.act === 'scope') { openScopeFor(entry); return; }
       if (btn.dataset.act === 'rotate') {
-        if (!window.uiArmConfirm(btn, 'Confirm rotate')) return;
+        if (!window.uiArmConfirm(btn, 'Confirm rotate — ' + (entry.name || ''))) return;
         btn.disabled = true;
         try {
           const v = await api('/v1/api-keys/' + encodeURIComponent(id) + '/rotate', { method: 'POST' });
@@ -1793,7 +1944,7 @@ label.keys-opt {
         return;
       }
       if (btn.dataset.act === 'delete') {
-        if (!window.uiArmConfirm(btn)) return;
+        if (!window.uiArmConfirm(btn, 'Confirm delete — ' + (entry.name || ''))) return;
         btn.disabled = true;
         try {
           await api('/v1/api-keys/' + encodeURIComponent(id), { method: 'DELETE' });
@@ -1874,10 +2025,7 @@ label.keys-opt {
 
   function endpointsBody() {
     injectCss();
-    const stale = document.getElementById('keys-dlg-root');
-    if (stale) stale.innerHTML = '';
-    if (dlg && dlg.overlay) dlg.overlay.release();
-    dlg = null;
+    if (dlg) closeDialog();
 
     return `<div class="ui-page" id="ep-page">
       <div class="ui-phead">
@@ -2140,6 +2288,7 @@ label.keys-opt {
           });
           toast(value ? ew('promptSaved', 'system prompt saved') : ew('promptCleared', 'system prompt cleared'));
           v.customSystemPrompt = value;
+          if (!value) text.value = '';
           toggle.setAttribute('aria-pressed', value ? 'true' : 'false');
           toggle.innerHTML = ICON(value ? 'toggle_on' : 'toggle_off') + `<span>${esc(value ? ew('on', 'on') : ew('off', 'off'))}</span>`;
           box.hidden = !value;
