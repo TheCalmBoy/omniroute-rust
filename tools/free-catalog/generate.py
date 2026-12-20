@@ -563,6 +563,14 @@ def main():
         if row["provider"] == "openrouter":
             quota.update({"rpm": 20, "rpd": 50,
                           "raw": "20 RPM, 50 RPD (1,000 RPD after $10 lifetime credits)"})
+        elif row["provider"] == "cloudflare-ai":
+            # Workers AI free allocation is 10,000 neurons/day shared
+            # across models, resetting 00:00 UTC. The TS seed's
+            # monthlyTokens (e.g. GLM 22.7M) is a blended neuron->token
+            # conversion, not a published monthly cap; keeping it made
+            # the provider read "resets daily / monthly".
+            quota.update({"neuronsPerDay": 10000,
+                          "raw": "10K neurons/day (shared)"})
         elif row["monthlyTokens"]:
             quota["monthlyTokens"] = row["monthlyTokens"]
         if row["creditTokens"]:
@@ -673,6 +681,8 @@ def main():
                 # Fill quota fields the TS budget does not carry (rpm/rpd…)
                 # without overwriting its token budget.
                 for key, value in parsed.items():
+                    if pid == "cloudflare-ai" and key == "monthlyTokens":
+                        continue
                     existing["quotaHint"].setdefault(key, value)
                 add_evidence(existing, evidence_by_model.get((pid, model_id), []))
             else:
