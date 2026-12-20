@@ -5,12 +5,12 @@ const PROVIDERS_JS: &str =
 fn compact_key_quota_and_provider_total() {
     for needle in [
         "api('/v1/quota/usage')",
-        "const quotaSection = (c)",
+        "const quotaSection = (c, reserve)",
         "pv2-keyquota",
-        "${quotaSection(c)}",
-        "const totalQuotaSection = ()",
+        "${quotaSection(c, true)}",
+        "const summarySection = ()",
         "Total quota",
-        "${totalQuotaSection()}",
+        "${summarySection()}",
         "seenCred",
         "percent-only",
     ] {
@@ -20,7 +20,7 @@ fn compact_key_quota_and_provider_total() {
         !PROVIDERS_JS.contains("quotaChip"),
         "single worst-window chip replaced by compact quota section"
     );
-    let total = PROVIDERS_JS.find("${totalQuotaSection()}").unwrap();
+    let total = PROVIDERS_JS.find("${summarySection()}").unwrap();
     let details = PROVIDERS_JS.find("<${Card} title=\"Details\"").unwrap();
     assert!(total < details, "total quota sits at top of provider detail");
 }
@@ -118,4 +118,47 @@ fn no_local_executors_tab_ollama_is_a_normal_provider() {
     assert!(!SHELL_JS.contains("Local & executors"));
     // Old deep link lands on Providers, not a dead tab.
     assert!(APP_JS.contains("'/dashboard/providers/services': ['providers', 'main']"));
+}
+
+#[test]
+fn upstream_quota_is_summary_first_and_card_bars_are_thin() {
+    // Pedro 2026-12-20: six identical full upstream rows were a wall.
+    // Summary first, per-account only behind an expand toggle.
+    for needle in [
+        "pv2-summary",
+        // Track/fill were inline spans: height was ignored and the
+        // fill rendered as a giant pill over the card actions.
+        ".pv2-keyquota .track{display:block;height:5px;",
+        ".pv2-keyquota .fill{display:block;height:100%;",
+        "grid-auto-rows:1fr",
+        "track unknown",
+        "no reading yet",
+        "pv2-dot",
+        "pv2-enlabel",
+    ] {
+        assert!(PROVIDERS_JS.contains(needle), "missing {needle}");
+    }
+    assert!(
+        !PROVIDERS_JS.contains("Show more readings"),
+        "upstream readings are expandable, not a paginated wall"
+    );
+    assert!(
+        !PROVIDERS_JS.contains("upstream reading${uqReadings.length"),
+        "explanatory wall paragraph removed from summary"
+    );
+    // Pedro direct: sum only, no per-account upstream rows/expand.
+    assert!(!PROVIDERS_JS.contains("Per account ("), "no per-account expand");
+    assert!(!PROVIDERS_JS.contains("pv2-uq-line"), "no per-account rows");
+}
+
+#[test]
+fn failed_test_turns_account_status_red_or_yellow() {
+    for needle in [
+        "c.last_probe_ok === false",
+        "label:'Test failed'",
+        "label:'Egress blocked'",
+        "const effStatus = (c)",
+    ] {
+        assert!(PROVIDERS_JS.contains(needle), "missing {needle}");
+    }
 }
