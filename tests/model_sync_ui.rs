@@ -75,6 +75,13 @@ fn key_and_message_tests_are_distinct_and_models_auto_hide_permanent_only() {
     assert!(PROVIDERS_JS.contains("kept visible (429/transient/egress/unknown)"));
     assert!(PROVIDERS_JS.contains("failureClass:'unknown'"));
     assert!(PROVIDERS_JS.contains("Undo hide (${mtestRun.hiddenCount})"));
+    // One verdict per model, newest wins: a single retest writes into
+    // the same run the badge/bar read, so a pass after a batch failure
+    // flips the tag and counts; an auto-hidden model that now passes
+    // is shown again instead of staying hidden behind a pass toast.
+    assert!(PROVIDERS_JS.contains("const recordModelResult = (m, result, accountName) =>"));
+    assert!(PROVIDERS_JS.contains("recordModelResult(m, result, c.name || c.id);"));
+    assert!(PROVIDERS_JS.contains("shown again (was auto-hidden)"));
     assert!(PROVIDERS_JS.contains("pv2-mtestslot"));
     // No-reading cards surface the upstream reason, not a bare red label.
     assert!(PROVIDERS_JS.contains("const readingError = (c) => {"));

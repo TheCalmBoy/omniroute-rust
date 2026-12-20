@@ -2481,6 +2481,22 @@
               detail:(v && v.detail) || 'no reason given' });
           }
           return { conn:null, tried }; };
+        // One verdict per model, newest wins: a single retest writes
+        // into the same run the card badge and summary bar read, so a
+        // pass after a batch failure flips the tag (and the counts)
+        // instead of leaving the stale fail beside an ok toast.
+        const recordModelResult = (m, result, accountName) =>
+          setMtestRun((prev) => {
+            const results = { ...((prev && prev.results) || {}), [m]:result };
+            const vals = Object.values(results);
+            return { ...(prev || {}), running:false, phase:'done',
+              cancelled:false, accountName:accountName || (prev && prev.accountName) || '',
+              total:Math.max((prev && prev.total) || 0, Object.keys(results).length),
+              done:vals.filter((r) => r.state === 'pass' || r.state === 'fail').length,
+              passed:vals.filter((r) => r.state === 'pass').length,
+              failed:vals.filter((r) => r.state === 'fail').length,
+              hiddenCount:vals.filter((r) => r.hiddenNow).length,
+              results }; });
         const testModel = (m) => doAct('mtest', async () => {
           mtestCancel.current = false;
           const pre = await preflightAccount();
@@ -2490,16 +2506,53 @@
             + (pre.tried.length ? ' (' + pre.tried.map((t) => t.name + ': ' + t.detail).join('; ') + ')' : ''),
             false); reload(); return; }
           const c = pre.conn;
-          const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
-            { method:'POST', headers:{ 'content-type':'application/json' },
-              body: JSON.stringify({ mode:'message', model:m, recordVerdict:false }) });
+          const wasAutoHidden = !!(mtestRun && mtestRun.results[m]
+            && mtestRun.results[m].hiddenNow);
+          recordModelResult(m, { state:'testing' }, c.name || c.id);
+          let v = null;
+          try {
+            v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
+              { method:'POST', headers:{ 'content-type':'application/json' },
+                body: JSON.stringify({ mode:'message', model:m, recordVerdict:false }) });
+          } catch (e) {
+            v = { ok:false, failureClass:'unknown',
+              detail:(e && e.message) || 'Test failed' }; }
+          const result = v && v.ok
+            ? { state:'pass', latencyMs:v.latency_ms || 0, detail:v.detail || '' }
+            : { state:'fail', latencyMs:(v && v.latency_ms) || 0,
+                failureClass:(v && v.failureClass) || 'unknown',
+                httpStatus:(v && v.httpStatus) || null,
+                detail:(v && v.detail) || 'no reason given',
+                // Still auto-hidden from the batch run until a pass
+                // or Undo shows it again.
+                hiddenNow:wasAutoHidden };
+          let unhideNote = '';
+          if (result.state === 'pass' && wasAutoHidden) {
+            // It works now: restore the exact pre-auto-hide
+            // visibility instead of leaving a passing model hidden.
+            const u = mtestUndo.current;
+            try {
+              if (u && u.prior.has(m))
+                await restoreHidden(new Map([[m, u.prior.get(m)]]));
+              else await batchVisibility('show', [m], { provider:g.id }, () => reload());
+              if (u) { u.names = u.names.filter((n) => n !== m);
+                u.prior.delete(m);
+                if (!u.names.length) mtestUndo.current = null; }
+              unhideNote = ' · shown again (was auto-hidden)';
+            } catch (e) {
+              result.hiddenNow = true;
+              unhideNote = ' · still hidden: showing it again failed ('
+                + ((e && e.message) || e) + ')'; }
+          }
+          recordModelResult(m, result, c.name || c.id);
           say(m + ' message test via ' + (c.name || c.id)
             + (pre.tried.length ? ' (after ' + pre.tried.length
               + ' failed account' + (pre.tried.length === 1 ? '' : 's') + ')' : '') + ': ' + (v && v.ok
               ? 'ok · ' + (v.latency_ms || 0) + 'ms'
               : 'failed' + (v && v.failureClass ? ' (' + v.failureClass
                   + (v.httpStatus ? ', HTTP ' + v.httpStatus : '') + ')' : '')
-                + ' — ' + ((v && v.detail) || 'no reason given')), !!(v && v.ok)); reload(); });
+                + ' — ' + ((v && v.detail) || 'no reason given')) + unhideNote,
+            !!(v && v.ok)); reload(); });
         // Test every model the current filter shows (free-only, search,
         // visibility all apply — the target list is a snapshot of
         // modelRows), through the first account that passes preflight, 3 at a time.
