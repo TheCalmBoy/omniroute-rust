@@ -1,5 +1,4 @@
-use crate::server::admin::{connection_probe_creds, models_url_for, parse_models_list_with_metadata};
-use reqwest::Method;
+use crate::server::admin::{connection_probe_creds, fetch_models_listing, models_listing_url};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
@@ -118,60 +117,13 @@ async fn sync_one(
         return Err(format!("no upstream base for '{}'", conn.provider));
     };
 
-    let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
-        &state.config,
-        &state.registry,
-        &entry,
-        &conn.provider,
-        "model",
-        false,
-        key,
-        Some(base.clone()),
-    ) {
-        Ok(v) => v,
-        Err(e) => return Err(format!("build request failed: {e}")),
-    };
-
-    // Same egress dispatch as every other lane: a pinned proxy or
-    // assignment must not be bypassed by background sync traffic
-    // carrying the account's key.
-    let resp = match crate::upstream::subscription::dispatch(
-        state,
-        &conn.provider,
-        &conn.id,
-        conn.proxy_url.as_deref(),
-        &models_url_for(&base),
-        Method::GET,
-        hdrs,
-        None,
-        30_000,
-        "model sync network error",
-    )
-    .await
-    {
-        Ok(r) => r,
-        Err(e) => return Err(e.message.clone()),
-    };
-
-    let status = resp.status().as_u16();
-    if !(200..300).contains(&status) {
-        let text = resp
-            .error_text()
-            .await
-            .map_err(|e| format!("body read failed: {e}"))?;
-        return Err(format!("HTTP {status}: {}", text.chars().take(300).collect::<String>()));
+    if models_listing_url(&conn, &base).is_none() {
+        // Search/fetch provider: no listing exists to sync.
+        return Ok(state.models_for_provider(&conn.provider).len());
     }
-
-    let text = resp
-        .text_capped(crate::upstream::executor::MAX_CATALOG_BODY_BYTES)
+    let (mut models, metadata) = fetch_models_listing(state, &conn, &entry, &base, key)
         .await
-        .map_err(|e| format!("body read failed: {e}"))?;
-    let body: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| format!("JSON decode failed: {e}"))?;
-
-    let (mut models, metadata) = parse_models_list_with_metadata(entry.format, &body);
-    models.sort();
-    models.dedup();
+        .map_err(|(_status, detail)| detail)?;
     models.truncate(500);
     if models.is_empty() {
         return Err("upstream returned no models".to_string());

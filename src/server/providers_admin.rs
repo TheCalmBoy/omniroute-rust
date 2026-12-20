@@ -681,6 +681,7 @@ pub fn model_ids_from_listing(body: &serde_json::Value) -> Vec<String> {
         .get("data")
         .and_then(|d| d.as_array())
         .or_else(|| body.get("models").and_then(|d| d.as_array()))
+        .or_else(|| body.get("result").and_then(|d| d.as_array()))
         .or_else(|| body.as_array());
     array
         .map(|a| a.iter().filter_map(pick).collect())
@@ -1320,77 +1321,19 @@ pub async fn test_connection(
 
 /// GET `{base}/models` and read the ids out of the answer.
 async fn probe_models_listing(
-    state: &Arc<crate::server::AppState>,
+    state: &Arc<crate::state::AppState>,
     conn: &ProviderConnection,
     base: &str,
-    timeout_ms: u64,
+    _timeout_ms: u64,
 ) -> Result<(u64, Vec<String>), (u64, String)> {
     let Some(entry) = state.registry.get(&conn.provider) else {
         return Err((0, format!("provider '{}' not registered", conn.provider)));
     };
-    let url = crate::server::admin::models_url_for(base);
-    // Mirror the chat path's header derivation so auth behaves identically.
-    // `exit_for_egress` layers this account's custom headers on top (they
-    // win: a custom gateway may need its own auth scheme).
-    let hdrs = match crate::upstream::executor::build_upstream_request(
-        &state.config,
-        &state.registry,
-        &entry,
-        &conn.provider,
-        "model",
-        false,
-        crate::server::admin::connection_probe_creds(state, conn).0,
-        Some(base.to_string()),
-    ) {
-        Ok((_, h)) => h,
-        Err(e) => return Err((0, e.message)),
-    };
-    // Same egress as real traffic for this account: a proxied account's
-    // probe must leave through its exit, not dial direct from this host
-    // (false unreachable for IP-allowlisted upstreams, and the key leaves
-    // from the wrong address). Fail-closed like dispatch.
-    let (exit, hdrs) = match state.exit_for_egress(
-        &conn.provider,
-        &conn.id,
-        conn.proxy_url.as_deref(),
-        &url,
-        None,
-        hdrs,
-    ) {
-        Ok(resolved) => resolved,
-        Err(e) => return Err((0, e.message)),
-    };
-
     let started = std::time::Instant::now();
-    let result = state
-        .upstream
-        .execute_via(exit, &url, reqwest::Method::GET, hdrs, None, timeout_ms)
-        .await;
-    let latency = started.elapsed().as_millis() as u64;
-    match result {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let text = if (200..300).contains(&status) {
-                resp.text_capped(crate::upstream::executor::MAX_CATALOG_BODY_BYTES).await
-            } else {
-                resp.error_text().await
-            };
-            let text = match text {
-                Ok(text) => text,
-                Err(e) => return Err((latency, format!("body read failed: {e}"))),
-            };
-            if !(200..300).contains(&status) {
-                return Err((latency, format!("HTTP {status}: {}", clip(&text, 200))));
-            }
-            match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(v) => Ok((latency, model_ids_from_listing(&v))),
-                Err(_) => Err((
-                    latency,
-                    format!("unparsable /models body: {}", clip(&text, 120)),
-                )),
-            }
-        }
-        Err(e) => Err((latency, e.to_string())),
+    let key = crate::server::admin::connection_probe_creds(state, conn).0;
+    match crate::server::admin::fetch_models_listing(state, conn, &entry, base, key).await {
+        Ok((models, _metadata)) => Ok((started.elapsed().as_millis() as u64, models)),
+        Err((_status, detail)) => Err((started.elapsed().as_millis() as u64, detail)),
     }
 }
 

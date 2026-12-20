@@ -2251,7 +2251,11 @@
           setWarnings(arr(r.warnings).map(String));
           if (r.sync) setSync(r.sync);
           const n = FT_SECTIONS.reduce((a, [k]) => a + N(obj(obj(r.diff).counts)[k]), 0);
-          if (n && r.previewId) {
+          const sanityWarning = obj(obj(r.diff).sanity).warning;
+          if (sanityWarning) {
+            setWarnings((w) => [...w, String(sanityWarning)]);
+            setNotice('Checked — this update changes most of the catalog at once, so it was NOT applied automatically. Review the changes below, then Apply update if they look right.');
+          } else if (n && r.previewId) {
             const a = obj(await ftCall('/v1/free-catalog/sync/apply', { previewId: r.previewId }));
             if (a.sync) setSync(a.sync);
             setApplied(true);

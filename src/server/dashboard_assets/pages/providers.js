@@ -83,6 +83,8 @@
 .pv2-mcard.is-hidden{border-style:dashed;opacity:.55;filter:grayscale(.7)} .pv2-mcard.is-hidden:hover,.pv2-mcard.is-hidden:focus-within{opacity:.85;filter:grayscale(.3)}
 .pv2-mcard-top{display:flex;justify-content:space-between;gap:var(--sp-2);align-items:flex-start}
 .pv2-mname{overflow-wrap:anywhere;font-size:var(--fs-2);font-weight:650}
+.pv2-mtestslot{min-height:22px;display:flex;align-items:center;min-width:0} .pv2-mtestslot .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-qerr{color:#f2b04e;font-size:11.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0} .pv2-summary .warn{max-width:min(520px,100%);min-width:0;overflow:hidden;text-overflow:ellipsis}
 .pv2-models li{border:1px solid var(--color-border);border-radius:var(--r-1);padding:6px 8px;font-size:var(--fs-2);overflow-wrap:anywhere}
 .pv2-stack{display:grid;gap:var(--sp-3)}
 .pv2-route-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:var(--sp-3)}
@@ -768,14 +770,24 @@
         busyRef.current = label; setBusy(label);
         try { await fn(); } catch (e) { say((e && e.message) || 'Failed', false); }
         busyRef.current = ''; setBusy(''); }
-      const testConn = (c, withModel) => act('test' + c.id, async () => {
-        const model = withModel && arr(meta(c.provider).models)[0];
+      // mode 'key' checks auth/quota/model listing only — no inference,
+      // so it can never fail on a retired probe model. mode 'message'
+      // sends one real message; the backend picks the probe model
+      // (pinning catalogue models[0] here tested retired models).
+      const testConn = (c, mode) => act('test' + c.id, async () => {
+        const m = mode === 'message' ? 'message' : 'key';
         const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
           { method:'POST', headers:{ 'content-type':'application/json' },
-            body: model ? JSON.stringify({ model }) : undefined });
-        say((c.name || c.id) + ': ' + (v && v.ok
-            ? 'ok · ' + (v.latency_ms || 0) + 'ms' + (v.model ? ' · ' + v.model : model ? ' · ' + model : '')
-            : ((v && v.detail) || 'Test failed')), !!(v && v.ok));
+            body: JSON.stringify({ mode:m }) });
+        const checked = m === 'key' ? 'key checked (auth/quota/models, no message sent)'
+          : 'message test' + (v && v.model ? ' via ' + v.model : '');
+        const failWhy = [v && v.failureClass, v && v.httpStatus ? 'HTTP ' + v.httpStatus : '']
+          .filter(Boolean).join(', ');
+        say((c.name || c.id) + ' ' + checked + ': ' + (v && v.ok
+            ? 'ok · ' + (v.latency_ms || 0) + 'ms'
+              + (v.detail ? ' · ' + v.detail : '')
+            : 'failed' + (failWhy ? ' (' + failWhy + ')' : '')
+              + ' — ' + ((v && v.detail) || 'no reason given')), !!(v && v.ok));
         load(); });
       const testCancel = useRef(false);
       // No warning modal (Pedro 2026-12-20): tests start immediately,
@@ -806,9 +818,12 @@
           paint(true);
           try {
             const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
-              { method:'POST', headers:{ 'content-type':'application/json' } });
+              { method:'POST', headers:{ 'content-type':'application/json' },
+                body: JSON.stringify({ mode:'key' }) });
             results[i] = { connectionId:c.id, connectionName:c.name || c.id, provider:c.provider,
               valid:!!(v && v.ok), latencyMs:(v && v.latency_ms) || 0,
+              failureClass:(v && v.failureClass) || null,
+              httpStatus:(v && v.httpStatus) || null,
               error:(v && !v.ok && v.detail) || '' };
           } catch (e) {
             results[i] = { connectionId:c.id, connectionName:c.name || c.id, provider:c.provider,
@@ -825,7 +840,7 @@
         const openResults = () => setDrawer({ kind:'test', results:results.slice(),
           summary:{ ...summary }, mode:m || 'all', running:false,
           cancelled:testCancel.current, finishedAt });
-        const summaryText = (testCancel.current ? 'Test run cancelled · ' : '')
+        const summaryText = (testCancel.current ? 'Key test run cancelled · ' : 'Key tests (auth/quota/models, no messages sent): ')
           + summary.passed + ' passed, ' + summary.failed + ' failed of '
           + summary.done + ' tested';
         if (drawerRef.current || onboardRef.current) {
@@ -876,7 +891,12 @@
       // Defined before the return: Detail is a hoisted function below
       // it, so a const down there is still in its dead zone when
       // Detail renders (Eli's #285 rendered check caught exactly that).
-      const uqTrusted = (r) => !!num(r.anchorFetchedAtMs)
+      // Local-only readings (analytics refused, estimate from this
+      // gateway's recorded burn) are trusted as estimates: backend
+      // sets estimatedFresh only with real burn today, and the
+      // error/note stays visible as the reason.
+      const uqTrusted = (r) => (!!num(r.anchorFetchedAtMs)
+        || (r.localOnly && !!r.estimatedFresh))
         && (r.estimatedRemainingToday == null || !!r.estimatedFresh);
 
       // Alive-only selection, mirroring the backend distribute: a
@@ -916,11 +936,11 @@
       return html`<div class="ui-page pv2-page">
         ${!dg && html`<${PageHeader} title="Providers" sub=${sub} actions=${html`
           <${Button} variant="ghost" icon="play_arrow" disabled=${busy === 'testall'}
-            onClick=${() => batchTest('all', null)}>Test all<//>
+            onClick=${() => batchTest('all', null)} title="Checks each enabled account's key (auth/quota/models) — sends no messages">Test all keys<//>
           <${Button} variant="ghost" icon="upload_file"
             onClick=${() => setDrawer({ kind:'import' })}>Import<//>`} />`}
         ${testRun && html`<div class="pv2-testbar" role="status" aria-live="polite">
-          <span>${testRun.running ? 'Testing accounts' : 'Account tests' + (testRun.cancelled ? ' cancelled' : ' finished')
+          <span>${testRun.running ? 'Testing keys (no messages sent)' : 'Key tests' + (testRun.cancelled ? ' cancelled' : ' finished')
               + (testRun.finishedAt ? ' · ' + new Date(testRun.finishedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) : '')}
             · <b>${testRun.summary.done}/${testRun.summary.total}</b>
             · ${testRun.summary.passed} passed${testRun.summary.failed ? ' · ' + testRun.summary.failed + ' failed' : ''}</span>
@@ -1014,9 +1034,9 @@
             <span class="who" title=${r.connectionName || ''}>${r.connectionName || '—'}
               <span class="prov"> ${r.provider || ''}</span></span>
             <span><${Badge} tone=${r.valid ? 'ok' : 'err'} dot>${r.valid ? 'ok' + (r.latencyMs ? ' · ' + r.latencyMs + 'ms' : '') : 'failed'}<//></span>
-            ${!r.valid && r.error && html`<span class="err">${r.error}</span>`}
+            ${!r.valid && (r.error || r.failureClass) && html`<span class="err">${[r.failureClass, r.httpStatus ? 'HTTP ' + r.httpStatus : ''].filter(Boolean).join(' · ')}${r.error ? ' — ' + r.error : ''}</span>`}
           </div>`;
-          return html`<${Drawer} open title="Test results"
+          return html`<${Drawer} open title="Key test results"
           onClose=${() => setDrawer(null)}
           footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Close<//>`}>
           <div class="pv2-stack">
@@ -1025,7 +1045,7 @@
               ${fails.length ? html`<${Badge} tone="err">${fails.length} failed<//>` : null}
               ${avg ? html`<${Badge} title="Average latency of passing tests only">avg ok ${avg}ms<//>` : null}
               ${drawer.cancelled ? html`<${Badge} tone="warn">cancelled · ${skipped} not tested<//>` : null}
-              <span class="ui-small ui-muted">${drawer.mode === 'provider' ? 'this provider' : 'all providers'}</span>
+              <span class="ui-small ui-muted">key check (auth/quota/models, no messages sent) · ${drawer.mode === 'provider' ? 'this provider' : 'all providers'}</span>
             </div>
             ${done.length ? html`<div class="pv2-tres">
               ${fails.map(trow)}${passes.map(trow)}
@@ -1530,6 +1550,11 @@
         const [reorderLimit, setReorderLimit] = useState(50);
         const [bulkMsg, setBulkMsg] = useState('');
         const [bulkRunning, setBulkRunning] = useState(false);
+        const [autoHideFailed, setAutoHideFailed] = useState(true);
+        const [mtestRun, setMtestRun] = useState(null);
+        const mtestCancel = useRef(false);
+        const mtestUndo = useRef(null); // {names, prior} for the last auto-hide
+        useEffect(() => () => { mtestCancel.current = true; }, []);
         const addAccount = () => {
           if (isOauthProv(p) || isCookieProv(p)) {
             od({ kind:'oauth-notice', provider:g.id, name:p.name || g.id,
@@ -1565,7 +1590,8 @@
           return () => { alive = false; }; }, [g.id]);
         const uqReadings = arr(upstream && upstream.readings).filter((r) =>
           r.provider === g.id || g.conns.some((c) => c.id === r.connectionId));
-        const uqFetcher = arr(upstream && upstream.fetchers).find((f) => f.id === g.id);
+        const uqFetcher = arr(upstream && upstream.fetchers).find((f) => f.id === g.id
+          || (g.id === 'cloudflare-ai' && f.id === 'cloudflare-workers-ai'));
         const loadProxySel = () => {
           setProxySel(null);
           return Promise.all([api('/v1/proxies').catch(() => null),
@@ -1946,6 +1972,20 @@
             return tight.s.label.replace(/ today$/, '').replace(/ \/ (day|month)$/, '')
               + ' runs out first' + (tight.s.kind === 'daily' ? ' today.' : '.');
           return 'Nothing low.'; };
+        // Why this account has no quota reading, when upstream said so:
+        // the reading's own error (e.g. Cloudflare analytics permission),
+        // the account-quota row's error, or a stale anchor. Bare red
+        // "No reading" hid exactly the actionable part.
+        const readingError = (c) => {
+          const a = d.acct[c.id];
+          const uq = uqReadings.find((r) => r.connectionId === c.id
+            || (a && a.credential && r.credential === a.credential));
+          if (uq && uq.error) return String(uq.error);
+          if (a && a.error) return String(a.error);
+          if (uq && !uqTrusted(uq)) return 'quota reading is stale'
+            + (num(uq.anchorFetchedAtMs) ? ' (anchor ' + rel(uq.anchorFetchedAtMs) + ')' : '')
+            + ' — refresh upstream quota';
+          return ''; };
         const qPlanChip = (c) => { const vals = qValues(c);
           const hasPaid = qSchema.allow.some((s) => s.paid && vals.has(s.key));
           const hasFree = qSchema.allow.some((s) => !s.paid && vals.has(s.key));
@@ -1954,11 +1994,14 @@
           if (p.freeTier) return html`<span class="pv2-planchip">free tier</span>`;
           return null; };
         const quotaSection = (c, reserve) => {
+          const rerr = readingError(c);
+          const rerrLine = rerr && !quotaWindows(c).length
+            ? html`<div class="pv2-qerr" role="status" title=${'Quota reading failed: ' + rerr}>⚠ reading failed: ${rerr}</div>` : null;
           if (!qSchema.total) return reserve
             ? html`<div class="pv2-keyquota pv2-noquota" aria-label=${'Quota for ' + (c.name || c.id)}>
                 <div class="qwin"><div class="qh"><b>Quota</b>
                 <span class="qnum">— <small>no reading yet</small></span></div>
-                <span class="track unknown" aria-hidden="true"></span></div></div>` : null;
+                <span class="track unknown" aria-hidden="true"></span>${rerrLine}</div></div>` : null;
           const vals = qValues(c), ev = qEvidence(c, vals);
           const open = qOpen.has(c.id);
           const cellsStyle = (n) => 'grid-template-columns:repeat('
@@ -1969,6 +2012,7 @@
             ? 'short windows — never the headline'
             : 'refills in about a minute — never the headline';
           return html`<div class="pv2-qslots" aria-label=${'Quota for ' + (c.name || c.id)}>
+            ${rerrLine}
             ${qSchema.allow.length > 0 && html`<div class=${'pv2-qallow'
                 + (qSchema.allow.length === 1 ? ' one' : '')}>
               ${qSchema.allow.map((s) => qSlotHtml(s, vals, ev))}</div>`}
@@ -2070,11 +2114,22 @@
               <span class="sub">${reportingAccounts} of ${g.conns.length} accounts reporting${resetMs
                 ? ' · resets ' + abs(resetMs) : qSchema.total ? '' : ' · no reading yet'}</span>
               <span class="sp"></span>
-              ${failed.length ? html`<span class="warn" role="status"
+              ${(() => { const local = trusted.filter((r) => r.localOnly);
+                if (!local.length) return null;
+                const errs = [...new Set(local.map((r) => r.error || r.note).filter(Boolean))];
+                return html`<span class="warn" role="status"
+                  title=${'Upstream quota could not be read for ' + local.length + ' account'
+                    + (local.length === 1 ? '' : 's')
+                    + (errs.length ? ': ' + errs.join(' · ') : '')
+                    + '. Shown numbers are estimated from local recorded usage today.'}>
+                  ⚠ ${local.length} estimated from local usage</span>`; })()}
+              ${failed.length ? (() => { const errs = [...new Set(failed.map((r) => r.error).filter(Boolean))];
+                return html`<span class="warn" role="status"
                 title=${'No trusted reading for ' + failed.length + ' account'
-                  + (failed.length === 1 ? '' : 's') + (failed[0].error ? ': ' + failed[0].error : '')
+                  + (failed.length === 1 ? '' : 's')
+                  + (errs.length ? ': ' + errs.join(' · ') : ' (stale anchor)')
                   + '. Their quota is unknown, not zero, and is not counted in the sum.'}>
-                ⚠ ${failed.length} reading${failed.length === 1 ? '' : 's'} failed</span>` : null}
+                ⚠ ${failed.length} reading${failed.length === 1 ? '' : 's'} failed${errs.length ? '' : ' (stale)'}</span>`; })() : null}
               ${(uqReadings.length || uqFetcher) ? html`<${Button} variant="ghost" sm icon="sync"
                 disabled=${uqBusy} title="Refreshes upstream quota for every provider, not just this one"
                 onClick=${async () => { setUqBusy(true);
@@ -2114,7 +2169,7 @@
         const syncProvider = () => doAct('sync', async () => {
           if (!firstConn) return;
           const r = await api('/v1/provider-connections/' + encodeURIComponent(firstConn.id) + '/sync-models', { method:'POST' });
-          say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok)); reload(); });
+          say(r && r.ok ? (r.synced || 0) + ' models synced' + (r.detail ? ' — ' + r.detail : '') : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok)); reload(); });
         const randomProxy = (c) => doAct('proxy' + c.id, async () => {
           if (!proxySel) { say('Still reading the proxy pool — try again in a moment', false); return; }
           if (proxySel.failed) { say('Could not read the proxy pool, so no proxy was set', false); return; }
@@ -2243,9 +2298,9 @@
             </div>
             <div class="pv2-acts">
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id}
-                onClick=${() => tc(c, true)}>Test message<//>
+                title="Sends one real message; the backend picks the probe model" onClick=${() => tc(c, 'message')}>Test message<//>
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id}
-                onClick=${() => tc(c, false)}>Test key<//>
+                title="Checks auth/quota/models only — sends no message" onClick=${() => tc(c, 'key')}>Test key<//>
               <label class="pv2-check"><input type="checkbox" role="switch" checked=${!!c.enabled}
                 aria-label=${(c.enabled ? 'Disable ' : 'Enable ') + (c.name || c.id)}
                 onChange=${(e) => { const enabled = e.currentTarget.checked;
@@ -2270,6 +2325,7 @@
           const noQuota = !quotaWindows(c).length
             && !(d.acct[c.id] && d.acct[c.id].balance != null);
           const noReading = c.enabled && st.k === 'ok' && noQuota && qSchema.total > 0;
+          const rerr = noReading ? readingError(c) : '';
           const statusLabel = noReading ? 'No reading' : st.k === 'ok' ? 'OK' : st.label;
           const statusTone = !c.enabled ? 'off' : noReading ? 'err'
             : st.tone === 'err' ? 'err' : st.tone === 'warn' ? 'warn' : '';
@@ -2292,7 +2348,8 @@
                 onClick=${() => copyText(c.id, 'account ID')}>#${g.conns.indexOf(c) + 1}<span class="pv2-acct-idpart"> · ${shortId(c.id)}</span></button>
               <span class=${'pv2-acct-status' + (statusTone ? ' ' + statusTone : '')}
                 title=${noReading
-                  ? 'No quota reading for this account yet. Unknown is not zero: it still routes, and selection learns from real errors.'
+                  ? (rerr ? 'No quota reading — ' + rerr + '. ' : 'No quota reading for this account yet. ')
+                    + 'Unknown is not zero: it still routes, and selection learns from real errors.'
                   : st.label}>
                 <span class=${'pv2-dot' + (dotCls ? ' ' + dotCls : '')} aria-hidden="true"></span>${statusLabel}</span>
             </div>
@@ -2306,8 +2363,8 @@
             ${badges.some(Boolean) && html`<div class="pv2-chips">${badges}</div>`}
             ${quotaSection(c, true)}
             <div class="pv2-acts">
-              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test message<//>
-              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, false)}>Test key<//>
+              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} title="Sends one real message; the backend picks the probe model" onClick=${() => tc(c, 'message')}>Test message<//>
+              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} title="Checks auth/quota/models only — sends no message" onClick=${() => tc(c, 'key')}>Test key<//>
               <${IconButton} icon="edit" title="Edit account" onClick=${() => od({ kind:'conn', conn:c })} />
               <${IconButton} icon="lan" title="Set a random proxy from the pool (any not known dead; the result says if it is untested)" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
               <${IconButton} icon="delete" title="Delete account" disabled=${!!b} onClick=${(e) => {
@@ -2390,14 +2447,125 @@
           }
           reload(); });
         const testModel = (m) => doAct('mtest', async () => {
-          const c = g.conns.find((x) => x.enabled) || g.conns[0];
-          if (!c) { say('No account to test with', false); return; }
+          const c = orderedConns.find((x) => x.enabled);
+          if (!c) { say('No enabled account to test with', false); return; }
           const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
             { method:'POST', headers:{ 'content-type':'application/json' },
-              body: JSON.stringify({ model:m }) });
-          say(m + ' via ' + (c.name || c.id) + ': ' + (v && v.ok
+              body: JSON.stringify({ mode:'message', model:m }) });
+          say(m + ' message test via ' + (c.name || c.id) + ': ' + (v && v.ok
               ? 'ok · ' + (v.latency_ms || 0) + 'ms'
-              : ((v && v.detail) || 'Test failed')), !!(v && v.ok)); reload(); });
+              : 'failed' + (v && v.failureClass ? ' (' + v.failureClass
+                  + (v.httpStatus ? ', HTTP ' + v.httpStatus : '') + ')' : '')
+                + ' — ' + ((v && v.detail) || 'no reason given')), !!(v && v.ok)); reload(); });
+        // Test every model the current filter shows (free-only, search,
+        // visibility all apply — the target list is a snapshot of
+        // modelRows), through the first enabled account, 3 at a time.
+        // Auto-hide touches ONLY failureClass 'permanent' (model gone /
+        // auth / billing): 429, transient and egress-blocked models stay
+        // visible, because they may work in a minute or from elsewhere.
+        const mtestBadge = (m) => { const r = mtestRun && mtestRun.results[m];
+          if (!r) return null;
+          if (r.state === 'queued') return html`<${Badge}>queued<//>`;
+          if (r.state === 'skipped') return html`<${Badge}>not tested<//>`;
+          if (r.state === 'testing') return html`<${Badge} tone="warn" dot>testing…<//>`;
+          if (r.state === 'pass') return html`<${Badge} tone="ok" dot
+            title=${'Message test passed' + (r.detail ? ' — ' + r.detail : '')}>pass${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}<//>`;
+          const why = [r.failureClass, r.httpStatus ? 'HTTP ' + r.httpStatus : '']
+            .filter(Boolean).join(' · ');
+          return html`<${Badge} tone=${r.failureClass === 'permanent' ? 'err' : 'warn'} dot
+            title=${'Message test failed' + (why ? ' (' + why + ')' : '')
+              + (r.detail ? ' — ' + r.detail : '')
+              + (r.hiddenNow ? ' · auto-hidden' : r.failureClass && r.failureClass !== 'permanent'
+                  ? ' · kept visible (not permanent)' : '')}>
+            fail${why ? ' · ' + why : ''}${r.detail ? ' · ' + r.detail : ''}<//>`; };
+        const undoAutoHide = () => { const u = mtestUndo.current; if (!u) return;
+          mtestUndo.current = null;
+          doAct('mhide', async () => { await restoreHidden(u.prior);
+            setMtestRun((r) => r ? { ...r, hiddenCount:0,
+              results:Object.fromEntries(Object.entries(r.results)
+                .map(([m, v]) => [m, { ...v, hiddenNow:false }])) } : r);
+            say('Restored ' + u.names.length + ' auto-hidden model'
+              + (u.names.length === 1 ? '' : 's') + ' to previous visibility');
+            reload(); }); };
+        const testAllModels = async () => {
+          if (mtestRun && mtestRun.running) return;
+          const c = orderedConns.find((x) => x.enabled);
+          if (!c) { say('No enabled account to test models with', false); return; }
+          const targets = modelRows.map((r) => r.m);
+          if (!targets.length) { say('No models shown by the current filter', false); return; }
+          const autoHide = autoHideFailed;
+          const wasHidden = new Set(modelRows.filter((r) => r.hidden).map((r) => r.m));
+          mtestCancel.current = false; mtestUndo.current = null;
+          const results = {};
+          targets.forEach((m) => { results[m] = { state:'queued' }; });
+          const run = { running:true, cancelled:false, total:targets.length, done:0,
+            passed:0, failed:0, hiddenCount:0, autoHide,
+            accountName:c.name || c.id, results };
+          let lastPaint = 0;
+          const paint = (force) => { const t = Date.now();
+            if (!force && t - lastPaint < 150) return;
+            lastPaint = t;
+            setMtestRun({ ...run, results:{ ...results } }); };
+          paint(true);
+          let next = 0;
+          const worker = async () => {
+            while (!mtestCancel.current) {
+              const i = next++; if (i >= targets.length) return;
+              const m = targets[i];
+              results[m] = { state:'testing' }; paint();
+              try {
+                const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
+                  { method:'POST', headers:{ 'content-type':'application/json' },
+                    body: JSON.stringify({ mode:'message', model:m }) });
+                results[m] = v && v.ok
+                  ? { state:'pass', latencyMs:v.latency_ms || 0, detail:v.detail || '' }
+                  : { state:'fail', latencyMs:(v && v.latency_ms) || 0,
+                      failureClass:(v && v.failureClass) || 'unknown',
+                      httpStatus:(v && v.httpStatus) || null,
+                      detail:(v && v.detail) || 'no reason given' };
+              } catch (e) {
+                // A thrown call proves nothing about the model: class
+                // unknown, never auto-hidden.
+                results[m] = { state:'fail', failureClass:'unknown',
+                  detail:(e && e.message) || 'Test failed' };
+              }
+              run.done++;
+              if (results[m].state === 'pass') run.passed++; else run.failed++;
+              paint();
+            } };
+          await Promise.all([worker(), worker(), worker()]);
+          run.running = false; run.cancelled = mtestCancel.current;
+          targets.forEach((m) => { if (results[m].state === 'queued')
+            results[m] = { state:'skipped' }; });
+          const permanent = targets.filter((m) => results[m].state === 'fail'
+            && results[m].failureClass === 'permanent' && !wasHidden.has(m));
+          const kept = targets.filter((m) => results[m].state === 'fail'
+            && results[m].failureClass !== 'permanent').length;
+          let hideError = '';
+          if (autoHide && permanent.length) {
+            const prior = priorHidden(permanent);
+            try {
+              const r = await batchVisibility('hide', permanent, { provider:g.id }, () => reload());
+              if (r.entries_changed) {
+                permanent.forEach((m) => { results[m] = { ...results[m], hiddenNow:true }; });
+                run.hiddenCount = permanent.length;
+                mtestUndo.current = { names:permanent.slice(), prior };
+              }
+            } catch (e) { hideError = (e && e.message) || 'auto-hide failed'; }
+          }
+          paint(true);
+          const summary = (run.cancelled ? 'Model tests cancelled · ' : 'Model tests via '
+              + run.accountName + ': ')
+            + run.passed + ' passed, ' + run.failed + ' failed of ' + run.done + ' tested'
+            + (run.hiddenCount ? ' · ' + run.hiddenCount + ' permanently failed hidden' : '')
+            + (kept ? ' · ' + kept + ' kept visible (429/transient/egress/unknown)' : '')
+            + (!autoHide && permanent.length
+              ? ' · ' + permanent.length + ' permanent failure'
+                + (permanent.length === 1 ? '' : 's') + ' left visible (auto-hide off)' : '')
+            + (hideError ? ' · auto-hide failed: ' + hideError : '');
+          if (run.hiddenCount) say(summary, !run.failed, 'Undo', undoAutoHide);
+          else say(summary, !run.failed && !hideError);
+          reload(); };
         const website = typeof safeHttpUrl === 'function' ? safeHttpUrl(p.website) : null;
         return html`<div class="pv2-stack">
           <div><${Button} variant="ghost" sm icon="arrow_back" onClick=${back}>All providers<//></div>
@@ -2543,7 +2711,8 @@
                 title="Clears the Proxy URL typed on each selected account. Pinned pool exits stay."
                 onClick=${() => bulk('rmproxy', (c) => patchConn(c.id, { proxy_url:null }), 'Account proxy URLs removed (pins kept)')}>Remove proxies from selected (${selConns.filter((c) => cProxy(c)).length})<//>
               <${Button} variant="ghost" sm icon="play_arrow" disabled=${b === 'testall'}
-                onClick=${() => bt('provider', g.id)}>Test all<//>
+                title="Checks each enabled account's key (auth/quota/models) — sends no messages"
+                onClick=${() => bt('provider', g.id)}>Test all keys<//>
               <${Button} variant="ghost" sm icon="swap_vert"
                 onClick=${() => setPanel(panel === 'reorder' ? '' : 'reorder')}>Reorder<//>
               <${Button} variant="primary" sm icon="add"
@@ -2579,8 +2748,9 @@
                   ? ' · ' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters' : ''}</span>
                 <${Button} variant="ghost" sm onClick=${() => bulk('btest', async (c) => {
                   const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
-                    { method:'POST', headers:{ 'content-type':'application/json' } });
-                  if (!v || !v.ok) throw new Error((v && v.detail) || 'failed'); }, 'Tested')}>Test selected<//>
+                    { method:'POST', headers:{ 'content-type':'application/json' },
+                      body: JSON.stringify({ mode:'key' }) });
+                  if (!v || !v.ok) throw new Error((v && v.detail) || 'failed'); }, 'Key-tested')}>Test selected keys<//>
                 <${Button} variant="ghost" sm onClick=${() => bulk('ben', (c) => patchConn(c.id, { enabled:true }), 'Enabled')}>Enable<//>
                 <${Button} variant="ghost" sm onClick=${() => bulk('bdis', (c) => patchConn(c.id, { enabled:false }), 'Disabled')}>Disable<//>
                 <${Button} variant="ghost" sm disabled=${b === 'sync'} onClick=${syncProvider}>${b === 'sync' ? 'Syncing…' : 'Sync models'}<//>
@@ -2624,13 +2794,13 @@
           <//>
           <${Card} title=${'Available models ' + modelNames.size}
             actions=${html`<span class="pv2-bulk">
-              <${Button} variant="ghost" sm icon="visibility" disabled=${!g.conns.length || !modelNames.size}
+              <${Button} variant="ghost" sm icon="visibility" disabled=${!g.conns.length || !modelNames.size || !!(mtestRun && mtestRun.running)}
                 onClick=${() => doAct('showall', async () => {
                   const r = await batchVisibility('show', Array.from(modelNames), { provider:g.id }, () => reload());
                   say('All models shown on ' + r.connections_matched + ' accounts · '
                     + r.entries_changed + ' entries changed');
                   reload(); })}>Show all<//>
-              <${Button} variant="ghost" sm icon="visibility_off" disabled=${!g.conns.length || !modelNames.size}
+              <${Button} variant="ghost" sm icon="visibility_off" disabled=${!g.conns.length || !modelNames.size || !!(mtestRun && mtestRun.running)}
                 onClick=${() => { const names = Array.from(modelNames);
                   doAct('hideall', async () => {
                     if (window.uiConfirmDialog && !await window.uiConfirmDialog('Hide all models?',
@@ -2644,7 +2814,7 @@
                         await restoreHidden(prior);
                         say('Model visibility restored to how it was'); reload(); }));
                     reload(); }); }}>Hide all<//>
-              <${Button} variant="ghost" sm icon="sync" disabled=${!g.conns.length || b === 'sync'}
+              <${Button} variant="ghost" sm icon="sync" disabled=${!g.conns.length || b === 'sync' || !!(mtestRun && mtestRun.running)}
               onClick=${syncProvider}>${b === 'sync' ? 'Syncing…' : 'Sync'}<//></span>`}>
             <div class="pv2-stack">
               <${Toolbar} label="Model filters" wrap>
@@ -2661,6 +2831,35 @@
                 <span class="ui-small ui-muted">${modelRows.length} shown ·
                   hidden models leave <span class="ui-mono">/v1/models</span> and routing</span>
               <//>
+              <div class="pv2-bulk" role="toolbar" aria-label="Model test actions">
+                ${mtestRun && mtestRun.running
+                  ? html`<${Button} variant="ghost" sm icon="stop"
+                      onClick=${() => { mtestCancel.current = true; }}>Cancel model tests<//>`
+                  : html`<${Button} variant="ghost" sm icon="play_arrow"
+                      disabled=${!modelRows.length || !g.conns.some((c) => c.enabled)}
+                      title="Sends one message per model shown by the current filter, through the first enabled account, 3 at a time"
+                      onClick=${testAllModels}>Test all models (${modelRows.length} shown)<//>`}
+                <label class="pv2-check" title="After the run, hide models that failed permanently (model gone, auth, billing). Rate-limited, transient and egress-blocked models stay visible.">
+                  <input type="checkbox" checked=${autoHideFailed}
+                    disabled=${!!(mtestRun && mtestRun.running)}
+                    onChange=${(e) => setAutoHideFailed(e.currentTarget.checked)} />
+                  Auto-hide permanently failed</label>
+                <span class="ui-small ui-muted">one message per shown model · first enabled account</span>
+              </div>
+              ${mtestRun && html`<div class="pv2-testbar" role="status" aria-live="polite" style="margin:0">
+                <span>${mtestRun.running ? 'Testing models via ' + mtestRun.accountName
+                    : 'Model tests' + (mtestRun.cancelled ? ' cancelled' : ' finished')
+                      + ' via ' + mtestRun.accountName}
+                  · <b>${mtestRun.done}/${mtestRun.total}</b>
+                  · ${mtestRun.passed} passed${mtestRun.failed ? ' · ' + mtestRun.failed + ' failed' : ''}
+                  ${mtestRun.hiddenCount ? ' · ' + mtestRun.hiddenCount + ' hidden' : ''}</span>
+                <span class="track"><span class="fill" style=${'width:'
+                  + (mtestRun.total ? Math.round(mtestRun.done / mtestRun.total * 100) : 0) + '%'}></span></span>
+                ${!mtestRun.running && mtestRun.hiddenCount
+                  ? html`<${Button} variant="ghost" sm onClick=${undoAutoHide}>Undo hide (${mtestRun.hiddenCount})<//>` : null}
+                ${!mtestRun.running
+                  ? html`<${Button} variant="ghost" sm onClick=${() => setMtestRun(null)}>Dismiss<//>` : null}
+              </div>`}
             ${modelRows.length ? html`<div class="pv2-mgrid">${modelRows.slice(0, mlimit).map((r) => {
               const tags = window.modelTags ? window.modelTags(r.meta, r.m) : [];
               return html`<article key=${r.m} class=${'pv2-mcard' + (r.hidden ? ' is-hidden' : '')}>
@@ -2676,11 +2875,12 @@
                   ${num(r.meta.maxOutputTokens) ? html`<${Badge} title="Max output tokens">out ${fmtCtx2(num(r.meta.maxOutputTokens))}<//>` : null}
                   ${r.meta.supportsReasoning ? html`<${Badge}>thinking<//>` : null}
                 </div>
+                <div class="pv2-mtestslot">${mtestBadge(r.m)}</div>
                 <div class="pv2-acts">
-                  <${IconButton} icon="play_arrow" title="Test this model" disabled=${b === 'mtest' || !g.conns.length} onClick=${() => testModel(r.m)} />
+                  <${IconButton} icon="play_arrow" title="Test this model (one message, first enabled account)" disabled=${b === 'mtest' || !g.conns.length || !!(mtestRun && mtestRun.running)} onClick=${() => testModel(r.m)} />
                   <${IconButton} icon=${r.hidden ? 'visibility' : 'visibility_off'}
                     title=${r.hidden ? 'Show model' : 'Hide model'}
-                    disabled=${b === 'mhide' || !g.conns.length}
+                    disabled=${b === 'mhide' || !g.conns.length || !!(mtestRun && mtestRun.running)}
                     onClick=${() => setModelHidden(r.m, !r.hidden)} />
                   <${IconButton} icon="content_copy" title=${'Copy gateway id ' + gatewayId(g.id, r.m)}
                     onClick=${() => copyText(gatewayId(g.id, r.m))} />
@@ -3390,7 +3590,7 @@
           <div class="pv2-bulk">
             <${Button} variant="ghost" sm icon="sync" disabled=${busy === 'sync'} onClick=${() => act('sync', async () => {
               const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-              say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok)); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync models'}<//>
+              say(r && r.ok ? (r.synced || 0) + ' models synced' + (r.detail ? ' — ' + r.detail : '') : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok)); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync models'}<//>
             <${Button} variant="ghost" sm icon="save" disabled=${busy === 'extras'} onClick=${saveX}>Save headers & timeout<//>
           </div>
           <${Field} label="Account probe">
@@ -3449,14 +3649,14 @@
           loadM(); load(); });
         const testOne = async (x) => {
           const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
-            { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify({ model:x.model }) });
+            { method:'POST', headers:{ 'content-type':'application/json' }, body: JSON.stringify({ mode:'message', model:x.model }) });
           return v; };
         const testable = cards.filter((y) => !y.hidden);
         const testAll = async () => {
           if (m.testing || !testable.length) return;
           if (!await window.uiConfirmDialog('Test visible models',
             'Test ' + testable.length + ' visible model' + (testable.length === 1 ? '' : 's')
-            + '? Each test sends one upstream request, run sequentially — this can take a while and may cost quota.', 'Test')) return;
+            + '? Each test sends one message, run sequentially — this can take a while and may cost quota.', 'Test')) return;
           testStop.current = false;
           setM((s) => ({ ...s, testing:true }));
           let ok = 0, fail = 0;
@@ -3494,7 +3694,7 @@
             <div class="pv2-bulk" role="toolbar" aria-label="Model bulk actions">
               <${Button} variant="ghost" sm icon="sync" disabled=${busy === 'sync'} onClick=${() => act('sync', async () => {
                 const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-                say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok));
+                say(r && r.ok ? (r.synced || 0) + ' models synced' + (r.detail ? ' — ' + r.detail : '') : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok));
                 loadM(); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync'}<//>
               ${m.testing
                 ? html`<${Button} variant="ghost" sm icon="stop" onClick=${() => { testStop.current = true; }}>Cancel tests<//>`

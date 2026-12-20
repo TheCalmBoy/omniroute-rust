@@ -630,7 +630,11 @@ pub async fn probe_candidate(candidate: &Candidate) -> BaseUrlProbe {
     }
 }
 
-async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<Option<String>, String> {
+async fn fetch_text(
+    client: &reqwest::Client,
+    url: &str,
+    limit: usize,
+) -> Result<Option<String>, String> {
     let response = client
         .get(url)
         .header(
@@ -647,7 +651,7 @@ async fn fetch_text(client: &reqwest::Client, url: &str) -> Result<Option<String
     if !response.status().is_success() {
         return Err(format!("fetch {url}: HTTP {}", response.status()));
     }
-    let text = crate::upstream::executor::read_response_text_capped(response, 4 * 1024 * 1024)
+    let text = crate::upstream::executor::read_response_text_capped(response, limit)
         .await
         .map_err(|e| format!("fetch {url}: {e}"))?;
     Ok(Some(text))
@@ -672,7 +676,13 @@ pub async fn discover_all(
         .unwrap_or_default();
 
     let client = crate::model_catalog::client_for(MODELS_DEV_URL);
-    let models_dev = match fetch_text(&client, MODELS_DEV_URL).await {
+    let models_dev = match fetch_text(
+        &client,
+        MODELS_DEV_URL,
+        crate::upstream::executor::MAX_CATALOG_BODY_BYTES,
+    )
+    .await
+    {
         Ok(Some(text)) => match serde_json::from_str::<Value>(&text) {
             Ok(doc) => models_dev_candidates(&doc),
             Err(e) => {
@@ -697,7 +707,7 @@ pub async fn discover_all(
                 let path = ts_registry_path(&id);
                 let url = format!("{TS_REGISTRY_RAW_BASE}/{path}/index.ts");
                 let evidence = format!("{TS_REGISTRY_EVIDENCE_BASE}/{path}/index.ts");
-                let result = fetch_text(&client, &url)
+                let result = fetch_text(&client, &url, 4 * 1024 * 1024)
                     .await
                     .map(|text| text.map(|t| parse_ts_registry(&t, &evidence)));
                 (id, result)

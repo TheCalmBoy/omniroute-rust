@@ -186,6 +186,30 @@ async fn authcheck_chat(
     }
 }
 
+/// Auth-gated models listing: Test key proves the saved key here,
+/// with no inference, so wrong key 401s and right key lists.
+async fn authcheck_models_list(
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let ok = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        == Some("Bearer k-live");
+    if ok {
+        (
+            axum::http::StatusCode::OK,
+            axum::Json(json!({"data": [{"id": "mock-model"}]})),
+        )
+            .into_response()
+    } else {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            axum::Json(json!({"error": {"message": "bad key", "type": "authentication_error"}})),
+        )
+            .into_response()
+    }
+}
+
 /// Models-listing mock: OpenAI `{data:[{id}]}` shape.
 async fn sync_models_list(
     axum::extract::State(seen): axum::extract::State<Seen>,
@@ -197,6 +221,16 @@ async fn sync_models_list(
             {"id": "sync-model-a", "contextWindow": 128000, "input": ["text", "image"]},
             {"id": "sync-model-b"}
         ]})),
+    )
+        .into_response()
+}
+
+/// Beta provider models listing: Test key proves auth here with no
+/// inference; POST on the same path stays the chat alias below.
+async fn beta_models_list() -> axum::response::Response {
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(json!({"data": [{"id": "mock-model"}]})),
     )
         .into_response()
 }
@@ -317,7 +351,8 @@ fn mock_router(seen: Seen) -> Router {
         .route("/emptysync/v1/models", get(|| async { axum::Json(json!({"data": []})) }))
         .route("/bgsync/v1/models", get(bg_sync_models_list))
         .route("/authcheck/v1/chat/completions", post(authcheck_chat))
-        .route("/beta/v1/models", post(openai_chat))
+        .route("/authcheck/v1/models", get(authcheck_models_list))
+        .route("/beta/v1/models", post(openai_chat).get(beta_models_list))
         .route("/zen/v1/chat/completions", post(zen_chat))
         .route("/zen-accounts/v1/chat/completions", post(zen_accounts_chat))
         .route("/zen/v1/models", get(zen_models_list))
@@ -5122,14 +5157,16 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     let v = r.json::<Value>().await.unwrap();
     let pconn_id = v["connection"]["id"].as_str().unwrap().to_string();
 
-    // test connection → ok
+    // test connection → ok. No body defaults to Test key: auth/models
+    // only, no inference (Pedro: Test key must not send a model request).
     let r = client
         .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
         .header("authorization", format!("Bearer {token}"))
         .send().await.unwrap();
     assert_eq!(r.status(), 200);
     let v = r.json::<Value>().await.unwrap();
-    assert_eq!(v["ok"], true);
+    assert_eq!(v["ok"], true, "test key verdict: {v}");
+    assert_eq!(v["mode"], "key");
 
     // batch test: mode=all probes the live connection with the original shape
     let r = client

@@ -1841,7 +1841,12 @@ fn probe_model(
     // An explicit per-connection model always wins, then the registry default.
     // The public Go directory is *not* an entitlement list (a subscription key
     // can use ids it does not publish), so it must not narrow this choice.
-    if let Some(saved) = conn.model_list.first().cloned() {
+    if let Some(saved) = conn
+        .model_list
+        .iter()
+        .find(|m| !conn.hidden_models.contains(m) && !is_retired_probe_model(&entry.id, m))
+        .cloned()
+    {
         // An imported OpenRouter list headed by the paid `auto` router
         // probes as 402 on free-only keys; test the free router instead.
         if entry.id == "openrouter" && saved == "auto" {
@@ -1860,7 +1865,7 @@ fn probe_model(
     if let Some(synced) = conn
         .synced_models
         .iter()
-        .find(|m| !conn.hidden_models.contains(m))
+        .find(|m| !conn.hidden_models.contains(m) && !is_retired_probe_model(&entry.id, m))
         .cloned()
     {
         return synced;
@@ -1870,6 +1875,92 @@ fn probe_model(
         .first()
         .cloned()
         .unwrap_or_else(|| "gpt-4o-mini".to_string())
+}
+
+
+/// Models upstream has retired: probing one reports a healthy key as
+/// broken (Groq retired its Llama 3.1/3.3 chat ids; imported model lists
+/// still head with them). Skipped when choosing a probe model; an
+/// explicit per-model test still tests exactly what was asked.
+pub(crate) fn is_retired_probe_model(provider: &str, model: &str) -> bool {
+    provider == "groq"
+        && matches!(
+            model,
+            "llama-3.1-8b-instant"
+                | "llama-3.3-70b-versatile"
+                | "llama-3.1-70b-versatile"
+                | "llama3-8b-8192"
+                | "llama3-70b-8192"
+                | "mixtral-8x7b-32768"
+                | "gemma2-9b-it"
+        )
+}
+
+/// Failure class for a test verdict. `permanent` is the auto-hide set
+/// Pedro chose: 404/401/403/billing. 429 and transient network/5xx
+/// stay visible; a 403 security-policy egress block is not a key
+/// rejection and must never hide a model.
+pub(crate) fn classify_test_failure(status: Option<u16>, detail: &str) -> &'static str {
+    let lower = detail.to_ascii_lowercase();
+    if lower.contains("security policy") || lower.contains("egress_blocked") {
+        return "egress_blocked";
+    }
+    match status {
+        Some(429) => "rate_limited",
+        Some(401) | Some(402) | Some(403) | Some(404) | Some(410) => "permanent",
+        Some(500..=599) => "transient",
+        _ if lower.contains("insufficient credits")
+            || lower.contains("credits exhausted")
+            || lower.contains("billing") =>
+        {
+            "permanent"
+        }
+        _ if lower.contains("timed out")
+            || lower.contains("timeout")
+            || lower.contains("network")
+            || lower.contains("connection") =>
+        {
+            "transient"
+        }
+        _ => "unknown",
+    }
+}
+
+/// HTTP status embedded in a probe detail (`HTTP 404: ...`).
+pub(crate) fn status_from_detail(detail: &str) -> Option<u16> {
+    detail
+        .strip_prefix("HTTP ")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|code| code.trim().parse::<u16>().ok())
+}
+
+/// Models-listing URL for one connection, or `None` when the provider
+/// has no listing to ask (search/fetch APIs). Cloudflare Workers AI
+/// has no OpenAI-style `GET /ai/v1/models` — it answers 7001 "GET not
+/// supported for requested URI"; its catalogue is
+/// `GET /accounts/{id}/ai/models/search`.
+pub(crate) fn models_listing_url(
+    conn: &crate::server::providers_admin::ProviderConnection,
+    base: &str,
+) -> Option<String> {
+    if crate::registry::is_cloudflare_ai(&conn.provider) {
+        let normalized =
+            crate::registry::cloudflare_ai_base(Some(base), conn.account_id.as_deref())?;
+        let account = normalized.split("/accounts/").nth(1)?.split('/').next()?;
+        return Some(format!(
+            "https://api.cloudflare.com/client/v4/accounts/{account}/ai/models/search?per_page=100&page=1"
+        ));
+    }
+    if crate::search::SearchKind::resolve(
+        conn.search_provider.as_deref(),
+        &conn.provider,
+        Some(base),
+    )
+    .is_some()
+    {
+        return None;
+    }
+    Some(models_url_for(base))
 }
 
 /// Credentials a probe must use: the tested connection's own key, and its
@@ -1887,11 +1978,15 @@ pub(crate) fn connection_probe_creds(
         .filter(|k| crate::config::is_usable_api_key(k));
     // Own base or provider config/registry default, never the overlay
     // base naming a sibling account.
-    let base = if crate::registry::is_cloudflare_ai(&conn.provider) {
-        crate::registry::cloudflare_ai_base(conn.base_url.as_deref(), conn.account_id.as_deref())
-    } else {
-        None
+    // Cloudflare without a resolvable account id has no dialable
+    // base: falling through to the raw/placeholder base would dial
+    // `{account_id}` or the accounts root.
+    if crate::registry::is_cloudflare_ai(&conn.provider) {
+        let base =
+            crate::registry::cloudflare_ai_base(conn.base_url.as_deref(), conn.account_id.as_deref());
+        return (key, base);
     }
+    let base = None
     .or_else(|| conn
         .base_url
         .clone()
@@ -2119,6 +2214,56 @@ pub(crate) fn parse_models_list_with_metadata(
             .collect();
         return (ids, metadata);
     }
+    // Cloudflare model catalogue: `{result:[{name, task:{name},
+    // properties:[...]}]}`. Only chat-capable tasks belong in the
+    // synced chat roster; embedding/image/audio models would pollute
+    // routing and the Available Models list.
+    if let Some(result) = body.get("result").and_then(|r| r.as_array()) {
+        if result.iter().any(|m| m.get("name").is_some()) {
+            let models: Vec<(String, serde_json::Value)> = result
+                .iter()
+                .filter_map(|m| {
+                    let name = m.get("name")?.as_str()?.to_string();
+                    let task = m
+                        .pointer("/task/name")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("");
+                    if !task.is_empty()
+                        && !matches!(task, "Text Generation" | "Image-to-Text")
+                    {
+                        return None;
+                    }
+                    Some((name, m.clone()))
+                })
+                .collect();
+            let ids = models
+                .iter()
+                .map(|(id, value)| {
+                    let mut meta = metadata_from_model(format, value);
+                    if meta.context_window.is_none() {
+                        meta.context_window = value
+                            .get("properties")
+                            .and_then(|p| p.as_array())
+                            .and_then(|props| {
+                                props.iter().find(|prop| {
+                                    prop.get("property_id").and_then(|v| v.as_str())
+                                        == Some("context_window")
+                                })
+                            })
+                            .and_then(|prop| prop.get("value"))
+                            .and_then(|v| {
+                                v.as_i64()
+                                    .or_else(|| v.as_str().and_then(|t| t.parse().ok()))
+                            })
+                            .filter(|n| *n > 0);
+                    }
+                    metadata.insert(id.clone(), meta);
+                    id.clone()
+                })
+                .collect();
+            return (ids, metadata);
+        }
+    }
     let models: Vec<(String, serde_json::Value)> = body
         .get("data")
         .and_then(|d| d.as_array())
@@ -2138,14 +2283,18 @@ pub(crate) fn parse_models_list_with_metadata(
     (ids, metadata)
 }
 
-/// `POST /v1/provider-connections/{id}/test` — 1-token chat ping.
-/// Probe one connection with a 1-token chat ping (shared by the single test
-/// endpoint and the "test all" endpoint).
+/// Batch/test-all probe: a key test (auth/quota/models, no
+/// inference) — testing every account must not spend a completion
+/// per account or fail on a retired default model.
 pub async fn probe_connection(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
 ) -> (bool, u64, String) {
-    probe_connection_with_model(state, conn, None).await
+    let Some(entry) = state.registry.get(&conn.provider) else {
+        return (false, 0, format!("unknown provider '{}'", conn.provider));
+    };
+    let (ok, latency, detail, _status) = test_key_connection(state, conn, &entry).await;
+    (ok, latency, detail)
 }
 
 fn probe_wire_entry(
@@ -2492,6 +2641,205 @@ pub(crate) fn record_probe_verdict(
     }
 }
 
+/// Test key: prove auth/quota/models WITHOUT inference (Pedro
+/// 2026-12-20). Order: a wired quota/usage endpoint (auth + quota in
+/// one read), else the models listing (auth + catalogue), else — for
+/// search/fetch providers with neither — an honest "not proven".
+/// Returns (ok, latency_ms, detail, http_status).
+pub(crate) async fn test_key_connection(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    entry: &crate::registry::RegistryEntry,
+) -> (bool, u64, String, Option<u16>) {
+    let started = std::time::Instant::now();
+    let (key, base) = connection_probe_creds(state, conn);
+    let Some(base) = base else {
+        return (
+            false,
+            0,
+            format!(
+                "no upstream base for '{}' (Cloudflare needs an account id in the base URL or accountId)",
+                conn.provider
+            ),
+            None,
+        );
+    };
+    // Quota/usage endpoint first: it proves the key and reads quota.
+    if let Some(probe) = crate::usage_probe::probe_for(&conn.provider) {
+        let urls = probe.usage_urls(&base);
+        let mut last: (bool, u64, String, Option<u16>) =
+            (false, 0, "quota endpoint unreachable".into(), None);
+        for url in urls {
+            let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
+                &state.config,
+                &state.registry,
+                entry,
+                &conn.provider,
+                "model",
+                false,
+                key.clone(),
+                Some(base.clone()),
+            ) {
+                Ok(v) => v,
+                Err(e) => return (false, 0, e.message, None),
+            };
+            match crate::upstream::subscription::dispatch(
+                state,
+                &conn.provider,
+                &conn.id,
+                conn.proxy_url.as_deref(),
+                &url,
+                reqwest::Method::GET,
+                hdrs,
+                None,
+                20_000,
+                "key test network error",
+            )
+            .await
+            {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let latency = started.elapsed().as_millis() as u64;
+                    if (200..300).contains(&status) {
+                        return (
+                            true,
+                            latency,
+                            "key ok · auth + quota endpoint answered (no inference)".into(),
+                            Some(status),
+                        );
+                    }
+                    let text = resp.error_text().await.unwrap_or_default();
+                    last = (
+                        false,
+                        latency,
+                        format!(
+                            "HTTP {status}: {}",
+                            text.chars().take(200).collect::<String>()
+                        ),
+                        Some(status),
+                    );
+                }
+                Err(e) => {
+                    last = (
+                        false,
+                        started.elapsed().as_millis() as u64,
+                        e.message,
+                        None,
+                    );
+                }
+            }
+        }
+        // Auth/payment verdicts from the quota endpoint are definitive;
+        // anything else falls through to the models listing.
+        if matches!(last.3, Some(401) | Some(402) | Some(403)) {
+            return last;
+        }
+    }
+    if models_listing_url(conn, &base).is_some() {
+        return match fetch_models_listing(state, conn, entry, &base, key).await {
+            Ok((models, _)) => (
+                true,
+                started.elapsed().as_millis() as u64,
+                format!(
+                    "key ok · {} models listed (no inference)",
+                    models.len()
+                ),
+                Some(200),
+            ),
+            Err((status, detail)) => {
+                let detail = if matches!(status, Some(404) | Some(405)) {
+                    format!(
+                        "{detail} — models listing not supported here; key not proven, use Test message"
+                    )
+                } else {
+                    detail
+                };
+                (
+                    false,
+                    started.elapsed().as_millis() as u64,
+                    detail,
+                    status,
+                )
+            }
+        };
+    }
+    (
+        false,
+        started.elapsed().as_millis() as u64,
+        "no auth/quota/models endpoint for this provider; key not proven — use Test message"
+            .into(),
+        None,
+    )
+}
+
+/// Test message for a search/fetch connection: one minimal search
+/// through the provider's own wire format, never a chat completion
+/// (Firecrawl answered chat probes with HTTP 404).
+async fn probe_search_connection(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    kind: crate::search::SearchKind,
+) -> (bool, u64, String, Option<u16>) {
+    let started = std::time::Instant::now();
+    let (key, base) = connection_probe_creds(state, conn);
+    let base = base.unwrap_or_else(|| kind.default_base().to_string());
+    let req = crate::search::SearchRequest::parse(&json!({
+        "query": "ping", "max_results": 1
+    }))
+    .expect("static search probe request parses");
+    let upstream = crate::search::build_request(kind, &base, key.as_deref(), &req);
+    match crate::upstream::subscription::dispatch(
+        state,
+        &conn.provider,
+        &conn.id,
+        conn.proxy_url.as_deref(),
+        &upstream.url,
+        upstream.method,
+        upstream.headers,
+        upstream.body,
+        20_000,
+        "search test network error",
+    )
+    .await
+    {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let latency = started.elapsed().as_millis() as u64;
+            if (200..300).contains(&status) {
+                (
+                    true,
+                    latency,
+                    "search ok".into(),
+                    Some(status),
+                )
+            } else {
+                let text = resp.error_text().await.unwrap_or_default();
+                (
+                    false,
+                    latency,
+                    format!(
+                        "HTTP {status}: {}",
+                        text.chars().take(200).collect::<String>()
+                    ),
+                    Some(status),
+                )
+            }
+        }
+        Err(e) => (
+            false,
+            started.elapsed().as_millis() as u64,
+            e.message,
+            None,
+        ),
+    }
+}
+
+/// `POST /v1/provider-connections/{id}/test` — body
+/// `{mode: "key"|"message", model?}`. Test key proves
+/// auth/quota/models with no inference; Test message sends one real
+/// request (chat, or a minimal search for search providers). A pinned
+/// `model` implies message; no mode and no model defaults to key, so
+/// batch test-all no longer spends inference on every account.
 pub async fn provider_connections_test(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -2504,7 +2852,6 @@ pub async fn provider_connections_test(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
-    // optional per-model ping (parity: the original's per-model Test button)
     let test_body: Value = match crate::parse_json_object_body(&bytes) {
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -2514,6 +2861,19 @@ pub async fn provider_connections_test(
         .and_then(|m| m.as_str())
         .map(str::to_string)
         .filter(|m| !m.trim().is_empty());
+    let mode = match test_body.get("mode").and_then(|m| m.as_str()) {
+        Some("key") => "key",
+        Some("message") => "message",
+        Some(other) => {
+            return crate::errors::ApiError::new(
+                400,
+                format!("unknown test mode '{other}' (want key|message)"),
+            )
+            .into()
+        }
+        None if model_override.is_some() => "message",
+        None => "key",
+    };
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
             404,
@@ -2521,40 +2881,135 @@ pub async fn provider_connections_test(
         )
         .into();
     };
-    let Some(_base) = conn
-        .base_url
-        .clone()
-        .filter(|b| !b.trim().is_empty())
-        .or_else(|| state.base_url_for(&state.registry, &conn.provider))
-    else {
-        return crate::errors::ApiError::new(
-            500,
-            format!("no upstream base for '{}'", conn.provider),
-        )
-        .into();
+    let (ok, latency, detail, status, probed_model) = if mode == "key" {
+        let (ok, latency, detail, status) = test_key_connection(&state, &conn, &entry).await;
+        (ok, latency, detail, status, None)
+    } else if let Some(kind) = crate::search::SearchKind::resolve(
+        conn.search_provider.as_deref(),
+        &conn.provider,
+        conn.base_url.as_deref(),
+    ) {
+        let (ok, latency, detail, status) =
+            probe_search_connection(&state, &conn, kind).await;
+        (ok, latency, detail, status, Some("search".to_string()))
+    } else {
+        let probed_model = model_override
+            .clone()
+            .unwrap_or_else(|| probe_model(&conn, &entry));
+        let (ok, latency, detail) =
+            probe_connection_with_model(&state, &conn, model_override).await;
+        let status = status_from_detail(&detail);
+        (ok, latency, detail, status, Some(probed_model))
     };
-
-    // One probe implementation for every surface (this per-model Test button,
-    // the plain Test button, "test all" and the combo dry-run): it is lane-aware,
-    // so a free model is tested with the shape the anonymous lane requires
-    // instead of reporting a misleading `403 FreeTierError`.
-    let probed_model = model_override
-        .clone()
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| probe_model(&conn, &entry));
-    let (ok, latency, detail) = probe_connection_with_model(&state, &conn, model_override).await;
     record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
             "ok": ok,
+            "mode": mode,
             "provider": conn.provider,
             "model": probed_model,
             "latency_ms": latency,
             "detail": detail,
+            "httpStatus": status,
+            "failureClass": if ok { Value::Null } else { json!(classify_test_failure(status, &detail)) },
         })),
     )
         .into_response()
+}
+
+
+/// Fetch and parse one connection's models listing through its egress
+/// exit. Cloudflare's catalogue paginates (`result_info.total_pages`);
+/// every other listing is one page. Err carries (HTTP status, detail).
+pub(crate) async fn fetch_models_listing(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    entry: &crate::registry::RegistryEntry,
+    base: &str,
+    key: Option<String>,
+) -> Result<
+    (
+        Vec<String>,
+        std::collections::HashMap<String, crate::registry::ModelMetadata>,
+    ),
+    (Option<u16>, String),
+> {
+    let Some(first_url) = models_listing_url(conn, base) else {
+        return Err((
+            None,
+            "this provider has no models listing (search/fetch API)".to_string(),
+        ));
+    };
+    let (_, hdrs) = crate::upstream::executor::build_upstream_request(
+        &state.config,
+        &state.registry,
+        entry,
+        &conn.provider,
+        "model",
+        false,
+        key,
+        Some(base.to_string()),
+    )
+    .map_err(|e| (None, e.message))?;
+    let mut models = Vec::new();
+    let mut metadata = std::collections::HashMap::new();
+    let mut page = 1u32;
+    loop {
+        let url = if page == 1 {
+            first_url.clone()
+        } else {
+            first_url.replace("page=1", &format!("page={page}"))
+        };
+        let resp = crate::upstream::subscription::dispatch(
+            state,
+            &conn.provider,
+            &conn.id,
+            conn.proxy_url.as_deref(),
+            &url,
+            reqwest::Method::GET,
+            hdrs.clone(),
+            None,
+            30_000,
+            "model sync network error",
+        )
+        .await
+        .map_err(|e| (None, e.message))?;
+        let status = resp.status().as_u16();
+        let text = if (200..300).contains(&status) {
+            resp.text_capped(crate::upstream::executor::MAX_CATALOG_BODY_BYTES)
+                .await
+        } else {
+            resp.error_text().await
+        }
+        .map_err(|e| (Some(status), format!("body read failed: {e}")))?;
+        if !(200..300).contains(&status) {
+            return Err((
+                Some(status),
+                format!(
+                    "HTTP {status}: {}",
+                    text.chars().take(300).collect::<String>()
+                ),
+            ));
+        }
+        let body: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        let total_pages = body
+            .pointer("/result_info/total_pages")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .min(10) as u32;
+        let (page_models, page_metadata) =
+            parse_models_list_with_metadata(entry.format, &body);
+        models.extend(page_models);
+        metadata.extend(page_metadata);
+        if page >= total_pages {
+            break;
+        }
+        page += 1;
+    }
+    models.sort();
+    models.dedup();
+    Ok((models, metadata))
 }
 
 /// `POST /v1/provider-connections/{id}/sync-models` — pull the upstream
@@ -2590,6 +3045,15 @@ pub async fn provider_connections_sync_models(
     };
     let started = std::time::Instant::now();
     let subscription = crate::oauth::is_subscription_provider(&conn.provider);
+    // Search/fetch providers have no model listing to sync; saying so
+    // plainly beats a chat-shaped GET that 404s (Firecrawl).
+    if !subscription && models_listing_url(&conn, &base).is_none() {
+        return axum::Json(serde_json::json!({
+            "ok": true, "provider": entry.id, "synced": 0,
+            "detail": "search/fetch provider — no model listing to sync",
+        }))
+        .into_response();
+    }
     let body = if subscription {
         match crate::upstream::subscription::discover_models(&state, &id, &base).await {
             Ok(body) => body,
@@ -2606,98 +3070,47 @@ pub async fn provider_connections_sync_models(
             }
         }
     } else {
-        let url = models_url_for(&base);
-        // headers mirror the chat path so auth behaves identically
-        let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
-            &state.config,
-            &state.registry,
-            &entry,
-            &conn.provider,
-            "model",
-            false,
-            key,
-            Some(base),
-        ) {
-            Ok(v) => v,
-            Err(e) => return e.into(),
-        };
-        // Same egress dispatch as chat/background sync: account proxy pin,
-        // provider assignment and the global chain must apply, or a
-        // provider only reachable through a proxy syncs nothing while
-        // chat through the same account works.
-        let resp = match crate::upstream::subscription::dispatch(
-            &state,
-            &conn.provider,
-            &conn.id,
-            conn.proxy_url.as_deref(),
-            &url,
-            reqwest::Method::GET,
-            hdrs,
-            None,
-            30_000,
-            "model sync network error",
-        )
-        .await
-        {
-            Ok(r) => r,
-            Err(e) => {
-                state.audit(
-                    "provider_connection.sync_models",
-                    format!("id={id} network"),
-                    false,
-                );
-                return (
-                    axum::http::StatusCode::BAD_GATEWAY,
-                    axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
-                        "detail": e.message})),
-                )
-                    .into_response();
+        match fetch_models_listing(&state, &conn, &entry, &base, key).await {
+            Ok((models, metadata)) => {
+                // Reuse the shared persist path below via a synthetic
+                // listing body.
+                let data: Vec<Value> = models
+                    .iter()
+                    .map(|m| json!({"id": m}))
+                    .collect();
+                let mut body = json!({"data": data});
+                body["_metadata"] = serde_json::to_value(&metadata).unwrap_or(json!({}));
+                body
             }
-        };
-        let status = resp.status().as_u16();
-        let text = match if (200..300).contains(&status) {
-            resp.text_capped(crate::upstream::executor::MAX_CATALOG_BODY_BYTES).await
-        } else {
-            resp.error_text().await
-        } {
-            Ok(text) => text,
-            Err(e) => {
+            Err((status, detail)) => {
                 state.audit(
                     "provider_connection.sync_models",
-                    format!("id={id} body read failed"),
+                    format!("id={id} listing failed"),
                     false,
                 );
                 return (
                     axum::http::StatusCode::OK,
                     axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
-                        "status": status,
-                        "detail": format!("body read failed: {e}")})),
+                        "status": status, "detail": detail})),
                 )
                     .into_response();
             }
-        };
-        if !(200..300).contains(&status) {
-            state.audit(
-                "provider_connection.sync_models",
-                format!("id={id} HTTP {status}"),
-                false,
-            );
-            return (
-                axum::http::StatusCode::OK,
-                axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
-                    "status": status,
-                    "detail": text.chars().take(300).collect::<String>()})),
-            )
-                .into_response();
         }
-        serde_json::from_str(&text).unwrap_or(serde_json::json!({}))
     };
     let format = if subscription {
         crate::registry::Format::OpenAI
     } else {
         entry.format
     };
-    let (mut models, metadata) = parse_models_list_with_metadata(format, &body);
+    let (mut models, mut metadata) = parse_models_list_with_metadata(format, &body);
+    if let Some(saved) = body.get("_metadata") {
+        if let Ok(parsed) = serde_json::from_value::<
+            std::collections::HashMap<String, crate::registry::ModelMetadata>,
+        >(saved.clone())
+        {
+            metadata = parsed;
+        }
+    }
     models.sort();
     models.dedup();
     models.truncate(500);
@@ -3256,6 +3669,91 @@ mod tests {
             models_url_for("https://opencode.ai/inference/v1"),
             "https://opencode.ai/inference/v1/models"
         );
+    }
+
+    #[test]
+    fn cloudflare_listing_uses_models_search_not_ai_v1_models() {
+        // CF has no GET /ai/v1/models (7001); catalogue is models/search.
+        let mut conn = ProviderConnection {
+            custom_kind: None,
+            oauth: Default::default(),
+            id: "cf1".into(),
+            provider: "cloudflare-ai".into(),
+            name: String::new(),
+            api_key: None,
+            base_url: Some(
+                "https://api.cloudflare.com/client/v4/accounts/abc123/ai/v1".into(),
+            ),
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            search_provider: None,
+            account_id: None,
+            proxy_url: None,
+            model_list: Vec::new(),
+            synced_models: Vec::new(),
+            model_metadata: std::collections::HashMap::new(),
+            synced_at_ms: 0,
+            hidden_models: Vec::new(),
+            enabled: true,
+            priority: None,
+            created_at_ms: 0,
+            requires_plain_string_content: false,
+        };
+        assert_eq!(
+            models_listing_url(&conn, conn.base_url.as_deref().unwrap()).as_deref(),
+            Some("https://api.cloudflare.com/client/v4/accounts/abc123/ai/models/search?per_page=100&page=1")
+        );
+        // TS root + accountId field also resolves.
+        conn.base_url = Some("https://api.cloudflare.com/client/v4/accounts".into());
+        conn.account_id = Some("xyz789".into());
+        assert!(models_listing_url(&conn, conn.base_url.as_deref().unwrap())
+            .unwrap()
+            .contains("/accounts/xyz789/ai/models/search"));
+        // Search providers have no listing.
+        conn.provider = "firecrawl".into();
+        conn.account_id = None;
+        assert_eq!(
+            models_listing_url(&conn, "https://api.firecrawl.dev"),
+            None
+        );
+    }
+
+    #[test]
+    fn cloudflare_catalogue_parses_chat_tasks_only() {
+        use crate::registry::Format;
+        let body = serde_json::json!({"success": true, "result": [
+            {"name": "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+             "task": {"name": "Text Generation"},
+             "properties": [{"property_id": "context_window", "value": "131072"}]},
+            {"name": "@cf/baai/bge-base-en-v1.5",
+             "task": {"name": "Text Embeddings"}},
+            {"name": "@cf/black-forest-labs/flux-1-schnell",
+             "task": {"name": "Text-to-Image"}}
+        ], "result_info": {"total_pages": 1}});
+        let (models, metadata) = parse_models_list_with_metadata(Format::OpenAI, &body);
+        assert_eq!(models, vec!["@cf/meta/llama-3.1-8b-instruct-fp8-fast"]);
+        assert_eq!(
+            metadata[&models[0]].context_window,
+            Some(131072)
+        );
+    }
+
+    #[test]
+    fn test_failure_classes_match_auto_hide_rule() {
+        // Permanent: hide. 429/transient/egress: stay visible.
+        for status in [401, 402, 403, 404] {
+            assert_eq!(classify_test_failure(Some(status), "HTTP x"), "permanent");
+        }
+        assert_eq!(classify_test_failure(Some(429), "HTTP 429"), "rate_limited");
+        assert_eq!(classify_test_failure(Some(503), "HTTP 503"), "transient");
+        assert_eq!(
+            classify_test_failure(Some(403), "denied by security policy"),
+            "egress_blocked"
+        );
+        assert_eq!(classify_test_failure(None, "request timed out"), "transient");
+        assert!(is_retired_probe_model("groq", "llama-3.1-8b-instant"));
+        assert!(!is_retired_probe_model("groq", "openai/gpt-oss-20b"));
     }
 
     #[test]

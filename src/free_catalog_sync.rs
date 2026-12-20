@@ -82,7 +82,11 @@ pub const PENDING_FILE: &str = "free-catalog-sync-pending.json";
 /// rejected whole, keeping the last good overlay.
 const MAX_PROVIDERS: usize = 500;
 const MAX_MODELS: usize = 5_000;
-const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// mnfst data.json + sources.json. Raised from 4 MiB: catalog
+/// documents outgrow small caps (models.dev api.json already did),
+/// and the read is streamed with this hard cap plus provider/model
+/// sanity caps after parse, so a hostile body cannot OOM the gateway.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 /// Diff lists are capped for payload size; counts stay exact.
 const MAX_DIFF_ENTRIES: usize = 500;
 
@@ -695,12 +699,37 @@ fn push_model(providers: &mut Vec<CatalogProvider>, prev_provider: &CatalogProvi
 // Diff: currently merged catalog vs merged-with-candidate
 // ---------------------------------------------------------------------------
 
+/// Meaningful part of a base-URL provenance record. Re-probing the
+/// same endpoint refreshes `verifiedAt` (and may restate evidence /
+/// alternates) on every sync; counting that as a provider change made
+/// a routine sync report 111 of ~123 providers changed. Only who
+/// vouches, how strongly, what kind, and the probe outcome are diff.
+fn provenance_meaning(value: &Value) -> Value {
+    if value.is_null() {
+        return Value::Null;
+    }
+    json!({
+        "source": value.get("source").cloned().unwrap_or(Value::Null),
+        "confidence": value.get("confidence").cloned().unwrap_or(Value::Null),
+        "kind": value.get("kind").cloned().unwrap_or(Value::Null),
+        "probeOutcome": value
+            .pointer("/probe/outcome")
+            .cloned()
+            .unwrap_or(Value::Null),
+    })
+}
+
 fn field_changes(before: &Value, after: &Value, fields: &[&str]) -> Vec<Value> {
     let mut changes = Vec::new();
     for field in fields {
         let from = before.get(field).cloned().unwrap_or(Value::Null);
         let to = after.get(field).cloned().unwrap_or(Value::Null);
-        if from != to {
+        let meaningful = if *field == "baseUrlProvenance" {
+            provenance_meaning(&from) != provenance_meaning(&to)
+        } else {
+            from != to
+        };
+        if meaningful {
             changes.push(json!({"field": field, "from": from, "to": to}));
         }
     }
@@ -709,7 +738,7 @@ fn field_changes(before: &Value, after: &Value, fields: &[&str]) -> Vec<Value> {
 
 const PROVIDER_DIFF_FIELDS: &[&str] = &[
     "name", "category", "categories", "signupUrl", "baseUrl", "baseUrlProvenance",
-    "anonymousApiKey", "authType", "tos", "tosReason", "tosEvidenceUrl", "status", "provenance",
+    "anonymousApiKey", "authType", "tos", "tosReason", "tosEvidenceUrl", "status",
 ];
 const MODEL_DIFF_FIELDS: &[&str] = &[
     "displayName", "category", "freeType", "status", "context", "maxOutput", "modalities",
@@ -746,6 +775,7 @@ pub fn diff_catalog(
     let mut models_changed = Vec::new();
     let mut models_retired = Vec::new();
     let mut masked_by_local = Vec::new();
+    let mut metadata_only_providers = 0usize;
 
     for provider in &after.providers {
         match before_by_id.get(provider.id.as_str()) {
@@ -770,6 +800,12 @@ pub fn diff_catalog(
                         "category": provider.category,
                         "changes": changes,
                     }));
+                } else if previous.provenance != provider.provenance
+                    || previous.base_url_provenance != provider.base_url_provenance
+                {
+                    // Layer label / re-verification timestamp churn only:
+                    // real bookkeeping, not a provider change to review.
+                    metadata_only_providers += 1;
                 }
             }
         }
@@ -873,9 +909,26 @@ pub fn diff_catalog(
         }
     }
 
+    // Diff sanity: a sync that rewrites most of the catalog at once
+    // is either a source-format break or a counting bug until proven
+    // otherwise. Flag it so the dashboard holds auto-apply and the
+    // operator reviews instead of rubber-stamping 111 changes.
+    let catalog_providers = before.providers.len();
+    let sanity_warning = if catalog_providers >= 20
+        && providers_changed.len() * 2 > catalog_providers
+    {
+        Some(format!(
+            "implausible diff: {} of {} providers changed in one sync; review before applying",
+            providers_changed.len(),
+            catalog_providers
+        ))
+    } else {
+        None
+    };
     let counts = json!({
         "providersAdded": providers_added.len(),
         "providersChanged": providers_changed.len(),
+        "providersMetadataOnly": metadata_only_providers,
         "modelsAdded": models_added.len(),
         "modelsChanged": models_changed.len(),
         "modelsRetired": models_retired.len(),
@@ -894,6 +947,11 @@ pub fn diff_catalog(
     };
     json!({
         "counts": counts,
+        "sanity": {
+            "catalogProviders": catalog_providers,
+            "metadataOnlyProviders": metadata_only_providers,
+            "warning": sanity_warning,
+        },
         "truncated": truncated,
         "providersAdded": cap(providers_added),
         "providersChanged": cap(providers_changed),
@@ -1518,6 +1576,56 @@ mod tests {
         assert!(!diff["providersChanged"].as_array().unwrap().iter().any(|p| {
             p["changes"].as_array().unwrap().iter().any(|c| c["field"] == "description")
         }));
+    }
+
+    #[test]
+    fn diff_ignores_provenance_churn_and_flags_implausible_mass_change() {
+        // Pedro 2026-12-20: routine sync reported 111 providers changed
+        // / 42 models. Discovery re-verifies every endpoint, so layer
+        // provenance + verifiedAt churned for the whole catalog.
+        let provider = |i: usize, verified_at: i64, base: &str| {
+            json!({
+                "id": format!("p{i}"), "name": format!("P{i}"),
+                "baseUrl": base, "authType": "api-key",
+                "baseUrlProvenance": {
+                    "source": "models.dev", "confidence": "high",
+                    "verifiedAt": verified_at, "kind": "api-root",
+                    "evidenceUrl": "https://models.dev/api.json",
+                    "probe": {"outcome": "verified-models", "status": 200}
+                },
+                "models": [{"id": "m1", "category": "permanent", "status": "active"}]
+            })
+        };
+        let baseline: CatalogFile = serde_json::from_value(json!({
+            "providers": (0..30).map(|i| provider(i, 100, "https://api.example.com/v1")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        // Same endpoints, fresh verification timestamps only.
+        let churn: CatalogFile = serde_json::from_value(json!({
+            "providers": (0..30).map(|i| provider(i, 200, "https://api.example.com/v1")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let diff = diff_catalog(&baseline, None, &churn, None);
+        assert_eq!(diff["counts"]["providersChanged"], 0, "{diff}");
+        assert_eq!(diff["counts"]["providersMetadataOnly"], 30, "{diff}");
+        assert!(diff["sanity"]["warning"].is_null(), "{diff}");
+
+        // A real mass rewrite still shows, and sanity flags it for
+        // review instead of auto-apply.
+        let mass: CatalogFile = serde_json::from_value(json!({
+            "providers": (0..30).map(|i| provider(i, 200, "https://other.example.com/v1")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let diff = diff_catalog(&baseline, None, &mass, None);
+        assert_eq!(diff["counts"]["providersChanged"], 30, "{diff}");
+        assert!(
+            diff["sanity"]["warning"]
+                .as_str()
+                .is_some_and(|w| w.contains("30 of 30")),
+            "{diff}"
+        );
+        // Catalog bodies outgrew the old 4 MiB cap (models.dev).
+        assert!(MAX_BODY_BYTES >= 16 * 1024 * 1024);
     }
 
     #[test]

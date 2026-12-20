@@ -737,7 +737,7 @@ pub fn supports_vision(provider: &str, model: &str) -> bool {
             m.contains("qwen-vl") || m.contains("qwen2-vl") || m.contains("qwen3-vl")
         }
         "mistral" => m.contains("large") || m.contains("pixtral"),
-        "groq" => m.contains("vision") || m.contains("llama-4") || m.contains("llama-3.2"),
+        "groq" => m.contains("vision") || m.contains("qwen3.8"),
         "deepseek" | "glm" | "kimi" => m.contains("vl") || m.contains("vision"),
         _ => false,
     }
@@ -814,6 +814,9 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
         if entry.structured_output.is_some() {
             caps.supports_structured_output = entry.structured_output;
         }
+    }
+    if model == "search" && crate::search::SearchKind::for_provider(provider).is_some() {
+        caps.output = vec!["search".to_string()];
     }
     caps
 }
@@ -1125,15 +1128,18 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         ],
     ));
 
+    // Groq shut llama-3.1-8b-instant / llama-3.3-70b-versatile down on
+    // free/developer tiers 2026-08-16 (console.groq.com/docs/deprecations);
+    // gpt-oss-20b is the cheap replacement and the probe default.
     v.push(entry(
         "groq",
         Format::OpenAI,
         "https://api.groq.com/openai/v1",
         AuthHeader::Bearer,
         &[
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "qwen-2.5-32b",
+            "openai/gpt-oss-20b",
+            "openai/gpt-oss-120b",
+            "qwen/qwen3.8-27b",
         ],
     ));
 
@@ -1151,7 +1157,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     // and a representable key header (bearer/authorization/x-api-key/none). Deliberately
     // excluded: oauth/cookie/web executors, stdio/websocket bases, custom key headers
     // (oneminai/ideogram), and unsupported formats (cursor/kiro/clova/magnific-image/custom).
-    let mut e = entry("agentrouter", Format::Claude, "https://agentrouter.org/v1/messages", AuthHeader::XApiKey, &["claude-opus-4-8", "claude-opus-5", "gpt-5.6-sol"]);
+    let mut e = entry("agentrouter", Format::Claude, "https://agentrouter.org/v1/messages", AuthHeader::XApiKey, &["gpt-5.6-sol", "claude-opus-4-8", "claude-opus-5"]);
     e.extra_headers.push(("anthropic-version".into(), "2023-06-01".into()));
     e.chat_path = Some("".into());
     v.push(e);
@@ -1409,7 +1415,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.cerebras.ai/v1/chat/completions",
         AuthHeader::Bearer,
-        &["zai-glm-4.7", "gemma-4-31b", "gpt-oss-120b"],
+        &["gpt-oss-120b", "gemma-4-31b", "zai-glm-4.7"],
     ));
     v.push(entry(
         "charm-hyper",
@@ -1786,10 +1792,9 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         "https://api.kilo.ai/api/gateway/chat/completions",
         AuthHeader::Bearer,
         &[
+            "kilo-auto/free",
             "kilo-auto/frontier",
             "kilo-auto/balanced",
-            "kilo-auto/free",
-            "nvidia/nemotron-3-super-120b-a12b:free",
             "minimax/minimax-m2.5:free",
             "arcee-ai/trinity-large-preview:free",
         ],
@@ -1833,12 +1838,9 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.llm7.io/v1/chat/completions",
         AuthHeader::Bearer,
-        &[
-            "gpt-4o-mini-2024-07-18",
-            "gpt-4.1-nano-2025-04-14",
-            "deepseek-r1-0528",
-            "qwen2.5-coder-32b-instruct",
-        ],
+        // The dated ids this used to seed are all discontinued in the
+        // free-catalog baseline; gpt-oss:20b is its active llm7 model.
+        &["gpt-oss:20b"],
     ));
     let mut e = entry(
         "longcat",
@@ -2613,6 +2615,8 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     // Brave's key header (`X-Subscription-Token`) is not representable
     // as an `AuthHeader`, so the search layer adds it; `None` keeps
     // generic passthrough from inventing a Bearer header for it.
+    // Firecrawl/Jina/TinyFish also sell page fetch, but the gateway
+    // surface here is search only, so they seed the same one model.
     let mut e = entry(
         "tavily",
         Format::OpenAI,
@@ -2648,6 +2652,33 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         &["search"],
     );
     e.aliases = vec!["serper-search".into()];
+    v.push(e);
+    let mut e = entry(
+        "firecrawl",
+        Format::OpenAI,
+        "https://api.firecrawl.dev",
+        AuthHeader::Bearer,
+        &["search"],
+    );
+    e.aliases = vec!["firecrawl-search".into()];
+    v.push(e);
+    let mut e = entry(
+        "jina",
+        Format::OpenAI,
+        "https://s.jina.ai",
+        AuthHeader::Bearer,
+        &["search"],
+    );
+    e.aliases = vec!["jina-search".into()];
+    v.push(e);
+    let mut e = entry(
+        "tinyfish",
+        Format::OpenAI,
+        "https://api.search.tinyfish.ai",
+        AuthHeader::XApiKey,
+        &["search"],
+    );
+    e.aliases = vec!["tinyfish-search".into(), "tinysearch".into()];
     v.push(e);
 
     // Local inference lanes are normal providers, listed like any
@@ -2753,6 +2784,13 @@ pub fn provider_aliases() -> &'static HashMap<&'static str, &'static str> {
     m.insert("brave-search", "brave");
     m.insert("serper", "serper");
     m.insert("serper-search", "serper");
+    m.insert("firecrawl", "firecrawl");
+    m.insert("firecrawl-search", "firecrawl");
+    m.insert("jina", "jina");
+    m.insert("jina-search", "jina");
+    m.insert("tinyfish", "tinyfish");
+    m.insert("tinyfish-search", "tinyfish");
+    m.insert("tinysearch", "tinyfish");
     m.insert("doubao", "doubao");
     m.insert("volcengine", "doubao");
     m.insert("ark", "doubao");
@@ -3477,22 +3515,38 @@ mod tests {
     fn bulk_extracted_catalog_stays_wired() {
         let reg = Registry::new(static_registry());
         // 26 hand-written + 122 bulk-extracted plain-HTTP entries, plus the two
-        // subscription OAuth executors (`codex`, `antigravity`) and the four
-        // search providers (`tavily`, `exa`, `brave`, `serper`) and the
-        // two local lanes (`ollama`, `lmstudio`).
-        let expected = 154;
+        // subscription OAuth executors (`codex`, `antigravity`) and the seven
+        // search providers (`tavily`, `exa`, `brave`, `serper`, `firecrawl`,
+        // `jina`, `tinyfish`) and the two local lanes (`ollama`, `lmstudio`).
+        let expected = 157;
         assert_eq!(reg.ids().len(), expected);
         assert_eq!(reg.get("codex").unwrap().format, Format::OpenAIResponses);
-        for search in ["tavily", "exa", "brave", "serper"] {
+        for search in ["tavily", "exa", "brave", "serper", "firecrawl", "jina", "tinyfish"] {
             assert_eq!(
                 reg.get(search).unwrap().default_models,
                 vec!["search".to_string()],
                 "{search} exposes its search model"
             );
+            assert_eq!(
+                capabilities(search, "search").output,
+                vec!["search".to_string()],
+                "{search} reports the search capability"
+            );
         }
         assert_eq!(
             crate::registry::resolve_provider_alias("tavily-search"),
             Some("tavily")
+        );
+        assert_eq!(
+            crate::registry::resolve_provider_alias("firecrawl-search"),
+            Some("firecrawl")
+        );
+        assert_eq!(reg.get("firecrawl").unwrap().base_url, "https://api.firecrawl.dev");
+        assert_eq!(reg.get("firecrawl").unwrap().auth_header, AuthHeader::Bearer);
+        assert_eq!(
+            reg.get("groq").unwrap().default_models.first().map(String::as_str),
+            Some("openai/gpt-oss-20b"),
+            "groq probe default is the current cheap model, not a retired llama"
         );
         assert_eq!(reg.get("antigravity").unwrap().format, Format::Gemini);
         let cerebras = reg.get("cerebras").unwrap();
@@ -3646,5 +3700,102 @@ mod tests {
             cloudflare_ai_base(Some("https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run"), None),
             None
         );
+    }
+
+    /// No registry default model may be marked retired/discontinued in
+    /// the free-catalog baseline unless allowlisted here with a reason.
+    /// The baseline flag records a free offer ending, which is not by
+    /// itself an upstream model retirement: paid catalog seeds stay,
+    /// but each such provider is named so a new one cannot slip in.
+    /// The first default is the probe model, so it gets the stricter
+    /// rule: when the baseline has any active model for the provider,
+    /// the probe default must not be a discontinued one.
+    #[test]
+    fn no_registry_default_model_is_retired_in_baseline() {
+        const ALLOWLIST: &[(&str, &str)] = &[
+            ("agentrouter", "claude seeds are paid catalog rows; gpt-5.6-sol probes first"),
+            ("agnes", "paid provider; baseline retired the free offer, no active baseline model"),
+            ("api-airforce", "aggregator paid catalog seeds; free offer discontinued"),
+            ("baichuan", "Baichuan4 seed kept for paid keys; free offer discontinued"),
+            ("baidu", "ernie-4.0-8k seed kept for paid keys; free offer discontinued"),
+            ("bazaarlink", "aggregator paid catalog seeds; auto:free probes first"),
+            ("bluesminds", "aggregator paid catalog seeds; free offer discontinued"),
+            ("cerebras", "zai-glm-4.7 seed kept behind active gpt-oss-120b probe default"),
+            ("glm", "glm-4.5-flash seed kept for paid keys; free offer discontinued"),
+            ("huggingface", "router catalog seeds; free offer discontinued"),
+            ("hyperbolic", "paid provider catalog seeds; free offer discontinued"),
+            ("iflytek", "generalv3.5 seed kept for paid keys; 4.0Ultra probes first"),
+            ("longcat", "paid provider; baseline retired the free offer, no active baseline model"),
+            ("mistral", "mistral-*-latest are live paid ids; free offer discontinued"),
+            ("nvidia", "gemma seed kept behind active defaults; free offer discontinued"),
+            ("openrouter", "auto is the paid router; probes special-case it to openrouter/free"),
+            ("reka", "paid provider catalog seeds; free offer discontinued"),
+            ("stepfun", "step-1v seed kept behind current step-3.x defaults"),
+        ];
+        let baseline = crate::free_catalog::baseline();
+        let mut discontinued: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut has_active: HashMap<&str, bool> = HashMap::new();
+        for provider in &baseline.providers {
+            has_active.insert(
+                provider.id.as_str(),
+                provider.models.iter().any(|m| m.status == "active" && m.disabled_by.is_none()),
+            );
+            discontinued.insert(
+                provider.id.as_str(),
+                provider
+                    .models
+                    .iter()
+                    .filter(|m| m.status != "active" || m.disabled_by.is_some())
+                    .map(|m| m.id.as_str())
+                    .collect(),
+            );
+        }
+        let mut allowlist_used: Vec<&str> = Vec::new();
+        for entry in static_registry() {
+            let Some(retired) = discontinued.get(entry.id.as_str()) else {
+                continue;
+            };
+            for (index, model) in entry.default_models.iter().enumerate() {
+                if !retired.contains(&model.as_str()) {
+                    continue;
+                }
+                assert!(
+                    ALLOWLIST.iter().any(|(id, _)| *id == entry.id),
+                    "{}/{model} is discontinued in the baseline and not allowlisted",
+                    entry.id
+                );
+                if !allowlist_used.contains(&entry.id.as_str()) {
+                    allowlist_used.push(entry.id.as_str());
+                }
+                assert!(
+                    index > 0 || !has_active.get(entry.id.as_str()).copied().unwrap_or(false),
+                    "{}/{model} is the probe default but discontinued while the baseline has an active model",
+                    entry.id
+                );
+            }
+        }
+        for (id, reason) in ALLOWLIST {
+            assert!(!reason.is_empty(), "{id} allowlist entry needs a reason");
+            assert!(
+                allowlist_used.contains(&id),
+                "{id} allowlisted but no longer seeds a discontinued default; drop the entry"
+            );
+        }
+        // Groq's retired llamas are the regression this guards: every
+        // groq default must be an active baseline model.
+        let groq = static_registry().iter().find(|e| e.id == "groq").unwrap();
+        let groq_active: Vec<&str> = baseline
+            .providers
+            .iter()
+            .find(|p| p.id == "groq")
+            .unwrap()
+            .models
+            .iter()
+            .filter(|m| m.status == "active")
+            .map(|m| m.id.as_str())
+            .collect();
+        for model in &groq.default_models {
+            assert!(groq_active.contains(&model.as_str()), "groq/{model} not active in baseline");
+        }
     }
 }

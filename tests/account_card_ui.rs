@@ -73,7 +73,10 @@ fn all_disabled_provider_tile_is_greyed_out() {
 fn upstream_quota_is_compact_and_never_fakes_zero_left() {
     // Pedro 2026-12-20: per-account wall repeating the same explanation,
     // red banner, and "0 of 10,000 · 0% left" for failed refreshes.
-    assert!(PROVIDERS_JS.contains("const uqTrusted = (r) => !!num(r.anchorFetchedAtMs)"));
+    assert!(PROVIDERS_JS.contains("const uqTrusted = (r) => (!!num(r.anchorFetchedAtMs)"));
+    // Local-only estimate (analytics refused) is trusted only with
+    // real recorded burn today; zero-burn placeholder stays untrusted.
+    assert!(PROVIDERS_JS.contains("(r.localOnly && !!r.estimatedFresh)"));
     // Detail is a hoisted function declared after the component's
     // return; a const defined down there is in its temporal dead zone
     // when Detail renders and crashes the upstream quota wall.
