@@ -364,8 +364,15 @@
       state.draft = JSON.parse(JSON.stringify(state.doc));
       // Dashboard preferences are backend-owned (settings.ui); older
       // browser-local copies migrate up via __backendUi on boot.
-      if (window.__backendUi) await window.__backendUi.load().catch(() => null);
+      if (window.__backendUi && !window.__backendUi.cache) {
+        await window.__backendUi.load().catch(() => null);
+      }
       if (window.__backendUi && window.__backendUi.cache) {
+        // The document just fetched is fresher than a cache loaded at
+        // boot (another tab may have changed prefs since): adopt it
+        // instead of overwriting the fresh copy with the stale one.
+        // After a first load, the cache carries the migration result.
+        if (state.doc.ui && window.__backendUi.adopt) window.__backendUi.adopt(state.doc.ui);
         state.doc.ui = { ...(state.doc.ui || {}), ...window.__backendUi.cache };
         state.draft.ui = JSON.parse(JSON.stringify(state.doc.ui));
       }
@@ -412,8 +419,8 @@
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(d.patch),
       });
-      if (window.__backendUi && saved && saved.ui) {
-        window.__backendUi.cache && Object.assign(window.__backendUi.cache, saved.ui);
+      if (window.__backendUi && saved && saved.ui && window.__backendUi.adopt) {
+        window.__backendUi.adopt(saved.ui);
       }
       const keepUi = (saved && saved.ui) || state.draft.ui;
       state.doc = saved || state.doc;
@@ -1940,6 +1947,9 @@
       });
       const [density, setDensity] = useState(document.documentElement.dataset.density || 'comfortable');
       const [locale, setLocale] = useState(() => {
+        const ui = window.__backendUi && window.__backendUi.cache;
+        if (ui && ui.locale === 'zh') return 'zh-CN';
+        if (ui && ui.locale === 'en') return 'en';
         try { return localStorage.getItem('omniroute_locale') || 'en'; } catch (e) { return 'en'; }
       });
       const [q, setQ] = useState('');
@@ -1972,6 +1982,9 @@
         } catch (e) {}
       };
       const changeTheme = (next) => { applyTheme(next); setTheme(next); };
+      // Apply the stored preference on mount: the select must never
+      // claim System/Dark/Light while a different theme is on screen.
+      useEffect(() => { applyTheme(theme); }, []);
       useEffect(() => {
         if (theme !== 'system') return;
         const mq = matchMedia('(prefers-color-scheme: light)');

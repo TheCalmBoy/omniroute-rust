@@ -143,18 +143,41 @@ async function readLogs({ limit = 200, days = 1, qs = '', cache } = {}) {
 // not refetch identical payloads. Any write clears it.
 window.__apiCache = window.__apiCache || new Map();
 const API_CACHE_TTL_MS = 10000;
+const API_CACHE_MAX = 64;
+// Distinct URLs are unbounded (log searches, cursor pages), so expired
+// entries must actually leave and the map needs a hard cap — otherwise
+// a long-lived tab retains every payload it ever fetched. Map order is
+// insertion order: re-inserting on a hit makes eviction least-recently-used.
+function pruneApiCache() {
+  const now = Date.now();
+  for (const [k, v] of window.__apiCache) {
+    if (now - v.at >= API_CACHE_TTL_MS) window.__apiCache.delete(k);
+  }
+  while (window.__apiCache.size > API_CACHE_MAX) {
+    window.__apiCache.delete(window.__apiCache.keys().next().value);
+  }
+}
 
 async function api(path, opts = {}) {
   const isGet = !opts.method || opts.method === 'GET';
   if (!isGet) window.__apiCache.clear();
   if (isGet && opts.cache !== false) {
     const hit = window.__apiCache.get(path);
-    if (hit && Date.now() - hit.at < API_CACHE_TTL_MS) return hit.promise;
+    if (hit && Date.now() - hit.at < API_CACHE_TTL_MS) {
+      window.__apiCache.delete(path);
+      window.__apiCache.set(path, hit);
+      return hit.promise;
+    }
+    if (hit) window.__apiCache.delete(path);
   }
   const promise = apiUncached(path, opts);
   if (isGet && opts.cache !== false) {
     window.__apiCache.set(path, { at: Date.now(), promise });
-    promise.catch(() => window.__apiCache.delete(path));
+    promise.catch(() => {
+      const cur = window.__apiCache.get(path);
+      if (cur && cur.promise === promise) window.__apiCache.delete(path);
+    });
+    pruneApiCache();
   }
   return promise;
 }
@@ -215,72 +238,184 @@ async function apiUncached(path, opts = {}) {
 window.__backendUi = (() => {
   let cache = null;
   let loading = null;
+  let generation = 0;
+  // Every write runs through this queue, in call order: two patches in
+  // flight used to resolve out of order and the older response won.
+  let queue = Promise.resolve();
   const localJson = (k) => { try { return JSON.parse(storeGet(k) || 'null'); } catch { return null; } };
-  const patch = async (partial) => {
+  // Gateway defaults (settings.rs UiPreferences::default). Migration
+  // only fills a field the gateway still holds at its default / empty:
+  // a non-default gateway value was set by some client already, and a
+  // stale browser's local copy must not overwrite or resurrect it.
+  // (A value deliberately set back to the default is indistinguishable
+  // without a server-side migrated marker — flagged for eris.)
+  const isDefault = {
+    locale: (v) => !v || v === 'en',
+    log_page_size: (v) => !v || v === 50,
+    show_token_breakdown: (v) => v === undefined || v === true,
+    default_combo: (v) => !v,
+    compression_presets: (v) => !Array.isArray(v) || !v.length,
+    hidden_nav: (v) => !Array.isArray(v) || !v.length,
+    shell_pins: (v) => !Array.isArray(v) || !v.length,
+  };
+  // Legacy local data can exceed the gateway caps (50 presets, 60-char
+  // names, 16 KiB settings, 200 ids of 1-128 chars). Sending it raw
+  // made the one migration PATCH fail validation forever; trim to what
+  // the gateway accepts and report what was dropped so the local copy
+  // is kept for recovery instead of silently deleted.
+  const cleanIds = (list, cap) => {
+    const out = []; const seen = new Set(); let dropped = 0;
+    for (const raw of Array.isArray(list) ? list : []) {
+      const id = typeof raw === 'string' ? raw : '';
+      if (!id || [...id].length > 128 || seen.has(id) || out.length >= cap) { dropped += 1; continue; }
+      seen.add(id); out.push(id);
+    }
+    return { out, dropped };
+  };
+  const cleanPresets = (list) => {
+    const out = []; const seen = new Set(); let dropped = 0;
+    for (const x of Array.isArray(list) ? list : []) {
+      const name = x && typeof x.name === 'string' ? x.name.trim() : '';
+      const settings = x && x.settings && typeof x.settings === 'object' && !Array.isArray(x.settings)
+        ? x.settings : null;
+      let bytes = Infinity;
+      try { bytes = settings ? new TextEncoder().encode(JSON.stringify(settings)).length : Infinity; } catch {}
+      if (!name || [...name].length > 60 || !settings || bytes > 16384
+          || seen.has(name.toLowerCase()) || out.length >= 50) { dropped += 1; continue; }
+      seen.add(name.toLowerCase()); out.push({ name, settings });
+    }
+    return { out, dropped };
+  };
+  const patchRaw = async (partial) => {
     const saved = await api('/v1/settings', { method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ ui: partial }) });
-    // Only adopt the response as the cache once load/migrate has
-    // run; an early patch (locale write-through at boot) must not
-    // mark the cache loaded and skip local migration.
-    if (cache && saved && saved.ui) cache = saved.ui;
+    if (saved && saved.ui) cache = saved.ui;
     else if (cache) cache = { ...cache, ...partial };
     return cache;
   };
-  const migrate = async (ui) => {
-    const partial = {};
-    const presets = localJson('omniroute_compression_presets_v1');
-    if (Array.isArray(presets) && presets.length) {
-      const merged = [...(ui.compression_presets || [])];
-      for (const x of presets) {
-        if (x && x.name && x.settings && typeof x.settings === 'object'
-            && !merged.some((y) => String(y.name).toLowerCase() === String(x.name).toLowerCase())) {
-          merged.push({ name: String(x.name), settings: x.settings });
-        }
-      }
-      if (merged.length !== (ui.compression_presets || []).length) partial.compression_presets = merged;
-    }
-    for (const [key, field] of [['omniroute_hidden_nav', 'hidden_nav'],
-        ['omniroute_shell_pins', 'shell_pins']]) {
-      const local = localJson(key);
-      if (Array.isArray(local) && local.length) {
-        const merged = [...new Set([...(ui[field] || []), ...local.map(String)])];
-        if (merged.length !== (ui[field] || []).length) partial[field] = merged;
-      }
-    }
-    const prefs = localJson('omniroute_ui_prefs');
-    if (prefs && typeof prefs === 'object') {
-      if ([25, 50, 100, 200].includes(Number(prefs.log_page_size))) partial.log_page_size = Number(prefs.log_page_size);
-      if (typeof prefs.show_token_breakdown === 'boolean') partial.show_token_breakdown = prefs.show_token_breakdown;
-      if (typeof prefs.default_combo === 'string' && prefs.default_combo) partial.default_combo = prefs.default_combo;
-      if (prefs.locale) partial.locale = /^zh/i.test(prefs.locale) ? 'zh' : 'en';
-    }
-    const locale = storeGet('omniroute_locale');
-    if (locale && !partial.locale) partial.locale = /^zh/i.test(locale) ? 'zh' : 'en';
-    if (Object.keys(partial).length) await patch(partial);
-    // Local copies are migrated (or already on the gateway): remove
-    // them so this browser never forks the truth again. Locale stays
-    // as a boot cache only — the gateway copy is patched on change.
-    for (const k of ['omniroute_compression_presets_v1', 'omniroute_hidden_nav',
-        'omniroute_shell_pins', 'omniroute_ui_prefs']) storeRemove(k);
-    return cache || ui;
+  const enqueue = (fn) => {
+    const run = queue.then(fn, fn);
+    queue = run.then(() => {}, () => {});
+    return run;
   };
   const load = () => {
     if (cache) return Promise.resolve(cache);
     if (!loading) {
+      const gen = generation;
       loading = api('/v1/settings/document', { cache: false })
-        .then((doc) => { cache = (doc && doc.ui) || {}; return migrate(cache); })
-        .then((ui) => {
-          cache = ui;
-          // Nav state may have arrived after first paint.
+        .then(async (doc) => {
+          const ui = (doc && doc.ui) || {};
+          const migrated = await migrate(ui);
+          // Cache is set only after migration succeeds: a failed
+          // migration PATCH must not poison the cache and strand the
+          // local copies with no retry on the next load.
+          if (gen !== generation) return migrated;
+          cache = migrated;
           try { buildSidebar(($('nav-search') || {}).value || ''); } catch {}
-          return ui;
+          return cache;
         })
-        .catch((e) => { loading = null; throw e; });
+        .catch((e) => { if (gen === generation) loading = null; throw e; })
+        .then((ui) => { if (gen === generation) loading = null; return ui; });
     }
     return loading;
   };
-  return { load, patch, get cache() { return cache; } };
+  const migrate = async (ui) => {
+    const partial = {};
+    const keepLocal = new Set();
+    const presets = localJson('omniroute_compression_presets_v1');
+    if (Array.isArray(presets) && presets.length && isDefault.compression_presets(ui.compression_presets)) {
+      const { out, dropped } = cleanPresets(presets);
+      if (out.length) partial.compression_presets = out;
+      if (dropped) keepLocal.add('omniroute_compression_presets_v1');
+    }
+    for (const [key, field, cap] of [['omniroute_hidden_nav', 'hidden_nav', 200],
+        ['omniroute_shell_pins', 'shell_pins', 12]]) {
+      const local = localJson(key);
+      if (Array.isArray(local) && local.length && isDefault[field](ui[field])) {
+        const { out, dropped } = cleanIds(local, cap);
+        if (out.length) partial[field] = out;
+        if (dropped) keepLocal.add(key);
+      }
+    }
+    const prefs = localJson('omniroute_ui_prefs');
+    if (prefs && typeof prefs === 'object') {
+      if ([25, 50, 100, 200].includes(Number(prefs.log_page_size))
+          && isDefault.log_page_size(ui.log_page_size)) {
+        partial.log_page_size = Number(prefs.log_page_size);
+      }
+      if (typeof prefs.show_token_breakdown === 'boolean'
+          && isDefault.show_token_breakdown(ui.show_token_breakdown)) {
+        partial.show_token_breakdown = prefs.show_token_breakdown;
+      }
+      if (typeof prefs.default_combo === 'string' && prefs.default_combo
+          && isDefault.default_combo(ui.default_combo)) {
+        partial.default_combo = prefs.default_combo;
+      }
+      if (prefs.locale && isDefault.locale(ui.locale)) {
+        partial.locale = /^zh/i.test(prefs.locale) ? 'zh' : 'en';
+      }
+    }
+    const locale = storeGet('omniroute_locale');
+    if (locale && !partial.locale && isDefault.locale(ui.locale)) {
+      partial.locale = /^zh/i.test(locale) ? 'zh' : 'en';
+    }
+    let result = ui;
+    if (Object.keys(partial).length) {
+      // Bypass the queue: load() is what migration runs inside, and a
+      // queued patch waiting on load would deadlock. The response is
+      // adopted only into the local result — the shared cache is set
+      // by load() once migration as a whole has succeeded.
+      const saved = await api('/v1/settings', { method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ui: partial }) });
+      result = (saved && saved.ui) || { ...ui, ...partial };
+    }
+    // Migrated (or superseded by a gateway value another client set):
+    // remove the local copies so this browser never forks the truth
+    // again. Copies that had entries dropped by the caps stay, so the
+    // trimmed remainder is recoverable rather than silently lost.
+    // Locale stays as a boot cache only.
+    for (const k of ['omniroute_compression_presets_v1', 'omniroute_hidden_nav',
+        'omniroute_shell_pins', 'omniroute_ui_prefs']) {
+      if (!keepLocal.has(k)) storeRemove(k);
+    }
+    return result;
+  };
+  // Scalar patch. Ensures migration has run first so an early write
+  // cannot skip it, and serializes against every other write.
+  const patch = (partial) => enqueue(async () => {
+    if (!cache) await load();
+    return patchRaw(partial);
+  });
+  // Full-list fields (pins / hidden / presets) must never be written
+  // from a stale cache: another tab may have changed the list since
+  // this page loaded. Re-read the gateway copy inside the queue and
+  // let the caller apply its delta to that fresh list.
+  const mutateList = (field, fn) => enqueue(async () => {
+    if (!cache) await load();
+    const doc = await api('/v1/settings/document', { cache: false });
+    const fresh = (doc && doc.ui) || {};
+    const current = Array.isArray(fresh[field]) ? fresh[field] : [];
+    const next = fn([...current]);
+    if (!Array.isArray(next)) throw new Error('mutateList: ' + field + ' must return a list');
+    if (JSON.stringify(next) === JSON.stringify(current)) {
+      cache = fresh;
+      return cache;
+    }
+    return patchRaw({ [field]: next });
+  });
+  const invalidate = () => { generation += 1; cache = null; loading = null; };
+  const reload = () => { invalidate(); return load(); };
+  // Adopt a fresher ui document another path already fetched (Settings
+  // save/load). No-op before first load, so migration cannot be skipped.
+  const adopt = (ui) => {
+    if (!cache || !ui || typeof ui !== 'object') return false;
+    cache = { ...cache, ...ui };
+    return true;
+  };
+  return { load, patch, mutateList, invalidate, reload, adopt,
+    get cache() { return cache; } };
 })();
 
 // ── provider logo: material symbol, or a colored initials badge when the
@@ -1592,7 +1727,7 @@ PAGES.compression = {
       // A hand edit makes the DOM the truth again: the explicit draft
       // a preset/custom click installed no longer overrides it.
       if (el.dataset && (el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText)) lrcDraftOverride = null;
-      if (el.id === 'cp-rtk-lines' && el.value !== '') scalarDraft.rtkLines = Number(el.value);
+      if (el.id === 'cp-rtk-lines') scalarDraft.rtkLines = el.value === '' ? null : Number(el.value);
       if (el.id === 'cp-lrc-profile') scalarDraft.lrcProfile = el.value;
       try { refreshPresetState(); } catch (_) {}
     };
@@ -1695,8 +1830,10 @@ PAGES.compression = {
       const raw = (window.__backendUi.cache || {}).compression_presets;
       return Array.isArray(raw) ? raw.filter((x) => x && x.name && x.settings && typeof x.settings === 'object') : [];
     };
-    const storeCustomPresets = async (list) => {
-      try { await window.__backendUi.patch({ compression_presets: list }); return true; }
+    // Delta write against a fresh gateway list, not the page-load
+    // cache: a preset saved in another tab must survive this save.
+    const mutateCustomPresets = async (fn) => {
+      try { await window.__backendUi.mutateList('compression_presets', fn); return true; }
       catch (_) { return false; }
     };
     const numOrNull = (v) => { const n = Number(v); return v === '' || v == null || !Number.isFinite(n) ? null : n; };
@@ -1706,7 +1843,8 @@ PAGES.compression = {
       // Absent input (engine off) reads the draft/saved value, never
       // Number(undefined)=NaN, which could never match a preset.
       rtkLines: $('cp-rtk-lines') ? numOrNull($('cp-rtk-lines').value)
-        : (scalarDraft.rtkLines ?? (c ? c.rtk_max_lines : null) ?? 120),
+        : ('rtkLines' in scalarDraft ? scalarDraft.rtkLines
+          : (c ? c.rtk_max_lines : null) ?? 120),
       preserve: ($('cp-preserve') || {}).checked,
       lrcProfile: ($('cp-lrc-profile') || {}).value || scalarDraft.lrcProfile
         || (c && c.lrc_profile) || 'balanced',
@@ -1718,13 +1856,16 @@ PAGES.compression = {
         .map((m) => validMode(String(m).split(':')[0], null)).filter((m, i, a) => m && m !== 'off' && a.indexOf(m) === i);
       engineSet = new Set(pipelineOrder);
       expandedEngines = new Set(engineSet);
-      const put = (id, v) => { const el = $(id); if (el && v !== undefined && v !== null) el.value = v; };
+      // null is a captured cleared field, not "leave it": applying a
+      // preset saved with a cleared numeric must clear it again, or
+      // the form never matches its own preset.
+      const put = (id, v) => { const el = $(id); if (el && v !== undefined) el.value = v === null ? '' : v; };
       put('cp-auto-tokens', set.autoTokens);
       if (set.autoMode !== undefined) put('cp-auto-mode', validAutoMode(set.autoMode));
       put('cp-minlen', set.minLen);
       put('cp-rtk-lines', set.rtkLines);
       put('cp-lrc-profile', set.lrcProfile || LEGACY_PROFILE[set.mode]);
-      if (set.rtkLines !== undefined && set.rtkLines !== null) scalarDraft.rtkLines = set.rtkLines;
+      if (set.rtkLines !== undefined) scalarDraft.rtkLines = set.rtkLines;
       const prof = set.lrcProfile || LEGACY_PROFILE[set.mode];
       if (prof) scalarDraft.lrcProfile = prof;
       if (set.preserve !== undefined && $('cp-preserve')) $('cp-preserve').checked = !!set.preserve;
@@ -1872,11 +2013,11 @@ PAGES.compression = {
       $('c-presets').querySelectorAll('[data-delpreset]').forEach((b) => b.addEventListener('click', async () => {
         const name = b.dataset.delpreset;
         if (!window.uiArmConfirm(b)) return;
-        if (!await storeCustomPresets(customPresets().filter((x) => x.name !== name))) {
+        if (!await mutateCustomPresets((list) => list.filter((x) => x.name !== name))) {
           notify('Could not delete preset on the gateway', false); return;
         }
         notify(`Custom preset ${name} deleted`);
-        render();
+        if (window.__cpFormEditToken === formEditToken) render();
       }));
       const customSave = $('cp-custom-save');
       if (customSave && !customSave.dataset.wired) {
@@ -1901,9 +2042,12 @@ PAGES.compression = {
           }
           delete saveBtn.dataset.arm;
           saveBtn.textContent = 'Save preset';
-          const list = customPresets().filter((x) => x.name.toLowerCase() !== name.toLowerCase());
-          list.push({ name, settings: currentSettings() });
-          if (!await storeCustomPresets(list)) { notify('Could not save preset on the gateway', false); return; }
+          const settings = currentSettings();
+          if (!await mutateCustomPresets((list) => [...list.filter(
+              (x) => x.name.toLowerCase() !== name.toLowerCase()), { name, settings }])) {
+            notify('Could not save preset on the gateway', false); return;
+          }
+          if (window.__cpFormEditToken !== formEditToken) return;
           $('cp-custom-name').value = '';
           notify(`Custom preset ${name} saved`);
           render();
@@ -1970,7 +2114,8 @@ PAGES.compression = {
         };
         $('c-engines').innerHTML = ENGINES.map(engineRow).join('');
         // restore config values after re-render
-        const vals = { 'cp-rtk-lines': scalarDraft.rtkLines ?? c.rtk_max_lines ?? 120,
+        const vals = { 'cp-rtk-lines': ('rtkLines' in scalarDraft
+            ? scalarDraft.rtkLines ?? '' : c.rtk_max_lines ?? 120),
           'cp-lrc-profile': scalarDraft.lrcProfile || c.lrc_profile || 'balanced' };
         // keep unsaved edits: only fill when empty-ish first render handled by tune init below
         for (const [id, v] of Object.entries(vals)) { const el = $(id); if (!el) continue;
@@ -2062,6 +2207,26 @@ PAGES.compression = {
           const spec = (m) => m === 'lrc' ? 'lrc:' + profile : m;
           const autoTokens = Number(($('cp-auto-tokens') || {}).value) || 0;
           const autoMode = validAutoMode(($('cp-auto-mode') || {}).value);
+          // Same reading of the form as Save: a cleared auto-trigger
+          // is 0 (never), a cleared min-length/RTK cap leaves the
+          // saved value in force, and an out-of-range value is the
+          // same error Save would give — preview must not quietly
+          // run a different config than the one Save would persist.
+          const numField = (id) => { const el = $(id);
+            if (!el || el.value.trim() === '') return undefined;
+            const v = Number(el.value); return Number.isFinite(v) ? Math.round(v) : undefined; };
+          const rangeCheck = (label, v, lo, hi) => {
+            if (v !== undefined && (v < lo || v > hi)) {
+              throw new Error(`${label} must be between ${lo} and ${hi} — fix it to preview or save`);
+            }
+          };
+          rangeCheck('Auto-trigger tokens', numField('cp-auto-tokens'), 0, 10000000);
+          rangeCheck('Minimum message length', numField('cp-minlen'), 0, 1000000);
+          // The RTK input is absent while its engine is off; a
+          // preset-captured draft value is what would be sent.
+          rangeCheck('RTK max lines', numField('cp-rtk-lines')
+            ?? ('rtkLines' in scalarDraft && !$('cp-rtk-lines') ? scalarDraft.rtkLines ?? undefined : undefined),
+            10, 5000);
           const config = {
             enabled: $('c-enabled').checked,
             default_mode: activeMode || c.default_mode || 'off',
@@ -2070,8 +2235,12 @@ PAGES.compression = {
             auto_trigger_mode: autoMode,
             lrc_profile: profile,
             caveman_intensity: validCaveman(),
-            rtk_max_lines: Number(($('cp-rtk-lines') || {}).value) || scalarDraft.rtkLines || c.rtk_max_lines || 120,
-            min_message_length: Number($('cp-minlen').value) || 0,
+            rtk_max_lines: numField('cp-rtk-lines')
+              ?? ('rtkLines' in scalarDraft && !$('cp-rtk-lines') ? scalarDraft.rtkLines : undefined)
+              ?? c.rtk_max_lines ?? 120,
+            min_message_length: numField('cp-minlen')
+              ?? c.min_message_length ?? (c.effective || {}).min_message_length
+              ?? (c.defaults || {}).min_message_length ?? 50,
             preserve_system_prompt: $('cp-preserve').checked,
           };
           // Same auto pipeline Save would write, when the draft
@@ -2303,6 +2472,10 @@ PAGES.compression = {
     };
 
     const load = async () => {
+      // Leaving and re-entering runs after() again and bumps the
+      // token; an older load resolving last must not render its
+      // config into the new visit.
+      const stale = () => window.__cpFormEditToken !== formEditToken;
       const state = $('cp-state');
       const content = $('cp-content');
       state.innerHTML = prim ? prim.stateLoading('Loading compression settings') : '';
@@ -2312,6 +2485,7 @@ PAGES.compression = {
         [data] = await Promise.all([api('/v1/compression').then(obj),
           window.__backendUi.load().catch(() => null)]);
       } catch (e) {
+        if (stale()) return;
         c = null;
         $('cp-summary').textContent = cw('unavailable', 'unavailable');
         state.innerHTML = prim
@@ -2321,6 +2495,7 @@ PAGES.compression = {
         if (retry) retry.addEventListener('click', load);
         return;
       }
+      if (stale()) return;
       if (!Object.keys(data).length) {
         c = null;
         $('cp-summary').textContent = cw('unavailable', 'unavailable');
@@ -2352,8 +2527,9 @@ PAGES.compression = {
         : 'Compression will turn off when you Save.'}</span>`;
       refreshPresetState();
     });
+    let saving = false;
     $('c-save').addEventListener('click', async () => {
-      if (!c) return;
+      if (!c || saving) return;
       const modeRadio = null;
       // Empty means "not set here", never 0: Number('') is 0, which
       // silently saved min-length 0 / auto-trigger off when a field
@@ -2364,7 +2540,9 @@ PAGES.compression = {
         ? `${label} must be between ${lo} and ${hi}` : null;
       const bad = rangeError('Auto-trigger tokens', num('cp-auto-tokens'), 0, 10000000)
         || rangeError('Minimum message length', num('cp-minlen'), 0, 1000000)
-        || rangeError('RTK max lines', num('cp-rtk-lines'), 10, 5000);
+        || rangeError('RTK max lines', num('cp-rtk-lines')
+          ?? ('rtkLines' in scalarDraft && !$('cp-rtk-lines') ? scalarDraft.rtkLines ?? undefined : undefined),
+          10, 5000);
       if (bad) {
         $('c-msg').innerHTML = `<span class="s-err">${esc(bad)}</span>`;
         notify(bad, false);
@@ -2403,6 +2581,13 @@ PAGES.compression = {
           : k === 'lrc_dump_dir' ? (draft[k] || '')
           : draft[k];
       });
+      // Freeze the form while the save is in flight (Settings already
+      // does this): edits made mid-save were wiped by the completion
+      // re-render, and a double-click fired two POSTs.
+      saving = true;
+      const frozen = [...document.querySelectorAll(
+        '.cp-page input, .cp-page select, .cp-page textarea, .cp-page button')];
+      frozen.forEach((el) => { el.disabled = true; });
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
@@ -2426,13 +2611,18 @@ PAGES.compression = {
         lrcDraftOverride = null;
         scalarDraft = {};
         formInit = false;
+        if (window.__cpFormEditToken !== formEditToken) return;
         summary(); render();
         $('c-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc((c.persisted_path || 'omniroute.toml'))}</code></span>`;
         if (prim) prim.announce(cw('saved', 'saved'));
       } catch (e) {
+        if (window.__cpFormEditToken !== formEditToken) return;
         const detail = String((e && e.message) || '').slice(0, 240);
         $('c-msg').innerHTML = `<span class="s-err">${esc(cw('saveFailed', 'save failed'))}${detail ? ' — ' + esc(detail) : ''}</span>`;
         notify(cw('saveFailed', 'save failed'), false);
+      } finally {
+        saving = false;
+        frozen.forEach((el) => { if (el.isConnected) el.disabled = false; });
       }
     });
 
@@ -2789,7 +2979,10 @@ PAGES.storage = {
                 msg('ok', dry
                   ? `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('items', 'items')}` : ''}${obj(j).mode ? ` · ${obj(j).mode}` : ''}`
                   : `${sw('restored', 'restored')} — ${reportSummary(j)}`);
-                if (!dry) await loadSnapshots();
+                if (!dry) {
+                  if (window.__backendUi) window.__backendUi.reload().catch(() => {});
+                  await loadSnapshots();
+                }
               } catch (err) {
                 msg('err', String(err.message || err));
               } finally {
@@ -3059,33 +3252,50 @@ PAGES.storage = {
         msg('err', 'Tick at least one document to restore.');
         return;
       }
-      if (btn) btn.disabled = true;
+      // Capture the exact file+selection at dispatch. The gate key
+      // used to be recomputed at completion, so changing ticks (or
+      // picking another file) while a preview was in flight unlocked
+      // Restore for a selection that was never previewed. Freeze the
+      // inputs for the duration as well.
+      const pendingRef = pending;
+      const dispatchedKey = restoreKey();
+      const frozen = [$('st2-file'), $('st2-dry'), $('st2-apply'), $('st2-cancel'),
+        ...document.querySelectorAll('[data-restore-doc]')].filter(Boolean);
+      frozen.forEach((el) => { el.disabled = true; });
       try {
         // Preview writes nothing, so it may preview a redacted
         // selection; apply sends the operator's actual opt-in.
         const r = await fetchChecked('/v1/backup/restore?dry_run=' + (dry ? '1' : '0')
           + '&allow_redacted=' + (dry || allowRedacted ? '1' : '0')
           + '&documents=' + encodeURIComponent(docs.join(',')), {
-          method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: pending.value,
+          method: 'POST', headers: { ...authHeader(), 'content-type': 'application/json' }, body: pendingRef.value,
         });
         const j = await r.json().catch(() => ({}));
         showBackupResult(dry ? sw('dryRunResult', 'Restore preview') : sw('restoreResult', 'Restore report'), j, dry);
         if (dry) {
-          previewedRestoreKey = restoreKey();
+          // Unlock only the selection that was actually previewed,
+          // and only if it is still the current one.
+          previewedRestoreKey = pending === pendingRef && restoreKey() === dispatchedKey
+            ? dispatchedKey : null;
           syncRestoreGate();
           msg('ok', `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('items', 'items')}` : ''}${obj(j).would_restore ? ` · ${obj(j).would_restore}` : ''}`);
           return;
         }
         $('st2-restart').hidden = false;
         $('st2-actions').hidden = true;
-        clearRestore();
+        // A file picked while apply ran is not the file that was
+        // restored; only clear when it is still the same pick.
+        if (pending === pendingRef) clearRestore();
+        // Restored settings.json may carry different dashboard prefs.
+        if (window.__backendUi) window.__backendUi.reload().catch(() => {});
         msg('ok', `${sw('restored', 'restored — restart to apply')} · ${reportSummary(j)}`);
         await loadSnapshots();
         await loadStatus();
       } catch (e) {
         msg('err', String(e.message || e));
       } finally {
-        if (btn && btn.isConnected) btn.disabled = false;
+        frozen.forEach((el) => { if (el.isConnected) el.disabled = false; });
+        syncRestoreGate();
       }
     };
     $('st2-dry').addEventListener('click', (e) => doRestore(true, e.currentTarget));
@@ -3112,7 +3322,15 @@ PAGES.storage = {
         + (sensitive.length
           ? ` This replaces ${sensitive.join(', ')} \u2014 the dashboard password and API keys in the backup become the live ones, so make sure you can still log in.`
           : '');
+      const keyAtConfirm = restoreKey();
+      const pendingAtConfirm = pending;
       if (!(await confirmAction(sw('importConfirm', 'Restore now'), text, sw('importConfirm', 'Restore now')))) return;
+      if (pending !== pendingAtConfirm || restoreKey() !== keyAtConfirm
+          || previewedRestoreKey !== keyAtConfirm) {
+        msg('err', 'The selection changed — preview (dry run) this exact selection first.');
+        syncRestoreGate();
+        return;
+      }
       doRestore(false, e.currentTarget);
     });
     $('st2-cancel').addEventListener('click', () => clearRestore(false));
@@ -3403,6 +3621,7 @@ PAGES.storage = {
         pendingSqliteFile = null;
         $('st2-sqlite-options').hidden = true;
         $('st2-summary').innerHTML = '';
+        if (window.__backendUi) window.__backendUi.reload().catch(() => {});
         msg('ok', 'restore applied — restart to pick it up');
         await loadSnapshots();
         await loadStatus();
@@ -4110,8 +4329,19 @@ PAGES.sidebarsettings = {
     const box = $('sv-toggles');
     const summary = $('sv-summary');
     const readHidden = () => new Set(arr((window.__backendUi.cache || {}).hidden_nav));
-    const writeHidden = async (set) => {
-      await window.__backendUi.patch({ hidden_nav: [...set] });
+    // Delta against a fresh gateway list: writing the whole set from
+    // this page's cache would undo hides/unhides made in another tab,
+    // and rapid toggles used to read the same base set.
+    const writeHiddenDelta = async (id, hide) => {
+      await window.__backendUi.mutateList('hidden_nav', (list) => {
+        const set = new Set(list);
+        if (hide) set.add(id); else set.delete(id);
+        return [...set];
+      });
+      buildSidebar(($('nav-search') || {}).value || '');
+    };
+    const writeHiddenAll = async () => {
+      await window.__backendUi.mutateList('hidden_nav', () => []);
       buildSidebar(($('nav-search') || {}).value || '');
     };
     const notify = (msg) => { if (prim) prim.toast(msg); else toast(msg); };
@@ -4173,9 +4403,7 @@ PAGES.sidebarsettings = {
 
       box.querySelectorAll('input[data-nav-id]').forEach((cb) => cb.addEventListener('change', async () => {
         try {
-          const h = readHidden();
-          if (cb.checked) h.delete(cb.dataset.navId); else h.add(cb.dataset.navId);
-          await writeHidden(h);
+          await writeHiddenDelta(cb.dataset.navId, !cb.checked);
         } catch {
           cb.checked = !cb.checked;
           if (prim) prim.toast('Could not save sidebar preferences on the gateway', false);
@@ -4219,7 +4447,7 @@ PAGES.sidebarsettings = {
 
     $('sv-show-all').addEventListener('click', async () => {
       try {
-        await writeHidden(new Set());
+        await writeHiddenAll();
       } catch {
         if (prim) prim.toast('Could not save sidebar preferences on the gateway', false);
         else toast('Could not save sidebar preferences', false);
@@ -4458,6 +4686,15 @@ async function bootAuth() {
         if (window.__apiCache) window.__apiCache.clear();
         $('login-error').textContent = '';
         showLogin(false);
+        // The boot load ran before auth and 401'd on a login-required
+        // gateway; reload now so pins/hidden/presets actually arrive,
+        // and apply the gateway's language if it differs.
+        const ui = await window.__backendUi.reload().catch(() => null);
+        const gatewayLang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
+        if (gatewayLang && gatewayLang !== storeGet('omniroute_locale')) {
+          CURRENT_PAGE = pageFromPath() || 'home';
+          await setLang(gatewayLang, { patch: false });
+        }
         // Land on the page the URL asked for, not always Home.
         setPage(pageFromPath() || 'home', { sync: false });
       } else $('login-error').textContent = r.status === 401 ? 'invalid password' : 'HTTP ' + r.status;
@@ -4469,6 +4706,7 @@ async function bootAuth() {
     try { await fetch('/v1/auth/logout', { method: 'POST' }); } catch {}
     storeRemove('omniroute_session');
     if (window.__apiCache) window.__apiCache.clear();
+    if (window.__backendUi) window.__backendUi.invalidate();
     showLogin(true);
   });
   $('sidebar-toggle').addEventListener('click', () => { $('sidebar').classList.toggle('hidden'); });
@@ -4491,10 +4729,15 @@ async function bootAuth() {
   });
   // language selector (flag + native name picks, LanguageSelector parity)
   const RTL = ['ar', 'fa', 'he', 'ur'];
-  const setLang = async (code) => {
+  const setLang = async (code, opts = {}) => {
     await loadPack(code);
     storeSet('omniroute_locale', code);
-    window.__backendUi.patch({ locale: /^zh/i.test(code) ? 'zh' : 'en' }).catch(() => {});
+    // Boot/login apply the gateway's own locale — patching it back
+    // raced migration and could re-apply a stale local value. Only a
+    // deliberate picker change writes through.
+    if (opts.patch !== false) {
+      window.__backendUi.patch({ locale: /^zh/i.test(code) ? 'zh' : 'en' }).catch(() => {});
+    }
     document.cookie = 'omniroute_locale=' + code + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
     document.documentElement.lang = code;
     document.documentElement.dir = RTL.includes(code) ? 'rtl' : 'ltr';
@@ -4537,12 +4780,26 @@ async function bootAuth() {
   });
   // ── chrome wiring: sidebar search, theme, quick nav, service actions ──
   $('nav-search').addEventListener('input', () => buildSidebar($('nav-search').value));
-  const applyTheme = (t) => {
-    document.documentElement.dataset.theme = t;
-    $('theme-icon').textContent = t === 'light' ? 'dark_mode' : 'light_mode';
-    storeSet('omniroute_theme', t);
+  // One truth for theme: omniroute_theme_pref (system|dark|light, the
+  // Appearance select) plus omniroute_theme (the resolved value).
+  // The topbar toggle used to write only the resolved value, so after
+  // choosing System in Appearance and toggling here, a reload showed
+  // a theme the Appearance select did not claim.
+  const applyTheme = (pref) => {
+    const resolved = pref === 'system'
+      ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+      : pref === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = resolved;
+    $('theme-icon').textContent = resolved === 'light' ? 'dark_mode' : 'light_mode';
+    storeSet('omniroute_theme', resolved);
+    storeSet('omniroute_theme_pref', pref === 'system' ? 'system' : resolved);
   };
-  applyTheme(storeGet('omniroute_theme') || 'dark');
+  applyTheme(storeGet('omniroute_theme_pref') || storeGet('omniroute_theme') || 'dark');
+  try {
+    matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => {
+      if (storeGet('omniroute_theme_pref') === 'system') applyTheme('system');
+    });
+  } catch {}
   $('theme-toggle').addEventListener('click', () => {
     applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
   });
@@ -4622,7 +4879,11 @@ async function bootAuth() {
     }
     return 'en';
   };
-  window.__backendUi.load().catch(() => {});
+  // Gateway language wins over this browser's guess: await the prefs
+  // load (migration included) before detecting. On a login-required
+  // gateway this 401s and detection falls back to local/browser; the
+  // login handler reloads and applies the gateway locale then.
+  const bootUi = await window.__backendUi.load().catch(() => null);
   const target = pageFromPath() || 'home';
   // Remember the exact entry the path names (/dashboard/logs/activity) so the
   // sidebar highlights that one, not the page's first entry.
@@ -4644,8 +4905,17 @@ async function bootAuth() {
   // setPage(CURRENT_PAGE || 'home'), which would otherwise force a boot to 'home'
   // and overwrite the deep-linked hash. Seed CURRENT_PAGE so the re-render keeps it.
   CURRENT_PAGE = target;
-  await setLang(detectLocale());
+  const gatewayLang = bootUi && bootUi.locale === 'zh' ? 'zh-CN'
+    : bootUi && bootUi.locale === 'en' ? 'en' : null;
+  await setLang(gatewayLang || detectLocale(), { patch: false });
   const authed = await bootAuth();
+  if (authed && !window.__backendUi.cache) {
+    // Boot load failed (e.g. session cookie only became valid after
+    // bootAuth): retry once now that auth is settled.
+    const ui = await window.__backendUi.load().catch(() => null);
+    const lang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
+    if (lang && lang !== storeGet('omniroute_locale')) await setLang(lang, { patch: false });
+  }
   pollHealth();
   setInterval(pollHealth, 5000);
   BOOT_READY = true;
