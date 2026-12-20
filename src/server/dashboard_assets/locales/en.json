@@ -1169,7 +1169,7 @@
     "analyticsComboHealth": "Combo Health",
     "analyticsCompression": "Compression",
     "costsBudget": "Budget",
-    "costsFreeTiers": "Free-Tier Budget",
+    "costsFreeTiers": "Free Tier Catalog",
     "costsFreeTiersSubtitle": "Monthly free-token allowances",
     "freeProviderRankings": "Free Provider Rankings",
     "freeProviderRankingsSubtitle": "Best free providers ranked by model ELO scores",

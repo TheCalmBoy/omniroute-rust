@@ -98,31 +98,41 @@ impl FullQuery {
 
     /// The selected document names, or `None` for "every tracked document".
     pub fn documents(&self) -> Result<Option<Vec<String>>, ApiError> {
-        let raw = match (&self.documents, &self.docs) {
-            (Some(a), Some(b)) if a != b => {
-                return Err(ApiError::new(
-                    400,
-                    "documents and docs name different selections; send one",
-                ))
-            }
-            (Some(a), _) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-        let Some(raw) = raw else { return Ok(None) };
-        let names: Vec<String> = raw
-            .split(',')
-            .map(|n| n.trim().to_string())
-            .filter(|n| !n.is_empty())
-            .collect();
-        if names.is_empty() {
+        parse_documents(&self.documents, &self.docs)
+    }
+}
+
+/// Shared `documents=`/`docs=` selection parsing for export, snapshot
+/// download, and selective restore: absent = every document, present
+/// must name at least one, and the two spellings must agree.
+fn parse_documents(
+    documents: &Option<String>,
+    docs: &Option<String>,
+) -> Result<Option<Vec<String>>, ApiError> {
+    let raw = match (documents, docs) {
+        (Some(a), Some(b)) if a != b => {
             return Err(ApiError::new(
                 400,
-                "documents filter must name at least one document",
-            ));
+                "documents and docs name different selections; send one",
+            ))
         }
-        Ok(Some(names))
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let Some(raw) = raw else { return Ok(None) };
+    let names: Vec<String> = raw
+        .split(',')
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.is_empty() {
+        return Err(ApiError::new(
+            400,
+            "documents filter must name at least one document",
+        ));
     }
+    Ok(Some(names))
 }
 
 /// The app-level helpers used by the query-string parsing below.
@@ -155,6 +165,17 @@ pub struct RestoreQuery {
     /// compression). Absent = import everything the database carries.
     #[serde(default)]
     pub categories: String,
+    /// JSON restore only: comma-separated document names to restore
+    /// (`documents=combos.json,settings.json`, `history.db` selects the
+    /// history snapshot). Absent = every document the backup carries.
+    /// Unselected documents are dropped before validation, so a broken
+    /// or redacted document the operator unticked cannot block or
+    /// overwrite the selected ones. Ignored for sqlite uploads, which
+    /// select by `categories=`.
+    #[serde(default)]
+    pub documents: Option<String>,
+    #[serde(default)]
+    pub docs: Option<String>,
 }
 
 impl RestoreQuery {
@@ -165,6 +186,20 @@ impl RestoreQuery {
 
     pub fn dry_run(&self) -> Result<bool, ApiError> {
         Ok(bool_flag(&self.flags.dry_run)? || bool_flag(&self.dry_run_raw)?)
+    }
+
+    pub fn documents(&self) -> Result<Option<Vec<String>>, ApiError> {
+        parse_documents(&self.documents, &self.docs)
+    }
+}
+
+/// Narrow a JSON backup to the operator's document selection, if any.
+/// Selection errors (unknown/empty) are 400s before anything is read
+/// or written, matching the export filter.
+fn select_documents(backup: Backup, q: &RestoreQuery) -> Result<Backup, ApiError> {
+    match q.documents()? {
+        Some(documents) => backup.filtered(&documents).map_err(bad_request),
+        None => Ok(backup),
     }
 }
 
@@ -782,7 +817,10 @@ pub async fn restore_upload(
     }
     let _guard = guard;
     let bytes = json_upload_bytes(&upload)?;
-    let backup = backup::parse_upload(&bytes).map_err(bad_request)?;
+    let backup = select_documents(
+        backup::parse_upload(&bytes).map_err(bad_request)?,
+        &q,
+    )?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
         let would_restore =
@@ -825,7 +863,7 @@ pub async fn restore_saved(
     Query(q): Query<RestoreQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_operator(&state, &headers)?;
-    let backup = load_snapshot(&state.config.data_dir, &id)?;
+    let backup = select_documents(load_snapshot(&state.config.data_dir, &id)?, &q)?;
     let dry_run = q.dry_run()?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {

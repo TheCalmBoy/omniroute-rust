@@ -241,7 +241,9 @@ impl SecretRedactionStore {
             vault: std::sync::Mutex::new(PersistentVault::open(data_dir, material)),
         };
         if migrate {
-            store.persist(&store.get());
+            // Best effort at boot: a read-only data dir must not stop
+            // the gateway; the next explicit save surfaces the error.
+            let _ = store.persist(&store.get());
         }
         store
     }
@@ -264,14 +266,19 @@ impl SecretRedactionStore {
             .clone()
     }
 
-    fn persist(&self, cfg: &SecretRedactionConfig) {
-        if let Err(e) = crate::write_secret_file(
+    fn persist(&self, cfg: &SecretRedactionConfig) -> Result<(), ApiError> {
+        crate::write_secret_file(
             &self.path,
             &serde_json::to_string_pretty(cfg).unwrap_or_default(),
-        ) {
+        )
+        .map_err(|e| {
             tracing::warn!(path = %self.path.display(), error = %e,
-                "failed to persist secret-redaction config; memory and disk may diverge");
-        }
+                "failed to persist secret-redaction config");
+            ApiError::new(
+                500,
+                format!("failed to persist secret-redaction config: {e}"),
+            )
+        })
     }
 
     /// Replace the operator-editable fields; counters are server-owned and
@@ -298,8 +305,10 @@ impl SecretRedactionStore {
         }
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         incoming.counters = guard.counters.clone();
+        // Persist before publishing: a save that only lives in memory
+        // must not report success and then vanish on restart.
+        self.persist(&incoming)?;
         *guard = incoming.clone();
-        self.persist(&guard);
         Ok(incoming)
     }
 
@@ -329,7 +338,8 @@ impl SecretRedactionStore {
         for t in types {
             *guard.counters.entry(t.clone()).or_insert(0) += 1;
         }
-        self.persist(&guard);
+        // Counters are best-effort history; never fail a request on them.
+        let _ = self.persist(&guard);
     }
 
     /// Effective (enabled, mode) for one requester key id, if any.
@@ -2227,9 +2237,59 @@ pub fn merge_put(
     current: &SecretRedactionConfig,
     patch: &Map<String, Value>,
 ) -> Result<SecretRedactionConfig, ApiError> {
+    // Unknown keys are caller errors, not silent no-ops: a typo'd
+    // field must not report a successful save. The server-owned
+    // `vault` status and `counters` from a GET round-trip are the
+    // only tolerated extras, and both are ignored on write.
+    const KNOWN: [&str; 11] = [
+        "enabled",
+        "mode",
+        "storage",
+        "vault_ttl_hours",
+        "label_style",
+        "categories",
+        "restore_tool_args",
+        "restore_tool_args_migrated",
+        "counters",
+        "overrides",
+        "vault",
+    ];
+    for key in patch.keys() {
+        if !KNOWN.contains(&key.as_str()) {
+            return Err(ApiError::new(
+                400,
+                format!("unknown secret-redaction field {key:?}"),
+            ));
+        }
+    }
     let mut base = serde_json::to_value(current).unwrap_or_else(|_| json!({}));
     if let Value::Object(object) = &mut base {
         for (key, value) in patch {
+            if key == "vault" || key == "counters" {
+                continue;
+            }
+            if key == "categories" {
+                // Merge per category: a partial categories object
+                // must not reset the unmentioned categories to
+                // factory defaults.
+                if let (Some(current_cats), Some(patch_cats)) = (
+                    object.get_mut("categories").and_then(|v| v.as_object_mut()),
+                    value.as_object(),
+                ) {
+                    for (cat, cat_value) in patch_cats {
+                        if !["provider_keys", "generic", "passwords", "pii"]
+                            .contains(&cat.as_str())
+                        {
+                            return Err(ApiError::new(
+                                400,
+                                format!("unknown secret-redaction category {cat:?}"),
+                            ));
+                        }
+                        current_cats.insert(cat.clone(), cat_value.clone());
+                    }
+                    continue;
+                }
+            }
             object.insert(key.clone(), value.clone());
         }
     }
@@ -2636,6 +2696,39 @@ mod tests {
         let merged = merge_put(&current, &patch).unwrap();
         assert!(merged.enabled);
         assert_eq!(merged.mode, "placeholder");
+    }
+
+    #[test]
+    fn merge_put_rejects_unknown_keys_and_merges_partial_categories() {
+        let mut current = cfg();
+        current.categories.provider_keys = false;
+        current.categories.pii = false;
+        // A typo'd key is a 400, not a successful no-op save.
+        let patch = json!({ "enabeld": true }).as_object().unwrap().clone();
+        assert_eq!(merge_put(&current, &patch).unwrap_err().status, 400);
+        let patch = json!({ "categories": { "emails": true } })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert_eq!(merge_put(&current, &patch).unwrap_err().status, 400);
+        // Partial categories merge onto the current values instead
+        // of resetting the unmentioned ones to factory defaults.
+        let patch = json!({ "categories": { "pii": true } })
+            .as_object()
+            .unwrap()
+            .clone();
+        let merged = merge_put(&current, &patch).unwrap();
+        assert!(merged.categories.pii);
+        assert!(
+            !merged.categories.provider_keys,
+            "unmentioned category must keep its current value"
+        );
+        // GET round-trip extras stay tolerated and ignored.
+        let patch = json!({ "vault": {"locked": true}, "counters": {"x": 9} })
+            .as_object()
+            .unwrap()
+            .clone();
+        assert!(merge_put(&current, &patch).is_ok());
     }
 
     fn encrypted_cfg() -> SecretRedactionConfig {
