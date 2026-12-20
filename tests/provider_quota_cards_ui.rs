@@ -62,3 +62,17 @@ fn cutoff_is_per_account_in_copy_and_math() {
         assert!(DASHBOARD_RS.contains(needle), "dashboard.rs missing {needle}");
     }
 }
+
+#[test]
+fn cloudflare_upstream_quota_surfaces_on_quota_page() {
+    // CF readings live on /v1/quota/upstream, which the quota page
+    // never fetched — Cloudflare landed in "No quota reported".
+    for needle in [
+        "grab('upstream quota readings', '/v1/quota/upstream')",
+        "d.upstreamQuota.readings",
+        "estimatedRemainingToday",
+        "no trusted reading (anchor over 6h old)",
+    ] {
+        assert!(QUOTA_JS.contains(needle), "quota.js missing {needle}");
+    }
+}
