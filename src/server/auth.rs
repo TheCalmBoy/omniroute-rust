@@ -24,13 +24,27 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_string)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// A valid dashboard operator session. The dashboard's own
+/// Playground/Translator/model picker call inference endpoints with
+/// the session token; the operator who can reconfigure every
+/// provider is not less trusted than an API key holder.
+fn operator_session(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
+    session_token(headers)
+        .map(|t| state.auth.session_valid(&t))
+        .unwrap_or(false)
 }
 
 /// Name of the dashboard API key (or the static master key) that admitted an
 /// inference request. `None` when access is open (nothing configured) or when
 /// the credential does not resolve to a managed key.
 pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
+    if operator_session(state, headers) {
+        return Some("dashboard operator".to_string());
+    }
     let key = bearer(headers)?;
     if let Some(entry) = state.api_keys.by_key(&key) {
         if entry.is_active_at(crate::server::security::now_ms()) {
@@ -49,6 +63,9 @@ pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option
 /// Inference authorization: admitted keys = managed enabled key, or the
 /// static master key; open access when none is configured (dev default).
 pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
+    if operator_session(state, headers) {
+        return true;
+    }
     if let Some(b) = bearer(headers) {
         if state.api_keys.matches_enabled(&b) {
             state.api_keys.touch(&b);
@@ -253,5 +270,31 @@ mod tests {
         let err = require_operator(&state, &headers_with_bearer(None), "vault passphrase")
             .unwrap_err();
         assert_eq!(err.status, 401);
+    }
+
+    #[test]
+    fn operator_session_is_admitted_to_inference() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let token = state
+            .auth
+            .login("CHANGEME")
+            .expect("default password logs in");
+        let headers = headers_with_bearer(Some(&token));
+        assert!(inference_allowed(&state, &headers));
+        assert_eq!(
+            inference_requester(&state, &headers).as_deref(),
+            Some("dashboard operator")
+        );
+        // A bogus session is not admitted, and an empty Bearer is
+        // treated as no credential (open-dev default applies).
+        assert!(!inference_allowed(
+            &state,
+            &headers_with_bearer(Some("sess_bogus"))
+        ));
+        assert!(inference_allowed(&state, &headers_with_bearer(Some(""))));
     }
 }

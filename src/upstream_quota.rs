@@ -273,14 +273,22 @@ pub fn fetchers() -> &'static [Fetcher] {
 /// Does a fetcher cover this connection? Provider id or the Cloudflare
 /// API host in the base URL (compatible-family connections included).
 pub fn fetcher_for(provider: &str, base_url: Option<&str>) -> Option<&'static Fetcher> {
+    // Exact ids and parsed-host equality only: a substring match
+    // would send a lookalike host's credential to api.cloudflare.com.
     let p = provider.to_ascii_lowercase();
     let by_id = matches!(
         p.as_str(),
-        "cloudflare" | "cloudflare-workers-ai" | "workers-ai" | "cf-workers-ai"
-    ) || p.contains("cloudflare");
+        "cloudflare-ai"
+            | "cloudflare"
+            | "cloudflare-workers-ai"
+            | "workers-ai"
+            | "cf-workers-ai"
+            | "cf"
+    );
     let by_host = base_url
-        .map(|b| b.to_ascii_lowercase().contains("api.cloudflare.com"))
-        .unwrap_or(false);
+        .and_then(|b| reqwest::Url::parse(b).ok())
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .is_some_and(|h| h == "api.cloudflare.com" || h == "gateway.ai.cloudflare.com");
     (by_id || by_host).then(|| &fetchers()[0])
 }
 
@@ -1703,6 +1711,13 @@ mod tests {
         assert!(fetcher_for("cloudflare-workers-ai", None).is_some());
         assert!(fetcher_for("openai-compatible-cf", Some("https://api.cloudflare.com/client/v4/accounts/x/ai/v1")).is_some());
         assert!(fetcher_for("openai", Some("https://api.openai.com/v1")).is_none());
+        assert!(fetcher_for(
+            "openai-compatible-cf",
+            Some("https://api.cloudflare.com.evil.example/client/v4/accounts/x/ai/v1")
+        )
+        .is_none());
+        assert!(fetcher_for("notcloudflare", None).is_none());
+        assert!(fetcher_for("cloudflare-ai", None).is_some());
     }
 
     #[test]

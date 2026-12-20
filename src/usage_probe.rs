@@ -253,11 +253,7 @@ impl StepFunProbe {
         if object.get("object").and_then(Value::as_str) != Some("account") {
             return None;
         }
-        let balance = match object.get("balance")? {
-            Value::Number(number) => number.as_f64(),
-            Value::String(text) => text.trim().parse::<f64>().ok(),
-            _ => None,
-        }?;
+        let balance = json_num(object.get("balance"))?;
         Some(crate::opencode_quota::Usage {
             provider: "stepfun".to_string(),
             url: url.to_string(),
@@ -775,7 +771,10 @@ pub fn probes() -> &'static [&'static dyn UsageProbe] {
 
 /// The probe covering `provider`, if any.
 pub fn probe_for(provider: &str) -> Option<&'static dyn UsageProbe> {
-    probes().iter().copied().find(|p| p.supports(provider))
+    // Catalog-created search connections keep the `-search` id
+    // (tavily-search, firecrawl-search); the probe is the same.
+    let canonical = provider.strip_suffix("-search").unwrap_or(provider);
+    probes().iter().copied().find(|p| p.supports(canonical))
 }
 
 /// Stable, non-reversible id for a credential.
@@ -849,13 +848,22 @@ mod tests {
 
     /// Each provider resolves to exactly one probe, never two.
     #[test]
+    fn search_suffix_ids_resolve_to_their_probe() {
+        assert_eq!(probe_for("tavily-search").map(|p| p.id()), Some("tavily"));
+        assert_eq!(
+            probe_for("firecrawl-search").map(|p| p.id()),
+            Some("firecrawl")
+        );
+    }
+
+    #[test]
     fn probes_do_not_overlap() {
         for provider in [
             "opencode", "opencode-zen", "opencode-go", "openrouter", "deepseek",
             "moonshot", "moonshot-cn", "kimi", "siliconflow", "siliconflow-cn",
             "stepfun", "novita", "hyperbolic", "venice", "chutes", "tavily",
             "inference-net", "aimlapi", "vercel-ai-gateway", "xiaomi-mimo",
-            "xiaomi-mimo-token-plan",
+            "xiaomi-mimo-token-plan", "firecrawl",
         ] {
             let hits = probes().iter().filter(|p| p.supports(provider)).count();
             assert_eq!(hits, 1, "{provider} must match exactly one probe, saw {hits}");

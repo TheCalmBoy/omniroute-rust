@@ -2446,20 +2446,63 @@
                 say('Restored ' + m + ' to its previous visibility'); reload(); }));
           }
           reload(); });
+        // Preflight (Pedro 2026-12-20): test accounts in priority
+        // order until one works, then run the model test through it.
+        // A dead first account must not brand every model permanent
+        // and auto-hide the catalogue provider-wide. Test key first
+        // (no inference); only when the key cannot be proven either
+        // way does one Test message decide. onTry(name, index, total)
+        // paints progress. Returns {conn, tried:[failures]} or
+        // {conn:null, tried} when no enabled account works.
+        const preflightAccount = async (onTry) => {
+          const enabled = orderedConns.filter((x) => x.enabled);
+          const tried = [];
+          for (let i = 0; i < enabled.length; i++) {
+            if (mtestCancel.current) return { conn:null, tried, cancelled:true };
+            const c = enabled[i];
+            if (onTry) onTry(c.name || c.id, i, enabled.length);
+            const call = (body) => api('/v1/provider-connections/'
+              + encodeURIComponent(c.id) + '/test',
+              { method:'POST', headers:{ 'content-type':'application/json' },
+                body: JSON.stringify(body) });
+            let v = null;
+            try { v = await call({ mode:'key' }); } catch (e) {
+              v = { ok:false, failureClass:'unknown',
+                detail:(e && e.message) || 'account test failed' }; }
+            if (!(v && v.ok) && v && /key not proven/.test(v.detail || '')) {
+              try { v = await call({ mode:'message' }); } catch (e) {
+                v = { ok:false, failureClass:'unknown',
+                  detail:(e && e.message) || 'account test failed' }; }
+            }
+            if (v && v.ok) return { conn:c, tried };
+            tried.push({ name:c.name || c.id,
+              failureClass:(v && v.failureClass) || 'unknown',
+              httpStatus:(v && v.httpStatus) || null,
+              detail:(v && v.detail) || 'no reason given' });
+          }
+          return { conn:null, tried }; };
         const testModel = (m) => doAct('mtest', async () => {
-          const c = orderedConns.find((x) => x.enabled);
-          if (!c) { say('No enabled account to test with', false); return; }
+          mtestCancel.current = false;
+          const pre = await preflightAccount();
+          if (!pre.conn) { say('No working account to test ' + m + ' with — '
+            + pre.tried.length + ' enabled account'
+            + (pre.tried.length === 1 ? '' : 's') + ' failed preflight'
+            + (pre.tried.length ? ' (' + pre.tried.map((t) => t.name + ': ' + t.detail).join('; ') + ')' : ''),
+            false); reload(); return; }
+          const c = pre.conn;
           const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
             { method:'POST', headers:{ 'content-type':'application/json' },
-              body: JSON.stringify({ mode:'message', model:m }) });
-          say(m + ' message test via ' + (c.name || c.id) + ': ' + (v && v.ok
+              body: JSON.stringify({ mode:'message', model:m, recordVerdict:false }) });
+          say(m + ' message test via ' + (c.name || c.id)
+            + (pre.tried.length ? ' (after ' + pre.tried.length
+              + ' failed account' + (pre.tried.length === 1 ? '' : 's') + ')' : '') + ': ' + (v && v.ok
               ? 'ok · ' + (v.latency_ms || 0) + 'ms'
               : 'failed' + (v && v.failureClass ? ' (' + v.failureClass
                   + (v.httpStatus ? ', HTTP ' + v.httpStatus : '') + ')' : '')
                 + ' — ' + ((v && v.detail) || 'no reason given')), !!(v && v.ok)); reload(); });
         // Test every model the current filter shows (free-only, search,
         // visibility all apply — the target list is a snapshot of
-        // modelRows), through the first enabled account, 3 at a time.
+        // modelRows), through the first account that passes preflight, 3 at a time.
         // Auto-hide touches ONLY failureClass 'permanent' (model gone /
         // auth / billing): 429, transient and egress-blocked models stay
         // visible, because they may work in a minute or from elsewhere.
@@ -2479,8 +2522,15 @@
                   ? ' · kept visible (not permanent)' : '')}>
             fail${why ? ' · ' + why : ''}${r.detail ? ' · ' + r.detail : ''}<//>`; };
         const undoAutoHide = () => { const u = mtestUndo.current; if (!u) return;
-          mtestUndo.current = null;
-          doAct('mhide', async () => { await restoreHidden(u.prior);
+          doAct('mhide', async () => {
+            try { await restoreHidden(u.prior); }
+            catch (e) {
+              // Partial restore: keep Undo armed so it can be retried
+              // instead of stranding the models hidden.
+              say('Undo partly failed: ' + ((e && e.message) || e)
+                + ' — Undo is still available', false, 'Undo', undoAutoHide);
+              reload(); return; }
+            mtestUndo.current = null;
             setMtestRun((r) => r ? { ...r, hiddenCount:0,
               results:Object.fromEntries(Object.entries(r.results)
                 .map(([m, v]) => [m, { ...v, hiddenNow:false }])) } : r);
@@ -2489,8 +2539,8 @@
             reload(); }); };
         const testAllModels = async () => {
           if (mtestRun && mtestRun.running) return;
-          const c = orderedConns.find((x) => x.enabled);
-          if (!c) { say('No enabled account to test models with', false); return; }
+          if (!orderedConns.some((x) => x.enabled)) {
+            say('No enabled account to test models with', false); return; }
           const targets = modelRows.map((r) => r.m);
           if (!targets.length) { say('No models shown by the current filter', false); return; }
           const autoHide = autoHideFailed;
@@ -2498,14 +2548,35 @@
           mtestCancel.current = false; mtestUndo.current = null;
           const results = {};
           targets.forEach((m) => { results[m] = { state:'queued' }; });
-          const run = { running:true, cancelled:false, total:targets.length, done:0,
-            passed:0, failed:0, hiddenCount:0, autoHide,
-            accountName:c.name || c.id, results };
+          const run = { running:true, cancelled:false, phase:'preflight',
+            total:targets.length, done:0, passed:0, failed:0, hiddenCount:0,
+            autoHide, accountName:'', preflightTried:[], results };
           let lastPaint = 0;
           const paint = (force) => { const t = Date.now();
             if (!force && t - lastPaint < 150) return;
             lastPaint = t;
             setMtestRun({ ...run, results:{ ...results } }); };
+          paint(true);
+          // Sequential preflight: first working account wins; dead
+          // accounts are named in the bar and never test a model.
+          const pre = await preflightAccount((name, i, total) => {
+            run.accountName = name; run.preflightIndex = i;
+            run.preflightTotal = total; paint(true); });
+          run.preflightTried = pre.tried;
+          if (!pre.conn) {
+            run.running = false; run.phase = 'done'; run.accountName = '';
+            run.cancelled = !!pre.cancelled || mtestCancel.current;
+            targets.forEach((m) => { results[m] = { state:'skipped' }; });
+            paint(true);
+            say(run.cancelled
+              ? 'Model tests cancelled during account preflight · nothing hidden'
+              : 'No working account — ' + pre.tried.length + ' enabled account'
+                + (pre.tried.length === 1 ? '' : 's') + ' failed preflight ('
+                + pre.tried.map((t) => t.name + ': ' + t.detail).join('; ')
+                + ') · no models tested, nothing hidden', false);
+            reload(); return; }
+          const c = pre.conn;
+          run.phase = 'models'; run.accountName = c.name || c.id;
           paint(true);
           let next = 0;
           const worker = async () => {
@@ -2516,7 +2587,9 @@
               try {
                 const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
                   { method:'POST', headers:{ 'content-type':'application/json' },
-                    body: JSON.stringify({ mode:'message', model:m }) });
+                    // A per-model verdict must not brand the account:
+                    // last finisher would win the health chip.
+                    body: JSON.stringify({ mode:'message', model:m, recordVerdict:false }) });
                 results[m] = v && v.ok
                   ? { state:'pass', latencyMs:v.latency_ms || 0, detail:v.detail || '' }
                   : { state:'fail', latencyMs:(v && v.latency_ms) || 0,
@@ -2534,10 +2607,14 @@
               paint();
             } };
           await Promise.all([worker(), worker(), worker()]);
-          run.running = false; run.cancelled = mtestCancel.current;
+          run.running = false; run.phase = 'done';
+          run.cancelled = mtestCancel.current;
           targets.forEach((m) => { if (results[m].state === 'queued')
             results[m] = { state:'skipped' }; });
-          const permanent = targets.filter((m) => results[m].state === 'fail'
+          // Cancel means stop, not hide-what-we-found: a partial run
+          // through a possibly-dying account hides nothing.
+          const permanent = run.cancelled ? [] : targets.filter((m) =>
+            results[m].state === 'fail'
             && results[m].failureClass === 'permanent' && !wasHidden.has(m));
           const kept = targets.filter((m) => results[m].state === 'fail'
             && results[m].failureClass !== 'permanent').length;
@@ -2554,8 +2631,11 @@
             } catch (e) { hideError = (e && e.message) || 'auto-hide failed'; }
           }
           paint(true);
-          const summary = (run.cancelled ? 'Model tests cancelled · ' : 'Model tests via '
-              + run.accountName + ': ')
+          const summary = (run.cancelled ? 'Model tests cancelled · nothing hidden · '
+              : 'Model tests via ' + run.accountName
+              + (run.preflightTried.length ? ' (after ' + run.preflightTried.length
+                + ' failed account' + (run.preflightTried.length === 1 ? '' : 's') + ')' : '')
+              + ': ')
             + run.passed + ' passed, ' + run.failed + ' failed of ' + run.done + ' tested'
             + (run.hiddenCount ? ' · ' + run.hiddenCount + ' permanently failed hidden' : '')
             + (kept ? ' · ' + kept + ' kept visible (429/transient/egress/unknown)' : '')
@@ -2837,19 +2917,27 @@
                       onClick=${() => { mtestCancel.current = true; }}>Cancel model tests<//>`
                   : html`<${Button} variant="ghost" sm icon="play_arrow"
                       disabled=${!modelRows.length || !g.conns.some((c) => c.enabled)}
-                      title="Sends one message per model shown by the current filter, through the first enabled account, 3 at a time"
+                      title="Tests accounts in priority order until one works, then sends one message per model shown by the current filter through it, 3 at a time. If no account works, nothing is tested or hidden."
                       onClick=${testAllModels}>Test all models (${modelRows.length} shown)<//>`}
                 <label class="pv2-check" title="After the run, hide models that failed permanently (model gone, auth, billing). Rate-limited, transient and egress-blocked models stay visible.">
                   <input type="checkbox" checked=${autoHideFailed}
                     disabled=${!!(mtestRun && mtestRun.running)}
                     onChange=${(e) => setAutoHideFailed(e.currentTarget.checked)} />
                   Auto-hide permanently failed</label>
-                <span class="ui-small ui-muted">one message per shown model · first enabled account</span>
+                <span class="ui-small ui-muted">one message per shown model · first working account</span>
               </div>
               ${mtestRun && html`<div class="pv2-testbar" role="status" aria-live="polite" style="margin:0">
-                <span>${mtestRun.running ? 'Testing models via ' + mtestRun.accountName
+                <span>${mtestRun.running && mtestRun.phase === 'preflight'
+                    ? 'Checking account ' + ((mtestRun.preflightIndex || 0) + 1)
+                      + '/' + (mtestRun.preflightTotal || '?') + ': ' + mtestRun.accountName
+                      + (mtestRun.preflightTried && mtestRun.preflightTried.length
+                        ? ' · ' + mtestRun.preflightTried.length + ' failed so far' : '')
+                    : mtestRun.running ? 'Testing models via ' + mtestRun.accountName
+                      + (mtestRun.preflightTried && mtestRun.preflightTried.length
+                        ? ' (' + mtestRun.preflightTried.length + ' account'
+                          + (mtestRun.preflightTried.length === 1 ? '' : 's') + ' failed preflight)' : '')
                     : 'Model tests' + (mtestRun.cancelled ? ' cancelled' : ' finished')
-                      + ' via ' + mtestRun.accountName}
+                      + (mtestRun.accountName ? ' via ' + mtestRun.accountName : '')}
                   · <b>${mtestRun.done}/${mtestRun.total}</b>
                   · ${mtestRun.passed} passed${mtestRun.failed ? ' · ' + mtestRun.failed + ' failed' : ''}
                   ${mtestRun.hiddenCount ? ' · ' + mtestRun.hiddenCount + ' hidden' : ''}</span>
@@ -2877,7 +2965,7 @@
                 </div>
                 <div class="pv2-mtestslot">${mtestBadge(r.m)}</div>
                 <div class="pv2-acts">
-                  <${IconButton} icon="play_arrow" title="Test this model (one message, first enabled account)" disabled=${b === 'mtest' || !g.conns.length || !!(mtestRun && mtestRun.running)} onClick=${() => testModel(r.m)} />
+                  <${IconButton} icon="play_arrow" title="Test this model (one message, first working account)" disabled=${b === 'mtest' || !g.conns.length || !!(mtestRun && mtestRun.running)} onClick=${() => testModel(r.m)} />
                   <${IconButton} icon=${r.hidden ? 'visibility' : 'visibility_off'}
                     title=${r.hidden ? 'Show model' : 'Hide model'}
                     disabled=${b === 'mhide' || !g.conns.length || !!(mtestRun && mtestRun.running)}
