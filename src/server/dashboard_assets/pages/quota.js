@@ -187,9 +187,10 @@
   }
 
   function quotaCounts() {
-    const counts = { total: 0, critical: 0, warning: 0, healthy: 0, unknown: 0, reporting: 0 };
+    const counts = { total: 0, critical: 0, warning: 0, healthy: 0, unknown: 0, reporting: 0, synthetic: 0 };
     for (const g of buildProvidersCached()) {
       for (const r of g.rows) {
+        if (r.synthetic) { counts.synthetic++; continue; }
         counts.total++;
         counts[r.health] = (counts[r.health] || 0) + 1;
         if (r.windows.length) counts.reporting++;
@@ -205,7 +206,7 @@
     const t = quotaCounts();
     const cell = (label, val, cls, sub) => `<dl class="pq-kpi ${cls || ''}"><dt>${esc(label)}</dt><dd class="num">${Number(val) || 0}${sub ? `<small>${esc(sub)}</small>` : ''}</dd></dl>`;
     return `<div class="pq-kpis">
-      ${cell('Accounts', t.total, '', t.reporting + ' with a quota window · ' + (t.total - t.reporting) + ' without')}
+      ${cell('Accounts', t.total, '', t.reporting + ' with a quota window · ' + (t.total - t.reporting) + ' without' + (t.synthetic ? ' · ' + t.synthetic + ' synthetic row' + (t.synthetic===1?'':'s') + ' not counted' : ''))}
       ${cell('Critical', t.critical, 'critical', '≤10% left or near cutoff')}
       ${cell('Warning', t.warning, 'warning', '≤25% left or near cutoff')}
       ${cell('Healthy', t.healthy, 'healthy')}
@@ -239,7 +240,7 @@
 
   function subLine() {
     if (state.loading) return 'Reading quota state…';
-    if (state.error) return 'Quota unavailable';
+    if (state.error) return state.detail ? 'Quota partially unavailable — provider quotas failed to load' : 'Quota unavailable';
     const t = quotaCounts();
     const parts = [t.total + (t.total === 1 ? ' account' : ' accounts')];
     if (t.critical) parts.push(t.critical + ' critical');
@@ -275,14 +276,15 @@
       const unit = pool.unit || limits.unit || 'tokens';
       const wins = POOL_WINDOWS.filter(([k, , lk]) => limits[lk || k] != null).map(([k, label, lk]) => {
         const lim = Number(limits[lk || k]) || 0;
-        const u = Number(used[k]) || 0;
-        const pctLeft = lim > 0 ? Math.min(100, Math.max(0, Math.round((1 - u / lim) * 100))) : null;
+        const uRaw = used[k] == null ? null : Number(used[k]);
+        const u = uRaw != null && Number.isFinite(uRaw) ? uRaw : null;
+        const pctLeft = lim > 0 && u != null ? Math.min(100, Math.max(0, Math.round((1 - u / lim) * 100))) : null;
         const winUnit = k.startsWith('t') ? unit : 'requests';
         const tone = pctLeft != null && pctLeft <= 10 ? 'critical' : pctLeft != null && pctLeft <= 25 ? 'warning' : '';
         return `<div class="pq-pool-win"><div class="ui-small ui-muted">${esc(label)}</div>
           <div class="pq-acct-left ${tone}">${pctLeft == null ? '—' : pctLeft + '%'}<small> left</small></div>
           <span class="pq-bar ${tone}" aria-hidden="true"><span style="width:${pctLeft == null ? 0 : pctLeft}%"></span></span>
-          <div class="ui-small ui-muted num">${fmt(Math.max(0, lim - u))} / ${fmt(lim)} ${esc(winUnit)} left · ${fmt(u)} used</div></div>`;
+          <div class="ui-small ui-muted num">${u == null ? 'usage unknown · budget ' + fmt(lim) + ' ' + esc(winUnit) : fmt(Math.max(0, lim - u)) + ' / ' + fmt(lim) + ' ' + esc(winUnit) + ' left · ' + fmt(u) + ' used'}</div></div>`;
       }).join('');
       return `<div class="pq-agg-card pq-pool">
         <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
@@ -301,6 +303,7 @@
       </div>`;
     }).join('');
     return `<div class="ui-card"><div class="ui-card-body">
+      <div class="ui-small ui-muted" style="margin-bottom:var(--sp-3)">A shared pool is one budget that several accounts drain together. Example: five accounts share 10,000 tokens a day — if one account uses it all, the other four stop too, even though each looks fine on its own. An account that hits its own limit is skipped by itself; the pool only stops everyone when the combined total runs out.</div>
       ${cards ? `<div class="pq-agg">${cards}</div>`
         : '<div class="ui-muted">No pools yet.</div>'}
       <details style="margin-top:12px"><summary class="ui-small">Create a pool</summary>
@@ -451,7 +454,6 @@
 
   function windowSource(a) {
     let base = String(a.source || a.groupSource || 'upstream').split(' · ')[0].trim() || 'upstream';
-    if (base.indexOf('gated') === 0) base = 'upstream';
     return a.probe && base.indexOf(a.probe) !== 0 ? a.probe + ' · ' + base : base;
   }
 
@@ -476,6 +478,8 @@
     const pcts = row.windows.map((w) => w.pct).filter((v) => v != null);
     row.worst = pcts.length ? Math.min(...pcts) : null;
     let sev = row.severity && row.severity !== 'unknown' ? row.severity : null;
+    // A cutoff-only "healthy" with no cutoff set and no window is no basis.
+    if (sev === 'healthy' && !row.windows.length && !(Number(row.cutoff) > 0)) sev = null;
     const fromPct = row.worst == null ? null
       : row.worst <= 10 ? 'critical' : row.worst <= 25 ? 'warning' : 'healthy';
     if (fromPct && (!sev || SEV_ORDER[fromPct] < SEV_ORDER[sev])) sev = fromPct;
@@ -526,7 +530,7 @@
       Object.assign(row, { severity: a.severity, concurrent: a.concurrent,
         cooldownMs: a.cooldownMs, format: a.format, authKind: a.authKind,
         hasKey: a.hasKey, enabled: a.enabled, note: a.note,
-        overrideBalance: a.balance, currency: a.currency || row.currency });
+        overrideBalance: a.balance, currency: a.currency || row.currency, cutoff: Number(a.cutoff) || 0 });
       const g = groupOf(provider);
       g.editable = true;
       // Per-account cutoff: the provider total is the sum over eligible
@@ -557,7 +561,7 @@
           resetsAtMs: w.resets_at_ms || w.resetsAtMs, status: w.status };
       });
       const gated0 = Number(d.opencodeUsage && d.opencodeUsage.gatedForMs) || 0;
-      upstream.push({ accounts: [{ account: 'subscription' }], providers: ['opencode'],
+      upstream.push({ synthetic: true, accounts: [{ account: 'subscription' }], providers: ['opencode'],
         probe: 'opencode',
         source: gated0 > 0 ? 'gated ' + Math.ceil(gated0 / 60000) + ' min' : 'upstream',
         fetchedAtMs: sub0.fetchedAtMs || sub0.fetchedAt, windows: wins, error: sub0.error });
@@ -568,7 +572,7 @@
         if (!c || typeof c !== 'object') return;
         const limit = Number(c.effectiveLimit != null ? c.effectiveLimit : c.limit) || 0;
         const used = Number(c.used) || 0;
-        upstream.push({ accounts: [{ account: c.label || c.id || 'free lane' }],
+        upstream.push({ synthetic: true, accounts: [{ account: c.label || c.id || 'free lane' }],
           providers: ['opencode'], probe: 'opencode',
           source: 'free lane' + (c.exhausted ? ' · exhausted' : '')
             + (c.cooldownMs ? ' · cooldown ' + Math.ceil(c.cooldownMs / 1000) + 's' : ''),
@@ -581,7 +585,7 @@
       const denied0 = roster0.filter((r) => !r.allowed);
       const exits0 = (free0.egress && Array.isArray(free0.egress.exits)) ? free0.egress.exits : [];
       if (roster0.length || exits0.length) {
-        upstream.push({ accounts: [{ account: 'free-lane directory' }], providers: ['opencode'],
+        upstream.push({ synthetic: true, accounts: [{ account: 'free-lane directory' }], providers: ['opencode'],
           source: roster0.filter((r) => r.allowed).length + ' models allowed · '
             + denied0.length + ' denied · ' + exits0.length + ' egress exits'
             + (free0.totals ? ' · ' + (Number(free0.totals.successes) || 0) + ' ok / '
@@ -626,6 +630,7 @@
       if (a.source && !row.sources.includes(a.source)) row.sources.push(a.source);
       if (a.fetchedAtMs) row.fetchedAtMs = Math.max(row.fetchedAtMs || 0, a.fetchedAtMs);
       if (a.error && !row.error) row.error = a.error;
+      if (a.synthetic) row.synthetic = true;
       if (a.balance != null) row.balance = a.balance;
       if (a.manualBalance != null) row.manualBalance = a.manualBalance;
       if (a.currency) row.currency = a.currency;
@@ -665,12 +670,13 @@
           if (w.pct != null) {
             c.lowest = c.lowest == null ? w.pct : Math.min(c.lowest, w.pct);
           }
-          if (w.limit != null) {
+          if (w.limit != null && w.used != null && w.remaining != null) {
             c.numeric++;
-            c.used += Number(w.used) || 0;
+            c.used += w.used;
             c.limit += w.limit;
-            c.remaining += Number(w.remaining) || 0;
-          } else if (w.pct != null) c.pcts.push(w.pct);
+            c.remaining += w.remaining;
+          } else if (w.limit != null) c.unknownNums = (c.unknownNums || 0) + 1;
+          else if (w.pct != null) c.pcts.push(w.pct);
           const reset = Number(w.resetsAtMs) || 0;
           if (reset > Date.now() && (!c.earliestReset || reset < c.earliestReset)) {
             c.earliestReset = reset;
@@ -713,6 +719,10 @@
     const reset = resetText(w.resetsAtMs);
     const tail = (reset ? ' · ' + reset : '') + (w.status ? ' · ' + w.status : '');
     if (w.limit != null) {
+      if (w.used == null || w.remaining == null) {
+        return 'usage unknown · limit ' + fmtNum(w.limit) + (w.unit ? ' ' + w.unit : '')
+          + (w.pct == null ? '' : ' · ' + Math.round(w.pct) + '% left') + tail;
+      }
       return fmtNum(w.used) + ' used · ' + fmtNum(w.remaining) + ' left of '
         + fmtNum(w.limit) + (w.unit ? ' ' + w.unit : '')
         + (w.pct == null ? '' : ' · ' + Math.round(w.pct) + '% left') + tail;
@@ -731,7 +741,7 @@
         const numeric = c.numeric > 0;
         const pct = numeric
           ? (c.limit ? c.remaining / c.limit * 100 : null)
-          : (c.pcts.length ? c.pcts.reduce((x, y) => x + y, 0) / c.pcts.length : null);
+          : (c.pcts.length ? Math.min(...c.pcts) : null); // lowest, never an average that hides an empty account
         const reset = resetText(c.earliestReset);
         let nums;
         if (numeric) {
@@ -740,12 +750,12 @@
             + (pct == null ? '' : ' · ' + Math.round(pct) + '% left')
             + (c.accounts > 1 && c.lowest != null
               ? ' · lowest ' + Math.round(c.lowest) + '%' : '')
-            + (c.pcts.length ? ' · +' + c.pcts.length + ' percent-only' : '');
+            + (c.pcts.length ? ' · +' + c.pcts.length + ' percent-only' : '')
+            + (c.unknownNums ? ' · ' + c.unknownNums + ' with unknown usage not summed' : '')
+            + (c.numeric > 1 ? ' · summed across accounts' : '');
         } else {
           nums = (pct == null ? 'no reading'
-            : Math.round(pct) + '% left' + (c.pcts.length > 1 ? ' avg' : ''))
-            + (c.pcts.length > 1 && c.lowest != null
-              ? ' · lowest ' + Math.round(c.lowest) + '%' : '')
+            : Math.round(pct) + '% left' + (c.pcts.length > 1 ? ' (lowest of ' + c.pcts.length + ' accounts)' : ''))
             + ' · percent-only';
         }
         nums += ' · ' + c.accounts + ' account' + (c.accounts === 1 ? '' : 's')
@@ -762,7 +772,7 @@
       + '</div>';
   }
 
-  function acctRowHtml(r) {
+  function acctRowHtml(r, showManual) {
     const meta = [r.format, r.authKind, r.sources.join(', ') || null,
       r.fetchedAtMs ? 'read ' + relTime(r.fetchedAtMs) : null,
       r.aliases.length ? 'also ' + r.aliases.join(', ') : null,
@@ -778,7 +788,7 @@
     const bal = r.balance != null
       ? `<span class="ui-chip">balance ${esc(fmtNum(r.balance))}${r.currency ? ' ' + esc(r.currency) : ''}</span>` : '';
     const manualVal = r.manualBalance != null ? r.manualBalance : r.overrideBalance;
-    const manual = manualVal != null && manualVal !== r.balance
+    const manual = showManual !== false && manualVal != null && manualVal !== r.balance
       ? `<span class="ui-chip">manual ${esc(fmtNum(manualVal))}${r.currency ? ' ' + esc(r.currency) : ''}</span>` : '';
     const tightest = [...r.windows].sort((a, b) =>
       ((a.pct ?? 101) - (b.pct ?? 101))
@@ -815,7 +825,9 @@
     const shownN = state.groupShown[g.provider] || 25;
     const chips = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => g.counts[k])
       .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}">${g.counts[k]} ${k}</span>`).join('');
+    const freshest = Math.max(0, ...g.rows.map((r) => Number(r.fetchedAtMs) || 0));
     const meta = [g.rows.length + ' account' + (g.rows.length === 1 ? '' : 's'),
+      freshest ? 'read ' + relTime(freshest) : null,
       g.flightKnown && g.flight ? g.flight + ' in flight' : null,
       g.cooling ? g.cooling + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : null,
       g.cutoff ? 'local ' + fmtNum(g.hits) + '/' + fmtNum(g.cutoff) + ' req last 60s across '
@@ -830,7 +842,7 @@
           ${g.editable ? `<button class="ui-btn ghost sm" data-act="edit" data-p="${esc(g.provider)}"
             title="Edit per-account cutoff / balance override">${icon('edit')}Cutoffs</button>` : ''}
         </span>`;
-    const accounts = open ? `<div class="pq-acct-grid">${shownRows.slice(0, shownN).map(acctRowHtml).join('')}</div>
+    const accounts = open ? `<div class="pq-acct-grid">${shownRows.slice(0, shownN).map((r, i) => acctRowHtml(r, i === 0)).join('')}</div>
         ${shownRows.length > shownN ? `<div><button class="ui-btn ghost" data-act="group-more"
           data-group="${esc(g.provider)}">Show ${Math.min(50, shownRows.length - shownN)} more of ${shownRows.length} accounts</button></div>` : ''}` : '';
     if (!g.combined.length) {
@@ -877,6 +889,7 @@
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh subscription</button>
         <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh free-lane list</button>
       </div>
+      ${state.error ? `<div class="ui-error" role="alert">Provider quotas could not be read — ${esc(state.error)}. Showing partial data from other sources only; cutoff editing is unavailable until this loads. <button class="ui-btn ghost sm" data-act="retry">${icon('refresh')}Retry</button></div>` : ''}
       ${state.detailError ? `<div class="ui-error" role="alert">${esc(state.detailError)}</div>` : ''}
       ${tools}
       <div class="pq-density-${esc(state.density)}" style="display:grid;gap:var(--sp-3)">${inner}</div>
@@ -942,7 +955,9 @@
     </div>`;
   }
 
+  let detailSeq = 0; let loadSeq = 0;
   async function loadDetail() {
+    const seq = ++detailSeq;
     const failed = [];
     const grab = (label, path) => api(path).catch(() => { failed.push(label); return null; });
     const [accountQuotas, usage, opencodeUsage, opencodeFree, selection, learned, pools] = await Promise.all([
@@ -954,6 +969,7 @@
       grab('learned rate limits', '/v1/quota/learned'),
       grab('shared pools', '/v1/quota/pools'),
     ]);
+    if (seq !== detailSeq) return; // a newer refresh superseded this one
     state.pools = pools && Array.isArray(pools.pools) ? pools.pools : null;
     state.selection = selection && typeof selection === 'object' ? selection : null;
     state.learned = learned && typeof learned === 'object' ? learned : null;
@@ -987,13 +1003,32 @@
 
   // innerHTML is safe here by construction: every interpolated value above goes
   // through esc(), and the templates are string literals owned by this module.
+  const POOL_FORM_IDS = ['pq-pool-id','pq-pool-name','pq-pool-unit','pq-pool-rate','pq-pool-tpd','pq-pool-rpd','pq-pool-members'];
   function paint() {
+    // Preserve the pool-create form across repaints (Q-08): values, the
+    // open <details>, and focus survive a background refresh.
+    const savedForm = {};
+    let formOpen = false; let focusId = null;
+    for (const id of POOL_FORM_IDS) {
+      const el = document.getElementById(id);
+      if (el) { savedForm[id] = el.value; if (document.activeElement === el) focusId = id; }
+    }
+    const det0 = document.querySelector('#pq-detail details');
+    if (det0 && det0.open) formOpen = true;
     const sub = document.getElementById('pq-sub');
     if (sub) sub.textContent = subLine();
     const kpis = document.getElementById('pq-kpis');
     if (kpis && !state.loading) kpis.innerHTML = state.error && !state.accounts.length ? '' : kpiHtml();
     const det = document.getElementById('pq-detail');
-    if (det) { det.innerHTML = detailHtml(); bind(det); }
+    if (det) {
+      det.innerHTML = detailHtml(); // R-01: bind only the page root (renderTab), never nested
+      for (const id of POOL_FORM_IDS) {
+        const el = document.getElementById(id);
+        if (el && savedForm[id] != null) el.value = savedForm[id];
+      }
+      if (formOpen) { const d = det.querySelector('details'); if (d) d.open = true; }
+      if (focusId) { const el = document.getElementById(focusId); if (el) el.focus(); }
+    }
     const tb = document.getElementById('pq-toolbar');
     if (tb) {
       tb.querySelectorAll('[data-sev]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.sev === state.severity ? 'true' : 'false'));
@@ -1002,13 +1037,16 @@
 
   // ── data ─────────────────────────────────────────────────────────────────
   async function load() {
+    const seq = ++loadSeq;
     try {
       const res = await api('/v1/provider-quotas');
+      if (seq !== loadSeq) return;
       state.accounts = (res && Array.isArray(res.accounts))
         ? res.accounts.filter((a) => a && typeof a === 'object') : [];
       state.totals = (res && (res.summary || res.totals)) || { total: state.accounts.length };
       state.error = null;
     } catch (e) {
+      if (seq !== loadSeq) return;
       state.error = (e && e.message) || 'Could not read provider quotas';
       state.accounts = [];
     } finally {
@@ -1020,7 +1058,7 @@
   async function refresh() {
     state.loading = true;
     paint();
-    await load();
+    await Promise.all([load(), loadDetail()]);
   }
 
   // ── drawer ───────────────────────────────────────────────────────────────
@@ -1174,6 +1212,7 @@
       state.openCombined[g] = !state.openCombined[g]; paint(); },
     'refresh-free': () => refreshDetail('free'),
     'pool-toggle': async (el) => {
+      if (el.disabled) return; el.disabled = true;
       const pool = (state.pools || []).find((x) => x.id === el.dataset.pool);
       try {
         await api('/v1/quota/pools/' + encodeURIComponent(el.dataset.pool),
@@ -1185,6 +1224,7 @@
     },
     'pool-reset': async (el) => {
       if (!window.uiArmConfirm(el, 'Confirm reset')) return;
+      if (el.disabled) return; el.disabled = true;
       try {
         await api('/v1/quota/reset', { method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ pool_id: el.dataset.pool }) });
@@ -1194,6 +1234,7 @@
     },
     'pool-delete': async (el) => {
       if (!window.uiArmConfirm(el)) return;
+      if (el.disabled) return; el.disabled = true;
       try {
         await api('/v1/quota/pools/' + encodeURIComponent(el.dataset.pool), { method: 'DELETE' });
         say('Pool deleted');
@@ -1204,6 +1245,13 @@
       const v = (id) => { const el2 = document.getElementById(id); return el2 ? el2.value.trim() : ''; };
       const id = v('pq-pool-id');
       if (!id) { say('Pool id is required', false); return; }
+      // Fail closed until the backend refuses duplicates (409): if we
+      // cannot see the existing pools, creating could silently replace one.
+      if (!Array.isArray(state.pools)) { say('Pool list not loaded — refresh before creating, so an existing pool is not silently replaced', false); return; }
+      const existing = state.pools.find((x) => x && x.id === id);
+      if (existing && !window.uiArmConfirm(el, 'Replace existing pool "' + id + '"?')) {
+        say('Pool "' + id + '" already exists — click again to replace it, or pick another id', false); return;
+      }
       const positive = (raw, label) => {
         if (!raw) return null;
         const n = Number(raw);
@@ -1224,9 +1272,9 @@
       if (rate != null) body.units_per_1k_tokens = rate;
       el.disabled = true;
       try {
-        await api('/v1/quota/pools', { method: 'POST', headers: { 'content-type': 'application/json' },
+        const res = await api('/v1/quota/pools', { method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify(body) });
-        say('Pool ' + id + ' created');
+        say(res && res.created === false ? 'Pool ' + id + ' replaced' : 'Pool ' + id + ' created');
       } catch (e) { el.disabled = false; say((e && e.message) || 'Create failed', false); return; }
       await loadDetail();
     },
