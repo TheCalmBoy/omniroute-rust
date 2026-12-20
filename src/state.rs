@@ -1187,8 +1187,9 @@ impl AppState {
         filter: &crate::history::LogFilter,
         until_inclusive_ms: Option<u128>,
         fetch: usize,
+        cursor: Option<&crate::history::LogCursor>,
     ) -> Option<crate::history::LogPage> {
-        self.history.logs_page(filter, until_inclusive_ms, fetch)
+        self.history.logs_page(filter, until_inclusive_ms, fetch, cursor)
     }
 
     /// Rows-only durable logs query for the boundary twin check.

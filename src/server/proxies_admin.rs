@@ -40,6 +40,11 @@ pub const PROBE_TIMEOUT_MS: u64 = 5_000;
 /// Probe target. A 204 endpoint keeps the check cheap and status-only.
 pub const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 
+/// How long a successful probe stays "ok" in the masked row view. Past this
+/// the derived `probe_state` is `stale`: a success from long ago is history,
+/// not evidence the exit works now.
+pub const PROBE_OK_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+
 /// The chain can only do what one HTTP client can do. Stated in the
 /// `/v1/proxies/upstream` response instead of being implied.
 pub const UPSTREAM_CHAIN_LIMITS: [&str; 3] = [
@@ -122,7 +127,7 @@ impl std::fmt::Debug for Proxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Proxy")
             .field("id", &self.id)
-            .field("name", &self.name)
+            .field("name", &sanitize_credentialled_name(&self.name))
             .field("kind", &self.kind)
             .field("url", &crate::upstream::egress::mask_proxy_url(&self.url))
             .field("has_username", &self.username.is_some())
@@ -172,25 +177,79 @@ impl Proxy {
     }
 
     /// Operator-facing view: credentials replaced by booleans, URL masked with
-    /// [`mask_proxy_url`]. This is the only shape a `GET` may return.
+    /// [`mask_proxy_url`]. This is the only shape a `GET` may return. A stored
+    /// name that is (or contains) a credentialled URL is sanitized here even
+    /// if it reached the store before [`Proxy::normalize`] rejected such
+    /// names, so a legacy row can never echo its password back.
     pub fn masked(&self) -> serde_json::Value {
+        self.masked_view(None)
+    }
+
+    /// [`Proxy::masked`] plus the persisted probe metadata for this record.
+    /// Probe state is derived, not just replayed: an `ok` older than
+    /// [`PROBE_OK_TTL_MS`] reads as `stale`, and a later non-ok probe
+    /// supersedes an older success.
+    fn masked_view(&self, meta: Option<&ProbeMeta>) -> serde_json::Value {
         let masked_url = self
             .dial_url()
             .map(|url| mask_proxy_url(&url))
             .unwrap_or_else(|_| mask_proxy_url(&self.url));
+        let probe_state = self.probe_state_at(meta, now_ms());
+        // Legacy rows have no probe metadata; their only probe timestamp is
+        // the last success, and only when no failure superseded it.
+        let last_probe_ms = meta.map(|meta| meta.last_probe_ms).or_else(|| {
+            self.last_error
+                .is_none()
+                .then_some(self.last_ok_ms)
+                .flatten()
+        });
         serde_json::json!({
             "id": self.id,
-            "name": self.name,
+            "name": sanitize_credentialled_name(&self.name),
             "kind": self.kind.as_str(),
             "url": masked_url,
             "enabled": self.enabled,
             "last_ok_ms": self.last_ok_ms,
             "last_error": self.last_error,
             "latency_ms": self.latency_ms,
+            "last_probe_ms": last_probe_ms,
+            "last_probe_state": meta.map(|meta| meta.state.as_str()),
+            "probe_state": probe_state,
+            "probe_ok": probe_state == "ok",
+            "probe_stale": probe_state == "stale",
+            "probe_ok_ttl_ms": PROBE_OK_TTL_MS,
+            "last_probe_target_url": meta.and_then(|meta| meta.target_url.as_deref()),
+            "last_probe_target_host": meta.and_then(|meta| meta.target_host.as_deref()),
+            "last_probe_exit_host": meta.and_then(|meta| meta.exit_host.as_deref()),
+            "last_probe_exit_ip": meta.and_then(|meta| meta.exit_ip.as_deref()),
+            "last_probe_chain_proxy_id": meta.and_then(|meta| meta.chain_proxy_id.as_deref()),
+            "last_probe_detail": meta.and_then(|meta| meta.detail.as_deref()),
             "has_username": self.username.as_deref().is_some_and(|u| !u.is_empty()),
             "has_password": self.password.is_some(),
             "has_relay_token": self.relay_token.is_some(),
         })
+    }
+
+    /// The probe verdict as it stands at `now_ms`: the persisted state, with
+    /// an expired success demoted to `stale`. Rows probed before probe
+    /// metadata existed derive from `last_ok_ms` / `last_error` alone.
+    fn probe_state_at(&self, meta: Option<&ProbeMeta>, now_ms: u64) -> String {
+        if let Some(meta) = meta {
+            if meta.state == "ok" && now_ms.saturating_sub(meta.last_probe_ms) > PROBE_OK_TTL_MS {
+                return "stale".to_string();
+            }
+            return meta.state.clone();
+        }
+        if self.last_error.is_some() {
+            return "failed".to_string();
+        }
+        match self.last_ok_ms {
+            Some(last_ok_ms) if now_ms.saturating_sub(last_ok_ms) > PROBE_OK_TTL_MS => {
+                "stale".to_string()
+            }
+            Some(_) => "ok".to_string(),
+            None => "never_probed".to_string(),
+        }
     }
 
     /// Reject a record that cannot be dialled, and normalize the fields that
@@ -205,6 +264,24 @@ impl Proxy {
             self.name = self.id.clone();
         } else {
             self.name = self.name.trim().to_string();
+        }
+        // A name is echoed in every list/log line, so it must never carry
+        // credentials. This catches a pasted proxy URL used as the name and
+        // the batch-add path, where the name is "<prefix> <n>" and a
+        // credentialled URL pasted as the prefix would otherwise be stored
+        // (and displayed) with its password. The error never echoes the name.
+        if contains_credentialled_url(&self.name) {
+            return Err(
+                "name must not contain a credentialled URL (scheme://user:pass@host); \
+                 use a plain label as the name (or batch name prefix) and put \
+                 credentials in the url/username/password fields"
+                    .to_string(),
+            );
+        }
+        if contains_credentialled_url(&self.id) {
+            return Err(
+                "id must not contain a credentialled URL (scheme://user:pass@host)".to_string(),
+            );
         }
         for (label, value) in [
             ("name", Some(self.name.as_str())),
@@ -304,6 +381,82 @@ fn reject_controls(label: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Spans of `scheme://authority` in `text` whose authority carries userinfo
+/// (`scheme://user:pass@host`), as `(start, end)` byte ranges covering the
+/// scheme and authority only. The authority ends at the first `/`, `?`, `#`
+/// or whitespace, so a batch name like `socks5://user:pass@host 1` and an
+/// embedded URL in a longer label are both found, while an `@` in a path or
+/// query (`http://host/@user`) is not userinfo and does not match.
+fn credentialled_url_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = text[search_from..].find("://") {
+        let colon = search_from + offset;
+        // Scheme: ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) before "://".
+        let mut scheme_start = colon;
+        while scheme_start > 0 {
+            let byte = bytes[scheme_start - 1];
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.') {
+                scheme_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let scheme = &text[scheme_start..colon];
+        let authority_start = colon + 3;
+        let mut authority_end = authority_start;
+        while authority_end < bytes.len() {
+            let byte = bytes[authority_end];
+            if byte.is_ascii_whitespace() || matches!(byte, b'/' | b'?' | b'#') {
+                break;
+            }
+            authority_end += 1;
+        }
+        let authority = &text[authority_start..authority_end];
+        if !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && authority.contains('@')
+        {
+            spans.push((scheme_start, authority_end));
+        }
+        search_from = authority_end.max(colon + 3);
+    }
+    spans
+}
+
+fn contains_credentialled_url(text: &str) -> bool {
+    !credentialled_url_spans(text).is_empty()
+}
+
+/// `text` with every credentialled URL replaced by its masked form
+/// ([`mask_proxy_url`], which drops the userinfo and masks the host). For
+/// stored rows that predate the `normalize` rejection: the read path
+/// sanitizes instead of echoing the password, and the suffix a batch name
+/// carries (`… 1`) survives so rows stay tellable apart.
+fn sanitize_credentialled_name(text: &str) -> String {
+    let spans = credentialled_url_spans(text);
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut sanitized = String::with_capacity(text.len());
+    let mut copied_to = 0;
+    for (start, end) in spans {
+        sanitized.push_str(&text[copied_to..start]);
+        let masked = mask_proxy_url(&text[start..end]);
+        if masked == "<unparsable-proxy>" {
+            // Unknown scheme: keep the scheme, drop everything after it.
+            let scheme = text[start..end].split("://").next().unwrap_or("proxy");
+            sanitized.push_str(&format!("{scheme}://***@***"));
+        } else {
+            sanitized.push_str(&masked);
+        }
+        copied_to = end;
+    }
+    sanitized.push_str(&text[copied_to..]);
+    sanitized
+}
+
 /// Control-char guard shared with the per-account proxy field
 /// (`providers_admin::validate_proxy_url_of`), so a URL typed into either
 /// surface follows the same rules.
@@ -321,6 +474,32 @@ pub struct UpstreamChain {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_id: Option<String>,
+}
+
+/// Persisted probe metadata for one record, keyed by proxy id in
+/// [`StoreFile::probe_meta`]. Kept beside the rows rather than on [`Proxy`]
+/// so the row shape (and every struct literal that builds one) is unchanged;
+/// the masked view merges it in. `last_probe_ms` is what lets a stale
+/// success expire instead of reading `ok` forever.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProbeMeta {
+    pub(crate) last_probe_ms: u64,
+    /// `ok`, `failed`, `proxies_disabled`, `record_disabled`,
+    /// `chain_disabled`, `chain_unavailable`, `chain_incompatible`,
+    /// `chain_failed` or `path_failed` — see [`ProxyStore::probe`].
+    pub(crate) state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) target_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exit_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) exit_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) chain_proxy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<String>,
 }
 
 /// The on-disk document.
@@ -343,6 +522,10 @@ pub(crate) struct StoreFile {
     /// while off; egress resolution dials direct until re-enabled.
     #[serde(default = "default_true")]
     pub(crate) proxies_enabled: bool,
+    /// Probe metadata by proxy id. Additive: older documents load with an
+    /// empty map, older binaries ignore the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) probe_meta: BTreeMap<String, ProbeMeta>,
 }
 
 fn default_true() -> bool {
@@ -357,6 +540,7 @@ impl Default for StoreFile {
             account_proxies: BTreeMap::new(),
             upstream: UpstreamChain::default(),
             proxies_enabled: true,
+            probe_meta: BTreeMap::new(),
         }
     }
 }
@@ -422,7 +606,16 @@ fn parse_store_file(text: &str) -> Result<StoreFile, String> {
     if !value.is_object() {
         return Err("proxy store document is not an object".to_string());
     }
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    let mut file: StoreFile = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    // Stored rows bypass `normalize` on load, so a credentialled-URL name
+    // written before that rejection existed would otherwise be echoed by
+    // every read and re-persisted forever. Sanitize on the way in; the next
+    // mutation writes the cleaned name back. The masked view sanitizes too,
+    // for records that never went through this path.
+    for proxy in &mut file.proxies {
+        proxy.name = sanitize_credentialled_name(&proxy.name);
+    }
+    Ok(file)
 }
 
 /// Move a corrupt store aside byte-for-byte, never clobbering an earlier
@@ -577,11 +770,17 @@ impl ProxyStore {
 
     /// Every record as the masked JSON a `GET` may return.
     pub fn list_masked(&self) -> Vec<serde_json::Value> {
-        self.snapshot()
-            .proxies
+        let file = self.snapshot();
+        file.proxies
             .iter()
-            .map(Proxy::masked)
+            .map(|proxy| proxy.masked_view(file.probe_meta.get(&proxy.id)))
             .collect()
+    }
+
+    /// One record as masked JSON, with its probe metadata merged in.
+    pub fn masked_record(&self, proxy: &Proxy) -> serde_json::Value {
+        let file = self.snapshot();
+        proxy.masked_view(file.probe_meta.get(&proxy.id))
     }
 
     pub fn get(&self, id: &str) -> Option<Proxy> {
@@ -600,6 +799,22 @@ impl ProxyStore {
         self.ensure_writable()?;
         proxy.normalize()?;
         let mut file = self.snapshot();
+        // A probe verdict describes the exit that was dialled. If the exit
+        // identity changed, the old verdict must not ride along onto the new
+        // one; a rename or enable toggle keeps it.
+        if let Some(existing) = file.get(&proxy.id) {
+            let exit_changed = existing.kind != proxy.kind
+                || existing.url != proxy.url
+                || existing.username != proxy.username
+                || existing.password != proxy.password
+                || existing.relay_token != proxy.relay_token;
+            if exit_changed {
+                proxy.last_ok_ms = None;
+                proxy.last_error = None;
+                proxy.latency_ms = None;
+                file.probe_meta.remove(&proxy.id);
+            }
+        }
         file.upsert(proxy.clone());
         self.persist(&file)?;
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
@@ -656,6 +871,7 @@ impl ProxyStore {
             file.provider_proxies.remove(provider);
         }
         file.account_proxies.retain(|_, proxy_id| proxy_id != id);
+        file.probe_meta.remove(id);
         let mut chain_disabled = false;
         if file.upstream.proxy_id.as_deref() == Some(id) {
             file.upstream = UpstreamChain::default();
@@ -798,48 +1014,94 @@ impl ProxyStore {
         id: &str,
         outcome: Result<u64, String>,
     ) -> Result<Option<Proxy>, String> {
+        let (state, branding) = match &outcome {
+            Ok(latency_ms) => ("ok", ProbeBranding::Success(*latency_ms)),
+            Err(error) => ("failed", ProbeBranding::Failure(error.clone())),
+        };
+        let meta = ProbeMeta {
+            last_probe_ms: now_ms(),
+            state: state.to_string(),
+            target_url: None,
+            target_host: None,
+            exit_host: None,
+            exit_ip: None,
+            chain_proxy_id: None,
+            detail: None,
+        };
+        self.record_probe_meta(id, meta, branding)
+    }
+
+    /// Persist one probe's metadata, applying only the row branding the
+    /// verdict earned: a gated probe (master switch off, record or chain
+    /// disabled) and a chain outage must never brand the record itself
+    /// failed, so those leave `last_ok_ms` / `last_error` / `latency_ms`
+    /// exactly as they were and only stamp `last_probe_ms` + state.
+    fn record_probe_meta(
+        &self,
+        id: &str,
+        meta: ProbeMeta,
+        branding: ProbeBranding,
+    ) -> Result<Option<Proxy>, String> {
         let _guard = self.lock_writes();
         self.ensure_writable()?;
         let mut file = self.snapshot();
         let Some(position) = file.proxies.iter().position(|p| p.id == id) else {
             return Ok(None);
         };
-        let now_ms = now_ms();
         {
             let proxy = &mut file.proxies[position];
-            match outcome {
-                Ok(latency_ms) => {
-                    proxy.last_ok_ms = Some(now_ms);
+            match branding {
+                ProbeBranding::Success(latency_ms) | ProbeBranding::RecordOk(latency_ms) => {
+                    proxy.last_ok_ms = Some(meta.last_probe_ms);
                     proxy.latency_ms = Some(latency_ms);
                     proxy.last_error = None;
                 }
-                Err(error) => {
+                ProbeBranding::Failure(error) => {
                     proxy.last_error = Some(error);
                     proxy.latency_ms = None;
                 }
+                ProbeBranding::Unbranded => {}
             }
         }
+        file.probe_meta.insert(id.to_string(), meta);
         self.persist(&file)?;
         let updated = file.proxies[position].clone();
         *self.inner.write().unwrap_or_else(|e| e.into_inner()) = file;
         Ok(Some(updated))
     }
 
-    /// Probe one stored proxy through the plan real traffic would use (global
-    /// chain included) and persist the verdict.
-    pub async fn probe(
+    /// Stamp, persist and return one probe outcome. A persist failure is
+    /// logged, never hidden inside the verdict: the dial result stands.
+    fn finish_probe(&self, mut outcome: ProbeOutcome, branding: ProbeBranding) -> ProbeOutcome {
+        outcome.last_probe_ms = now_ms();
+        let meta = ProbeMeta {
+            last_probe_ms: outcome.last_probe_ms,
+            state: outcome.state.clone(),
+            target_url: outcome.target_url.clone(),
+            target_host: outcome.target_host.clone(),
+            exit_host: outcome.exit_host.clone(),
+            exit_ip: outcome.exit_ip.clone(),
+            chain_proxy_id: outcome.chain_proxy_id.clone(),
+            detail: outcome.detail.clone(),
+        };
+        if let Err(error) = self.record_probe_meta(&outcome.id, meta, branding) {
+            tracing::warn!(proxy = %outcome.id, %error, "probe outcome could not be persisted");
+        }
+        outcome
+    }
+
+    /// One dial through `plan`. The outer `Err` is a setup failure (client
+    /// build, relay rewrite) that fails closed before anything is sent; the
+    /// inner result is the dial verdict, with its latency either way.
+    async fn dial_probe(
         &self,
-        id: &str,
+        plan: &crate::upstream::egress::EgressPlan,
         probe_url: &str,
         connect_timeout_ms: u64,
         request_timeout_ms: u64,
-    ) -> Result<ProbeOutcome, String> {
-        let proxy = self
-            .get(id)
-            .ok_or_else(|| format!("proxy '{id}' not found"))?;
-        let plan = crate::upstream::egress::EgressPlan::plan_for_record(self, &proxy)?;
+    ) -> Result<(Result<u16, String>, u64), String> {
         let client = self.client_for(
-            &plan,
+            plan,
             connect_timeout_ms.min(PROBE_TIMEOUT_MS),
             request_timeout_ms.min(PROBE_TIMEOUT_MS),
         )?;
@@ -867,34 +1129,233 @@ impl ProxyStore {
             }
         }
         .await;
-        let latency_ms = started.elapsed().as_millis() as u64;
-        let outcome = match result {
-            Ok(status) => {
-                if let Err(e) = self.record_probe(id, Ok(latency_ms)) {
-                    tracing::warn!(proxy = %id, error = %e, "probe outcome could not be persisted");
-                }
-                ProbeOutcome {
-                    id: id.to_string(),
-                    ok: true,
-                    latency_ms,
-                    status: Some(status),
-                    error: None,
-                }
+        Ok((result, started.elapsed().as_millis() as u64))
+    }
+
+    /// Probe one stored proxy through the plan real traffic would use (global
+    /// chain included) and persist the verdict.
+    ///
+    /// Scope honesty: a proxy that is not in service is never reported `ok`.
+    /// Master switch off, a disabled record, and a disabled (or missing)
+    /// chain hop each get their own `state`, are not dialled, and do not
+    /// brand the row failed. When the chain hop is in the path and the
+    /// combined dial fails, the record is re-probed on its own so a chain
+    /// outage reads as `chain_failed`, never as this record's failure.
+    pub async fn probe(
+        &self,
+        id: &str,
+        probe_url: &str,
+        connect_timeout_ms: u64,
+        request_timeout_ms: u64,
+    ) -> Result<ProbeOutcome, String> {
+        let file = self.snapshot();
+        let proxy = file
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("proxy '{id}' not found"))?;
+        let chain = file.upstream.clone();
+        let chain_record = chain
+            .proxy_id
+            .as_deref()
+            .and_then(|chain_id| file.get(chain_id).cloned());
+        let is_chain_record = chain.proxy_id.as_deref() == Some(id);
+        let (target_url, target_host) = probe_target_naming(probe_url);
+        let (exit_host, exit_ip, exit_masked) = exit_naming(&proxy);
+        let (chain_exit_host, chain_exit_ip) = match &chain_record {
+            Some(record) => {
+                let (host, ip, _) = exit_naming(record);
+                (host, ip)
             }
-            Err(error) => {
-                if let Err(e) = self.record_probe(id, Err(error.clone())) {
-                    tracing::warn!(proxy = %id, error = %e, "probe outcome could not be persisted");
-                }
-                ProbeOutcome {
-                    id: id.to_string(),
-                    ok: false,
-                    latency_ms,
-                    status: None,
-                    error: Some(error),
-                }
-            }
+            None => (None, None),
         };
-        Ok(outcome)
+        let mut outcome = ProbeOutcome {
+            id: id.to_string(),
+            ok: false,
+            latency_ms: 0,
+            status: None,
+            error: None,
+            state: String::new(),
+            detail: None,
+            scope: "not_probed".to_string(),
+            proxies_enabled: file.proxies_enabled,
+            record_enabled: proxy.enabled,
+            chain_enabled: chain.enabled,
+            chain_applied: false,
+            chain_proxy_id: chain.proxy_id.as_deref().map(sanitize_credentialled_name),
+            target_url,
+            target_host,
+            exit_host,
+            exit_ip,
+            exit_masked,
+            chain_exit_host,
+            chain_exit_ip,
+            last_probe_ms: 0,
+            probe_ok_ttl_ms: PROBE_OK_TTL_MS,
+        };
+
+        // Gates, in precedence order. None of these dial, none report ok,
+        // and none brand the record failed.
+        let gate: Option<(&str, String)> = if !file.proxies_enabled {
+            Some((
+                "proxies_disabled",
+                "not probed: the master proxy switch is off, so this proxy is not in service"
+                    .to_string(),
+            ))
+        } else if !proxy.enabled {
+            Some((
+                "record_disabled",
+                "not probed: this proxy record is disabled".to_string(),
+            ))
+        } else if is_chain_record && !chain.enabled {
+            Some((
+                "chain_disabled",
+                "not probed: this proxy is configured as the upstream chain, but the chain is disabled"
+                    .to_string(),
+            ))
+        } else if chain.enabled && !is_chain_record {
+            match (&chain.proxy_id, &chain_record) {
+                (None, _) => Some((
+                    "chain_unavailable",
+                    "not probed: the upstream chain is enabled but names no proxy".to_string(),
+                )),
+                (Some(chain_id), None) => Some((
+                    "chain_unavailable",
+                    format!(
+                        "not probed: the upstream chain names proxy '{}', which is no longer in the store",
+                        sanitize_credentialled_name(chain_id)
+                    ),
+                )),
+                (Some(chain_id), Some(record)) if !record.enabled => Some((
+                    "chain_disabled",
+                    format!(
+                        "not probed: the upstream chain proxy '{}' is disabled",
+                        sanitize_credentialled_name(chain_id)
+                    ),
+                )),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some((state, detail)) = gate {
+            outcome.state = state.to_string();
+            outcome.detail = Some(detail);
+            return Ok(self.finish_probe(outcome, ProbeBranding::Unbranded));
+        }
+
+        let chain_hop = if chain.enabled && !is_chain_record {
+            chain_record.clone()
+        } else {
+            None
+        };
+        outcome.chain_applied = chain.enabled;
+        outcome.scope = if chain_hop.is_some() {
+            "record_via_chain".to_string()
+        } else if is_chain_record && chain.enabled {
+            "chain_record".to_string()
+        } else {
+            "record_only".to_string()
+        };
+
+        // A record that cannot even build its own hop is a caller-visible
+        // error, as before; a chain hop that cannot build is the chain's
+        // state, not this record's failure.
+        crate::upstream::egress::Hop::from_record(&proxy)?;
+        if let Some(record) = &chain_hop {
+            if let Err(error) = crate::upstream::egress::Hop::from_record(record) {
+                outcome.state = "chain_unavailable".to_string();
+                outcome.detail = Some(format!(
+                    "not probed: the upstream chain proxy '{}' is unusable: {error}",
+                    sanitize_credentialled_name(&record.id)
+                ));
+                outcome.scope = "not_probed".to_string();
+                outcome.chain_applied = false;
+                return Ok(self.finish_probe(outcome, ProbeBranding::Unbranded));
+            }
+        }
+        let plan = match crate::upstream::egress::EgressPlan::plan_for_record(self, &proxy) {
+            Ok(plan) => plan,
+            Err(error) if chain_hop.is_some() => {
+                outcome.state = "chain_incompatible".to_string();
+                outcome.detail = Some(format!(
+                    "not probed: this record cannot compose with the upstream chain: {error}"
+                ));
+                outcome.scope = "not_probed".to_string();
+                outcome.chain_applied = false;
+                return Ok(self.finish_probe(outcome, ProbeBranding::Unbranded));
+            }
+            Err(error) => return Err(error),
+        };
+
+        let (result, latency_ms) = self
+            .dial_probe(&plan, probe_url, connect_timeout_ms, request_timeout_ms)
+            .await?;
+        outcome.latency_ms = latency_ms;
+        match result {
+            Ok(status) => {
+                outcome.ok = true;
+                outcome.state = "ok".to_string();
+                outcome.status = Some(status);
+                Ok(self.finish_probe(outcome, ProbeBranding::Success(latency_ms)))
+            }
+            Err(error) if chain_hop.is_none() => {
+                outcome.state = "failed".to_string();
+                outcome.error = Some(error.clone());
+                Ok(self.finish_probe(outcome, ProbeBranding::Failure(error)))
+            }
+            Err(combined_error) => {
+                // Attribute before branding: re-probe the record without the
+                // chain hop. Only a record that also fails on its own earns
+                // `failed` / `last_error`.
+                let alone_plan = crate::upstream::egress::EgressPlan {
+                    source: crate::upstream::egress::EgressSource::Provider,
+                    upstream: None,
+                    layer: Some(crate::upstream::egress::Hop::from_record(&proxy)?),
+                    notes: Vec::new(),
+                };
+                let chain_id = chain_hop
+                    .as_ref()
+                    .map(|record| sanitize_credentialled_name(&record.id))
+                    .unwrap_or_default();
+                match self
+                    .dial_probe(
+                        &alone_plan,
+                        probe_url,
+                        connect_timeout_ms,
+                        request_timeout_ms,
+                    )
+                    .await
+                {
+                    Ok((Ok(status), alone_latency_ms)) => {
+                        outcome.state = "chain_failed".to_string();
+                        outcome.status = Some(status);
+                        outcome.latency_ms = alone_latency_ms;
+                        outcome.detail = Some(format!(
+                            "record reachable without the chain (HTTP {status}), but the path \
+                             through upstream chain proxy '{chain_id}' failed: {combined_error}"
+                        ));
+                        Ok(self.finish_probe(outcome, ProbeBranding::RecordOk(alone_latency_ms)))
+                    }
+                    Ok((Err(alone_error), alone_latency_ms)) => {
+                        outcome.state = "failed".to_string();
+                        outcome.latency_ms = alone_latency_ms;
+                        outcome.detail = Some(format!(
+                            "record unreachable without the chain too; combined path error: {combined_error}"
+                        ));
+                        outcome.error = Some(alone_error.clone());
+                        Ok(self.finish_probe(outcome, ProbeBranding::Failure(alone_error)))
+                    }
+                    Err(setup_error) => {
+                        outcome.state = "path_failed".to_string();
+                        outcome.detail = Some(format!(
+                            "path through upstream chain proxy '{chain_id}' failed ({combined_error}) \
+                             and the record-only attribution probe could not run: {setup_error}"
+                        ));
+                        Ok(self.finish_probe(outcome, ProbeBranding::Unbranded))
+                    }
+                }
+            }
+        }
     }
 
     /// Number of cached plan clients (observable for tests/status).
@@ -938,7 +1399,74 @@ impl ProxyStore {
     }
 }
 
+/// What a probe verdict may write onto the stored row. Gated probes and
+/// chain outages are `Unbranded`: they stamp probe metadata only.
+enum ProbeBranding {
+    Success(u64),
+    /// The record proved reachable on its own while the chain path failed:
+    /// `last_ok_ms` advances, but the persisted state stays `chain_failed`.
+    RecordOk(u64),
+    Failure(String),
+    Unbranded,
+}
+
+/// Name a record's exit for a probe result: `(host, ip, masked)`. `ip` is
+/// only set when the host is an IP literal — a hostname exit is named as a
+/// host, never resolved locally and dressed up as the exit IP (socks5h and
+/// relays resolve elsewhere, so a local answer could name the wrong exit).
+fn exit_naming(record: &Proxy) -> (Option<String>, Option<String>, Option<String>) {
+    let dial = record.dial_url().unwrap_or_else(|_| record.url.clone());
+    let masked = Some(mask_proxy_url(&dial));
+    let host = reqwest::Url::parse(&dial)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| host.trim_matches(['[', ']']).to_string())
+        })
+        .filter(|host| !host.is_empty());
+    let ip = host
+        .as_deref()
+        .and_then(|host| host.parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_string());
+    (host, ip, masked)
+}
+
+/// Name a probe target: `(url, host)` with userinfo, query and fragment
+/// stripped, so a probe URL carrying a token is never echoed or persisted.
+fn probe_target_naming(probe_url: &str) -> (Option<String>, Option<String>) {
+    let Ok(parsed) = reqwest::Url::parse(probe_url.trim()) else {
+        return (None, None);
+    };
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return (None, None);
+    };
+    let authority = match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    };
+    let path = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    (
+        Some(format!("{}://{authority}{path}", parsed.scheme())),
+        Some(host.trim_matches(['[', ']']).to_string()),
+    )
+}
+
 /// Result of one probe, as `POST /v1/proxies/{id}/test` returns it.
+///
+/// `id` / `ok` / `latency_ms` / `status` / `error` are the original contract;
+/// everything else is additive. `ok` is true only when `state` is `ok`: a
+/// proxy that is not in service (`proxies_disabled`, `record_disabled`,
+/// `chain_disabled`, `chain_unavailable`, `chain_incompatible`) or whose
+/// chain path failed (`chain_failed`, `path_failed`) is never `ok`, and
+/// `error` is set only for `failed` — the record's own failure. The result
+/// names its scope (`scope`, the enabled/applied flags, `chain_proxy_id`),
+/// its target (`target_url`, `target_host`) and its exit (`exit_host`,
+/// `exit_ip` when the exit host is an IP literal, `exit_masked`, plus the
+/// chain hop's `chain_exit_host` / `chain_exit_ip`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeOutcome {
     pub id: String,
@@ -948,6 +1476,47 @@ pub struct ProbeOutcome {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `ok`, `failed`, `proxies_disabled`, `record_disabled`,
+    /// `chain_disabled`, `chain_unavailable`, `chain_incompatible`,
+    /// `chain_failed` or `path_failed`.
+    #[serde(default)]
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// `record_only`, `record_via_chain`, `chain_record` or `not_probed`.
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub proxies_enabled: bool,
+    #[serde(default)]
+    pub record_enabled: bool,
+    #[serde(default)]
+    pub chain_enabled: bool,
+    #[serde(default)]
+    pub chain_applied: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_proxy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_masked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_exit_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_exit_ip: Option<String>,
+    /// Epoch ms this probe finished; persisted as the row's
+    /// `last_probe_ms`, so a success older than `probe_ok_ttl_ms` expires
+    /// to `stale` in the masked row view.
+    #[serde(default)]
+    pub last_probe_ms: u64,
+    #[serde(default)]
+    pub probe_ok_ttl_ms: u64,
 }
 
 fn apply_string(body: &serde_json::Value, key: &str, target: &mut String) {
@@ -1034,7 +1603,7 @@ fn upstream_json(store: &ProxyStore) -> serde_json::Value {
         .proxy_id
         .as_deref()
         .and_then(|id| store.get(id))
-        .map(|record| record.masked());
+        .map(|record| store.masked_record(&record));
     serde_json::json!({
         "enabled": chain.enabled,
         "proxy_id": chain.proxy_id,
@@ -1129,7 +1698,11 @@ pub async fn proxies_create(
     match state.proxies.upsert(proxy) {
         Ok(proxy) => {
             state.audit("proxy.upsert", format!("id={}", proxy.id), true);
-            (axum::http::StatusCode::CREATED, Json(proxy.masked())).into_response()
+            (
+                axum::http::StatusCode::CREATED,
+                Json(state.proxies.masked_record(&proxy)),
+            )
+                .into_response()
         }
         Err(error) => {
             state.audit("proxy.upsert", "failed", false);
@@ -1409,7 +1982,11 @@ pub async fn proxies_patch(
     match state.proxies.patch(&id, &patch) {
         Ok(proxy) => {
             state.audit("proxy.patch", format!("id={id}"), true);
-            (axum::http::StatusCode::OK, Json(proxy.masked())).into_response()
+            (
+                axum::http::StatusCode::OK,
+                Json(state.proxies.masked_record(&proxy)),
+            )
+                .into_response()
         }
         Err(error) => {
             state.audit("proxy.patch", format!("id={id} failed"), false);
@@ -1455,7 +2032,10 @@ pub async fn proxies_delete(
 }
 
 /// `POST /v1/proxies/{id}/test` — GET a probe URL through the proxy, 5 s
-/// ceiling, and persist what happened (latency on success, error on failure).
+/// ceiling, and persist what happened (latency on success, error on failure,
+/// `last_probe_ms` + state always). A proxy that is not in service — master
+/// switch off, record disabled, chain disabled/unavailable — is not dialled
+/// and never reported `ok`; see [`ProbeOutcome`] for the state/scope fields.
 ///
 /// Body (optional): `{"url": "https://…"}` to override the default probe.
 pub async fn proxies_test(
@@ -1565,7 +2145,7 @@ pub async fn provider_proxy_get(
     let proxy = proxy_id
         .as_deref()
         .and_then(|id| state.proxies.get(id))
-        .map(|record| record.masked());
+        .map(|record| state.proxies.masked_record(&record));
     (
         axum::http::StatusCode::OK,
         Json(serde_json::json!({
@@ -1638,7 +2218,7 @@ pub async fn account_proxy_get(
     let proxy = proxy_id
         .as_deref()
         .and_then(|id| state.proxies.get(id))
-        .map(|record| record.masked());
+        .map(|record| state.proxies.masked_record(&record));
     (
         axum::http::StatusCode::OK,
         Json(serde_json::json!({
@@ -1938,6 +2518,270 @@ mod store_tests {
     }
 
     #[test]
+    fn credentialled_url_names_are_rejected_including_the_batch_prefix_path() {
+        let (_dir, store) = temp_store();
+        // Direct paste as the name, the batch-add shape ("<prefix> <n>" with a
+        // credentialled URL as the prefix), and an embedded URL in a label.
+        for name in [
+            "socks5://alice:hunter2@exit.example:1080",
+            "socks5://alice:hunter2@exit.example:1080 1",
+            "backup http://alice:hunter2@exit.example:3128 (eu)",
+            "https://alice:hunter2@relay.example",
+        ] {
+            let mut proxy = record("proxy-named", ProxyKind::Http, "http://127.0.0.1:3128");
+            proxy.name = name.to_string();
+            let error = store.upsert(proxy).unwrap_err();
+            assert!(error.contains("credentialled URL"), "{name}: {error}");
+            assert!(
+                !error.contains("hunter2"),
+                "error echoes the secret: {error}"
+            );
+            assert!(!error.contains("alice"), "error echoes the secret: {error}");
+        }
+        // A credentialled id is the same leak through a different field.
+        let error = store
+            .upsert(record(
+                "socks5://alice:hunter2@exit.example:1080",
+                ProxyKind::Http,
+                "http://127.0.0.1:3128",
+            ))
+            .unwrap_err();
+        assert!(error.contains("credentialled URL"), "{error}");
+        assert!(
+            store.all_unmasked().is_empty(),
+            "a refused record is not stored"
+        );
+
+        // Plain labels, a credential-free URL label, and an @ in a path are fine.
+        for name in [
+            "office 1",
+            "http://exit.example:3128 backup",
+            "http://exit.example/@alice",
+        ] {
+            let mut proxy = record("proxy-plain", ProxyKind::Http, "http://127.0.0.1:3128");
+            proxy.name = name.to_string();
+            store.upsert(proxy).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stored_credentialled_name_is_sanitized_on_read() {
+        // A row written before the normalize rejection existed: load must
+        // sanitize it, the masked view must never echo it, and an unrelated
+        // patch must still work (the cleaned name passes normalize).
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(PROXY_STORE_FILE),
+            serde_json::json!({
+                "proxies": [{
+                    "id": "proxy-legacy",
+                    "name": "socks5://alice:hunter2@exit.example:1080 1",
+                    "kind": "socks5",
+                    "url": "socks5://alice:hunter2@exit.example:1080",
+                    "enabled": true
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let store = ProxyStore::new(dir.path());
+        let rendered = serde_json::to_string(&store.list_masked()).unwrap();
+        for secret in ["hunter2", "alice"] {
+            assert!(
+                !rendered.contains(secret),
+                "GET leaked {secret}: {rendered}"
+            );
+        }
+        let view = &store.list_masked()[0];
+        assert!(
+            view["name"].as_str().unwrap().ends_with(" 1"),
+            "batch suffix survives sanitizing: {view}"
+        );
+        // A directly-constructed record is sanitized by masked() too, and
+        // Debug never carries the name's credentials.
+        let mut direct = record("proxy-direct", ProxyKind::Http, "http://127.0.0.1:3128");
+        direct.name = "http://alice:hunter2@exit.example:3128".to_string();
+        assert!(!direct.masked().to_string().contains("hunter2"));
+        assert!(!format!("{direct:?}").contains("hunter2"));
+        // The legacy row can still be patched; the cleaned name is what persists.
+        let patched = store
+            .patch("proxy-legacy", &serde_json::json!({"enabled": false}))
+            .unwrap();
+        assert!(!patched.name.contains("hunter2"), "{}", patched.name);
+        let reopened = ProxyStore::new(dir.path());
+        assert!(!reopened
+            .get("proxy-legacy")
+            .unwrap()
+            .name
+            .contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn gated_probes_get_their_own_state_and_never_brand_the_record() {
+        let (_dir, store) = temp_store();
+        let port = spawn_http_proxy_stub();
+        let url = format!("http://127.0.0.1:{port}");
+        store
+            .upsert(record("proxy-a", ProxyKind::Http, &url))
+            .unwrap();
+        store
+            .upsert(record("proxy-chain", ProxyKind::Http, &url))
+            .unwrap();
+
+        // Master switch off.
+        store.set_proxies_enabled(false).unwrap();
+        let outcome = store
+            .probe("proxy-a", "http://probe.invalid/health", 1_000, 1_000)
+            .await
+            .unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.state, "proxies_disabled");
+        assert_eq!(outcome.scope, "not_probed");
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.target_host.as_deref(), Some("probe.invalid"));
+        assert_eq!(outcome.exit_ip.as_deref(), Some("127.0.0.1"));
+        store.set_proxies_enabled(true).unwrap();
+
+        // Record disabled.
+        store
+            .patch("proxy-a", &serde_json::json!({"enabled": false}))
+            .unwrap();
+        let outcome = store
+            .probe("proxy-a", "http://probe.invalid/health", 1_000, 1_000)
+            .await
+            .unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.state, "record_disabled");
+        assert!(outcome.error.is_none());
+        store
+            .patch("proxy-a", &serde_json::json!({"enabled": true}))
+            .unwrap();
+
+        // The record is the configured chain, but the chain is disabled.
+        store
+            .set_upstream(UpstreamChain {
+                enabled: false,
+                proxy_id: Some("proxy-a".to_string()),
+            })
+            .unwrap();
+        let outcome = store
+            .probe("proxy-a", "http://probe.invalid/health", 1_000, 1_000)
+            .await
+            .unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.state, "chain_disabled");
+        assert!(outcome.error.is_none());
+
+        // The chain is enabled but its record is disabled: probing another
+        // record names the chain state instead of dialling around it.
+        store
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("proxy-chain".to_string()),
+            })
+            .unwrap();
+        store
+            .patch("proxy-chain", &serde_json::json!({"enabled": false}))
+            .unwrap();
+        let outcome = store
+            .probe("proxy-a", "http://probe.invalid/health", 1_000, 1_000)
+            .await
+            .unwrap();
+        assert!(!outcome.ok);
+        assert_eq!(outcome.state, "chain_disabled");
+        assert_eq!(outcome.chain_proxy_id.as_deref(), Some("proxy-chain"));
+        assert!(outcome.error.is_none());
+
+        // No gate branded the record failed, and every gate stamped
+        // last_probe_ms with its state.
+        let row = store.get("proxy-a").unwrap();
+        assert!(row.last_error.is_none(), "gate branded the record: {row:?}");
+        assert!(row.last_ok_ms.is_none());
+        let view = store.list_masked();
+        let view = view.iter().find(|v| v["id"] == "proxy-a").unwrap();
+        assert_eq!(view["probe_state"], "chain_disabled");
+        assert_eq!(view["probe_ok"], false);
+        assert!(view["last_probe_ms"].as_u64().is_some_and(|ms| ms > 0));
+    }
+
+    #[tokio::test]
+    async fn a_chain_outage_is_chain_failed_not_the_records_failure() {
+        let (_dir, store) = temp_store();
+        // Record: a relay whose origin is the stub, reachable on its own.
+        // Chain: a dead tunnel. Combined dial fails through the chain; the
+        // record-only attribution probe succeeds.
+        let port = spawn_http_proxy_stub();
+        store
+            .upsert(record(
+                "proxy-relay",
+                ProxyKind::CfRelay,
+                &format!("http://127.0.0.1:{port}"),
+            ))
+            .unwrap();
+        store
+            .upsert(record("proxy-chain", ProxyKind::Http, "http://127.0.0.1:1"))
+            .unwrap();
+        store
+            .set_upstream(UpstreamChain {
+                enabled: true,
+                proxy_id: Some("proxy-chain".to_string()),
+            })
+            .unwrap();
+        let outcome = store
+            .probe("proxy-relay", "http://probe.invalid/health", 1_000, 1_000)
+            .await
+            .unwrap();
+        assert!(!outcome.ok, "the chain path is down: {outcome:?}");
+        assert_eq!(outcome.state, "chain_failed");
+        assert_eq!(outcome.scope, "record_via_chain");
+        assert!(outcome.chain_applied);
+        assert_eq!(outcome.chain_proxy_id.as_deref(), Some("proxy-chain"));
+        assert_eq!(outcome.chain_exit_ip.as_deref(), Some("127.0.0.1"));
+        assert!(outcome.error.is_none(), "chain outage branded the record");
+        let row = store.get("proxy-relay").unwrap();
+        assert!(row.last_error.is_none(), "chain outage branded the record");
+        assert!(
+            row.last_ok_ms.is_some(),
+            "record proved reachable on its own"
+        );
+        let view = store.list_masked();
+        let view = view.iter().find(|v| v["id"] == "proxy-relay").unwrap();
+        assert_eq!(view["probe_state"], "chain_failed");
+        assert_eq!(view["probe_ok"], false);
+    }
+
+    #[test]
+    fn a_stale_success_expires_instead_of_reading_ok_forever() {
+        let (_dir, store) = temp_store();
+        store
+            .upsert(record("proxy-a", ProxyKind::Http, "http://127.0.0.1:3128"))
+            .unwrap();
+        store.record_probe("proxy-a", Ok(12)).unwrap();
+        let view = store.list_masked();
+        assert_eq!(view[0]["probe_state"], "ok");
+        assert_eq!(view[0]["probe_ok"], true);
+
+        // Age the persisted probe past the TTL: the success is history now.
+        {
+            let mut file = store.inner.write().unwrap_or_else(|e| e.into_inner());
+            let meta = file.probe_meta.get_mut("proxy-a").unwrap();
+            meta.last_probe_ms = now_ms() - PROBE_OK_TTL_MS - 1;
+        }
+        let view = store.list_masked();
+        assert_eq!(view[0]["probe_state"], "stale");
+        assert_eq!(view[0]["probe_ok"], false);
+        assert_eq!(view[0]["probe_stale"], true);
+        assert_eq!(view[0]["last_probe_state"], "ok", "raw state is preserved");
+
+        // A legacy row with only an old last_ok_ms expires the same way.
+        let mut legacy = record("proxy-legacy", ProxyKind::Http, "http://127.0.0.1:3128");
+        legacy.last_ok_ms = Some(now_ms() - PROBE_OK_TTL_MS - 1);
+        let view = legacy.masked();
+        assert_eq!(view["probe_state"], "stale");
+        assert_eq!(view["probe_ok"], false);
+    }
+
+    #[test]
     fn an_assignment_and_a_chain_need_a_proxy_that_exists() {
         let (_dir, store) = temp_store();
         assert!(store
@@ -1972,10 +2816,26 @@ mod store_tests {
             .unwrap();
         assert!(outcome.ok, "probe failed: {outcome:?}");
         assert_eq!(outcome.status, Some(204));
+        assert_eq!(outcome.state, "ok");
+        assert_eq!(outcome.scope, "record_only");
+        assert_eq!(outcome.target_host.as_deref(), Some("probe.invalid"));
+        assert_eq!(
+            outcome.target_url.as_deref(),
+            Some("http://probe.invalid/health")
+        );
+        assert_eq!(outcome.exit_host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(outcome.exit_ip.as_deref(), Some("127.0.0.1"));
+        assert!(outcome.last_probe_ms > 0);
         let row = store.get("proxy-ok").unwrap();
         assert!(row.latency_ms.is_some());
         assert!(row.last_ok_ms.is_some());
         assert!(row.last_error.is_none());
+        let view = store.list_masked();
+        let view = view.iter().find(|v| v["id"] == "proxy-ok").unwrap();
+        assert_eq!(view["probe_state"], "ok");
+        assert_eq!(view["probe_ok"], true);
+        assert_eq!(view["last_probe_ms"], outcome.last_probe_ms);
+        assert_eq!(view["last_probe_exit_ip"], "127.0.0.1");
 
         // Nothing listens on port 1, so this dial is refused immediately.
         store
