@@ -20,9 +20,18 @@ fn compact_key_quota_and_provider_total() {
         !PROVIDERS_JS.contains("quotaChip"),
         "single worst-window chip replaced by compact quota section"
     );
-    let total = PROVIDERS_JS.find("${summarySection()}").unwrap();
+    // Settled provider-detail order: Details, Routing, then upstream
+    // quota sum and Accounts, then models. Upstream/accounts at the
+    // very top was the Option A mock order, rejected on sight.
     let details = PROVIDERS_JS.find("<${Card} title=\"Details\"").unwrap();
-    assert!(total < details, "total quota sits at top of provider detail");
+    let routing = PROVIDERS_JS.find("<${Card} title=\"Routing\"").unwrap();
+    let total = PROVIDERS_JS.find("${summarySection()}").unwrap();
+    let accounts = PROVIDERS_JS.find("title=${'Accounts ' + g.conns.length}").unwrap();
+    let models = PROVIDERS_JS.find("title=${'Available models '").unwrap();
+    assert!(
+        details < routing && routing < total && total < accounts && accounts < models,
+        "provider detail order: details < routing < upstream sum < accounts < models"
+    );
 }
 
 const QUOTA_JS: &str = include_str!("../src/server/dashboard_assets/pages/quota.js");
