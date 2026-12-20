@@ -754,6 +754,13 @@ function itemFromPath(pathname) {
     '/dashboard/cli-code': 'endpoints', '/dashboard/translator': 'playground',
     '/dashboard/batch/files': 'batch', '/dashboard/settings/appearance': 'settings-general',
     '/dashboard/settings/sidebar': 'settings-general', '/dashboard/providers/services': 'providers',
+    // Plausible typed/bookmarked names for pages whose canonical path
+    // differs; without these they fell through to Home silently.
+    '/dashboard/usage': 'analytics', '/dashboard/settings': 'settings-general',
+    '/dashboard/security': 'settings-security', '/dashboard/resilience': 'resilience-connections',
+    '/dashboard/home': 'home', '/dashboard/compression': 'context-settings',
+    '/dashboard/free-tiers': 'costs-free-tiers', '/dashboard/endpoints': 'endpoints',
+    '/dashboard/api-keys': 'api-manager',
   };
   if (PATH_ALIAS[clean]) {
     for (const sec of NAV) for (const it of sec.items) if (it.id === PATH_ALIAS[clean]) return it;
@@ -855,14 +862,15 @@ function pageFromPath() {
   }
   const it = itemFromPath(location.pathname);
   if (it) return it.p;
-  // Unknown route: the server already 404s unknown sections, so land on Home
-  // rather than rendering a blank page.
-  return 'home';
+  // Unknown route: say so and keep the URL the operator typed/bookmarked.
+  // Landing on Home and rewriting the URL hid typos and stale bookmarks.
+  return 'notfound';
 }
 
 // Sync the URL to the entry the user is on, replacing it in place (no history
 // bloat from re-renders) and pushing a real entry on actual navigation.
 function syncPath(id, itemId, { push = false, search = null } = {}) {
+  if (id === 'notfound') return location.pathname + location.search;
   let target = itemId;
   if (!target) {
     const it = navItemFor(id, null);
@@ -1055,6 +1063,21 @@ function toast(msg, ok = true, actionLabel, onAction) {
 }
 
 // ── pages ──
+PAGES.notfound = {
+  title: 'Page not found',
+  body: () => {
+    const path = location.pathname.replace(/\/+$/, '') || location.pathname;
+    const changelog = path === '/dashboard/changelog';
+    return `<div class="ui-card"><div class="ui-card-body">
+      <div class="ui-error" role="alert">${changelog
+        ? 'Release notes live on GitHub, not in this dashboard.'
+        : `No dashboard page at <code>${esc(path)}</code>. The link may be mistyped or from an older version.`}</div>
+      <p style="margin:var(--sp-3) 0 0;display:flex;gap:var(--sp-2);flex-wrap:wrap">
+        ${changelog ? '<a class="ui-btn primary" href="https://github.com/TheCalmBoy/omniroute-rust/releases" target="_blank" rel="noopener noreferrer">Open release notes</a>' : ''}
+        <button type="button" class="ui-btn${changelog ? ' ghost' : ' primary'}" data-goto="home">Go to Home</button>
+      </p></div></div>`;
+  },
+};
 PAGES.home = {
   title: 'Home',
   legacyHome: true,
@@ -2649,7 +2672,7 @@ PAGES.compression = {
         '.cp-page input, .cp-page select, .cp-page textarea, .cp-page button')];
       frozen.forEach((el) => { el.disabled = true; });
       try {
-        await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+        await apiDetailed('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
         c.default_mode = body.default_mode;
         c.lrc_profile = body.lrc_profile;
@@ -3102,7 +3125,7 @@ PAGES.storage = {
       const excludedSecrets = exportDocs.filter((box) =>
         box.checked && box.dataset.secret === '1' && !includeSecrets.checked).length;
       $('st2-export-summary').textContent = effective.length
-        ? `${effective.length} item${effective.length === 1 ? '' : 's'} will be downloaded`
+        ? `${effective.length} item${effective.length === 1 ? '' : 's'} selected for download`
           + (excludedSecrets ? ` · ${excludedSecrets} secret-bearing left out` : '')
         : 'Choose at least one item that can be included.';
       exportDocs.forEach((box) => {
@@ -3152,13 +3175,14 @@ PAGES.storage = {
         // wanted document present, nothing extra, history only when
         // ticked. Mode stays as the gateway labelled it — a
         // secrets-off export is redacted, not relabelled full.
-        const got = new Set(backup.files.map((file) => file.name));
+        // present:false placeholders and history_db:null mean the item
+        // does not exist on the gateway yet — they are not in the file
+        // in any usable form, so they count as missing, never as got.
+        const got = new Set(backup.files.filter((file) => file.present).map((file) => file.name));
         if (backup.history_db) got.add('history.db');
-        const missing = [...wanted].filter((name) => !got.has(name)
-          && !(name === 'history.db' && !backup.history_db));
+        const missing = [...wanted].filter((name) => !got.has(name));
         const extra = [...got].filter((name) => !wanted.has(name));
         if (extra.length) throw new Error('Export contained unselected documents: ' + extra.join(', '));
-        if (missing.length) throw new Error('Export did not contain every selected document: ' + missing.join(', '));
         const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
@@ -3167,7 +3191,11 @@ PAGES.storage = {
           : 'omniroute-backup-selected.json';
         a.click();
         URL.revokeObjectURL(a.href);
-        msg('ok', sw('exportDownloaded', 'export downloaded'));
+        if (missing.length) {
+          msg('err', `Export downloaded, but ${missing.length} selected item${missing.length === 1 ? ' is' : 's are'} not on the gateway yet and not in the file: ${missing.join(', ')}`);
+        } else {
+          msg('ok', sw('exportDownloaded', 'export downloaded'));
+        }
       } catch (err) {
         msg('err', String(err.message || err));
       } finally {
@@ -4771,7 +4799,11 @@ async function bootAuth() {
   $('login-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('login-btn').click(); });
   $('logout').classList.add('hidden');
   $('logout').addEventListener('click', async () => {
-    try { await fetch('/v1/auth/logout', { method: 'POST' }); } catch {}
+    // Send the stored token too: revocation must not depend on the
+    // cookie being present (localStorage-only sessions revoked nothing).
+    const tok = storeGet('omniroute_session') || '';
+    try { await fetch('/v1/auth/logout', { method: 'POST',
+      headers: tok ? { authorization: 'Bearer ' + tok } : {} }); } catch {}
     storeRemove('omniroute_session');
     if (window.__apiCache) window.__apiCache.clear();
     if (window.__backendUi) window.__backendUi.invalidate();
