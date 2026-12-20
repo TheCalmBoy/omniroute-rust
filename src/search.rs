@@ -1,6 +1,6 @@
 //! Search executors: one normalized `/v1/search` request/response shape
 //! translated to the wire formats of the common JSON search APIs
-//! (Tavily, Exa, Brave, Serper).
+//! (Tavily, Exa, Brave, Serper, Firecrawl, Jina, TinyFish).
 //!
 //! This module is pure translation — no I/O. The handler in
 //! `server::chat` owns auth, the model allow-list, candidate/failover
@@ -11,6 +11,10 @@
 //! `searchProvider` tag, when its provider id is one of the known search
 //! providers, or when its base URL host is a known search API host.
 //! Anything else keeps the old generic passthrough behaviour.
+//! Perplexity is deliberately absent: its registry entry is the chat
+//! (Sonar) surface, and a search kind keyed on the provider id would
+//! hijack chat connections. DuckDuckGo in the catalog is a keyless
+//! chat executor, not a search API.
 
 use serde_json::{json, Map, Value};
 
@@ -21,6 +25,9 @@ pub enum SearchKind {
     Exa,
     Brave,
     Serper,
+    Firecrawl,
+    Jina,
+    TinyFish,
 }
 
 impl SearchKind {
@@ -30,6 +37,9 @@ impl SearchKind {
             SearchKind::Exa => "exa",
             SearchKind::Brave => "brave",
             SearchKind::Serper => "serper",
+            SearchKind::Firecrawl => "firecrawl",
+            SearchKind::Jina => "jina",
+            SearchKind::TinyFish => "tinyfish",
         }
     }
 
@@ -41,6 +51,9 @@ impl SearchKind {
             "exa" | "exa-search" => Some(SearchKind::Exa),
             "brave" | "brave-search" => Some(SearchKind::Brave),
             "serper" | "serper-search" => Some(SearchKind::Serper),
+            "firecrawl" | "firecrawl-search" => Some(SearchKind::Firecrawl),
+            "jina" | "jina-search" => Some(SearchKind::Jina),
+            "tinyfish" | "tinyfish-search" | "tinysearch" => Some(SearchKind::TinyFish),
             _ => None,
         }
     }
@@ -66,6 +79,9 @@ impl SearchKind {
             "api.exa.ai" => Some(SearchKind::Exa),
             "api.search.brave.com" => Some(SearchKind::Brave),
             "google.serper.dev" => Some(SearchKind::Serper),
+            "api.firecrawl.dev" => Some(SearchKind::Firecrawl),
+            "s.jina.ai" | "eu.s.jina.ai" => Some(SearchKind::Jina),
+            "api.search.tinyfish.ai" => Some(SearchKind::TinyFish),
             _ => None,
         }
     }
@@ -92,14 +108,20 @@ impl SearchKind {
             SearchKind::Exa => "https://api.exa.ai",
             SearchKind::Brave => "https://api.search.brave.com/res/v1",
             SearchKind::Serper => "https://google.serper.dev",
+            SearchKind::Firecrawl => "https://api.firecrawl.dev",
+            SearchKind::Jina => "https://s.jina.ai",
+            SearchKind::TinyFish => "https://api.search.tinyfish.ai",
         }
     }
 
     fn max_results_cap(self) -> u64 {
         match self {
-            // Tavily and Brave both cap a page at 20.
-            SearchKind::Tavily | SearchKind::Brave => 20,
-            SearchKind::Exa | SearchKind::Serper => 100,
+            // Tavily, Brave and Jina all cap a page at 20.
+            SearchKind::Tavily | SearchKind::Brave | SearchKind::Jina => 20,
+            SearchKind::Exa | SearchKind::Serper | SearchKind::Firecrawl => 100,
+            // TinySearch takes no limit parameter; a page is ~10 rows
+            // and the response is truncated to the request instead.
+            SearchKind::TinyFish => 10,
         }
     }
 }
@@ -148,7 +170,7 @@ fn str_list(body: &Value, names: &[&str]) -> Vec<String> {
     Vec::new()
 }
 
-/// Normalize the freshness spellings the four providers use into
+/// Normalize the freshness spellings the providers use into
 /// day/week/month/year.
 fn normalize_freshness(raw: &str) -> Option<String> {
     let v = raw.trim().to_ascii_lowercase();
@@ -232,6 +254,41 @@ fn merge_options(body: &mut Value, options: &Map<String, Value>) {
     if let Some(object) = body.as_object_mut() {
         for (key, value) in options {
             object.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+/// Firecrawl's current search endpoint is `POST /v2/search` on
+/// `api.firecrawl.dev`; a base already carrying `/v2` (or the legacy
+/// `/v1`) only needs `/search`, and a full endpoint base stays as-is,
+/// so no spelling doubles a path segment.
+fn firecrawl_search_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/v2/search") || base.ends_with("/v1/search") {
+        base.to_string()
+    } else if base.ends_with("/v2") || base.ends_with("/v1") {
+        format!("{base}/search")
+    } else {
+        format!("{base}/v2/search")
+    }
+}
+
+fn query_string(params: &[(String, String)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+fn scalar_options(params: &mut Vec<(String, String)>, options: &Map<String, Value>) {
+    for (name, value) in options {
+        if let Some(value) = value.as_str() {
+            params.push((name.clone(), value.to_string()));
+        } else if let Some(value) = value.as_u64() {
+            params.push((name.clone(), value.to_string()));
+        } else if let Some(value) = value.as_bool() {
+            params.push((name.clone(), value.to_string()));
         }
     }
 }
@@ -339,20 +396,8 @@ pub fn build_request(
                 };
                 params.push(("freshness".into(), code.into()));
             }
-            for (name, value) in &req.provider_options {
-                if let Some(value) = value.as_str() {
-                    params.push((name.clone(), value.to_string()));
-                } else if let Some(value) = value.as_u64() {
-                    params.push((name.clone(), value.to_string()));
-                } else if let Some(value) = value.as_bool() {
-                    params.push((name.clone(), value.to_string()));
-                }
-            }
-            let query = params
-                .iter()
-                .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-                .collect::<Vec<_>>()
-                .join("&");
+            scalar_options(&mut params, &req.provider_options);
+            let query = query_string(&params);
             UpstreamSearch {
                 method: reqwest::Method::GET,
                 url: format!("{}?{query}", join_url(base_url, "/web/search")),
@@ -392,7 +437,123 @@ pub fn build_request(
                 body: Some(bytes::Bytes::from(body.to_string())),
             }
         }
+        SearchKind::Firecrawl => {
+            if let Some(key) = key {
+                headers.push(("authorization".into(), format!("Bearer {key}")));
+            }
+            headers.push(("content-type".into(), "application/json".into()));
+            // Firecrawl rejects queries over 500 characters; no
+            // scrapeOptions, so results carry titles/descriptions
+            // only and cost the plain search credit rate.
+            let query: String = req.query.chars().take(500).collect();
+            let mut body = json!({
+                "query": query,
+                "limit": count,
+            });
+            if let Some(country) = &req.country {
+                body["country"] = json!(country.to_ascii_uppercase());
+            }
+            if let Some(freshness) = &req.freshness {
+                let code = match freshness.as_str() {
+                    "day" => "qdr:d",
+                    "week" => "qdr:w",
+                    "month" => "qdr:m",
+                    _ => "qdr:y",
+                };
+                body["tbs"] = json!(code);
+            }
+            if !req.include_domains.is_empty() {
+                body["includeDomains"] = json!(req.include_domains);
+            }
+            if !req.exclude_domains.is_empty() {
+                body["excludeDomains"] = json!(req.exclude_domains);
+            }
+            merge_options(&mut body, &req.provider_options);
+            UpstreamSearch {
+                method: reqwest::Method::POST,
+                url: firecrawl_search_url(base_url),
+                headers,
+                body: Some(bytes::Bytes::from(body.to_string())),
+            }
+        }
+        SearchKind::Jina => {
+            if let Some(key) = key {
+                headers.push(("authorization".into(), format!("Bearer {key}")));
+            }
+            headers.push(("content-type".into(), "application/json".into()));
+            // Descriptions only: full page content per result is the
+            // fetch surface, and it bills by extracted tokens.
+            headers.push(("x-respond-with".into(), "no-content".into()));
+            let mut body = json!({
+                "q": req.query,
+                "num": count,
+            });
+            if let Some(country) = &req.country {
+                body["gl"] = json!(country.to_ascii_lowercase());
+            }
+            if let Some(language) = &req.language {
+                body["hl"] = json!(language.to_ascii_lowercase());
+            }
+            if req.include_domains.len() == 1 {
+                body["site"] = json!(req.include_domains[0]);
+            }
+            merge_options(&mut body, &req.provider_options);
+            UpstreamSearch {
+                method: reqwest::Method::POST,
+                url: format!("{}/", base_url.trim().trim_end_matches('/')),
+                headers,
+                body: Some(bytes::Bytes::from(body.to_string())),
+            }
+        }
+        SearchKind::TinyFish => {
+            if let Some(key) = key {
+                headers.push(("x-api-key".into(), key.to_string()));
+            }
+            let mut params = vec![("query".to_string(), req.query.clone())];
+            if let Some(country) = &req.country {
+                params.push(("location".into(), country.to_ascii_uppercase()));
+            }
+            if let Some(language) = &req.language {
+                params.push(("language".into(), language.to_ascii_lowercase()));
+            }
+            if !req.include_domains.is_empty() {
+                params.push(("include_domains".into(), req.include_domains.join(",")));
+            }
+            if !req.exclude_domains.is_empty() {
+                params.push(("exclude_domains".into(), req.exclude_domains.join(",")));
+            }
+            if let Some(freshness) = &req.freshness {
+                let minutes = match freshness.as_str() {
+                    "day" => 1_440,
+                    "week" => 10_080,
+                    "month" => 43_200,
+                    _ => 525_600,
+                };
+                params.push(("recency_minutes".into(), minutes.to_string()));
+            }
+            scalar_options(&mut params, &req.provider_options);
+            // The search endpoint is the host root; a base carrying a
+            // guessed `/search` suffix would 404.
+            let base = base_url.trim().trim_end_matches('/');
+            let base = base.strip_suffix("/search").unwrap_or(base);
+            UpstreamSearch {
+                method: reqwest::Method::GET,
+                url: format!("{base}?{}", query_string(&params)),
+                headers,
+                body: None,
+            }
+        }
     }
+}
+
+/// Page-content fallbacks (Firecrawl markdown, Jina content) are whole
+/// pages, not snippets; cap them so one result cannot flood the reply.
+fn truncate_snippet(raw: &str, max_chars: usize) -> String {
+    let mut out: String = raw.trim().chars().take(max_chars).collect();
+    if raw.trim().chars().count() > max_chars {
+        out.push('…');
+    }
+    out
 }
 
 fn clean_snippet(raw: &str) -> String {
@@ -520,6 +681,80 @@ pub fn normalize_response(kind: SearchKind, req: &SearchRequest, body: &Value) -
                 })
                 .collect()
         }
+        SearchKind::Firecrawl => {
+            if body.get("success").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            // v2 nests rows under data.web; the legacy v1 endpoint
+            // returned a flat data array with the same row fields.
+            let rows = body
+                .pointer("/data/web")
+                .or_else(|| body.get("data"))?
+                .as_array()?;
+            rows.iter()
+                .filter_map(|r| {
+                    let snippet = r
+                        .get("description")
+                        .or_else(|| r.get("snippet"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            r.get("markdown")
+                                .and_then(Value::as_str)
+                                .map(|s| truncate_snippet(s, 500))
+                        });
+                    result_row(
+                        r.get("title").and_then(Value::as_str),
+                        r.get("url").and_then(Value::as_str),
+                        snippet,
+                        None,
+                        r.get("publishedDate")
+                            .or_else(|| r.get("date"))
+                            .and_then(Value::as_str),
+                    )
+                })
+                .collect()
+        }
+        SearchKind::Jina => body
+            .get("data")?
+            .as_array()?
+            .iter()
+            .filter_map(|r| {
+                let snippet = r
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        r.get("content")
+                            .and_then(Value::as_str)
+                            .map(|s| truncate_snippet(s, 500))
+                    });
+                result_row(
+                    r.get("title").and_then(Value::as_str),
+                    r.get("url").and_then(Value::as_str),
+                    snippet,
+                    None,
+                    r.get("publishedTime")
+                        .or_else(|| r.get("date"))
+                        .and_then(Value::as_str),
+                )
+            })
+            .collect(),
+        SearchKind::TinyFish => body
+            .get("results")?
+            .as_array()?
+            .iter()
+            .filter_map(|r| {
+                result_row(
+                    r.get("title").and_then(Value::as_str),
+                    r.get("url").and_then(Value::as_str),
+                    r.get("snippet").and_then(Value::as_str).map(str::to_string),
+                    None,
+                    r.get("date").and_then(Value::as_str),
+                )
+            })
+            .take(req.max_results as usize)
+            .collect(),
     };
     let mut out = json!({
         "object": "search",
@@ -561,6 +796,23 @@ mod tests {
         );
         assert_eq!(SearchKind::resolve(Some("bogus"), "tavily", None), None);
         assert_eq!(SearchKind::resolve(None, "openai", Some("https://api.openai.com/v1")), None);
+        assert_eq!(
+            SearchKind::resolve(None, "custom", Some("https://api.firecrawl.dev/v2")),
+            Some(SearchKind::Firecrawl)
+        );
+        assert_eq!(
+            SearchKind::resolve(None, "jina-search", None),
+            Some(SearchKind::Jina)
+        );
+        assert_eq!(
+            SearchKind::resolve(None, "custom", Some("https://api.search.tinyfish.ai")),
+            Some(SearchKind::TinyFish)
+        );
+        // The fetch host is not a search endpoint.
+        assert_eq!(
+            SearchKind::resolve(None, "custom", Some("https://api.fetch.tinyfish.ai")),
+            None
+        );
     }
 
     #[test]
@@ -615,6 +867,80 @@ mod tests {
     }
 
     #[test]
+    fn firecrawl_translation_uses_v2_search_and_bearer() {
+        for (base, url) in [
+            ("https://api.firecrawl.dev", "https://api.firecrawl.dev/v2/search"),
+            ("https://api.firecrawl.dev/", "https://api.firecrawl.dev/v2/search"),
+            ("https://api.firecrawl.dev/v2", "https://api.firecrawl.dev/v2/search"),
+            ("https://api.firecrawl.dev/v2/search", "https://api.firecrawl.dev/v2/search"),
+            ("https://api.firecrawl.dev/v1", "https://api.firecrawl.dev/v1/search"),
+        ] {
+            let up = build_request(SearchKind::Firecrawl, base, Some("fc-key"), &req());
+            assert_eq!(up.url, url, "base {base}");
+            assert_eq!(up.method, reqwest::Method::POST);
+            assert!(up.headers.contains(&("authorization".into(), "Bearer fc-key".into())));
+            let body: Value = serde_json::from_slice(&up.body.unwrap()).unwrap();
+            assert_eq!(body["query"], "rust gateway");
+            assert_eq!(body["limit"], 50);
+            assert_eq!(body["country"], "DE");
+            assert_eq!(body["tbs"], "qdr:w");
+            assert_eq!(body["includeDomains"][0], "example.com");
+            assert!(body.get("scrapeOptions").is_none(), "plain search, no scrape charge");
+        }
+    }
+
+    #[test]
+    fn jina_translation_posts_q_to_root_with_no_content() {
+        let up = build_request(SearchKind::Jina, "https://s.jina.ai", Some("jina-key"), &req());
+        assert_eq!(up.url, "https://s.jina.ai/");
+        assert!(up.headers.contains(&("authorization".into(), "Bearer jina-key".into())));
+        assert!(up.headers.contains(&("x-respond-with".into(), "no-content".into())));
+        let body: Value = serde_json::from_slice(&up.body.unwrap()).unwrap();
+        assert_eq!(body["q"], "rust gateway");
+        assert_eq!(body["num"], 20, "jina page cap");
+        assert_eq!(body["gl"], "de");
+        assert_eq!(body["hl"], "de");
+        assert_eq!(body["site"], "example.com");
+    }
+
+    #[test]
+    fn tinyfish_translation_is_a_get_with_key_header() {
+        let up = build_request(
+            SearchKind::TinyFish,
+            "https://api.search.tinyfish.ai/search",
+            Some("tf-key"),
+            &req(),
+        );
+        assert_eq!(up.method, reqwest::Method::GET);
+        assert!(up.url.starts_with("https://api.search.tinyfish.ai?query=rust%20gateway"), "{}", up.url);
+        assert!(up.url.contains("location=DE"), "{}", up.url);
+        assert!(up.url.contains("language=de"), "{}", up.url);
+        assert!(up.url.contains("include_domains=example.com"), "{}", up.url);
+        assert!(up.url.contains("recency_minutes=10080"), "{}", up.url);
+        assert!(up.headers.contains(&("x-api-key".into(), "tf-key".into())));
+        assert!(up.body.is_none());
+    }
+
+    #[test]
+    fn search_bases_never_double_the_search_path() {
+        // Registry bases for every search provider, fed through the
+        // same translation a connection with that base would get.
+        for (kind, base) in [
+            (SearchKind::Tavily, "https://api.tavily.com"),
+            (SearchKind::Exa, "https://api.exa.ai"),
+            (SearchKind::Brave, "https://api.search.brave.com/res/v1"),
+            (SearchKind::Serper, "https://google.serper.dev"),
+            (SearchKind::Firecrawl, "https://api.firecrawl.dev"),
+            (SearchKind::Jina, "https://s.jina.ai"),
+            (SearchKind::TinyFish, "https://api.search.tinyfish.ai"),
+        ] {
+            let up = build_request(kind, base, Some("k"), &req());
+            assert!(!up.url.contains("/search/search"), "{}: {}", kind.id(), up.url);
+            assert_eq!(kind.default_base(), base, "{} registry base drift", kind.id());
+        }
+    }
+
+    #[test]
     fn responses_normalize_to_one_shape() {
         let r = req();
         let tavily = normalize_response(
@@ -658,6 +984,59 @@ mod tests {
         .unwrap();
         assert_eq!(exa["results"][0]["snippet"], "one … two");
         assert_eq!(exa["results"][0]["published_at"], "2026-01-01");
+
+        let firecrawl = normalize_response(
+            SearchKind::Firecrawl,
+            &r,
+            &json!({"success": true, "data": {"web": [
+                {"title": "F", "url": "https://f.example", "description": "desc", "position": 1}
+            ]}, "creditsUsed": 2}),
+        )
+        .unwrap();
+        assert_eq!(firecrawl["provider"], "firecrawl");
+        assert_eq!(firecrawl["results"][0]["snippet"], "desc");
+        // Legacy v1 flat data array, same rows.
+        let firecrawl_v1 = normalize_response(
+            SearchKind::Firecrawl,
+            &r,
+            &json!({"success": true, "data": [
+                {"title": "F", "url": "https://f.example", "description": "desc"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(firecrawl_v1["results"][0]["url"], "https://f.example");
+        assert!(normalize_response(
+            SearchKind::Firecrawl,
+            &r,
+            &json!({"success": false, "data": {"web": []}}),
+        )
+        .is_none());
+
+        let jina = normalize_response(
+            SearchKind::Jina,
+            &r,
+            &json!({"code": 200, "data": [
+                {"title": "J", "url": "https://j.example", "description": "jd",
+                 "publishedTime": "2026-01-02"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(jina["results"][0]["snippet"], "jd");
+        assert_eq!(jina["results"][0]["published_at"], "2026-01-02");
+
+        let mut small = req();
+        small.max_results = 1;
+        let tinyfish = normalize_response(
+            SearchKind::TinyFish,
+            &small,
+            &json!({"query": "rust gateway", "total_results": 2, "results": [
+                {"position": 1, "title": "T1", "url": "https://t1.example", "snippet": "s1"},
+                {"position": 2, "title": "T2", "url": "https://t2.example", "snippet": "s2"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(tinyfish["results"].as_array().unwrap().len(), 1, "page truncated to request");
+        assert_eq!(tinyfish["results"][0]["snippet"], "s1");
 
         // Wrong shape is a failed attempt, not an empty success.
         assert!(normalize_response(SearchKind::Tavily, &r, &json!({"nope": []})).is_none());

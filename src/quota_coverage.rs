@@ -43,11 +43,12 @@ const fn entry(provider: &'static str, coverage: QuotaCoverage, reason: &'static
 
 /// The classification table, grouped by class, ids sorted within a group.
 pub static COVERAGE: &[CoverageEntry] = &[
-    // Wired (20)
+    // Wired (21)
     entry("aimlapi", QuotaCoverage::Wired, "billing balance probe"),
     entry("chutes", QuotaCoverage::Wired, "account balance probe"),
     entry("cloudflare-ai", QuotaCoverage::Wired, "upstream quota fetcher (neurons)"),
     entry("deepseek", QuotaCoverage::Wired, "prepaid balance probe"),
+    entry("firecrawl", QuotaCoverage::Wired, "credit-usage probe"),
     entry("hyperbolic", QuotaCoverage::Wired, "balance probe (cents)"),
     entry("inference-net", QuotaCoverage::Wired, "plan allowance windows probe"),
     entry("kimi", QuotaCoverage::Wired, "Moonshot balance probe"),
@@ -110,7 +111,7 @@ pub static COVERAGE: &[CoverageEntry] = &[
     entry("ollama", QuotaCoverage::LocalOrExecutor, "local server"),
     entry("ovhcloud", QuotaCoverage::LocalOrExecutor, "keyless executor"),
     entry("t3-web", QuotaCoverage::LocalOrExecutor, "cookie web executor"),
-    // NoKnownEndpoint (154)
+    // NoKnownEndpoint (156)
     entry("100milionseek", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("agentrouter", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("agnes", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
@@ -181,6 +182,7 @@ pub static COVERAGE: &[CoverageEntry] = &[
     entry("inpherio", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("internlm", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("jamaibase", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
+    entry("jina", QuotaCoverage::NoKnownEndpoint, "balance only via dashboard endpoint with the key in the query string; probe transport is Bearer header"),
     entry("kenari", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("kie", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("kilo-gateway", QuotaCoverage::NoKnownEndpoint, "balance only via undocumented profile endpoint, dashboard otherwise"),
@@ -245,6 +247,7 @@ pub static COVERAGE: &[CoverageEntry] = &[
     entry("synthetic", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("tabitoken", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("tencent", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
+    entry("tinyfish", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal key; search/fetch limits are rate-based"),
     entry("together", QuotaCoverage::NoKnownEndpoint, "billing usage is beta/org-enabled, spend only, no balance"),
     entry("token-kiosk", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("tokenharbor", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),

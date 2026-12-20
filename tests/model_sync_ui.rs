@@ -13,7 +13,7 @@ fn model_sync_shows_busy_state_and_surfaces_errors() {
     // Available-models Sync disables and relabels while running; it syncs
     // once through the first account in priority order (provider-level
     // catalog) and surfaces the failure detail instead of ignoring it.
-    assert!(PROVIDERS_JS.contains("disabled=${!g.conns.length || b === 'sync'}"));
+    assert!(PROVIDERS_JS.contains("disabled=${!g.conns.length || b === 'sync' || !!(mtestRun && mtestRun.running)}"));
     assert!(PROVIDERS_JS.contains("b === 'sync' ? 'Syncing…' : 'Sync'"));
     assert!(PROVIDERS_JS.contains("firstConn && c.id === firstConn.id"));
     assert!(PROVIDERS_JS.contains("'Sync failed: ' + ((r && r.detail)"));
@@ -42,4 +42,34 @@ fn error_toasts_unwrap_raw_upstream_json() {
     assert!(APP_JS.contains("the provider returned an error with no explanation."));
     assert!(APP_JS.contains("return finish(prefix"));
     assert!(!APP_JS.contains("if (start === 0)"));
+}
+
+#[test]
+fn key_and_message_tests_are_distinct_and_models_auto_hide_permanent_only() {
+    // Key tests never send inference and never pin catalogue models[0]
+    // (a retired first model made healthy keys read as broken);
+    // message tests let the backend pick the probe model.
+    assert!(PROVIDERS_JS.contains("body: JSON.stringify({ mode:m })"));
+    assert!(PROVIDERS_JS.contains("tc(c, 'message')"));
+    assert!(PROVIDERS_JS.contains("tc(c, 'key')"));
+    assert!(!PROVIDERS_JS.contains("arr(meta(c.provider).models)[0]"));
+    // Batch account tests are key tests, and say so.
+    assert!(PROVIDERS_JS.contains("body: JSON.stringify({ mode:'key' })"));
+    assert!(PROVIDERS_JS.contains("Test all keys"));
+    assert!(PROVIDERS_JS.contains("no messages sent"));
+    // Model tests name the model and run as messages.
+    assert!(PROVIDERS_JS.contains("body: JSON.stringify({ mode:'message', model:m })"));
+    assert!(PROVIDERS_JS.contains("Test all models (${modelRows.length} shown)"));
+    assert!(PROVIDERS_JS.contains("Auto-hide permanently failed"));
+    assert!(PROVIDERS_JS.contains("const [autoHideFailed, setAutoHideFailed] = useState(true);"));
+    // Only permanent failures hide; 429/transient/egress/unknown stay.
+    assert!(PROVIDERS_JS.contains("results[m].failureClass === 'permanent'"));
+    assert!(PROVIDERS_JS.contains("kept visible (429/transient/egress/unknown)"));
+    assert!(PROVIDERS_JS.contains("failureClass:'unknown'"));
+    assert!(PROVIDERS_JS.contains("Undo hide (${mtestRun.hiddenCount})"));
+    assert!(PROVIDERS_JS.contains("pv2-mtestslot"));
+    // No-reading cards surface the upstream reason, not a bare red label.
+    assert!(PROVIDERS_JS.contains("const readingError = (c) => {"));
+    assert!(PROVIDERS_JS.contains("reading failed: ${rerr}"));
+    assert!(PROVIDERS_JS.contains("'No quota reading — ' + rerr"));
 }

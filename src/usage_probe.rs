@@ -701,6 +701,51 @@ impl UsageProbe for XiaomiMimoTokenPlanProbe {
     }
 }
 
+
+/// Firecrawl: team credits left.
+///
+/// `GET https://api.firecrawl.dev/v2/team/credit-usage` (v1 alias as
+/// fallback) answers a regular key with `data.remainingCredits` /
+/// `data.planCredits`. This is also the Test-key endpoint: auth +
+/// quota with no search spend, instead of a chat probe that 404s.
+pub struct FirecrawlProbe;
+
+impl UsageProbe for FirecrawlProbe {
+    fn id(&self) -> &'static str {
+        "firecrawl"
+    }
+
+    fn supports(&self, provider: &str) -> bool {
+        provider == "firecrawl"
+    }
+
+    fn shape(&self) -> UsageShape {
+        UsageShape::Balance
+    }
+
+    fn usage_url(&self, _base: &str) -> String {
+        "https://api.firecrawl.dev/v2/team/credit-usage".to_string()
+    }
+
+    fn usage_urls(&self, base: &str) -> Vec<String> {
+        vec![
+            self.usage_url(base),
+            "https://api.firecrawl.dev/v1/team/credit-usage".to_string(),
+        ]
+    }
+
+    fn parse_balance(&self, provider: &str, url: &str, body: &serde_json::Value) -> Option<crate::opencode_quota::Usage> {
+        let data = body.get("data").unwrap_or(body);
+        let credits = json_num(data.get("remainingCredits"))
+            .or_else(|| json_num(data.get("remaining_credits")))?;
+        let mut usage = balance_reading(provider, url, credits, "credits");
+        if let Some(plan) = json_num(data.get("planCredits")) {
+            usage.usage_amount = Some((plan - credits).max(0.0));
+        }
+        Some(usage)
+    }
+}
+
 /// Every probe the gateway knows about.
 ///
 /// Order matters only for grouping; [`probes_do_not_overlap`] keeps each
@@ -723,6 +768,7 @@ pub fn probes() -> &'static [&'static dyn UsageProbe] {
         &VercelAiGatewayProbe,
         &XiaomiMimoProbe,
         &XiaomiMimoTokenPlanProbe,
+        &FirecrawlProbe,
     ];
     PROBES
 }
@@ -833,8 +879,19 @@ mod tests {
                 "https://openrouter.ai/api/v1/auth/key".to_string(),
             ]
         );
-        // Every other probe has exactly its one URL, no fallback.
-        for other in probes().iter().filter(|p| p.id() != "openrouter") {
+        // Firecrawl also carries a v1 fallback; every other probe has
+        // exactly its one URL.
+        assert_eq!(
+            probe_for("firecrawl").unwrap().usage_urls("https://example.invalid/v1"),
+            vec![
+                "https://api.firecrawl.dev/v2/team/credit-usage".to_string(),
+                "https://api.firecrawl.dev/v1/team/credit-usage".to_string(),
+            ]
+        );
+        for other in probes()
+            .iter()
+            .filter(|p| !matches!(p.id(), "openrouter" | "firecrawl"))
+        {
             assert_eq!(
                 other.usage_urls("https://example.invalid/v1"),
                 vec![other.usage_url("https://example.invalid/v1")],

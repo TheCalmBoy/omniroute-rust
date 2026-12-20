@@ -710,6 +710,9 @@ fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
         crate::search::SearchKind::Exa,
         crate::search::SearchKind::Brave,
         crate::search::SearchKind::Serper,
+        crate::search::SearchKind::Firecrawl,
+        crate::search::SearchKind::Jina,
+        crate::search::SearchKind::TinyFish,
     ] {
         let provider = kind.id();
         if out.iter().any(|c| c.provider == provider || c.kind == kind) {
