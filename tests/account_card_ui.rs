@@ -31,8 +31,8 @@ fn account_card_matches_row_actions_and_shortens_id() {
     assert!(!card.contains("models<//>"), "no per-key model count");
     assert!(PROVIDERS_JS.contains("firstConn && c.id === firstConn.id"),
         "only the first key syncs");
-    assert!(PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end"),
-        "card actions pinned bottom-right");
+    assert!(PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;border-top:"),
+        "card actions pinned in footer row");
 }
 
 const SETTINGS_JS: &str = include_str!("../src/server/dashboard_assets/pages/settings.js");
@@ -81,11 +81,12 @@ fn upstream_quota_is_compact_and_never_fakes_zero_left() {
     let detail_publish = PROVIDERS_JS.find("pvLatest.Detail = Detail").unwrap();
     assert!(uq_def < detail_publish, "uqTrusted must be defined before the return");
     assert!(PROVIDERS_JS.contains("const failed = uqReadings.filter((r) => !uqTrusted(r));"));
-    assert!(PROVIDERS_JS.contains("function UpstreamFailures({ rows })"));
-    assert!(PROVIDERS_JS.contains("no reading yet"));
-    // Explanation and backend notes render once, not per account.
-    assert_eq!(PROVIDERS_JS.matches("Exhaustion only lowers smart-selection headroom").count(), 1);
-    assert!(PROVIDERS_JS.contains("const notes = [...new Set(uqReadings.map((r) => r.note).filter(Boolean))];"));
+    // Pedro direct 2026-12-20: sum only. No per-account rows, expand,
+    // failure wall, notes or explanation paragraph in upstream quota.
+    assert!(PROVIDERS_JS.contains("pv2-uq-sum"));
+    assert!(!PROVIDERS_JS.contains("function UpstreamFailures({ rows })"));
+    assert!(!PROVIDERS_JS.contains("Per account ("));
+    assert_eq!(PROVIDERS_JS.matches("Exhaustion only lowers smart-selection headroom").count(), 0);
     assert!(!PROVIDERS_JS.contains("Last refresh failed: ${r.error} — showing the last good reading"));
     assert!(!PROVIDERS_JS.contains("Estimated remaining <b>"));
 }
@@ -94,8 +95,9 @@ fn upstream_quota_is_compact_and_never_fakes_zero_left() {
 fn account_card_actions_wrap_inside_card_bounds() {
     // Test message/key + switch + label + icon buttons are wider than
     // a 300px card; nowrap pushed them past the card edge.
-    assert!(PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:wrap;min-width:0}"));
-    assert!(!PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:nowrap}"));
+    // Eli grid polish: 320px cards, footer actions one nowrap row
+    // inside bounds (hit-tested rendered), label hidden on narrow.
+    assert!(PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:10px;justify-content:flex-start;flex-wrap:nowrap;gap:4px;min-width:0}"));
     assert!(PROVIDERS_JS.contains(".pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"));
 }
 
