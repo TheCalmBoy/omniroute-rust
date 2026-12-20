@@ -439,7 +439,7 @@ struct LogsCache {
 
 /// Entries kept in [`LogsCache`]; a dashboard cycling filters/pages
 /// stays resident, a scan of distinct keys evicts oldest-first.
-const LOGS_CACHE_MAX: usize = 8;
+const LOGS_CACHE_MAX: usize = 4;
 const LOGS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Handle held by [`crate::state::AppState`]: a channel sender, counters,
