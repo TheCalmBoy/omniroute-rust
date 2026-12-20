@@ -258,6 +258,25 @@ pub struct UiPreferences {
     pub default_combo: Option<String>,
     /// render the prompt/completion token breakdown
     pub show_token_breakdown: bool,
+    /// Named compression recipes saved from the dashboard. Backend-owned
+    /// so web and desktop share them; only appearance stays browser-local.
+    #[serde(default)]
+    pub compression_presets: Vec<CompressionPreset>,
+    /// Sidebar item ids the operator hid.
+    #[serde(default)]
+    pub hidden_nav: Vec<String>,
+    /// Sidebar item ids pinned to the top.
+    #[serde(default)]
+    pub shell_pins: Vec<String>,
+}
+
+/// One named compression recipe: the dashboard form state, stored
+/// verbatim (the gateway never applies it directly — applying a preset
+/// fills the form and Save persists the real compression config).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompressionPreset {
+    pub name: String,
+    pub settings: serde_json::Value,
 }
 
 impl Default for UiPreferences {
@@ -268,6 +287,9 @@ impl Default for UiPreferences {
             log_page_size: 50,
             default_combo: None,
             show_token_breakdown: true,
+            compression_presets: Vec::new(),
+            hidden_nav: Vec::new(),
+            shell_pins: Vec::new(),
         }
     }
 }
@@ -502,6 +524,29 @@ pub fn validate(settings: &Settings) -> Vec<String> {
         errors.push(format!("ui.locale: unsupported locale \"{}\" (expected en|zh)", u.locale));
     }
     check_range(&mut errors, "ui.log_page_size", u.log_page_size as u64, 10, 500);
+    if u.compression_presets.len() > 50 {
+        errors.push("ui.compression_presets: at most 50 presets".into());
+    }
+    let mut preset_names = std::collections::HashSet::new();
+    for preset in &u.compression_presets {
+        let name = preset.name.trim();
+        if name.is_empty() || name.chars().count() > 60 {
+            errors.push("ui.compression_presets: name must be 1-60 characters".into());
+        }
+        if !preset_names.insert(name.to_lowercase()) {
+            errors.push(format!("ui.compression_presets: duplicate name \"{name}\""));
+        }
+        if !preset.settings.is_object() {
+            errors.push(format!("ui.compression_presets: \"{name}\" settings must be an object"));
+        } else if serde_json::to_string(&preset.settings).map(|v| v.len()).unwrap_or(usize::MAX) > 16_384 {
+            errors.push(format!("ui.compression_presets: \"{name}\" settings too large"));
+        }
+    }
+    for (key, ids) in [("ui.hidden_nav", &u.hidden_nav), ("ui.shell_pins", &u.shell_pins)] {
+        if ids.len() > 200 || ids.iter().any(|id| id.is_empty() || id.chars().count() > 128) {
+            errors.push(format!("{key}: at most 200 ids of 1-128 characters"));
+        }
+    }
 
     let r = &settings.log_retention;
     check_range(&mut errors, "log_retention.max_age_days", r.max_age_days as u64, 1, 365);
@@ -667,6 +712,9 @@ pub struct UiPreferencesPatch {
     #[serde(default, deserialize_with = "double_option")]
     pub default_combo: Option<Option<String>>,
     pub show_token_breakdown: Option<bool>,
+    pub compression_presets: Option<Vec<CompressionPreset>>,
+    pub hidden_nav: Option<Vec<String>>,
+    pub shell_pins: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1041,6 +1089,9 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
         if let Some(v) = p.log_page_size { c.log_page_size = v; }
         if let Some(v) = p.default_combo.clone() { c.default_combo = v; }
         if let Some(v) = p.show_token_breakdown { c.show_token_breakdown = v; }
+        if let Some(ref v) = p.compression_presets { c.compression_presets = v.clone(); }
+        if let Some(ref v) = p.hidden_nav { c.hidden_nav = v.clone(); }
+        if let Some(ref v) = p.shell_pins { c.shell_pins = v.clone(); }
     }
     if let Some(p) = &patch.log_retention {
         let c = &mut settings.log_retention;
@@ -1319,6 +1370,21 @@ mod settings_patch_tests {
         ] {
             assert!(reject_null_patch_fields(&ok).is_ok(), "{ok}");
         }
+    }
+
+    #[test]
+    fn ui_presets_and_nav_state_patch_and_validate() {
+        let mut doc = Settings::default();
+        apply_patch(&mut doc, &patch(serde_json::json!({"ui": {
+            "compression_presets": [{"name": "Mine", "settings": {"mode": "lrc"}}],
+            "hidden_nav": ["docs"], "shell_pins": ["providers"]
+        }}))).unwrap();
+        assert_eq!(doc.ui.compression_presets[0].name, "Mine");
+        assert_eq!(doc.ui.hidden_nav, vec!["docs".to_string()]);
+        assert!(validate(&doc).is_empty(), "{:?}", validate(&doc));
+        doc.ui.compression_presets.push(CompressionPreset {
+            name: "mine".into(), settings: serde_json::json!({}) });
+        assert!(validate(&doc).iter().any(|e| e.contains("duplicate")), "{:?}", validate(&doc));
     }
 
     #[test]

@@ -17,8 +17,8 @@
 //     into one 'Compression' group with a count badge; every destination keeps
 //     its own anchor (moved, never recreated, so app.js listeners survive).
 //  2. Collapsible sections keep app.js's own persisted state
-//     ('sidebar-expanded-sections'); pins use 'omniroute_shell_pins' (app.js
-//     has no pin storage — grep for /pin/i only finds prose) and render in a
+//     ('sidebar-expanded-sections', appearance/layout); pins are
+//     backend-owned (settings.ui.shell_pins) and render in a
 //     Pinned block at the top of #sidebar-nav.
 //  3. Breadcrumbs: the `.breadcrumb` string setPage() injects is replaced by
 //     the `.ui-crumbs` primitive, same links and order.
@@ -46,7 +46,6 @@
 
   // ── storage ──────────────────────────────────────────────────────────────
   const KEY = {
-    pins: 'omniroute_shell_pins',
     compression: 'omniroute_shell_compression_open',
     density: 'omniroute_shell_density',
     sidebar: 'omniroute_shell_sidebar',
@@ -282,10 +281,17 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
 
   // ── pins ─────────────────────────────────────────────────────────────────
   function pinnedIds() {
-    const arr = LS.json(KEY.pins, []);
+    const arr = (window.__backendUi && window.__backendUi.cache
+      && window.__backendUi.cache.shell_pins) || [];
     return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
   }
-  function setPinned(ids) { LS.setJson(KEY.pins, ids.slice(0, 12)); }
+  function setPinned(ids) {
+    const next = ids.slice(0, 12);
+    if (window.__backendUi) {
+      if (window.__backendUi.cache) window.__backendUi.cache.shell_pins = next;
+      window.__backendUi.patch({ shell_pins: next }).catch(() => {});
+    }
+  }
   function togglePin(id) {
     const ids = pinnedIds();
     const at = ids.indexOf(id);

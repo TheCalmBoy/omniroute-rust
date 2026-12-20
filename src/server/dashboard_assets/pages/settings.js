@@ -107,7 +107,7 @@
       ],
     },
     {
-      id: 'ui', title: 'Dashboard', path: 'ui', local: true,
+      id: 'ui', title: 'Dashboard', path: 'ui',
       fields: [
         { key: 'log_page_size', label: 'Log page size', type: 'select', numeric: true, options: ['25', '50', '100', '200'] },
         { key: 'show_token_breakdown', label: 'Show token breakdown', type: 'bool', help: 'Input, output and cached counts in log tables.' },
@@ -362,19 +362,13 @@
       }
       state.doc = doc;
       state.draft = JSON.parse(JSON.stringify(state.doc));
-      try {
-        const local = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
-        if (local && typeof local === 'object') {
-          // Only en/zh-CN packs are served; a stored code from the
-          // old catalogue snaps to its served equivalent instead of
-          // rendering as a removed legacy value.
-          if (local.locale && !['en', 'zh-CN'].includes(local.locale)) {
-            local.locale = /^zh/i.test(local.locale) ? 'zh-CN' : 'en';
-          }
-          state.doc.ui = { ...(state.doc.ui || {}), ...local };
-          state.draft.ui = { ...(state.draft.ui || {}), ...local };
-        }
-      } catch (e) {}
+      // Dashboard preferences are backend-owned (settings.ui); older
+      // browser-local copies migrate up via __backendUi on boot.
+      if (window.__backendUi) await window.__backendUi.load().catch(() => null);
+      if (window.__backendUi && window.__backendUi.cache) {
+        state.doc.ui = { ...(state.doc.ui || {}), ...window.__backendUi.cache };
+        state.draft.ui = JSON.parse(JSON.stringify(state.doc.ui));
+      }
       state.loading = false;
     } catch (e) {
       state.loading = false;
@@ -413,28 +407,22 @@
     document.querySelectorAll('#st-page [data-path]').forEach((el) => { el.disabled = true; });
     try {
       const localPatch = d.patch.ui;
-      const gatewayPatch = { ...d.patch };
-      delete gatewayPatch.ui;
-      let saved = null;
-      if (Object.keys(gatewayPatch).length) {
-        saved = await api('/v1/settings', {
-          method: 'PATCH',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(gatewayPatch),
-        });
+      let saved = await api('/v1/settings', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(d.patch),
+      });
+      if (window.__backendUi && saved && saved.ui) {
+        window.__backendUi.cache && Object.assign(window.__backendUi.cache, saved.ui);
       }
-      if (localPatch) {
-        const prefs = { ...(state.draft.ui || {}) };
-        localStorage.setItem('omniroute_ui_prefs', JSON.stringify(prefs));
-      }
-      const keepUi = state.draft.ui;
+      const keepUi = (saved && saved.ui) || state.draft.ui;
       state.doc = saved || state.doc;
       state.draft = JSON.parse(JSON.stringify(state.doc));
       state.doc.ui = keepUi;
       state.draft.ui = JSON.parse(JSON.stringify(keepUi || {}));
       const thinkingNoop = at(state.draft, 'runtime_limits.thinking_mode') === 'custom'
         && !(Number(at(state.draft, 'runtime_limits.thinking_budget')) > 0);
-      toast((localPatch && !Object.keys(gatewayPatch).length
+      toast((localPatch && Object.keys(d.patch).length === 1
         ? 'Preferences saved' : 'Settings saved')
         + (thinkingNoop ? ' — custom thinking has no budget, so it changes nothing' : ''));
     } catch (e) {
@@ -2012,6 +2000,7 @@
         try {
           await loadPack(code);
           try { localStorage.setItem('omniroute_locale', code); } catch (e) {}
+          if (window.__backendUi) window.__backendUi.patch({ locale: /^zh/i.test(code) ? 'zh' : 'en' }).catch(() => {});
           document.cookie = 'omniroute_locale=' + code + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
           document.documentElement.lang = code;
           document.documentElement.dir = ['ar', 'fa', 'he', 'ur'].includes(code) ? 'rtl' : 'ltr';

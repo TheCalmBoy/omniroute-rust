@@ -200,6 +200,82 @@ async function apiUncached(path, opts = {}) {
 }
 
 
+// ── backend-owned dashboard preferences ──
+// Only appearance (theme/accent/density/layout) and the session token
+// live in this browser. Everything else — compression presets, hidden
+// and pinned nav items, log page size, token breakdown, default combo,
+// language — is stored on the gateway (settings.ui) so the web
+// dashboard and the desktop GUI share one copy. Values left in
+// localStorage by older builds migrate up on first load, then the
+// local copies are removed.
+window.__backendUi = (() => {
+  let cache = null;
+  let loading = null;
+  const localJson = (k) => { try { return JSON.parse(storeGet(k) || 'null'); } catch { return null; } };
+  const patch = async (partial) => {
+    const saved = await api('/v1/settings', { method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ui: partial }) });
+    if (saved && saved.ui) cache = saved.ui;
+    else if (cache) cache = { ...cache, ...partial };
+    return cache;
+  };
+  const migrate = async (ui) => {
+    const partial = {};
+    const presets = localJson('omniroute_compression_presets_v1');
+    if (Array.isArray(presets) && presets.length) {
+      const merged = [...(ui.compression_presets || [])];
+      for (const x of presets) {
+        if (x && x.name && x.settings && typeof x.settings === 'object'
+            && !merged.some((y) => String(y.name).toLowerCase() === String(x.name).toLowerCase())) {
+          merged.push({ name: String(x.name), settings: x.settings });
+        }
+      }
+      if (merged.length !== (ui.compression_presets || []).length) partial.compression_presets = merged;
+    }
+    for (const [key, field] of [['omniroute_hidden_nav', 'hidden_nav'],
+        ['omniroute_shell_pins', 'shell_pins']]) {
+      const local = localJson(key);
+      if (Array.isArray(local) && local.length) {
+        const merged = [...new Set([...(ui[field] || []), ...local.map(String)])];
+        if (merged.length !== (ui[field] || []).length) partial[field] = merged;
+      }
+    }
+    const prefs = localJson('omniroute_ui_prefs');
+    if (prefs && typeof prefs === 'object') {
+      if ([25, 50, 100, 200].includes(Number(prefs.log_page_size))) partial.log_page_size = Number(prefs.log_page_size);
+      if (typeof prefs.show_token_breakdown === 'boolean') partial.show_token_breakdown = prefs.show_token_breakdown;
+      if (typeof prefs.default_combo === 'string' && prefs.default_combo) partial.default_combo = prefs.default_combo;
+      if (prefs.locale) partial.locale = /^zh/i.test(prefs.locale) ? 'zh' : 'en';
+    }
+    const locale = storeGet('omniroute_locale');
+    if (locale && !partial.locale) partial.locale = /^zh/i.test(locale) ? 'zh' : 'en';
+    if (Object.keys(partial).length) await patch(partial);
+    // Local copies are migrated (or already on the gateway): remove
+    // them so this browser never forks the truth again. Locale stays
+    // as a boot cache only — the gateway copy is patched on change.
+    for (const k of ['omniroute_compression_presets_v1', 'omniroute_hidden_nav',
+        'omniroute_shell_pins', 'omniroute_ui_prefs']) storeRemove(k);
+    return cache || ui;
+  };
+  const load = () => {
+    if (cache) return Promise.resolve(cache);
+    if (!loading) {
+      loading = api('/v1/settings/document', { cache: false })
+        .then((doc) => { cache = (doc && doc.ui) || {}; return migrate(cache); })
+        .then((ui) => {
+          cache = ui;
+          // Nav state may have arrived after first paint.
+          try { buildSidebar(($('nav-search') || {}).value || ''); } catch {}
+          return ui;
+        })
+        .catch((e) => { loading = null; throw e; });
+    }
+    return loading;
+  };
+  return { load, patch, get cache() { return cache; } };
+})();
+
 // ── provider logo: material symbol, or a colored initials badge when the
 // catalog icon has no subset glyph (parity: ProviderIcon's textIcon fallback,
 // which never renders raw text). ──
@@ -309,8 +385,8 @@ function buildSidebar(filter) {
   const q = (filter ?? '').toLowerCase().trim();
   nav.innerHTML = '';
   const expanded = loadExpanded();
-  let hiddenIds = [];
-  try { hiddenIds = JSON.parse(storeGet('omniroute_hidden_nav') || '[]'); } catch {}
+  const hiddenIds = (window.__backendUi && window.__backendUi.cache
+    && window.__backendUi.cache.hidden_nav) || [];
   NAV.forEach((sec, si) => {
     const items = visibleItems(sec)
       .filter((it) => it.id === 'home' || it.id === 'settings-general' || !hiddenIds.includes(it.id))
@@ -1434,7 +1510,7 @@ PAGES.compression = {
         <label for="cp-custom-name">Save current settings as a preset</label>
         <input type="text" id="cp-custom-name" maxlength="60" placeholder="My preset" autocomplete="off">
         <button type="button" class="ui-btn ghost" id="cp-custom-save">Save preset</button>
-        <span class="muted small">Stored in this browser only.</span>
+        <span class="muted small">Saved on the gateway — shared by web and desktop.</span>
       </div>
       <p class="muted small" id="c-preset-state" role="status" aria-live="polite"></p>
     </section>
@@ -1608,15 +1684,13 @@ PAGES.compression = {
     let autoDirty = false;
     let expandedEngines = new Set();
     let basePreset = null;
-    const CUSTOM_KEY = 'omniroute_compression_presets_v1';
     const customPresets = () => {
-      try {
-        const raw = JSON.parse(localStorage.getItem(CUSTOM_KEY) || '[]');
-        return Array.isArray(raw) ? raw.filter((x) => x && x.name && x.settings && typeof x.settings === 'object') : [];
-      } catch (_) { return []; }
+      const raw = (window.__backendUi.cache || {}).compression_presets;
+      return Array.isArray(raw) ? raw.filter((x) => x && x.name && x.settings && typeof x.settings === 'object') : [];
     };
-    const storeCustomPresets = (list) => {
-      try { localStorage.setItem(CUSTOM_KEY, JSON.stringify(list)); return true; } catch (_) { return false; }
+    const storeCustomPresets = async (list) => {
+      try { await window.__backendUi.patch({ compression_presets: list }); return true; }
+      catch (_) { return false; }
     };
     const numOrNull = (v) => { const n = Number(v); return v === '' || v == null || !Number.isFinite(n) ? null : n; };
     const currentSettings = () => ({ enabled: $('c-enabled').checked, mode: activeMode, engines: [...pipelineOrder],
@@ -1788,10 +1862,12 @@ PAGES.compression = {
         notify(`${preset[1]} preset applied to the form — Save to persist`);
         refreshPresetState();
       }));
-      $('c-presets').querySelectorAll('[data-delpreset]').forEach((b) => b.addEventListener('click', () => {
+      $('c-presets').querySelectorAll('[data-delpreset]').forEach((b) => b.addEventListener('click', async () => {
         const name = b.dataset.delpreset;
         if (!window.uiArmConfirm(b)) return;
-        storeCustomPresets(customPresets().filter((x) => x.name !== name));
+        if (!await storeCustomPresets(customPresets().filter((x) => x.name !== name))) {
+          notify('Could not delete preset on the gateway', false); return;
+        }
         notify(`Custom preset ${name} deleted`);
         render();
       }));
@@ -1802,7 +1878,7 @@ PAGES.compression = {
           delete customSave.dataset.arm;
           customSave.textContent = 'Save preset';
         });
-        customSave.addEventListener('click', () => {
+        customSave.addEventListener('click', async () => {
           const name = ($('cp-custom-name').value || '').trim();
           if (!name) { notify('Name your preset first', false); $('cp-custom-name').focus(); return; }
           if (PRESETS.some((p) => p[1].toLowerCase() === name.toLowerCase())) {
@@ -1820,9 +1896,9 @@ PAGES.compression = {
           saveBtn.textContent = 'Save preset';
           const list = customPresets().filter((x) => x.name.toLowerCase() !== name.toLowerCase());
           list.push({ name, settings: currentSettings() });
-          if (!storeCustomPresets(list)) { notify('Could not store preset in this browser', false); return; }
+          if (!await storeCustomPresets(list)) { notify('Could not save preset on the gateway', false); return; }
           $('cp-custom-name').value = '';
-          notify(`Custom preset ${name} saved in this browser`);
+          notify(`Custom preset ${name} saved`);
           render();
         });
       }
@@ -2226,7 +2302,8 @@ PAGES.compression = {
       content.hidden = true;
       let data;
       try {
-        data = obj(await api('/v1/compression'));
+        [data] = await Promise.all([api('/v1/compression').then(obj),
+          window.__backendUi.load().catch(() => null)]);
       } catch (e) {
         c = null;
         $('cp-summary').textContent = cw('unavailable', 'unavailable');
@@ -3858,7 +3935,7 @@ PAGES.playground = {
         || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
       // Dashboard preference: pre-select the default combo when it exists.
       try {
-        const prefs = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
+        const prefs = await window.__backendUi.load().catch(() => null);
         const wanted = prefs && prefs.default_combo;
         if (wanted && models.some((m) => m.id === wanted)) modelSel.value = wanted;
       } catch (e) {}
@@ -3995,8 +4072,8 @@ PAGES.playground = {
 
 // ── Configuration: sidebar visibility ──
 // Migrated onto the shared primitives (ui/boot.js). Persistence is
-// unchanged: localStorage 'omniroute_hidden_nav' holds a JSON array of
-// hidden nav item ids, exactly as buildSidebar() reads it. Unknown ids in
+// backend-owned: settings.ui.hidden_nav on the gateway, exactly as
+// buildSidebar() reads it. Unknown ids in
 // a stored array are preserved on toggle; only "Show all" clears the list.
 // Home and Settings-General (hosts Sidebar settings) are always shown by
 // buildSidebar(), so their toggles are disabled rather
@@ -4012,7 +4089,7 @@ PAGES.sidebarsettings = {
       <h2 style="margin:0">${esc(T('sidebar.settingsSidebar') || 'Settings · Sidebar')}</h2>
       <span class="muted small" id="sv-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small sv-intro">${esc(sw('sidebarDesc', 'Sections and items shown in the navigation (persisted per browser)'))}</p>
+    <p class="muted small sv-intro">${esc(sw('sidebarDesc', 'Sections and items shown in the navigation (saved on the gateway)'))}</p>
     <div class="sv-toolbar" role="toolbar" aria-label="Sidebar visibility actions">
       <div class="search-wrap sv-search-wrap"><span class="material-symbols-outlined" aria-hidden="true">search</span>
         <input type="search" id="sv-filter" aria-label="Filter navigation items" placeholder="Filter items" autocomplete="off"></div>
@@ -4025,17 +4102,10 @@ PAGES.sidebarsettings = {
     const prim = window.uiPrimitives;
     const box = $('sv-toggles');
     const summary = $('sv-summary');
-    const readHidden = () => {
-      // Throws only when storage itself is unavailable; malformed JSON
-      // (or a non-array payload) degrades to "nothing hidden", matching
-      // the hardening guards elsewhere.
-      let raw = null;
-      try { raw = localStorage.getItem('omniroute_hidden_nav'); }
-      catch (e) { throw e; }
-      try { return new Set(arr(JSON.parse(raw || '[]'))); } catch { return new Set(); }
-    };
-    const writeHidden = (set) => {
-      localStorage.setItem('omniroute_hidden_nav', JSON.stringify([...set]));
+    const readHidden = () => new Set(arr((window.__backendUi.cache || {}).hidden_nav));
+    const writeHidden = async (set) => {
+      await window.__backendUi.patch({ hidden_nav: [...set] });
+      buildSidebar(($('nav-search') || {}).value || '');
     };
     const notify = (msg) => { if (prim) prim.toast(msg); else toast(msg); };
 
@@ -4046,7 +4116,7 @@ PAGES.sidebarsettings = {
       } catch {
         summary.textContent = 'unavailable';
         box.innerHTML = prim
-          ? prim.stateError('Sidebar preferences unavailable — browser storage is blocked.', 'id="sv-retry"')
+          ? prim.stateError('Sidebar preferences unavailable.', 'id="sv-retry"')
           : '<div class="ui-error" role="alert">Sidebar preferences unavailable.</div>';
         const retry = $('sv-retry');
         if (retry) retry.addEventListener('click', render);
@@ -4094,15 +4164,15 @@ PAGES.sidebarsettings = {
       };
       updateSummary();
 
-      box.querySelectorAll('input[data-nav-id]').forEach((cb) => cb.addEventListener('change', () => {
+      box.querySelectorAll('input[data-nav-id]').forEach((cb) => cb.addEventListener('change', async () => {
         try {
           const h = readHidden();
           if (cb.checked) h.delete(cb.dataset.navId); else h.add(cb.dataset.navId);
-          writeHidden(h);
+          await writeHidden(h);
         } catch {
           cb.checked = !cb.checked;
-          if (prim) prim.toast('sidebar preferences unavailable — browser storage is blocked', false);
-          else toast('sidebar preferences unavailable', false);
+          if (prim) prim.toast('Could not save sidebar preferences on the gateway', false);
+          else toast('Could not save sidebar preferences', false);
           return;
         }
         shown += cb.checked ? 1 : -1;
@@ -4140,19 +4210,19 @@ PAGES.sidebarsettings = {
       if (filter.value) applyFilter();
     };
 
-    $('sv-show-all').addEventListener('click', () => {
+    $('sv-show-all').addEventListener('click', async () => {
       try {
-        writeHidden(new Set());
+        await writeHidden(new Set());
       } catch {
-        if (prim) prim.toast('sidebar preferences unavailable — browser storage is blocked', false);
-        else toast('sidebar preferences unavailable', false);
+        if (prim) prim.toast('Could not save sidebar preferences on the gateway', false);
+        else toast('Could not save sidebar preferences', false);
         return;
       }
       buildSidebar($('nav-search') ? $('nav-search').value : '');
       render();
       notify('sidebar updated');
     });
-    render();
+    window.__backendUi.load().then(render).catch(render);
   },
 };
 
@@ -4417,6 +4487,7 @@ async function bootAuth() {
   const setLang = async (code) => {
     await loadPack(code);
     storeSet('omniroute_locale', code);
+    window.__backendUi.patch({ locale: /^zh/i.test(code) ? 'zh' : 'en' }).catch(() => {});
     document.cookie = 'omniroute_locale=' + code + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
     document.documentElement.lang = code;
     document.documentElement.dir = RTL.includes(code) ? 'rtl' : 'ltr';
@@ -4544,6 +4615,7 @@ async function bootAuth() {
     }
     return 'en';
   };
+  window.__backendUi.load().catch(() => {});
   const target = pageFromPath() || 'home';
   // Remember the exact entry the path names (/dashboard/logs/activity) so the
   // sidebar highlights that one, not the page's first entry.
