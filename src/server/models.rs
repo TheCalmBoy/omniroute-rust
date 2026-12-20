@@ -155,6 +155,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     // Prefix resolution depends only on the provider id; computing the
     // known-id list per model made listing quadratic in imported models.
     let known = crate::server::provider_prefixes::known_provider_ids(&state);
+    let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
     let prefix_cache: std::cell::RefCell<std::collections::HashMap<String, String>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     // `admitted` lets a segment decide the verdict for a model id itself (the
@@ -181,7 +182,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             let model_format = state.format_for_model(id, &m);
             let free_lane = crate::opencode_free::is_free_lane_provider(id)
                 && crate::opencode_free::decide(&m, id).allowed;
-            let free = free_lane || crate::router::combo::is_free_model(id, &m);
+            let free = free_lane || crate::router::combo::is_free_model_with(&merged_free, id, &m);
             let prefix = prefix_cache
                 .borrow_mut()
                 .entry(id.to_string())
@@ -1571,8 +1572,18 @@ pub async fn compression_config_update(
     // Keep settings.json compression_defaults in step: a later settings
     // save applies that group live, and must not revert this edit.
     {
+        // Same write lock as settings PATCH/POST: this read-modify-write
+        // must not clobber (or be clobbered by) a concurrent settings edit.
+        let _guard = crate::server::settings_store::write_lock().await;
         let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
         let mut doc = store.load();
+        // Pre-seed snapshot: seeding replaces every inert group for
+        // display, and persisting that wholesale erased stored legacy
+        // values in groups this edit never touched (a stored egress
+        // proxy above all — its seed is `None`). Untouched inert
+        // groups are restored from this snapshot before the write,
+        // the same rule a settings PATCH follows.
+        let stored = doc.clone();
         crate::server::settings::seed_inert_groups(&state, &mut doc);
         doc.compression_defaults.enabled = applied.enabled;
         doc.compression_defaults.default_mode = applied.default_mode.as_str().to_string();
@@ -1583,6 +1594,11 @@ pub async fn compression_config_update(
         // other fields were seeded from the runtime above.
         doc.mark_group_live("compression_defaults");
         doc.mark_group_live("prompt_cache");
+        crate::server::settings::restore_seeded_inert_groups(
+            &stored,
+            &mut doc,
+            &["compression_defaults", "prompt_cache"],
+        );
         match store.replace(doc) {
             Ok(saved) => state.refresh_settings(&saved),
             Err(e) => tracing::warn!(error = %e,

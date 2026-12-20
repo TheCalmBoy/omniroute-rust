@@ -1931,13 +1931,17 @@ async fn run(
         let saved = match state.combos.try_upsert(combo) {
             Ok(saved) => saved,
             Err(e) => {
+                let status = match e {
+                    crate::server::combos_admin::ComboUpsertError::DuplicateName(_) => 409,
+                    crate::server::combos_admin::ComboUpsertError::Persist(_) => 500,
+                };
                 rollback(&state, None);
                 state.audit(
                     "free_catalog.onboarding_add",
                     format!("provider={catalog_id} id={planned_id} combo persist failed; rolled back"),
                     false,
                 );
-                return err(500, format!("{e} (rolled back)"));
+                return err(status, format!("{e} (rolled back)"));
             }
         };
         combo_result = json!({

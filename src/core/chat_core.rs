@@ -1258,7 +1258,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // The reading is keyed by credential, and for these lanes the
                 // provider id *is* the subscription unit, so it is read by
                 // provider first and by account key second.
-                if subscription_gated(&cand.provider, &cand.model) {
+                if subscription_gated(&state, &cand.provider, &cand.model) {
                     let now = crate::usage_probe::now_ms();
                     let reading = crate::usage_probe::snapshot_for(&cand.provider).or_else(|| {
                         state.accounts_for(&cand.provider).iter().find_map(|a| {
@@ -2714,8 +2714,8 @@ fn quota_refusal(result: &TryResult) -> Option<&ApiError> {
 ///
 /// The paid ids draw against the subscription; the tier also re-exports
 /// zero-cost models, which keep serving while the paid window is spent.
-fn subscription_gated(provider: &str, model: &str) -> bool {
-    provider == "opencode-go" && !crate::router::combo::is_free_model(provider, model)
+fn subscription_gated(state: &AppState, provider: &str, model: &str) -> bool {
+    provider == "opencode-go" && !crate::router::combo::is_free_model(state, provider, model)
 }
 
 // ---------------------------------------------------------------------------

@@ -485,12 +485,80 @@ pub fn merged_free_model(merged: &MergedCatalog, provider: &str, model: &str) ->
     free_model_in(&merged.providers, provider, model)
 }
 
+/// The merged catalog's free `(provider, model)` pairs for one data
+/// dir, cached against the overlay/local files' stamps. Routing and
+/// listing ask this per model; re-merging (a clone of every catalog
+/// row) per ask would make the free verdict the most expensive part
+/// of listing thousands of models. Two `stat`s per ask are the whole
+/// freshness cost: a sync or a local edit rewrites its file, the
+/// stamp moves, and the next ask re-merges. The cache is keyed by
+/// data dir and capped, so parallel tests with throwaway dirs cannot
+/// grow it without bound.
+pub fn merged_free_set(
+    data_dir: &Path,
+) -> std::sync::Arc<std::collections::HashSet<(String, String)>> {
+    type Stamp = Option<(u64, std::time::SystemTime)>;
+    fn stamp(path: &Path) -> Stamp {
+        std::fs::metadata(path)
+            .ok()
+            .map(|meta| (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)))
+    }
+    type Cache = std::collections::HashMap<
+        std::path::PathBuf,
+        (Stamp, Stamp, std::sync::Arc<std::collections::HashSet<(String, String)>>),
+    >;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    let overlay_stamp = stamp(&data_dir.join(OVERLAY_FILE));
+    let local_stamp = stamp(&data_dir.join(LOCAL_FILE));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(Cache::new);
+    if let Some((overlay, local, set)) = cache.get(data_dir) {
+        if *overlay == overlay_stamp && *local == local_stamp {
+            return set.clone();
+        }
+    }
+    let merged = merged_from_data_dir(data_dir);
+    let mut set = std::collections::HashSet::new();
+    for entry in &merged.providers {
+        for model in &entry.models {
+            if catalog_model_is_free(entry, model) {
+                set.insert((entry.id.clone(), model.id.clone()));
+            }
+        }
+    }
+    let set = std::sync::Arc::new(set);
+    if cache.len() >= 16 {
+        cache.clear();
+    }
+    cache.insert(
+        data_dir.to_path_buf(),
+        (overlay_stamp, local_stamp, set.clone()),
+    );
+    set
+}
+
+/// Is `(provider, model)` in a [`merged_free_set`], with the same
+/// exact-identity rule as [`free_model_in`]: a legacy family spelling
+/// names its slug's catalog row, a lookalike names nothing.
+pub fn free_set_contains(
+    set: &std::collections::HashSet<(String, String)>,
+    provider: &str,
+    model: &str,
+) -> bool {
+    set.contains(&(
+        exact_catalog_provider_id(provider).to_string(),
+        model.to_string(),
+    ))
+}
+
 /// Is `model` a free model of exactly `provider` in the embedded
 /// baseline? Provider having a free tier does NOT make its paid models
 /// free, and trial/credit/unknown offers do not count (see
 /// [`catalog_model_is_free`]). Baseline-only: it cannot see overlay
 /// retirements or local tombstones — callers with a data dir must use
-/// [`merged_free_model`] so those bind. Static set, built once.
+/// [`merged_free_set`] so those bind; this baseline verdict remains
+/// only as the retirement detector (baseline-free but merged-absent
+/// means an overlay/local layer withdrew the offer). Static set.
 pub fn baseline_free_model(provider: &str, model: &str) -> bool {
     static SET: std::sync::OnceLock<std::collections::HashSet<(String, String)>> =
         std::sync::OnceLock::new();

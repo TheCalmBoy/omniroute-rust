@@ -53,6 +53,16 @@ async fn ts_parity_small_items() {
         .unwrap();
     assert_eq!(r.status(), 201, "cache-optimized alias must be accepted");
 
+    // --- duplicate combo name: the caller's conflict, 409 not 500 ---
+    let r = mgmt(client.post(format!("{gw}/v1/combos/managed")))
+        .json(&json!({"name": "cachey", "providers": ["beta/m"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "duplicate combo name must be a conflict");
+    let body: Value = r.json().await.unwrap();
+    assert!(body.to_string().contains("already exists"), "{body}");
+
     // --- advertised endpoints are routed (400 without a provider, not 404) ---
     for path in ["/v1/search", "/v1/music/generations", "/v1/videos/generations"] {
         let r = mgmt(client.post(format!("{gw}{path}")))

@@ -2315,6 +2315,7 @@ fn chrono_now() -> String {
 /// models are free inside the tier quota), or when pricing/name says
 /// zero-cost (`:free`, `-free`, catalogued $0).
 fn free_tier_models(
+    merged_free: &std::collections::HashSet<(String, String)>,
     provider: &str,
     candidates: Vec<String>,
     catalog_free: &std::collections::HashSet<String>,
@@ -2325,7 +2326,7 @@ fn free_tier_models(
         if catalog_free.contains(&model)
             || lower.ends_with(":free")
             || lower.ends_with("/free")
-            || crate::router::combo::is_free_model(provider, &model)
+            || crate::router::combo::is_free_model_with(merged_free, provider, &model)
         {
             models.push(model);
         }
@@ -2353,6 +2354,7 @@ pub async fn free_tiers(
     }
     let catalog = provider_catalog_value();
     let free_catalog = crate::free_catalog::merged_from_data_dir(&state.config.data_dir);
+    let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
     let connections = state.provider_connections.all_unmasked();
     let mut tiers = Vec::new();
     let mut by_category: std::collections::BTreeMap<String, usize> =
@@ -2390,7 +2392,7 @@ pub async fn free_tiers(
                 .filter(|model| model.status == "active")
                 .map(|model| model.id.clone())
                 .collect();
-            let models = free_tier_models(id, models, &catalog_free);
+            let models = free_tier_models(&merged_free, id, models, &catalog_free);
             *by_category
                 .entry(p.get("category").and_then(|v| v.as_str()).unwrap_or("apikey").to_string())
                 .or_default() += 1;
@@ -3291,9 +3293,13 @@ pub async fn combos_upsert(
     state.combos.preserve_omitted_tags(&mut combo, tags_present);
     let saved = match state.combos.try_upsert(combo) {
         Ok(saved) => saved,
+        Err(crate::server::combos_admin::ComboUpsertError::DuplicateName(e)) => {
+            state.audit("combo.upsert", "duplicate name", false);
+            return crate::errors::ApiError::new(409, e).into();
+        }
         Err(e) => {
             state.audit("combo.upsert", "persist failed", false);
-            return crate::errors::ApiError::new(500, e).into();
+            return crate::errors::ApiError::new(500, e.to_string()).into();
         }
     };
     // Echo the expanded step list: a step may name another combo or an
@@ -5045,7 +5051,10 @@ mod free_tier_models_tests {
     #[test]
     fn only_free_models_survive() {
         let catalog: HashSet<String> = ["@cf/meta/llama".to_string()].into_iter().collect();
+        let merged_free =
+            crate::free_catalog::merged_free_set(std::path::Path::new("/nonexistent"));
         let models = free_tier_models(
+            &merged_free,
             "openrouter",
             vec![
                 "openai/gpt-5".into(),

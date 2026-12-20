@@ -1667,13 +1667,38 @@ fn parse_with_registry(state: &AppState, model_str: &str) -> crate::model::Parse
 /// fallback for ids the catalog has no pricing verdict for — the same
 /// authority order [`model_cost`] already uses, so the free chain and
 /// cost-aware ordering can never disagree about a model.
-pub fn is_free_model(provider: &str, model: &str) -> bool {
-    // Free-catalog active listing is provider-specific truth: a model
-    // priced elsewhere can still be free inside this provider's tier
-    // (Cloudflare/Gemini), and a provider merely having a free tier
-    // never makes its paid models free (OpenRouter claude/gpt).
-    if crate::free_catalog::baseline_free_model(provider, model) {
+pub fn is_free_model(state: &AppState, provider: &str, model: &str) -> bool {
+    let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
+    is_free_model_with(&merged_free, provider, model)
+}
+
+/// [`is_free_model`] against an already-fetched merged free set, for
+/// loops that judge many models in one request (listing, the free
+/// pool): the set is fetched once, not per model.
+///
+/// The free-catalog verdict is the *merged* one (baseline <- overlay
+/// <- local), never the embedded baseline alone: a model an overlay
+/// retired or the operator tombstoned is not free, however the
+/// baseline lists it — and that withdrawal is authoritative, so the
+/// `-free` name fallback cannot resurrect it. Conversely a free
+/// model only the overlay/local layer knows counts. Free-catalog
+/// listing is provider-specific truth: a model priced elsewhere can
+/// still be free inside this provider's tier (Cloudflare/Gemini),
+/// and a provider merely having a free tier never makes its paid
+/// models free (OpenRouter claude/gpt).
+pub fn is_free_model_with(
+    merged_free: &std::collections::HashSet<(String, String)>,
+    provider: &str,
+    model: &str,
+) -> bool {
+    if crate::free_catalog::free_set_contains(merged_free, provider, model) {
         return true;
+    }
+    if crate::free_catalog::baseline_free_model(provider, model) {
+        // Baseline-free but absent from the merged set: an overlay or
+        // local layer withdrew the offer (retired, recategorised, or
+        // tombstoned). The withdrawal binds.
+        return false;
     }
     free_verdict(
         crate::model_catalog::lookup(provider, model).as_ref(),
@@ -1746,10 +1771,13 @@ pub fn rank_models(state: &AppState, provider: &str, models: Vec<String>) -> Vec
 /// first spend the entire chain on its own ids, so a wider-context free
 /// model on a later provider never made the cut. Rank globally, then cap.
 pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
+    let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
     let mut pool: Vec<(String, String)> = Vec::new();
     for provider in state.providers_with_keys() {
         for model in state.models_for_provider(&provider) {
-            if is_free_model(&provider, &model) && !state.model_is_hidden(&provider, &model) {
+            if is_free_model_with(&merged_free, &provider, &model)
+                && !state.model_is_hidden(&provider, &model)
+            {
                 pool.push((provider.clone(), model));
             }
         }
@@ -2411,9 +2439,11 @@ mod tests {
     fn assert_free_chain_contract(candidates: &[Candidate], injected: &[&str], paid: &[&str]) {
         assert!(!candidates.is_empty(), "the free chain resolved to nothing");
         let mut seen = std::collections::BTreeSet::new();
+        let merged_free =
+            crate::free_catalog::merged_free_set(std::path::Path::new("/nonexistent"));
         for candidate in candidates {
             assert!(
-                is_free_model(&candidate.provider, &candidate.model),
+                is_free_model_with(&merged_free, &candidate.provider, &candidate.model),
                 "{}/{} is not zero-cost but sits in the free chain",
                 candidate.provider,
                 candidate.model
@@ -3641,26 +3671,53 @@ mod tests {
 
     #[test]
     fn free_model_detection_uses_the_name_only_as_a_fallback() {
+        let state = AppState::for_tests(Vec::new(), None);
         // The name rule: a `-free` suffix, a `free-` prefix, or the literal
         // `free`. This is what makes a free lane discoverable at all now that
         // there is no process-wide roster to consult.
-        assert!(is_free_model("openrouter", "some-model-free"));
-        assert!(is_free_model("openrouter", "free-model"));
-        assert!(is_free_model("openrouter", "free"));
+        assert!(is_free_model(&state, "openrouter", "some-model-free"));
+        assert!(is_free_model(&state, "openrouter", "free-model"));
+        assert!(is_free_model(&state, "openrouter", "free"));
         assert!(is_free_name("x-free") && is_free_name("free-x") && is_free_name("Free"));
         // A paid model with no `free` in its name stays paid.
-        assert!(!is_free_model("openrouter", "gpt-5.2"));
+        assert!(!is_free_model(&state, "openrouter", "gpt-5.2"));
         // Provider having a free tier never makes paid models free;
         // catalog-listed :free models are free.
-        assert!(!is_free_model("openrouter", "anthropic/claude-sonnet-4.5"));
+        assert!(!is_free_model(&state, "openrouter", "anthropic/claude-sonnet-4.5"));
         assert!(is_free_model(
+            &state,
             "openrouter",
             "nvidia/nemotron-3.5-lightning:free"
         ));
         assert!(!is_free_name("gpt-5.2"));
         // An unknown model for an unknown provider has no catalog verdict, so
         // it is not free by accident.
-        assert!(!is_free_model("no-such-provider", "no-such-model"));
+        assert!(!is_free_model(&state, "no-such-provider", "no-such-model"));
+    }
+
+    #[test]
+    fn free_verdict_uses_the_merged_catalog_not_the_baseline() {
+        // A baseline-free model the operator tombstoned locally is not
+        // free, and its `:free` name cannot resurrect it; a free model
+        // only the local layer knows counts. The verdict must also see
+        // the local file appear after a first ask (stamp-keyed cache).
+        let state = AppState::for_tests(Vec::new(), None);
+        let model = "nvidia/nemotron-3.5-lightning:free";
+        assert!(is_free_model(&state, "openrouter", model));
+        assert!(!is_free_model(&state, "localprov", "m1"));
+        std::fs::create_dir_all(&state.config.data_dir).unwrap();
+        std::fs::write(
+            state.config.data_dir.join(crate::free_catalog::LOCAL_FILE),
+            format!(
+                r#"{{"schemaVersion":1,"providers":[{{"id":"localprov","status":"active","models":[{{"id":"m1","category":"permanent","status":"active"}}]}}],"modelTombstones":["openrouter/{model}"]}}"#
+            ),
+        )
+        .unwrap();
+        assert!(
+            !is_free_model(&state, "openrouter", model),
+            "local tombstone must withdraw the baseline free verdict"
+        );
+        assert!(is_free_model(&state, "localprov", "m1"));
     }
 
     #[test]

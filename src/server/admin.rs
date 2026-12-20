@@ -2824,6 +2824,7 @@ fn connection_models_view(
     }
     let mut card_models: Vec<String> = chosen.keys().cloned().collect();
     card_models.sort();
+    let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
     let mut capabilities = serde_json::Map::new();
     let mut cards = Vec::new();
     for model in card_models {
@@ -2850,7 +2851,7 @@ fn connection_models_view(
         cards.push(serde_json::json!({
             "model": model,
             "source": source,
-            "free": crate::router::combo::is_free_model(&conn.provider, &model),
+            "free": crate::router::combo::is_free_model_with(&merged_free, &conn.provider, &model),
             "hidden": hidden.contains(model.as_str()),
             "capabilities": capability,
         }));
