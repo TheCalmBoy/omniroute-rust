@@ -2041,7 +2041,7 @@
         const syncProvider = () => doAct('sync', async () => {
           if (!firstConn) return;
           const r = await api('/v1/provider-connections/' + encodeURIComponent(firstConn.id) + '/sync-models', { method:'POST' });
-          say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); });
+          say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok)); reload(); });
         const randomProxy = (c) => doAct('proxy' + c.id, async () => {
           if (!proxySel) { say('Still reading the proxy pool — try again in a moment', false); return; }
           if (proxySel.failed) { say('Could not read the proxy pool, so no proxy was set', false); return; }
@@ -3317,7 +3317,7 @@
           <div class="pv2-bulk">
             <${Button} variant="ghost" sm icon="sync" disabled=${busy === 'sync'} onClick=${() => act('sync', async () => {
               const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-              say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync models'}<//>
+              say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok)); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync models'}<//>
             <${Button} variant="ghost" sm icon="save" disabled=${busy === 'extras'} onClick=${saveX}>Save headers & timeout<//>
           </div>
           <${Field} label="Account probe">
@@ -3421,7 +3421,7 @@
             <div class="pv2-bulk" role="toolbar" aria-label="Model bulk actions">
               <${Button} variant="ghost" sm icon="sync" disabled=${busy === 'sync'} onClick=${() => act('sync', async () => {
                 const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-                say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok));
+                say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok));
                 loadM(); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync'}<//>
               ${m.testing
                 ? html`<${Button} variant="ghost" sm icon="stop" onClick=${() => { testStop.current = true; }}>Cancel tests<//>`
