@@ -1445,7 +1445,7 @@ PAGES.compression = {
       <div class="cp-actions">
         <button type="button" class="ui-btn primary" id="cp-preview-run">Run preview</button>
         <button type="button" class="ui-btn ghost" id="cp-preview-reset">Restore sample</button>
-        <button type="button" class="ui-btn ghost" id="cp-preview-fixture">Load gateway sample</button>
+        <button type="button" class="ui-btn ghost" id="cp-preview-fixture">Load and run gateway sample</button>
         <span class="muted small" id="cp-preview-out" role="status" aria-live="polite"></span>
       </div>
       <div id="cp-preview-result"></div>
@@ -1457,7 +1457,8 @@ PAGES.compression = {
         <div class="cp-field"><label for="cp-auto-tokens">Use stronger compression for prompts over (tokens, 0 = never)</label>
           <input type="number" id="cp-auto-tokens" min="0" step="1000" inputmode="numeric"></div>
         <div class="cp-field"><label for="cp-auto-mode">Engine for very large prompts</label>
-          <select id="cp-auto-mode">${[['off','Off — no stronger engine'],['standard','Caveman — strip filler words'],['rtk','RTK — cut command output'],['lrc','LRC — shrink old history']].map(([m,label]) => `<option value="${m}">${label}</option>`).join('')}</select></div>
+          <select id="cp-auto-mode">${[['off','Off — no stronger engine'],['standard','Caveman — strip filler words'],['rtk','RTK — cut command output'],['lrc','LRC — shrink old history']].map(([m,label]) => `<option value="${m}">${label}</option>`).join('')}</select>
+          <span class="muted small" id="cp-auto-note" role="status" aria-live="polite"></span></div>
         <div class="cp-field"><label for="cp-minlen">Leave messages shorter than (characters)</label>
           <input type="number" id="cp-minlen" min="0" inputmode="numeric"></div>
         <div class="cp-field"><label class="ui-switch cp-switch"><input type="checkbox" id="cp-preserve"> <span>Never compress the system prompt</span></label></div>
@@ -1483,28 +1484,108 @@ PAGES.compression = {
     const LEGACY_PROFILE = { aggressive: 'aggressive', ultra: 'extreme' };
     const validMode = (v, fb) => LEGACY_MODE[v] || (['off','standard','rtk','lrc'].includes(v) ? v : fb);
     const validAutoMode = (v) => validMode(v, 'lrc');
-    document.addEventListener('input', (e) => { if (e.target && /^(c-enabled|cp-)/.test(e.target.id || '')) { try { refreshPresetState(); } catch (_) {} } });
-    document.addEventListener('change', (e) => { if (e.target && /^(c-enabled|cp-)/.test(e.target.id || '')) { try { refreshPresetState(); } catch (_) {} } });
+    // Re-entering the page re-runs after(); only the newest
+    // listener may act, or a stale closure repaints preset state
+    // from the previous visit's config.
+    const formEditToken = (window.__cpFormEditToken = (window.__cpFormEditToken || 0) + 1);
+    const onFormEdit = (e) => {
+      if (window.__cpFormEditToken !== formEditToken) return;
+      const el = e.target;
+      if (!el || !/^(c-enabled|cp-)/.test(el.id || '')) return;
+      // A hand edit makes the DOM the truth again: the explicit draft
+      // a preset/custom click installed no longer overrides it.
+      if (el.dataset && (el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText)) lrcDraftOverride = null;
+      if (el.id === 'cp-rtk-lines' && el.value !== '') scalarDraft.rtkLines = Number(el.value);
+      if (el.id === 'cp-lrc-profile') scalarDraft.lrcProfile = el.value;
+      try { refreshPresetState(); } catch (_) {}
+    };
+    document.addEventListener('input', onFormEdit);
+    document.addEventListener('change', onFormEdit);
 
     const summary = () => {
       if (!c) return;
-      $('cp-summary').textContent = `${c.enabled ? cw('enabled', 'enabled') : cw('disabled', 'disabled')}`;
+      const saved = c.enabled ? cw('enabled', 'enabled') : cw('disabled', 'disabled');
+      const formOn = ($('c-enabled') || {}).checked;
+      const formStack = pipelineOrder.length ? pipelineOrder.join(' \u2192 ') : 'no stages';
+      // Live vs draft: the switch is draft-only until Save, so name
+      // both when they disagree instead of showing only the saved half.
+      $('cp-summary').textContent = formOn === !!c.enabled
+        ? saved
+        : `saved: ${saved} \u00b7 form: ${formOn ? 'on' : 'off'} (${formStack}), not saved yet`;
     };
 
     // Named presets over existing backend fields. Applying one fills
     // the form; Save persists.
+    // A preset is the whole recipe, not just the headline fields:
+    // clicking one also resets the auto-trigger, RTK cap, minimum
+    // length, system-prompt protection and every LRC override back
+    // to the gateway defaults, so "Matches the Balanced preset"
+    // never describes a stack still running yesterday's tuning.
+    const NO_LRC_OVERRIDES = { lrc_schema: null, lrc_reasoning: null, lrc_filter: null,
+      lrc_recent_turns: null, lrc_args_min_tokens: null, lrc_text_min_tokens: null,
+      lrc_head_lines: null, lrc_tail_lines: null, lrc_retire_args: null,
+      lrc_dedupe_results: null, lrc_trim_assistant_text: null, lrc_dump: null,
+      lrc_dump_dir: null };
+    const presetRecipe = (profile) => ({ enabled: true, autoTokens: 0, autoMode: 'lrc',
+      mode: 'lrc', engines: ['lrc'], lrcProfile: profile, minLen: 50, rtkLines: 120,
+      preserve: true, caveman: 'lite', lrcOverrides: { ...NO_LRC_OVERRIDES } });
     const PRESETS = [
       ['off', 'Off', 'Send prompts unchanged.',
-        { enabled: false, autoTokens: 0, engines: [] }],
-      ['safe', 'Safe', 'Lightly shrinks old history.',
-        { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'conservative' }],
-      ['balanced', 'Balanced', 'Shrinks old history. Recommended.',
-        { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'balanced' }],
-      ['strong', 'Strong', 'Shrinks old history, including old assistant messages.',
-        { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'aggressive' }],
-      ['max', 'Max', 'Shrinks old history the most. Can remove needed details.',
-        { enabled: true, autoTokens: 0, mode: 'lrc', engines: ['lrc'], lrcProfile: 'extreme' }],
+        { enabled: false, autoTokens: 0, autoMode: 'lrc', mode: 'off', engines: [],
+          lrcProfile: 'balanced', minLen: 50, rtkLines: 120, preserve: true,
+          caveman: 'lite', lrcOverrides: { ...NO_LRC_OVERRIDES } }],
+      ['safe', 'Safe', 'Lightly shrinks old history.', presetRecipe('conservative')],
+      ['balanced', 'Balanced', 'Shrinks old history. Recommended.', presetRecipe('balanced')],
+      ['strong', 'Strong', 'Shrinks old history, including old assistant messages.', presetRecipe('aggressive')],
+      ['max', 'Max', 'Shrinks old history the most. Can remove needed details.', presetRecipe('extreme')],
     ];
+    const LRC_KEYS = Object.keys(NO_LRC_OVERRIDES);
+    // Explicit LRC draft installed by a preset/custom click. It is
+    // what Save/preview send when the LRC fields are not in the DOM
+    // (engine off), and what the fields render from until a hand
+    // edit hands truth back to the DOM. null = no explicit draft.
+    let lrcDraftOverride = null;
+    // RTK cap / LRC profile drafts for when their inputs are not
+    // rendered (engine off): a preset click still resets them, and
+    // toggling the engine on later shows the reset value, not the
+    // stale saved one.
+    let scalarDraft = {};
+    let formInit = false;
+    const lrcDraft = () => {
+      const els = document.querySelectorAll('[data-lrc],[data-lrc-bool],[data-lrc-text]');
+      const out = {};
+      if (els.length) {
+        els.forEach((el) => {
+          const k = el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText;
+          if (k === 'lrc_profile') return;
+          if (el.dataset.lrcBool) {
+            // At its preset value = no override; dump is a plain
+            // toggle, where off is the default (null clears it too).
+            out[k] = k === 'lrc_dump' ? (el.checked ? true : null)
+              : (el.checked === (el.dataset.lrcPreset === '1') ? null : el.checked);
+          } else if (el.dataset.lrcText) {
+            out[k] = el.value.trim() === '' ? null : el.value.trim();
+          } else if (el.type === 'number') {
+            if (el.value === '') { out[k] = null; return; }
+            const lo = el.min === '' ? -Infinity : Number(el.min);
+            const hi = el.max === '' ? Infinity : Number(el.max);
+            out[k] = Math.min(hi, Math.max(lo, Number(el.value)));
+          } else {
+            out[k] = el.value === 'preset' || el.value === '' ? null : el.value;
+          }
+        });
+        LRC_KEYS.forEach((k) => { if (!(k in out)) out[k] = null; });
+        return out;
+      }
+      if (lrcDraftOverride) return { ...NO_LRC_OVERRIDES, ...lrcDraftOverride };
+      LRC_KEYS.forEach((k) => {
+        const v = c ? c[k] : null;
+        out[k] = v == null || v === 'preset' || v === '' || (k === 'lrc_dump' && !v) ? null : v;
+      });
+      return out;
+    };
+    const lrcOverrideCount = (draft) => Object.values(draft || lrcDraft())
+      .filter((v) => v !== null && v !== undefined).length;
     // Preset is chosen by clicking its card — no separate Default mode select. Held in closure state,
     // persisted as default_mode on Save.
     let activeMode = null;
@@ -1523,11 +1604,18 @@ PAGES.compression = {
     const storeCustomPresets = (list) => {
       try { localStorage.setItem(CUSTOM_KEY, JSON.stringify(list)); return true; } catch (_) { return false; }
     };
+    const numOrNull = (v) => { const n = Number(v); return v === '' || v == null || !Number.isFinite(n) ? null : n; };
     const currentSettings = () => ({ enabled: $('c-enabled').checked, mode: activeMode, engines: [...pipelineOrder],
-      autoTokens: Number(($('cp-auto-tokens') || {}).value), autoMode: ($('cp-auto-mode') || {}).value,
-      caveman: validCaveman(), minLen: Number(($('cp-minlen') || {}).value),
-      rtkLines: Number(($('cp-rtk-lines') || {}).value), preserve: ($('cp-preserve') || {}).checked,
-      lrcProfile: ($('cp-lrc-profile') || {}).value });
+      autoTokens: numOrNull(($('cp-auto-tokens') || {}).value), autoMode: ($('cp-auto-mode') || {}).value,
+      caveman: validCaveman(), minLen: numOrNull(($('cp-minlen') || {}).value),
+      // Absent input (engine off) reads the draft/saved value, never
+      // Number(undefined)=NaN, which could never match a preset.
+      rtkLines: $('cp-rtk-lines') ? numOrNull($('cp-rtk-lines').value)
+        : (scalarDraft.rtkLines ?? (c ? c.rtk_max_lines : null) ?? 120),
+      preserve: ($('cp-preserve') || {}).checked,
+      lrcProfile: ($('cp-lrc-profile') || {}).value || scalarDraft.lrcProfile
+        || (c && c.lrc_profile) || 'balanced',
+      lrcOverrides: lrcDraft() });
     const applySettings = (set) => {
       if (set.enabled !== undefined) $('c-enabled').checked = !!set.enabled;
       if (set.mode) activeMode = validMode(set.mode, activeMode);
@@ -1536,11 +1624,21 @@ PAGES.compression = {
       engineSet = new Set(pipelineOrder);
       expandedEngines = new Set(engineSet);
       const put = (id, v) => { const el = $(id); if (el && v !== undefined && v !== null) el.value = v; };
-      put('cp-auto-tokens', set.autoTokens); put('cp-auto-mode', validAutoMode(set.autoMode));
+      put('cp-auto-tokens', set.autoTokens);
+      if (set.autoMode !== undefined) put('cp-auto-mode', validAutoMode(set.autoMode));
       put('cp-minlen', set.minLen);
       put('cp-rtk-lines', set.rtkLines);
       put('cp-lrc-profile', set.lrcProfile || LEGACY_PROFILE[set.mode]);
+      if (set.rtkLines !== undefined && set.rtkLines !== null) scalarDraft.rtkLines = set.rtkLines;
+      const prof = set.lrcProfile || LEGACY_PROFILE[set.mode];
+      if (prof) scalarDraft.lrcProfile = prof;
       if (set.preserve !== undefined && $('cp-preserve')) $('cp-preserve').checked = !!set.preserve;
+      // Older custom presets never captured LRC tuning; applying
+      // one must not keep a previous preset's explicit draft.
+      lrcDraftOverride = set.lrcOverrides ? { ...set.lrcOverrides } : null;
+      // A preset/custom click owns the auto-trigger too: Save must
+      // rewrite (or clear) the saved auto pipeline to match.
+      autoDirty = true;
     };
     const allPresets = () => [...PRESETS,
       ...customPresets().map((x) => ['custom:' + x.name, x.name,
@@ -1554,10 +1652,28 @@ PAGES.compression = {
         autoMode: 'auto-trigger mode', caveman: 'caveman intensity', minLen: 'min message length',
         rtkLines: 'RTK max lines',
         preserve: 'preserve system prompt', lrcProfile: 'LRC profile', engines: 'engines' };
-      return Object.keys(set).filter((k) => k === 'engines'
-        ? [...(cur.engines || [])].sort().join(',') !== [...(set.engines || [])].sort().join(',')
-        : String(cur[k]) !== String(set[k]))
-        .map((k) => `${labels[k] || k}: ${cur[k]} (preset ${set[k]})`);
+      const norm = (v) => v === undefined || (typeof v === 'number' && !Number.isFinite(v)) ? null : v;
+      const out = [];
+      for (const k of Object.keys(set)) {
+        if (k === 'engines') {
+          // Stage order is behaviour, so it is part of the match.
+          if ((cur.engines || []).join(',') !== (set.engines || []).join(',')) {
+            out.push(`engines: ${(cur.engines || []).join(',') || 'none'} (preset ${(set.engines || []).join(',') || 'none'})`);
+          }
+        } else if (k === 'lrcOverrides') {
+          const want = { ...NO_LRC_OVERRIDES, ...(set.lrcOverrides || {}) };
+          const differing = LRC_KEYS.filter((key) => norm(cur.lrcOverrides[key]) !== norm(want[key]));
+          if (differing.length) {
+            const n = lrcOverrideCount(cur.lrcOverrides);
+            out.push(n && !lrcOverrideCount(want)
+              ? `LRC overrides: ${n} custom (${differing.join(', ')})`
+              : `LRC overrides differ (${differing.join(', ')})`);
+          }
+        } else if (String(norm(cur[k])) !== String(norm(set[k]))) {
+          out.push(`${labels[k] || k}: ${cur[k]} (preset ${set[k]})`);
+        }
+      }
+      return out;
     };
     const refreshPresetState = () => {
       const box = $('c-presets'); const out = $('c-preset-state');
@@ -1574,21 +1690,54 @@ PAGES.compression = {
         if (wrap) wrap.classList.toggle('is-on', !!on);
       });
       if (best && best.d.length === 0) basePreset = best.p[1];
+      // Preset + tool-output trim is a real, nameable state, not a
+      // generic "Custom": everything else matches the preset and
+      // RTK is stacked on top. The pair was never measured together.
+      let plusRtk = null;
+      if (best && best.d.length) {
+        const cur = currentSettings();
+        for (const preset of PRESETS) {
+          if (!preset[3].engines.length) continue;
+          const trial = { ...preset[3], engines: cur.engines, rtkLines: cur.rtkLines };
+          if (cur.engines.includes('rtk')
+              && cur.engines.filter((m) => m !== 'rtk').join(',') === preset[3].engines.join(',')
+              && presetDiff(trial).length === 0) { plusRtk = preset; break; }
+        }
+      }
       out.textContent = !best ? '' : best.d.length === 0
         ? `Matches the ${best.p[1]} preset.`
-        : `Custom — differs in ${best.d.join('; ')}.`;
+        : plusRtk
+          ? `${plusRtk[1]} + tool-output trim (RTK keeps at most ${currentSettings().rtkLines} lines per tool result). This stacked pair has not been measured together.`
+          : `Custom \u2014 differs in ${best.d.join('; ')}.`;
+      const profile = ($('cp-lrc-profile') || {}).value || scalarDraft.lrcProfile || (c && c.lrc_profile) || 'balanced';
+      const autoTokens = Number(($('cp-auto-tokens') || {}).value) || 0;
+      const autoMode = validAutoMode(($('cp-auto-mode') || {}).value);
+      const autoNote = $('cp-auto-note');
+      if (autoNote) {
+        autoNote.textContent = autoTokens <= 0
+          ? 'Never fires while the token limit above is 0.'
+          : autoMode === 'off'
+            ? `Never fires: the limit is ${autoTokens.toLocaleString()} tokens but the engine is Off. Pick an engine or set the limit to 0.`
+            : pipelineOrder.includes(autoMode)
+              ? `Already in your stack, so prompts over ${autoTokens.toLocaleString()} tokens get the same compression, not stronger.`
+              : `Prompts over ${autoTokens.toLocaleString()} tokens switch to ${autoMode === 'lrc' ? 'LRC (' + profile + ')' : autoMode} instead of the stack above.`;
+      }
       const stackNote = $('cp-preview-stack-note');
       if (stackNote) {
-        const profile = ($('cp-lrc-profile') || {}).value || (c && c.lrc_profile) || 'balanced';
         const stages = (pipelineOrder || []).map((m) => m === 'lrc' ? 'lrc:' + profile : m);
-        stackNote.textContent = 'Preview only — nothing is saved or sent. Current stack: '
-          + (stages.length ? stages.join(' → ') : 'no stages on')
+        const extras = [];
+        if (pipelineOrder.includes('rtk')) extras.push(`RTK keeps at most ${currentSettings().rtkLines} lines per tool result`);
+        if (autoTokens > 0 && autoMode !== 'off') extras.push(`prompts over ${autoTokens.toLocaleString()} tokens use ${autoMode} instead`);
+        stackNote.textContent = 'Preview only \u2014 nothing is saved or sent. Current stack: '
+          + (stages.length ? stages.join(' \u2192 ') : 'no stages on')
+          + (extras.length ? ' (' + extras.join('; ') + ')' : '')
           + (($('c-enabled') || {}).checked ? '' : ' (compression is off)') + '.';
       }
+      summary();
     };
     const render = () => {
       const active = c.enabled;
-      $('c-enabled').checked = active;
+      if (!formInit) $('c-enabled').checked = active;
       summary();
       if (activeMode === null) activeMode = validMode(c.default_mode, 'lrc');
       if (engineSet === null) {
@@ -1619,6 +1768,7 @@ PAGES.compression = {
         const preset = allPresets().find(([id]) => id === b.dataset.preset);
         if (!preset) return;
         basePreset = preset[1];
+        lrcKeep = {};
         applySettings(preset[3]);
         if (typeof renderEngines === 'function') { renderEngines(); applySettings(preset[3]); renderEngines(); }
         notify(`${preset[1]} preset applied to the form — Save to persist`);
@@ -1634,12 +1784,26 @@ PAGES.compression = {
       const customSave = $('cp-custom-save');
       if (customSave && !customSave.dataset.wired) {
         customSave.dataset.wired = '1';
+        $('cp-custom-name').addEventListener('input', () => {
+          delete customSave.dataset.arm;
+          customSave.textContent = 'Save preset';
+        });
         customSave.addEventListener('click', () => {
           const name = ($('cp-custom-name').value || '').trim();
           if (!name) { notify('Name your preset first', false); $('cp-custom-name').focus(); return; }
           if (PRESETS.some((p) => p[1].toLowerCase() === name.toLowerCase())) {
             notify(`“${name}” is a built-in preset name — pick another`, false); return;
           }
+          const existing = customPresets().some((x) => x.name.toLowerCase() === name.toLowerCase());
+          const saveBtn = $('cp-custom-save');
+          if (existing && saveBtn.dataset.arm !== name.toLowerCase()) {
+            saveBtn.dataset.arm = name.toLowerCase();
+            saveBtn.textContent = 'Replace preset';
+            notify(`A custom preset named \u201c${name}\u201d already exists \u2014 click Replace preset to overwrite it`, false);
+            return;
+          }
+          delete saveBtn.dataset.arm;
+          saveBtn.textContent = 'Save preset';
           const list = customPresets().filter((x) => x.name.toLowerCase() !== name.toLowerCase());
           list.push({ name, settings: currentSettings() });
           if (!storeCustomPresets(list)) { notify('Could not store preset in this browser', false); return; }
@@ -1667,6 +1831,7 @@ PAGES.compression = {
       let lrcKeep = {};
       let dropPresetBools = false;
       const snapshotLrc = () => {
+        if (lrcDraftOverride) return;
         const host = $('c-lrc-values'); if (!host) return;
         host.querySelectorAll('[data-lrc],[data-lrc-bool],[data-lrc-text]').forEach((el) => {
           const k = el.dataset.lrc || el.dataset.lrcBool || el.dataset.lrcText;
@@ -1708,8 +1873,8 @@ PAGES.compression = {
         };
         $('c-engines').innerHTML = ENGINES.map(engineRow).join('');
         // restore config values after re-render
-        const vals = { 'cp-rtk-lines': c.rtk_max_lines ?? 120,
-          'cp-lrc-profile': c.lrc_profile || 'balanced' };
+        const vals = { 'cp-rtk-lines': scalarDraft.rtkLines ?? c.rtk_max_lines ?? 120,
+          'cp-lrc-profile': scalarDraft.lrcProfile || c.lrc_profile || 'balanced' };
         // keep unsaved edits: only fill when empty-ish first render handled by tune init below
         for (const [id, v] of Object.entries(vals)) { const el = $(id); if (!el) continue;
           const want = keep[id] !== undefined ? keep[id] : v;
@@ -1751,12 +1916,17 @@ PAGES.compression = {
         renderLrcFields();
       };
       renderEngines(); renderLrcFields();
-      // Advanced fields (all backend-honoured)
-      $('cp-auto-tokens').value = c.auto_trigger_tokens ?? (c.defaults || {}).auto_trigger_tokens ?? 0;
-      $('cp-auto-mode').value = validAutoMode(c.auto_trigger_mode);
-      $('cp-minlen').value = c.min_message_length ?? (c.effective || {}).min_message_length ?? (c.defaults || {}).min_message_length ?? 50;
-      if ($('cp-rtk-lines')) $('cp-rtk-lines').value = c.rtk_max_lines ?? (c.effective || {}).rtk_max_lines ?? (c.defaults || {}).rtk_max_lines ?? 120;
-      $('cp-preserve').checked = c.preserve_system_prompt !== false;
+      // Advanced fields (all backend-honoured). Only the first
+      // render (or the render right after Save) fills them from the
+      // saved config; later re-renders keep the user's draft.
+      if (!formInit) {
+        $('cp-auto-tokens').value = c.auto_trigger_tokens ?? (c.defaults || {}).auto_trigger_tokens ?? 0;
+        $('cp-auto-mode').value = validAutoMode(c.auto_trigger_mode);
+        $('cp-minlen').value = c.min_message_length ?? (c.effective || {}).min_message_length ?? (c.defaults || {}).min_message_length ?? 50;
+        if ($('cp-rtk-lines')) $('cp-rtk-lines').value = scalarDraft.rtkLines ?? c.rtk_max_lines ?? (c.effective || {}).rtk_max_lines ?? (c.defaults || {}).rtk_max_lines ?? 120;
+        $('cp-preserve').checked = c.preserve_system_prompt !== false;
+      }
+      formInit = true;
       ['cp-auto-tokens','cp-auto-mode'].forEach((id) => { const el = $(id);
         if (el && !el.dataset.autodirty) { el.dataset.autodirty = '1';
           el.addEventListener('input', () => { autoDirty = true; });
@@ -1791,33 +1961,37 @@ PAGES.compression = {
         // are stacked, else the single default mode, auto-trigger included.
         // A current-stack preview must run this, not one isolated engine.
         const previewConfig = () => {
-          const profile = ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced';
+          const profile = ($('cp-lrc-profile') || {}).value || scalarDraft.lrcProfile || c.lrc_profile || 'balanced';
           const spec = (m) => m === 'lrc' ? 'lrc:' + profile : m;
+          const autoTokens = Number(($('cp-auto-tokens') || {}).value) || 0;
+          const autoMode = validAutoMode(($('cp-auto-mode') || {}).value);
           const config = {
             enabled: $('c-enabled').checked,
             default_mode: activeMode || c.default_mode || 'off',
             pipeline: pipelineOrder.map(spec),
-            auto_trigger_tokens: Number(($('cp-auto-tokens') || {}).value) || 0,
-            auto_trigger_mode: validAutoMode(($('cp-auto-mode') || {}).value),
+            auto_trigger_tokens: autoTokens,
+            auto_trigger_mode: autoMode,
             lrc_profile: profile,
             caveman_intensity: validCaveman(),
-            rtk_max_lines: Number(($('cp-rtk-lines') || {}).value) || c.rtk_max_lines || 120,
+            rtk_max_lines: Number(($('cp-rtk-lines') || {}).value) || scalarDraft.rtkLines || c.rtk_max_lines || 120,
             min_message_length: Number($('cp-minlen').value) || 0,
             preserve_system_prompt: $('cp-preserve').checked,
           };
-          // "preset" / emptied numbers / a checkbox left at its preset
-          // value send null: clear the stored override instead of
-          // silently keeping (or pinning) it. Numbers clamp to the
-          // field's own min/max so a typed 9999 cannot persist as-is.
-          document.querySelectorAll('[data-lrc]').forEach((el) => { if (el.dataset.lrc === 'lrc_profile') return;
-            if (el.type === 'number' && el.value !== '') {
-              const lo = el.min === '' ? -Infinity : Number(el.min);
-              const hi = el.max === '' ? Infinity : Number(el.max);
-              config[el.dataset.lrc] = Math.min(hi, Math.max(lo, Number(el.value)));
-            } else {
-              config[el.dataset.lrc] = (el.value === 'preset' || el.value === '') ? null : el.value;
-            } });
-          document.querySelectorAll('[data-lrc-bool]').forEach((el) => { if (el.dataset.lrcBool !== 'lrc_dump') config[el.dataset.lrcBool] = el.checked === (el.dataset.lrcPreset === '1') ? null : el.checked; });
+          // Same auto pipeline Save would write, when the draft
+          // touched it (preset click included): without this a saved
+          // auto pipeline stayed in the preview base even after
+          // drafting auto off. Untouched, the saved pipeline stands.
+          if (autoDirty) {
+            config.auto_trigger_pipeline = autoTokens > 0 && autoMode !== 'off'
+              ? [spec(autoMode)] : [];
+          }
+          // The exact LRC draft Save sends: null clears an override
+          // back to the profile preset, including when the LRC
+          // fields are not rendered (engine off after a preset).
+          const draft = lrcDraft();
+          LRC_KEYS.forEach((k) => {
+            if (k !== 'lrc_dump' && k !== 'lrc_dump_dir') config[k] = draft[k];
+          });
           return config;
         };
         const renderPreview = (r, mode, banner) => {
@@ -1831,11 +2005,11 @@ PAGES.compression = {
           const pct = bt ? Math.round((saved / bt) * 1000) / 10 : 0;
           out.textContent = `${ENGINE_LABEL[mode] || mode}: ~${bt.toLocaleString()} → ~${at.toLocaleString()} tokens (${saved >= 0 ? saved.toLocaleString() + ' saved, ' + pct + '% smaller' : Math.abs(saved).toLocaleString() + ' added, ' + Math.abs(pct) + '% larger'}) · dry-run, nothing saved`;
           const stages = arr(r.stages);
-          const notes = [...arr(r.notes), ...arr(r.warnings)].filter(Boolean);
+          const notes = arr(r.warnings).filter(Boolean);
           host.innerHTML = `
             ${banner || ''}
-            ${r.configured_enabled === false ? '<div class="ui-error" role="note"><b>Compression is currently off.</b> Live traffic is not compressed until you enable and Save.</div>' : ''}
-            ${(r.changed === false || (r.changed == null && before === after)) ? '<div class="muted small" role="note">No change on this sample — the stack left it exactly as-is.</div>' : ''}
+            ${r.sample_source === 'backend-fixture' ? '<div class="ui-error" role="note"><b>Gateway sample used.</b> The sample box was empty, so these numbers are for the gateway\u2019s built-in text, not yours.</div>' : ''}
+            ${before === after ? '<div class="muted small" role="note">No change on this sample \u2014 the stack left it exactly as-is.</div>' : ''}
             ${stages.length ? `<table class="ui-tbl"><caption class="muted small" style="text-align:left">Per-stage breakdown${r.source ? ' · source: ' + esc(r.source) : ''}</caption>
               <thead><tr><th>Stage</th><th class="num">Before</th><th class="num">After</th><th class="num">Saved</th><th>Notes</th></tr></thead>
               <tbody>${stages.map((st) => { const sb = Number(st.before_tokens) || 0; const sa = Number(st.after_tokens) || 0;
@@ -1873,6 +2047,12 @@ PAGES.compression = {
         $('cp-preview-run').addEventListener('click', async () => {
           const out = $('cp-preview-out'); const host = $('cp-preview-result');
           const mode = engSel.value || 'current';
+          if (!pv.value.trim()) {
+            out.textContent = '';
+            host.innerHTML = '<div class="ui-error" role="alert"><b>Sample is empty.</b> Paste a conversation to preview, or use Load and run gateway sample.</div>';
+            pv.focus();
+            return;
+          }
           if (new Blob([pv.value]).size > 512 * 1024) {
             out.textContent = '';
             host.innerHTML = '<div class="ui-error" role="alert"><b>Sample too large.</b> Preview accepts at most 512 KiB of sample text.</div>';
@@ -1942,7 +2122,14 @@ PAGES.compression = {
           || (profile === c.lrc_profile ? c.defaults : null) || {};
         const presetVal = (k, fb) => backendPreset[k] !== undefined && backendPreset[k] !== null
           ? backendPreset[k] : fb;
-        const val = (k, fb) => keep[k] !== undefined ? keep[k] : (c[k] ?? fb);
+        const val = (k, fb) => {
+          if (keep[k] !== undefined) return keep[k];
+          if (lrcDraftOverride && k in lrcDraftOverride) {
+            const v = lrcDraftOverride[k];
+            return v === null || v === undefined ? fb : v;
+          }
+          return c[k] ?? fb;
+        };
         const sel = (k, label, opts, brief) => {
           const rawV = val(k, 'preset'); const v = opts.includes(rawV) ? rawV : 'preset';
           const resolved = presetVal(k, (LRC_PRESET[profile] || LRC_PRESET.balanced)[k]);
@@ -1989,7 +2176,7 @@ PAGES.compression = {
           sel('lrc_filter', 'Old tool output', ['preset', 'off', 'light', 'full'],
             'Trimming can remove a detail the model later needs.'),
           numF('lrc_recent_turns', 'Keep last turns untouched', 0, 50,
-            'Higher is safer, saves less. Empty uses the ' + profile + ' default (' + numDefault('lrc_recent_turns') + '); range 0–50.',
+            'Counted in assistant turns: everything from that many assistant messages back stays word for word. 0 removes the protection entirely \u2014 even the newest turn can be shrunk. Higher is safer, saves less. Empty uses the ' + profile + ' default (' + numDefault('lrc_recent_turns') + '); range 0\u201350.',
             numDefault('lrc_recent_turns')),
           numF('lrc_args_min_tokens', 'Only shrink tool calls over (tokens)', 0, 4096,
             'Empty uses the ' + profile + ' default (' + numDefault('lrc_args_min_tokens') + ').',
@@ -2047,6 +2234,10 @@ PAGES.compression = {
         return;
       }
       c = data;
+      lrcDraftOverride = null;
+      scalarDraft = {};
+      autoDirty = false;
+      formInit = false;
       state.innerHTML = '';
       content.hidden = false;
       render();
@@ -2084,14 +2275,14 @@ PAGES.compression = {
       const body = {
         enabled: $('c-enabled').checked,
         default_mode: activeMode || c.default_mode,
-        lrc_profile: ($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced',
+        lrc_profile: ($('cp-lrc-profile') || {}).value || scalarDraft.lrcProfile || c.lrc_profile || 'balanced',
         // Clearing auto-trigger means never (its documented 0);
         // clearing min-length/RTK leaves the saved value alone.
         auto_trigger_tokens: num('cp-auto-tokens') ?? 0,
         auto_trigger_mode: validAutoMode($('cp-auto-mode').value),
         caveman_intensity: validCaveman(),
         min_message_length: num('cp-minlen'),
-        rtk_max_lines: num('cp-rtk-lines') ?? c.rtk_max_lines,
+        rtk_max_lines: num('cp-rtk-lines') ?? scalarDraft.rtkLines ?? c.rtk_max_lines,
         preserve_system_prompt: $('cp-preserve').checked,
         pipeline: pipelineOrder.length > 1
           ? pipelineOrder.map((m) => m === 'lrc'
@@ -2103,31 +2294,17 @@ PAGES.compression = {
               ? 'lrc:' + (($('cp-lrc-profile') || {}).value || c.lrc_profile || 'balanced')
               : validAutoMode($('cp-auto-mode').value)] : [] } : {}),
       };
-      document.querySelectorAll('[data-lrc]').forEach((el) => {
-        const k = el.dataset.lrc;
-        if (k === 'lrc_profile') return;
-        // Explicit null clears the override back to the profile
-        // preset; omitting the key would keep the stored value, so
-        // "preset" and emptied numbers must send null, not nothing.
-        if (/^lrc_(schema|reasoning|filter)$/.test(k)) { body[k] = el.value === 'preset' ? null : el.value; return; }
-        if (el.type === 'number') {
-          if (el.value === '') { body[k] = null; return; }
-          const lo = el.min === '' ? -Infinity : Number(el.min);
-          const hi = el.max === '' ? Infinity : Number(el.max);
-          const clamped = Math.min(hi, Math.max(lo, Number(el.value)));
-          if (clamped !== Number(el.value)) notify(k + ' clamped to ' + clamped + ' (allowed ' + lo + '–' + hi + ')', false);
-          body[k] = clamped; return;
-        }
-        if (el.value) body[k] = el.value;
+      // The whole LRC draft, even when the fields are not rendered
+      // (Off preset): explicit null clears a stored override back
+      // to the profile preset; omitting the key would keep it.
+      // lrc_dump is a plain toggle, so cleared means false, and an
+      // empty dump folder clears to the gateway default.
+      const draft = lrcDraft();
+      LRC_KEYS.forEach((k) => {
+        body[k] = k === 'lrc_dump' ? draft[k] === true
+          : k === 'lrc_dump_dir' ? (draft[k] || '')
+          : draft[k];
       });
-      document.querySelectorAll('[data-lrc-bool]').forEach((el) => {
-        // A checkbox sitting at its preset value is not an override:
-        // send null so a later profile change moves it. lrc_dump is a
-        // plain toggle with no preset, so it always sends its state.
-        body[el.dataset.lrcBool] = el.dataset.lrcBool !== 'lrc_dump'
-          && el.checked === (el.dataset.lrcPreset === '1') ? null : el.checked;
-      });
-      document.querySelectorAll('[data-lrc-text]').forEach((el) => { body[el.dataset.lrcText] = el.value.trim(); });
       try {
         await api('/v1/compression', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
         c.enabled = body.enabled;
@@ -2148,6 +2325,9 @@ PAGES.compression = {
         c.pipeline = body.pipeline;
         if (body.auto_trigger_pipeline) c.auto_trigger_pipeline = body.auto_trigger_pipeline;
         autoDirty = false;
+        lrcDraftOverride = null;
+        scalarDraft = {};
+        formInit = false;
         summary(); render();
         $('c-msg').innerHTML = `<span class="s-ok">${esc(cw('saved', 'saved'))}</span> <span class="muted small">${esc(cw('persistedTo', 'persisted to'))} <code>${esc((c.persisted_path || 'omniroute.toml'))}</code></span>`;
         if (prim) prim.announce(cw('saved', 'saved'));
@@ -2267,7 +2447,6 @@ PAGES.storage = {
           <label class="st-export-doc"><input type="radio" name="st2-sqlite-mode" value="merge" checked><span><b>Merge</b><small>Imported items are added or updated. Anything not in the file stays.</small></span></label>
           <label class="st-export-doc"><input type="radio" name="st2-sqlite-mode" value="replace"><span><b>Replace</b><small>Imported items replace the current ones. Extras are removed.</small></span></label>
         </fieldset>
-        <div id="st2-sqlite-result" aria-live="polite"></div>
         <label class="st-check st-include-secrets" id="st2-sqlite-without-wrap" for="st2-sqlite-without" hidden>
           <input type="checkbox" id="st2-sqlite-without">
           <span><b>Import without credentials</b><small>Encrypted credentials that cannot be decrypted will be left behind. Accounts may arrive without usable keys and need keys re-entered.</small></span>
@@ -2276,10 +2455,11 @@ PAGES.storage = {
         <div class="st-actions">
           <button type="button" class="ui-btn ghost" id="st2-sqlite-preview" disabled>Preview</button>
           <button type="button" class="ui-btn danger" id="st2-sqlite-apply" disabled>Restore now</button>
+          <button type="button" class="ui-btn ghost" id="st2-sqlite-cancel">${esc(cw('cancel', 'Cancel'))}</button>
           <span class="muted small" id="st2-sqlite-hint" role="status" aria-live="polite"></span>
         </div>
-      
         </div>
+        <div id="st2-sqlite-result" aria-live="polite"></div>
         <div id="st2-restart" class="ui-error st-restart" role="alert" hidden>${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</div>
       </div>
     </section>
@@ -2406,8 +2586,11 @@ PAGES.storage = {
           o.created_at_ms ? `${sw('when', 'when')}: ${fmtWhen(o.created_at_ms)}` : '',
           o.documents != null ? `${o.documents} ${cw('items', 'items')}` : '',
         ].filter(Boolean);
-        rows = `<p class="muted small st-note">${esc(sw('dryRunNote', 'Preview only — nothing was written.'))}</p>`
-          + (facts.length ? `<p class="small">${esc(facts.join(' · '))}</p>` : '');
+        const wouldWrite = docNames(o.would_write);
+        rows = `<p class="muted small st-note">${esc(sw('dryRunNote', 'Preview only \u2014 nothing was written.'))}</p>`
+          + (facts.length ? `<p class="small">${esc(facts.join(' \u00b7 '))}</p>` : '')
+          + (wouldWrite.length ? `<div class="small"><b>Would write (${wouldWrite.length})</b><ul class="small st-doc-list">${wouldWrite.map((n) => `<li>${esc(n)}</li>`).join('')}</ul></div>` : '')
+          + (o.history_db_pending_restart ? '<p class="muted small st-note">History database would replace the current one on restart.</p>' : '');
       } else {
         const rep = obj(o.report);
         const group = (label, names) => `
@@ -2463,6 +2646,8 @@ PAGES.storage = {
           tr.querySelectorAll('button[data-act]').forEach((b) =>
             b.addEventListener('click', async () => {
               const act = b.dataset.act;
+              const allBtns = [...box.querySelectorAll('button[data-act]')];
+              allBtns.forEach((x) => { x.disabled = true; });
               try {
                 if (act === 'delete') {
                   if (!(await confirmAction(cw('delete', 'Delete'), cw('confirmDeleteSnapshot', 'Delete this snapshot? This cannot be undone.'), cw('delete', 'Delete')))) return;
@@ -2480,7 +2665,9 @@ PAGES.storage = {
                   msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" to restore a redacted file'));
                   return;
                 }
-                if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'), sw('confirmRestoreSnapshot', 'Restore this snapshot? This rewrites current state.'), sw('restore', 'Restore')))) return;
+                if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'),
+                  `Restore snapshot ${label} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholders replace live secrets' : ', secrets and history included'})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
+                  sw('restore', 'Restore')))) return;
                 b.disabled = true;
                 if (act === 'download') {
                   const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id), { headers: authHeader() });
@@ -2508,7 +2695,7 @@ PAGES.storage = {
               } catch (err) {
                 msg('err', String(err.message || err));
               } finally {
-                if (b.isConnected) b.disabled = false;
+                allBtns.forEach((x) => { if (x.isConnected) x.disabled = false; });
               }
             })
           );
@@ -2566,6 +2753,14 @@ PAGES.storage = {
         ? `${effective.length} item${effective.length === 1 ? '' : 's'} will be downloaded`
           + (excludedSecrets ? ` · ${excludedSecrets} secret-bearing left out` : '')
         : 'Choose at least one item that can be included.';
+      exportDocs.forEach((box) => {
+        const excluded = box.checked && box.dataset.secret === '1' && !includeSecrets.checked;
+        const label = box.closest('label');
+        if (label) {
+          label.style.opacity = excluded ? '0.55' : '';
+          label.title = excluded ? 'Left out while Include secrets is off' : '';
+        }
+      });
       exportButton.disabled = !effective.length;
       exportButton.classList.toggle('danger', includeSecrets.checked
         && effective.some((box) => box.dataset.secret === '1'));
@@ -2612,9 +2807,6 @@ PAGES.storage = {
         const extra = [...got].filter((name) => !wanted.has(name));
         if (extra.length) throw new Error('Export contained unselected documents: ' + extra.join(', '));
         if (missing.length) throw new Error('Export did not contain every selected document: ' + missing.join(', '));
-        backup.filtered = true;
-        backup.included_documents = [...wanted].filter((name) => got.has(name));
-        backup.include_secrets = secretDocs.length > 0;
         const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
@@ -2641,6 +2833,7 @@ PAGES.storage = {
     const clearRestore = (keepFile) => {
       pending = null;
       pendingSqliteFile = null;
+      previewedRestoreKey = null;
       const s = $('st2-summary');
       const a = $('st2-actions');
       if (s) s.innerHTML = '';
@@ -2663,8 +2856,25 @@ PAGES.storage = {
       'dashboard-auth.json', 'proxies.json'];
     const selectedRestoreDocs = () => [...document.querySelectorAll('[data-restore-doc]:checked')]
       .map((box) => box.dataset.restoreDoc);
+    // Restore now unlocks only for the exact selection that was
+    // previewed; changing a tick re-locks it.
+    let previewedRestoreKey = null;
+    const restoreKey = () => pending
+      ? pending.name + '|' + selectedRestoreDocs().slice().sort().join(',') : null;
+    const syncRestoreGate = () => {
+      const apply = $('st2-apply');
+      if (!apply) return;
+      const ready = !!pending && previewedRestoreKey !== null
+        && previewedRestoreKey === restoreKey() && selectedRestoreDocs().length > 0;
+      apply.disabled = !ready;
+      apply.title = ready ? '' : 'Preview (dry run) this exact selection first';
+    };
+    $('st2-summary').addEventListener('change', (e) => {
+      if (e.target && e.target.matches && e.target.matches('[data-restore-doc]')) syncRestoreGate();
+    });
     const showSummary = (name, text, value) => {
       pending = { name, text, value, mode: '' };
+      previewedRestoreKey = null;
       $('st2-restart').hidden = true;
       $('st2-actions').hidden = false;
       try {
@@ -2695,6 +2905,7 @@ PAGES.storage = {
       } catch {
         $('st2-summary').innerHTML = `<b>${esc(name)}</b>`;
       }
+      syncRestoreGate();
     };
 
     let restoreGen = 0; // stale inspect responses must not overwrite a newer pick
@@ -2702,6 +2913,10 @@ PAGES.storage = {
       const gen = ++restoreGen;
       const f = $('st2-file').files[0];
       if (!f) return;
+      // A key/env picked for the previous file must not ride along
+      // with a different database.
+      const keyEl = $('st2-sqlite-key'); if (keyEl) keyEl.value = '';
+      const envEl = $('st2-sqlite-env'); if (envEl) envEl.value = '';
       // Format detection mirrors the gateway: SQLite magic shows the
       // database options in this same card; anything else is a JSON backup.
       const head = new Uint8Array(await f.slice(0, 16).arrayBuffer());
@@ -2758,6 +2973,8 @@ PAGES.storage = {
         const j = await r.json().catch(() => ({}));
         showBackupResult(dry ? sw('dryRunResult', 'Restore preview') : sw('restoreResult', 'Restore report'), j, dry);
         if (dry) {
+          previewedRestoreKey = restoreKey();
+          syncRestoreGate();
           msg('ok', `${sw('dryRunOk', 'preview — nothing was written')}${obj(j).documents != null ? ` · ${obj(j).documents} ${cw('items', 'items')}` : ''}${obj(j).would_restore ? ` · ${obj(j).would_restore}` : ''}`);
           return;
         }
@@ -2778,15 +2995,25 @@ PAGES.storage = {
       if (!pending) return;
       const docs = selectedRestoreDocs();
       if (!docs.length) { msg('err', 'Tick at least one document to restore.'); return; }
+      if (previewedRestoreKey !== restoreKey()) {
+        msg('err', 'Preview (dry run) this exact selection first, then Restore now unlocks.');
+        syncRestoreGate();
+        return;
+      }
       const redactedSecrets = pending.mode === 'redacted'
         && docs.some((name) => SECRET_DOCS.includes(name));
       if (redactedSecrets && !allowRedacted) {
         msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" in Maintenance to restore secret-bearing documents from a redacted backup — or untick them'));
         return;
       }
-      const text = redactedSecrets
-        ? sw('confirmRedactedRestore', 'This backup is redacted. Restoring it will write placeholders over live credentials. Continue?')
-        : `Restore ${docs.length} ticked document${docs.length === 1 ? '' : 's'} over the live documents? Unticked documents stay untouched.`;
+      const sensitive = docs.filter((name) => ['dashboard-auth.json', 'api-keys.json', 'settings.json'].includes(name));
+      const text = (redactedSecrets
+        ? 'This backup is redacted. Restoring it will write placeholders over live credentials. '
+        : '')
+        + `Restore these ${docs.length} document${docs.length === 1 ? '' : 's'} over the live ones: ${docs.join(', ')}. Unticked documents stay untouched.`
+        + (sensitive.length
+          ? ` This replaces ${sensitive.join(', ')} \u2014 the dashboard password and API keys in the backup become the live ones, so make sure you can still log in.`
+          : '');
       if (!(await confirmAction(sw('importConfirm', 'Restore now'), text, sw('importConfirm', 'Restore now')))) return;
       doRestore(false, e.currentTarget);
     });
@@ -3090,6 +3317,15 @@ PAGES.storage = {
       sqlKey.value = '';
       sqlEnv.value = '';
       sqlInvalidate();
+    });
+    $('st2-sqlite-cancel').addEventListener('click', () => {
+      sqlKey.value = '';
+      sqlEnv.value = '';
+      sqlSelection = null;
+      sqlSelectionDirty = false;
+      clearRestore(false);
+      sqlInvalidate();
+      syncRestoreGate();
     });
 
     // ── stop ──
