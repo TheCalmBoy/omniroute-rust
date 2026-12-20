@@ -283,11 +283,11 @@
       : k.slice(0, 4) + '••••' + k.slice(-4); };
   const cModels = (c) => arr(c.models && c.models.length ? c.models : c.model_list);
   const cSynced = (c) => num(c.syncedAtMs || c.synced_at_ms);
-  function rowStatus(c, p) {
+  function rowStatus(c, p, ignoreStale) {
     if (!c.enabled) return { k:'off', label:'Disabled', tone:'' };
     // Standing upstream verdicts (cleared by a success or credential edit).
     // "Auth rejected", not "banned": 401/403 proves rejection, not a ban.
-    if (c.last_probe_ok === false) {
+    if (!ignoreStale && c.last_probe_ok === false) {
       const d = String(c.last_probe_error || '');
       if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
       if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
@@ -296,8 +296,8 @@
     if (c.credits_exhausted) return { k:'credits', label:'Credits exhausted', tone:'err' };
     if (c.auth_rejected) return { k:'auth', label:'Auth rejected', tone:'err' };
     if (num(p && p.cooldownMs) > 0) return { k:'cooldown', label:'Cooldown ' + fmtDur(p.cooldownMs), tone:'warn' };
-    if (c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
-    if (c.last_error) return { k:'err', label:'Error', tone:'err' };
+    if (!ignoreStale && c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+    if (!ignoreStale && c.last_error) return { k:'err', label:'Error', tone:'err' };
     const oa = oauthOf(c);
     if (oa && oa.hasAccessToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
     if (oa && oa.hasRefreshToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
@@ -1935,7 +1935,7 @@
                     : st.kind === 'nocap' ? 'no local cap set' : 'unknown'}</span></div>`; })}
             </div>`}
           </div>`; };
-        // Sum only at the top: one summed cell per fixed slot, same
+        // Sum only, above the accounts: one summed cell per fixed slot, same
         // order as the cards, pace collapsed to a paused count. No
         // per-account rows here — each account's quota is on its card.
         // Numeric windows sum; percent-only windows average, labelled.
@@ -2041,7 +2041,7 @@
         const syncProvider = () => doAct('sync', async () => {
           if (!firstConn) return;
           const r = await api('/v1/provider-connections/' + encodeURIComponent(firstConn.id) + '/sync-models', { method:'POST' });
-          say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); });
+          say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok)); reload(); });
         const randomProxy = (c) => doAct('proxy' + c.id, async () => {
           if (!proxySel) { say('Still reading the proxy pool — try again in a moment', false); return; }
           if (proxySel.failed) { say('Could not read the proxy pool, so no proxy was set', false); return; }
@@ -2099,24 +2099,46 @@
           say('Proxy set: ' + (px.name || px.id) + ' (' + liveText + ')'
             + (dead ? ' · ' + dead + ' known-dead skipped' : ''));
           reload(); });
-        const testBadge = (c) => { const r = testRun && testRun.byId[c.id];
-          if (!r) return null;
+        // One verdict per account: the newest result wins, whether it
+        // came from a batch test in this tab (testRun), the backend
+        // probe record (last_probe_*), or a served-request failure
+        // (last_error). Rendering them independently put "test ok" and
+        // "Test failed" chips on the same card, and a stale last_error
+        // kept the dot red after a batch success (a manual test writes
+        // no request-ring entry, so last_error survives the reload).
+        // A backend verdict only supersedes the local one when its
+        // timestamp proves it is newer.
+        const testVerdict = (c) => { const r = testRun && testRun.byId[c.id];
+          if (!r || !c.enabled) return null;
+          if (r.running) return { kind:'running', r };
+          if (r.pending) return { kind:'pending', r };
+          const probeAt = num(c.last_probe_at_ms), runAt = num(testRun.finishedAt);
+          if (probeAt && runAt && probeAt > runAt) return null;
+          const errAt = num(c.last_error_at_ms);
+          if (c.last_error && errAt && runAt && errAt > runAt) return null;
+          return { kind: r.valid ? 'ok' : 'fail', r }; };
+        const testBadge = (c) => { const v = testVerdict(c); if (!v) return null;
+          const r = v.r;
           const when = testRun.finishedAt
             ? ' · ' + new Date(testRun.finishedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) : '';
-          return r.running ? html`<${Badge} tone="warn" dot>testing…<//>`
-            : r.pending ? html`<${Badge}>queued<//>`
-            : r.valid ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}${when}<//>`
+          return v.kind === 'running' ? html`<${Badge} tone="warn" dot>testing…<//>`
+            : v.kind === 'pending' ? html`<${Badge}>queued<//>`
+            : v.kind === 'ok' ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}${when}<//>`
             : html`<${Badge} tone="err" dot title=${(r.error || 'Test failed') + (when ? ' (tested' + when + ')' : '')}
 >test failed${when}<//>`; };
-        const effStatus = (c) => { const r = testRun && testRun.byId[c.id];
-          if (r && !r.pending && !r.running && !r.valid && c.enabled) {
-            const d = String(r.error || '');
+        const effStatus = (c) => { const v = testVerdict(c);
+          if (v && v.kind === 'fail') {
+            const d = String(v.r.error || '');
             if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
             if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
             return { k:'err', label:'Test failed', tone:'err' };
           }
-          if (r && r.running && c.enabled) return { k:'cooldown', label:'Testing\u2026', tone:'warn' };
-          return rowStatus(c, p); };
+          if (v && v.kind === 'running') return { k:'cooldown', label:'Testing\u2026', tone:'warn' };
+          // A newer local success supersedes stale probe/last_error
+          // verdicts; other standing verdicts (auth, credits) apply.
+          return rowStatus(c, p, !!(v && v.kind === 'ok')); };
+        const hasVerdict = (c) => { const v = testVerdict(c);
+          return !!(v && (v.kind === 'ok' || v.kind === 'fail')); };
         const row = (c, i) => { const st = effStatus(c);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
           return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
@@ -2131,17 +2153,19 @@
                 ${keyChip(c)}
               </div>
               <div class="pv2-chips">
-                <${Badge} tone=${st.tone} dot>${st.label}<//>
-                ${testBadge(c)}
+                ${hasVerdict(c) ? testBadge(c)
+                  : html`<${Badge} tone=${st.tone} dot>${st.label}<//>${testBadge(c)}`}
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
                 ${cProxy(c) ? html`<${Badge} title="Proxy for this account (masked; full value in Edit)">proxy: ${maskProxy(cProxy(c))}<//>`
                   : proxySel && proxySel.value ? html`<${Badge} title="No proxy on this account — the provider assignment applies">proxy: provider assignment<//>`
                   : html`<${Badge} title="No proxy on this account or provider — the global chain applies if it is on">proxy: none on account<//>`}
                 ${pinBadge(c)}
-                ${c.last_error && html`<${Badge} tone="err">last error<//>`}
+                ${c.last_error && !(testVerdict(c) && testVerdict(c).kind === 'ok')
+                  && html`<${Badge} tone="err">last error<//>`}
               </div>
               ${quotaSection(c)}
-              ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 140)}</div>`}
+              ${c.last_error && !(testVerdict(c) && testVerdict(c).kind === 'ok')
+                && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 140)}</div>`}
               ${cBase(c) && html`<div class="pv2-row-sub"><span class="ui-mono">${cBase(c)}</span></div>`}
             </div>
             <div class="pv2-acts">
@@ -2178,7 +2202,7 @@
             : st.tone === 'err' ? 'err' : st.tone === 'warn' ? 'warn' : '';
           const dotCls = statusTone;
           const badges = [testBadge(c), pinBadge(c),
-            c.last_error && st.k === 'ok'
+            c.last_error && st.k === 'ok' && !hasVerdict(c)
               ? html`<${Badge} tone="err" title=${c.last_error}>last error<//>` : null];
           const sub = [maskKey(c) || (oauthOf(c) ? 'OAuth' : 'no key'),
             cProxy(c) ? 'proxy ' + maskProxy(cProxy(c))
@@ -2311,98 +2335,6 @@
                 if (!base) return '';
                 try { return ' · ' + new URL(base).hostname; } catch (e) { return ''; } })()}
               · ${g.conns.length} account${g.conns.length === 1 ? '' : 's'}${g.st.ok ? ' · ' + g.st.ok + ' connected' : ''}${g.st.err ? ' · ' + g.st.err + ' error' : ''}${g.st.off ? ' · ' + g.st.off + ' disabled' : ''}</span></div></div>
-          ${summarySection()}
-          <${Card} title=${'Accounts ' + g.conns.length} flush
-            actions=${html`<span class="pv2-bulk">
-              <button type="button" class=${'ui-btn ghost sm' + (panel === 'proxies' ? ' ui-armed' : '')}
-                aria-expanded=${panel === 'proxies' ? 'true' : 'false'}
-                onClick=${() => { const open = panel !== 'proxies'; setPanel(open ? 'proxies' : '');
-                  if (open) setTimeout(() => { const el = document.getElementById('pv2-distribute-panel');
-                    if (el) el.scrollIntoView({ block:'nearest', behavior:'smooth' }); }, 60); }}>
-                <${Icon} name="lan" />Distribute proxies</button>
-              <${Button} variant="ghost" sm icon="link_off" disabled=${bulkRunning || !selConns.some((c) => cProxy(c))}
-                title="Clears the Proxy URL typed on each selected account. Pinned pool exits stay."
-                onClick=${() => bulk('rmproxy', (c) => patchConn(c.id, { proxy_url:null }), 'Account proxy URLs removed (pins kept)')}>Remove proxies from selected (${selConns.filter((c) => cProxy(c)).length})<//>
-              <${Button} variant="ghost" sm icon="play_arrow" disabled=${b === 'testall'}
-                onClick=${() => bt('provider', g.id)}>Test all<//>
-              <${Button} variant="ghost" sm icon="swap_vert"
-                onClick=${() => setPanel(panel === 'reorder' ? '' : 'reorder')}>Reorder<//>
-              <${Button} variant="primary" sm icon="add"
-                onClick=${addAccount}>Add account<//></span>`}>
-            <div style="padding:var(--sp-3) var(--sp-4);display:grid;gap:var(--sp-3)">
-              <${Toolbar} label="Account filters" wrap>
-                <label class="pv2-check"><input type="checkbox"
-                  checked=${pageConns.length > 0 && pageConns.every((c) => sel.has(c.id))}
-                  aria-label="Select all visible accounts"
-                  onChange=${(e) => { const s2 = new Set(sel);
-                    pageConns.forEach((c) => e.currentTarget.checked ? s2.add(c.id) : s2.delete(c.id));
-                    setSel(s2); }} />
-                  ${sel.size ? sel.size + ' selected'
-                    + (selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
-                      ? ' (' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters)' : '')
-                    : conns.length + ' of ' + g.conns.length + ' accounts'}</label>
-                <div class="pv2-search"><${Search} label="Search accounts" placeholder="Search accounts…"
-                  value=${dq} onInput=${setDq} /></div>
-                <${Segmented} label="Account state" value=${dmode} onChange=${setDmode}
-                  options=${[{ value:'all', label:'All' }, { value:'ok', label:'Active' },
-                    { value:'err', label:'Error' }, { value:'off', label:'Disabled' },
-                    { value:'auth', label:'Auth rejected' },
-                    { value:'credits', label:'Credits exhausted' }]} />
-                <select class="ui-select" aria-label="Sort accounts" value=${sort}
-                  onChange=${(e) => setSort(e.currentTarget.value)} style="width:auto">
-                  <option value="priority">Priority</option><option value="name">Name</option>
-                  <option value="sync">Last sync</option></select>
-                <${Segmented} label="Account layout" value=${aview} onChange=${setAview}
-                  options=${[{ value:'cards', label:'Cards' }, { value:'list', label:'List' }]} />
-              <//>
-              ${sel.size > 0 && html`<div class="pv2-bulk" role="toolbar" aria-label="Bulk actions">
-                <span class="ui-small">${sel.size} selected${selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
-                  ? ' · ' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters' : ''}</span>
-                <${Button} variant="ghost" sm onClick=${() => bulk('btest', async (c) => {
-                  const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
-                    { method:'POST', headers:{ 'content-type':'application/json' } });
-                  if (!v || !v.ok) throw new Error((v && v.detail) || 'failed'); }, 'Tested')}>Test selected<//>
-                <${Button} variant="ghost" sm onClick=${() => bulk('ben', (c) => patchConn(c.id, { enabled:true }), 'Enabled')}>Enable<//>
-                <${Button} variant="ghost" sm onClick=${() => bulk('bdis', (c) => patchConn(c.id, { enabled:false }), 'Disabled')}>Disable<//>
-                <${Button} variant="ghost" sm disabled=${b === 'sync'} onClick=${syncProvider}>${b === 'sync' ? 'Syncing…' : 'Sync models'}<//>
-                <${Button} variant="ghost" sm disabled=${bulkRunning} onClick=${(e) => {
-                  if (!window.uiArmConfirm(e.currentTarget, 'Confirm delete ' + sel.size)) return;
-                  bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete (${sel.size})<//>
-                <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
-              </div>`}
-              ${bulkMsg && html`<p class="ui-small" role="status" style="margin:0">${bulkMsg}</p>`}
-              ${panel === 'proxies' && html`<div id="pv2-distribute-panel"><${DistributeS} g=${g} reload=${reload} /></div>`}
-              ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
-                <div>Priority order — #1 preferred between near-equal accounts. Saved immediately.</div>
-                ${orderedConns.slice(0, reorderLimit).map((c, i) => { const st = rowStatus(c, p);
-                  return html`<div key=${c.id} style="display:flex;gap:8px;align-items:center;margin-top:6px">
-                  <span class="ui-mono">#${i + 1}</span><span class="pv2-grow">${c.name || c.id}</span>
-                  ${(st.k === 'auth' || st.k === 'credits') && html`<${Badge} tone="err">${st.label}<//>`}
-                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' up'}
-                    disabled=${i === 0 || b === 'reorder'} onClick=${() => moveConn(c, -1)}><${Icon} name="arrow_upward" /></button>
-                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' down'}
-                    disabled=${i === orderedConns.length - 1 || b === 'reorder'} onClick=${() => moveConn(c, 1)}><${Icon} name="arrow_downward" /></button>
-                </div>`; })}
-                ${orderedConns.length > reorderLimit && html`<div style="margin-top:8px">
-                  <${Button} variant="ghost" sm onClick=${() => setReorderLimit(reorderLimit + 50)}>
-                    Show more (${orderedConns.length - reorderLimit} left)<//></div>`}
-              </div>`}
-            </div>
-            ${conns.length ? (aview === 'cards'
-              ? html`<div class="pv2-acct-grid">${pageConns.map(acctCard)}</div>`
-              : pageConns.map(row))
-              : html`<${Empty} icon="search_off" text="No account matches this filter." />`}
-            ${conns.length > PAGE && html`<nav class="pv2-pager" aria-label="Account pages">
-              <${Button} variant="ghost" sm disabled=${page === 0}
-                onClick=${() => setApage(page - 1)}>Previous<//>
-              <span class="ui-small ui-muted">Page ${page + 1} of ${pages} ·
-                showing ${page * PAGE + 1}–${Math.min(conns.length, page * PAGE + PAGE)} of ${conns.length}</span>
-              <${Button} variant="ghost" sm disabled=${page >= pages - 1}
-                onClick=${() => setApage(page + 1)}>Next<//>
-              ${conns.length > PAGE && html`<${Button} variant="ghost" sm
-                onClick=${() => setSel(new Set(conns.map((c) => c.id)))}>Select all ${conns.length} filtered<//>`}
-            </nav>`}
-          <//>
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
               onClick=${() => od({ kind:'provider', provider:g.id, edit:true })}>Edit provider<//>`}>
             <dl class="pv2-facts">
@@ -2525,6 +2457,98 @@
                 ${proxySel && !proxySel.value && html`<span class="ui-small ui-muted" role="status">${proxySel.note}</span>`}
               </div>
             </div><//>
+          ${summarySection()}
+          <${Card} title=${'Accounts ' + g.conns.length} flush
+            actions=${html`<span class="pv2-bulk">
+              <button type="button" class=${'ui-btn ghost sm' + (panel === 'proxies' ? ' ui-armed' : '')}
+                aria-expanded=${panel === 'proxies' ? 'true' : 'false'}
+                onClick=${() => { const open = panel !== 'proxies'; setPanel(open ? 'proxies' : '');
+                  if (open) setTimeout(() => { const el = document.getElementById('pv2-distribute-panel');
+                    if (el) el.scrollIntoView({ block:'nearest', behavior:'smooth' }); }, 60); }}>
+                <${Icon} name="lan" />Distribute proxies</button>
+              <${Button} variant="ghost" sm icon="link_off" disabled=${bulkRunning || !selConns.some((c) => cProxy(c))}
+                title="Clears the Proxy URL typed on each selected account. Pinned pool exits stay."
+                onClick=${() => bulk('rmproxy', (c) => patchConn(c.id, { proxy_url:null }), 'Account proxy URLs removed (pins kept)')}>Remove proxies from selected (${selConns.filter((c) => cProxy(c)).length})<//>
+              <${Button} variant="ghost" sm icon="play_arrow" disabled=${b === 'testall'}
+                onClick=${() => bt('provider', g.id)}>Test all<//>
+              <${Button} variant="ghost" sm icon="swap_vert"
+                onClick=${() => setPanel(panel === 'reorder' ? '' : 'reorder')}>Reorder<//>
+              <${Button} variant="primary" sm icon="add"
+                onClick=${addAccount}>Add account<//></span>`}>
+            <div style="padding:var(--sp-3) var(--sp-4);display:grid;gap:var(--sp-3)">
+              <${Toolbar} label="Account filters" wrap>
+                <label class="pv2-check"><input type="checkbox"
+                  checked=${pageConns.length > 0 && pageConns.every((c) => sel.has(c.id))}
+                  aria-label="Select all visible accounts"
+                  onChange=${(e) => { const s2 = new Set(sel);
+                    pageConns.forEach((c) => e.currentTarget.checked ? s2.add(c.id) : s2.delete(c.id));
+                    setSel(s2); }} />
+                  ${sel.size ? sel.size + ' selected'
+                    + (selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
+                      ? ' (' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters)' : '')
+                    : conns.length + ' of ' + g.conns.length + ' accounts'}</label>
+                <div class="pv2-search"><${Search} label="Search accounts" placeholder="Search accounts…"
+                  value=${dq} onInput=${setDq} /></div>
+                <${Segmented} label="Account state" value=${dmode} onChange=${setDmode}
+                  options=${[{ value:'all', label:'All' }, { value:'ok', label:'Active' },
+                    { value:'err', label:'Error' }, { value:'off', label:'Disabled' },
+                    { value:'auth', label:'Auth rejected' },
+                    { value:'credits', label:'Credits exhausted' }]} />
+                <select class="ui-select" aria-label="Sort accounts" value=${sort}
+                  onChange=${(e) => setSort(e.currentTarget.value)} style="width:auto">
+                  <option value="priority">Priority</option><option value="name">Name</option>
+                  <option value="sync">Last sync</option></select>
+                <${Segmented} label="Account layout" value=${aview} onChange=${setAview}
+                  options=${[{ value:'cards', label:'Cards' }, { value:'list', label:'List' }]} />
+              <//>
+              ${sel.size > 0 && html`<div class="pv2-bulk" role="toolbar" aria-label="Bulk actions">
+                <span class="ui-small">${sel.size} selected${selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
+                  ? ' · ' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters' : ''}</span>
+                <${Button} variant="ghost" sm onClick=${() => bulk('btest', async (c) => {
+                  const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
+                    { method:'POST', headers:{ 'content-type':'application/json' } });
+                  if (!v || !v.ok) throw new Error((v && v.detail) || 'failed'); }, 'Tested')}>Test selected<//>
+                <${Button} variant="ghost" sm onClick=${() => bulk('ben', (c) => patchConn(c.id, { enabled:true }), 'Enabled')}>Enable<//>
+                <${Button} variant="ghost" sm onClick=${() => bulk('bdis', (c) => patchConn(c.id, { enabled:false }), 'Disabled')}>Disable<//>
+                <${Button} variant="ghost" sm disabled=${b === 'sync'} onClick=${syncProvider}>${b === 'sync' ? 'Syncing…' : 'Sync models'}<//>
+                <${Button} variant="ghost" sm disabled=${bulkRunning} onClick=${(e) => {
+                  if (!window.uiArmConfirm(e.currentTarget, 'Confirm delete ' + sel.size)) return;
+                  bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete (${sel.size})<//>
+                <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
+              </div>`}
+              ${bulkMsg && html`<p class="ui-small" role="status" style="margin:0">${bulkMsg}</p>`}
+              ${panel === 'proxies' && html`<div id="pv2-distribute-panel"><${DistributeS} g=${g} reload=${reload} /></div>`}
+              ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
+                <div>Priority order — #1 preferred between near-equal accounts. Saved immediately.</div>
+                ${orderedConns.slice(0, reorderLimit).map((c, i) => { const st = rowStatus(c, p);
+                  return html`<div key=${c.id} style="display:flex;gap:8px;align-items:center;margin-top:6px">
+                  <span class="ui-mono">#${i + 1}</span><span class="pv2-grow">${c.name || c.id}</span>
+                  ${(st.k === 'auth' || st.k === 'credits') && html`<${Badge} tone="err">${st.label}<//>`}
+                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' up'}
+                    disabled=${i === 0 || b === 'reorder'} onClick=${() => moveConn(c, -1)}><${Icon} name="arrow_upward" /></button>
+                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' down'}
+                    disabled=${i === orderedConns.length - 1 || b === 'reorder'} onClick=${() => moveConn(c, 1)}><${Icon} name="arrow_downward" /></button>
+                </div>`; })}
+                ${orderedConns.length > reorderLimit && html`<div style="margin-top:8px">
+                  <${Button} variant="ghost" sm onClick=${() => setReorderLimit(reorderLimit + 50)}>
+                    Show more (${orderedConns.length - reorderLimit} left)<//></div>`}
+              </div>`}
+            </div>
+            ${conns.length ? (aview === 'cards'
+              ? html`<div class="pv2-acct-grid">${pageConns.map(acctCard)}</div>`
+              : pageConns.map(row))
+              : html`<${Empty} icon="search_off" text="No account matches this filter." />`}
+            ${conns.length > PAGE && html`<nav class="pv2-pager" aria-label="Account pages">
+              <${Button} variant="ghost" sm disabled=${page === 0}
+                onClick=${() => setApage(page - 1)}>Previous<//>
+              <span class="ui-small ui-muted">Page ${page + 1} of ${pages} ·
+                showing ${page * PAGE + 1}–${Math.min(conns.length, page * PAGE + PAGE)} of ${conns.length}</span>
+              <${Button} variant="ghost" sm disabled=${page >= pages - 1}
+                onClick=${() => setApage(page + 1)}>Next<//>
+              ${conns.length > PAGE && html`<${Button} variant="ghost" sm
+                onClick=${() => setSel(new Set(conns.map((c) => c.id)))}>Select all ${conns.length} filtered<//>`}
+            </nav>`}
+          <//>
           <${Card} title=${'Available models ' + modelNames.size}
             actions=${html`<span class="pv2-bulk">
               <${Button} variant="ghost" sm icon="visibility" disabled=${!g.conns.length || !modelNames.size}
@@ -3293,7 +3317,7 @@
           <div class="pv2-bulk">
             <${Button} variant="ghost" sm icon="sync" disabled=${busy === 'sync'} onClick=${() => act('sync', async () => {
               const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-              say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync models'}<//>
+              say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok)); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync models'}<//>
             <${Button} variant="ghost" sm icon="save" disabled=${busy === 'extras'} onClick=${saveX}>Save headers & timeout<//>
           </div>
           <${Field} label="Account probe">
@@ -3397,7 +3421,7 @@
             <div class="pv2-bulk" role="toolbar" aria-label="Model bulk actions">
               <${Button} variant="ghost" sm icon="sync" disabled=${busy === 'sync'} onClick=${() => act('sync', async () => {
                 const r = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/sync-models', { method:'POST' });
-                say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok));
+                say(r && r.ok ? (r.synced || 0) + ' models synced' : 'Sync failed: ' + ((r && r.detail) || 'the provider gave no reason'), !!(r && r.ok));
                 loadM(); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync'}<//>
               ${m.testing
                 ? html`<${Button} variant="ghost" sm icon="stop" onClick=${() => { testStop.current = true; }}>Cancel tests<//>`

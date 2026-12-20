@@ -1,6 +1,8 @@
 const PROVIDERS_JS: &str =
     include_str!("../src/server/dashboard_assets/pages/providers.js");
 const KIT_JS: &str = include_str!("../src/server/dashboard_assets/ui/kit.js");
+const APP_JS: &str = include_str!("../src/server/dashboard_assets/app.js");
+const BOOT_JS: &str = include_str!("../src/server/dashboard_assets/ui/boot.js");
 
 #[test]
 fn model_sync_shows_busy_state_and_surfaces_errors() {
@@ -14,10 +16,30 @@ fn model_sync_shows_busy_state_and_surfaces_errors() {
     assert!(PROVIDERS_JS.contains("disabled=${!g.conns.length || b === 'sync'}"));
     assert!(PROVIDERS_JS.contains("b === 'sync' ? 'Syncing…' : 'Sync'"));
     assert!(PROVIDERS_JS.contains("firstConn && c.id === firstConn.id"));
-    assert!(PROVIDERS_JS.contains("((r && r.detail) || 'Sync failed')"));
+    assert!(PROVIDERS_JS.contains("'Sync failed: ' + ((r && r.detail)"));
     assert!(!PROVIDERS_JS.contains("say('Sync requested')"));
     // First-account and drawer sync buttons share the busy state.
     assert!(PROVIDERS_JS.contains("disabled=${b === 'sync'}"));
     assert!(PROVIDERS_JS.contains("disabled=${busy === 'sync'}"));
     assert!(KIT_JS.contains("disabled=${!!disabled}"));
+}
+
+#[test]
+fn error_toasts_unwrap_raw_upstream_json() {
+    // A failed sync/test detail can be the provider's raw JSON envelope
+    // ({"errors":[{"code":7001,"message":"..."}]}); the toast must show
+    // the human message, never the envelope. Both toast paths and the
+    // apiDetailed error extractor route through plainErrorText.
+    assert!(APP_JS.contains("const plainErrorText = (v, depth = 0) => {"));
+    assert!(APP_JS.contains("arr(o.errors)[0]"));
+    assert!(APP_JS.contains("plainErrorText(raw) || 'Something went wrong.'"));
+    assert!(APP_JS.contains("const clean = plainErrorText(detail);"));
+    assert!(BOOT_JS.contains("plainErrorText(raw)"));
+    assert!(!PROVIDERS_JS.contains(": ((r && r.detail) || 'Sync failed')"));
+    // A prefixed no-message envelope ("Sync failed: {\"success\":false}")
+    // must not fall through to plain text and render verbatim; the
+    // composed prefix + generic line is scrubbed and capped as a whole.
+    assert!(APP_JS.contains("the provider returned an error with no explanation."));
+    assert!(APP_JS.contains("return finish(prefix"));
+    assert!(!APP_JS.contains("if (start === 0)"));
 }
