@@ -1,0 +1,24 @@
+{
+  "/v1/api-keys": {
+    "api_keys": [
+      {"id":"key_capped","name":"ci-pipeline","key":"sk-…capped","role":"default","type":"standard","modelAccessMode":"all","allowedModels":[],"allowedCombos":[],"enabled":true,"status":"enabled","created_at_ms":1765000000000,"last_used_at_ms":1766000000000,"total_requests":412,"expiresAtMs":null,"noLog":false,"usageLimitEnabled":true,"dailyUsageLimitUsd":0.5,"weeklyUsageLimitUsd":5,"dailySpentUsd":0.5,"weeklySpentUsd":1.2,"cost_usd":3.4,"unpricedRequests":3},
+      {"id":"key_nolog","name":"quiet-client","key":"sk-…quiet","role":"default","type":"restricted","modelAccessMode":"restricted","allowedModels":["demo/model-a"],"allowedCombos":[],"enabled":true,"status":"enabled","created_at_ms":1765000000000,"last_used_at_ms":null,"total_requests":9,"expiresAtMs":1893456000000,"noLog":true,"usageLimitEnabled":true,"dailyUsageLimitUsd":2,"weeklyUsageLimitUsd":null,"dailySpentUsd":0.42,"weeklySpentUsd":0.42,"cost_usd":0.42,"unpricedRequests":0},
+      {"id":"key_active","name":"daily-driver","key":"sk-…active","role":"admin","type":"admin","modelAccessMode":"all","allowedModels":[],"allowedCombos":[],"enabled":true,"status":"enabled","created_at_ms":1765000000000,"last_used_at_ms":1766000000000,"total_requests":1204,"expiresAtMs":null,"noLog":false,"usageLimitEnabled":false,"dailyUsageLimitUsd":null,"weeklyUsageLimitUsd":null,"dailySpentUsd":0,"weeklySpentUsd":0,"cost_usd":12.75,"unpricedRequests":0},
+      {"id":"key_disabled","name":"old-restricted","key":"sk-…old","role":"default","type":"restricted","modelAccessMode":"restricted","allowedModels":[],"allowedCombos":[],"enabled":false,"status":"revoked","created_at_ms":1764000000000,"last_used_at_ms":null,"total_requests":0,"expiresAtMs":null,"noLog":false,"dailyUsageLimitUsd":null,"weeklyUsageLimitUsd":null,"dailySpentUsd":0,"weeklySpentUsd":0,"cost_usd":0,"unpricedRequests":0},
+      {"id":"key_expired","name":"expired-one","key":"sk-…expired","role":"default","type":"standard","modelAccessMode":"all","allowedModels":[],"allowedCombos":[],"enabled":true,"status":"expired","created_at_ms":1764000000000,"last_used_at_ms":null,"total_requests":2,"expiresAtMs":1764500000000,"noLog":false,"dailyUsageLimitUsd":null,"weeklyUsageLimitUsd":null,"dailySpentUsd":0,"weeklySpentUsd":0,"cost_usd":0,"unpricedRequests":0}
+    ]
+  },
+  "/v1/model-catalog/choices": {"providers":[{"provider":"demo","connected":true,"models":["model-a","model-b"]}],"combos":[{"name":"demo-combo"}]},
+  "/v1/endpoints": {
+    "active": {"public": "http://127.0.0.1:20129/v1", "local": "http://127.0.0.1:20129/v1"},
+    "localServer": {"id": "preview-server", "running": true},
+    "customSystemPrompt": "Be concise.",
+    "tunnels": [],
+    "endpoints": [
+      {"id":"chat","path":"/v1/chat/completions","models":12},
+      {"id":"models-list","path":"/v1/models","models":12},
+      {"id":"search","path":"/v1/search","models":0},
+      {"id":"future-thing","path":"/v1/future-thing","models":1}
+    ]
+  }
+}

@@ -1,6 +1,20 @@
 /* omniroute-rust dashboard — sidebar mirroring the original
  * src/shared/constants/sidebarVisibility/sections.ts (v3.8.x). */
 const $ = (id) => document.getElementById(id);
+// Storage can throw on access (blocked cookies, private mode, quota).
+// Every boot-path read/write goes through these so a storage failure
+// degrades to "no saved preference", never a blank page.
+const storeGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const storeSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+const storeRemove = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
+// Boot fetches (locale packs, auth check) must not hang the first paint:
+// abort after `ms` and let the caller's fallback run.
+const fetchTimed = (url, opts = {}, ms = 4000) => {
+  if (typeof AbortController === 'undefined' || opts.signal) return fetch(url, opts);
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  return fetch(url, { ...opts, signal: ctl.signal }).finally(() => clearTimeout(timer));
+};
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 // Payload guards: API responses are not trusted to match the documented
 // shape (the preview harness answers {} for unknown endpoints, and a
@@ -44,7 +58,7 @@ async function apiDetailed(path, opts = {}) {
   // refresh after it repaints pre-write state (the proxies master switch
   // appeared to snap back off because its PUT went through here).
   if (opts.method && opts.method !== 'GET' && window.__apiCache) window.__apiCache.clear();
-  const token = localStorage.getItem('omniroute_session');
+  const token = storeGet('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
   if (token && !headers.authorization) headers.authorization = 'Bearer ' + token;
   const r = await fetch(path, { ...opts, headers });
@@ -66,7 +80,7 @@ let BASE_PACK = null;
 async function loadPack(code) {
   PACK = null;
   try {
-    const r = await fetch('/dashboard/locales/' + code + '.json');
+    const r = await fetchTimed('/dashboard/locales/' + code + '.json');
     if (r.ok) PACK = await r.json();
   } catch {}
 }
@@ -146,7 +160,7 @@ async function api(path, opts = {}) {
 }
 
 async function apiUncached(path, opts = {}) {
-  const token = localStorage.getItem('omniroute_session');
+  const token = storeGet('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
   if (token) headers.authorization = 'Bearer ' + token;
   // A hung endpoint must surface as an error, not an eternal spinner:
@@ -171,10 +185,10 @@ async function apiUncached(path, opts = {}) {
   };
   const r = await doFetch(path, { ...rest, headers, signal });
   if (r.status === 401) {
-    const tok = localStorage.getItem('omniroute_session') || '';
-    const me = await fetch('/v1/auth/me', tok ? { headers: { authorization: 'Bearer ' + tok } } : {}).then((x) => x.json());
+    const tok = storeGet('omniroute_session') || '';
+    const me = await fetchTimed('/v1/auth/me', tok ? { headers: { authorization: 'Bearer ' + tok } } : {}).then((x) => x.json());
     if (!me.authenticated) {
-      if (tok) localStorage.removeItem('omniroute_session');
+      if (tok) storeRemove('omniroute_session');
       showLogin(true); throw new Error(path + ': 401');
     }
     const retry = await doFetch(path, { ...rest, headers, signal });
@@ -210,7 +224,7 @@ function iconAccent(_itemId) {
 
 // ── accent theme ── apply the stored accent choice before paint so there is no flash.
 try {
-  const accent = localStorage.getItem('omniroute_accent');
+  const accent = storeGet('omniroute_accent');
   if (accent === 'copper' || accent === 'red') {
     document.documentElement.dataset.accent = accent;
   }
@@ -219,7 +233,7 @@ try {
 function setAccent(accent) {
   const root = document.documentElement;
   root.dataset.accent = accent === 'red' ? 'red' : 'copper';
-  try { localStorage.setItem('omniroute_accent', accent); } catch (e) {}
+  storeSet('omniroute_accent', accent);
 }
 
 // ── state ──
@@ -281,13 +295,13 @@ const EXPANDED_KEY = 'sidebar-expanded-sections';
 let expandedSections = null;
 function loadExpanded() {
   if (expandedSections) return expandedSections;
-  try { expandedSections = new Set(JSON.parse(localStorage.getItem(EXPANDED_KEY) || '[]')); } catch { expandedSections = new Set(); }
+  try { expandedSections = new Set(JSON.parse(storeGet(EXPANDED_KEY) || '[]')); } catch { expandedSections = new Set(); }
   // the original defaults every section to expanded
-  if (!localStorage.getItem(EXPANDED_KEY)) NAV.forEach((sec, i) => { if (sec.title) expandedSections.add(i); });
+  if (!storeGet(EXPANDED_KEY)) NAV.forEach((sec, i) => { if (sec.title) expandedSections.add(i); });
   return expandedSections;
 }
 function saveExpanded() {
-  try { localStorage.setItem(EXPANDED_KEY, JSON.stringify([...expandedSections])); } catch {}
+  storeSet(EXPANDED_KEY, JSON.stringify([...expandedSections]));
 }
 
 function buildSidebar(filter) {
@@ -296,7 +310,7 @@ function buildSidebar(filter) {
   nav.innerHTML = '';
   const expanded = loadExpanded();
   let hiddenIds = [];
-  try { hiddenIds = JSON.parse(localStorage.getItem('omniroute_hidden_nav') || '[]'); } catch {}
+  try { hiddenIds = JSON.parse(storeGet('omniroute_hidden_nav') || '[]'); } catch {}
   NAV.forEach((sec, si) => {
     const items = visibleItems(sec)
       .filter((it) => it.id === 'home' || it.id === 'settings-general' || !hiddenIds.includes(it.id))
@@ -4104,10 +4118,10 @@ function showDefaultBanner(need) { $('default-pw-banner').style.display = need ?
 // token is sent as well so a refresh keeps the login (original parity).
 async function bootAuth() {
   try {
-    const tok = localStorage.getItem('omniroute_session') || '';
-    const r = await fetch('/v1/auth/me', tok ? { headers: { authorization: 'Bearer ' + tok } } : {});
+    const tok = storeGet('omniroute_session') || '';
+    const r = await fetchTimed('/v1/auth/me', tok ? { headers: { authorization: 'Bearer ' + tok } } : {}, 6000);
     const me = await r.json();
-    if (!me.authenticated && tok) localStorage.removeItem('omniroute_session');
+    if (!me.authenticated && tok) storeRemove('omniroute_session');
     showLogin(me.login_required === true);
     showDefaultBanner(me.using_default_password === true);
     return me.authenticated === true;
@@ -4116,8 +4130,8 @@ async function bootAuth() {
 
 (async () => {
   try {
-    const hw = await fetch('/dashboard/languages.json');
-    PACK = await (await fetch('/dashboard/locales/en.json')).json();
+    const hw = await fetchTimed('/dashboard/languages.json');
+    PACK = await (await fetchTimed('/dashboard/locales/en.json')).json();
     BASE_PACK = PACK;
     LANGSGLOBAL = await hw.json();
   } catch {}
@@ -4127,7 +4141,7 @@ async function bootAuth() {
       const r = await fetch('/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: $('login-password').value }) });
       if (r.ok) {
         const v = await r.json();
-        localStorage.setItem('omniroute_session', v.token);
+        storeSet('omniroute_session', v.token);
         if (window.__apiCache) window.__apiCache.clear();
         $('login-error').textContent = '';
         showLogin(false);
@@ -4140,7 +4154,7 @@ async function bootAuth() {
   $('logout').classList.add('hidden');
   $('logout').addEventListener('click', async () => {
     try { await fetch('/v1/auth/logout', { method: 'POST' }); } catch {}
-    localStorage.removeItem('omniroute_session');
+    storeRemove('omniroute_session');
     if (window.__apiCache) window.__apiCache.clear();
     showLogin(true);
   });
@@ -4148,7 +4162,7 @@ async function bootAuth() {
   $('pw-change').addEventListener('click', async () => {
     const np = $('new-pw').value;
     if (np.length < 8) { $('pw-msg').innerHTML = '<span class="s-err">min 8 chars</span>'; return; }
-    const tok = localStorage.getItem('omniroute_session') || '';
+    const tok = storeGet('omniroute_session') || '';
     // The server checks the *current* password before accepting a change
     // (admin::change_password validates it against the stored hash), so the
     // form must send what was actually typed. Hardcoding 'CHANGEME' here made
@@ -4166,7 +4180,7 @@ async function bootAuth() {
   const RTL = ['ar', 'fa', 'he', 'ur'];
   const setLang = async (code) => {
     await loadPack(code);
-    localStorage.setItem('omniroute_locale', code);
+    storeSet('omniroute_locale', code);
     document.cookie = 'omniroute_locale=' + code + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
     document.documentElement.lang = code;
     document.documentElement.dir = RTL.includes(code) ? 'rtl' : 'ltr';
@@ -4183,7 +4197,7 @@ async function bootAuth() {
     if ($('login-screen').style.display === 'none') setPage(CURRENT_PAGE || 'home');
   };
   let langs = [];
-  try { langs = await (await fetch('/dashboard/languages.json')).json(); }
+  try { langs = await (await fetchTimed('/dashboard/languages.json')).json(); }
   catch { langs = Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : []; }
   const current_page = 'home';
 
@@ -4212,13 +4226,15 @@ async function bootAuth() {
   const applyTheme = (t) => {
     document.documentElement.dataset.theme = t;
     $('theme-icon').textContent = t === 'light' ? 'dark_mode' : 'light_mode';
-    localStorage.setItem('omniroute_theme', t);
+    storeSet('omniroute_theme', t);
   };
-  applyTheme(localStorage.getItem('omniroute_theme') || 'dark');
+  applyTheme(storeGet('omniroute_theme') || 'dark');
   $('theme-toggle').addEventListener('click', () => {
     applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
   });
   const openPalette = () => {
+    if (window.uiOverlay && window.uiOverlay.depth() > 0) return;
+    if ($('login-screen').style.display !== 'none') return;
     $('modal-card').innerHTML = `<h2 style="text-transform:none;letter-spacing:0;font-size:15px;color:var(--color-text-main)">${esc(T('common.quickNavigation') || 'Quick navigation')}</h2>`;
     const inp = document.createElement('input');
     inp.type = 'text';
@@ -4251,7 +4267,7 @@ async function bootAuth() {
   $('quick-nav').addEventListener('click', openPalette);
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
-    if (e.key === 'Escape') $('modal').style.display = 'none';
+    if (e.key === 'Escape' && !(window.uiOverlay && window.uiOverlay.depth() > 0)) $('modal').style.display = 'none';
   });
   const serviceAction = async (action, btn) => {
     const which = action === 'restart' ? (T('sidebar.restart') || 'Restart service') : (T('sidebar.shutdown') || 'Stop service');
@@ -4259,7 +4275,7 @@ async function bootAuth() {
     try {
       const r = await fetch('/v1/admin/service/' + action, {
         method: 'POST',
-        headers: { authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') },
+        headers: { authorization: 'Bearer ' + (storeGet('omniroute_session') || '') },
       });
       toast(r.ok ? which + ' …' : 'HTTP ' + r.status, r.ok);
     } catch (e) { toast(String(e), false); }
@@ -4274,7 +4290,7 @@ async function bootAuth() {
   // zh-CN pack). A stored preference always wins.
   const detectLocale = () => {
     const codes = (typeof LANGSGLOBAL !== 'undefined' && Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : []).map((l) => l.code);
-    const stored = localStorage.getItem('omniroute_locale');
+    const stored = storeGet('omniroute_locale');
     // A stored code from when 66 locales were advertised (only en/zh-CN
     // packs are served) would 404 its pack and render English under a
     // foreign label; map zh* to the zh-CN pack, anything else served
@@ -4332,4 +4348,12 @@ async function bootAuth() {
   });
   try { const h = await api('/api/health'); $('sidebar-ver').textContent = 'v' + (h.version || '?'); } catch {}
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/dashboard/sw.js').catch(() => {});
-})().catch((e) => console.error('dashboard boot failed', e)).finally(() => { BOOT_READY = true; });
+})().catch((e) => {
+  console.error('dashboard boot failed', e);
+  try {
+    if ($('app').style.display === 'none' && $('login-screen').style.display === 'none') {
+      showLogin(true);
+      $('login-error').textContent = 'The dashboard did not finish loading. Reload the page; if it keeps happening, check the gateway logs.';
+    }
+  } catch (_) {}
+}).finally(() => { BOOT_READY = true; });

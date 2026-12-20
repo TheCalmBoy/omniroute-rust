@@ -30,7 +30,35 @@
   // ── shared primitives: drawer / modal / toast / announce / states ──────
   const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   let dialogSeq = 0;
-  const dialogStack = []; // [{ scrim, prevFocus, prevOverflow, onClose, abort }]
+  const dialogStack = []; // [{ scrim, prevFocus, prevOverflow, onClose, abort, overlay }]
+
+  // One overlay stack for every modal surface (boot dialogs, keys modal,
+  // shell palette/drawer, kit Drawer/Popover). Registration order is paint
+  // order: each entry gets the next z-index, and only the top entry may
+  // answer Escape/Tab. Before this, z-indexes were hand-picked per file
+  // (keys 70, palette 90, boot 60+depth*10), so a confirm opened from the
+  // keys modal painted *behind* it and Escape closed the form underneath.
+  const overlayStack = [];
+  window.uiOverlay = {
+    push(el, kind) {
+      const entry = { el: el || null, kind: kind || 'modal' };
+      overlayStack.push(entry);
+      if (el && el.style) el.style.zIndex = String(80 + (overlayStack.length - 1) * 10);
+      return {
+        entry,
+        isTop: () => overlayStack[overlayStack.length - 1] === entry,
+        release: () => {
+          const i = overlayStack.indexOf(entry);
+          if (i >= 0) overlayStack.splice(i, 1);
+        },
+      };
+    },
+    top: () => overlayStack[overlayStack.length - 1] || null,
+    depth: () => overlayStack.length,
+    // True when a modal/palette/popover is up (the narrow nav drawer does
+    // not block the palette guard by itself; shell checks depth directly).
+    hasModal: () => overlayStack.some((e) => e.kind !== 'drawer-nav'),
+  };
 
   function focusables(root) {
     return [...root.querySelectorAll(FOCUSABLE)]
@@ -41,6 +69,7 @@
     const st = dialogStack.pop();
     if (!st) return;
     st.abort.abort();
+    if (st.overlay) st.overlay.release();
     st.scrim.remove();
     if (!dialogStack.length) document.documentElement.style.overflow = st.prevOverflow || '';
     if (st.onClose) { try { st.onClose(); } catch (e) { console.error('dialog onClose failed', e); } }
@@ -80,7 +109,7 @@
       onClose: o.onClose,
       abort,
     };
-    scrim.style.zIndex = String(60 + dialogStack.length * 10);
+    state.overlay = window.uiOverlay.push(scrim, kind);
     dialogStack.push(state);
     document.documentElement.style.overflow = 'hidden';
     scrim.querySelector('[data-ui-close]').addEventListener('click', closeDialog, { signal: ac });
@@ -88,7 +117,7 @@
       scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) closeDialog(); }, { signal: ac });
     }
     document.addEventListener('keydown', (e) => {
-      if (dialogStack[dialogStack.length - 1] !== state) return;
+      if (!state.overlay.isTop()) return;
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeDialog(); return; }
       if (e.key !== 'Tab') return;
       const items = focusables(dialog);

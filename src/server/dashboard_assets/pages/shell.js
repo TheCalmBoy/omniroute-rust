@@ -674,7 +674,18 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
 
   // ── palette ──────────────────────────────────────────────────────────────
   let pal = null;
-  let palState = { rows: [], active: 0, returnFocus: null };
+  let palState = { rows: [], active: 0, returnFocus: null, overlay: null };
+  let drawerOverlay = null;
+  const loginVisible = () => {
+    const el = D.getElementById('login-screen');
+    return !!el && el.style.display !== 'none' && getComputedStyle(el).display !== 'none';
+  };
+  // The palette must never open over a modal (or the login screen): it
+  // painted at z-90 over everything and navigating away orphaned the form
+  // underneath. Any registered overlay blocks it; Escape closes the top
+  // overlay first, then Ctrl-K works again.
+  const paletteBlocked = () => loginVisible()
+    || (window.uiOverlay ? window.uiOverlay.depth() > 0 : false);
 
   function ensurePalette() {
     if (pal) return pal;
@@ -831,7 +842,9 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
   function openPalette() {
     ensurePalette();
     if (pal.classList.contains('open')) return;
+    if (paletteBlocked()) return;
     palState.returnFocus = D.activeElement;
+    palState.overlay = window.uiOverlay ? window.uiOverlay.push(pal, 'palette') : null;
     pal.classList.add('open');
     const input = pal.querySelector('#shell-pal-input');
     input.value = '';
@@ -844,6 +857,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
 
   function closePalette() {
     if (!pal || !pal.classList.contains('open')) return;
+    if (palState.overlay) { palState.overlay.release(); palState.overlay = null; }
     pal.classList.remove('open');
     D.body.style.overflow = '';
     const qn = D.getElementById('quick-nav');
@@ -922,6 +936,14 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
   // ── sidebar drawer / collapse ────────────────────────────────────────────
   function setSb(state, persist) {
     root.dataset.sb = state;
+    if (state === 'open' && mqMobile.matches && !drawerOverlay && window.uiOverlay) {
+      drawerOverlay = window.uiOverlay.push(D.getElementById('sidebar'), 'drawer-nav');
+    } else if (state !== 'open' && drawerOverlay) {
+      drawerOverlay.release();
+      drawerOverlay = null;
+      const sb = D.getElementById('sidebar');
+      if (sb) sb.style.zIndex = '';
+    }
     if (persist) LS.set(KEY.sidebar, state);
     const scrim = D.querySelector('.shell-scrim');
     if (scrim) scrim.hidden = state !== 'open';
@@ -976,12 +998,35 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       if ((e.ctrlKey || e.metaKey) && (k === 'k' || k === 'K')) {
         e.preventDefault();
         e.stopPropagation();
-        if (pal && pal.classList.contains('open')) closePalette(); else openPalette();
+        if (pal && pal.classList.contains('open')) closePalette();
+        else if (!paletteBlocked()) openPalette();
         return;
       }
       if (k === 'Escape') {
         if (pal && pal.classList.contains('open')) { e.preventDefault(); e.stopPropagation(); closePalette(); return; }
-        if (mqMobile.matches && root.dataset.sb === 'open') { e.stopPropagation(); closeDrawer('toggle'); }
+        // Only the top overlay answers Escape: a modal over the drawer
+        // closes first, the drawer on the next press.
+        const top = window.uiOverlay ? window.uiOverlay.top() : null;
+        if (mqMobile.matches && root.dataset.sb === 'open' && (!top || top.kind === 'drawer-nav')) {
+          e.stopPropagation(); closeDrawer('toggle');
+        }
+        return;
+      }
+      if (k === 'Tab' && mqMobile.matches && root.dataset.sb === 'open') {
+        const top = window.uiOverlay ? window.uiOverlay.top() : null;
+        if (top && top.kind !== 'drawer-nav') return; // modal above owns Tab
+        const sb = D.getElementById('sidebar');
+        if (!sb) return;
+        const items = [...sb.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+          .filter((el) => el.offsetParent !== null || el === D.activeElement);
+        if (!items.length) { e.preventDefault(); return; }
+        const first = items[0];
+        const last = items[items.length - 1];
+        if (e.shiftKey && (D.activeElement === first || !sb.contains(D.activeElement))) {
+          e.preventDefault(); last.focus({ preventScroll: true });
+        } else if (!e.shiftKey && (D.activeElement === last || !sb.contains(D.activeElement))) {
+          e.preventDefault(); first.focus({ preventScroll: true });
+        }
       }
     }, true);
 
