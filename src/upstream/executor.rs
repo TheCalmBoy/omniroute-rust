@@ -20,6 +20,20 @@ use std::time::Duration;
 /// relies on this default.
 pub const DEFAULT_USER_AGENT: &str = concat!("omniroute-rust/", env!("CARGO_PKG_VERSION"));
 
+/// Idle-connection pool caps for dispatch clients. reqwest's defaults
+/// (unlimited idle per host, 90s) are sized for a browser-like client
+/// talking to a few hosts; this gateway holds one client per proxy
+/// entry (up to 256 cached) plus plan clients, each pooling TLS
+/// connections with their read buffers. Uncapped, a burst across many
+/// providers/proxies left hundreds of idle connections resident long
+/// after the traffic that opened them. A per-proxy client serves one
+/// exit to a handful of provider hosts, so 2 idle per host keeps the
+/// hot path warm; the shared direct client gets 8. 30s idle still
+/// covers back-to-back agent turns without hoarding sockets.
+pub const DIRECT_POOL_MAX_IDLE_PER_HOST: usize = 8;
+pub const PROXY_POOL_MAX_IDLE_PER_HOST: usize = 2;
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Failed upstream dispatch.
 #[derive(Debug, thiserror::Error)]
 pub enum UpstreamError {
@@ -780,6 +794,8 @@ impl UpstreamClient {
         Client::builder()
             .redirect(same_origin_redirect_policy())
             .user_agent(DEFAULT_USER_AGENT)
+            .pool_max_idle_per_host(DIRECT_POOL_MAX_IDLE_PER_HOST)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .connect_timeout(Duration::from_millis(connect_timeout_ms))
             .timeout(Duration::from_millis(request_timeout_ms))
             .build()

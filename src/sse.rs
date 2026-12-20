@@ -220,6 +220,48 @@ pub fn frame_event(event: &str, payload: &str) -> Bytes {
     Bytes::from(out)
 }
 
+/// Serialize a JSON value straight into its `data:` frame. The stream
+/// pump emits one frame per upstream chunk; going through
+/// `value.to_string()` first allocated the payload twice (the String,
+/// then the frame copy) on every token.
+pub fn frame_data_json(value: &Value) -> Bytes {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(b"data: ");
+    let _ = serde_json::to_writer(&mut out, value);
+    out.extend_from_slice(b"\n\n");
+    Bytes::from(out)
+}
+
+/// [`frame_data_json`] with an explicit `event:` name.
+pub fn frame_event_json(event: &str, value: &Value) -> Bytes {
+    let mut out = Vec::with_capacity(event.len() + 256);
+    out.extend_from_slice(b"event: ");
+    out.extend_from_slice(event.as_bytes());
+    out.extend_from_slice(b"\ndata: ");
+    let _ = serde_json::to_writer(&mut out, value);
+    out.extend_from_slice(b"\n\n");
+    Bytes::from(out)
+}
+
+/// Serialized length of a JSON value without materialising it (the
+/// stream pump's held-frame byte accounting used to allocate the whole
+/// string just to measure it).
+pub fn json_len(value: &Value) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 /// Keepalive comment frame (ignored by SSE clients, resets proxy idle timers).
 pub fn frame_keepalive() -> Bytes {
     Bytes::from_static(b": keepalive\n\n")
@@ -359,6 +401,18 @@ mod tests {
         let mut p = SseParser::default();
         assert!(p.feed(b"data:\n").unwrap().is_empty());
         assert_eq!(p.finish().unwrap().data, "");
+    }
+
+    #[test]
+    fn json_frames_match_the_string_frames_byte_for_byte() {
+        let value = serde_json::json!({"choices": [{"delta": {"content": "héllo \"x\""}}], "n": 3});
+        assert_eq!(frame_data_json(&value), frame_data(&value.to_string()));
+        assert_eq!(
+            frame_event_json("content_block_delta", &value),
+            frame_event("content_block_delta", &value.to_string())
+        );
+        assert_eq!(json_len(&value), value.to_string().len());
+        assert_eq!(json_len(&serde_json::json!(null)), 4);
     }
 
     #[test]

@@ -4213,7 +4213,11 @@ async fn dashboard_shell_served() {
     let r = client.get(format!("{gw}/dashboard/fonts/material-symbols-outlined.woff2")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers().get("content-type").unwrap(), "font/woff2");
-    assert!(r.bytes().await.unwrap().len() > 100_000, "icon font body");
+    let font = r.bytes().await.unwrap();
+    assert_eq!(&font[..4], b"wOF2", "icon font is a woff2");
+    // Subset to the referenced icons (tools/subset-material-symbols.py):
+    // the full variable font was ~4MB of binary and resident pages.
+    assert!(font.len() < 200_000, "icon font stays subset, got {}", font.len());
 
     // localisation packs (parity: config/i18n.json + src/i18n/messages)
     let r = client.get(format!("{gw}/dashboard/languages.json")).send().await.unwrap();
