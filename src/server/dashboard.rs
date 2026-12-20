@@ -191,7 +191,7 @@ fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
             flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
         let _ = encoder.write_all(body);
         encoder.finish().ok().map(bytes::Bytes::from)
-    }).flatten().filter(|gz| gz.len() < body.len());
+    }).flatten().filter(|gz| gz.len() * 10 < body.len() * 9); // retain only if gzip saves >=10% (font: ~4MB duplicate for 1.6KB)
     let asset = Arc::new(CachedAsset { etag, gzip });
     cache
         .lock()
@@ -2056,6 +2056,13 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                             total > 0,
                         )
                     );
+                    {
+                        let reg = state.registry.get(id);
+                        v["baseUrl"] = serde_json::json!(reg.as_ref().map(|e| e.base_url.clone()).filter(|b| !b.is_empty()));
+                        v["requiresBaseUrl"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.requires_base_url));
+                        v["isLocal"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.is_local));
+                        v["keyRequired"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.auth_type != crate::registry::AuthType::Local));
+                    }
                     v["connected"] = serde_json::json!(connected > 0);
                     v["hasKey"] = serde_json::json!(has_key);
                     v["cooldownMs"] = serde_json::json!(cooldown_ms);

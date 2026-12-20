@@ -586,6 +586,7 @@ fn probe_entry(
         compatible_api_type: StoredCompatApiType::None,
         is_compatible: true,
         requires_plain_string_content: false,
+        requires_base_url: false,
     }
 }
 

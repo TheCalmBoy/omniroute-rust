@@ -1303,6 +1303,16 @@ pub fn apply_connection(
     // internal hosts stay allowed: a local vLLM endpoint is a legitimate
     // operator choice, and every lane (probe included) dials the stored
     // base the same way.
+    if conn.base_url.is_none() {
+        if let Some(entry) = state.registry.get(&conn.provider) {
+            if entry.requires_base_url {
+                return Err(format!(
+                    "provider '{}' runs on your machine: set its base URL (for example http://127.0.0.1:PORT/v1) before saving",
+                    conn.provider
+                ));
+            }
+        }
+    }
     if let Some(base) = conn.base_url.as_deref() {
         crate::server::providers_admin::validate_base_url(
             base,

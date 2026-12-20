@@ -332,6 +332,9 @@ pub struct RegistryEntry {
     /// Read by the Responses→Chat translator to scope its collapse workaround
     /// (open-sse/translator/request/openai-responses.ts:248, 1148-1161).
     pub requires_plain_string_content: bool,
+    /// Operator-supplied endpoint (local/self-hosted gateway): no
+    /// sourced default exists, base URL must be set upfront.
+    pub requires_base_url: bool,
 }
 
 fn entry(
@@ -359,6 +362,7 @@ fn entry(
         compatible_api_type: StoredCompatApiType::None,
         is_compatible: false,
         requires_plain_string_content: false,
+        requires_base_url: false,
     }
 }
 
@@ -2733,6 +2737,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         );
         e.is_local = true;
         e.auth_type = AuthType::Local;
+        e.aliases = vec!["ollama-local".into()];
         v.push(e);
 
         let mut e = entry(
@@ -2744,7 +2749,24 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         );
         e.is_local = true;
         e.auth_type = AuthType::Local;
+        e.aliases = vec!["lm-studio".into()];
         v.push(e);
+
+        // Local/self-hosted gateways with no sourced default port:
+        // operator supplies the base URL upfront, never a guessed
+        // target. Blank base is refused at connection write.
+        for id in [
+            "9router", "cliproxyapi", "vllm", "docker-model-runner",
+            "llama-cpp", "mlx-gemma", "mlx-qwen", "lemonade",
+            "llamafile", "oobabooga", "xinference", "triton",
+        ] {
+            let mut e = entry(id, Format::OpenAI, "", AuthHeader::Bearer, &[]);
+            e.is_local = true;
+            e.auth_type = AuthType::Local;
+            e.requires_base_url = true;
+            e.passthrough_models = true;
+            v.push(e);
+        }
     }
 
     // No static Authorization extra: the resolved key emits the single
@@ -3057,6 +3079,7 @@ impl Registry {
             compatible_api_type: resolved_api_type,
             is_compatible: true,
             requires_plain_string_content: flags.requires_plain_string_content,
+            requires_base_url: false,
         };
         if is_cc {
             // The Claude-Code-compatible family keeps its own default path and
