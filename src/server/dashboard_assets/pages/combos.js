@@ -16,8 +16,8 @@
   // Descriptions match src/router/combo.rs order_candidates.
   const STRATEGIES = [
     ['priority', 'Priority', 'First reachable step serves; the rest are fallbacks.'],
-    ['round-robin', 'Round robin', 'Rotates the first step each request.'],
-    ['weighted', 'Weighted', 'Picks the first step by weight; the rest are fallbacks in order.'],
+    ['round-robin', 'Round robin', 'Rotates the whole order each request; fallbacks wrap around.'],
+    ['weighted', 'Weighted', 'Picks the first step by weight; the rest follow in declared order, wrapping past the pick.'],
     ['random', 'Random', 'Shuffles the steps each request.'],
     ['least-used', 'Least busy', 'Fewest in-flight requests first.'],
     ['p2c', 'Power of two', 'Picks two steps at random; the less busy goes first.'],
@@ -263,7 +263,35 @@
     if (Number(c.weight) > 0) parts.push(`weight ${c.weight}`);
     return parts.join(' · ');
   }
-  const candidateReachable = (c) => !c.skipReason && c.available !== false && !c.modelBanned;
+  // Backend skipReason misses some impossible restrictions (pin outside
+  // its subset, pin on another provider's account): cross-check the
+  // candidate's own restriction fields so dry-run never calls a
+  // never-serving candidate reachable. Account existence/enabled is only
+  // judged when the connections list actually loaded.
+  function uiSkipReason(c) {
+    if (!c) return '';
+    if (c.skipReason) return c.skipReason;
+    const pin = c.pinnedConnectionId || '';
+    const subset = Array.isArray(c.allowedConnectionIds) ? c.allowedConnectionIds.map(String) : [];
+    if (pin && subset.length && !subset.includes(String(pin)))
+      return 'pinned account is outside the allowed subset — this step can never serve';
+    if (C.connectionsLoaded) {
+      const byId = (id) => C.connections.find((x) => String(x.id) === String(id));
+      if (pin) {
+        const conn = byId(pin);
+        if (!conn) return `pinned account “${pin}” does not exist`;
+        if (conn.enabled === false) return `pinned account “${conn.name || pin}” is disabled`;
+        if (c.provider && conn.provider !== c.provider)
+          return `pinned account “${conn.name || pin}” belongs to ${conn.provider}, not ${c.provider} — this step can never serve`;
+      } else if (subset.length) {
+        const usable = subset.some((id) => { const conn = byId(id); return conn && conn.enabled !== false && (!c.provider || conn.provider === c.provider); });
+        if (!usable) return 'no allowed-subset account exists, is enabled and belongs to this provider — this step can never serve';
+      }
+    }
+    if (c.quotaOnly) return 'quota-only fallback held until an earlier candidate exhausts quota';
+    return '';
+  }
+  const candidateReachable = (c) => !uiSkipReason(c) && c.available !== false && !c.modelBanned;
   const STOCHASTIC = ['random', 'weighted', 'round-robin', 'p2c', 'least-used', 'smart', 'decision'];
   // Cycle path through the combo graph with the edited combo's steps
   // substituted, e.g. ['a','b','a']; null when acyclic.
@@ -295,7 +323,7 @@
       return null;
     };
     if (!editedName) return null;
-    const cacheKey = editedName + '\u0000' + editedTargets.map((t) => t.target).join('\u0000');
+    const cacheKey = editedName + '\u0000' + editedTargets.map((t) => t.target + (t.enabled === false ? '\u0001off' : '')).join('\u0000');
     if (cycleCache.has(cacheKey)) return cycleCache.get(cacheKey);
     const hit = dfs(editedName);
     cycleCache.set(cacheKey, hit);
@@ -493,7 +521,11 @@
   function visibleCombos() {
     const q = C.q.trim().toLowerCase();
     let rows = C.combos.filter((c) => {
-      if (q && !String(c.name || '').toLowerCase().includes(q) && !targetsOf(c).some((t) => t.target.toLowerCase().includes(q))) return false;
+      if (q && !String(c.name || '').toLowerCase().includes(q)
+        && !String(c.description || '').toLowerCase().includes(q)
+        && !stratLabel(c.strategy).toLowerCase().includes(q)
+        && !(Array.isArray(c.tags) && c.tags.some((t) => String(t).toLowerCase().includes(q)))
+        && !targetsOf(c).some((t) => t.target.toLowerCase().includes(q))) return false;
       if (C.filter === 'all') return true;
       const h = healthOf(c);
       if (C.filter === 'healthy') return h.kind === 'ok';
@@ -530,7 +562,7 @@
     const health = COMBO_HEALTH.get(c.name) || null;
     const targets = targetsOf(c);
     const enabled = targets.filter((t) => t.enabled !== false);
-    const providers = new Set(targets.map((t) => String(t.target).split('/')[0]).filter(Boolean));
+    const providers = new Set(targets.filter((t) => !nestedNameOf(t.target)).map((t) => String(t.target).split('/')[0]).filter(Boolean));
     const pinned = targets.filter((t) => t.connectionId).length;
     const subset = targets.filter((t) => t.allowedConnectionIds && t.allowedConnectionIds.length).length;
     const nested = targets.filter((t) => nestedNameOf(t.target)).length;
@@ -557,7 +589,7 @@
             ${nested ? `<span class="ui-chip">${nested} nested</span>` : ''}
             ${refs.length ? `<span class="ui-chip" title="Nested as a step in: ${esc(referrerText(refs))}">nested in ${refs.length}</span>` : ''}
             ${ro ? '<span class="ui-chip">config</span>' : ''}
-            ${tags.slice(0, 3).map((t) => `<span class="ui-chip">${esc(t)}</span>`).join('')}
+            ${tags.slice(0, 3).map((t) => `<span class="ui-chip">${esc(t)}</span>`).join('')}${tags.length > 3 ? `<span class="ui-chip" title="${esc(tags.slice(3).join(', '))}">+${tags.length - 3} tags</span>` : ''}
           </div>
         </div>
         <label class="cb-switch-wrap" title="${ro ? 'Config combos are read-only' : (c.enabled === false ? 'Enable combo' : 'Disable combo')}">
@@ -576,10 +608,10 @@
         : '<div class="ui-small ui-muted">No steps yet — this combo routes to nothing.</div>'}
       <div class="cb-health">
         <div class="cb-health-row">
-          <span class="ui-chip ${chipClass(h)}" title="Reachable out of resolved candidates (nested combos expand, so this can differ from the step count)">${dot(h)}${esc(h.label)}${h.total ? ` ${h.reach}/${h.total} resolved` : ''}</span>
+          <span class="ui-chip ${chipClass(h)}" title="Provider-circuit reachable out of resolved candidates (nested combos expand, so this can differ from the step count). Account pin/subset and quota gates are not counted here — Test routing shows those skip reasons.">${dot(h)}${esc(h.label)}${h.total ? ` ${h.reach}/${h.total} resolved` : ''}</span>
           <span>${resolved == null ? '—' : resolved >= 12 ? 'Resolves to at least 12 steps now (health check lists the first 12)' : `Resolves to ${resolved} step${resolved === 1 ? '' : 's'} now`}</span>
         </div>
-        ${h.total ? `<div class="cb-health-bar ${chipClass(h)}" role="img" aria-label="${h.reach} of ${h.total} targets reachable"><span style="width:${reachPct}%"></span></div>` : ''}
+        ${h.total ? `<div class="cb-health-bar ${chipClass(h)}" role="img" aria-label="${h.reach} of ${h.total} resolved candidates provider-reachable; account and quota gates not included"><span style="width:${reachPct}%"></span></div>` : ''}
       </div>
       <div class="cb-stats" aria-label="Usage for ${esc(c.name)}">
         <div class="cb-stat"><span>Requests</span><b>${requests == null ? '—' : nf(requests)}</b></div>
@@ -822,6 +854,7 @@
       maxRetries: Number(existing && (existing.max_retries ?? existing.maxRetries)) || 0,
       retryDelayMs: Number(existing && (existing.retry_delay_ms ?? existing.retryDelayMs)) || 0,
       failoverOn429: !existing || (existing.failover_on_429 ?? existing.failoverOn429) !== false,
+      createdAtMs: Number(existing && (existing.created_at_ms ?? existing.createdAtMs)) || 0,
       targets: editorTargets(existing),
     };
     const zones = (() => {
@@ -985,6 +1018,7 @@
       // routing resolves exactly what Save would store.
       const comboPayload = () => ({
         id: st.id,
+        ...(initial.createdAtMs ? { created_at_ms: initial.createdAtMs } : {}),
         name: st.name.trim(),
         strategy: st.strategy,
         enabled: st.enabled,
@@ -1054,6 +1088,19 @@
           const res = await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
           const outcome = saveOutcome(name, st.id ? 'saved' : 'created', res);
           if (outcome.dead) {
+            // The rename itself saved, so a confirmed parent remap must
+            // still run — returning here left parents nesting the old
+            // name after the operator explicitly chose to update them.
+            let remapNote = '';
+            if (remap && refs.length) {
+              const r = await remapParents(renamedFrom, name, refs);
+              remapNote = r.failed.length
+                ? ` Updated ${r.done} parent${r.done === 1 ? '' : 's'} to the new name; failed: ${r.failed.join(' · ')}.`
+                : ` Updated ${r.done} parent combo${r.done === 1 ? '' : 's'} to the new name.`;
+            } else if (refs.length) {
+              remapNote = ` Warning: ${referrerText(refs)} still nest the old name “${renamedFrom}” and will not resolve that step.`;
+            }
+            if (renamedFrom) initial.name = name;
             /* Saved but routes to nothing: stay in the editor with a
                prominent warning instead of a plain success toast + exit.
                Adopt the saved id so fixing and re-saving updates this
@@ -1062,8 +1109,8 @@
               setSt((s) => ({ ...s, id: res.combo.id }));
             }
             setSaving(false);
-            setSaveWarn(outcome.msg);
-            toast(outcome.msg, false);
+            setSaveWarn(outcome.msg + remapNote);
+            toast(outcome.msg + remapNote, false);
             setTimeout(() => {
               const el = document.getElementById('cb-save-warn');
               if (el) el.focus();
@@ -1106,11 +1153,27 @@
         try {
           const dry = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ combo: comboPayload() }) });
           count = ((dry && dry.candidates) || []).length;
+          // Worst case is candidate x eligible sibling accounts, not the
+          // candidate count: state it exactly and refuse absurd fan-out
+          // from the dashboard (server-side cap is ledgered to backend).
+          const worst = ((dry && dry.candidates) || []).reduce((sum, c) => {
+            if (c.quotaOnly) return sum;
+            const subset = Array.isArray(c.allowedConnectionIds) ? c.allowedConnectionIds.map(String) : [];
+            const eligible = C.connections.filter((x) => x.enabled !== false && x.provider === c.provider
+              && (!c.pinnedConnectionId || String(x.id) === String(c.pinnedConnectionId))
+              && (!subset.length || subset.includes(String(x.id)))).length;
+            return sum + Math.max(1, eligible);
+          }, 0);
+          if (worst > 200) {
+            setProbe({ error: `Probe would send up to ${worst} upstream requests (${count} candidates x their eligible accounts). That is over the dashboard limit of 200 — narrow the steps or pin/subset accounts first.` });
+            return;
+          }
+          count = `${count} candidate${count === 1 ? '' : 's'}, up to ${worst} upstream request${worst === 1 ? '' : 's'}`;
         } catch (e) { setProbe({ error: (e && e.message) || 'Resolve failed' }); return; }
         if (!await window.uiConfirmDialog('Probe targets',
-          `Probe sends a 1-token request for each of the ${count} resolved candidate${count === 1 ? '' : 's'}. A candidate may try several of its allowed accounts until one answers; quota-only and fully restricted candidates are skipped, not probed. Continue?`, 'Probe')) return;
+          `Probe sends 1-token requests: ${count}. A candidate tries its allowed accounts until one answers, so the upstream total can reach that worst case; quota-only and fully restricted candidates are skipped, not probed. Continue?`, 'Probe')) return;
         setTesting(true); setProbe(null);
-        setProbeInfo(`Probing ${count} candidate${count === 1 ? '' : 's'}…`);
+        setProbeInfo(`Probing ${count}…`);
         const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
         probeAbort.current = ctl;
         try {
@@ -1185,9 +1248,9 @@
         return fresh.length;
       };
       const addBulk = () => {
-        const lines = bulk.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+        const lines = bulk.split('\n').map((l, i) => ({ line: l.trim(), no: i + 1 })).filter((x) => x.line);
         const ids = []; const errs = [];
-        lines.forEach((line, i) => {
+        lines.forEach(({ line, no }) => { const i = no - 1;
           const m = line.match(/^([A-Za-z0-9_\-./:]+)(?:\s*=\s*(\d+(?:\.\d+)?))?$/);
           if (!m) errs.push(`Line ${i + 1}: “${line}” is not provider/model or a combo name`);
           else if (!m[1].includes('/') && !nestedComboByName(m[1]))
@@ -1407,10 +1470,16 @@
                 ${t.quota ? html`<${Badge} tone="warn">quota-only<//>` : null}
                 ${t.connectionId ? html`<${Badge} tone=${restrictionProblem(t) ? 'err' : 'ok'}>pinned: ${connById(t.connectionId) ? (connById(t.connectionId).name || t.connectionId) : t.connectionId + ' (missing — save blocked)'}<//>` : null}
                 ${t.allowedConnectionIds && t.allowedConnectionIds.length ? html`<${Badge} tone=${restrictionProblem(t) ? 'err' : 'ok'}>subset: ${t.allowedConnectionIds.length}/${MAX_SUBSET} accounts<//>` : null}
+                ${(() => { const n = nestedOf(t.target); if (!n || !n.combo) return null;
+                  const innerPin = n.members.some((m) => m.connectionId);
+                  const innerSubset = n.members.some((m) => (m.allowedConnectionIds || []).length);
+                  if (t.connectionId && innerPin) return html`<${Badge} tone="warn">inner pins win over this step’s pin where set<//>`;
+                  if ((t.allowedConnectionIds || []).length && innerSubset) return html`<${Badge} tone="warn">inner subsets win over this step’s subset where set<//>`;
+                  return null; })()}
                 ${st.strategy === 'weighted' ? html`<label class="cb-weight"><span class="sr-only">Weight for step ${i + 1}</span>
                   <input type="number" min="0" max="100" step="0.5" value=${t.weight} aria-label=${`Weight for step ${i + 1}`}
                     onInput=${(e) => patchTarget(t.uid, { weight: Number(e.currentTarget.value) })} />
-                  <span class="ui-small ui-muted">${weightTotal ? Math.round(((Number(t.weight) || 0) / weightTotal) * 100) : 0}%</span></label>` : null}
+                  <span class="ui-small ui-muted">${(() => { const eff = st.targets.reduce((a, x) => a + Math.max(Number(x.weight) || 0, 0.001), 0); const share = (Math.max(Number(t.weight) || 0, 0.001) / eff) * 100; return share < 0.5 ? '<1' : Math.round(share); })()}%</span></label>` : null}
                 <span class="cb-tacts">
                   <button type="button" class="ui-iconbtn" aria-label=${`Move step ${i + 1} up`} disabled=${i === 0 || !!stepFilter} title=${stepFilter ? 'Clear the step filter to reorder' : ''} onClick=${() => move(t.uid, -1)}><${Icon} name="arrow_upward" /></button>
                   <button type="button" class="ui-iconbtn" aria-label=${`Move step ${i + 1} down`} disabled=${i === st.targets.length - 1 || !!stepFilter} title=${stepFilter ? 'Clear the step filter to reorder' : ''} onClick=${() => move(t.uid, 1)}><${Icon} name="arrow_downward" /></button>
@@ -1481,8 +1550,14 @@
                   const q = (acctQ[t.uid] || '').trim().toLowerCase();
                   const selectedIds = new Set([...(t.allowedConnectionIds || []), t.connectionId].filter(Boolean).map(String));
                   const matches = allOpts.filter((c) => !q || connLabel(c).toLowerCase().includes(q) || String(c.id).toLowerCase().includes(q));
-                  const shown = [...allOpts.filter((c) => selectedIds.has(String(c.id))),
+                  // Selected accounts always render, even when they belong
+                  // to another provider and pinOptions scoped them out —
+                  // otherwise the pin select reads "Any account" while
+                  // state is pinned and the subset tick is invisible.
+                  const selectedConns = [...selectedIds].map((id) => connById(id)).filter(Boolean);
+                  const shown = [...selectedConns,
                     ...matches.filter((c) => !selectedIds.has(String(c.id)))].slice(0, 50);
+                  const optLabel = (c) => connLabel(c) + (selectedIds.has(String(c.id)) && !allOpts.some((x) => String(x.id) === String(c.id)) ? ' (selected — other provider)' : '');
                   const problem = restrictionProblem(t);
                   const subsetCount = (t.allowedConnectionIds || []).length;
                   return html`
@@ -1491,7 +1566,7 @@
                   <input class="ui-input" id=${`cb-acct-q-${t.uid}`} type="search" value=${acctQ[t.uid] || ''}
                     placeholder="Search accounts by name, provider or id…" autocomplete="off" spellcheck="false"
                     onInput=${(e) => setAcctQ({ ...acctQ, [t.uid]: e.currentTarget.value })} />
-                  <span class="ui-help" role="status">Showing ${shown.length} of ${allOpts.length} account${allOpts.length === 1 ? '' : 's'}${q ? ` matching “${acctQ[t.uid].trim()}”` : ''}${allOpts.length > shown.length ? ' — search to narrow; selected accounts always stay listed' : ''}.</span>
+                  <span class="ui-help" role="status">Showing ${shown.length} of ${q ? matches.length : allOpts.length} account${(q ? matches.length : allOpts.length) === 1 ? '' : 's'}${q ? ` matching “${acctQ[t.uid].trim()}”` : ''}${(q ? matches.length : allOpts.length) > shown.length ? ' — search to narrow; selected accounts always stay listed' : ''}.</span>
                   ${pinFallback(t) ? html`<span class="ui-help">No accounts are registered under “${String(t.target).split('/')[0]}”, so accounts from every provider are listed below. Only pin or subset one if its provider really serves this target — a wrong-provider or missing account blocks saving, it is not skipped quietly.</span>` : null}
                   ${problem ? html`<span class="ui-help" role="alert">This step cannot be saved: ${problem}.
                     <button type="button" class="ui-btn ghost sm" onClick=${() => patchTarget(t.uid, { connectionId: '', allowedConnectionIds: [] })}>Clear pin/subset on this step</button></span>` : null}
@@ -1502,7 +1577,7 @@
                     onChange=${(e) => patchTarget(t.uid, { connectionId: e.currentTarget.value, allowedConnectionIds: e.currentTarget.value ? [] : (t.allowedConnectionIds || []) })}>
                     <option value="">Any account — smart selection</option>
                     ${t.connectionId && !connById(t.connectionId) ? html`<option value=${t.connectionId}>${t.connectionId} (missing — saving is blocked)</option>` : null}
-                    ${shown.map((c) => html`<option value=${c.id} key=${c.id}>${connLabel(c)}</option>`)}
+                    ${shown.map((c) => html`<option value=${c.id} key=${c.id}>${optLabel(c)}</option>`)}
                   </select>
                   <span class="ui-help">Only this account may serve the step. If it later goes missing, the step is skipped at dispatch — but saving a missing or wrong-provider pin is blocked.</span>
                 </div>
@@ -1515,7 +1590,7 @@
                       disabled=${!checked && subsetCount >= MAX_SUBSET}
                       onChange=${(e) => { const cur = t.allowedConnectionIds || [];
                         const next = e.currentTarget.checked ? [...cur, String(c.id)] : cur.filter((id) => id !== String(c.id));
-                        patchTarget(t.uid, { allowedConnectionIds: next, connectionId: next.length ? '' : (t.connectionId || '') }); }} /> ${connLabel(c)}</label>`;
+                        patchTarget(t.uid, { allowedConnectionIds: next, connectionId: next.length ? '' : (t.connectionId || '') }); }} /> ${optLabel(c)}</label>`;
                     }) : html`<span class="ui-help">No accounts match.</span>`}
                     ${(t.allowedConnectionIds || []).filter((id) => !connById(id)).map((id) => html`<label class="ui-check" key=${id}><input type="checkbox" checked
                       onChange=${() => patchTarget(t.uid, { allowedConnectionIds: (t.allowedConnectionIds || []).filter((x) => x !== id) })} /> ${id} (missing — saving is blocked until you untick it)</label>`)}
@@ -1651,8 +1726,8 @@
                 const meta = candidateText(c);
                 return html`<li class=${'cs-node' + (chosen ? ' is-sel' : '')}><span class="cs-ord">${i + 1}</span>
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
-                  <span class="ui-small ui-muted">${chosen ? 'first reachable' : c.skipReason ? `would skip — ${c.skipReason}` : 'fallback'}${meta ? ` · ${meta}` : ''}</span></span>
-                <span class="cs-chips"><${Badge} tone=${c.skipReason ? 'warn' : candidateReachable(c) ? 'ok' : 'err'}>${c.skipReason ? 'would skip' : c.modelBanned ? 'model banned' : candidateReachable(c) ? 'reachable' : 'unavailable'}<//></span></li>`;
+                  <span class="ui-small ui-muted">${chosen ? 'first reachable' : uiSkipReason(c) ? `would skip — ${uiSkipReason(c)}` : 'fallback'}${meta ? ` · ${meta}` : ''}</span></span>
+                <span class="cs-chips"><${Badge} tone=${uiSkipReason(c) ? 'warn' : candidateReachable(c) ? 'ok' : 'err'}>${uiSkipReason(c) ? 'would skip' : c.modelBanned ? 'model banned' : candidateReachable(c) ? 'reachable' : 'unavailable'}<//></span></li>`;
               })}</ol>
               ${test.candidates.length > 50 ? html`<div class="ui-small ui-muted">+${test.candidates.length - 50} more candidates not shown.</div>` : null}
               ${test.skipReasons && test.skipReasons.length ? html`<div class="ui-small ui-muted">Skipped steps: ${test.skipReasons.slice(0, 20).map((r) => `step ${r.step} (${r.target}) — ${r.reason}`).join(' · ')}${test.skipReasons.length > 20 ? ` · +${test.skipReasons.length - 20} more` : ''}</div>` : null}`)
@@ -1709,8 +1784,8 @@
         return `<li class="cs-node${c === chosen ? ' is-sel' : ''}">
           <span class="cs-ord">${i + 1}</span>
           <span class="cs-tmain"><code>${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}</code>
-            <span class="ui-small ui-muted">${c === chosen ? 'first reachable' : c.skipReason ? `would skip — ${esc(c.skipReason)}` : 'fallback'}${meta ? ` · ${esc(meta)}` : ''}</span></span>
-          <span class="cs-chips"><span class="ui-chip ${c.skipReason ? 'warn' : ok ? 'ok' : 'err'}"><span class="ui-dot"></span>${esc(c.skipReason ? 'would skip' : c.modelBanned ? 'model banned' : ok ? 'reachable' : 'unavailable')}</span></span>
+            <span class="ui-small ui-muted">${c === chosen ? 'first reachable' : uiSkipReason(c) ? `would skip — ${esc(uiSkipReason(c))}` : 'fallback'}${meta ? ` · ${esc(meta)}` : ''}</span></span>
+          <span class="cs-chips"><span class="ui-chip ${uiSkipReason(c) ? 'warn' : ok ? 'ok' : 'err'}"><span class="ui-dot"></span>${esc(uiSkipReason(c) ? 'would skip' : c.modelBanned ? 'model banned' : ok ? 'reachable' : 'unavailable')}</span></span>
         </li>`;
       }).join('')}</ol>${chain.length > 50 ? `<div class="ui-small ui-muted">+${chain.length - 50} more candidates not shown.</div>` : ''}
       ${skipReasons.length ? `<div class="ui-small ui-muted">Skipped steps: ${skipReasons.slice(0, 20).map((r) => `step ${esc(r.step)} (${esc(r.target)}) — ${esc(r.reason)}`).join(' · ')}${skipReasons.length > 20 ? ` · +${skipReasons.length - 20} more` : ''}</div>` : ''}`
@@ -1759,7 +1834,7 @@
         <span class="cs-ord">${i + 1}</span>
         <span class="cs-tmain">
           <code title="${esc(c.model ? `${c.provider}/${c.model}` : c.provider)}">${esc(c.model ? `${c.provider}/${c.model}` : c.provider)}</code>
-          <span class="ui-small ui-muted">${c === chosen ? 'first available in this list' : c.skipReason ? `would skip — ${esc(c.skipReason)}` : 'fallback'}${candidateText(c) ? ` · ${esc(candidateText(c))}` : ''}</span>
+          <span class="ui-small ui-muted">${c === chosen ? 'first available in this list' : uiSkipReason(c) ? `would skip — ${esc(uiSkipReason(c))}` : 'fallback'}${candidateText(c) ? ` · ${esc(candidateText(c))}` : ''}</span>
         </span>
         <span class="cs-chips">${candidateChip(c)}${c.supportsVision ? ICON('image', 'font-size:14px;opacity:.45') : ''}</span>
       </li>`; }).join('')}</ol>
@@ -1797,8 +1872,8 @@
           return `<li class="cs-node${chosenDry ? ' is-sel' : ''}">
           <span class="cs-ord">${i + 1}</span>
           <span class="cs-tmain"><code>${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}</code>
-            <span class="ui-small ui-muted">${chosenDry ? 'first reachable' : c.skipReason ? `would skip — ${esc(c.skipReason)}` : 'fallback'}${candidateText(c) ? ` · ${esc(candidateText(c))}` : ''}</span></span>
-          <span class="cs-chips"><span class="ui-chip ${c.skipReason ? 'warn' : candidateReachable(c) ? 'ok' : 'err'}"><span class="ui-dot"></span>${esc(c.skipReason ? 'would skip' : c.modelBanned ? 'model banned' : candidateReachable(c) ? 'reachable' : 'unavailable')}</span></span>
+            <span class="ui-small ui-muted">${chosenDry ? 'first reachable' : uiSkipReason(c) ? `would skip — ${esc(uiSkipReason(c))}` : 'fallback'}${candidateText(c) ? ` · ${esc(candidateText(c))}` : ''}</span></span>
+          <span class="cs-chips"><span class="ui-chip ${uiSkipReason(c) ? 'warn' : candidateReachable(c) ? 'ok' : 'err'}"><span class="ui-dot"></span>${esc(uiSkipReason(c) ? 'would skip' : c.modelBanned ? 'model banned' : candidateReachable(c) ? 'reachable' : 'unavailable')}</span></span>
         </li>`; }).join('')}</ol>
         ${dry.skipReasons && dry.skipReasons.length ? `<div class="ui-small ui-muted">Skipped steps: ${dry.skipReasons.slice(0, 10).map((r) => `step ${esc(r.step)} (${esc(r.target)}) — ${esc(r.reason)}`).join(' · ')}</div>` : ''}
         ${dry.candidates.length > 6 ? `<div class="ui-small ui-muted">+${dry.candidates.length - 6} more candidates not shown.</div>` : ''}
@@ -2095,7 +2170,7 @@
               for (let n = 2; C.combos.some((c) => c.name.toLowerCase() === name.toLowerCase()); n++) name = `${baseName}-${n}`;
               const res = await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name, strategy: b.dataset.strategy || 'priority', providers, models: [], enabled: true }) });
               const outcome = saveOutcome(name, 'created', res);
-              toast(outcome.dead ? outcome.msg : `${outcome.msg} (from ${id})`, !outcome.dead);
+              toast(outcome.dead ? outcome.msg : `${outcome.msg} (from ${id}; snapshot keeps provider/model steps only — live-roster pins, subsets, weights and quota flags are not copied)`, !outcome.dead);
               loadCombos();
             } catch (err) {
               toast((err && err.message) || 'Snapshot failed', false);
@@ -2130,10 +2205,12 @@
             const file = importFile.files && importFile.files[0];
             importFile.value = '';
             if (!file) return;
+            if (file.size > 5 * 1024 * 1024) { toast('Import failed — file is over 5 MB; split it into smaller files.', false); return; }
             let list;
             try {
               const parsed = JSON.parse(await file.text());
               list = Array.isArray(parsed) ? parsed : (Array.isArray(parsed.combos) ? parsed.combos : [parsed]);
+              if (list.length > 500) { toast(`Import failed — ${list.length} entries is over the 500-entry limit; split the file.`, false); return; }
             } catch (e) { toast(`Import failed — ${(e && e.message) || 'invalid JSON'}`, false); return; }
 
             // Preview first: renames, strategy downgrades, dropped fields,
@@ -2141,7 +2218,7 @@
             // named per combo before anything is written.
             const KNOWN = new Set(['id', 'name', 'strategy', 'enabled', 'tags', 'description',
               'max_retries', 'maxRetries', 'retry_delay_ms', 'retryDelayMs',
-              'failover_on_429', 'failoverOn429', 'providers', 'models', 'targets', 'source']);
+              'failover_on_429', 'failoverOn429', 'providers', 'models', 'targets', 'source', 'created_at_ms', 'createdAtMs']);
             const KNOWN_TARGET = new Set(['target', 'weight', 'hidden', 'fallback_only_on_quota_exhaustion',
               'enabled', 'label', 'schedule', 'connection_id', 'connectionId', 'account_id', 'accountId',
               'allowed_connection_ids', 'allowedConnectionIds', 'allowed_account_ids', 'allowedAccountIds']);
@@ -2176,7 +2253,33 @@
               if (droppedT.length) notes.push(`step fields not imported: ${droppedT.join(', ')}`);
               if (rawTargets.some((t) => t && (t.allowed_account_ids || t.allowedAccountIds)))
                 notes.push('allowed_account_ids converted to the account subset');
+              // Mirror the editor/backend save rules so "ready" in the
+              // preview does not fail one-by-one at import time.
+              if (!/^[A-Za-z0-9_\-./]+$/.test(origName) || origName.length > 120)
+                problems.push('name must be 1–120 letters, numbers and - _ . / — will be skipped');
+              if (/^(combo\/)?auto(\/|$)/.test(origName))
+                problems.push('names starting with auto are reserved — will be skipped');
+              if ((raw.description || '').length > 500) problems.push('description over 500 characters — will be skipped');
+              const retries = Number(raw.max_retries ?? raw.maxRetries);
+              if (raw.max_retries != null || raw.maxRetries != null) {
+                if (!(retries >= 0 && retries <= 5)) problems.push('retries must be 0–5 — will be skipped');
+              }
+              const delay = Number(raw.retry_delay_ms ?? raw.retryDelayMs);
+              if (raw.retry_delay_ms != null || raw.retryDelayMs != null) {
+                if (!(delay >= 0 && delay <= 30000)) problems.push('retry delay must be 0–30000 ms — will be skipped');
+              }
+              if (Array.isArray(raw.models) && raw.models.length && Array.isArray(raw.targets) && raw.targets.length)
+                notes.push(`declared models (${raw.models.join(', ')}) are not imported alongside structured steps`);
               const targets = targetsOf(raw);
+              if (targets.length > 1024) problems.push(`${targets.length} steps is over the 1024-step limit — will be skipped`);
+              if (targets[0] && targets[0].quota) problems.push('first step is quota-only, so it can never trigger — will be skipped');
+              targets.forEach((t, i) => {
+                if (!t.target.trim() || t.target.trim().length > 200) problems.push(`step ${i + 1} target is empty or over 200 characters — will be skipped`);
+                if (!(Number(t.weight) >= 0 && Number(t.weight) <= 100)) problems.push(`step ${i + 1} weight must be 0–100 — will be skipped`);
+                if ((t.label || '').length > 120) problems.push(`step ${i + 1} label over 120 characters — will be skipped`);
+                if (t.schedule && (!t.schedule.timezone || !t.schedule.windows.length))
+                  problems.push(`step ${i + 1} active hours need a time zone and 1–32 windows — will be skipped`);
+              });
               if (!targets.length) problems.push('no steps — will be skipped');
               targets.forEach((t, i) => {
                 if (t.connectionId && t.allowedConnectionIds.length)
@@ -2185,16 +2288,21 @@
                   problems.push(`step ${i + 1} subset has ${t.allowedConnectionIds.length} accounts (max ${MAX_SUBSET}) — will be skipped`);
                 if (C.connectionsLoaded) {
                   const ids = t.connectionId ? [t.connectionId] : t.allowedConnectionIds;
+                  const prov = String(t.target || '').split('/')[0];
+                  const scoped = C.connections.some((c) => c.provider === prov);
                   ids.forEach((id) => {
-                    if (!C.connections.some((c) => String(c.id) === String(id)))
+                    const conn = C.connections.find((c) => String(c.id) === String(id));
+                    if (!conn)
                       problems.push(`step ${i + 1} names unknown account “${id}” — will be skipped`);
+                    else if (scoped && !nestedNameOf(t.target) && conn.provider !== prov)
+                      problems.push(`step ${i + 1} account “${conn.name || id}” belongs to ${conn.provider}, not ${prov} — will be skipped`);
                   });
                 }
               });
               const seenSteps = new Set();
               targets.forEach((t) => {
                 const k = [t.target, t.connectionId, [...t.allowedConnectionIds].sort().join(','), t.quota, t.weight, t.enabled].join('|');
-                if (seenSteps.has(k)) notes.push(`duplicate identical step “${t.target}”`);
+                if (seenSteps.has(k)) problems.push(`duplicate identical step “${t.target}” — will be skipped`);
                 seenSteps.add(k);
               });
               plan.push({ raw, origName, name, strategy: knownStrategy ? canon : 'priority', targets, notes, problems });
@@ -2240,12 +2348,13 @@
             const importable = plan.filter((e) => e.raw && !e.problems.length);
             const wrap = openDrawer('Import combos — preview',
               `<div class="ui-small ui-muted">${plan.length} entr${plan.length === 1 ? 'y' : 'ies'} in the file; ${importable.length} ready to import. Nothing is written until you confirm. Imports run one by one — cancelling stops later entries, and combos already imported stay (there is no rollback).</div>
-               <ol class="cs-chain">${plan.map((e) => `<li class="cs-node" style="height:auto;padding:var(--sp-2)">
+               <ol class="cs-chain">${plan.slice(0, 200).map((e) => `<li class="cs-node" style="height:auto;padding:var(--sp-2)">
                  <span class="cs-ord">${e.problems.length ? '!' : '✓'}</span>
                  <span class="cs-tmain"><code>${esc(e.name)}</code>
                    <span class="ui-small ui-muted">${e.raw ? `${esc(stratLabel(e.strategy))} · ${e.targets.length} step${e.targets.length === 1 ? '' : 's'}` : ''}${e.notes.length ? ` · ${esc(e.notes.join(' · '))}` : ''}${e.problems.length ? ` · ${esc(e.problems.join(' · '))}` : ''}</span></span>
                  <span class="cs-chips"><span class="ui-chip ${e.problems.length ? 'err' : 'ok'}">${e.problems.length ? 'skipped' : 'ready'}</span></span>
                </li>`).join('')}</ol>
+               ${plan.length > 200 ? `<div class="ui-small ui-muted">+${plan.length - 200} more entries not shown; all ${importable.length} ready entries still import.</div>` : ''}
                <div class="ui-small ui-muted" id="cb-import-status" role="status"></div>`,
               `<button type="button" class="ui-btn ghost" data-close="1">Cancel</button>
                <button type="button" class="ui-btn primary" id="cb-import-go" ${importable.length ? '' : 'disabled'}>Import ${importable.length} combo${importable.length === 1 ? '' : 's'}</button>`);
@@ -2268,6 +2377,7 @@
                 const raw = entry.raw;
                 const payload = {
                   id: '', name: entry.name, strategy: entry.strategy,
+                  ...(Number(raw.created_at_ms ?? raw.createdAtMs) ? { created_at_ms: Number(raw.created_at_ms ?? raw.createdAtMs) } : {}),
                   enabled: raw.enabled !== false,
                   tags: Array.isArray(raw.tags) ? raw.tags.map(String).map((t) => t.trim()).filter(Boolean) : [],
                   ...(raw.description ? { description: raw.description } : {}),
