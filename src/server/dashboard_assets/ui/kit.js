@@ -21,6 +21,13 @@ import { useState, useEffect, useRef } from 'preact/hooks';
 export { html, useState, useEffect, useRef };
 
 const cls = (...p) => p.filter(Boolean).join(' ');
+// Same filter as boot.js focusables(): disabled/hidden controls must not
+// become the trap's first/last stop, or Tab escapes the dialog.
+const kitFocusables = (root) => root
+  ? [...root.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+      .filter((el) => !el.hidden && el.offsetParent !== null)
+  : [];
 const num = (n) => (Number.isFinite(Number(n)) ? Number(n) : null);
 
 /** Icon ligature: <${Icon} name="dns" /> (decorative; label the control). */
@@ -121,21 +128,32 @@ export const Popover = ({ open, onClose, label, children }) => {
   const ref = useRef(null);
   useEffect(() => {
     if (!open) return;
+    const prevFocus = document.activeElement;
     const overlay = window.uiOverlay && ref.current
       ? window.uiOverlay.push(ref.current, 'popover') : null;
     const onDoc = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
     const onKey = (e) => {
-      if (e.key !== 'Escape') return;
-      if (overlay && !overlay.isTop()) return; // a modal above owns Escape
-      e.stopPropagation();
-      onClose();
+      if (overlay && !overlay.isTop()) return; // a modal above owns keys
+      if (e.key === 'Escape') { e.stopPropagation(); onClose(); return; }
+      if (e.key !== 'Tab' || !ref.current) return;
+      const items = kitFocusables(ref.current);
+      if (!items.length) return;
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !ref.current.contains(document.activeElement))) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !ref.current.contains(document.activeElement))) {
+        e.preventDefault(); first.focus();
+      }
     };
     document.addEventListener('mousedown', onDoc);
     document.addEventListener('keydown', onKey, true);
+    const first = kitFocusables(ref.current)[0];
+    if (first) first.focus();
     return () => {
       if (overlay) overlay.release();
       document.removeEventListener('mousedown', onDoc);
       document.removeEventListener('keydown', onKey, true);
+      if (prevFocus && prevFocus.isConnected && prevFocus.focus) prevFocus.focus();
     };
   }, [open]);
   if (!open) return null;
@@ -376,13 +394,24 @@ export const LoadingState = Skeleton;
 
 /* ── form fields ─────────────────────────────────────────────────────────── */
 
-export const Field = ({ id, label, help, error, children }) => html`
+export const Field = ({ id, label, help, error, children }) => {
+  // Wire help/error ids onto the control so they are announced.
+  try {
+    const describedBy = [help && id ? id + '-help' : null,
+      error && id ? id + '-error' : null].filter(Boolean).join(' ');
+    const child = Array.isArray(children) ? children[0] : children;
+    if (describedBy && child && child.props && !child.props['aria-describedby']) {
+      child.props['aria-describedby'] = describedBy;
+    }
+  } catch (e) { /* help still renders visually */ }
+  return html`
   <div class="ui-field">
     ${label ? html`<label for=${id || null}>${label}</label>` : null}
     ${children}
     ${help ? html`<span class="ui-help" id=${id ? id + '-help' : null}>${help}</span>` : null}
     ${error ? html`<span class="ui-field-error" role="alert" id=${id ? id + '-error' : null}>${error}</span>` : null}
   </div>`;
+};
 
 export const SwitchField = ({ id, label, help, checked, disabled, onChange }) => html`
   <div>
@@ -408,18 +437,26 @@ export const Drawer = ({ open, title, onClose, children, footer }) => {
       if (overlay && !overlay.isTop()) return; // stacked confirm owns keys
       if (e.key === 'Escape') { e.stopPropagation(); closeRef.current(); return; }
       if (e.key !== 'Tab' || !ref.current) return;
-      const focusables = ref.current.querySelectorAll(
-        'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
-      if (!focusables.length) return;
-      const first = focusables[0], last = focusables[focusables.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      const items = kitFocusables(ref.current);
+      if (!items.length) { e.preventDefault(); return; }
+      const first = items[0], last = items[items.length - 1];
+      if (e.shiftKey && (document.activeElement === first || !ref.current.contains(document.activeElement))) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !ref.current.contains(document.activeElement))) {
+        e.preventDefault(); first.focus();
+      }
     };
     document.addEventListener('keydown', onKey, true);
-    const first = ref.current && ref.current.querySelector('button, [href], input, select, textarea');
+    // Land on the first field, not the header Close button.
+    const items = kitFocusables(ref.current);
+    const first = items.find((el) => el.hasAttribute('autofocus'))
+      || items.find((el) => /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName))
+      || items.find((el) => el.getAttribute('aria-label') !== 'Close')
+      || items[0];
     if (first) first.focus();
     return () => {
       if (overlay) overlay.release();
+      if (window.uiCloseSelects) window.uiCloseSelects();
       document.removeEventListener('keydown', onKey, true);
       if (prevFocus && prevFocus.isConnected && prevFocus.focus) prevFocus.focus();
     };
@@ -460,14 +497,28 @@ export function useApi(path, deps = []) {
     // Shared GET cache with app.js api(): in-flight dedupe + 10s TTL.
     // reload() (nonce > 0) bypasses the read so Refresh really refreshes.
     const cache = (window.__apiCache = window.__apiCache || new Map());
+    // Bound the shared cache: expired entries and overflow (oldest first)
+    // are evicted here; app.js writes into the same Map (its side is
+    // partition A's to cap, this keeps the total bounded meanwhile).
+    const now = Date.now();
+    for (const [k, v] of cache) if (now - v.at >= 10000) cache.delete(k);
+    while (cache.size >= 64) cache.delete(cache.keys().next().value);
     const hit = cache.get(path);
     const fresh = nonce === 0 && hit && Date.now() - hit.at < 10000;
     const promise = fresh
       ? hit.promise
-      : fetch(path, { headers }).then((r) => {
-          if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-          return r.json();
-        });
+      : (async () => {
+          const ctl = new AbortController();
+          const timer = setTimeout(() => ctl.abort(), 20000);
+          try {
+            const r = await fetch(path, { headers, signal: ctl.signal });
+            if (r.status === 401 && typeof window.showLogin === 'function') {
+              window.showLogin(true);
+            }
+            if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+            return await r.json();
+          } finally { clearTimeout(timer); }
+        })();
     if (!fresh) {
       cache.set(path, { at: Date.now(), promise });
       promise.catch(() => { if (cache.get(path)?.promise === promise) cache.delete(path); });

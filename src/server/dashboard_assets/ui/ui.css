@@ -1040,3 +1040,7 @@ html[data-theme="light"][data-accent="red"] .ui-select {
 }
 .ui-search:focus-within { border-color: var(--color-primary); outline: var(--ui-focus-ring); outline-offset: 1px; }
 .ui-search input:focus-visible { outline: none; }
+
+/* Toasts must paint above the overlay stack (80+): a "Copied" confirmation
+   from inside a secret dialog was hidden behind its own scrim at z-70. */
+#toast { z-index: 300; }
