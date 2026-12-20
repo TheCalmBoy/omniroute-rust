@@ -698,6 +698,9 @@ pub async fn limits_put(
         Ok(limits) => limits,
         Err(message) => return crate::errors::ApiError::new(400, message).into(),
     };
+    // Serialize against pool CRUD / onboarding edits: the preserved
+    // pools must be the ones live at write time, not at parse time.
+    let _update = state.quota.lock_limits_update();
     if preserve_pools {
         limits.pools = state.quota.limits().pools;
     }
@@ -813,6 +816,7 @@ pub async fn pools_post(
         Ok(pool) => pool,
         Err(message) => return crate::errors::ApiError::new(400, message).into(),
     };
+    let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let created = !limits.pools.iter().any(|existing| existing.id == pool.id);
     match limits.pools.iter_mut().find(|existing| existing.id == pool.id) {
@@ -873,6 +877,7 @@ pub async fn pool_patch(
                 .into()
         }
     };
+    let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let Some(existing) = limits.pools.iter().find(|pool| pool.id == id).cloned() else {
         return crate::errors::ApiError::new(404, format!("pool '{id}' not found")).into();
@@ -918,6 +923,7 @@ pub async fn pool_delete(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let before = limits.pools.len();
     limits.pools.retain(|pool| pool.id != id);

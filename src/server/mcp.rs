@@ -50,6 +50,9 @@ const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
+/// Largest JSON-RPC batch answered in one payload.
+const MAX_BATCH_MESSAGES: usize = 100;
+
 /// `POST /mcp` — the streamable-HTTP endpoint (request/response only).
 pub async fn mcp_post(
     State(state): State<Arc<AppState>>,
@@ -114,6 +117,16 @@ pub fn handle_payload(state: &AppState, payload: &Value) -> Option<Value> {
                     Value::Null,
                     INVALID_REQUEST,
                     "empty batch",
+                ));
+            }
+            // Each entry runs a tool (and writes an audit row) inline;
+            // an unbounded batch is a one-request amplifier against
+            // the gateway. Real clients send a handful at most.
+            if batch.len() > MAX_BATCH_MESSAGES {
+                return Some(error_response(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    &format!("batch too large: {} messages (max {MAX_BATCH_MESSAGES})", batch.len()),
                 ));
             }
             let responses: Vec<Value> =

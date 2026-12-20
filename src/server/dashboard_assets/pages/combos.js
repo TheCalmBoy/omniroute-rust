@@ -1,5 +1,5 @@
 // pages/combos.js — Lane 2: the Combos list with its ordered-target editor, and
-// Combo Studio (the live routing cascade). Self-contained: it registers
+// Combo Studio (the live routing). Self-contained: it registers
 // PAGES.combos / PAGES.combostudio, ships its own CSS through uiStyle() and
 // leans only on the ui-* primitives. Classic script, no build step.
 //
@@ -13,31 +13,37 @@
   'use strict';
 
   // ── vocabulary ──────────────────────────────────────────────────────
-  // Descriptions match src/router/combo.rs order_candidates exactly.
-  // Redundant strategies (failover = priority alias; fill-first/auto =
-  // declared order today) are not offered; existing combos using them get
-  // a migration warning. New strategies are Rust-core work — flagged for
-  // the backend, never faked as frontend-only names the backend ignores.
+  // Descriptions match src/router/combo.rs order_candidates.
   const STRATEGIES = [
-    ['priority', 'Priority', 'Declared order: first reachable target serves, the rest are fallbacks. Best when you have a clear favorite.'],
-    ['round-robin', 'Round robin', 'Rotates the head of the chain each request, spreading load evenly. Note: the cursor is shared across combos.'],
-    ['weighted', 'Weighted', 'Picks the head by weight (90/10 = canary); remaining targets keep declared order as fallbacks.'],
-    ['random', 'Random', 'Shuffles the chain each request. Even spread, no memory.'],
-    ['least-used', 'Least busy', 'Fewest in-flight requests right now first — live load, not historical totals.'],
-    ['p2c', 'Power of two', 'Samples two targets at random and puts the less busy one first. Cheap load balancing.'],
-    ['cost-optimized', 'Cheapest first', 'Sorts by a coarse provider cost tier (local < budget < premium), not real per-model prices.'],
-    ['lkgp', 'Last known good', 'Provider that succeeded most recently goes first; never-succeeded providers go last.'],
-    ['context-optimized', 'Largest context', 'Prefer the target with the largest context window.'],
+    ['priority', 'Priority', 'First reachable step serves; the rest are fallbacks.'],
+    ['round-robin', 'Round robin', 'Rotates the first step each request.'],
+    ['weighted', 'Weighted', 'Picks the first step by weight; the rest are fallbacks in order.'],
+    ['random', 'Random', 'Shuffles the steps each request.'],
+    ['least-used', 'Least busy', 'Fewest in-flight requests first.'],
+    ['p2c', 'Power of two', 'Picks two steps at random; the less busy goes first.'],
+    ['cost-optimized', 'Cheapest first', 'Lowest provider cost tier first.'],
+    ['lkgp', 'Last known good', 'Provider that succeeded most recently first.'],
+    ['context-optimized', 'Largest context', 'Largest context window first.'],
     ['smart', 'Smart', 'Scores cache affinity, quota headroom, load and latency.'],
-    ['decision', 'Decision', 'Reads each request locally (code, tools, vision/PDF, reasoning, length) and prefers targets that fit it; no extra model call. No signal falls back to Smart.'],
-    ['cache-optimized', 'Cache optimized (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
-    ['quota-weighted', 'Quota weighted (Smart)', 'Alias of Smart: cache affinity, quota headroom, load and latency scored together.'],
-    ['reset-aware', 'Reset aware (Smart)', 'Alias of Smart: quota headroom stands in for reset-window order.'],
+    ['decision', 'Decision', 'Picks steps that fit each request; falls back to Smart.'],
   ];
-  const REDUNDANT = { failover: 'Priority', 'fill-first': 'Priority', auto: 'Priority' };
-  const stratLabel = (id) => { const f = STRATEGIES.find((s) => s[0] === id);
-    return f ? f[1] : REDUNDANT[id] ? `${id} (redundant — use ${REDUNDANT[id]})` : (id || 'priority'); };
-  const stratDesc = (id) => { const f = STRATEGIES.find((s) => s[0] === id); return f ? f[2] : ''; };
+  // Backend aliases (src/router/combo.rs STRATEGY_ALIASES): shown and saved
+  // as their canonical strategy, never offered as separate choices.
+  const STRATEGY_ALIASES = {
+    failover: 'priority', 'fill-first': 'priority', auto: 'priority',
+    roundrobin: 'round-robin', rr: 'round-robin', usage: 'least-used',
+    cost: 'cost-optimized', context: 'context-optimized', 'last-known-good': 'lkgp',
+    'cache-optimized': 'smart', 'quota-weighted': 'smart', 'reset-aware': 'smart',
+    'reset-window': 'smart', 'weekly-reset': 'smart', 'reset-window-order': 'smart',
+    'strict-random': 'random', 'quota-share': 'smart',
+  };
+  const canonicalStrategy = (id) => {
+    const key = String(id || 'priority').trim().toLowerCase();
+    return STRATEGIES.some(([x]) => x === key) ? key : (STRATEGY_ALIASES[key] || key);
+  };
+  const stratLabel = (id) => { const f = STRATEGIES.find((x) => x[0] === canonicalStrategy(id));
+    return f ? f[1] : (id || 'priority'); };
+  const stratDesc = (id) => { const f = STRATEGIES.find((x) => x[0] === canonicalStrategy(id)); return f ? f[2] : ''; };
 
   const ICON = (name, style) => `<span class="material-symbols-outlined" aria-hidden="true"${style ? ` style="${style}"` : ''}>${name}</span>`;
   const nf = (n) => (Number(n) || 0).toLocaleString('en-US');
@@ -73,21 +79,21 @@
     if (ctx) parts.push(ctx + ' ctx');
     const out = fmtCtx(meta.maxOutputTokens || meta.maxTokens);
     if (out) parts.push(out + ' out');
-    if (meta.supportsVision) parts.push('vision');
-    if (meta.supportsPdf) parts.push('pdf');
+    if (meta.supportsVision) parts.push('Vision');
+    if (meta.supportsPdf) parts.push('PDF');
     if (meta.supportsReasoning || meta.reasoning || meta.supportsThinking) {
       const levels = Array.isArray(meta.thinkingLevels) && meta.thinkingLevels.length
         ? meta.thinkingLevels
         : (meta.reasoningEfforts && typeof meta.reasoningEfforts === 'object'
           ? Object.keys(meta.reasoningEfforts) : []);
-      parts.push(levels.length ? 'reasoning: ' + levels.join('/') : 'reasoning');
+      parts.push(levels.length ? 'Reasoning: ' + levels.join('/') : 'Reasoning');
     }
     if (window.modelTags) for (const t of window.modelTags(meta)) {
       const label = t.inferred ? t.label + ' (inferred)' : t.label;
       if (!parts.includes(label) && !parts.includes(t.label)) parts.push(label);
     }
-    if (meta.isCombo) parts.push('combo');
-    if (meta.free || meta.freeLane) parts.push('free lane');
+    if (meta.isCombo) parts.push('Combo');
+    if (meta.free || meta.freeLane) parts.push('Free');
     return parts;
   }
   const capLabel = (meta) => capParts(meta).join(' · ');
@@ -115,7 +121,7 @@
     }
     return {
       dead: false, resolved,
-      msg: `Combo ${name} ${verb} — resolves to ${resolved.length} target${resolved.length === 1 ? '' : 's'}: ${resolvedNames(resolved)}`,
+      msg: `Combo ${name} ${verb} — resolves to ${resolved.length} step${resolved.length === 1 ? '' : 's'}: ${resolvedNames(resolved)}`,
     };
   }
 
@@ -179,10 +185,7 @@
 
   // ── nested combos ───────────────────────────────────────────────────
   // A step may name another combo (bare name or combo/<name>) or an auto/*
-  // virtual combo. Backend expands it, but today only the outermost
-  // strategy orders the flattened leaves — the nested strategy is ignored
-  // until hierarchical unit ordering lands.
-  // UI must say so honestly instead of implying inner routing applies.
+  // virtual combo. The nested combo's own strategy orders its members.
   const nestedNameOf = (target) => {
     const t = String(target || '').trim();
     if (!t) return '';
@@ -199,9 +202,7 @@
       members: combo ? targetsOf(combo) : [], virtual: !combo };
   };
   // Cycle path through the combo graph with the edited combo's steps
-  // substituted, e.g. ['a','b','a']; null when acyclic. Self-reference is
-  // the length-2 case. Backend silently skips cyclic steps at dispatch,
-  // so blocking at save is the honest UX (backend validation still owed).
+  // substituted, e.g. ['a','b','a']; null when acyclic.
   let cycleGraphFor = null;
   let cycleGraphBase = null;
   function cyclePath(editedName, editedTargets) {
@@ -461,7 +462,7 @@
     return `<article class="cb-card${c.enabled === false ? ' is-off' : ''}" data-id="${esc(c.id)}">
       <div class="cb-card-head">
         <div class="cb-card-title">
-          <button type="button" class="cb-name-btn" data-act="open" title="Open live cascade for ${esc(c.name)}">${esc(c.name)}</button>
+          <button type="button" class="cb-name-btn" data-act="open" title="Open live routing for ${esc(c.name)}">${esc(c.name)}</button>
           <div class="cb-card-sub">
             <span class="ui-chip accent">${esc(stratLabel(c.strategy))}</span>
             <span class="ui-chip">${targets.length} step${targets.length === 1 ? '' : 's'}</span>
@@ -479,7 +480,6 @@
             aria-label="${c.enabled === false ? 'Enable' : 'Disable'} ${esc(c.name)}" /></span>
         </label>
       </div>
-      <div class="cb-strategy-line"><b>${esc(stratLabel(c.strategy))}.</b> ${esc(stratDesc(c.strategy) || 'Strategy reported by the gateway.')}</div>
       ${c.description ? `<div class="ui-small ui-muted">${esc(c.description)}</div>` : ''}
       ${targets.length ? `<ol class="cb-steps-preview">${preview.map((t, i) => {
         const flags = stepFlags(t);
@@ -491,7 +491,7 @@
       <div class="cb-health">
         <div class="cb-health-row">
           <span class="ui-chip ${chipClass(h)}">${dot(h)}${esc(h.label)}${h.total ? ` ${h.reach}/${h.total}` : ''}</span>
-          <span>${resolved == null ? 'Resolved chain not reported' : `Resolves to ${resolved} target${resolved === 1 ? '' : 's'} now`}</span>
+          <span>${resolved == null ? '—' : `Resolves to ${resolved} step${resolved === 1 ? '' : 's'} now`}</span>
         </div>
         ${h.total ? `<div class="cb-health-bar ${chipClass(h)}" role="img" aria-label="${h.reach} of ${h.total} targets reachable"><span style="width:${reachPct}%"></span></div>` : ''}
       </div>
@@ -501,9 +501,9 @@
         <div class="cb-stat"><span>Avg latency</span><b>${esc(latency)}</b></div>
         <div class="cb-stat"><span>Last used</span><b>${esc(ago(C.lastUsed.get(c.name)))}</b></div>
       </div>
-      <div class="ui-small ui-muted">${health ? `${errors} error${Number(health.errors) === 1 ? '' : 's'} in the health sample${C.sampled ? ` (${nf(C.sampled)} recent requests)` : ''}` : 'No health sample for this combo yet'}</div>
+      ${health ? `<div class="ui-small ui-muted">${errors} error${Number(health.errors) === 1 ? '' : 's'}${C.sampled ? ` in ${nf(C.sampled)} recent requests` : ''}</div>` : ''}
       <div class="cb-card-foot">
-        <button type="button" class="ui-btn ghost cb-test-btn" data-act="test" aria-label="Test cascade for ${esc(c.name)}">${ICON('bolt')}Test cascade</button>
+        <button type="button" class="ui-btn ghost cb-test-btn" data-act="test" aria-label="Test routing for ${esc(c.name)}">${ICON('bolt')}Test routing</button>
         <button type="button" class="ui-btn ghost sm" data-act="open">Live</button>
         <span class="ui-spacer"></span>
         <button type="button" class="ui-iconbtn" data-act="dup" title="Duplicate" aria-label="Duplicate ${esc(c.name)}">${ICON('content_copy')}</button>
@@ -533,7 +533,7 @@
     }
     if (!C.combos.length) {
       host.innerHTML = `<div class="ui-empty">${ICON('account_tree')}
-        <div>No combos yet. A combo is an ordered list of targets with a routing strategy.</div>
+        <div>No combos yet.</div>
         <button type="button" class="ui-btn" id="cb-empty-new">${ICON('add')}New combo</button>
       </div>`;
       return;
@@ -557,7 +557,7 @@
     const count = $('cb-tpl-count');
     if (count) count.textContent = String(C.presets.length || 0);
     if (!C.presets.length) {
-      body.innerHTML = `<div class="ui-empty ui-small">No auto-routing templates reported by this gateway.</div>`;
+      body.innerHTML = `<div class="ui-empty ui-small">No auto-routing templates.</div>`;
       return;
     }
     body.innerHTML = `<div class="cb-scroll"><table class="ui-tbl"><thead><tr>
@@ -568,7 +568,7 @@
         <td class="ui-muted">${esc(stratLabel(t.strategy || 'weighted'))}</td>
         <td class="ui-small ui-muted">${esc((t.tags || []).slice(0, 2).join(' · ') || '—')}</td>
         <td><div class="ui-row-actions">
-          <button type="button" class="ui-iconbtn" data-tpl="${esc(t.id)}" data-strategy="${esc(t.strategy || 'weighted')}" title="Snapshot into a static combo" aria-label="Snapshot ${esc(t.id)} into a static combo">${ICON('content_copy')}</button>
+          <button type="button" class="ui-iconbtn" data-tpl="${esc(t.id)}" data-strategy="${esc(t.strategy || 'weighted')}" title="Create combo from template" aria-label="Create combo from ${esc(t.id)}">${ICON('content_copy')}</button>
         </div></td>
       </tr>`).join('')}</tbody></table></div>`;
   }
@@ -620,7 +620,7 @@
     return out;
   }
 
-  // ── drawer shell (shared by the editor and the test cascade) ─────────
+  // ── drawer shell (shared by the editor and the test routing) ─────────
   let drawerAbort = null;
   let drawerOpener = null;
   function closeDrawer() {
@@ -702,7 +702,7 @@
     const initial = {
       id: isNew ? '' : existing.id,
       name: existing ? existing.name : '',
-      strategy: (existing && existing.strategy) || 'priority',
+      strategy: canonicalStrategy(existing && existing.strategy),
       enabled: existing ? existing.enabled !== false : true,
       // Raw text while editing; split into tags only on save, so typing a
       // comma (or a trailing space) is not eaten by a re-render.
@@ -783,14 +783,12 @@
         if (!/^[A-Za-z0-9_\-./]+$/.test(name)) return 'Use letters, numbers and - _ . / for the combo name.';
         if (name.length > 120) return 'Combo name is longer than 120 characters.';
         if (/^(combo\/)?auto(\/|$)/.test(name)) return 'Names starting with auto are reserved by the built-in router.';
-        if (unsupported) return REDUNDANT[st.strategy]
-          ? `Strategy “${st.strategy}” is redundant (it routes exactly like Priority) and was removed. Switch to Priority to save.`
-          : `Strategy “${st.strategy}” is not supported by this gateway (it silently routes as priority). Pick a supported strategy.`;
+        if (unsupported) return `Strategy “${st.strategy}” is not supported. Pick a supported strategy.`;
         if (!st.targets.length) return 'Add at least one target before saving.';
         if (st.targets.some((t) => nestedNameOf(t.target) === name))
           return `“${name}” cannot contain itself as a step — remove the self-reference.`;
         const cycle = cyclePath(name, st.targets);
-        if (cycle) return `Nested combo cycle: ${cycle.join(' → ')}. The gateway silently skips cyclic steps, so remove one link before saving.`;
+        if (cycle) return `Nested combo cycle: ${cycle.join(' → ')}. Remove one link before saving.`;
         const seen = new Set();
         for (const t of st.targets) {
           const key = [t.target.trim().toLowerCase(), t.connectionId || '', (t.allowedConnectionIds || []).join(','), t.quota ? 'quota' : '',
@@ -832,7 +830,7 @@
       };
 
       // One payload shape for save and for the unsaved dry-run, so Test
-      // cascade resolves exactly what Save would store.
+      // routing resolves exactly what Save would store.
       const comboPayload = () => ({
         id: st.id,
         name: st.name.trim(),
@@ -983,10 +981,10 @@
           ? ['All weights are 0 — every step gets the tiny floor share, effectively equal. Set weights or pick Round robin.'] : []),
         ...(st.strategy === 'round-robin' && st.targets.some((t) => t.quota)
           ? ['Round robin with quota-only steps: the cursor still lands on them; they only serve after quota exhaustion.'] : []),
-        ...(dirty && !isNew ? ['Unsaved changes — Test cascade and Probe dry-run these edits; nothing is saved until you press Save.'] : []),
+        ...(dirty && !isNew ? ['Unsaved changes — Test routing and Probe use these edits; nothing is saved until you press Save.'] : []),
         ...[...new Map(st.targets.map((t) => nestedOf(t.target)).filter((n) => n && !n.virtual && n.strategy !== 'priority')
           .map((n) => [n.name, n])).values()]
-          .map((n) => `Nested combo “${n.name}” uses ${stratLabel(n.strategy)}, and applies its own strategy to its members when this combo reaches it.`),
+          .map((n) => `Nested combo “${n.name}” orders its steps by ${stratLabel(n.strategy)}.`),
         ...(() => { const c = cyclePath(st.name.trim(), st.targets);
           return c ? [`Nested combo cycle: ${c.join(' → ')} — saving is blocked.`] : []; })(),
       ];
@@ -1040,11 +1038,10 @@
       <div class="ui-page" id="cb-editor">
         <${PageHeader} crumbs=${[{ label: 'Combos', href: '/dashboard/combos' }, { label: isNew ? 'New combo' : `Edit ${initial.name}` }]}
           title=${isNew ? 'New combo' : `Edit ${initial.name}`}
-          sub="One name callers send as the model id; the strategy picks which step serves each request. Only settings the gateway honours are editable here."
           actions=${html`
             <${Button} variant="ghost" onClick=${(e) => { if (!dirty || window.uiArmConfirm(e.currentTarget, 'Confirm discard')) setPage('combos'); }}>Cancel<//>
             ${dirty ? html`<${Badge} tone="warn">unsaved changes<//>` : null}
-            <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test cascade'}<//>
+            <${Button} variant="ghost" icon="bolt" disabled=${testing || !st.name.trim()} onClick=${runTest}>${testing ? 'Testing…' : 'Test routing'}<//>
             <${Button} variant="ghost" icon="send" disabled=${testing || !st.name.trim()} onClick=${runProbe}>Probe targets (1 token each)<//>
             `} />
         ${err ? html`<div class="ui-error" role="alert">${err}</div>` : null}
@@ -1058,9 +1055,7 @@
           </div>
         </div>` : null}
         ${unsupported ? html`<div class="ui-error" role="alert">
-          ${REDUNDANT[st.strategy]
-            ? `This combo uses “${st.strategy}”, which routes exactly like Priority and was removed from the picker. Switch to Priority — behaviour does not change.`
-            : `This combo uses “${st.strategy}”, which this gateway does not implement — it silently routes as priority. Pick a supported strategy before saving.`}
+          Strategy “${st.strategy}” is not supported. Pick a supported strategy before saving.
           <${Button} variant="ghost" sm onClick=${() => patch({ strategy: 'priority' })}>Switch to Priority<//>
         </div>` : null}
 
@@ -1068,10 +1063,9 @@
         ${ctxDistinct.length > 1 ? html`<div class="ui-error" role="status">
           Mixed context windows across ${ctxSteps.length} step${ctxSteps.length === 1 ? '' : 's'}: ${ctxDistinct.map((v) => `${fmtCtx(v)} ctx ×${ctxSteps.filter((x) => x.ctx === v).length}`).join(' · ')}
           (smallest first: ${ctxSteps.slice().sort((a, b) => a.ctx - b.ctx).slice(0, 3).map((x) => `step ${x.i + 1} (${shortTarget(x.target)}) ${fmtCtx(x.ctx)}`).join(' · ')}${ctxSteps.length > 3 ? ` · +${ctxSteps.length - 3} more` : ''}).
-          Requests larger than the smaller window (${fmtCtx(ctxDistinct[0])}) skip that step; if a request also exceeds the larger window (${fmtCtx(ctxDistinct[ctxDistinct.length - 1])}) it fails — there is no truncation or compression escalation to make it fit.
+          Requests over ${fmtCtx(ctxDistinct[0])} skip those steps; over ${fmtCtx(ctxDistinct[ctxDistinct.length - 1])} they fail.
         </div>` : ctxSteps.length ? html`<div class="ui-small ui-muted" role="status">
-          Assumed context window ${fmtCtx(ctxDistinct[0])} ctx on ${ctxSteps.length} step${ctxSteps.length === 1 ? '' : 's'}.
-          Requests larger than a step's window skip that step; beyond every step's window the request fails — no truncation or compression escalation.
+          Context window ${fmtCtx(ctxDistinct[0])} on ${ctxSteps.length} step${ctxSteps.length === 1 ? '' : 's'}. Larger requests skip the step.
         </div>` : null}
         <${Card} title="Basics">
           <div class="cb-form-grid">
@@ -1082,8 +1076,7 @@
               <span class="ui-help">Letters, numbers and <code>- _ . /</code>. Callers send this as the model id.</span>
             </div>
             <div class="ui-field cb-strategy-field">
-              <span id="cb-f-strategy-label">Strategy — how the head of the chain is picked</span>
-              ${unsupported ? html`<div class="ui-error" role="alert">“${st.strategy}” ${REDUNDANT[st.strategy] ? 'is redundant (same as Priority)' : 'is not supported'}; pick one below.</div>` : null}
+              <span id="cb-f-strategy-label">Strategy</span>
               <div class="cb-strategies" role="radiogroup" aria-labelledby="cb-f-strategy-label">
                 ${STRATEGIES.map(([id, label, desc]) => html`
                 <label class=${'cb-strategy' + (st.strategy === id ? ' is-on' : '')} key=${id}>
@@ -1092,49 +1085,39 @@
                   <span><b>${label}</b><span class="ui-help">${desc}</span></span>
                 </label>`)}
               </div>
-              <span class="ui-help">Strategy orders the steps (provider/model targets), not accounts. Which account serves a step is separate: smart selection pins a conversation to one account for prompt-cache warmth and spreads new conversations by quota headroom, skipping any cooling down or out of quota, and retries the same step on a sibling account if one key refuses — unless the step pins one account below, in which case only that account serves it.</span>
+              <span class="ui-help">Strategy orders steps, not accounts.</span>
             </div>
             <div class="ui-field">
-              <label for="cb-f-tags">Tags (labels for grouping)</label>
+              <label for="cb-f-tags">Tags</label>
               <input class="ui-input" id="cb-f-tags" value=${st.tagsText} placeholder="team, coding" autocomplete="off" spellcheck="false"
                 onInput=${(e) => patch({ tagsText: e.currentTarget.value })} />
-              <span class="ui-help">Comma separated, for grouping related chains.</span>
             </div>
             <div class="ui-field">
               <label for="cb-f-description">Description (optional)</label>
               <input class="ui-input" id="cb-f-description" value=${st.description} maxlength="500" placeholder="What this chain is for" autocomplete="off"
                 onInput=${(e) => patch({ description: e.currentTarget.value })} />
-              <span class="ui-help">Shown on the combo card. Display only — routing never reads it.</span>
             </div>
             <div class="ui-field">
               <label for="cb-f-retries">Retries per step</label>
               <input class="ui-input" id="cb-f-retries" type="number" min="0" max="5" step="1" value=${st.maxRetries}
                 onInput=${(e) => patch({ maxRetries: Number(e.currentTarget.value) })} />
-              <span class="ui-help">Extra attempts on the same step after a 429, timeout or 5xx, before failing over. 0 = fail over immediately. Client errors (other 4xx) are never retried.</span>
+              <span class="ui-help">Extra attempts after a 429, timeout or 5xx. 0 = fail over at once.</span>
             </div>
             <div class="ui-field">
               <label for="cb-f-retry-delay">Retry delay (ms)</label>
               <input class="ui-input" id="cb-f-retry-delay" type="number" min="0" max="30000" step="50" value=${st.retryDelayMs}
                 onInput=${(e) => patch({ retryDelayMs: Number(e.currentTarget.value) })} />
-              <span class="ui-help">Pause before each retry of the same step.</span>
             </div>
             <div class="ui-field">
               <${SwitchField} id="cb-f-failover-429" label="Fail over on 429" checked=${st.failoverOn429 !== false}
                 onChange=${(v) => patch({ failoverOn429: v })} />
-              <span class="ui-help">On: a rate-limited step hands over to the next step. Off: after retries, the 429 is returned to the caller instead. Sibling-account rotation inside a step happens either way.</span>
-            </div>
-            <div class="ui-field">
-              <span>When a caller names this combo</span>
-              <span class="ui-help">Callers send the combo name as the model id. There is no separate default model: the strategy picks a step, that step's model serves the request, and the response and logs report the actual provider/model that answered. If that step fails, the next step in the chain is tried.</span>
+              <span class="ui-help">Off: after retries, the 429 is returned to the caller.</span>
             </div>
           </div>
-          <div class="ui-small ui-muted">${isNew
-            ? 'New combos are created enabled. Enable/disable lives on the combos list.'
-            : `This combo is currently ${st.enabled ? 'enabled' : 'disabled'} — toggle it from the combos list. Saving here preserves that state.`}</div>
         <//>
 
 
-        <${Card} title=${`Steps (${st.targets.length})`} sub="Each step is a provider, provider/model, or another combo. Drag to reorder, or use the arrows. Expand a step for its display name, on/off, and active hours.">
+        <${Card} title=${`Steps (${st.targets.length})`}>
           ${st.targets.length > 50 || stepQ ? html`<div class="cb-steps-bar">
             <label class="sr-only" for="cb-step-q">Filter steps</label>
             <input class="ui-input" id="cb-step-q" type="search" value=${stepQ} placeholder="Filter steps by target or display name…"
@@ -1197,7 +1180,7 @@
                 if (!n || !n.combo || !openNested.includes(t.uid)) return null;
                 return html`<div class="cb-nested-members">
                   <div class="ui-small"><b>${n.name}</b> · ${stratLabel(n.strategy)} · ${n.combo.enabled === false ? 'disabled (does not resolve as a step)' : 'enabled'}</div>
-                  ${n.strategy !== 'priority' ? html`<div class="cb-nested-warn" role="status">“${n.name}” routes its own members by ${stratLabel(n.strategy)} when this combo reaches it.</div>` : null}
+                  ${n.strategy !== 'priority' ? html`<div class="cb-nested-warn" role="status">“${n.name}” orders its steps by ${stratLabel(n.strategy)}.</div>` : null}
                   ${n.members.length ? html`<ol>${n.members.slice(0, 50).map((m) => html`<li><code title=${m.target}>${stepTitle(m)}</code>${m.enabled === false ? ' (disabled)' : ''}${nestedOf(m.target) ? ` — nested combo, ${stratLabel(nestedOf(m.target).strategy)}` : ''}</li>`)}</ol>
                     ${n.members.length > 50 ? html`<div class="ui-small ui-muted">+${n.members.length - 50} more members — open that combo to see them all.</div>` : null}`
                     : html`<div class="ui-small ui-muted">No members saved on this combo.</div>`}
@@ -1226,7 +1209,7 @@
                     ${pinOptions(t).map((c) => html`<option value=${c.id} key=${c.id}>${connLabel(c)}</option>`)}
                   </select>
                   ${pinFallback(t) ? html`<span class="ui-help">No accounts are registered under “${String(t.target).split('/')[0]}”, so every account is listed — only pin one if its provider really serves this target, otherwise the step is skipped.</span>` : null}
-                  <span class="ui-help">Only this account may serve the step; if it is disabled, cooling down or out of quota the step is skipped and the chain falls over — a sibling account is never substituted. Same model pinned to different accounts makes separate steps.</span>
+                  <span class="ui-help">Only this account may serve the step; otherwise the step is skipped.</span>
                 </div>
                 <div class="ui-field">
                   <span id=${`cb-subset-${t.uid}-label`}>Allowed accounts — subset (optional)</span>
@@ -1236,17 +1219,17 @@
                       onChange=${(e) => { const cur = t.allowedConnectionIds || [];
                         const next = e.currentTarget.checked ? [...cur, String(c.id)] : cur.filter((id) => id !== String(c.id));
                         patchTarget(t.uid, { allowedConnectionIds: next, connectionId: next.length ? '' : (t.connectionId || '') }); }} /> ${connLabel(c)}</label>`)
-                      : html`<span class="ui-help">No connections for this provider yet — add one under Providers first.</span>`}
+                      : html`<span class="ui-help">No accounts for this provider yet.</span>`}
                     ${(t.allowedConnectionIds || []).filter((id) => !connById(id)).map((id) => html`<label class="ui-check" key=${id}><input type="checkbox" checked
                       onChange=${() => patchTarget(t.uid, { allowedConnectionIds: (t.allowedConnectionIds || []).filter((x) => x !== id) })} /> ${id} (missing — ignored until it exists)</label>`)}
                   </div>
-                  <span class="ui-help">Tick accounts to restrict this step to that subset; smart selection (cache affinity, quota headroom, load) chooses among them, and an account outside the subset is never substituted. None ticked = any account. A subset and a pinned account are alternatives — choosing one clears the other.</span>
+                  <span class="ui-help">None ticked = any account. Choosing a subset clears a pinned account, and the other way round.</span>
                 </div>
                 <div class="cb-flags">
                   <${SwitchField} id=${`cb-en-${t.uid}`} label="Step on" checked=${t.enabled !== false}
                     onChange=${(v) => patchTarget(t.uid, { enabled: v })} />
                   <label class="ui-check"><input type="checkbox" checked=${!!t.hidden}
-                    onChange=${(e) => patchTarget(t.uid, { hidden: e.currentTarget.checked })} /> Hide from model list (/v1/models)</label>
+                    onChange=${(e) => patchTarget(t.uid, { hidden: e.currentTarget.checked })} /> Hide from model list</label>
                   <label class="ui-check"><input type="checkbox" checked=${!!t.quota}
                     onChange=${(e) => patchTarget(t.uid, { quota: e.currentTarget.checked })} /> Backup only — use after earlier steps run out of quota</label>
                   <label class="ui-check"><input type="checkbox" checked=${!!t.schedule}
@@ -1285,17 +1268,17 @@
             </li>`)}
           </ol>
           ${stepRows.length > shownSteps.length ? html`<div class="cb-more-row">
-            <span>${stepRows.length - shownSteps.length} more step${stepRows.length - shownSteps.length === 1 ? '' : 's'} not shown — rendering hundreds of rows at once slows every edit.</span>
+            <span>${stepRows.length - shownSteps.length} more steps not shown.</span>
             <button type="button" class="ui-btn ghost sm" onClick=${() => setStepShow(stepShow + 50)}>Show 50 more</button>
             <button type="button" class="ui-btn ghost sm" onClick=${() => setStepShow(stepRows.length)}>Show all ${stepRows.length}</button>
           </div>` : null}
           ${stepFilter && !stepRows.length ? html`<div class="ui-small ui-muted">No step matches “${stepQ.trim()}”.</div>` : null}`
-            : html`<${Empty} icon="account_tree" text="No targets yet — add one below." />`}
+            : html`<${Empty} icon="account_tree" text="No steps yet." />`}
           ${st.strategy === 'weighted' && st.targets.length ? html`
             <div class="cb-weightbar"><${ShareBar} label=${`Weight total ${weightTotal}`} value=${weightTotal} pct=${Math.min(100, weightTotal)} /></div>` : null}
           <div class="cb-add">
             <label class="sr-only" for="cb-add-q">Add a target</label>
-            <input class="ui-input" id="cb-add-q" value=${addQ} list="cb-models" placeholder="Search provider/model or combo name, or type a manual id…"
+            <input class="ui-input" id="cb-add-q" value=${addQ} list="cb-models" placeholder="Search provider/model or combo name…"
               autocomplete="off" spellcheck="false"
               onInput=${(e) => setAddQ(e.currentTarget.value)}
               onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); addTarget(); } }} />
@@ -1332,7 +1315,7 @@
                   <div class="cb-pick-group" id="cb-pick-models">Models</div>
                   ${modelIds.length ? modelIds.map((id) => row(id, capLabel(modelMetaOf(id)), false))
                     : html`<div class="ui-small ui-muted">No models match.</div>`}
-                  <div class="cb-pick-group" id="cb-pick-combos">Combos (nested steps)</div>
+                  <div class="cb-pick-group" id="cb-pick-combos">Combos</div>
                   ${comboIds.length ? comboIds.map((id) => {
                     const n = nestedOf(id);
                     const self = nestedNameOf(id) === st.name.trim();
@@ -1370,7 +1353,7 @@
                 <span class="cs-chips"><${Badge} tone=${c.skipReason ? 'warn' : 'ok'}>${c.skipReason ? 'would skip' : 'reachable'}<//></span></li>`)}</ol>
               ${test.candidates.length > 50 ? html`<div class="ui-small ui-muted">+${test.candidates.length - 50} more candidates not shown.</div>` : null}
               ${test.skipReasons && test.skipReasons.length ? html`<div class="ui-small ui-muted">Skipped steps: ${test.skipReasons.slice(0, 20).map((r) => `${r.target} — ${r.reason}`).join(' · ')}${test.skipReasons.length > 20 ? ` · +${test.skipReasons.length - 20} more` : ''}</div>` : null}`)
-            : html`<div class="ui-small ui-muted">Test cascade dry-runs the edits above against live circuit state, with a reason for every skipped step. Nothing is saved.</div>`}
+            : html`<div class="ui-small ui-muted">Test routing checks these edits without saving.</div>`}
           ${probe ? (probe.error
             ? html`<${ErrorBox} message=${`Probe failed — ${probe.error}`} />`
             : html`<div class="ui-small ui-muted">Probe results (1-token request per candidate):</div>
@@ -1378,7 +1361,6 @@
                 <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
                 ${c.latency_ms != null ? ` · ${c.latency_ms} ms` : ''}${c.detail ? ` · ${c.detail}` : ''}</span>
                 <span class="cs-chips"><${Badge} tone=${c.ok === false || c.available === false ? 'err' : 'ok'}>${c.ok === false || c.available === false ? 'failed' : 'ok'}<//></span></li>`)}</ol>`) : null}
-          <div class="ui-small ui-muted">Retries, retry delay, failover-on-429, description and per-step account subsets are honoured by the gateway. Concurrency limits, stickiness and per-step timeouts are not implemented and are not shown as fake controls — sending them is rejected (400). Unknown strategy names are also rejected instead of silently becoming Priority.</div>
         <//>
         <div class="cb-editor-foot">
           <${Button} variant="ghost" onClick=${(e) => { if (!dirty || window.uiArmConfirm(e.currentTarget, 'Confirm discard')) setPage('combos'); }}>Cancel<//>
@@ -1391,10 +1373,10 @@
     if (nameInput) nameInput.focus();
   }
 
-  // ── test cascade (read-only; keeps the legacy dry-run action) ─────────
+  // ── test routing (read-only; keeps the legacy dry-run action) ─────────
   async function openTest(combo) {
     pageCss();
-    const wrap = openDrawer(`Test cascade — ${combo.name}`,
+    const wrap = openDrawer(`Test routing — ${combo.name}`,
       `<div class="ui-small ui-muted">Resolving <code>${esc(combo.name)}</code> against the live circuit state…</div>
        <div class="ui-skel" style="height:14px;width:60%"></div>`,
       `<button type="button" class="ui-btn ghost" data-close="1">Close</button>`);
@@ -1408,7 +1390,7 @@
     }
     const chain = (res && res.candidates) || [];
     bodyEl.innerHTML = chain.length ? `
-      <div class="ui-small ui-muted">Strategy <b>${esc(stratLabel(combo.strategy))}</b> · this is the chain a request would walk, in order.</div>
+      <div class="ui-small ui-muted">Strategy <b>${esc(stratLabel(combo.strategy))}</b></div>
       <ol class="cs-chain">${chain.slice(0, 50).map((c, i) => {
         const ok = c.available !== false && !c.modelBanned;
         return `<li class="cs-node${i === 0 && ok ? ' is-sel' : ''}">
@@ -1418,11 +1400,11 @@
           <span class="cs-chips"><span class="ui-chip ${ok ? 'ok' : 'err'}"><span class="ui-dot"></span>${esc(c.modelBanned ? 'model banned' : ok ? 'reachable' : 'unavailable')}</span></span>
         </li>`;
       }).join('')}</ol>${chain.length > 50 ? `<div class="ui-small ui-muted">+${chain.length - 50} more candidates not shown.</div>` : ''}`
-      : `<div class="ui-empty">${ICON('block')}<div>No resolved candidates — every member is unknown, hidden or cooling down.</div></div>`;
+      : `<div class="ui-empty">${ICON('block')}<div>No resolved steps.</div></div>`;
   }
 
   // ════════════════════════════════════════════════════════════════════
-  // Combo Studio — three columns: picker, cascade, metrics
+  // Combo Studio — three columns: picker, routing, metrics
   // ════════════════════════════════════════════════════════════════════
   const S = { status: 'loading', error: '', combos: [], health: new Map(), q: '', sel: '', dry: null };
   let focusCombo = null; // handed over from the Combos list
@@ -1441,14 +1423,13 @@
   }
 
   function studioMid(sel) {
-    if (!sel) return `<h3>Cascade</h3><div class="ui-empty">${ICON('account_tree')}<div>Pick a combo on the left to see its chain.</div></div>`;
+    if (!sel) return `<h3>Routing</h3><div class="ui-empty">${ICON('account_tree')}<div>Pick a combo.</div></div>`;
     const cands = nCand(sel);
     const h = healthRow(sel.combo);
     const head = `<h3>${esc(sel.combo)}
-      <span class="ui-chip ${sel.healthy ? 'ok' : 'err'}"><span class="ui-dot"></span>${sel.healthy ? 'routing' : 'degraded'}</span></h3>
-      <div class="ui-small ui-muted">The first reachable member serves; every later member is a fallback.</div>`;
+      <span class="ui-chip ${sel.healthy ? 'ok' : 'err'}"><span class="ui-dot"></span>${sel.healthy ? 'routing' : 'degraded'}</span></h3>`;
     if (!cands.length) {
-      return head + `<div class="ui-empty">${ICON('block')}<div>No resolved candidates — every member is unknown, hidden or cooling down.</div></div>`;
+      return head + `<div class="ui-empty">${ICON('block')}<div>No resolved steps.</div></div>`;
     }
     const chosen = cands.find(isChosen);
     const shown = cands.slice(0, 50);
@@ -1456,7 +1437,7 @@
     const meta = [
       sel.contextLength ? `Context ${nf(sel.contextLength)} tokens` : '',
       Array.isArray(sel.modalities) && sel.modalities.length ? sel.modalities.join(' + ') : '',
-      h && h.resolved ? `resolves to ${h.resolved.length} target${h.resolved.length === 1 ? '' : 's'}` : '',
+      h && h.resolved ? `resolves to ${h.resolved.length} step${h.resolved.length === 1 ? '' : 's'}` : '',
     ].filter(Boolean).join(' · ');
     return head + `<ol class="cs-chain">${shown.map((c) => { const i = cands.indexOf(c); return `<li class="cs-node${c === chosen ? ' is-sel' : ''}">
         <span class="cs-ord">${i + 1}</span>
@@ -1477,7 +1458,7 @@
       ['Requests', nf(h.requests)],
       ['Success', h.requests ? pct(h.success_rate) : '—'],
       ['Latency', h.requests ? `${nf(h.avg_latency_ms)} ms` : '—'],
-      ['Members ready', `${h.members_available || 0} / ${(h.model_status || []).length || (h.members || []).length}`],
+      ['Steps ready', `${h.members_available || 0} / ${(h.model_status || []).length || (h.members || []).length}`],
       ['Errors', nf(h.errors)],
       ['Last used', ago(C.lastUsed.get(sel.combo))],
     ] : [['Requests', '—'], ['Success', '—'], ['Latency', '—']];
@@ -1515,14 +1496,14 @@
     }
     if (S.status === 'error' && !S.combos.length) {
       host.innerHTML = `<div class="cs-col" style="grid-column:1/-1">
-        <div class="ui-error">Could not load the live cascade — ${esc(S.error)}</div>
+        <div class="ui-error">Could not load live routing — ${esc(S.error)}</div>
         <div><button type="button" class="ui-btn" id="cs-retry">${ICON('refresh')}Retry</button></div>
       </div>`;
       return;
     }
     if (!S.combos.length) {
       host.innerHTML = `<div class="cs-col" style="grid-column:1/-1"><div class="ui-empty">${ICON('account_tree')}
-        <div>No combos to inspect yet. Create one, then watch its cascade here.</div>
+        <div>No combos yet.</div>
         <button type="button" class="ui-btn" data-goto="combos">Go to Combos</button>
       </div></div>`;
       return;
@@ -1590,7 +1571,6 @@
         <div class="ui-phead">
           <div class="ui-phead-main">
             <h1>Combos</h1>
-            <div class="ui-phead-sub">A combo is one model id backed by ordered targets. The strategy picks who serves first; the rest are fallbacks. Edit here; watch the live resolved chain in the cascade view.</div>
           </div>
         </div>
 
@@ -1613,7 +1593,7 @@
               <button type="button" class="ui-iconbtn" id="cb-sort-dir" title="Reverse sort" aria-label="Reverse sort">${ICON('arrow_downward')}</button>
             </label>
             <span class="ui-spacer"></span>
-            <button type="button" class="ui-btn ghost" id="cb-live">${ICON('account_tree')}Live cascade</button>
+            <button type="button" class="ui-btn ghost" id="cb-live">${ICON('account_tree')}Live routing</button>
             <button type="button" class="ui-btn ghost" id="cb-export">${ICON('download')}Export</button>
             <button type="button" class="ui-btn ghost" id="cb-import">${ICON('upload')}Import</button>
             <input type="file" id="cb-import-file" accept="application/json,.json" hidden aria-label="Import combos JSON">
@@ -1752,7 +1732,7 @@
             try {
               const probe = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: id }) });
               const chain = (probe && probe.candidates) || [];
-              if (!chain.length) { toast(`Nothing connected resolves ${id}`, false); b.disabled = false; return; }
+              if (!chain.length) { toast(`Nothing resolves ${id}`, false); b.disabled = false; return; }
               const providers = [...new Set(chain.map((c) => (c.model ? `${c.provider}/${c.model}` : c.provider)))];
               const baseName = `${id.replace(/^auto\//, '')}-snapshot`;
               let name = baseName;
@@ -1803,11 +1783,11 @@
                 let name = String(raw.name);
                 if (existingNames.has(name.toLowerCase())) { let n = 1; while (existingNames.has(`${name}-import${n > 1 ? '-' + n : ''}`.toLowerCase())) n++; name = `${name}-import${n > 1 ? '-' + n : ''}`; }
                 existingNames.add(name.toLowerCase());
-                if (raw.strategy && !STRATEGIES.some(([id]) => id === raw.strategy)) downgraded++;
+                if (raw.strategy && !STRATEGIES.some(([id]) => id === canonicalStrategy(raw.strategy))) downgraded++;
                 const targets = targetsOf(raw);
                 const payload = {
                   id: '', name,
-                  strategy: STRATEGIES.some(([id]) => id === raw.strategy) ? raw.strategy : 'priority',
+                  strategy: STRATEGIES.some(([id]) => id === canonicalStrategy(raw.strategy)) ? canonicalStrategy(raw.strategy) : 'priority',
                   enabled: raw.enabled !== false,
                   tags: Array.isArray(raw.tags) ? raw.tags : [],
                   ...(raw.description ? { description: raw.description } : {}),
@@ -1846,14 +1826,13 @@
   };
 
   PAGES.combostudio = {
-    title: 'Combos · Live cascade',
+    title: 'Combos · Live routing',
     body() {
       pageCss();
       return `<div class="ui-page" id="cs-page">
         <div class="ui-phead">
           <div class="ui-phead-main">
-            <h1>Live cascade</h1>
-            <div class="ui-phead-sub">Read-only live view: what each combo resolves to right now (health, cooldowns, counters). To change a combo, edit it on the Combos page — this view never edits.</div>
+            <h1>Live routing</h1>
           </div>
         </div>
 
@@ -1862,7 +1841,7 @@
             <label class="ui-search">${ICON('search')}<input id="cs-q" type="search" placeholder="Search combos" aria-label="Search combos" autocomplete="off"></label>
             <span class="ui-spacer"></span>
             <button type="button" class="ui-btn ghost" id="cs-refresh">${ICON('refresh')}Refresh</button>
-            <button type="button" class="ui-btn primary" id="cs-resolve">${ICON('bolt')}Resolve chain</button>
+            <button type="button" class="ui-btn primary" id="cs-resolve">${ICON('bolt')}Resolve</button>
           </div>
           <div class="cs-cols" id="cs-cols"></div>
         </div>

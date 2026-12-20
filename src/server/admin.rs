@@ -1278,8 +1278,8 @@ pub fn apply_connection(
     // Shape rules hold for every stored base URL (http/https only, no
     // embedded credentials, fragment, whitespace, or control chars) while
     // internal hosts stay allowed: a local vLLM endpoint is a legitimate
-    // operator choice, and the probe path applies the public-only policy
-    // where a stored row could otherwise become an internal scanner.
+    // operator choice, and every lane (probe included) dials the stored
+    // base the same way.
     if let Some(base) = conn.base_url.as_deref() {
         crate::server::providers_admin::validate_base_url(
             base,

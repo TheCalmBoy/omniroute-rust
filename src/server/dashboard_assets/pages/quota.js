@@ -204,10 +204,10 @@
     const cell = (label, val, cls, sub) => `<dl class="pq-kpi ${cls || ''}"><dt>${esc(label)}</dt><dd class="num">${Number(val) || 0}${sub ? `<small>${esc(sub)}</small>` : ''}</dd></dl>`;
     return `<div class="pq-kpis">
       ${cell('Accounts', t.total, '', t.reporting + ' with a quota window · ' + (t.total - t.reporting) + ' without')}
-      ${cell('Critical', t.critical, 'critical', 'under 10% left, or near the cutoff')}
-      ${cell('Warning', t.warning, 'warning', 'under 25% left, or near the cutoff')}
-      ${cell('Healthy', t.healthy, 'healthy', 'no window under 25% left')}
-      ${cell('Unknown', t.unknown, 'unknown', 'no quota window reported')}
+      ${cell('Critical', t.critical, 'critical', '≤10% left or near cutoff')}
+      ${cell('Warning', t.warning, 'warning', '≤25% left or near cutoff')}
+      ${cell('Healthy', t.healthy, 'healthy')}
+      ${cell('Unknown', t.unknown, 'unknown')}
     </div>`;
   }
 
@@ -229,7 +229,7 @@
     return `<div class="ui-card"><div class="ui-card-body">
       <div class="ui-empty">
         <span class="material-symbols-outlined" aria-hidden="true">${filtered ? 'filter_alt_off' : 'tune'}</span>
-        <p>${filtered ? 'No account matches these filters.' : 'No connected providers yet — add a provider connection first.'}</p>
+        <p>${filtered ? 'No account matches these filters.' : 'No connected providers yet.'}</p>
       </div>
       ${filtered ? '<div class="pq-empty-actions"><button class="ui-btn" data-act="clear-filters">Clear filters</button></div>' : ''}
     </div></div>`;
@@ -294,17 +294,13 @@
             <button class="ui-btn ghost sm" data-act="pool-delete" data-pool="${esc(pool.id)}">Delete</button>
           </span>
         </div>
-        ${wins ? `<div class="pq-pool-wins">${wins}</div>` : '<div class="ui-muted ui-small">No budgets set — this pool does not limit anything yet.</div>'}
+        ${wins ? `<div class="pq-pool-wins">${wins}</div>` : '<div class="ui-muted ui-small">No budgets set.</div>'}
         ${members.length ? `<div class="ui-muted ui-small">Members: ${members.slice(0, 12).map((m) => esc(typeof m === 'object' ? ((m.provider ? m.provider + '/' : '') + (m.connection_id || '')) : m)).join(', ')}${members.length > 12 ? ' +' + (members.length - 12) + ' more' : ''}</div>` : ''}
       </div>`;
     }).join('');
     return `<div class="ui-card"><div class="ui-card-body">
-      <p class="ui-small" style="margin:0 0 10px">One budget that many accounts drain together.
-        Example: 3 accounts share 10,000 a day — their use adds up against that one 10,000, on top of
-        each account's own limits. If one account runs out on its own, only that account is skipped and
-        the others keep using the pool; the pool stops everyone only when the combined use hits the limit.</p>
       ${cards ? `<div class="pq-agg">${cards}</div>`
-        : '<div class="ui-muted">No pools yet. Create one when several accounts share a single upstream budget.</div>'}
+        : '<div class="ui-muted">No pools yet.</div>'}
       <details style="margin-top:12px"><summary class="ui-small">Create a pool</summary>
         <div class="pq-acct-tools" style="margin-top:8px">
           <label class="ui-small">Id <input class="ui-input" id="pq-pool-id" placeholder="shared-daily" autocomplete="off"></label>
@@ -318,7 +314,7 @@
           <label class="ui-small" style="flex:1 1 260px">Member connection ids (comma separated) <input class="ui-input" id="pq-pool-members" placeholder="conn-a1, conn-a2" autocomplete="off"></label>
           <button class="ui-btn primary" data-act="pool-create">Create pool</button>
         </div>
-        <div class="ui-muted ui-small">Members may name connections that do not exist yet. For a unit that is not tokens or requests, set how many of that unit 1,000 tokens cost, so use can be converted.</div>
+        <div class="ui-muted ui-small">Units other than tokens or requests need a rate per 1,000 tokens.</div>
       </details>
       </div></div>`;
   }
@@ -343,7 +339,7 @@
         .sort((a, b) => Number(b[1]) - Number(a[1])) : [];
     const cell = (label, val) => `<dl class="pq-kpi"><dt>${esc(label)}</dt><dd class="num">${esc(val)}</dd></dl>`;
     return `<div class="ui-card"><div class="ui-card-head"><h2>Account selection</h2>
-      <span class="ui-muted ui-small">mode ${esc(s.mode || 'smart')} · conversations stay pinned to one account so its prompt cache stays warm; new ones spread by quota headroom. Change mode/thresholds in Settings.</span></div>
+      <span class="ui-muted ui-small">mode ${esc(s.mode || 'smart')}</span></div>
       <div class="ui-card-body">
       <div class="pq-kpis">
         ${cell('Selections', fmtInt(s.selections))}
@@ -371,7 +367,7 @@
     const cooldowns = (Array.isArray(l.cooldowns) ? l.cooldowns : []).filter((c) => c && typeof c === 'object');
     if (!models.length && !cooldowns.length) {
       return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2></div>
-        <div class="ui-card-body ui-muted">Nothing learned yet — intervals appear after the gateway sees rate-limit (429) responses and narrows each provider+model limit from them.</div></div>`;
+        <div class="ui-card-body ui-muted">Nothing learned yet.</div></div>`;
     }
     const dimLabel = { rpm: 'req/min', rpd: 'req/day', tpm: 'tok/min', tpd: 'tok/day', rph: 'req/hour', tph: 'tok/hour' };
     const rows = [];
@@ -392,8 +388,7 @@
       }
     }
     const shown = rows.slice(0, 50);
-    return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2>
-      <span class="ui-muted ui-small">estimated from rate-limit (429) replies — the true limit sits inside each range; routing slows down near these estimates, and limits you set always win</span></div>
+    return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2></div>
       <div class="ui-card-body">
       ${rows.length ? `<div class="pq-table-wrap" tabindex="0" role="region" aria-label="Learned rate limits table"><table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Limit</th>
         <th class="num">Estimated range</th><th class="num">Confidence</th><th class="num">Evidence</th></tr></thead>
@@ -860,11 +855,10 @@
           <button data-act="density" data-density="comfortable" aria-pressed="${state.density === 'comfortable'}">Comfortable</button>
           <button data-act="density" data-density="compact" aria-pressed="${state.density === 'compact'}">Compact</button>
         </div>
-        ${!state.detail && !state.detailError ? '<span class="ui-muted ui-small">Reading upstream + local windows…</span>' : ''}
+        ${!state.detail && !state.detailError ? '<span class="ui-muted ui-small">Reading quota…</span>' : ''}
       </div>`;
     const shell = (inner) => `<section class="pq-section" aria-labelledby="pq-providers-title">
       <div class="pq-section-head"><h2 id="pq-providers-title">Providers</h2>
-        <span class="ui-muted">tightest window first · real used / left / total per window · accounts on expand</span>
         <span class="ui-spacer"></span>
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh subscription</button>
         <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh free-lane list</button>
@@ -908,7 +902,7 @@
     const unknownOpen = state.unknownOpen || forceUnknown;
     const unknownHtml = unknown.length ? `<section class="pq-unknown" aria-label="Providers with no quota reported">
         <div class="pq-unknown-head"><b>No quota reported</b>
-          <span class="ui-muted ui-small">${unknown.length} provider${unknown.length === 1 ? '' : 's'} · ${unknownAccts} account${unknownAccts === 1 ? '' : 's'} — upstream sends no quota window, so there is nothing honest to chart. Accounts and cutoffs still work.</span>
+          <span class="ui-muted ui-small">${unknown.length} provider${unknown.length === 1 ? '' : 's'} · ${unknownAccts} account${unknownAccts === 1 ? '' : 's'}</span>
           ${forceUnknown ? '' : `<button class="ui-btn ghost sm" data-act="unknown-toggle" aria-expanded="${unknownOpen}">${unknownOpen ? 'Collapse' : 'Show providers'}</button>`}</div>
         ${unknownOpen ? `<div class="pq-unknown-grid">${unknown.map(({ g, rows }) => providerHtml(g, rows)).join('')}</div>` : ''}
       </section>` : '';
@@ -916,7 +910,7 @@
       (shownKnown.length ? `<div class="pq-tiles">${shownKnown.map(({ g, rows }) => providerHtml(g, rows)).join('')}</div>` : '')
       + unknownHtml
       + `<div class="ui-small ui-muted">${visibleGroups.length} of ${groups.length} providers · `
-      + `${shownRows} of ${totalRows} accounts · combined bars count every account, filters only narrow the account rows</div>`
+      + `${shownRows} of ${totalRows} accounts</div>`
       + (known.length > shownKnown.length
         ? `<div><button class="ui-btn ghost" data-act="list-more">Show ${Math.min(50, known.length - shownKnown.length)} more providers</button></div>`
         : ''));
@@ -927,12 +921,9 @@
     return `<div class="pq-detail">
       ${providersHtml()}
       ${pools ? `<section class="pq-section" aria-labelledby="pq-pools-title">
-        <div class="pq-section-head"><h2 id="pq-pools-title">Shared pools</h2>
-          <span class="ui-muted">one budget, many accounts</span>
-          <span class="ui-chip pq-source">pools</span></div>${pools}</section>` : ''}
+        <div class="pq-section-head"><h2 id="pq-pools-title">Shared pools</h2></div>${pools}</section>` : ''}
       <section class="pq-section" aria-labelledby="pq-routing-title">
-        <div class="pq-section-head"><h2 id="pq-routing-title">How routing uses quota</h2>
-          <span class="ui-muted">account selection and limits learned from rate-limit responses</span></div>
+        <div class="pq-section-head"><h2 id="pq-routing-title">Routing</h2></div>
         ${selectionHtml()}${learnedHtml()}</section>
     </div>`;
   }
@@ -954,7 +945,7 @@
     state.learned = learned && typeof learned === 'object' ? learned : null;
     state.detail = { accountQuotas, usage, opencodeUsage, opencodeFree };
     state.detailError = failed.length
-      ? 'Could not read ' + failed.join(', ') + ' — those parts are missing below, not empty.'
+      ? 'Could not read ' + failed.join(', ') + '.'
       : null;
     paint();
   }
@@ -1075,12 +1066,11 @@
         <select class="ui-select" id="pq-d-tier">
           ${TIERS.map(([id, label]) => `<option value="${esc(id || 'unknown')}"${(a.tier || 'unknown') === (id || 'unknown') ? ' selected' : ''}>${esc(label)}</option>`).join('')}
         </select></div>
-      <div class="ui-help">How accounts sign in comes from each connection, so it is not set here.</div>
 
       <div class="ui-eyebrow">Limits</div>
       <div class="ui-field"><label for="pq-d-cutoff">Cutoff (requests in the last minute, whole provider)</label>
         <input class="ui-input" id="pq-d-cutoff" type="number" min="0" step="1" value="${a.cutoff == null ? '' : Number(a.cutoff)}" placeholder="empty = no threshold">
-        <div class="ui-help">At 70% of this number the provider shows as warning, at 90% as critical. Leave empty for no cutoff.</div></div>
+        <div class="ui-help">Warning at 70%, critical at 90%. Empty = no cutoff.</div></div>
       <div class="ui-field"><label for="pq-d-balance">Balance</label>
         <input class="ui-input" id="pq-d-balance" type="number" step="0.01" value="${a.balance == null ? '' : Number(a.balance)}" placeholder="optional"></div>
       <div class="ui-field"><label for="pq-d-currency">Currency</label>
@@ -1259,9 +1249,9 @@
   // state + cutoffs; Limits = budgets you configure; Sharing = how a
   // provider budget splits across API keys. Old pages alias here.
   const QTABS = [
-    ['overview', 'Provider quota', 'Live rate-window state and cutoffs'],
-    ['limits', 'Limits', 'Budgets you configure per provider/account'],
-    ['share', 'Sharing', 'How each budget splits across API keys'],
+    ['overview', 'Provider quota'],
+    ['limits', 'Limits'],
+    ['share', 'Sharing'],
   ];
   let qtab = 'overview';
   const page = {
@@ -1274,13 +1264,11 @@
         <div class="ui-phead">
           <div class="ui-phead-main">
             <h1>Quota</h1>
-            <div class="ui-phead-sub">Provider quota is the live state; Limits are the budgets you set; Sharing is how a budget splits across keys.</div>
           </div>
         </div>
         <div class="ui-tabs" role="tablist" aria-label="Quota sections">
-          ${QTABS.map(([id, label, sub]) => `<button type="button" role="tab" id="pq-tab-${id}"
-            aria-selected="${qtab === id}" aria-controls="pq-section" data-qtab="${id}"
-            title="${esc(sub)}">${esc(label)}</button>`).join('')}
+          ${QTABS.map(([id, label]) => `<button type="button" role="tab" id="pq-tab-${id}"
+            aria-selected="${qtab === id}" aria-controls="pq-section" data-qtab="${id}">${esc(label)}</button>`).join('')}
         </div>
         <div id="pq-section" role="tabpanel" aria-labelledby="pq-tab-${qtab}"></div>
       </div>`;

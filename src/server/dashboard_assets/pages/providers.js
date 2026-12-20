@@ -271,7 +271,7 @@
         if (id === 'anthropic') return 'Claude (Anthropic Messages)';
         if (id === 'gemini' || id === 'google' || id === 'antigravity') return 'Gemini';
         if (id === 'codex') return 'OpenAI Responses';
-        return 'Provider default — catalogue does not report protocol yet';
+        return 'Provider default — catalog does not report protocol yet';
       };
       // Model-id prefix (TS style): each provider owns a short prefix so
       // the same model on two providers never mixes — cf/glm-4.7-flash vs
@@ -328,9 +328,7 @@
       const executorOnly = (p) => !!(p && (p.requiresExecutor === true
         || p.kind === 'executor' || p.baseUrlKind === 'executor'
         || (provOf(p) && provOf(p).kind === 'executor')));
-      const executorLine = 'Executor required — this provider has no '
-        + 'OpenAI-compatible API root to paste. It needs a dedicated gateway '
-        + 'executor, so it cannot be added as a base-URL connection yet.';
+      const executorLine = 'Executor required — no API root to paste, so this provider cannot be added yet.';
       const fmtVerified = (v) => { if (v == null || v === '') return '';
         const d = typeof v === 'number' ? new Date(v < 1e12 ? v * 1000 : v)
           : new Date(String(v));
@@ -348,7 +346,7 @@
       const baseLine = (p) => executorOnly(p) ? executorLine
         : (p && p.resolvedBaseUrl)
           ? p.resolvedBaseUrl + (p.resolvedBaseUrlSource ? ' (' + p.resolvedBaseUrlSource + ')' : '')
-          : ((p && p.baseUrlUnknownReason) || 'Base URL not catalogued — asked for when adding');
+          : ((p && p.baseUrlUnknownReason) || 'Base URL not in catalog — asked for when adding');
       const catTone = (c) => (c === 'permanent' || c === 'keyless') ? 'ok'
         : (c === 'credits' || c === 'trial') ? 'warn' : '';
       const catLabel = (c) => ({ permanent:'permanent free', keyless:'keyless', credits:'credits',
@@ -556,8 +554,8 @@
       const closeDetail = () => { setDetail(null); hostTabs(true);
         try { history.pushState(null, '', '/dashboard/providers'); } catch (e) {} };
       const nokey = data.conns.filter((c) => rowStatus(c, meta(c.provider)).k === 'nokey').length;
-      const sub = data.loading && !data.conns.length ? 'Loading connections…' : data.error ? 'Connections unavailable'
-        : [groups.length + ' providers', data.conns.length + ' connections',
+      const sub = data.loading && !data.conns.length ? 'Loading accounts…' : data.error ? 'Accounts unavailable'
+        : [groups.length + ' providers', data.conns.length + ' accounts',
            data.modelCount ? data.modelCount + ' models routable' : '',
            nokey ? nokey + ' without a credential' : ''].filter(Boolean).join(' · ');
       const clearF = () => { setFilt({ cat:'', media:'', model:'', free:false }); setQ(''); };
@@ -574,7 +572,7 @@
           <${Toolbar} label="Provider filters" wrap>
             <div class="pv2-search"><${Search} label="Search providers, accounts, models"
               placeholder="Search providers, accounts, models" value=${q} onInput=${setQ} /></div>
-            <${Segmented} label="Connection state" value=${mode} onChange=${setMode}
+            <${Segmented} label="Account state" value=${mode} onChange=${setMode}
               options=${[{ value:'all', label:'All' }, { value:'configured', label:'Configured' },
                 { value:'errors', label:'Errors' }]} />
             <span class="pv2-popwrap">
@@ -596,7 +594,7 @@
                   <${Button} variant="ghost" sm onClick=${() => setPop(false)}>Done<//></div>
               </div>`}
             </span><${Spacer} />
-            <${Button} variant="primary" icon="add" title="Custom provider — catalog providers add directly from their card below"
+            <${Button} variant="primary" icon="add" title="Custom provider"
               onClick=${() => setDrawer({ kind:'provider', source:'custom' })}>Add custom provider<//>
           <//>
           ${data.loading && !data.conns.length ? html`<${Skeleton} rows=${4} label="Loading providers" />`
@@ -614,7 +612,7 @@
           <p class="ui-small ui-muted">${drawer.running ? 'Testing ' + ((drawer.summary.done || 0) + 1) + ' of ' + (drawer.summary.total || 0) + ' · ' : ''}${drawer.mode} · ${drawer.summary.done || 0}/${drawer.summary.total || 0} tested ·
             ${drawer.summary.passed || 0} passed${drawer.summary.failed ? ' · ' + drawer.summary.failed + ' failed' : ''}</p>
           ${drawer.results.length ? html`<div class="ui-table-wrap" tabindex="0" aria-label="Test results table">
-            <table class="ui-tbl"><thead><tr><th>Connection</th><th>Provider</th><th>Verdict</th>
+            <table class="ui-tbl"><thead><tr><th>Account</th><th>Provider</th><th>Verdict</th>
             <th class="num">Latency</th><th>Detail</th></tr></thead><tbody>
             ${drawer.results.map((r) => html`<tr key=${r.connectionId || r.connectionName}>
               <td>${r.connectionName || r.provider || '—'}</td><td class="ui-mono">${r.provider || ''}</td>
@@ -622,7 +620,7 @@
               <td class="num">${r.latencyMs ? r.latencyMs + 'ms' : '—'}</td>
               <td class="ui-small ui-muted">${String(r.error || (r.diagnosis && r.diagnosis.type) || '').slice(0, 90)}</td></tr>`)}
             </tbody></table></div>`
-          : html`<${Empty} icon="info" text="No active connection in this group." />`}
+          : html`<${Empty} icon="info" text="No active account in this group." />`}
         <//>`}
         ${onboard && OnboardModal()}
       </div>`;
@@ -687,9 +685,6 @@
         return html`<section class="pv2-sec" aria-label="Free provider catalog">
           <div class="pv2-sechead"><h2>Free provider catalog</h2>
             <span class="ui-muted">${cat.total} providers</span></div>
-          <p class="ui-small ui-muted">Browse the whole catalog — no search needed. Chips narrow it;
-            Add onboards directly (discovery, probe, quota defaults), no setup drawer.
-            One account per provider; don't abuse free tiers.</p>
           <div class="pv2-cat-tools">
             <div class="pv2-search"><${Search} label="Search the free catalog"
               placeholder="Search catalog providers, models…" value=${catF.q}
@@ -741,7 +736,7 @@
               ? html`<${ErrorBox} message=${'Could not load the free catalog — ' + cat.error}
                   onRetry=${() => loadCatalog(catF, 0, false)} />`
               : !cat.providers.length
-                ? html`<${Empty} icon="search_off" text="No catalog provider matches these chips."
+                ? html`<${Empty} icon="search_off" text="No catalog provider matches these filters."
                     action=${html`<${Button} variant="ghost"
                       onClick=${() => setCatF({ q:'', cats:[], caps:[], tags:[], key:'', card:'',
                         sort:'category', status:'active', hideConnected:true })}>Clear filters<//>`} />`
@@ -776,8 +771,8 @@
         const provLine = provenanceLine(p);
         const submit = async () => {
           if (executor) { setO({ error:executorLine }); return; }
-          if (needsKey && !o.key.trim()) { setO({ error:'Paste your API key first — or get one from the signup link.' }); return; }
-          if (needsBase && !o.base.trim()) { setO({ error:'This provider has no catalogued base URL — paste its API root.' }); return; }
+          if (needsKey && !o.key.trim()) { setO({ error:'Paste your API key first.' }); return; }
+          if (needsBase && !o.base.trim()) { setO({ error:'No catalog base URL — paste its API root.' }); return; }
           setO({ busy:true, error:'' });
           try {
             const body = { probe:o.probe };
@@ -801,12 +796,12 @@
                 title=${tosEvidence}>source</a>)` : ''}</dd>`}
           <dt>Base URL</dt><dd>${executor
             ? html`<span>${executorLine}</span>${(provOf(p) && provOf(p).root) || p.resolvedBaseUrl
-                ? html`<br /><span class="ui-small ui-muted">Catalogued endpoint:{' '}
+                ? html`<br /><span class="ui-small ui-muted">Catalog endpoint:{' '}
                     <span class="ui-mono">${(provOf(p) && provOf(p).root) || p.resolvedBaseUrl}</span></span>` : ''}`
             : html`<span class="ui-mono">${baseLine(p)}</span>`}${provLine
             ? html`<br /><span class="ui-small ui-muted">${provLine}</span>` : ''}</dd>
           <dt>Free models</dt><dd>${num(p.activeModelCount)} active${p.modelCount != null && num(p.modelCount) !== num(p.activeModelCount)
-            ? ' of ' + num(p.modelCount) + ' catalogued' : ''}</dd>
+            ? ' of ' + num(p.modelCount) + ' in catalog' : ''}</dd>
           ${arr(p.tags).filter((t) => !(hasTosDetail && String(t).indexOf('tos:') === 0)).length > 0
             && html`<dt>Tags</dt><dd>${arr(p.tags)
               .filter((t) => !(hasTosDetail && String(t).indexOf('tos:') === 0))
@@ -877,7 +872,7 @@
               && html`<div class="pv2-verdict" role="status"><span>${executorLine}</span></div>`}
             ${o.mode === 'add' && !result && !executor && html`<div class="pv2-stack">
               ${needsKey && html`<${Field} id="pv2-ob-key" label="API key"
-                  help=${'Paste your ' + (p.name || p.id) + ' key. It is stored with the connection, never shown again in full, and used to discover and probe models before anything routes to them.'}>
+                  help="Stored with the account; shown masked after saving.">
                   <input class="ui-input" id="pv2-ob-key" type="password" autocomplete="off"
                     spellcheck="false" placeholder="sk-…" value=${o.key} autoFocus
                     onInput=${(e) => setO({ key:e.currentTarget.value })} /><//>`}
@@ -887,19 +882,16 @@
                     <input class="ui-input" id="pv2-ob-base" spellcheck="false"
                       placeholder="https://api.example.com/v1" value=${o.base}
                       onInput=${(e) => setO({ base:e.currentTarget.value })} /><//>`
-                : html`<details class="pv2-adv"><summary>Base URL (catalogued)</summary>
+                : html`<details class="pv2-adv"><summary>Base URL (catalog)</summary>
                     <div class="pv2-stack" style="margin-top:var(--sp-3)">
                       <${Field} id="pv2-ob-base2" label="Base URL override"
-                        help=${'Catalogued as ' + baseLine(p) + '. Leave as-is unless your account uses another endpoint — your key goes to the host you set here.'}>
+                        help=${'Catalog: ' + baseLine(p) + '. Your key goes to the host you set here.'}>
                         <input class="ui-input" id="pv2-ob-base2" spellcheck="false" value=${o.base}
                           onInput=${(e) => setO({ base:e.currentTarget.value })} /><//>
                     </div></details>`}
               <label class="pv2-check"><input type="checkbox" checked=${o.probe}
                 onChange=${(e) => setO({ probe:e.currentTarget.checked })} />
-                Probe models with a tiny request each (max 20) — proves the key works before routing</label>
-              <span class="ui-small ui-muted">One click adds the connection, applies catalog quota
-                defaults, and keeps only models that answer. The model prefix is the catalog
-                default; change it later in Edit provider if you ever need to.</span>
+                Probe models before routing (max 20)</label>
             </div>`}
             <div class="pv2-foot">
               <${Button} variant="ghost" onClick=${close}>${result ? 'Done' : 'Cancel'}<//>
@@ -923,7 +915,7 @@
                   : executor
                     ? html`<${Button} variant="primary" disabled>Executor required — cannot add yet<//>`
                     : html`<${Button} variant="primary" icon="add" disabled=${o.busy} onClick=${submit}>
-                        ${o.busy ? 'Adding — discovering and probing…' : 'Add provider'}<//>`}
+                        ${o.busy ? 'Adding…' : 'Add provider'}<//>`}
             </div>
           </div>
         </div>`;
@@ -959,7 +951,7 @@
           const kinds = {}; g.conns.forEach((c) => { const k = rowStatus(c, p).k;
             kinds[k] = (kinds[k] || 0) + 1; });
           const proto = protocolOf(g.id);
-          const protoShort = proto.indexOf('catalogue does not report') >= 0 ? ''
+          const protoShort = proto.indexOf('catalog does not report') >= 0 ? ''
             : proto.replace(' (Anthropic Messages)', '').replace('-compatible', '');
           const host = p.baseUrl ? String(p.baseUrl).replace(/^https?:\/\//, '').replace(/\/.*$/, '')
             : (g.conns.map(cBase).find(Boolean) || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
@@ -1047,10 +1039,10 @@
                 <${Button} variant="ghost" sm disabled=${busy === 'testall'}
                   onClick=${() => batchTest('provider', g.id)}>Test<//></span></div>
           </article>`; };
-        const section = (title, count, blurb, tiles) => tiles.length ? html`
+        const section = (title, count, tiles) => tiles.length ? html`
           <section class="pv2-sec"><div class="pv2-sechead"><h2>${title}</h2>
             <span class="ui-muted">${count}</span></div>
-            <p class="ui-small ui-muted">${blurb}</p><div class="pv2-grid">${tiles}</div></section>` : null;
+            <div class="pv2-grid">${tiles}</div></section>` : null;
         return html`<div>
           <div class="pv2-legend" aria-label="Provider summary">
             <span class="pv2-leg"><b>${gs.length} / ${total}</b>Total</span>
@@ -1059,18 +1051,15 @@
             <span class=${'pv2-leg' + (bad ? ' bad' : '')}><b>${bad}</b>Errors</span>
             ${data.stats && data.stats.allDisabled ? html`<span class="pv2-leg"><b>${data.stats.allDisabled}</b>All disabled</span>` : null}
           </div>
-          ${section('API key providers', keyed.length,
-            'Providers you reach with a key you paste in. Same request shape as OpenAI or Anthropic.', keyed.map(tile))}
-          ${section('OAuth providers', oauth.length,
-            'Providers that authorise through a browser sign-in instead of a key.', oauth.map(tile))}
+          ${section('API key providers', keyed.length, keyed.map(tile))}
+          ${section('OAuth providers', oauth.length, oauth.map(tile))}
           ${!gs.length && html`<${Empty} icon="dns"
-            text=${data.conns.length ? 'No configured provider matches these filters — the catalog below is unaffected.'
-              : 'No provider is connected yet — add one from the catalog below to start routing.'}
+            text=${data.conns.length ? 'No configured provider matches these filters.'
+              : 'No provider connected yet — add one from the catalog below.'}
             action=${data.conns.length ? html`<${Button} variant="ghost" onClick=${clearF}>Clear filters<//>` : null} />`}
           ${mode === 'all' && CatalogSection()}
           ${av.length || availAll.length ? html`<section class="pv2-sec"><div class="pv2-sechead"><h2>Other known services</h2>
             <span class="ui-muted">${av.length} available${addTag ? ' with this tag' : ''}</span></div>
-            <p class="ui-small ui-muted">Paid and sign-in services outside the free catalog. Pick one and paste a key — no setup drawer, no prefix to choose first. OAuth, cookie and no-key providers open their own page instead.</p>
             <div class="pv2-tagrow" role="group" aria-label="Filter available providers by tag">
               ${[['','All'],['free','Free tier'],['nokey','No key needed'],['oauth','OAuth'],['cookie','Cookie'],['aggregator','Aggregator'],['search','Search'],['vision','Vision input'],['local','Local']]
                 .map(([id, label]) => { const n = id ? availAll.filter((p) => tagOf(p).includes(id)).length : availAll.length;
@@ -1090,8 +1079,8 @@
                 <div class="pv2-grow"><h3 title=${p.id}>${p.name || p.id}</h3>
                 <span class="ui-small ui-muted">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ')}</span></div>
                 <${Icon} name="add" /></div>
-              <p class="pv2-add-desc" title=${p.freeNote || ''}>${p.freeNote || 'No free-tier note in the catalogue for this provider.'}</p>
-              <div class="pv2-chips pv2-add-chips">${p.freeTier && html`<${Badge} tone="ok">Free<//>`}
+              <p class="pv2-add-desc" title=${p.freeNote || ''}>${p.freeNote || 'No free-tier note in the catalog.'}</p>
+              <div class="pv2-chips pv2-add-chips">${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
                 ${p.deprecated && html`<${Badge} tone="warn">deprecated<//>`}
                 ${authLabel && html`<${Badge}>${authLabel}<//>`}
                 ${p.category && p.category !== 'apikey' && html`<${Badge}>${p.category}<//>`}</div>
@@ -1099,7 +1088,7 @@
                 <span class="ui-small">${direct ? 'Add key' : 'Open'}</span></div></article>`; })}</div>
             ${av.length > addShow && html`<div class="pv2-showmore"><${Button} variant="ghost" sm
               onClick=${() => setAddShow(addShow + 48)}>Show more<//>
-              <span class="ui-small ui-muted">Showing ${Math.min(addShow, av.length)} of ${av.length} — the rest are one click away, no search needed.</span></div>`}`
+              <span class="ui-small ui-muted">Showing ${Math.min(addShow, av.length)} of ${av.length}</span></div>`}`
             : html`<${Empty} icon="dns" text="No available provider carries this tag." />`}
           </section>` : null}
         </div>`;
@@ -1380,8 +1369,8 @@
               <span title=${c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)'}>#${g.conns.indexOf(c) + 1}</span></div>
             <div class="pv2-row-main">
               <div class="pv2-row-name">${c.name || c.id}
-                <button class="pv2-idchip" title="Copy connection ID"
-                  onClick=${() => copyText(c.id, 'connection ID')}>id ${shortId(c.id)}</button>
+                <button class="pv2-idchip" title="Copy account ID"
+                  onClick=${() => copyText(c.id, 'account ID')}>id ${shortId(c.id)}</button>
                 ${keyChip(c)}
               </div>
               <div class="pv2-chips">
@@ -1407,12 +1396,12 @@
                   await patchConn(c.id, { enabled: e.currentTarget.checked });
                   say(e.currentTarget.checked ? 'Account enabled' : 'Account disabled'); reload(); })} /></label>
               ${firstConn && c.id === firstConn.id && html`<${IconButton} icon="sync" title=${b === 'sync' ? 'Syncing models…' : 'Sync models'} disabled=${b === 'sync'} onClick=${syncProvider} />`}
-              <${IconButton} icon="edit" title="Edit connection" onClick=${() => od({ kind:'conn', conn:c })} />
+              <${IconButton} icon="edit" title="Edit account" onClick=${() => od({ kind:'conn', conn:c })} />
               <${IconButton} icon="lan" title="Set random proxy from pool" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
-              <${IconButton} icon="delete" title="Delete connection" onClick=${(e) => {
+              <${IconButton} icon="delete" title="Delete account" onClick=${(e) => {
                 if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
-                  say('Connection deleted'); reload(); }); }} />
+                  say('Account deleted'); reload(); }); }} />
             </div>
           </div>`; };
         const acctCard = (c) => { const st = rowStatus(c, p);
@@ -1423,8 +1412,8 @@
                 onChange=${() => toggleSel(c.id)} />
               <div class="pv2-grow pv2-row-main">
                 <div class="pv2-row-name">${c.name || c.id}
-                  <button class="pv2-idchip" title="Copy connection ID"
-                    onClick=${() => copyText(c.id, 'connection ID')}>id ${shortId(c.id)}</button></div>
+                  <button class="pv2-idchip" title="Copy account ID"
+                    onClick=${() => copyText(c.id, 'account ID')}>id ${shortId(c.id)}</button></div>
                 ${keyChip(c)}
               </div>
               <${Badge} tone=${st.tone} dot>${st.label}<//>
@@ -1444,12 +1433,12 @@
                 onChange=${(e) => doAct('toggle', async () => {
                   await patchConn(c.id, { enabled: e.currentTarget.checked }); reload(); })} /></label>
               ${firstConn && c.id === firstConn.id && html`<${IconButton} icon="sync" title=${b === 'sync' ? 'Syncing models…' : 'Sync models'} disabled=${b === 'sync'} onClick=${syncProvider} />`}
-              <${IconButton} icon="edit" title="Edit connection" onClick=${() => od({ kind:'conn', conn:c })} />
+              <${IconButton} icon="edit" title="Edit account" onClick=${() => od({ kind:'conn', conn:c })} />
               <${IconButton} icon="lan" title="Set random proxy from pool" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
-              <${IconButton} icon="delete" title="Delete connection" onClick=${(e) => {
+              <${IconButton} icon="delete" title="Delete account" onClick=${(e) => {
                 if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
-                  say('Connection deleted'); reload(); }); }} />
+                  say('Account deleted'); reload(); }); }} />
             </div></article>`; };
         const models = arr(p.models);
         // Rich model rows: union catalogue + per-account synced/manual +
@@ -1481,7 +1470,7 @@
             (hide ? 'Hide ' : 'Show ') + m + ' on ' + targets.length + ' accounts?', hide ? 'Hide' : 'Show')) return;
           const r = await batchVisibility(hide ? 'hide' : 'show', [m], { provider:g.id });
           say((hide ? 'Hidden ' : 'Shown ') + m + ' on ' + r.connections_updated
-            + '/' + r.connections_matched + ' account(s)'); reload(); });
+            + '/' + r.connections_matched + ' accounts'); reload(); });
         const testModel = (m) => doAct('mtest', async () => {
           const c = g.conns.find((x) => x.enabled) || g.conns[0];
           if (!c) { say('No account to test with', false); return; }
@@ -1495,7 +1484,7 @@
           <div><${Button} variant="ghost" sm icon="arrow_back" onClick=${back}>All providers<//></div>
           <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIcon} p=${p} /></span>
             <div class="pv2-grow"><h2 style="margin:0">${p.name || g.id}</h2>
-              <span class="ui-small ui-muted">${g.conns.length} connection${g.conns.length === 1 ? '' : 's'}
+              <span class="ui-small ui-muted">${g.conns.length} account${g.conns.length === 1 ? '' : 's'}
               ${g.st.ok ? ' · ' + g.st.ok + ' connected' : ''}${g.st.err ? ' · ' + g.st.err + ' error' : ''}
               ${g.st.off ? ' · ' + g.st.off + ' disabled' : ''}</span></div>
             <${Button} variant="ghost" icon="play_arrow" disabled=${b === 'testall'}
@@ -1508,21 +1497,17 @@
             <dl class="pv2-facts">
               <dt>Provider ID</dt><dd class="ui-mono">${g.id}</dd>
               <dt>Model prefix</dt><dd><span class="ui-mono">${prefixOf(g.id)}/</span>
-                <span class="ui-small ui-muted">— callers ask for
-                <span class="ui-mono">${gatewayId(g.id, models[0] || 'model-name')}</span>
-                to get this provider's copy, even if another provider has the same model.
-                Aggregator models keep their own inner prefix, e.g.
-                <span class="ui-mono">${prefixOf(g.id)}/GLM/glm-4.7-flash</span>.</span></dd>
+                <span class="ui-small ui-muted">e.g. <span class="ui-mono">${gatewayId(g.id, models[0] || 'model-name')}</span></span></dd>
               <dt>Protocol</dt><dd>${protocolOf(g.id)}</dd>
               <dt>Capabilities</dt><dd>${tagsOf(p).map((k) => KIND[k] || k).join(' · ') || '—'}</dd>
               <dt>Base URL</dt><dd>${p.baseUrl ? html`<span class="ui-mono">${p.baseUrl}</span>`
-                : html`<span class="ui-small ui-muted">Not reported by the catalogue. If this provider has a built-in endpoint the gateway uses it; otherwise set a base URL override on the account.</span>`}</dd>
+                : html`<span class="ui-small ui-muted">Not in catalog. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
               <dt>Models</dt><dd>${models.length}</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
               ${website && html`<dt>Website</dt><dd><a href=${website} target="_blank" rel="noreferrer">${website}</a></dd>`}
               ${p.freeNote && html`<dt>Free tier</dt><dd>${p.freeNote}</dd>`}
               ${p.risk && html`<dt>Usage caveat</dt><dd>${p.risk}</dd>`}
-              ${p.deprecated && html`<dt>Deprecated</dt><dd>Catalogue marks this provider deprecated.</dd>`}
+              ${p.deprecated && html`<dt>Deprecated</dt><dd>Marked deprecated in the catalog.</dd>`}
             </dl><//>
           ${freeCat && (() => { const q = freeCat.quota || {};
             const fmtN = (n) => n == null ? null : Number(n).toLocaleString();
@@ -1548,22 +1533,21 @@
                 <div class="pv2-chips">
                   ${arr(freeCat.categories).map((c) => html`<${Badge} key=${c} tone="ok">${c}<//>`)}
                   ${freeCat.status && freeCat.status !== 'active' && html`<${Badge} tone="warn">${freeCat.status}<//>`}
-                  ${q.sharedPool && html`<${Badge}>shared pool — models share one budget<//>`}
+                  ${q.sharedPool && html`<${Badge}>shared pool<//>`}
                   ${q.uncertain && html`<${Badge} tone="warn">quota uncertain<//>`}
                   ${arr(freeCat.tags).filter((t) => t.indexOf('tos:') !== 0 && !arr(freeCat.categories).includes(t)).slice(0, 8)
                     .map((t) => html`<${Badge} key=${t}>${t}<//>`)}
                 </div>
                 ${freeCat.description && html`<p class="ui-small ui-muted" style="margin:0">${freeCat.description}</p>`}
                 ${rows.length ? html`<dl class="pv2-facts">${rows.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>`
-                  : html`<p class="ui-small ui-muted" style="margin:0">No numeric quota is published for this provider${q.unknownReason ? ' — ' + q.unknownReason : ''}. “Free tier” here is the catalogue claim, not a measured allowance.</p>`}
+                  : html`<p class="ui-small ui-muted" style="margin:0">No numeric quota published${q.unknownReason ? ' — ' + q.unknownReason : ''}.</p>`}
                 ${capRows.length ? html`<dl class="pv2-facts">${capRows.map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>` : null}
                 <dl class="pv2-facts">
                   <dt>Endpoint</dt><dd>${freeCat.resolvedBaseUrl
                     ? html`<span class="ui-mono">${freeCat.resolvedBaseUrl}</span>
-                        <span class="ui-small ui-muted"> (${freeCat.resolvedBaseUrlSource || 'catalogue'})</span>`
-                    : html`<span class="ui-small ui-muted">Not catalogued${freeCat.baseUrlUnknownReason ? ' — ' + freeCat.baseUrlUnknownReason : ''}. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
+                        <span class="ui-small ui-muted"> (${freeCat.resolvedBaseUrlSource || 'catalog'})</span>`
+                    : html`<span class="ui-small ui-muted">Not in catalog${freeCat.baseUrlUnknownReason ? ' — ' + freeCat.baseUrlUnknownReason : ''}. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
                 </dl>
-                <span class="ui-small ui-muted">Largest stated single-model/shared-pool budget per dimension, never summed across models. Unknown stays unknown — an absent number is unpublished, not zero.</span>
               </div><//>`; })()}
           <${Card} title="Routing">
             <div class="pv2-route-grid">
@@ -1573,7 +1557,7 @@
                   ? selMode.effective + (selMode.mode ? ' (this provider)' : ' (gateway default, inherited)')
                   : 'reading…'}</b></span>
                 <${Field} id="pv2-strategy" label="Account strategy for this provider"
-                  help="Inherit uses the gateway-wide mode from Settings. Choosing a mode here overrides it for this provider only and saves immediately. Combo step pins still win.">
+                  help="Overrides the gateway default for this provider only. Saves immediately.">
                   <select class="ui-select" id="pv2-strategy" aria-label="Account strategy for this provider"
                     disabled=${!selMode || b === 'selection'} value=${selMode ? selMode.mode : ''}
                     onChange=${(e) => { const v = e.currentTarget.value;
@@ -1591,15 +1575,14 @@
                     <option value="headroom">Headroom — most quota left first</option>
                     <option value="round-robin">Round-robin — rotate accounts in order</option>
                   </select><//>
-                <span class="ui-small ui-muted">Smart keeps a conversation on one account so its prompt cache stays warm; new conversations spread by quota headroom. Cooling or out-of-quota accounts are skipped, and a refused key retries on a sibling account.</span>
               </div>
               <div class="pv2-route-card">
                 <h3>Where requests leave from</h3>
                 <span class="pv2-actual">Actual now: <b>${!proxySel ? 'reading…'
                   : proxySel.value ? ((proxySel.list.find((x) => x.id === proxySel.value) || {}).name || proxySel.value)
                   : proxySel.inherit.replace('None — ', '')}</b></span>
-                <${Field} id="pv2-egress" label="Egress proxy for this provider"
-                  help="Requests leave through this pool entry, or inherit the global upstream chain. Manage the pool and chain on the Proxies page.">
+                <${Field} id="pv2-egress" label="Proxy for this provider"
+                  help="Pool and chain are managed on the Proxies page.">
                   <select class="ui-select" id="pv2-egress" disabled=${!proxySel}
                     value=${proxySel ? proxySel.value : ''}
                     onChange=${(e) => { const v = e.currentTarget.value;
@@ -1624,13 +1607,11 @@
                 setUqBusy(false); }}>Refresh<//>`}>
             ${uqReadings.length ? uqReadings.map((r) => html`<${UpstreamReading} r=${r} key=${r.connectionId} />`)
               : html`<div class="pv2-stack">
-                  <span class="ui-small ui-muted">No upstream reading yet for this provider. Readings refresh
-                    in the background every 15 minutes and on demand.</span>
-                  ${uqFetcher.requiredPermissions && html`<span class="ui-small">Token needs: ${uqFetcher.requiredPermissions}.
-                    A token that can run models but lacks analytics permission cannot read remaining quota.</span>`}
+                  <span class="ui-small ui-muted">No upstream reading yet. Refreshes every 15 minutes.</span>
+                  ${uqFetcher.requiredPermissions && html`<span class="ui-small">Token needs: ${uqFetcher.requiredPermissions} to read remaining quota.</span>`}
                 </div>`}
           <//>`}
-          <${Card} title=${'Connections ' + g.conns.length} flush
+          <${Card} title=${'Accounts ' + g.conns.length} flush
             actions=${html`<span class="pv2-bulk">
               <${Button} variant="ghost" sm icon="lan" onClick=${() => setPanel(panel === 'proxies' ? '' : 'proxies')}>Distribute proxies<//>
               <${Button} variant="ghost" sm icon="link_off" disabled=${!selConns.some((c) => cProxy(c))}
@@ -1642,10 +1623,10 @@
               <${Button} variant="primary" sm icon="add"
                 onClick=${() => od({ kind:'conn', provider:g.id })}>Add account<//></span>`}>
             <div style="padding:var(--sp-3) var(--sp-4);display:grid;gap:var(--sp-3)">
-              <${Toolbar} label="Connection filters" wrap>
+              <${Toolbar} label="Account filters" wrap>
                 <label class="pv2-check"><input type="checkbox"
                   checked=${pageConns.length > 0 && pageConns.every((c) => sel.has(c.id))}
-                  aria-label="Select all visible connections"
+                  aria-label="Select all visible accounts"
                   onChange=${(e) => setSel(e.currentTarget.checked ? new Set(pageConns.map((c) => c.id)) : new Set())} />
                   ${sel.size ? sel.size + ' selected' : conns.length + ' of ' + g.conns.length + ' accounts'}</label>
                 <div class="pv2-search"><${Search} label="Search accounts" placeholder="Search accounts…"
@@ -1655,7 +1636,7 @@
                     { value:'err', label:'Error' }, { value:'off', label:'Disabled' },
                     { value:'auth', label:'Auth rejected' },
                     { value:'credits', label:'Credits exhausted' }]} />
-                <select class="ui-select" aria-label="Sort connections" value=${sort}
+                <select class="ui-select" aria-label="Sort accounts" value=${sort}
                   onChange=${(e) => setSort(e.currentTarget.value)} style="width:auto">
                   <option value="priority">Priority</option><option value="name">Name</option>
                   <option value="sync">Last sync</option></select>
@@ -1676,12 +1657,9 @@
                   bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete<//>
                 <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
               </div>`}
-              <span class="ui-small ui-muted">Smart selection picks an account per request (cache affinity, quota headroom, load); cooling or out-of-quota accounts are skipped. Priority (Reorder) is a bounded preference between near-equal accounts, not strict failover. Add many accounts at once from Add account → Bulk Add.</span>
               ${panel === 'proxies' && html`<${Distribute} g=${g} reload=${reload} />`}
               ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
-                <div>Priority order for this provider — #1 is preferred when accounts are otherwise
-                near-equal. Cooling, out-of-quota and auth-rejected accounts are still skipped, and a
-                warm cache can still win. Saved immediately.</div>
+                <div>Priority order — #1 preferred between near-equal accounts. Saved immediately.</div>
                 ${orderedConns.slice(0, reorderLimit).map((c, i) => { const st = rowStatus(c, p);
                   return html`<div key=${c.id} style="display:flex;gap:8px;align-items:center;margin-top:6px">
                   <span class="ui-mono">#${i + 1}</span><span class="pv2-grow">${c.name || c.id}</span>
@@ -1716,14 +1694,14 @@
               <${Button} variant="ghost" sm icon="visibility" disabled=${!g.conns.length || !modelNames.size}
                 onClick=${() => doAct('showall', async () => {
                   const r = await batchVisibility('show', Array.from(modelNames), { provider:g.id });
-                  say('All models shown on ' + r.connections_matched + ' account(s) · '
+                  say('All models shown on ' + r.connections_matched + ' accounts · '
                     + r.entries_changed + ' entries changed');
                   reload(); })}>Show all<//>
               <${Button} variant="ghost" sm icon="visibility_off" disabled=${!g.conns.length || !modelNames.size}
                 onClick=${() => { const names = Array.from(modelNames);
                   doAct('hideall', async () => {
                     const r = await batchVisibility('hide', names, { provider:g.id });
-                    say('All models hidden on ' + r.connections_matched + ' account(s) · '
+                    say('All models hidden on ' + r.connections_matched + ' accounts · '
                       + r.entries_changed + ' entries changed — they leave /v1/models and routing',
                       true, 'Undo', () => doAct('showall', async () => {
                         await batchVisibility('show', names, { provider:g.id });
@@ -1773,7 +1751,7 @@
               ${modelRows.length > mlimit && html`<div><${Button} variant="ghost" sm
                 onClick=${() => setMlimit(mlimit + 24)}>Show more (${modelRows.length - mlimit} left)<//></div>`}`
             : html`<${Empty} icon="model_training"
-                text=${modelNames.size ? 'No model matches this filter.' : 'No models synced yet — run Sync to pull the catalogue.'} />`}
+                text=${modelNames.size ? 'No model matches this filter.' : 'No models synced yet — run Sync.'} />`}
             </div>
           <//>
         </div>`;
@@ -1801,7 +1779,7 @@
             <textarea class="ui-textarea" id="pv2-batch-keys" rows="4" spellcheck="false"
               placeholder=${'sk-aaa…\nsk-bbb…'} value=${keys}
               onInput=${(e) => setKeys(e.currentTarget.value)} /><//>
-          <div class="pv2-bulk"><label class="ui-small ui-muted" for="pv2-batch-prefix">Account name prefix — labels become “prefix 1”, “prefix 2”, …</label><input class="ui-input" id="pv2-batch-prefix" aria-label="Account name prefix" value=${prefix}
+          <div class="pv2-bulk"><label class="ui-small ui-muted" for="pv2-batch-prefix">Name prefix</label><input class="ui-input" id="pv2-batch-prefix" aria-label="Account name prefix" value=${prefix}
               onInput=${(e) => setPrefix(e.currentTarget.value)} style="width:160px" />
             <${Button} variant="primary" sm disabled=${busy2} onClick=${go}>Add accounts<//></div>
           ${out && html`<div class="ui-small" role="status">${out.text}
@@ -1812,62 +1790,87 @@
       }
 
       function Distribute({ g, reload }) {
-        // Pool mode is disabled fail-closed: GET /v1/proxies only ever
-        // returns masked URLs (host and credentials hidden), so writing
-        // one onto an account would store an undialable address while
-        // reporting success. It stays off until the gateway can
-        // distribute by pool id server-side. Manual URLs are the
-        // operator's own text, so they still work.
+        // Pool mode distributes by id server-side (POST /v1/proxies/distribute):
+        // the real dial URL never reaches the browser, only masked forms do.
+        // Relays are excluded by the backend; manual URLs are the operator's
+        // own text and are patched per account.
         const [rotate, setRotate] = useState(true);
+        const [usePool, setUsePool] = useState(true);
+        const [pool, setPool] = useState(null); // {count, pins} | null = loading
         const [list, setList] = useState(''); const [out, setOut] = useState(''); const [busy2, setBusy2] = useState(false);
+        useEffect(() => { let alive = true;
+          api('/v1/proxies').then((d) => { if (!alive) return;
+            setPool({ count: arr(d && d.proxies)
+                .filter((x) => x.enabled !== false && x.kind !== 'cf_relay').length,
+              pins: (d && d.account_assignments) || {} }); })
+            .catch(() => { if (alive) setPool({ count:0, pins:{}, failed:true }); });
+          return () => { alive = false; }; }, []);
         const targets = g.conns.filter((c) => c.enabled);
         const manualCount = list.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean).length;
-        const preview = manualCount && targets.length
+        const sourceCount = usePool ? (pool ? pool.count : 0) : manualCount;
+        const preview = sourceCount && targets.length
           ? (rotate
-            ? targets.length + ' enabled account(s) \u00f7 ' + manualCount + ' prox' + (manualCount === 1 ? 'y' : 'ies')
-              + ' \u2014 round-robin: each proxy carries '
-              + (Math.floor(targets.length / manualCount) === Math.ceil(targets.length / manualCount)
-                ? Math.ceil(targets.length / manualCount)
-                : Math.floor(targets.length / manualCount) + '\u2013' + Math.ceil(targets.length / manualCount))
-              + ' account(s)' + (targets.length > manualCount
-                ? ' (more accounts than proxies is fine \u2014 proxies repeat)' : '')
-            : 'All ' + targets.length + ' enabled account(s) share the first of ' + manualCount + ' prox'
-              + (manualCount === 1 ? 'y' : 'ies'))
+            ? targets.length + ' accounts \u00f7 ' + sourceCount + ' prox' + (sourceCount === 1 ? 'y' : 'ies')
+              + ' \u2014 round-robin'
+            : 'All ' + targets.length + ' accounts share one proxy')
           : null;
+        // A stale pin would resurface if the assigned URL were later removed.
+        const clearPins = async () => { let fail = 0;
+          for (const c of targets) {
+            if (pool && pool.pins[c.id]) {
+              try { await api('/v1/proxies/account/' + encodeURIComponent(c.id),
+                { method:'PUT', headers:{ 'content-type':'application/json' },
+                  body: JSON.stringify({ proxy_id:null }) }); }
+              catch (e) { fail++; } } }
+          return fail; };
         const go = async () => {
           if (!targets.length) { setOut('No enabled accounts on this provider.'); return; }
+          if (usePool) {
+            if (!pool || !pool.count) { setOut('No enabled proxies in the pool.'); return; }
+            setBusy2(true);
+            try {
+              const r = await api('/v1/proxies/distribute', { method:'POST',
+                headers:{ 'content-type':'application/json' },
+                body: JSON.stringify({ connection_ids: targets.map((c) => c.id), rotate }) });
+              const pinFail = await clearPins();
+              setOut(num(r && r.assigned) + ' accounts updated'
+                + (pinFail ? ' \u00b7 ' + pinFail + ' pin(s) not cleared' : ''));
+              reload();
+            } catch (e) { setOut((e && e.message) || 'Distribute failed'); }
+            setBusy2(false); return; }
           const urls = list.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
           if (!urls.length) { setOut('Paste at least one proxy URL.'); return; }
           if (urls.some((u) => u.includes('***') || u.includes('<unparsable-proxy>'))) {
-            setOut('One of those URLs is masked (it contains ***), so it cannot be dialled. '
-              + 'Paste the full proxy URL instead \u2014 nothing was changed.'); return; }
+            setOut('A masked URL (***) cannot be dialled \u2014 paste the full URL. Nothing was changed.');
+            return; }
           setBusy2(true); let ok = 0, fail = 0;
           for (let i = 0; i < targets.length; i++) {
             try { await patchConn(targets[i].id, { proxy_url: rotate ? urls[i % urls.length] : urls[0] }); ok++; }
             catch (e) { fail++; }
             setOut('Applying\u2026 ' + (i + 1) + '/' + targets.length); }
+          const pinFail = await clearPins();
           setOut(ok + ' accounts updated' + (fail ? ' \u00b7 ' + fail + ' failed' : '')
-            + ' \u00b7 sticky per account until redistributed \u2014 not per-request rotation');
+            + (pinFail ? ' \u00b7 ' + pinFail + ' pin(s) not cleared' : ''));
           setBusy2(false); reload(); };
         return html`<div class="pv2-stack">
-          <label class="pv2-check"><input type="checkbox" checked=${false} disabled
-            aria-describedby="pv2-pool-off" />Use the proxy pool</label>
-          <span class="ui-small ui-muted" id="pv2-pool-off">Pool distribute is off for now: the gateway
-            only shows masked pool addresses here, and writing a masked address onto an account would
-            break its requests. Paste full proxy URLs below instead \u2014 one per line. Pool entries
-            themselves are unchanged and still work where a pool proxy is picked by name.</span>
-          <textarea class="ui-textarea" rows="3" spellcheck="false"
-            aria-label="Proxy URLs" placeholder=${'socks5://host:1080\nhttp://user:pass@host:8080'}
-            value=${list} onInput=${(e) => setList(e.currentTarget.value)} />
+          <label class="pv2-check"><input type="checkbox" checked=${usePool}
+            onChange=${(e) => setUsePool(e.currentTarget.checked)} />Use the proxy pool</label>
+          ${usePool
+            ? html`<span class="ui-small ui-muted">${!pool ? 'Reading the pool\u2026'
+                : pool.failed ? 'Pool unavailable.'
+                : pool.count + ' enabled pool prox' + (pool.count === 1 ? 'y' : 'ies') + ' (relays excluded).'}</span>`
+            : html`<textarea class="ui-textarea" rows="3" spellcheck="false"
+                aria-label="Proxy URLs" placeholder=${'socks5://host:1080\nhttp://user:pass@host:8080'}
+                value=${list} onInput=${(e) => setList(e.currentTarget.value)} />`}
           <div class="pv2-bulk">
             <label class="pv2-check"><input type="checkbox" checked=${rotate}
               onChange=${(e) => setRotate(e.currentTarget.checked)} />
-              Round-robin across proxies (otherwise the same proxy for all)</label>
-            <${Button} variant="ghost" sm disabled=${busy2 || !manualCount || !targets.length} onClick=${go}>Distribute<//></div>
+              Round-robin (otherwise one proxy for all)</label>
+            <${Button} variant="ghost" sm
+              disabled=${busy2 || !targets.length || (usePool ? !(pool && pool.count) : !manualCount)}
+              onClick=${go}>Distribute<//></div>
           ${preview && html`<span class="ui-small" role="status">${preview}</span>`}
-          <span class="ui-small ui-muted">Each enabled account keeps its assigned proxy for every request
-            until you redistribute or edit it \u2014 assignment is sticky, not rotated per request.
-            Disabled accounts are left untouched.</span>
+          <span class="ui-small ui-muted">Assignments stick until redistributed. Disabled accounts are untouched.</span>
           ${out && html`<span class="ui-small" role="status">${out}</span>`}
         </div>`;
       }
@@ -1941,7 +1944,7 @@
               if (Object.keys(patch).length) { await patchConn(c.id, patch); updated++; }
             }
             say(updated
-              ? 'Provider saved — updated ' + updated + ' setup/account record(s); per-account overrides untouched'
+              ? 'Provider saved — ' + updated + ' record(s) updated'
               : 'Nothing changed');
             setDrawer(null); load(); return;
           }
@@ -1953,7 +1956,7 @@
             headers:{ 'content-type':'application/json' },
             body: JSON.stringify({ id:'conn-' + Math.random().toString(36).slice(2, 10),
               provider:customId, custom_kind:protocol,
-              name:(name.trim() || slugify(name)) + ' (provider setup — add an account)',
+              name:(name.trim() || slugify(name)) + ' (provider setup)',
               models:modelList, enabled:false, base_url:base.trim() }) });
           say('Custom provider created — add an account with a key to use it');
           setDrawer(null); await load(); openDetail(customId);
@@ -1965,12 +1968,10 @@
               onClick=${async () => { try { await savePrefix(); } catch (e) { say((e && e.message) || 'Prefix save failed', false); return; } save(); }}>
               ${isEdit ? 'Save provider' : source === 'known' ? 'Open provider' : 'Create custom provider'}<//>`}>
           <div class="pv2-stack">
-            <span class="ui-small ui-muted">A provider is the service. API keys belong to accounts inside the provider — no key is asked for here; add accounts from the provider page.</span>
             ${!isEdit && html`<${Segmented} label="Provider source" value=${source} onChange=${setSource}
               options=${[{ value:'known', label:'Known service' }, { value:'custom', label:'Custom provider' }]} />`}
             ${source === 'known' ? html`<div class="pv2-stack">
-              <${Field} id="pv2-p-prov" label="Service (provider)"
-                help="A known service from the catalogue. Opening it creates nothing and asks for no key.">
+              <${Field} id="pv2-p-prov" label="Service (provider)">
                 <select class="ui-select" id="pv2-p-prov" disabled=${isEdit} value=${provider}
                   onChange=${(e) => setProvider(e.currentTarget.value)}>
                   ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
@@ -1980,36 +1981,34 @@
                 <dt>Protocol</dt><dd>${protocolOf(provider)}</dd>
                 <dt>Provider ID</dt><dd class="ui-mono">${provider}</dd>
                 <dt>Model prefix</dt><dd class="ui-mono">${prefixOf(provider)}/</dd>
-                <dt>Accounts</dt><dd>${(groups.find((g) => g.id === provider) || { conns:[] }).conns.length} — keys are added as accounts in the provider page</dd>
+                <dt>Accounts</dt><dd>${(groups.find((g) => g.id === provider) || { conns:[] }).conns.length}</dd>
               </dl>
             </div>` : html`<div class="pv2-stack">
               <${Field} id="pv2-p-name" label="Custom provider name"
-                help=${'Your name for this service. Gateway id: ' + customId + ' — model ids will start with it.'}>
+                help=${'Gateway id: ' + customId + '.'}>
                 <input class="ui-input" id="pv2-p-name" disabled=${isEdit} value=${name} placeholder="my-gateway"
                   spellcheck="false" onInput=${(e) => setName(e.currentTarget.value)} /><//>
-              <${Field} id="pv2-p-protocol" label="Protocol"
-                help="The API shape this endpoint speaks. This decides how requests are translated for it.">
+              <${Field} id="pv2-p-protocol" label="Protocol">
                 <select class="ui-select" id="pv2-p-protocol" disabled=${isEdit} value=${protocol}
                   onChange=${(e) => setProtocol(e.currentTarget.value)}>
                   <option value="openai">OpenAI-compatible</option>
                   <option value="anthropic">Claude (Anthropic Messages)</option>
                   <option value="cc">Claude Code-compatible</option>
-                  <option value="gemini" disabled>Gemini — custom Gemini endpoints pending backend support</option>
+                  <option value="gemini" disabled>Gemini — not supported for custom providers yet</option>
                 </select><//>
-              <${Field} id="pv2-p-base" label="Base URL" help="Where this custom provider lives. Accounts can override it later.">
+              <${Field} id="pv2-p-base" label="Base URL" help="Accounts can override it.">
                 <input class="ui-input" id="pv2-p-base" value=${base} placeholder="https://api.example.com/v1"
                   spellcheck="false" onInput=${(e) => setBase(e.currentTarget.value)} /><//>
-              <${Field} id="pv2-p-models" label="Models" help="Optional. Manual models win over synced ones.">
+              <${Field} id="pv2-p-models" label="Models" help="Optional.">
                 <textarea class="ui-textarea" id="pv2-p-models" rows="3" value=${models}
                   placeholder="comma or newline separated — optional"
                   onInput=${(e) => setModels(e.currentTarget.value)} /><//>
-              ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed by the provider id (${protocolOf(dr.provider)}). Base URL and models live on the provider setup record; per-account overrides are untouched.</span>`}
+              ${isEdit && html`<span class="ui-small ui-muted">Protocol is fixed (${protocolOf(dr.provider)}). Per-account overrides are untouched.</span>`}
             </div>`}
             <${Field} id="pv2-p-prefix" label="Custom model prefix"
-              help=${'Model ids for this provider start with ' + prefixOf(prefixTargetOf()) + '/ so the same model on another provider never mixes. '
-                + ((prefixRow(prefixTargetOf()) && prefixRow(prefixTargetOf()).custom)
-                  ? 'Custom prefix (default: ' + prefixRow(prefixTargetOf()).defaultPrefix + '). Clear the field and save to reset to the default.'
-                  : 'This is the catalogue default. Edit and save to use your own; the gateway routes by it immediately.')}>
+              help=${(prefixRow(prefixTargetOf()) && prefixRow(prefixTargetOf()).custom)
+                  ? 'Custom prefix (default: ' + prefixRow(prefixTargetOf()).defaultPrefix + '). Clear and save to reset.'
+                  : 'Catalog default. Edit and save to use your own.'}>
               <input class="ui-input" id="pv2-p-prefix"
                 aria-label="Custom model prefix"
                 value=${prefixInput === null ? prefixOf(prefixTargetOf()) : prefixInput}
@@ -2058,7 +2057,7 @@
             if (models.join('\n') !== cModels(c).join('\n')) body.models = models;
             if (f.proxyClear) body.proxy_url = null; else if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
             if (!Object.keys(body).length) { say('Nothing changed'); setDrawer(null); return; }
-            await patchConn(c.id, body); say('Connection saved');
+            await patchConn(c.id, body); say('Account saved');
           } else {
             const provider = f.provider;
             if (!provider) throw new Error('pick a provider first');
@@ -2081,7 +2080,7 @@
             if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
             await api('/v1/provider-connections', { method:'POST',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
-            say('Connection saved');
+            say('Account saved');
           }
           setDrawer(null); load(); });
         return html`<${Drawer} open title=${isEdit ? 'Edit account' : 'Add account'}
@@ -2095,9 +2094,8 @@
             ${!isEdit && tab === 'bulk' ? html`<div class="pv2-stack">
               ${(dr.provider || isEdit) ? html`<dl class="pv2-facts">
                   <dt>Provider</dt><dd>${meta(f.provider).name || f.provider}</dd>
-                  <dt>Protocol</dt><dd>${protocolOf(f.provider)}</dd></dl>
-                <span class="ui-small ui-muted">Every key below becomes a separate account on this provider.</span>`
-              : html`<${Field} id="pv2-bulk-prov" label="Service (provider)" help=${"The service these keys belong to. Protocol: " + protocolOf(f.provider) + ". Every key below becomes a separate account on it."}>
+                  <dt>Protocol</dt><dd>${protocolOf(f.provider)}</dd></dl>`
+              : html`<${Field} id="pv2-bulk-prov" label="Service (provider)" help=${"Protocol: " + protocolOf(f.provider) + ". Each key becomes an account."}>
                 <select class="ui-select" id="pv2-bulk-prov" value=${f.provider}
                   onChange=${(e) => set('provider', e.currentTarget.value)}>
                   ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
@@ -2110,53 +2108,51 @@
                   <dt>Provider</dt><dd>${meta(f.provider).name || f.provider}</dd>
                   <dt>Protocol</dt><dd>${protocolOf(f.provider, c)}</dd></dl>`
               : html`<${Field} id="pv2-prov" label="Service (provider)"
-                help=${'The service this key belongs to. Protocol: ' + protocolOf(f.provider, c) + '. To create a new custom provider, use Add provider on the providers list.'}>
+                help=${'Protocol: ' + protocolOf(f.provider, c) + '.'}>
                 <select class="ui-select" id="pv2-prov" value=${f.provider}
                   onChange=${(e) => set('provider', e.currentTarget.value)}>
                   ${data.catalog.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)))
                     .map((p) => html`<option value=${p.id}>${p.name}${p.deprecated ? ' (deprecated)' : ''}</option>`)}
                 </select><//>`}
-              <${Field} id="pv2-name" label="Account name — your label for this key"
-                help="Only for telling your keys apart, e.g. main, backup-2, personal. Shown in account lists, logs and quota. It does not change the provider or model ids, and many accounts can share one provider.">
+              <${Field} id="pv2-name" label="Account name"
+                help="Your label for this key, e.g. main, backup-2.">
                 <input class="ui-input" id="pv2-name" value=${f.name} placeholder="e.g. main"
                   onInput=${(e) => set('name', e.currentTarget.value)} /><//>
             </div></fieldset>
             <fieldset class="pv2-adv"><legend>Credentials</legend><div class="pv2-stack">
               <${Field} id="pv2-key" label="API key"
-                help="Stored 0600 in provider-connections.json; this list only ever shows a mask.">
+                help="Shown masked after saving.">
                 <input class="ui-input" id="pv2-key" type="password" autocomplete="off" spellcheck="false"
                   placeholder=${isEdit ? 'unchanged — leave blank to keep' : 'sk-…'} value=${f.key}
                   onInput=${(e) => set('key', e.currentTarget.value)} /><//>
             </div></fieldset>
             <details class="pv2-adv"><summary>Advanced account overrides — base URL, API type, models</summary>
               <div class="pv2-stack" style="margin-top:var(--sp-3)">
-              <span class="ui-small ui-muted">Provider settings live in Edit provider. These override them for this account alone; leave blank to inherit.</span>
               <${Field} id="pv2-base" label="Base URL override"
                 help="Empty means the provider default.">
                 <input class="ui-input" id="pv2-base" value=${f.base} placeholder="inherit provider default"
                   spellcheck="false" onInput=${(e) => set('base', e.currentTarget.value)} /><//>
-              <${Field} id="pv2-apitype" label="API type override" help="Forces the upstream wire format for this account alone.">
+              <${Field} id="pv2-apitype" label="API type override" help="Wire format for this account only.">
                 <input class="ui-input" id="pv2-apitype" value=${f.apitype} placeholder="optional — e.g. responses"
                   spellcheck="false" onInput=${(e) => set('apitype', e.currentTarget.value)} /><//>
               <${Field} id="pv2-models" label="Models"
-                help="Manual models win over synced ones. Pull the upstream list from Models.">
+                help="Manual models win over synced ones.">
                 <textarea class="ui-textarea" id="pv2-models" rows="3"
                   placeholder="comma or newline separated — optional" value=${f.models}
                   onInput=${(e) => set('models', e.currentTarget.value)} /><//>
               </div></details>
-            <fieldset class="pv2-adv"><legend>Egress</legend><div class="pv2-stack">
+            <fieldset class="pv2-adv"><legend>Proxy</legend><div class="pv2-stack">
               <${Field} id="pv2-proxy" label="Proxy URL"
-                help="One proxy per account: every request on this credential leaves from that exit. Sticky until redistributed or edited.">
+                help="Every request on this account uses this proxy until changed.">
                 <input class="ui-input" id="pv2-proxy" value=${f.proxy} autocomplete="off" spellcheck="false"
                   placeholder=${c && cProxy(c) ? 'configured (' + cProxy(c) + ') — leave blank to keep' : 'none — socks5://host:1080'}
                   onInput=${(e) => set('proxy', e.currentTarget.value)} /><//>
               ${c && cProxy(c) && html`<label class="pv2-check"><input type="checkbox" checked=${f.proxyClear}
                 onChange=${(e) => set('proxyClear', e.currentTarget.checked)} />Remove the proxy from this account</label>`}
-              ${isEdit ? html`<${Field} id="pv2-pin" label="Pinned pool exit for this account"
-                help=${'Pin one exit from the proxy pool to this account alone — relay exits have no URL to type above, so this is how they stick to an account. '
-                  + 'Order of who wins: a Proxy URL typed above beats the pin; the pin beats the provider assignment; then the global chain. '
-                  + 'Saves immediately when changed, separately from Save changes.'
-                  + (cProxy(c) ? ' This account has its own Proxy URL right now, so a pin would sit overridden until that URL is removed.' : '')}>
+              ${isEdit ? html`<${Field} id="pv2-pin" label="Pinned pool proxy for this account"
+                help=${'Relay proxies have no URL, so pinning is how they attach to an account. '
+                  + 'A Proxy URL above beats the pin; the pin beats the provider assignment. Saves immediately.'
+                  + (cProxy(c) ? ' Overridden while this account has its own Proxy URL.' : '')}>
                 <select class="ui-select" id="pv2-pin" disabled=${!pin || pinBusy}
                   value=${pin ? pin.value : ''}
                   onChange=${async (e) => { const v = e.currentTarget.value; setPinBusy(true);
@@ -2165,7 +2161,7 @@
                           body: JSON.stringify({ proxy_id: v || null }) });
                       setPin((s) => ({ ...s, value: v }));
                       say(v ? 'Account pinned to ' + (((pin.list.find((x) => x.id === v) || {}).name) || v)
-                        : 'Account pin cleared — provider assignment / chain applies again');
+                        : 'Account pin cleared');
                       load(); }
                     catch (err) { say((err && err.message) || 'Pin change failed', false); }
                     setPinBusy(false); }}>
@@ -2175,13 +2171,13 @@
                   ${pin && pin.list.map((x) => html`<option value=${x.id} disabled=${x.enabled === false}>
                     ${x.name || x.id} · ${x.kind}${x.enabled === false ? ' (disabled)' : ''}</option>`)}
                 </select><//>`
-              : html`<span class="ui-small ui-muted">A pool exit (including a relay) can be pinned to this account after it is saved — open Edit account → Egress.</span>`}
+              : html`<span class="ui-small ui-muted">A pool proxy can be pinned after saving (Edit account → Proxy).</span>`}
             </div></fieldset>
             ${isEdit && html`<details class="pv2-adv"><summary>Advanced — headers, timeout, probe</summary>
               <${Advanced} conn=${c} /></details>`}
-            ${isEdit && html`<div><div class="ui-eyebrow">This connection</div>
+            ${isEdit && html`<div><div class="ui-eyebrow">This account</div>
               <dl class="pv2-facts">
-                <dt>Connection id</dt><dd class="ui-mono">${c.id}</dd>
+                <dt>Account id</dt><dd class="ui-mono">${c.id}</dd>
                 <dt>Provider</dt><dd class="ui-mono">${c.provider}</dd>
                 <dt>Protocol</dt><dd>${protocolOf(c.provider, c)}</dd>
                 <dt>Created</dt><dd>${abs(c.created_at_ms)}</dd>
@@ -2236,7 +2232,7 @@
         const v = x.verdict;
         return html`<div class="pv2-stack" style="margin-top:var(--sp-3)">
           <${Field} label="Custom upstream headers"
-            help="Values are write-only and shown masked. Save replaces the whole list and cannot preserve a masked value, so re-enter each kept header's value, or tick Remove. Nothing is sent while a kept value is blank.">
+            help="Values are masked and cannot be kept on save — re-enter each kept value, or tick Remove.">
             <div>${x.headers.length ? x.headers.map((h, i) => html`<div class="pv2-xrow" key=${i}>
               <input class="ui-input" value=${h.name} placeholder="Header name" spellcheck="false"
                 aria-label=${'Header name ' + (i + 1)} onInput=${(e) => upd(i, { name:e.currentTarget.value })} />
@@ -2259,13 +2255,12 @@
               say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); load(); })}>${busy === 'sync' ? 'Syncing…' : 'Sync models'}<//>
             <${Button} variant="ghost" sm icon="save" disabled=${busy === 'extras'} onClick=${saveX}>Save headers & timeout<//>
           </div>
-          <${Field} label="Connection probe"
-            help="Models listing first, then the optional chat verdict — distinguishes a dead base URL/key from broken chat.">
+          <${Field} label="Account probe">
             <label class="pv2-check"><input type="checkbox" checked=${x.chat}
               onChange=${(e) => setX((s) => ({ ...s, chat:e.currentTarget.checked }))} />
               Also run a chat probe (costs one upstream completion)</label>
             <${Button} variant="ghost" sm icon="network_check" disabled=${x.probing} onClick=${probe}>
-              ${x.probing ? 'Probing…' : 'Probe connection'}<//>
+              ${x.probing ? 'Probing…' : 'Probe account'}<//>
           <//>
           ${v && html`<div class="pv2-verdict" role="status">
             <div><${Badge} tone=${v.reachable ? 'ok' : 'err'} dot>${v.reachable ? 'reachable' : 'unreachable'}<//>
@@ -2330,10 +2325,8 @@
           ${m.error ? html`<${ErrorBox} message=${m.error} onRetry=${loadM} />`
           : !view ? html`<${Skeleton} rows=${3} label="Loading models" />`
           : html`<div class="pv2-stack">
-            <p class="ui-small ui-muted" style="margin:0">Hidden models are removed from
-              <span class="ui-mono">/v1/models</span> and from routing for this account.
-              Tags show direction: image-in understands pictures, image-out creates them;
-              audio-in transcribes, audio-out speaks. Inferred tags are labelled.</p>
+            <p class="ui-small ui-muted" style="margin:0">Hidden models leave
+              <span class="ui-mono">/v1/models</span> and routing for this account.</p>
             <${Toolbar} label="Model filters" wrap>
               <div class="pv2-search"><${Search} label="Filter models" placeholder="Filter models…"
                 value=${m.q} onInput=${(v) => setM((s) => ({ ...s, q:v }))} /></div>
@@ -2400,7 +2393,7 @@
               </article>`; })}</div>`
             : html`<${Empty} icon="search_off" text="No model matches this filter." />`}
             <${Field} id="pv2-m-add" label="Add a model by id"
-              help="Hand-added models survive every sync; delete one with the card action.">
+              help="Hand-added models survive sync.">
               <div class="pv2-bulk"><input class="ui-input pv2-grow" id="pv2-m-add"
                 placeholder="e.g. claude-sonnet-4-5" spellcheck="false" value=${m.add}
                 onInput=${(e) => setM((s) => ({ ...s, add:e.currentTarget.value }))} />
@@ -2544,9 +2537,8 @@
             <${Button} variant="primary" disabled=${busy2 || !stored} onClick=${save}>Save details<//></span>`}>
           <div class="pv2-stack">
             <p class="ui-small ui-muted" style="margin:0">Manual details for
-              <span class="ui-mono"> ${dr.provider}/${dr.model}</span> override the catalogue
-              and name-inferred tags everywhere. Blank fields stay inferred.
-              Pick a kind to fill the matrix in one click, then tweak exceptions.</p>
+              <span class="ui-mono"> ${dr.provider}/${dr.model}</span> override the catalog.
+              Blank fields stay inferred.</p>
             ${stored === undefined && html`<p class="ui-small ui-muted" style="margin:0">
               Reading the stored override…</p>`}
             ${storedErr && html`<div class="ui-error" role="alert">Could not read the stored
@@ -2576,9 +2568,7 @@
                     aria-label=${'Creates ' + label}
                     checked=${f.output.includes(m)} onChange=${() => toggleOutput(m)} /></label>`)}
               </div>
-              <span class="ui-small ui-muted">Both columns save as a manual override and drive
-                directional tags (image-in = vision, audio-in = transcription, audio-out = voice).
-                Untouched columns stay catalogue/inferred; unknown output is never guessed.</span>
+              <span class="ui-small ui-muted">Untouched columns stay catalog/inferred.</span>
             </fieldset>
             <div class="pv2-limits">
               <${Field} id="pv2-me-ctx" label="Context window (tokens)">
@@ -2624,7 +2614,7 @@
         const go = async () => { let parsed;
           try { parsed = JSON.parse(json); } catch (e) { say('That is not valid JSON', false); return; }
           const list = Array.isArray(parsed) ? parsed : (parsed && parsed.connections);
-          if (!Array.isArray(list) || !list.length) { say('No connections in that JSON', false); return; }
+          if (!Array.isArray(list) || !list.length) { say('No accounts in that JSON', false); return; }
           setBusy2(true); setOut({ text:'Importing ' + list.length + '…', errs:[] });
           try { const r = await api('/v1/provider-connections/import', { method:'POST',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify({ connections:list }) });

@@ -1438,6 +1438,13 @@ async fn run(
         .cloned();
     let registry_existed = state.registry.contains(&connection_provider);
 
+    // The quota document this add installed, if it got that far.
+    // Rollback may only undo that document: restoring the pre-add
+    // snapshot wholesale would erase quota edits made concurrently
+    // (pool CRUD, limits PUT) while this add was probing/writing.
+    // (document live at write time, document this add installed)
+    let written_quota: std::cell::RefCell<Option<(QuotaLimits, QuotaLimits)>> =
+        std::cell::RefCell::new(None);
     let rollback = |state: &Arc<AppState>, created_combo_id: Option<&str>| {
         // Combo first (it pins the connection), then quota, then the
         // connection and the live registry/overlay state it touched.
@@ -1457,8 +1464,32 @@ async fn run(
                 }
             }
         }
-        let _ = prior_quota.save(&state.config.data_dir);
-        state.quota.set_limits(prior_quota.clone());
+        if let Some((base, written)) = written_quota.borrow().as_ref() {
+            let _update = state.quota.lock_limits_update();
+            let current = state.quota.limits();
+            let restored = if current == *written {
+                base.clone()
+            } else {
+                // A concurrent edit landed after ours: remove only
+                // what this add contributed, keep the rest.
+                let mut doc = current;
+                if doc.accounts.get(&planned_id) == Some(&plan.account) {
+                    doc.accounts.remove(&planned_id);
+                }
+                for (pool_key, _) in &plan.pools {
+                    let id = pool_id(pool_key, &planned_id);
+                    if let Some(pool) = doc.pools.iter_mut().find(|p| p.id == id) {
+                        pool.members.retain(|m| m.connection_id != planned_id);
+                    }
+                }
+                doc.pools.retain(|p| !p.members.is_empty()
+                    || !plan.pools.iter().any(|(k, _)| pool_id(k, &planned_id) == p.id));
+                doc
+            };
+            if restored.save(&state.config.data_dir).is_ok() {
+                state.quota.set_limits(restored);
+            }
+        }
         match &prior_conn {
             Some(conn) => {
                 let mut restored = conn.clone();
@@ -1553,7 +1584,12 @@ async fn run(
     // was asked for: onboarding must not silently widen or narrow a budget
     // the operator already tuned.
     if req.apply_quota && (!plan.account.is_empty() || !plan.pools.is_empty()) {
-        let mut doc: QuotaLimits = prior_quota.clone();
+        // Apply the plan to the document live at write time, under the
+        // update lock: `prior_quota` predates the connection write and
+        // any quota edit that landed meanwhile must survive.
+        let _update = state.quota.lock_limits_update();
+        let base_quota: QuotaLimits = state.quota.limits();
+        let mut doc: QuotaLimits = base_quota.clone();
         if !plan.account.is_empty()
             && (req.quota_overwrite || !doc.accounts.contains_key(&planned_id))
         {
@@ -1600,7 +1636,10 @@ async fn run(
                     .map_err(|e| (500, format!("could not write quota limits: {e}")))
             });
         match quota_result {
-            Ok(()) => state.quota.set_limits(doc),
+            Ok(()) => {
+                *written_quota.borrow_mut() = Some((base_quota.clone(), doc.clone()));
+                state.quota.set_limits(doc);
+            }
             Err((status, message)) => {
                 rollback(&state, None);
                 state.audit(
