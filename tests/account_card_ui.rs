@@ -53,8 +53,99 @@ const KEYS_JS: &str = include_str!("../src/server/dashboard_assets/pages/keys.js
 
 #[test]
 fn disabled_keys_are_greyed_out() {
-    assert!(PROVIDERS_JS.contains(".pv2-acct.off,.pv2-row.off{opacity:.55;filter:grayscale(.7)}"));
+    assert!(PROVIDERS_JS.contains(".pv2-acct.off,.pv2-row.off,.pv2-tile.off{opacity:.55;filter:grayscale(.7)}"));
     assert_eq!(PROVIDERS_JS.matches("(c.enabled ? '' : ' off')").count(), 2);
     assert!(KEYS_JS.contains(".keys-off { opacity: .55; filter: grayscale(.7); }"));
     assert!(KEYS_JS.contains("const dead = !k.enabled")); assert!(KEYS_JS.contains("dead ? 'keys-off' : ''"));
+}
+
+#[test]
+fn all_disabled_provider_tile_is_greyed_out() {
+    // Pedro 2026-12-20: disabled provider cards (every account off)
+    // rendered full-brightness; only account cards/rows greyed (#249).
+    assert!(PROVIDERS_JS.contains(".pv2-tile.off{opacity:.55;filter:grayscale(.7)}"));
+    assert!(PROVIDERS_JS.contains(".pv2-tile.off:hover,.pv2-tile.off:focus-within{opacity:.85;filter:grayscale(.3)}"));
+    assert!(PROVIDERS_JS.contains("const allOff = !g.st.ok && !g.st.err && g.st.off > 0;"));
+    assert!(PROVIDERS_JS.contains("'pv2-tile pv2-prov-tile' + (allOff ? ' off' : '')"));
+}
+
+#[test]
+fn upstream_quota_is_compact_and_never_fakes_zero_left() {
+    // Pedro 2026-12-20: per-account wall repeating the same explanation,
+    // red banner, and "0 of 10,000 · 0% left" for failed refreshes.
+    assert!(PROVIDERS_JS.contains("const uqTrusted = (r) => !!num(r.anchorFetchedAtMs)"));
+    assert!(PROVIDERS_JS.contains("const failed = uqReadings.filter((r) => !uqTrusted(r));"));
+    assert!(PROVIDERS_JS.contains("function UpstreamFailures({ rows })"));
+    assert!(PROVIDERS_JS.contains("no reading yet"));
+    // Explanation and backend notes render once, not per account.
+    assert_eq!(PROVIDERS_JS.matches("Exhaustion only lowers smart-selection headroom").count(), 1);
+    assert!(PROVIDERS_JS.contains("const notes = [...new Set(uqReadings.map((r) => r.note).filter(Boolean))];"));
+    assert!(!PROVIDERS_JS.contains("Last refresh failed: ${r.error} — showing the last good reading"));
+    assert!(!PROVIDERS_JS.contains("Estimated remaining <b>"));
+}
+
+#[test]
+fn account_card_actions_wrap_inside_card_bounds() {
+    // Test message/key + switch + label + icon buttons are wider than
+    // a 300px card; nowrap pushed them past the card edge.
+    assert!(PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:wrap;min-width:0}"));
+    assert!(!PROVIDERS_JS.contains(".pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:nowrap}"));
+    assert!(PROVIDERS_JS.contains(".pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"));
+}
+
+#[test]
+fn upstream_readings_feed_compact_and_total_quota() {
+    // Cloudflare-style upstream readings are in neither account-quotas
+    // nor local usage, so per-account compact quota and the summed
+    // provider header were empty for those providers.
+    assert!(PROVIDERS_JS.contains("const uq = uqReadings.find((r) => r.connectionId === c.id);"));
+    assert!(PROVIDERS_JS.contains("if (uq && uqTrusted(uq)) add({ kind:'daily'"));
+    assert!(PROVIDERS_JS.contains("remaining:uq.estimatedRemainingToday"));
+    // Same kind+unit from two sources is one budget, never summed twice.
+    assert!(PROVIDERS_JS.contains("const key = [w.kind, w.unit].join('\\u0000');"));
+}
+
+#[test]
+fn batch_test_has_no_warning_modal_and_drawer_opens_at_end() {
+    assert!(!PROVIDERS_JS.contains("Each test sends one upstream request, run one at a time."));
+    assert!(PROVIDERS_JS.contains("const [testRun, setTestRun] = useState(null);"));
+    assert!(PROVIDERS_JS.contains("testing…"));
+    assert!(PROVIDERS_JS.contains("test failed"));
+    // Drawer set only after the loop, never while running.
+    assert_eq!(PROVIDERS_JS.matches("setDrawer({ kind:'test'").count(), 1);
+    assert!(PROVIDERS_JS.contains("cancelled:testCancel.current"));
+    // Failures first in the summary.
+    assert!(PROVIDERS_JS.contains("${fails.map(trow)}${passes.map(trow)}"));
+}
+
+#[test]
+fn paid_models_on_free_tier_provider_are_not_free() {
+    // Source: provider freeTier flag leaked into per-model badges.
+    assert!(!PROVIDERS_JS.contains("p.freeTier || r.meta.free"));
+    assert!(!PROVIDERS_JS.contains("provFree"));
+    assert!(PROVIDERS_JS.contains("const isFree = (x) => x.free === true;"));
+    assert!(PROVIDERS_JS.contains("Free only"));
+    assert!(PROVIDERS_JS.contains("Free tier<//>"));
+}
+
+#[test]
+fn hide_model_is_instant_provider_toggle_no_modal() {
+    assert!(!PROVIDERS_JS.contains("accounts?', hide ? 'Hide' : 'Show'"));
+    assert!(PROVIDERS_JS.contains("title=${r.hidden ? 'Show model' : 'Hide model'}"));
+    assert!(PROVIDERS_JS.contains("'Undo',\n            () => setModelHidden(m, !hide)"));
+}
+
+#[test]
+fn distribute_panel_explains_silent_failure_modes() {
+    assert!(PROVIDERS_JS.contains("Master proxy switch is off"));
+    assert!(PROVIDERS_JS.contains("masterOff: !!(d && d.proxies_enabled === false)"));
+    assert!(PROVIDERS_JS.contains("aria-expanded=${panel === 'proxies'"));
+    assert!(PROVIDERS_JS.contains("pv2-distribute-panel"));
+    assert!(PROVIDERS_JS.contains("No enabled tunnel proxies in the pool"));
+}
+
+#[test]
+fn hidden_model_cards_are_greyed_out() {
+    assert!(PROVIDERS_JS.contains(".pv2-mcard.is-hidden{border-style:dashed;opacity:.55;filter:grayscale(.7)}"));
+    assert!(PROVIDERS_JS.contains(".pv2-mcard.is-hidden:hover,.pv2-mcard.is-hidden:focus-within{opacity:.85;filter:grayscale(.3)}"));
 }

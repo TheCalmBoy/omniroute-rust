@@ -1897,36 +1897,34 @@ pub async fn proxies_distribute(
         .map(|conn| (conn.id.clone(), conn.provider.clone()))
         .collect();
     let plan = plan_distribute(&targets, &proxies, rotate);
-    // Apply, rolling back on the first persist failure so a half-applied
-    // distribute never leaves some accounts on new exits and others not.
-    let previous: Vec<_> = connections.clone();
-    let mut applied: Vec<DistributeAssignment> = Vec::with_capacity(plan.len());
-    for assignment in &plan {
-        let mut conn = connections
-            .iter()
-            .find(|conn| conn.id == assignment.connection_id)
-            .expect("planned connection exists")
-            .clone();
-        conn.proxy_url = Some(assignment.dial_url.clone());
-        if let Err(error) = state.provider_connections.upsert(conn) {
-            for old in &previous {
-                if applied.iter().any(|done| done.connection_id == old.id) {
-                    let _ = state.provider_connections.upsert(old.clone());
-                }
-            }
-            state.audit(
-                "proxy.distribute",
-                format!("assigned={} persist failed, rolled back", applied.len()),
-                false,
-            );
-            return crate::errors::ApiError::new(
-                500,
-                format!("distribute persist failed and was rolled back: {error}"),
-            )
-            .into();
-        }
-        applied.push(assignment.clone());
+    // Apply in one batch persist: per-account upsert clones and
+    // rewrites the whole connection store each time, which at import
+    // scale reads as a hang. Batch is all-or-nothing by construction.
+    let updated: Vec<_> = plan
+        .iter()
+        .map(|assignment| {
+            let mut conn = connections
+                .iter()
+                .find(|conn| conn.id == assignment.connection_id)
+                .expect("planned connection exists")
+                .clone();
+            conn.proxy_url = Some(assignment.dial_url.clone());
+            conn
+        })
+        .collect();
+    if let Err(error) = state.provider_connections.upsert_many(updated) {
+        state.audit(
+            "proxy.distribute",
+            format!("assigned=0 persist failed: {error}"),
+            false,
+        );
+        return crate::errors::ApiError::new(
+            500,
+            format!("distribute persist failed, nothing changed: {error}"),
+        )
+        .into();
     }
+    let applied = plan;
     let mut providers: Vec<String> = Vec::new();
     for assignment in &applied {
         if !providers.contains(&assignment.provider) {

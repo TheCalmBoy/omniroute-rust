@@ -1657,6 +1657,13 @@ fn parse_with_registry(state: &AppState, model_str: &str) -> crate::model::Parse
 /// authority order [`model_cost`] already uses, so the free chain and
 /// cost-aware ordering can never disagree about a model.
 pub fn is_free_model(provider: &str, model: &str) -> bool {
+    // Free-catalog active listing is provider-specific truth: a model
+    // priced elsewhere can still be free inside this provider's tier
+    // (Cloudflare/Gemini), and a provider merely having a free tier
+    // never makes its paid models free (OpenRouter claude/gpt).
+    if crate::free_catalog::baseline_free_model(provider, model) {
+        return true;
+    }
     free_verdict(
         crate::model_catalog::lookup(provider, model).as_ref(),
         model,
@@ -3641,6 +3648,13 @@ mod tests {
         assert!(is_free_name("x-free") && is_free_name("free-x") && is_free_name("Free"));
         // A paid model with no `free` in its name stays paid.
         assert!(!is_free_model("openrouter", "gpt-5.2"));
+        // Provider having a free tier never makes paid models free;
+        // catalog-listed :free models are free.
+        assert!(!is_free_model("openrouter", "anthropic/claude-sonnet-4.5"));
+        assert!(is_free_model(
+            "openrouter",
+            "nvidia/nemotron-3.5-lightning:free"
+        ));
         assert!(!is_free_name("gpt-5.2"));
         // An unknown model for an unknown provider has no catalog verdict, so
         // it is not free by accident.

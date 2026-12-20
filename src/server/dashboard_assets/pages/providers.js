@@ -80,7 +80,7 @@
 .pv2-models{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px;list-style:none;margin:0;padding:0}
 .pv2-mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(215px,100%),1fr));gap:var(--sp-2)}
 .pv2-mcard{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-2) var(--sp-3);display:grid;gap:6px;align-content:start;background:var(--color-surface)} .pv2-mcard:hover{border-color:var(--color-text-muted)} .pv2-mcard .pv2-acts{border-top:1px solid var(--table-cell-border);padding-top:4px}
-.pv2-mcard.is-hidden{border-style:dashed}
+.pv2-mcard.is-hidden{border-style:dashed;opacity:.55;filter:grayscale(.7)} .pv2-mcard.is-hidden:hover,.pv2-mcard.is-hidden:focus-within{opacity:.85;filter:grayscale(.3)}
 .pv2-mcard-top{display:flex;justify-content:space-between;gap:var(--sp-2);align-items:flex-start}
 .pv2-mname{overflow-wrap:anywhere;font-size:var(--fs-2);font-weight:650}
 .pv2-models li{border:1px solid var(--color-border);border-radius:var(--r-1);padding:6px 8px;font-size:var(--fs-2);overflow-wrap:anywhere}
@@ -101,10 +101,10 @@
 .pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
 .pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
 .pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
-.pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2);height:100%;background:var(--color-surface)} .pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:nowrap}
+.pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2);height:100%;background:var(--color-surface);min-width:0;overflow:hidden} .pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:wrap;min-width:0} .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
-.pv2-acct.off,.pv2-row.off{opacity:.55;filter:grayscale(.7)}
-.pv2-acct.off:hover,.pv2-acct.off:focus-within,.pv2-row.off:hover,.pv2-row.off:focus-within{opacity:.85;filter:grayscale(.3)}
+.pv2-acct.off,.pv2-row.off,.pv2-tile.off{opacity:.55;filter:grayscale(.7)}
+.pv2-acct.off:hover,.pv2-acct.off:focus-within,.pv2-row.off:hover,.pv2-row.off:focus-within,.pv2-tile.off:hover,.pv2-tile.off:focus-within{opacity:.85;filter:grayscale(.3)}
 .pv2-keyquota{display:grid;gap:5px;border-top:1px solid var(--table-cell-border);padding-top:7px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
 .pv2-keyquota .qh{display:flex;justify-content:space-between;gap:8px;color:var(--color-text-muted)} .pv2-keyquota .qh b{color:var(--color-text-main);font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-keyquota .track{height:4px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}.pv2-keyquota .fill{height:100%;background:var(--ui-ok,#3fb68b);border-radius:99px}.pv2-keyquota .fill.warn{background:var(--ui-warn,#d9a441)}.pv2-keyquota .fill.err{background:var(--ui-err)}
@@ -113,7 +113,7 @@
 .pv2-totalitem{display:grid;gap:4px;border:1px solid var(--table-cell-border);border-radius:var(--r-1);padding:8px 10px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
 .pv2-totalitem .big{font-size:16px;font-weight:700}.pv2-totalitem .sub{color:var(--color-text-muted)}
 .pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
-.pv2-uq{display:grid;gap:var(--sp-3)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+.pv2-testbar{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:var(--r-2);padding:8px 12px;margin:var(--sp-3) 0;font-size:var(--fs-2);background:var(--color-surface)} .pv2-testbar .track{flex:1 1 160px;height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden} .pv2-testbar .fill{display:block;height:100%;background:var(--color-primary);border-radius:99px;transition:width .2s} .pv2-tres{display:grid;gap:2px} .pv2-trow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);min-width:0} .pv2-trow:last-child{border-bottom:0} .pv2-trow .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-trow .prov{color:var(--color-text-muted);font-family:ui-monospace,monospace;font-size:11px} .pv2-trow .err{grid-column:1/-1;color:var(--ui-err);overflow-wrap:anywhere} .pv2-tsum{display:flex;gap:6px;flex-wrap:wrap;align-items:center} .pv2-uq{display:grid;gap:4px} .pv2-uq-row{display:grid;gap:4px;padding:6px 0;border-bottom:1px solid var(--table-cell-border)} .pv2-uq-row:last-child{border-bottom:0} .pv2-uq-fail{font-size:var(--fs-2);color:var(--ui-err);overflow-wrap:anywhere} .pv2-uq-fail .who{color:var(--color-text-muted)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
 .pv2-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-height:calc(1.45em * 3)}
 .pv2-desc-empty{font-style:italic}
@@ -246,6 +246,7 @@
     const BatchAddS = pvStable('BatchAdd'); const DistributeS = pvStable('Distribute');
     const AdvancedS = pvStable('Advanced');
     const UpstreamReadingS = pvStable('UpstreamReading');
+    const UpstreamFailuresS = pvStable('UpstreamFailures');
     const ProvIconS = pvStable('ProvIcon');
     const patchConn = (id, body) => api('/v1/provider-connections/' + encodeURIComponent(id),
       { method:'PATCH', headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
@@ -295,6 +296,7 @@
       const [filt, setFilt] = useState({ cat:'', media:'', model:'', free:false });
       const [pop, setPop] = useState(false); const [detail, setDetail] = useState(null);
       const [drawer, setDrawer] = useState(null); const [busy, setBusy] = useState(''); const busyRef = useRef('');
+      const [testRun, setTestRun] = useState(null); // {byId, summary, running, mode}
       const [addShow, setAddShow] = useState(48); const [addTag, setAddTag] = useState('');
       // Free-provider catalog (#159 backend): browsable with no search term,
       // facet chips carry counts, grid pages with limit/offset. State lives
@@ -625,22 +627,20 @@
             : ((v && v.detail) || 'Test failed')), !!(v && v.ok));
         load(); });
       const testCancel = useRef(false);
+      // No warning modal (Pedro 2026-12-20): tests start immediately,
+      // live queued/testing/pass/fail shows on the account cards, and
+      // the Test results drawer opens only once every test is done.
       const batchTest = (m, pid) => act('testall', async () => {
         const targets = data.conns.filter((c) => c.enabled && (!pid || c.provider === pid));
         if (!targets.length) { say('No enabled account to test', false); return; }
-        if (window.uiConfirmDialog && !await window.uiConfirmDialog(
-            'Test ' + targets.length + ' account' + (targets.length === 1 ? '' : 's') + '?',
-            'Each test sends one upstream request, run one at a time. '
-            + 'This can take a while and may cost quota.', 'Test all')) return;
         testCancel.current = false;
         const results = targets.map((c) => ({ connectionId:c.id, connectionName:c.name || c.id,
           provider:c.provider, pending:true }));
         const summary = { total:targets.length, passed:0, failed:0, done:0 };
-        // Only repaint while the test drawer is still the open drawer:
-        // a drawer the user opened meanwhile must not be clobbered.
-        const paint = (running) => setDrawer((d) => d && d.kind === 'test'
-          ? { kind:'test', results:results.slice(), summary:{ ...summary }, mode:m || 'all', running } : d);
-        setDrawer({ kind:'test', results, summary, mode:m || 'all', running:true });
+        const paint = (running) => setTestRun({ running, mode:m || 'all',
+          summary:{ ...summary },
+          byId:Object.fromEntries(results.map((r) => [r.connectionId, { ...r }])) });
+        paint(true);
         for (let i = 0; i < targets.length; i++) {
           if (testCancel.current) break;
           const c = targets[i];
@@ -660,6 +660,8 @@
           paint(i + 1 < targets.length && !testCancel.current);
         }
         paint(false);
+        setDrawer({ kind:'test', results:results.slice(), summary:{ ...summary },
+          mode:m || 'all', running:false, cancelled:testCancel.current });
         say((testCancel.current ? 'Test run cancelled · ' : '')
           + summary.passed + ' passed, ' + summary.failed + ' failed of '
           + summary.done + ' tested', !summary.failed);
@@ -699,20 +701,25 @@
       pvLatest.ModelsDrawer = ModelsDrawer; pvLatest.ModelEditDrawer = ModelEditDrawer;
       pvLatest.ImportDrawer = ImportDrawer; pvLatest.BatchAdd = BatchAdd;
       pvLatest.Distribute = Distribute; pvLatest.Advanced = Advanced;
-      pvLatest.UpstreamReading = UpstreamReading; pvLatest.ProvIcon = ProvIcon;
+      pvLatest.UpstreamReading = UpstreamReading; pvLatest.UpstreamFailures = UpstreamFailures; pvLatest.ProvIcon = ProvIcon;
       return html`<div class="ui-page pv2-page">
         ${!dg && html`<${PageHeader} title="Providers" sub=${sub} actions=${html`
           <${Button} variant="ghost" icon="play_arrow" disabled=${busy === 'testall'}
             onClick=${() => batchTest('all', null)}>Test all<//>
           <${Button} variant="ghost" icon="upload_file"
             onClick=${() => setDrawer({ kind:'import' })}>Import<//>`} />`}
+        ${testRun && testRun.running && html`<div class="pv2-testbar" role="status" aria-live="polite">
+          <span>Testing accounts · <b>${testRun.summary.done}/${testRun.summary.total}</b>
+            · ${testRun.summary.passed} passed${testRun.summary.failed ? ' · ' + testRun.summary.failed + ' failed' : ''}</span>
+          <span class="track"><span class="fill" style=${'width:' + (testRun.summary.total ? Math.round(testRun.summary.done / testRun.summary.total * 100) : 0) + '%'}></span></span>
+          <${Button} variant="ghost" sm onClick=${() => { testCancel.current = true; }}>Cancel run<//></div>`}
         ${dg && !dgKnown && !data.loading ? html`<div class="pv2-stack">
             <div><${Button} variant="ghost" sm icon="arrow_back" onClick=${closeDetail}>All providers<//></div>
             <${Empty} icon="search_off"
               text=${'No provider called ' + dg.id + ' — it may have been removed, or the link is wrong.'} />
           </div>`
         : dg ? html`<${DetailS} key=${dg.id} g=${dg} data=${data} busy=${busy} act=${act} load=${load}
-            back=${closeDetail} testConn=${testConn} batchTest=${batchTest} openDrawer=${setDrawer} />`
+            back=${closeDetail} testConn=${testConn} batchTest=${batchTest} openDrawer=${setDrawer} testRun=${testRun} />`
         : html`<div>
           <${Toolbar} label="Provider filters" wrap>
             <div class="pv2-search"><${Search} label="Search providers, accounts, models"
@@ -778,24 +785,34 @@
               account exported as JSON, import it. Only use the API-key form if this
               provider also accepts keys.</p>
           </div><//>`}
-        ${drawer && drawer.kind === 'test' && html`<${Drawer} open title="Test results"
+        ${drawer && drawer.kind === 'test' && (() => {
+          const done = drawer.results.filter((r) => !r.pending && !r.running);
+          const fails = done.filter((r) => !r.valid);
+          const passes = done.filter((r) => r.valid);
+          const skipped = drawer.results.length - done.length;
+          const avg = passes.length
+            ? Math.round(passes.reduce((a, r) => a + num(r.latencyMs), 0) / passes.length) : 0;
+          const trow = (r) => html`<div class="pv2-trow" key=${r.connectionId || r.connectionName}>
+            <span class="who" title=${r.connectionName || ''}>${r.connectionName || '—'}
+              <span class="prov"> ${r.provider || ''}</span></span>
+            <span><${Badge} tone=${r.valid ? 'ok' : 'err'} dot>${r.valid ? 'ok' + (r.latencyMs ? ' · ' + r.latencyMs + 'ms' : '') : 'failed'}<//></span>
+            ${!r.valid && r.error && html`<span class="err">${r.error}</span>`}
+          </div>`;
+          return html`<${Drawer} open title="Test results"
           onClose=${() => setDrawer(null)}
-          footer=${html`${drawer.running
-            ? html`<${Button} variant="ghost" onClick=${() => { testCancel.current = true; }}>Cancel run<//>`
-            : null}<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Close<//>`}>
-          <p class="ui-small ui-muted">${drawer.running ? 'Testing ' + ((drawer.summary.done || 0) + 1) + ' of ' + (drawer.summary.total || 0) + ' · ' : ''}${drawer.mode} · ${drawer.summary.done || 0}/${drawer.summary.total || 0} tested ·
-            ${drawer.summary.passed || 0} passed${drawer.summary.failed ? ' · ' + drawer.summary.failed + ' failed' : ''}</p>
-          ${drawer.results.length ? html`<div class="ui-table-wrap" tabindex="0" aria-label="Test results table">
-            <table class="ui-tbl"><thead><tr><th>Account</th><th>Provider</th><th>Verdict</th>
-            <th class="num">Latency</th><th>Detail</th></tr></thead><tbody>
-            ${drawer.results.map((r) => html`<tr key=${r.connectionId || r.connectionName}>
-              <td>${r.connectionName || r.provider || '—'}</td><td class="ui-mono">${r.provider || ''}</td>
-              <td><${Badge} tone=${r.running ? 'warn' : r.pending ? '' : r.valid ? 'ok' : 'err'} dot>${r.running ? 'testing…' : r.pending ? 'queued' : r.valid ? 'ok' : 'failed'}<//></td>
-              <td class="num">${r.latencyMs ? r.latencyMs + 'ms' : '—'}</td>
-              <td class="ui-small ui-muted">${String(r.error || (r.diagnosis && r.diagnosis.type) || '').slice(0, 90)}</td></tr>`)}
-            </tbody></table></div>`
-          : html`<${Empty} icon="info" text="No active account in this group." />`}
-        <//>`}
+          footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Close<//>`}>
+          <div class="pv2-stack">
+            <div class="pv2-tsum">
+              <${Badge} tone=${fails.length ? 'err' : 'ok'} dot>${drawer.summary.passed || 0}/${drawer.summary.done || 0} passed<//>
+              ${fails.length ? html`<${Badge} tone="err">${fails.length} failed<//>` : null}
+              ${avg ? html`<${Badge}>avg ${avg}ms<//>` : null}
+              ${drawer.cancelled ? html`<${Badge} tone="warn">cancelled · ${skipped} not tested<//>` : null}
+              <span class="ui-small ui-muted">${drawer.mode === 'provider' ? 'this provider' : 'all providers'}</span>
+            </div>
+            ${done.length ? html`<div class="pv2-tres">
+              ${fails.map(trow)}${passes.map(trow)}
+            </div>` : html`<${Empty} icon="info" text="No account was tested." />`}
+          </div><//>`; })()}
         ${onboard && OnboardModal()}
       </div>`;
 
@@ -1165,10 +1182,11 @@
                 alloc.forEach((a) => { if (!a.n) { a.n = 1;
                   alloc.slice().sort((x, y) => y.n - x.n)[0].n--; } });
                 return alloc.flatMap((a) => Array(a.n).fill(a.k)); })();
+          const allOff = !g.st.ok && !g.st.err && g.st.off > 0;
           const hasFacts = kinds.auth || kinds.credits || kinds.nokey || g.st.off || p.inFlight
             || egress || hiddenN || (synced.length && synced.length < g.conns.length)
             || quota.balance != null || tight;
-          return html`<article class="pv2-tile pv2-prov-tile" key=${g.id}
+          return html`<article class=${'pv2-tile pv2-prov-tile' + (allOff ? ' off' : '')} key=${g.id}
               onClick=${(e) => { if (!e.target.closest('button, a')) openDetail(g.id); }}>
             <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIconS} p=${p} /></span>
               <div class="pv2-grow"><h3 title=${g.id}><button type="button" class="pv2-tiletitle"
@@ -1222,7 +1240,7 @@
                   + (names.length > 2 ? ' +' + (names.length - 2) : '') : ''}</span>
               <span style="display:flex;gap:8px;align-items:center;flex:0 0 auto">
                 ${tagsOf(p).length ? html`<span class="pv2-caps">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ')}</span>` : null}
-                ${(p.freeTier || modelList.some((m) => /(:free|-free)$/.test(m))) ? html`<${Badge} tone="ok">Free<//>` : null}
+                ${(p.freeTier || modelList.some((m) => /(:free|-free)$/.test(m))) ? html`<${Badge} tone="ok" title="This provider has a free tier \u2014 paid models are still paid">Free tier<//>` : null}
                 ${p.deprecated ? html`<${Badge} tone="warn">deprecated<//>` : null}
                 <${Button} variant="ghost" sm disabled=${busy === 'testall'}
                   onClick=${() => batchTest('provider', g.id)}>Test<//></span></div>
@@ -1284,13 +1302,15 @@
       }
 
 
+      // Compact upstream-quota rows. Trusted readings get one bar row;
+      // failed / untrusted ones never render a bar (an error-only
+      // reading carries 0 remaining by construction, which read as a
+      // fake "0% left") — they group into one line per error below.
+      const uqTrusted = (r) => !!num(r.anchorFetchedAtMs)
+        && (r.estimatedRemainingToday == null || !!r.estimatedFresh);
       function UpstreamReading({ r }) {
         const unit = r.unit || 'units';
         const alloc = num(r.allocationPerDay);
-        // Anchor + local delta (#64): headline the estimated remaining,
-        // which covers upstream analytics lag; upstream-only fields are
-        // the anchor split underneath. Fall back to upstream-only values
-        // when an older gateway sends no estimate.
         const anchorUsed = num(r.upstreamUsedToday != null ? r.upstreamUsedToday : r.usedToday);
         const lag = num(r.lagCoveredNeurons != null ? r.lagCoveredNeurons : r.localDeltaNeurons);
         const hasEst = r.estimatedRemainingToday != null;
@@ -1301,37 +1321,57 @@
           : alloc > 0 ? Math.max(0, Math.min(1, left / alloc)) : 0;
         const fmtN = (v) => v == null || !Number.isFinite(Number(v)) ? '—'
           : Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 });
-        return html`<div class="pv2-uq" key=${r.connectionId}>
+        const detail = hasEst
+          ? 'anchor ' + fmtN(anchorUsed) + ' used'
+            + (r.anchorFetchedAtMs ? ' (fetched ' + rel(r.anchorFetchedAtMs) + ')' : '')
+            + ' + ' + fmtN(lag) + ' through this gateway since'
+            + (r.localDeltaRequests != null ? ' (' + fmtExact(num(r.localDeltaRequests)) + ' requests'
+              + (num(r.localDeltaEstimatedRequests) > 0
+                ? ', ' + fmtExact(num(r.localDeltaEstimatedRequests)) + ' priced from tokens' : '') + ')' : '')
+            + (num(r.localUnpricedRequests) > 0
+              ? ' · ' + fmtExact(num(r.localUnpricedRequests)) + ' unpriced, remaining may be lower' : '')
+          : '';
+        return html`<div class="pv2-uq-row" key=${r.connectionId}>
           <div class="pv2-chips">
             <${Badge}>${r.connectionName || r.connectionId}<//>
             ${r.accountIdMasked && html`<${Badge}>account ${r.accountIdMasked}<//>`}
-            <${Badge} tone=${r.stale ? 'warn' : 'ok'}>${r.stale ? 'stale' : 'fresh'} · fetched ${rel(r.fetchedAtMs)}<//>
-            ${hasEst && html`<${Badge} tone=${r.estimatedFresh ? 'ok' : 'warn'}>estimate ${r.estimatedFresh ? 'trusted' : 'not trusted (anchor over 6h old)'}<//>`}
+            ${r.error
+              ? html`<${Badge} tone="warn" title=${'Last refresh failed: ' + r.error + ' — estimate still trusted (anchor same-day, under 6h old)'}>refresh failed · estimate trusted<//>`
+              : html`<${Badge} tone=${r.stale ? 'warn' : 'ok'}>${r.stale ? 'stale' : 'fresh'} · fetched ${rel(r.fetchedAtMs)}<//>`}
             ${r.resetsAtMs && html`<${Badge}>resets ${abs(r.resetsAtMs)}<//>`}
           </div>
-          ${r.error && html`<div class="ui-error" role="alert">Last refresh failed: ${r.error} — showing the last good reading${hasEst && r.estimatedFresh ? '; the estimate below is still trusted while its anchor is same-day and under 6h old' : '; selection ignores stale readings'}.</div>`}
-          <${ShareBar} label=${(hasEst ? 'Estimated remaining today — ' : 'Remaining today — ') + fmtN(left) + ' of ' + fmtN(alloc) + ' ' + unit}
+          <${ShareBar} label=${fmtN(left) + ' of ' + fmtN(alloc) + ' ' + unit + ' left today'}
             value=${fmtN(used) + ' used · ' + Math.round(head * 100) + '% left'} pct=${head * 100}
             tone=${head <= 0.1 ? 'err' : head <= 0.3 ? 'warn' : ''} />
-          <span class="ui-small ui-muted">${hasEst
-            ? html`Estimated remaining <b>${fmtN(left)} ${unit}</b> of ${fmtN(alloc)} daily allocation:
-              upstream anchor ${fmtN(anchorUsed)} used${r.anchorFetchedAtMs ? ' (fetched ' + rel(r.anchorFetchedAtMs) + ')' : ''} + ${fmtN(lag)} burned through this gateway since${r.localDeltaRequests != null ? ' (' + fmtExact(num(r.localDeltaRequests)) + ' requests' + (num(r.localDeltaEstimatedRequests) > 0 ? ', ' + fmtExact(num(r.localDeltaEstimatedRequests)) + ' priced from tokens' : '') + ')' : ''}.
-              Upstream analytics lag real usage, so the estimate is what selection uses.`
-            : html`Used ${fmtN(used)} ${unit} today · remaining ${fmtN(left)} ${unit} of ${fmtN(alloc)} daily allocation.`}
-            ${num(r.localUnpricedRequests) > 0 && html` ${fmtExact(num(r.localUnpricedRequests))} local request(s) could not be priced and are not counted — remaining may be lower.`}
-            Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
-          ${r.note && html`<span class="ui-small ui-muted">${r.note}</span>`}
+          ${detail && html`<span class="ui-small ui-muted">${detail}</span>`}
+        </div>`;
+      }
+      // One line per distinct refresh error, naming the accounts —
+      // not one red banner + fake 0% bar per account.
+      function UpstreamFailures({ rows }) {
+        const groups = new Map();
+        rows.forEach((r) => { const key = String(r.error || 'no trusted reading (anchor over 6h old)');
+          if (!groups.has(key)) groups.set(key, []);
+          groups.get(key).push(r); });
+        return html`<div class="pv2-uq">
+          ${[...groups.entries()].map(([err, rs]) => { const names = rs.map((r) => r.connectionName || r.connectionId);
+            const anyGood = rs.some((r) => num(r.anchorFetchedAtMs));
+            return html`<div class="pv2-uq-fail" key=${err} role="status"
+              title=${names.join(', ')}>
+              ${rs.length} account${rs.length === 1 ? '' : 's'}: ${anyGood ? 'last refresh failed' : 'no reading yet'} — ${err}
+              <span class="who"> (${names.slice(0, 6).join(', ')}${names.length > 6 ? ' +' + (names.length - 6) + ' more' : ''}; no estimate shown, selection ignores ${rs.length === 1 ? 'it' : 'them'})</span>
+            </div>`; })}
         </div>`;
       }
 
-      function Detail({ g, data: d, busy: b, act: doAct, load: reload, back, testConn: tc, batchTest: bt, openDrawer: od }) {
+      function Detail({ g, data: d, busy: b, act: doAct, load: reload, back, testConn: tc, batchTest: bt, openDrawer: od, testRun }) {
         const p = g.p;
         const [dq, setDq] = useState(''); const [dmode, setDmode] = useState('all');
         const [sort, setSort] = useState('priority');
         const [sel, setSel] = useState(new Set());
         const [panel, setPanel] = useState(''); // batch|proxies|reorder
         const [aview, setAview] = useState('cards'); const [apage, setApage] = useState(0);
-        const [mq, setMq] = useState(''); const [mvis, setMvis] = useState('all');
+        const [mq, setMq] = useState(''); const [mvis, setMvis] = useState('all'); const [mfree, setMfree] = useState(false);
         const [msort, setMsort] = useState('name'); const [mlimit, setMlimit] = useState(24);
         const [proxySel, setProxySel] = useState(null); // {list, value, note}
         const [upstream, setUpstream] = useState(null); const [uqBusy, setUqBusy] = useState(false);
@@ -1468,12 +1508,22 @@
           const add = (raw, source) => { if (!raw || typeof raw !== 'object') return;
             const w = qNorm(raw, source);
             if (w.limit == null && w.pct == null) return;
-            const key = [w.name, w.kind, w.unit].join('\u0000');
+            const key = [w.kind, w.unit].join('\u0000');
             const score = (w.limit != null ? 2 : 0) + (source === 'upstream' ? 1 : 0);
             const old = byKey.get(key);
             if (!old || score > old.score) byKey.set(key, { ...w, score }); };
           arr(d.usage[c.id] && d.usage[c.id].windows).forEach((w) => add(w, 'local'));
           arr(d.acct[c.id] && d.acct[c.id].windows).forEach((w) => add(w, 'upstream'));
+          // Upstream readings (e.g. Cloudflare neurons) live in neither
+          // account-quotas nor local usage — without this the compact
+          // per-account quota and the summed header stay empty for
+          // exactly the providers that report upstream quota.
+          const uq = uqReadings.find((r) => r.connectionId === c.id);
+          if (uq && uqTrusted(uq)) add({ kind:'daily', unit:uq.unit || 'units',
+            used:uq.estimatedUsedToday, limit:uq.allocationPerDay,
+            remaining:uq.estimatedRemainingToday,
+            remainingPercent:uq.estimatedHeadroom != null ? num(uq.estimatedHeadroom) * 100 : null,
+            resetsAtMs:uq.resetsAtMs }, 'upstream');
           const order = { 'per second':0, 'per minute':1, rolling:2, 'per hour':3,
             daily:4, weekly:5, monthly:6 };
           return [...byKey.values()].sort((a, b2) =>
@@ -1510,7 +1560,8 @@
         const providerQuota = () => { const totals = new Map(); const balances = new Map();
           const seenCred = new Set(); let reporting = 0;
           g.conns.filter((c) => c.enabled).forEach((c) => { const a = d.acct[c.id];
-            const cred = a && a.credential;
+            const uq = uqReadings.find((r) => r.connectionId === c.id);
+            const cred = (a && a.credential) || (uq && uq.credential);
             const dupCred = cred && seenCred.has(cred);
             if (cred) seenCred.add(cred);
             const wins = dupCred ? [] : quotaWindows(c);
@@ -1586,6 +1637,12 @@
                 headers:{ 'content-type':'application/json' }, body: JSON.stringify({ proxy_id:null }) });
           }
           say('Proxy set: ' + (px.name || px.id)); reload(); });
+        const testBadge = (c) => { const r = testRun && testRun.byId[c.id];
+          if (!r) return null;
+          return r.running ? html`<${Badge} tone="warn" dot>testing…<//>`
+            : r.pending ? html`<${Badge}>queued<//>`
+            : r.valid ? html`<${Badge} tone="ok" dot>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}<//>`
+            : html`<${Badge} tone="err" dot title=${r.error || 'Test failed'}>test failed<//>`; };
         const row = (c, i) => { const st = rowStatus(c, p);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
           return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
@@ -1601,6 +1658,7 @@
               </div>
               <div class="pv2-chips">
                 <${Badge} tone=${st.tone} dot>${st.label}<//>
+                ${testBadge(c)}
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
                 ${cProxy(c) ? html`<${Badge} title="Proxy for this account">proxy: ${cProxy(c)}<//>`
                   : proxySel && proxySel.value ? html`<${Badge} title="No proxy on this account — the provider assignment applies">proxy: provider assignment<//>`
@@ -1653,6 +1711,7 @@
                 : proxySel && proxySel.value ? html`<${Badge} title="No proxy on this account — the provider assignment applies">proxy: provider assignment<//>`
                 : html`<${Badge} title="No proxy on this account or provider — the global chain applies if it is on">proxy: none on account<//>`}
               ${pinBadge(c)}
+              ${testBadge(c)}
               ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
             ${quotaSection(c)}
             ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}
@@ -1693,20 +1752,20 @@
           return { m, meta:meta2, hidden, hiddenCount:hiddenOn(m),
             ctx:num(meta2.contextWindow || meta2.contextLength) }; });
         modelRows = modelRows.filter((r) =>
-          (mvis === 'all'
+          (!mfree || r.meta.free)
+          && (mvis === 'all'
             || (mvis === 'visible' && !r.hidden && !r.hiddenCount)
             || (mvis === 'partial' && !r.hidden && r.hiddenCount > 0)
             || (mvis === 'hidden' && r.hidden))
           && (!mq || r.m.toLowerCase().includes(mq.toLowerCase())));
         modelRows.sort((a, b2) => msort === 'context' ? b2.ctx - a.ctx : a.m.localeCompare(b2.m));
+        // Provider-level instant toggle, no warning modal (Pedro
+        // 2026-12-20): hiding a model is one click, undo is the same
+        // toggle. Per-account counts are implementation detail.
         const setModelHidden = (m, hide) => doAct('mhide', async () => {
-          const targets = g.conns.filter((c) =>
-            arr(c.hiddenModels || c.hidden_models).includes(m) !== hide);
-          if (targets.length > 20 && !await window.uiConfirmDialog((hide ? 'Hide ' : 'Show ') + m,
-            (hide ? 'Hide ' : 'Show ') + m + ' on ' + targets.length + ' accounts?', hide ? 'Hide' : 'Show')) return;
-          const r = await batchVisibility(hide ? 'hide' : 'show', [m], { provider:g.id }, () => reload());
-          say((hide ? 'Hidden ' : 'Shown ') + m + ' on ' + r.connections_updated
-            + '/' + r.connections_matched + ' accounts'); reload(); });
+          await batchVisibility(hide ? 'hide' : 'show', [m], { provider:g.id }, () => reload());
+          say((hide ? 'Hidden ' : 'Shown ') + m, true, 'Undo',
+            () => setModelHidden(m, !hide)); reload(); });
         const testModel = (m) => doAct('mtest', async () => {
           const c = g.conns.find((x) => x.enabled) || g.conns[0];
           if (!c) { say('No account to test with', false); return; }
@@ -1858,11 +1917,17 @@
                   setUpstream(d || {}); say('Upstream quota refreshed'); }
                 catch (e) { say((e && e.message) || 'Refresh failed', false); }
                 setUqBusy(false); }} title="Refreshes upstream quota for every provider, not just this one">Refresh all providers<//>`}>
-            ${uqReadings.length ? html`<div class="pv2-stack">
-              ${uqReadings.slice(0, uqLimit).map((r) => html`<${UpstreamReadingS} r=${r} key=${r.connectionId} />`)}
-              ${uqReadings.length > uqLimit ? html`<div><${Button} variant="ghost" sm
-                onClick=${() => setUqLimit(uqLimit + 25)}>Show more readings (${uqReadings.length - uqLimit} left)<//></div>` : null}
-            </div>`
+            ${uqReadings.length ? (() => { const trusted = uqReadings.filter(uqTrusted);
+              const failed = uqReadings.filter((r) => !uqTrusted(r));
+              const notes = [...new Set(uqReadings.map((r) => r.note).filter(Boolean))];
+              return html`<div class="pv2-stack">
+              <span class="ui-small ui-muted">${trusted.length} of ${uqReadings.length} account${uqReadings.length === 1 ? '' : 's'} reporting. Estimate = upstream anchor + usage through this gateway since; upstream analytics lag real usage. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
+              ${trusted.slice(0, uqLimit).map((r) => html`<${UpstreamReadingS} r=${r} key=${r.connectionId} />`)}
+              ${trusted.length > uqLimit ? html`<div><${Button} variant="ghost" sm
+                onClick=${() => setUqLimit(uqLimit + 25)}>Show more readings (${trusted.length - uqLimit} left)<//></div>` : null}
+              ${failed.length ? html`<${UpstreamFailuresS} rows=${failed} />` : null}
+              ${notes.map((n) => html`<span class="ui-small ui-muted" key=${n}>${n}</span>`)}
+            </div>`; })()
               : html`<div class="pv2-stack">
                   <span class="ui-small ui-muted">No upstream reading yet. Refreshes every 15 minutes.</span>
                   ${uqFetcher.requiredPermissions && html`<span class="ui-small">Token needs: ${uqFetcher.requiredPermissions} to read remaining quota.</span>`}
@@ -1870,7 +1935,12 @@
           <//>`}
           <${Card} title=${'Accounts ' + g.conns.length} flush
             actions=${html`<span class="pv2-bulk">
-              <${Button} variant="ghost" sm icon="lan" onClick=${() => setPanel(panel === 'proxies' ? '' : 'proxies')}>Distribute proxies<//>
+              <button type="button" class=${'ui-btn ghost sm' + (panel === 'proxies' ? ' ui-armed' : '')}
+                aria-expanded=${panel === 'proxies' ? 'true' : 'false'}
+                onClick=${() => { const open = panel !== 'proxies'; setPanel(open ? 'proxies' : '');
+                  if (open) setTimeout(() => { const el = document.getElementById('pv2-distribute-panel');
+                    if (el) el.scrollIntoView({ block:'nearest', behavior:'smooth' }); }, 60); }}>
+                <${Icon} name="lan" />Distribute proxies</button>
               <${Button} variant="ghost" sm icon="link_off" disabled=${bulkRunning || !selConns.some((c) => cProxy(c))}
                 title="Clears the Proxy URL typed on each selected account. Pinned pool exits stay."
                 onClick=${() => bulk('rmproxy', (c) => patchConn(c.id, { proxy_url:null }), 'Account proxy URLs removed (pins kept)')}>Remove proxies from selected (${selConns.filter((c) => cProxy(c)).length})<//>
@@ -1922,7 +1992,7 @@
                 <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
               </div>`}
               ${bulkMsg && html`<p class="ui-small" role="status" style="margin:0">${bulkMsg}</p>`}
-              ${panel === 'proxies' && html`<${DistributeS} g=${g} reload=${reload} />`}
+              ${panel === 'proxies' && html`<div id="pv2-distribute-panel"><${DistributeS} g=${g} reload=${reload} /></div>`}
               ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
                 <div>Priority order — #1 preferred between near-equal accounts. Saved immediately.</div>
                 ${orderedConns.slice(0, reorderLimit).map((c, i) => { const st = rowStatus(c, p);
@@ -1984,6 +2054,8 @@
                 <${Segmented} label="Model visibility" value=${mvis} onChange=${setMvis}
                   options=${[{ value:'all', label:'All' }, { value:'visible', label:'Visible' },
                     { value:'partial', label:'Partly hidden' }, { value:'hidden', label:'Hidden' }]} />
+                <label class="pv2-check"><input type="checkbox" checked=${mfree}
+                  onChange=${(e) => setMfree(e.currentTarget.checked)} />Free only</label>
                 <select class="ui-select" aria-label="Sort models" value=${msort} style="width:auto"
                   onChange=${(e) => setMsort(e.currentTarget.value)}>
                   <option value="name">Name</option><option value="context">Context</option></select>
@@ -1996,10 +2068,10 @@
                 <div class="pv2-mcard-top">
                   <span class="ui-mono pv2-mname" title=${'Gateway id: ' + gatewayId(g.id, r.m)}>${gatewayId(g.id, r.m)}</span>
                   <${Badge} tone=${r.hidden || !g.conns.length ? '' : 'ok'} dot=${!r.hidden && !!g.conns.length}>
-                    ${!g.conns.length ? 'no accounts' : r.hidden ? 'hidden' : r.hiddenCount ? 'hidden on ' + r.hiddenCount + ' of ' + g.conns.length : 'visible'}<//>
+                    ${!g.conns.length ? 'no accounts' : r.hidden ? 'hidden' : r.hiddenCount ? 'partly hidden' : 'visible'}<//>
                 </div>
                 <div class="pv2-chips">
-                  <${Badge} tone=${p.freeTier || r.meta.free ? 'ok' : ''}>${p.freeTier || r.meta.free ? 'free' : 'unknown'}<//>
+                  <${Badge} tone=${r.meta.free ? 'ok' : ''} title=${r.meta.free ? 'Free model' : 'Not a free model'}>${r.meta.free ? 'free' : 'paid / unknown'}<//>
                   ${tags.map((t) => html`<${Badge} key=${t.label}>${t.label}${t.inferred ? ' (inferred)' : ''}<//>`)}
                   ${r.ctx ? html`<${Badge} title="Context window">ctx ${fmtCtx2(r.ctx)}<//>` : null}
                   ${num(r.meta.maxOutputTokens) ? html`<${Badge} title="Max output tokens">out ${fmtCtx2(num(r.meta.maxOutputTokens))}<//>` : null}
@@ -2008,7 +2080,7 @@
                 <div class="pv2-acts">
                   <${IconButton} icon="play_arrow" title="Test this model" disabled=${b === 'mtest' || !g.conns.length} onClick=${() => testModel(r.m)} />
                   <${IconButton} icon=${r.hidden ? 'visibility' : 'visibility_off'}
-                    title=${r.hidden ? 'Show on all accounts' : 'Hide on all accounts'}
+                    title=${r.hidden ? 'Show model' : 'Hide model'}
                     disabled=${b === 'mhide' || !g.conns.length}
                     onClick=${() => setModelHidden(r.m, !r.hidden)} />
                   <${IconButton} icon="content_copy" title=${'Copy gateway id ' + gatewayId(g.id, r.m)}
@@ -2102,15 +2174,17 @@
         // own text and are patched per account.
         const [rotate, setRotate] = useState(true);
         const [usePool, setUsePool] = useState(true);
-        const [pool, setPool] = useState(null); // {count, pins} | null = loading
+        const [pool, setPool] = useState(null); // {count, pins, masterOff, relays, disabled} | null = loading
         const [list, setList] = useState(''); const [out, setOut] = useState(''); const [busy2, setBusy2] = useState(false);
-        useEffect(() => { let alive = true;
-          api('/v1/proxies').then((d) => { if (!alive) return;
-            setPool({ count: arr(d && d.proxies)
-                .filter((x) => x.enabled !== false && x.kind !== 'cf_relay').length,
+        const loadPool = () => { setPool(null);
+          api('/v1/proxies').then((d) => { const all = arr(d && d.proxies);
+            setPool({ count: all.filter((x) => x.enabled !== false && x.kind !== 'cf_relay').length,
+              relays: all.filter((x) => x.kind === 'cf_relay').length,
+              disabled: all.filter((x) => x.enabled === false && x.kind !== 'cf_relay').length,
+              masterOff: !!(d && d.proxies_enabled === false),
               pins: (d && d.account_assignments) || {} }); })
-            .catch(() => { if (alive) setPool({ count:0, pins:{}, failed:true }); });
-          return () => { alive = false; }; }, []);
+            .catch(() => setPool({ count:0, pins:{}, failed:true })); };
+        useEffect(loadPool, []);
         const targets = g.conns.filter((c) => c.enabled);
         // One URL per line only: splitting on commas/spaces breaks
         // passwords that contain them.
@@ -2141,7 +2215,7 @@
               + (targets.length === 1 ? '' : 's') + (rotate ? ' round-robin' : ' (one proxy for all)')
               + ', overwriting their current proxy assignment? Disabled accounts are untouched.',
               'Distribute')) return;
-            setBusy2(true);
+            setBusy2(true); setOut('Distributing to ' + targets.length + ' accounts\u2026');
             try {
               const r = await api('/v1/proxies/distribute', { method:'POST',
                 headers:{ 'content-type':'application/json' },
@@ -2176,10 +2250,15 @@
         return html`<div class="pv2-stack">
           <label class="pv2-check"><input type="checkbox" checked=${usePool}
             onChange=${(e) => setUsePool(e.currentTarget.checked)} />Use the proxy pool</label>
+          ${pool && pool.masterOff && html`<span class="ui-small" role="status" style="color:var(--ui-warn,#d9a441)">
+            Master proxy switch is off \u2014 assignments are stored, but traffic stays direct until you enable proxies on the Proxies page.</span>`}
           ${usePool
             ? html`<span class="ui-small ui-muted">${!pool ? 'Reading the pool\u2026'
                 : pool.failed ? 'Pool unavailable.'
-                : pool.count + ' enabled pool prox' + (pool.count === 1 ? 'y' : 'ies') + ' (relays excluded).'}</span>`
+                : pool.count + ' enabled tunnel prox' + (pool.count === 1 ? 'y' : 'ies')
+                  + (pool.relays ? ' \u00b7 ' + pool.relays + ' relay' + (pool.relays === 1 ? '' : 's') + ' excluded (relays pin per account, not distribute)' : '')
+                  + (pool.disabled ? ' \u00b7 ' + pool.disabled + ' disabled' : '') + '.'}
+                ${pool && pool.failed && html` <${Button} variant="ghost" sm onClick=${loadPool}>Retry<//>`}</span>`
             : html`<textarea class="ui-textarea" rows="3" spellcheck="false"
                 aria-label="Proxy URLs, one per line" placeholder=${'socks5://host:1080\nhttp://user:pass@host:8080'}
                 value=${list} onInput=${(e) => setList(e.currentTarget.value)} />`}
@@ -2188,8 +2267,11 @@
               onChange=${(e) => setRotate(e.currentTarget.checked)} />
               Round-robin (otherwise one proxy for all)</label>
             <${Button} variant="ghost" sm
+              title=${!targets.length ? 'No enabled accounts on this provider'
+                : usePool && !(pool && pool.count) ? 'No enabled tunnel proxies in the pool'
+                : !usePool && !manualCount ? 'Paste at least one proxy URL' : ''}
               disabled=${busy2 || !targets.length || (usePool ? !(pool && pool.count) : !manualCount)}
-              onClick=${go}>Distribute<//></div>
+              onClick=${go}>${busy2 ? 'Distributing\u2026' : 'Distribute'}<//></div>
           ${preview && html`<span class="ui-small" role="status">${preview}</span>`}
           <span class="ui-small ui-muted">Assignments stick until redistributed. Disabled accounts are untouched.</span>
           ${out && html`<span class="ui-small" role="status">${out}</span>`}
@@ -2669,8 +2751,9 @@
           catch (e) { setM((s) => ({ ...s, error:(e && e.message) || 'Could not load models' })); } };
         useEffect(() => { loadM(); }, []);
         const view = m.view;
-        const provFree = !!(meta(c.provider) && meta(c.provider).freeTier);
-        const isFree = (x) => provFree || /[:\-_/]free($|[:\-_/])/.test(x.model.toLowerCase()) || x.free === true;
+        // Per-model only: provider having a free tier never makes its
+        // paid models free. Backend card `free` is the verdict.
+        const isFree = (x) => x.free === true;
         const all = view ? arr(view.cards) : [];
         let cards = all.filter((x) =>
           (m.vis === 'all' || (m.vis === 'visible') !== !!x.hidden)

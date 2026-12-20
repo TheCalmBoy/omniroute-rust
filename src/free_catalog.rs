@@ -412,6 +412,32 @@ pub fn baseline() -> &'static CatalogFile {
     })
 }
 
+/// Is `model` an active free-catalog model for `provider`? Provider
+/// having a free tier does NOT make its paid models free — only models
+/// the catalog lists active count (plus `:free`/`-free` naming and $0
+/// pricing, judged by the caller). Static set, built once.
+pub fn baseline_free_model(provider: &str, model: &str) -> bool {
+    static SET: std::sync::OnceLock<std::collections::HashSet<(String, String)>> =
+        std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let mut out = std::collections::HashSet::new();
+        for entry in &baseline().providers {
+            for m in entry.models.iter().filter(|m| m.status == "active") {
+                out.insert((entry.id.clone(), m.id.clone()));
+                if let Some(base) = entry.id.strip_suffix("-free") {
+                    out.insert((base.to_string(), m.id.clone()));
+                }
+            }
+        }
+        out
+    });
+    set.contains(&(provider.to_string(), model.to_string()))
+        || set.contains(&(
+            crate::registry::short_provider_slug(provider).to_string(),
+            model.to_string(),
+        ))
+}
+
 /// Load an overlay/local document from disk. Missing file is normal
 /// (`Ok(None)`); a present-but-invalid file is an error the caller turns
 /// into a warning — fail-soft, keep the last good layers.

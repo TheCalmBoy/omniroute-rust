@@ -2835,6 +2835,7 @@ fn connection_models_view(
         cards.push(serde_json::json!({
             "model": model,
             "source": source,
+            "free": crate::router::combo::is_free_model(&conn.provider, &model),
             "hidden": hidden.contains(model.as_str()),
             "capabilities": capability,
         }));
