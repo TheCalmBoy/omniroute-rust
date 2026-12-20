@@ -8,9 +8,10 @@ fn compact_key_quota_and_provider_total() {
         "const quotaSection = (c)",
         "pv2-keyquota",
         "${quotaSection(c)}",
-        "const totalQuotaSection = ()",
-        "Total quota",
-        "${totalQuotaSection()}",
+        "const summarySection = ()",
+        "Upstream quota",
+        "${summarySection()}",
+        "Sum only",
         "seenCred",
         "percent-only",
     ] {
@@ -20,9 +21,15 @@ fn compact_key_quota_and_provider_total() {
         !PROVIDERS_JS.contains("quotaChip"),
         "single worst-window chip replaced by compact quota section"
     );
-    let total = PROVIDERS_JS.find("${totalQuotaSection()}").unwrap();
+    let total = PROVIDERS_JS.find("${summarySection()}").unwrap();
+    let accounts = PROVIDERS_JS.find("<${Card} title=${'Accounts '").unwrap();
     let details = PROVIDERS_JS.find("<${Card} title=\"Details\"").unwrap();
-    assert!(total < details, "total quota sits at top of provider detail");
+    assert!(total < accounts && accounts < details,
+        "sum summary, then accounts, then details (Option A order)");
+    // Sum only: no per-account upstream rows or expand anywhere.
+    for gone in ["UpstreamReading", "UpstreamFailures", "Per account", "Show more readings"] {
+        assert!(!PROVIDERS_JS.contains(gone), "per-account upstream UI gone: {gone}");
+    }
 }
 
 const QUOTA_JS: &str = include_str!("../src/server/dashboard_assets/pages/quota.js");
