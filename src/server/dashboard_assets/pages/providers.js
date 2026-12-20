@@ -187,6 +187,39 @@
 .pv2-qcell .cv{font-size:11.5px}.pv2-qcell .cl{font-size:9px}
 .pv2-page .ui-seg{flex-wrap:wrap;max-width:100%}
 .pv2-search{flex-basis:120px;min-width:0}.pv2-page .ui-search{min-width:0}}
+.pv2-matrix-wrap{overflow-x:auto;max-width:100%;min-width:0;padding:0 12px 12px;font-variant-numeric:tabular-nums}
+.pv2-matrix-note{color:var(--color-text-muted);font-size:12px;padding:0 2px 8px}
+.pv2-matrix{display:table;border-collapse:separate;border-spacing:0;width:max-content;min-width:100%;font-size:12.5px}
+.pv2-matrix th,.pv2-matrix td{border-bottom:1px solid var(--table-cell-border);padding:7px 10px;text-align:left;vertical-align:top;min-width:118px}
+.pv2-matrix thead th{background:var(--color-bg-alt)}
+.pv2-matrix .mgroup{font-size:9.5px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--color-text-muted);padding:6px 10px 2px;border-bottom:0}
+.pv2-matrix .mgroup.pace{opacity:.75}
+.pv2-matrix tbody th{text-transform:none;letter-spacing:0}
+.pv2-matrix .mlabel{text-transform:uppercase;letter-spacing:.05em;font-size:11px;color:var(--color-text-muted);white-space:nowrap}
+.pv2-matrix .msum{font-size:15px;font-weight:750;white-space:nowrap}
+.pv2-matrix .msum small{font-size:10.5px;color:var(--color-text-muted);font-weight:500}
+.pv2-matrix .mrep{font-size:10px;color:var(--color-text-muted);white-space:nowrap}
+.pv2-matrix th.m-acct,.pv2-matrix td.m-acct{position:sticky;left:0;z-index:3;background:var(--color-surface);min-width:196px;max-width:230px;box-shadow:1px 0 0 var(--color-border)}
+.pv2-matrix thead th.m-acct{background:var(--color-bg-alt);z-index:4}
+.pv2-matrix tr.off td{opacity:.55;filter:grayscale(.7)}
+.pv2-matrix tr.off td.m-acct{opacity:.75}
+.pv2-matrix tr.sel td{background:rgba(229,172,130,.06)}
+.pv2-matrix tr.sel td.m-acct{background:var(--color-surface)}
+.pv2-matrix .m-name{display:flex;align-items:center;gap:7px;min-width:0}
+.pv2-matrix .m-name b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-matrix .m-status{display:flex;align-items:center;gap:6px;font-size:11.5px;font-weight:650;color:#57d992;margin-top:3px;white-space:nowrap}
+.pv2-matrix .m-status.warn{color:#f2b04e}.pv2-matrix .m-status.err{color:#ff7a72}.pv2-matrix .m-status.off{color:var(--color-text-muted)}
+.pv2-matrix .mval{font-weight:750;white-space:nowrap}
+.pv2-matrix .mval small{color:var(--color-text-muted);font-weight:500;font-size:11px}
+.pv2-matrix .mval.warn{color:#f2b04e}.pv2-matrix .mval.err{color:#ff7a72}.pv2-matrix .mval.unk{color:var(--color-text-muted)}
+.pv2-matrix td.na{opacity:.45}
+.pv2-matrix .track{display:block;height:3px;border-radius:99px;background:var(--color-border);overflow:hidden;margin-top:4px;min-width:72px}
+.pv2-matrix .track.unknown{background:repeating-linear-gradient(45deg,var(--color-border) 0 6px,transparent 6px 12px);border:1px dashed var(--color-border)}
+.pv2-matrix .fill{display:block;height:100%;background:#2fbf71;border-radius:99px}
+.pv2-matrix .fill.warn{background:#f2b04e}.pv2-matrix .fill.err{background:#e5484d}
+.pv2-matrix .fill.est{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.38) 0 5px,transparent 5px 10px)}
+.pv2-matrix td.m-act{min-width:92px;white-space:nowrap}
+.pv2-matrix .ui-switch input{width:34px;height:19px;flex:none} .pv2-matrix .ui-switch input::after{width:13px;height:13px} .pv2-matrix .ui-switch input:checked::after{transform:translateX(15px)} .pv2-matrix .ui-switch input:checked{background:#249e5f;border-color:#249e5f} .pv2-matrix .ui-switch input:checked::after{background:#fff}
 .pv2-testbar{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:var(--r-2);padding:8px 12px;margin:var(--sp-3) 0;font-size:var(--fs-2);background:var(--color-surface)} .pv2-testbar .track{flex:1 1 160px;height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden} .pv2-testbar .fill{display:block;height:100%;background:var(--color-primary);border-radius:99px;transition:width .2s} .pv2-tres{display:grid;gap:2px} .pv2-trow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);min-width:0} .pv2-trow:last-child{border-bottom:0} .pv2-trow .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-trow .prov{color:var(--color-text-muted);font-family:ui-monospace,monospace;font-size:11px} .pv2-trow .err{grid-column:1/-1;color:var(--ui-err);overflow-wrap:anywhere} .pv2-tsum{display:flex;gap:6px;flex-wrap:wrap;align-items:center}          
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
 .pv2-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-height:calc(1.45em * 3)}
@@ -2248,6 +2281,136 @@
                     doAct('toggle', async () => {
                       await patchConn(c.id, { enabled }); reload(); }); }} /></label>
             </div></article>`; };
+        // All-quotas matrix: accounts x quota types for comparing many
+        // accounts across many quotas at once. Columns are the same
+        // fixed slots as the cards, in the same order for every
+        // account (allowance, daily/monthly, pace last — a per-minute
+        // limit is never the headline), with the sum in each column
+        // header. Sums cover the filtered, enabled accounts and count
+        // a shared credential once; unknown is excluded and counted,
+        // never treated as zero. Narrow screens keep the account
+        // column stuck and scroll the quota columns.
+        const quotaMatrix = () => {
+          const cols = [...qSchema.allow, ...qSchema.long, ...qSchema.pace];
+          if (!cols.length) return html`<div class="pv2-matrix-wrap">
+            <p class="pv2-matrix-note" role="status">No quota readings yet, so there is
+              nothing to compare — unknown is not zero, and these accounts still route.
+              The matrix appears once a quota type is reported.</p></div>`;
+          const sums = new Map(cols.map((s) => [s.key,
+            { rem:0, lim:0, numeric:0, pcts:[], reporting:0, unknown:0, na:0, est:false }]));
+          const seenCred = new Set();
+          conns.filter((c) => c.enabled).forEach((c) => { const vals = qValues(c);
+            const ev = qEvidence(c, vals);
+            const cred = (ev.a && ev.a.credential) || (ev.uq && ev.uq.credential);
+            const dupCred = cred && seenCred.has(cred);
+            if (cred) seenCred.add(cred);
+            cols.forEach((slot) => { const t = sums.get(slot.key);
+              const st = qState(slot, vals, ev);
+              if (st.kind === 'value') { if (dupCred && slot.source !== 'local') return;
+                t.reporting++; const v = st.v;
+                if (v.estimated) t.est = true;
+                if (slot.balance) { t.numeric++; t.rem += v.remaining || 0; }
+                else if (v.limit != null) { t.numeric++; t.rem += v.remaining || 0; t.lim += v.limit; }
+                else if (v.pct != null) t.pcts.push(v.pct); }
+              else if (st.kind === 'unknown') t.unknown++;
+              else t.na++; }); });
+          const sumHead = (slot) => { const t = sums.get(slot.key);
+            const pct = t.lim ? t.rem / t.lim * 100
+              : t.pcts.length ? t.pcts.reduce((x, y) => x + y, 0) / t.pcts.length : null;
+            const big = !t.reporting ? '—'
+              : slot.balance ? qMoney(t.rem, slot.currency)
+              : t.numeric ? qFmt(t.rem, slot.unit)
+              : pct != null ? Math.round(pct) + '%' : '—';
+            const small = !t.reporting ? 'unknown'
+              : slot.balance ? 'credits left'
+              : t.numeric && t.lim ? '/ ' + qFmt(t.lim, slot.unit) + ' left'
+                  + (pct != null ? ' · ' + Math.round(pct) + '%' : '')
+              : t.numeric ? 'left' : 'left avg';
+            const rep = t.reporting + ' reporting'
+              + (t.unknown ? ' · ' + t.unknown + ' unknown' : '')
+              + (t.na ? ' · ' + t.na + ' not on plan' : '')
+              + (t.est ? ' · est.' : '');
+            return html`<th scope="col" key=${slot.key}
+                title=${slot.label + ' sum · ' + rep}>
+              <div class="mlabel">${slot.label}</div>
+              <div class="msum">${big} <small>${small}</small></div>
+              <div class="mrep">${rep}</div></th>`; };
+          const cell = (slot, vals, ev) => { const st = qState(slot, vals, ev);
+            if (st.kind !== 'value') return html`<td key=${slot.key}
+                class=${st.kind === 'unknown' ? '' : 'na'} title=${qTitle(slot, st)}>
+              <div class="mval unk">— <small>${st.kind === 'na' ? 'not on this plan'
+                : st.kind === 'nocap' ? 'no cap set' : 'unknown'}</small></div>
+              ${st.kind === 'unknown' && html`<span class="track unknown" aria-hidden="true"></span>`}
+            </td>`;
+            const v = st.v;
+            const main = v.balance ? qMoney(v.remaining, v.currency)
+              : v.limit != null ? qFmt(v.remaining, v.unit)
+              : v.pct != null ? Math.round(v.pct) + '%' : qFmt(v.remaining, v.unit);
+            const small = (v.balance ? 'credits left'
+              : v.limit != null ? '/ ' + qFmt(v.limit, v.unit)
+                  + (v.pct != null ? ' · ' + Math.round(v.pct) + '%' : '')
+              : 'left') + (v.estimated ? ' · est.' : '');
+            return html`<td key=${slot.key} title=${qTitle(slot, st)}>
+              <div class=${'mval' + (qTone(v.pct) ? ' ' + qTone(v.pct) : '')}>${v.estimated ? '≈ ' : ''}${main} <small>${small}</small></div>
+              ${qTrack(v)}</td>`; };
+          const groupHead = (label, list, cls) => list.length
+            ? html`<th class=${'mgroup' + (cls ? ' ' + cls : '')} colspan=${list.length}
+                scope="colgroup">${label}</th>` : null;
+          const longHead = qSchema.long.every((s) => ['daily', 'weekly', 'monthly'].includes(s.kind))
+            ? 'Daily / monthly' : 'Longer windows';
+          return html`<div class="pv2-matrix-wrap">
+            <p class="pv2-matrix-note">Every quota type, same columns for every account.
+              Column sums cover the ${conns.filter((c) => c.enabled).length} enabled accounts
+              matching the filters; unknown readings are left out, never counted as zero.
+              Pace (per-minute) sits last and refills itself.</p>
+            <table class="pv2-matrix" aria-label=${'All quotas for ' + (p.name || g.id) + ' accounts'}>
+              <thead>
+                <tr><th class="mgroup m-acct" scope="col">Account</th>
+                  ${groupHead('Allowance', qSchema.allow)}
+                  ${groupHead(longHead, qSchema.long)}
+                  ${groupHead('Pace · refills in about a minute', qSchema.pace, 'pace')}
+                  <th class="mgroup" scope="col">Actions</th></tr>
+                <tr><th class="m-acct" scope="col"><div class="mlabel">Account</div>
+                    <div class="msum">${conns.length} <small>shown</small></div>
+                    <div class="mrep">sums in column headers</div></th>
+                  ${cols.map(sumHead)}
+                  <th scope="col"><div class="mlabel">Enabled</div></th></tr>
+              </thead>
+              <tbody>${pageConns.map((c) => { const st = effStatus(c);
+                const vals = qValues(c), ev = qEvidence(c, vals);
+                const noQuota = !quotaWindows(c).length
+                  && !(d.acct[c.id] && d.acct[c.id].balance != null);
+                const noReading = c.enabled && st.k === 'ok' && noQuota && qSchema.total > 0;
+                const statusLabel = noReading ? 'No reading' : st.k === 'ok' ? 'OK' : st.label;
+                const statusTone = !c.enabled ? 'off' : noReading ? 'err'
+                  : st.tone === 'err' ? 'err' : st.tone === 'warn' ? 'warn' : '';
+                return html`<tr key=${c.id}
+                    class=${(sel.has(c.id) ? 'sel ' : '') + (c.enabled ? '' : 'off')}>
+                  <th class="m-acct" scope="row">
+                    <div class="m-name">
+                      <input type="checkbox" checked=${sel.has(c.id)}
+                        aria-label=${'Select ' + (c.name || c.id)}
+                        onChange=${() => toggleSel(c.id)} />
+                      <b title=${c.name || c.id}>${c.name || c.id}</b>
+                      <span class="pv2-acct-meta">#${g.conns.indexOf(c) + 1}</span>
+                      ${qPlanChip(c)}</div>
+                    <div class=${'m-status' + (statusTone ? ' ' + statusTone : '')}>
+                      <span class=${'pv2-dot' + (statusTone ? ' ' + statusTone : '')}
+                        aria-hidden="true"></span>${statusLabel}</div>
+                  </th>
+                  ${cols.map((s) => cell(s, vals, ev))}
+                  <td class="m-act">
+                    <label class="ui-switch">
+                      <input type="checkbox" role="switch" checked=${!!c.enabled}
+                        aria-label=${(c.enabled ? 'Disable ' : 'Enable ') + (c.name || c.id)}
+                        onChange=${(e) => { const enabled = e.currentTarget.checked;
+                          doAct('toggle', async () => {
+                            await patchConn(c.id, { enabled }); reload(); }); }} /></label>
+                    <${IconButton} icon="edit" title="Edit account"
+                      onClick=${() => od({ kind:'conn', conn:c })} />
+                  </td></tr>`; })}
+              </tbody>
+            </table></div>`; };
         const models = arr(p.models);
         // Rich model rows: union catalogue + per-account synced/manual +
         // routable /v1/models entries (which carry capability metadata).
@@ -2499,7 +2662,8 @@
                   <option value="priority">Priority</option><option value="name">Name</option>
                   <option value="sync">Last sync</option></select>
                 <${Segmented} label="Account layout" value=${aview} onChange=${setAview}
-                  options=${[{ value:'cards', label:'Cards' }, { value:'list', label:'List' }]} />
+                  options=${[{ value:'cards', label:'Cards' }, { value:'list', label:'List' },
+                    { value:'matrix', label:'Matrix' }]} />
               <//>
               ${sel.size > 0 && html`<div class="pv2-bulk" role="toolbar" aria-label="Bulk actions">
                 <span class="ui-small">${sel.size} selected${selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
@@ -2536,6 +2700,7 @@
             </div>
             ${conns.length ? (aview === 'cards'
               ? html`<div class="pv2-acct-grid">${pageConns.map(acctCard)}</div>`
+              : aview === 'matrix' ? quotaMatrix()
               : pageConns.map(row))
               : html`<${Empty} icon="search_off" text="No account matches this filter." />`}
             ${conns.length > PAGE && html`<nav class="pv2-pager" aria-label="Account pages">

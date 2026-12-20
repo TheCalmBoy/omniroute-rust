@@ -180,3 +180,22 @@ fn failed_test_turns_account_status_red_or_yellow() {
         assert!(PROVIDERS_JS.contains(needle), "missing {needle}");
     }
 }
+
+#[test]
+fn all_quotas_matrix_is_a_third_account_layout() {
+    // Pedro approved the matrix (accounts x quota types) after it sat
+    // as the last mock-only design. It reuses the cards' fixed slots
+    // in the same order, sums live in the column headers, pace stays
+    // last, and unknown is excluded from sums, never zero.
+    for needle in [
+        "{ value:'matrix', label:'Matrix' }",
+        "const quotaMatrix = () =>",
+        "pv2-matrix-wrap",
+        "sums in column headers",
+        "Pace · refills in about a minute",
+        "unknown readings are left out, never counted as zero",
+        "position:sticky;left:0",
+    ] {
+        assert!(PROVIDERS_JS.contains(needle), "missing {needle}");
+    }
+}
