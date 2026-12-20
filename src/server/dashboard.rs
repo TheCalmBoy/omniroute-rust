@@ -294,6 +294,11 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "endpoint",
     "endpoints",
     "api-manager",
+    // PATH_ALIAS targets in app.js: plausible typed/bookmarked names whose
+    // canonical page lives elsewhere (api-keys -> api-manager, usage ->
+    // analytics, security -> settings/security). Without these the alias
+    // JSON-404s here before the client router can resolve it.
+    "api-keys",
     "providers",
     // Proxy pool: /dashboard/proxies renders PAGES.proxies from pages/proxies.js.
     "proxies",
@@ -313,6 +318,7 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "tools",
     "log-export",
     "analytics",
+    "usage",
     "cache",
     "provider-stats",
     "activity",
@@ -325,6 +331,7 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "playground",
     "batch",
     "settings",
+    "security",
     // /dashboard/backup: the Backup & Restore page (PAGES.storage in app.js).
     // Without this the client route 404s even though a complete page exists.
     "backup",
@@ -4824,9 +4831,40 @@ fn advertised_locales_are_exactly_the_served_packs() {
 
 #[test]
 fn sidebar_item_path_sections_are_served_routes() {
-    // Every ITEM_PATH section in app.js must be in DASHBOARD_SECTIONS or a
-    // refresh/deep link on that sidebar entry 404s (free-tiers, radar).
-    for section in ["free-tiers", "radar", "endpoint", "providers", "quota", "backup"] {
+    // Every ITEM_PATH and PATH_ALIAS section in app.js must be in
+    // DASHBOARD_SECTIONS or a refresh/deep link on that path JSON-404s in
+    // asset() before the client router ever runs (free-tiers, radar, and
+    // the usage/security/api-keys aliases). Scan the embedded app.js
+    // instead of restating the list here, so a new alias cannot drift
+    // from the server list unnoticed.
+    let mut sections: Vec<&str> = Vec::new();
+    for (start, end) in [
+        ("const ITEM_PATH = {", "// Path for a nav item"),
+        ("const PATH_ALIAS = {", "if (PATH_ALIAS[clean])"),
+    ] {
+        let from = APP_JS
+            .find(start)
+            .unwrap_or_else(|| panic!("app.js marker {start:?} moved; update this test"));
+        let to = APP_JS[from..]
+            .find(end)
+            .unwrap_or_else(|| panic!("app.js marker {end:?} moved; update this test"))
+            + from;
+        for chunk in APP_JS[from..to].split("'/dashboard/").skip(1) {
+            let section = chunk
+                .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+                .next()
+                .unwrap_or("");
+            if !section.is_empty() && !sections.contains(&section) {
+                sections.push(section);
+            }
+        }
+    }
+    // Guard the scan itself: if the markers above ever match the wrong
+    // block, fail loudly instead of passing on an empty section list.
+    for expected in ["usage", "security", "api-keys", "free-tiers", "changelog"] {
+        assert!(sections.contains(&expected), "scan missed {expected}: {sections:?}");
+    }
+    for section in sections {
         assert!(is_dashboard_route(section), "{section} must serve the shell");
     }
     assert!(!is_dashboard_route("no-such-section"));
