@@ -93,17 +93,48 @@ impl std::fmt::Debug for ChatRequest {
 
 /// Session/conversation id from client headers, for cache affinity.
 pub fn session_id_from_headers(headers: &HeaderMap) -> Option<String> {
-    for name in ["x-session-id", "x-omniroute-session", "session-id"] {
+    // Includes the names coding agents already send (Claude Code, and
+    // Command Code's own header) so an agent that names its session is
+    // pinned by that name instead of the prefix-hash fallback.
+    for name in [
+        "x-session-id",
+        "x-omniroute-session",
+        "session-id",
+        "x-claude-code-session-id",
+        "commandcode-session-id",
+    ] {
         if let Some(value) = headers
             .get(name)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|v| !v.is_empty() && v.len() <= 256)
+            // `null`/`undefined` are unset-variable artefacts, not ids;
+            // Command Code rejects them outright from 2026-12-23.
+            .filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 256
+                    && !v.eq_ignore_ascii_case("null")
+                    && !v.eq_ignore_ascii_case("undefined")
+            })
         {
             return Some(value.to_string());
         }
     }
     None
+}
+
+/// Conversation-stable `CommandCode-Session-Id` value for one chat
+/// request. Command Code requires one stable value per conversation
+/// from 2026-12-23 (`400 session_id_required` without it on
+/// GOAT/Pro/Max). The cache-affinity identity already is exactly that:
+/// an explicit client session id or `prompt_cache_key` when present,
+/// else a hash of the stable conversation prefix (system + tools +
+/// first user turn), identical across turns. Sending the hash rather
+/// than the client's raw id keeps the client's naming off the wire
+/// while staying stable, printable ASCII and well under 256 chars.
+fn command_code_session_value(session_id: Option<&str>, body: &Value, body_tokens: u64) -> String {
+    let (affinity, _) =
+        crate::router::selection::affinity_for_request(session_id, body, body_tokens);
+    format!("omni-{}", affinity.0)
 }
 
 pub fn client_ip_from_headers(headers: &HeaderMap, remote: std::net::SocketAddr) -> Option<String> {
@@ -4944,6 +4975,15 @@ async fn try_candidate(
     // rewrites only apply to the real upstream host, so a configured
     // proxy/mock base keeps its own path.
     let mut url = url;
+    // Command Code wants one session value per conversation, not the
+    // per-call UUID `build_upstream_request` guarantees for probes:
+    // pin it to this conversation's affinity identity. Per-connection
+    // custom headers still win in `exit_for_egress`.
+    if crate::upstream::executor::is_command_code_target(&cand.provider, &url) {
+        let session =
+            command_code_session_value(req.session_id.as_deref(), &req.body, req.body_tokens);
+        crate::upstream::executor::set_command_code_session_header(&mut headers, &session);
+    }
     let mut lane_session: Option<String> = None;
     if free_lane {
         if let Some(rehomed) = crate::opencode_free::inference_url(&url) {
@@ -7592,6 +7632,51 @@ mod tests {
     /// that spoke Responses keeps that shape upstream. The narrowing matters:
     /// only that provider, only that inbound shape, and only when the registry
     /// has no stronger opinion of its own.
+    #[test]
+    fn command_code_session_value_is_stable_per_conversation() {
+        // One stable value per conversation (Command Code, from
+        // 2026-12-23): later turns of the same conversation keep it, a
+        // different opening turn gets a different one, and an explicit
+        // client session id wins over the body shape.
+        let turn1 = json!({"messages": [
+            {"role": "system", "content": "be terse"},
+            {"role": "user", "content": "first question"},
+        ]});
+        let turn2 = json!({"messages": [
+            {"role": "system", "content": "be terse"},
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "answer"},
+            {"role": "user", "content": "follow-up"},
+        ]});
+        let other = json!({"messages": [
+            {"role": "system", "content": "be terse"},
+            {"role": "user", "content": "different opening"},
+        ]});
+        let value = command_code_session_value(None, &turn1, 100);
+        assert_eq!(value, command_code_session_value(None, &turn2, 200));
+        assert_ne!(value, command_code_session_value(None, &other, 100));
+        assert!(value.len() <= 256 && value.bytes().all(|b| (0x21..=0x7e).contains(&b)));
+        let explicit = command_code_session_value(Some("client-session-1"), &turn1, 100);
+        assert_eq!(explicit, command_code_session_value(Some("client-session-1"), &other, 100));
+        assert_ne!(explicit, value);
+        // The raw client id never goes on the wire.
+        assert!(!explicit.contains("client-session-1"));
+    }
+
+    #[test]
+    fn session_id_from_headers_reads_agent_session_names() {
+        let mut headers = HeaderMap::new();
+        headers.insert("commandcode-session-id", "cc-123".parse().unwrap());
+        assert_eq!(session_id_from_headers(&headers).as_deref(), Some("cc-123"));
+        let mut headers = HeaderMap::new();
+        headers.insert("x-claude-code-session-id", "claude-9".parse().unwrap());
+        assert_eq!(session_id_from_headers(&headers).as_deref(), Some("claude-9"));
+        // Unset-variable artefacts are not session ids.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", "undefined".parse().unwrap());
+        assert_eq!(session_id_from_headers(&headers), None);
+    }
+
     #[test]
     fn responses_shape_is_kept_only_for_command_code_chat_configured() {
         use crate::registry::Format as RegistryFormat;
