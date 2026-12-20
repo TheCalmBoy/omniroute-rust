@@ -848,6 +848,17 @@ pub async fn provider_connections_list(
                 v["credits_exhausted"] = json!(
                     verdict == Some(crate::router::circuit::AccountVerdict::CreditsExhausted)
                 );
+                // Last manual test outcome, so a failed test turns the
+                // account status red/yellow instead of staying green
+                // "Connected" for non-auth failures.
+                if let Some((ok, detail, at_ms)) = st
+                    .circuits
+                    .last_probe(&format!("{}#{}", c.provider, c.id))
+                {
+                    v["last_probe_ok"] = json!(ok);
+                    v["last_probe_error"] = json!(if ok { String::new() } else { detail });
+                    v["last_probe_at_ms"] = json!(at_ms);
+                }
                 let _ = serde_json::to_writer(&mut out, &v);
             }
             out.extend_from_slice(b"]}");
@@ -2453,8 +2464,12 @@ pub(crate) fn record_probe_verdict(
     auth_type: crate::registry::AuthType,
 ) {
     let circuit_key = format!("{}#{}", conn.provider, conn.id);
+    state.circuits.record_probe(&circuit_key, ok, detail);
     if ok {
         state.circuits.clear_account_verdict(&circuit_key);
+        // clear_account_verdict also drops the probe record; restore
+        // the passing outcome so status can show tested-ok.
+        state.circuits.record_probe(&circuit_key, true, detail);
         return;
     }
     if detail.to_lowercase().contains("security policy") {

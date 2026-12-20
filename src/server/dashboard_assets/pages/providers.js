@@ -100,20 +100,47 @@
 @media(max-width:560px){.pv2-limits{grid-template-columns:1fr}}
 .pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
 .pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
-.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
-.pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2);height:100%;background:var(--color-surface);min-width:0;overflow:hidden} .pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:wrap;min-width:0} .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));grid-auto-rows:1fr;gap:14px;padding:16px}
+.pv2-acct{border:1px solid var(--color-border);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px;height:100%;background:var(--color-surface);min-width:0;overflow:hidden;transition:border-color .15s,box-shadow .15s}
+.pv2-acct:hover{border-color:rgba(229,172,130,.45);box-shadow:0 8px 24px rgba(0,0,0,.24)}
+@media(prefers-reduced-motion:reduce){.pv2-acct{transition:none}}
+.pv2-acct-top{display:flex;align-items:center;gap:10px}
+.pv2-acct-name{font-size:16px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pv2-acct-meta{font-family:ui-monospace,monospace;font-size:12px;color:var(--color-text-muted);white-space:nowrap}
+.pv2-dot{width:8px;height:8px;border-radius:50%;flex:none;margin-left:auto;background:#2fbf71;box-shadow:0 0 0 4px rgba(47,191,113,.13)}
+.pv2-dot.err{background:#f0564f;box-shadow:0 0 0 4px rgba(240,86,79,.13)} .pv2-dot.warn{background:#f2b04e;box-shadow:0 0 0 4px rgba(242,176,78,.13)} .pv2-dot.off{background:var(--color-text-muted);box-shadow:none}
+.pv2-acct-sub{font-family:ui-monospace,monospace;font-size:12px;color:var(--color-text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-acct-sub button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer} .pv2-acct-sub button:hover{color:var(--color-primary)}
+.pv2-acct .pv2-chips{flex-wrap:wrap;overflow:hidden;min-height:22px;gap:6px}
+.pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
+.pv2-acct .pv2-proxybadge{flex:0 1 auto;min-width:0}
+.pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:12px;justify-content:flex-start;flex-wrap:nowrap;gap:3px;min-width:0;align-items:center}
+.pv2-acct .pv2-acts .ui-btn{padding:0 6px;flex:0 0 auto;border-radius:8px;font-size:12.5px} .pv2-acct .pv2-acts .ui-iconbtn{flex:0 0 auto;width:24px;height:28px;border-radius:8px}
+.pv2-acct .ui-switch{margin-left:auto;gap:5px;font-size:12.5px;color:var(--color-text-muted);white-space:nowrap}
+.pv2-acct .ui-switch input{width:34px;height:19px;flex:none} .pv2-acct .ui-switch input::after{width:13px;height:13px} .pv2-acct .ui-switch input:checked::after{transform:translateX(15px)} .pv2-acct .ui-switch input:checked{background:#249e5f;border-color:#249e5f} .pv2-acct .ui-switch input:checked::after{background:#fff}
+.pv2-acct .pv2-actspace{flex:1 1 8px}
+@media(max-width:560px){.pv2-acct .ui-switch .pv2-enlabel{display:none}.pv2-acct .pv2-acts{gap:3px}.pv2-acct .pv2-acts .ui-btn{padding:0 5px;font-size:12px}.pv2-acct .pv2-acts .ui-iconbtn{width:22px}}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
 .pv2-acct.off,.pv2-row.off,.pv2-tile.off{opacity:.55;filter:grayscale(.7)}
 .pv2-acct.off:hover,.pv2-acct.off:focus-within,.pv2-row.off:hover,.pv2-row.off:focus-within,.pv2-tile.off:hover,.pv2-tile.off:focus-within{opacity:.85;filter:grayscale(.3)}
-.pv2-keyquota{display:grid;gap:5px;border-top:1px solid var(--table-cell-border);padding-top:7px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
-.pv2-keyquota .qh{display:flex;justify-content:space-between;gap:8px;color:var(--color-text-muted)} .pv2-keyquota .qh b{color:var(--color-text-main);font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv2-keyquota .track{height:4px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}.pv2-keyquota .fill{height:100%;background:var(--ui-ok,#3fb68b);border-radius:99px}.pv2-keyquota .fill.warn{background:var(--ui-warn,#d9a441)}.pv2-keyquota .fill.err{background:var(--ui-err)}
-.pv2-totalquota{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);background:var(--color-surface)}
-.pv2-totalquota h3{margin:0;font-size:var(--fs-3)} .pv2-totalgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:var(--sp-2)}
-.pv2-totalitem{display:grid;gap:4px;border:1px solid var(--table-cell-border);border-radius:var(--r-1);padding:8px 10px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
-.pv2-totalitem .big{font-size:16px;font-weight:700}.pv2-totalitem .sub{color:var(--color-text-muted)}
-.pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
-.pv2-testbar{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:var(--r-2);padding:8px 12px;margin:var(--sp-3) 0;font-size:var(--fs-2);background:var(--color-surface)} .pv2-testbar .track{flex:1 1 160px;height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden} .pv2-testbar .fill{display:block;height:100%;background:var(--color-primary);border-radius:99px;transition:width .2s} .pv2-tres{display:grid;gap:2px} .pv2-trow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);min-width:0} .pv2-trow:last-child{border-bottom:0} .pv2-trow .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-trow .prov{color:var(--color-text-muted);font-family:ui-monospace,monospace;font-size:11px} .pv2-trow .err{grid-column:1/-1;color:var(--ui-err);overflow-wrap:anywhere} .pv2-tsum{display:flex;gap:6px;flex-wrap:wrap;align-items:center} .pv2-uq{display:grid;gap:4px} .pv2-uq-row{display:grid;gap:4px;padding:6px 0;border-bottom:1px solid var(--table-cell-border)} .pv2-uq-row:last-child{border-bottom:0} .pv2-uq-fail{font-size:var(--fs-2);color:var(--ui-err);overflow-wrap:anywhere} .pv2-uq-fail .who{color:var(--color-text-muted)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+.pv2-keyquota{display:grid;gap:6px;align-content:start;font-size:13px;font-variant-numeric:tabular-nums}
+.pv2-acct .pv2-keyquota{min-height:0}
+.pv2-keyquota .qwin{display:grid;gap:6px;min-width:0}
+.pv2-keyquota .qh{display:flex;justify-content:space-between;align-items:baseline;gap:10px;color:var(--color-text-muted)}
+.pv2-keyquota .qh b{color:var(--color-text-muted);font-weight:500;white-space:normal;overflow-wrap:anywhere}
+.pv2-keyquota .qh .qnum{font-size:20px;font-weight:750;color:var(--color-text-main);white-space:nowrap;line-height:1.1}
+.pv2-keyquota .qh .qnum small{font-size:12px;color:var(--color-text-muted);font-weight:500}
+.pv2-keyquota .track{display:block;height:5px;flex:none;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}
+.pv2-keyquota .track.unknown{background:repeating-linear-gradient(45deg,var(--color-bg-alt) 0 6px,transparent 6px 12px);border:1px dashed var(--color-border)}
+.pv2-keyquota .fill{display:block;height:100%;background:linear-gradient(90deg,#249e5f,#3ddc84);border-radius:99px}
+.pv2-keyquota .fill.warn{background:#f2b04e}.pv2-keyquota .fill.err{background:#f0564f}
+.pv2-noquota .qh b{color:var(--color-text-muted);font-weight:600}
+.pv2-summary{display:flex;gap:18px;align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:14px;padding:14px 16px;background:var(--color-surface)}
+.pv2-summary h3{margin:0;font-size:15px} .pv2-summary .sub{color:var(--color-text-muted);font-size:13px}
+.pv2-summary .sum{display:grid;gap:6px;min-width:min(260px,100%)} .pv2-summary .sumline{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.pv2-summary .big{font-size:20px;font-weight:750;font-variant-numeric:tabular-nums} .pv2-summary .also{flex-basis:100%;color:var(--color-text-muted);font-size:12.5px}
+.pv2-summary .warn{color:#f2b04e;font-size:13px;white-space:nowrap} .pv2-summary .sp{flex:1}
+.pv2-testbar{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:var(--r-2);padding:8px 12px;margin:var(--sp-3) 0;font-size:var(--fs-2);background:var(--color-surface)} .pv2-testbar .track{flex:1 1 160px;height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden} .pv2-testbar .fill{display:block;height:100%;background:var(--color-primary);border-radius:99px;transition:width .2s} .pv2-tres{display:grid;gap:2px} .pv2-trow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);min-width:0} .pv2-trow:last-child{border-bottom:0} .pv2-trow .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-trow .prov{color:var(--color-text-muted);font-family:ui-monospace,monospace;font-size:11px} .pv2-trow .err{grid-column:1/-1;color:var(--ui-err);overflow-wrap:anywhere} .pv2-tsum{display:flex;gap:6px;flex-wrap:wrap;align-items:center}          
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
 .pv2-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-height:calc(1.45em * 3)}
 .pv2-desc-empty{font-style:italic}
@@ -194,12 +221,31 @@
   const cBase = (c) => c.baseUrl || c.base_url || '';
   const cProxy = (c) => c.proxyUrl || c.proxy_url || '';
   const shortId = (id) => { const v = String(id || ''); return v.length > 13 ? v.slice(0, 8) + '…' : v; };
+  // Card sub-line shows a masked proxy only: a typed proxy URL can carry
+  // credentials, which must never render (or sit in a title) on a card.
+  const maskProxy = (raw) => { const v = String(raw || ''); if (!v) return '';
+    try { const u = new URL(v.includes('://') ? v : 'http://' + v);
+      const host = /^\d+\.\d+\.\d+\.\d+$/.test(u.hostname)
+        ? u.hostname.split('.').slice(0, 2).join('.') + '.*.*' : u.hostname;
+      const user = u.username ? u.username.charAt(0) + '***@' : '';
+      return (v.includes('://') && !v.startsWith('http') ? u.protocol + '//' : '')
+        + user + host + (u.port ? ':' + u.port : ''); }
+    catch (e) { return v.length > 28 ? v.slice(0, 28) + '…' : v; } };
+  const maskKey = (c) => { const k = cKey(c); if (!k) return '';
+    return k.includes('•') || k.length <= 12 ? k
+      : k.slice(0, 4) + '••••' + k.slice(-4); };
   const cModels = (c) => arr(c.models && c.models.length ? c.models : c.model_list);
   const cSynced = (c) => num(c.syncedAtMs || c.synced_at_ms);
   function rowStatus(c, p) {
     if (!c.enabled) return { k:'off', label:'Disabled', tone:'' };
     // Standing upstream verdicts (cleared by a success or credential edit).
     // "Auth rejected", not "banned": 401/403 proves rejection, not a ban.
+    if (c.last_probe_ok === false) {
+      const d = String(c.last_probe_error || '');
+      if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
+      if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+      return { k:'err', label:'Test failed', tone:'err' };
+    }
     if (c.credits_exhausted) return { k:'credits', label:'Credits exhausted', tone:'err' };
     if (c.auth_rejected) return { k:'auth', label:'Auth rejected', tone:'err' };
     if (num(p && p.cooldownMs) > 0) return { k:'cooldown', label:'Cooldown ' + fmtDur(p.cooldownMs), tone:'warn' };
@@ -223,7 +269,7 @@
     catch (e) { host.innerHTML = '<div class="ui-page"><div class="ui-error">Providers failed to load</div></div>'; return; }
     if (my !== seq) return;
     const { html, useState, useEffect, useRef, Icon, Badge, Button, IconButton, PageHeader, Card,
-      Toolbar, Spacer, Search, Segmented, Drawer, Field, Empty, ErrorBox, Skeleton, ShareBar, TableWrap, fmtExact } = kit;
+      Toolbar, Spacer, Search, Segmented, Drawer, Field, Empty, ErrorBox, Skeleton, TableWrap, fmtExact } = kit;
     // P0-1: Detail and the drawers are declared inside App so they can
     // close over page state, but a fresh function identity on every App
     // render makes Preact unmount/remount them — typed keys, selections
@@ -245,8 +291,6 @@
     const ImportDrawerS = pvStable('ImportDrawer');
     const BatchAddS = pvStable('BatchAdd'); const DistributeS = pvStable('Distribute');
     const AdvancedS = pvStable('Advanced');
-    const UpstreamReadingS = pvStable('UpstreamReading');
-    const UpstreamFailuresS = pvStable('UpstreamFailures');
     const ProvIconS = pvStable('ProvIcon');
     const patchConn = (id, body) => api('/v1/provider-connections/' + encodeURIComponent(id),
       { method:'PATCH', headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
@@ -821,7 +865,7 @@
       pvLatest.ModelsDrawer = ModelsDrawer; pvLatest.ModelEditDrawer = ModelEditDrawer;
       pvLatest.ImportDrawer = ImportDrawer; pvLatest.BatchAdd = BatchAdd;
       pvLatest.Distribute = Distribute; pvLatest.Advanced = Advanced;
-      pvLatest.UpstreamReading = UpstreamReading; pvLatest.UpstreamFailures = UpstreamFailures; pvLatest.ProvIcon = ProvIcon;
+      pvLatest.ProvIcon = ProvIcon;
       return html`<div class="ui-page pv2-page">
         ${!dg && html`<${PageHeader} title="Providers" sub=${sub} actions=${html`
           <${Button} variant="ghost" icon="play_arrow" disabled=${busy === 'testall'}
@@ -1422,65 +1466,6 @@
       }
 
 
-      function UpstreamReading({ r }) {
-        const unit = r.unit || 'units';
-        const alloc = num(r.allocationPerDay);
-        const anchorUsed = num(r.upstreamUsedToday != null ? r.upstreamUsedToday : r.usedToday);
-        const lag = num(r.lagCoveredNeurons != null ? r.lagCoveredNeurons : r.localDeltaNeurons);
-        const hasEst = r.estimatedRemainingToday != null;
-        const used = hasEst ? num(r.estimatedUsedToday != null ? r.estimatedUsedToday : anchorUsed + lag) : anchorUsed;
-        const left = hasEst ? num(r.estimatedRemainingToday) : num(r.remainingToday);
-        const headRaw = r.estimatedHeadroom != null ? r.estimatedHeadroom : r.headroom;
-        const head = headRaw != null ? Math.max(0, Math.min(1, num(headRaw)))
-          : alloc > 0 ? Math.max(0, Math.min(1, left / alloc)) : 0;
-        const fmtN = (v) => v == null || !Number.isFinite(Number(v)) ? '—'
-          : Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 });
-        const detail = hasEst
-          ? 'anchor ' + fmtN(anchorUsed) + ' used'
-            + (r.anchorFetchedAtMs ? ' (fetched ' + rel(r.anchorFetchedAtMs) + ')' : '')
-            + ' + ' + fmtN(lag) + ' through this gateway since'
-            + (r.localDeltaRequests != null ? ' (' + fmtExact(num(r.localDeltaRequests)) + ' requests'
-              + (num(r.localDeltaEstimatedRequests) > 0
-                ? ', ' + fmtExact(num(r.localDeltaEstimatedRequests)) + ' priced from tokens' : '') + ')' : '')
-            + (num(r.localUnpricedRequests) > 0
-              ? ' · ' + fmtExact(num(r.localUnpricedRequests)) + ' unpriced, remaining may be lower' : '')
-          : '';
-        return html`<div class="pv2-uq-row" key=${r.connectionId}>
-          <div class="pv2-chips">
-            <${Badge}>${r.connectionName || r.connectionId}<//>
-            ${r.accountIdMasked && html`<${Badge}>account ${r.accountIdMasked}<//>`}
-            ${r.error
-              ? html`<${Badge} tone="warn" title=${'Last refresh failed: ' + r.error + ' — estimate still trusted (anchor same-day, under 6h old)'}>refresh failed · estimate trusted<//>`
-              : html`<${Badge} tone=${r.stale ? 'warn' : 'ok'}>${r.stale ? 'stale' : 'fresh'} · fetched ${rel(r.fetchedAtMs)}<//>`}
-            ${r.resetsAtMs && html`<${Badge}>resets ${abs(r.resetsAtMs)}<//>`}
-          </div>
-          <${ShareBar} label=${fmtN(left) + ' of ' + fmtN(alloc) + ' ' + unit + ' left today'}
-            value=${fmtN(used) + ' used · ' + Math.round(head * 100) + '% left'} pct=${head * 100}
-            tone=${head <= 0.1 ? 'err' : head <= 0.3 ? 'warn' : ''} />
-          ${detail && html`<span class="ui-small ui-muted">${detail}</span>`}
-        </div>`;
-      }
-      // One line per distinct refresh error, naming the accounts —
-      // not one red banner + fake 0% bar per account.
-      function UpstreamFailures({ rows }) {
-        const groups = new Map();
-        rows.forEach((r) => { const key = String(r.error || 'no trusted reading (anchor over 6h old)');
-          if (!groups.has(key)) groups.set(key, []);
-          groups.get(key).push(r); });
-        return html`<div class="pv2-uq">
-          ${[...groups.entries()].map(([err, rs]) => { const names = rs.map((r) => r.connectionName || r.connectionId);
-            // Label by cause: a stale anchor with no refresh error is
-            // not a failed refresh.
-            const staleOnly = /^no trusted reading/.test(err);
-            const anyAnchor = rs.some((r) => num(r.anchorFetchedAtMs));
-            return html`<div class="pv2-uq-fail" key=${err} role="status"
-              title=${names.join(', ')}>
-              ${rs.length} reading${rs.length === 1 ? '' : 's'}: ${staleOnly ? 'anchor too old to trust' : anyAnchor ? 'last refresh failed' : 'no reading yet'} — ${err}
-              <span class="who"> (${names.slice(0, 6).join(', ')}${names.length > 6 ? ' +' + (names.length - 6) + ' more' : ''}; no estimate shown, selection ignores ${rs.length === 1 ? 'it' : 'them'})</span>
-            </div>`; })}
-        </div>`;
-      }
-
       function Detail({ g, data: d, busy: b, act: doAct, load: reload, back, testConn: tc, batchTest: bt, openDrawer: od, testRun }) {
         const p = g.p;
         const [dq, setDq] = useState(''); const [dmode, setDmode] = useState('all');
@@ -1497,7 +1482,6 @@
         const [reorderLimit, setReorderLimit] = useState(50);
         const [bulkMsg, setBulkMsg] = useState('');
         const [bulkRunning, setBulkRunning] = useState(false);
-        const [uqLimit, setUqLimit] = useState(10);
         const addAccount = () => {
           if (isOauthProv(p) || isCookieProv(p)) {
             od({ kind:'oauth-notice', provider:g.id, name:p.name || g.id,
@@ -1651,30 +1635,38 @@
           return [...byKey.values()].sort((a, b2) =>
             ((order[a.kind] ?? 7) - (order[b2.kind] ?? 7))
             || (a.pct ?? 101) - (b2.pct ?? 101)); };
-        const qLabel = (w) => [w.kind, w.name && w.name !== w.kind ? w.name : '',
-          w.unit, w.source === 'local' ? 'local cap' : w.source === 'upstream' ? 'upstream' : '']
-          .filter(Boolean).join(' · ');
+        const qLabel = (w) => { const kind = String(w.kind || 'quota');
+          const head = kind.charAt(0).toUpperCase() + kind.slice(1);
+          return [head, w.name && w.name !== w.kind ? w.name : '', w.unit,
+            w.source === 'local' ? '· local cap' : ''].filter(Boolean).join(' '); };
         const qValue = (w) => w.limit != null
           ? fmtCompactN(w.remaining || 0) + ' / ' + fmtCompactN(w.limit)
             + (w.unit ? ' ' + w.unit : '') + ' left'
           : Math.round(w.pct) + '% left';
+        // Option A: big remaining number, quiet "/ limit left · %".
+        const qBig = (w) => w.limit != null
+          ? html`<span class="qnum">${fmtCompactN(w.remaining || 0)} <small>/ ${fmtCompactN(w.limit)} left${w.pct != null ? ' · ' + Math.round(w.pct) + '%' : ''}</small></span>`
+          : html`<span class="qnum">${Math.round(w.pct)}% <small>left</small></span>`;
         const qBar = (pct) => pct == null ? null : html`<span class="track" aria-hidden="true">
           <span class=${'fill' + (pct <= 10 ? ' err' : pct <= 30 ? ' warn' : '')}
             style=${'display:block;width:' + Math.max(0, Math.min(100, pct)) + '%'}></span></span>`;
-        const quotaSection = (c) => { const wins = quotaWindows(c);
+        const quotaSection = (c, reserve) => { const wins = quotaWindows(c);
           const a = d.acct[c.id];
-          if (!wins.length && !(a && a.balance != null)) return null;
-          const shown = wins.slice(0, 5);
+          if (!wins.length && !(a && a.balance != null)) return reserve
+            ? html`<div class="pv2-keyquota pv2-noquota" aria-label=${'Quota for ' + (c.name || c.id)}>
+                <div class="qwin"><div class="qh"><b>Quota</b>
+                <span class="qnum">— <small>no reading yet</small></span></div>
+                <span class="track unknown" aria-hidden="true"></span></div></div>` : null;
+          const shown = wins.slice(0, 2);
           return html`<div class="pv2-keyquota" aria-label=${'Quota for ' + (c.name || c.id)}>
-            ${shown.map((w) => html`<div key=${qLabel(w)}>
-              <div class="qh"><b title=${qLabel(w) + ' · ' + w.source}>${qLabel(w)}</b>
-                <span>${qValue(w)}${w.pct != null && w.limit != null
-                  ? ' · ' + Math.round(w.pct) + '%' : ''}</span></div>
+            ${shown.map((w) => html`<div class="qwin" key=${qLabel(w)}>
+              <div class="qh"><b title=${qLabel(w) + ' · ' + w.source + ' · ' + qValue(w)}>${qLabel(w)}</b>
+                ${qBig(w)}</div>
               ${qBar(w.pct)}</div>`)}
-            ${a && a.balance != null && html`<div class="qh"><b>balance</b>
-              <span>${a.currency || 'USD'} ${a.balance}</span></div>`}
+            ${a && a.balance != null && html`<div class="qh"><b>Credits</b>
+              <span class="qnum">${a.currency || 'USD'} ${a.balance}</span></div>`}
             ${wins.length > shown.length && html`<span class="ui-muted"
-              title=${wins.slice(5).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
+              title=${wins.slice(2).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
               +${wins.length - shown.length} more window${wins.length - shown.length === 1 ? '' : 's'}</span>`}
           </div>`; };
         // Provider total: sum numeric windows across accounts, average
@@ -1704,26 +1696,60 @@
               const cur = a.currency || 'USD';
               balances.set(cur, (balances.get(cur) || 0) + (Number(a.balance) || 0)); } });
           return { totals:[...totals.values()], balances:[...balances.entries()], reporting }; };
-        const totalQuotaSection = () => { const { totals, balances, reporting } = providerQuota();
-          return html`<section class="pv2-totalquota" aria-label="Total quota">
-            <h3>Total quota${reporting ? html` <span class="ui-small ui-muted">· ${reporting} of ${g.conns.length} accounts reporting</span>` : null}</h3>
-            ${totals.length || balances.length ? html`<div class="pv2-totalgrid">
-              ${totals.map((t) => { const pct = t.numeric
-                  ? (t.limit ? t.remaining / t.limit * 100 : null)
-                  : (t.pcts.length ? t.pcts.reduce((x, y) => x + y, 0) / t.pcts.length : null);
-                return html`<div class="pv2-totalitem" key=${qLabel(t)}>
-                  <span class="sub">${qLabel(t)}</span>
-                  <span class="big">${t.numeric
-                    ? fmtCompactN(t.remaining) + ' / ' + fmtCompactN(t.limit)
-                      + (t.unit ? ' ' + t.unit : '') + ' left'
-                    : Math.round(pct) + '% left' + (t.pcts.length > 1 ? ' avg' : '')}</span>
-                  <span class="pv2-keyquota" style="border:0;padding:0">${qBar(pct)}</span>
-                  <span class="sub">${t.numeric ? fmtCompactN(t.used) + ' used · ' : 'percent-only · '}${t.accounts} account${t.accounts === 1 ? '' : 's'}${t.lowest != null && t.accounts > 1 ? ' · lowest ' + Math.round(t.lowest) + '%' : ''}${t.pcts.length && t.numeric ? ' · +' + t.pcts.length + ' percent-only' : ''}</span>
-                </div>`; })}
-              ${balances.map(([cur, amt]) => html`<div class="pv2-totalitem" key=${cur}>
-                <span class="sub">balance</span><span class="big">${cur} ${amt}</span>
-                <span class="sub">summed across accounts</span></div>`)}
-            </div>` : html`<span class="ui-small ui-muted">No quota reported for these accounts yet.</span>`}
+        // Sum only: one headline total, other windows as one quiet
+        // line of sums. No per-account rows here — each account's own
+        // quota lives on its card below.
+        const summarySection = () => { const { totals, balances, reporting } = providerQuota();
+          const trusted = uqReadings.filter(uqTrusted);
+          const failed = uqReadings.filter((r) => !uqTrusted(r));
+          if (!totals.length && !balances.length && !uqReadings.length && !uqFetcher) return null;
+          const pctOf = (t) => t.numeric ? (t.limit ? t.remaining / t.limit * 100 : null)
+            : (t.pcts.length ? t.pcts.reduce((x, y) => x + y, 0) / t.pcts.length : null);
+          const primary = totals.filter((t) => t.numeric)
+              .sort((a, b2) => ((b2.source === 'upstream') - (a.source === 'upstream'))
+                || b2.limit - a.limit)[0] || totals[0] || null;
+          const others = totals.filter((t) => t !== primary);
+          const resetMs = trusted.map((r) => num(r.resetsAtMs)).filter(Boolean)
+            .sort((a, b2) => a - b2)[0];
+          const repN = primary ? primary.accounts : uqReadings.length ? trusted.length : reporting;
+          const repOf = uqReadings.length || g.conns.length;
+          const pct = primary ? pctOf(primary) : null;
+          const also = [...others.map((t) => qLabel(t) + ' ' + (t.numeric
+              ? fmtCompactN(t.remaining) + ' / ' + fmtCompactN(t.limit)
+                + (t.unit ? ' ' + t.unit : '') + ' left'
+              : Math.round(pctOf(t)) + '% left avg')),
+            ...(primary ? balances.map(([cur, amt]) => 'balance ' + cur + ' ' + amt) : [])];
+          return html`<section class="pv2-summary" aria-label="Upstream quota">
+            <div><h3>${uqReadings.length || uqFetcher ? 'Upstream quota' : 'Total quota'}</h3>
+              <div class="sub">${repN} of ${repOf} accounts reporting${resetMs
+                ? ' · resets ' + abs(resetMs) : primary ? '' : ' · no reading yet'}</div></div>
+            ${primary ? html`<div class="sum">
+              <div class="sumline"><span class="big">${primary.numeric
+                  ? fmtCompactN(primary.remaining) : Math.round(pct) + '%'}</span>
+                <span class="sub">${primary.numeric
+                  ? '/ ' + fmtCompactN(primary.limit) + (primary.unit ? ' ' + primary.unit : '')
+                    + ' left' + (pct != null ? ' · ' + Math.round(pct) + '%' : '')
+                  : 'left avg'}${primary.source === 'local' ? ' · local cap' : ''}</span></div>
+              <span class="pv2-keyquota" style="width:min(220px,100%)">${qBar(pct)}</span>
+            </div>` : balances.length ? html`<div class="sum">
+              <div class="sumline"><span class="big">${balances[0][0]} ${balances[0][1]}</span>
+                <span class="sub">credits left, summed</span></div></div>` : null}
+            <span class="sp"></span>
+            ${failed.length ? html`<span class="warn" role="status"
+              title=${'No trusted reading for ' + failed.length + ' account'
+                + (failed.length === 1 ? '' : 's') + (failed[0].error ? ': ' + failed[0].error : '')
+                + '. Their quota is unknown, not zero, and is not counted in the sum.'}>
+              ⚠ ${failed.length} reading${failed.length === 1 ? '' : 's'} failed</span>` : null}
+            ${(uqReadings.length || uqFetcher) ? html`<${Button} variant="ghost" sm icon="sync"
+              disabled=${uqBusy} title="Refreshes upstream quota for every provider, not just this one"
+              onClick=${async () => { setUqBusy(true);
+                try { const d = await api('/v1/quota/upstream/refresh', { method:'POST' });
+                  setUpstream(d || {}); say('Upstream quota refreshed'); }
+                catch (e) { say((e && e.message) || 'Refresh failed', false); }
+                setUqBusy(false); }}>Refresh<//>` : null}
+            ${also.length ? html`<div class="also">${also.join(' · ')}</div>` : null}
+            ${!uqReadings.length && uqFetcher && uqFetcher.requiredPermissions
+              ? html`<div class="also">Token needs: ${uqFetcher.requiredPermissions} to read remaining quota. Refreshes every 15 minutes.</div>` : null}
           </section>`; };
         // Account pin (#237): this one account is pinned to a pool exit by
         // id — the only way a relay exit can stick to an account, since a
@@ -1812,7 +1838,16 @@
             : r.valid ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}${when}<//>`
             : html`<${Badge} tone="err" dot title=${(r.error || 'Test failed') + (when ? ' (tested' + when + ')' : '')}
 >test failed${when}<//>`; };
-        const row = (c, i) => { const st = rowStatus(c, p);
+        const effStatus = (c) => { const r = testRun && testRun.byId[c.id];
+          if (r && !r.pending && !r.running && !r.valid && c.enabled) {
+            const d = String(r.error || '');
+            if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
+            if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+            return { k:'err', label:'Test failed', tone:'err' };
+          }
+          if (r && r.running && c.enabled) return { k:'cooldown', label:'Testing\u2026', tone:'warn' };
+          return rowStatus(c, p); };
+        const row = (c, i) => { const st = effStatus(c);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
           return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
             <input type="checkbox" checked=${sel.has(c.id)} aria-label=${'Select ' + (c.name || c.id)}
@@ -1829,7 +1864,7 @@
                 <${Badge} tone=${st.tone} dot>${st.label}<//>
                 ${testBadge(c)}
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
-                ${cProxy(c) ? html`<${Badge} title="Proxy for this account">proxy: ${cProxy(c)}<//>`
+                ${cProxy(c) ? html`<${Badge} title="Proxy for this account (masked; full value in Edit)">proxy: ${maskProxy(cProxy(c))}<//>`
                   : proxySel && proxySel.value ? html`<${Badge} title="No proxy on this account — the provider assignment applies">proxy: provider assignment<//>`
                   : html`<${Badge} title="No proxy on this account or provider — the global chain applies if it is on">proxy: none on account<//>`}
                 ${pinBadge(c)}
@@ -1860,46 +1895,62 @@
                   say('Account deleted'); reload(); }); }} />
             </div>
           </div>`; };
-        const acctCard = (c) => { const st = rowStatus(c, p);
-          const models2 = cModels(c).length + arr(c.syncedModels || c.synced_models).length;
+        // Option A card: name + #n/id + status dot, masked key/proxy
+        // line, chips, big quota number over a 5px bar, footer actions
+        // with the Enabled switch on the right.
+        const acctCard = (c) => { const st = effStatus(c);
+          const dotCls = !c.enabled ? 'off' : st.tone === 'err' ? 'err'
+            : st.tone === 'warn' ? 'warn' : '';
+          const noQuota = !quotaWindows(c).length
+            && !(d.acct[c.id] && d.acct[c.id].balance != null);
+          const sub = [maskKey(c) || (oauthOf(c) ? 'OAuth' : 'no key'),
+            cProxy(c) ? 'proxy ' + maskProxy(cProxy(c))
+              : proxySel && proxySel.value ? 'proxy: provider assignment'
+              : 'no proxy on account'].join('  ·  ');
           return html`<article class=${'pv2-acct' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
             <div class="pv2-acct-top">
               <input type="checkbox" checked=${sel.has(c.id)} aria-label=${'Select ' + (c.name || c.id)}
                 onChange=${() => toggleSel(c.id)} />
-              <div class="pv2-grow pv2-row-main">
-                <div class="pv2-row-name">${c.name || c.id}
-                  <button class="pv2-idchip" title="Copy account ID"
-                    onClick=${() => copyText(c.id, 'account ID')}>id ${shortId(c.id)}</button></div>
-                ${keyChip(c)}
-              </div>
-              <${Badge} tone=${st.tone} dot>${st.label}<//>
+              <span class="pv2-acct-name" title=${c.name || c.id}>${c.name || c.id}</span>
+              <button class="pv2-acct-meta" title=${'Copy account ID · '
+                  + (c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)')}
+                style="background:none;border:0;padding:0;cursor:pointer"
+                onClick=${() => copyText(c.id, 'account ID')}>#${g.conns.indexOf(c) + 1} · ${shortId(c.id)}</button>
+              <span class=${'pv2-dot' + (dotCls ? ' ' + dotCls : '')} role="img"
+                aria-label=${st.label} title=${st.label}></span>
             </div>
+            <div class="pv2-acct-sub" title=${sub}>${c.apiKeyFull && cKey(c)
+              ? html`<button title="Copy API key" onClick=${() => {
+                  if (navigator.clipboard && navigator.clipboard.writeText)
+                    navigator.clipboard.writeText(cKey(c))
+                      .then(() => say('Copied API key'), () => say('Copy failed', false));
+                  else say('Copy failed', false); }}>${maskKey(c)}</button>${sub.slice(maskKey(c).length)}`
+              : sub}</div>
             <div class="pv2-chips">
-              <${Badge} title=${c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)'}>#${g.conns.indexOf(c) + 1}<//>
-              ${cProxy(c) ? html`<${Badge} title="Proxy for this account">proxy: ${cProxy(c)}<//>`
-                : proxySel && proxySel.value ? html`<${Badge} title="No proxy on this account — the provider assignment applies">proxy: provider assignment<//>`
-                : html`<${Badge} title="No proxy on this account or provider — the global chain applies if it is on">proxy: none on account<//>`}
-              ${pinBadge(c)}
               ${testBadge(c)}
-              ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
-            ${quotaSection(c)}
-            ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}
+              ${st.k !== 'ok' && st.k !== 'off' && html`<${Badge} tone=${st.tone}>${st.label}<//>`}
+              ${!c.enabled && html`<${Badge}>disabled<//>`}
+              ${noQuota && c.enabled && html`<${Badge} tone="warn"
+                title="No quota reading for this account yet. Unknown is not zero: it still routes, and selection learns from real errors.">no reading<//>`}
+              ${pinBadge(c)}
+              ${c.last_error && st.k === 'ok' && html`<${Badge} tone="err" title=${c.last_error}>last error<//>`}
+              ${p.freeTier && html`<${Badge} tone="accent">free tier<//>`}</div>
+            ${quotaSection(c, true)}
             <div class="pv2-acts">
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test message<//>
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, false)}>Test key<//>
-              <label class="pv2-check"><input type="checkbox" role="switch" checked=${!!c.enabled}
-                aria-label=${(c.enabled ? 'Disable ' : 'Enable ') + (c.name || c.id)}
-                onChange=${(e) => { const enabled = e.currentTarget.checked;
-                  doAct('toggle', async () => {
-                    await patchConn(c.id, { enabled }); reload(); }); }} /></label>
-              <span class="ui-small ui-muted">${c.enabled ? 'Enabled' : 'Disabled'}</span>
-              ${firstConn && c.id === firstConn.id && html`<${IconButton} icon="sync" title=${b === 'sync' ? 'Syncing models…' : 'Sync models'} disabled=${b === 'sync'} onClick=${syncProvider} />`}
               <${IconButton} icon="edit" title="Edit account" onClick=${() => od({ kind:'conn', conn:c })} />
               <${IconButton} icon="lan" title="Set a random proxy from the pool (any not known dead; the result says if it is untested)" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
               <${IconButton} icon="delete" title="Delete account" disabled=${!!b} onClick=${(e) => {
                 if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
                   say('Account deleted'); reload(); }); }} />
+              <label class="ui-switch"><span class="pv2-enlabel">${c.enabled ? 'Enabled' : 'Disabled'}</span>
+                <input type="checkbox" role="switch" checked=${!!c.enabled}
+                  aria-label=${(c.enabled ? 'Disable ' : 'Enable ') + (c.name || c.id)}
+                  onChange=${(e) => { const enabled = e.currentTarget.checked;
+                    doAct('toggle', async () => {
+                      await patchConn(c.id, { enabled }); reload(); }); }} /></label>
             </div></article>`; };
         const models = arr(p.models);
         // Rich model rows: union catalogue + per-account synced/manual +
@@ -1983,14 +2034,103 @@
           <div><${Button} variant="ghost" sm icon="arrow_back" onClick=${back}>All providers<//></div>
           <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIconS} p=${p} /></span>
             <div class="pv2-grow"><h2 style="margin:0">${p.name || g.id}</h2>
-              <span class="ui-small ui-muted">${g.conns.length} account${g.conns.length === 1 ? '' : 's'}
-              ${g.st.ok ? ' · ' + g.st.ok + ' connected' : ''}${g.st.err ? ' · ' + g.st.err + ' error' : ''}
-              ${g.st.off ? ' · ' + g.st.off + ' disabled' : ''}</span></div>
-            <${Button} variant="ghost" icon="play_arrow" disabled=${b === 'testall'}
-              onClick=${() => bt('provider', g.id)}>Test all<//>
-            <${Button} variant="primary" icon="add"
-              onClick=${addAccount}>Add account<//></div>
-          ${totalQuotaSection()}
+              <span class="ui-small ui-muted">${prefixOf(g.id)}/ · ${protocolOf(g.id)}${(() => {
+                const base = p.baseUrl || g.conns.map(cBase).find(Boolean);
+                if (!base) return '';
+                try { return ' · ' + new URL(base).hostname; } catch (e) { return ''; } })()}
+              · ${g.conns.length} account${g.conns.length === 1 ? '' : 's'}${g.st.ok ? ' · ' + g.st.ok + ' connected' : ''}${g.st.err ? ' · ' + g.st.err + ' error' : ''}${g.st.off ? ' · ' + g.st.off + ' disabled' : ''}</span></div></div>
+          ${summarySection()}
+          <${Card} title=${'Accounts ' + g.conns.length} flush
+            actions=${html`<span class="pv2-bulk">
+              <button type="button" class=${'ui-btn ghost sm' + (panel === 'proxies' ? ' ui-armed' : '')}
+                aria-expanded=${panel === 'proxies' ? 'true' : 'false'}
+                onClick=${() => { const open = panel !== 'proxies'; setPanel(open ? 'proxies' : '');
+                  if (open) setTimeout(() => { const el = document.getElementById('pv2-distribute-panel');
+                    if (el) el.scrollIntoView({ block:'nearest', behavior:'smooth' }); }, 60); }}>
+                <${Icon} name="lan" />Distribute proxies</button>
+              <${Button} variant="ghost" sm icon="link_off" disabled=${bulkRunning || !selConns.some((c) => cProxy(c))}
+                title="Clears the Proxy URL typed on each selected account. Pinned pool exits stay."
+                onClick=${() => bulk('rmproxy', (c) => patchConn(c.id, { proxy_url:null }), 'Account proxy URLs removed (pins kept)')}>Remove proxies from selected (${selConns.filter((c) => cProxy(c)).length})<//>
+              <${Button} variant="ghost" sm icon="play_arrow" disabled=${b === 'testall'}
+                onClick=${() => bt('provider', g.id)}>Test all<//>
+              <${Button} variant="ghost" sm icon="swap_vert"
+                onClick=${() => setPanel(panel === 'reorder' ? '' : 'reorder')}>Reorder<//>
+              <${Button} variant="primary" sm icon="add"
+                onClick=${addAccount}>Add account<//></span>`}>
+            <div style="padding:var(--sp-3) var(--sp-4);display:grid;gap:var(--sp-3)">
+              <${Toolbar} label="Account filters" wrap>
+                <label class="pv2-check"><input type="checkbox"
+                  checked=${pageConns.length > 0 && pageConns.every((c) => sel.has(c.id))}
+                  aria-label="Select all visible accounts"
+                  onChange=${(e) => { const s2 = new Set(sel);
+                    pageConns.forEach((c) => e.currentTarget.checked ? s2.add(c.id) : s2.delete(c.id));
+                    setSel(s2); }} />
+                  ${sel.size ? sel.size + ' selected'
+                    + (selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
+                      ? ' (' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters)' : '')
+                    : conns.length + ' of ' + g.conns.length + ' accounts'}</label>
+                <div class="pv2-search"><${Search} label="Search accounts" placeholder="Search accounts…"
+                  value=${dq} onInput=${setDq} /></div>
+                <${Segmented} label="Account state" value=${dmode} onChange=${setDmode}
+                  options=${[{ value:'all', label:'All' }, { value:'ok', label:'Active' },
+                    { value:'err', label:'Error' }, { value:'off', label:'Disabled' },
+                    { value:'auth', label:'Auth rejected' },
+                    { value:'credits', label:'Credits exhausted' }]} />
+                <select class="ui-select" aria-label="Sort accounts" value=${sort}
+                  onChange=${(e) => setSort(e.currentTarget.value)} style="width:auto">
+                  <option value="priority">Priority</option><option value="name">Name</option>
+                  <option value="sync">Last sync</option></select>
+                <${Segmented} label="Account layout" value=${aview} onChange=${setAview}
+                  options=${[{ value:'cards', label:'Cards' }, { value:'list', label:'List' }]} />
+              <//>
+              ${sel.size > 0 && html`<div class="pv2-bulk" role="toolbar" aria-label="Bulk actions">
+                <span class="ui-small">${sel.size} selected${selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
+                  ? ' · ' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters' : ''}</span>
+                <${Button} variant="ghost" sm onClick=${() => bulk('btest', async (c) => {
+                  const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
+                    { method:'POST', headers:{ 'content-type':'application/json' } });
+                  if (!v || !v.ok) throw new Error((v && v.detail) || 'failed'); }, 'Tested')}>Test selected<//>
+                <${Button} variant="ghost" sm onClick=${() => bulk('ben', (c) => patchConn(c.id, { enabled:true }), 'Enabled')}>Enable<//>
+                <${Button} variant="ghost" sm onClick=${() => bulk('bdis', (c) => patchConn(c.id, { enabled:false }), 'Disabled')}>Disable<//>
+                <${Button} variant="ghost" sm disabled=${b === 'sync'} onClick=${syncProvider}>${b === 'sync' ? 'Syncing…' : 'Sync models'}<//>
+                <${Button} variant="ghost" sm disabled=${bulkRunning} onClick=${(e) => {
+                  if (!window.uiArmConfirm(e.currentTarget, 'Confirm delete ' + sel.size)) return;
+                  bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete (${sel.size})<//>
+                <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
+              </div>`}
+              ${bulkMsg && html`<p class="ui-small" role="status" style="margin:0">${bulkMsg}</p>`}
+              ${panel === 'proxies' && html`<div id="pv2-distribute-panel"><${DistributeS} g=${g} reload=${reload} /></div>`}
+              ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
+                <div>Priority order — #1 preferred between near-equal accounts. Saved immediately.</div>
+                ${orderedConns.slice(0, reorderLimit).map((c, i) => { const st = rowStatus(c, p);
+                  return html`<div key=${c.id} style="display:flex;gap:8px;align-items:center;margin-top:6px">
+                  <span class="ui-mono">#${i + 1}</span><span class="pv2-grow">${c.name || c.id}</span>
+                  ${(st.k === 'auth' || st.k === 'credits') && html`<${Badge} tone="err">${st.label}<//>`}
+                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' up'}
+                    disabled=${i === 0 || b === 'reorder'} onClick=${() => moveConn(c, -1)}><${Icon} name="arrow_upward" /></button>
+                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' down'}
+                    disabled=${i === orderedConns.length - 1 || b === 'reorder'} onClick=${() => moveConn(c, 1)}><${Icon} name="arrow_downward" /></button>
+                </div>`; })}
+                ${orderedConns.length > reorderLimit && html`<div style="margin-top:8px">
+                  <${Button} variant="ghost" sm onClick=${() => setReorderLimit(reorderLimit + 50)}>
+                    Show more (${orderedConns.length - reorderLimit} left)<//></div>`}
+              </div>`}
+            </div>
+            ${conns.length ? (aview === 'cards'
+              ? html`<div class="pv2-acct-grid">${pageConns.map(acctCard)}</div>`
+              : pageConns.map(row))
+              : html`<${Empty} icon="search_off" text="No account matches this filter." />`}
+            ${conns.length > PAGE && html`<nav class="pv2-pager" aria-label="Account pages">
+              <${Button} variant="ghost" sm disabled=${page === 0}
+                onClick=${() => setApage(page - 1)}>Previous<//>
+              <span class="ui-small ui-muted">Page ${page + 1} of ${pages} ·
+                showing ${page * PAGE + 1}–${Math.min(conns.length, page * PAGE + PAGE)} of ${conns.length}</span>
+              <${Button} variant="ghost" sm disabled=${page >= pages - 1}
+                onClick=${() => setApage(page + 1)}>Next<//>
+              ${conns.length > PAGE && html`<${Button} variant="ghost" sm
+                onClick=${() => setSel(new Set(conns.map((c) => c.id)))}>Select all ${conns.length} filtered<//>`}
+            </nav>`}
+          <//>
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
               onClick=${() => od({ kind:'provider', provider:g.id, edit:true })}>Edit provider<//>`}>
             <dl class="pv2-facts">
@@ -2113,120 +2253,6 @@
                 ${proxySel && !proxySel.value && html`<span class="ui-small ui-muted" role="status">${proxySel.note}</span>`}
               </div>
             </div><//>
-          ${(uqReadings.length > 0 || uqFetcher) && html`<${Card} title="Upstream quota"
-            actions=${html`<${Button} variant="ghost" sm icon="sync" disabled=${uqBusy}
-              onClick=${async () => { setUqBusy(true);
-                try { const d = await api('/v1/quota/upstream/refresh', { method:'POST' });
-                  setUpstream(d || {}); say('Upstream quota refreshed'); }
-                catch (e) { say((e && e.message) || 'Refresh failed', false); }
-                setUqBusy(false); }} title="Refreshes upstream quota for every provider, not just this one">Refresh all providers<//>`}>
-            ${uqReadings.length ? (() => { const trusted = uqReadings.filter(uqTrusted);
-              const failed = uqReadings.filter((r) => !uqTrusted(r));
-              const notes = [...new Set(uqReadings.map((r) => r.note).filter(Boolean))];
-              return html`<div class="pv2-stack">
-              <span class="ui-small ui-muted">${trusted.length} of ${uqReadings.length} upstream reading${uqReadings.length === 1 ? '' : 's'} trusted (accounts sharing one credential share one reading). Estimate = upstream anchor + usage through this gateway since; upstream analytics lag real usage. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
-              ${trusted.slice(0, uqLimit).map((r) => html`<${UpstreamReadingS} r=${r} key=${r.connectionId} />`)}
-              ${trusted.length > uqLimit ? html`<div><${Button} variant="ghost" sm
-                onClick=${() => setUqLimit(uqLimit + 25)}>Show more readings (${trusted.length - uqLimit} left)<//></div>` : null}
-              ${failed.length ? html`<${UpstreamFailuresS} rows=${failed} />` : null}
-              ${notes.map((n) => html`<span class="ui-small ui-muted" key=${n}>${n}</span>`)}
-            </div>`; })()
-              : html`<div class="pv2-stack">
-                  <span class="ui-small ui-muted">No upstream reading yet. Refreshes every 15 minutes.</span>
-                  ${uqFetcher.requiredPermissions && html`<span class="ui-small">Token needs: ${uqFetcher.requiredPermissions} to read remaining quota.</span>`}
-                </div>`}
-          <//>`}
-          <${Card} title=${'Accounts ' + g.conns.length} flush
-            actions=${html`<span class="pv2-bulk">
-              <button type="button" class=${'ui-btn ghost sm' + (panel === 'proxies' ? ' ui-armed' : '')}
-                aria-expanded=${panel === 'proxies' ? 'true' : 'false'}
-                onClick=${() => { const open = panel !== 'proxies'; setPanel(open ? 'proxies' : '');
-                  if (open) setTimeout(() => { const el = document.getElementById('pv2-distribute-panel');
-                    if (el) el.scrollIntoView({ block:'nearest', behavior:'smooth' }); }, 60); }}>
-                <${Icon} name="lan" />Distribute proxies</button>
-              <${Button} variant="ghost" sm icon="link_off" disabled=${bulkRunning || !selConns.some((c) => cProxy(c))}
-                title="Clears the Proxy URL typed on each selected account. Pinned pool exits stay."
-                onClick=${() => bulk('rmproxy', (c) => patchConn(c.id, { proxy_url:null }), 'Account proxy URLs removed (pins kept)')}>Remove proxies from selected (${selConns.filter((c) => cProxy(c)).length})<//>
-              <${Button} variant="ghost" sm icon="play_arrow" disabled=${b === 'testall'}
-                onClick=${() => bt('provider', g.id)}>Test all<//>
-              <${Button} variant="ghost" sm icon="swap_vert"
-                onClick=${() => setPanel(panel === 'reorder' ? '' : 'reorder')}>Reorder<//>
-              <${Button} variant="primary" sm icon="add"
-                onClick=${addAccount}>Add account<//></span>`}>
-            <div style="padding:var(--sp-3) var(--sp-4);display:grid;gap:var(--sp-3)">
-              <${Toolbar} label="Account filters" wrap>
-                <label class="pv2-check"><input type="checkbox"
-                  checked=${pageConns.length > 0 && pageConns.every((c) => sel.has(c.id))}
-                  aria-label="Select all visible accounts"
-                  onChange=${(e) => { const s2 = new Set(sel);
-                    pageConns.forEach((c) => e.currentTarget.checked ? s2.add(c.id) : s2.delete(c.id));
-                    setSel(s2); }} />
-                  ${sel.size ? sel.size + ' selected'
-                    + (selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
-                      ? ' (' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters)' : '')
-                    : conns.length + ' of ' + g.conns.length + ' accounts'}</label>
-                <div class="pv2-search"><${Search} label="Search accounts" placeholder="Search accounts…"
-                  value=${dq} onInput=${setDq} /></div>
-                <${Segmented} label="Account state" value=${dmode} onChange=${setDmode}
-                  options=${[{ value:'all', label:'All' }, { value:'ok', label:'Active' },
-                    { value:'err', label:'Error' }, { value:'off', label:'Disabled' },
-                    { value:'auth', label:'Auth rejected' },
-                    { value:'credits', label:'Credits exhausted' }]} />
-                <select class="ui-select" aria-label="Sort accounts" value=${sort}
-                  onChange=${(e) => setSort(e.currentTarget.value)} style="width:auto">
-                  <option value="priority">Priority</option><option value="name">Name</option>
-                  <option value="sync">Last sync</option></select>
-                <${Segmented} label="Account layout" value=${aview} onChange=${setAview}
-                  options=${[{ value:'cards', label:'Cards' }, { value:'list', label:'List' }]} />
-              <//>
-              ${sel.size > 0 && html`<div class="pv2-bulk" role="toolbar" aria-label="Bulk actions">
-                <span class="ui-small">${sel.size} selected${selConns.filter((c) => !conns.some((x) => x.id === c.id)).length
-                  ? ' · ' + selConns.filter((c) => !conns.some((x) => x.id === c.id)).length + ' hidden by filters' : ''}</span>
-                <${Button} variant="ghost" sm onClick=${() => bulk('btest', async (c) => {
-                  const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
-                    { method:'POST', headers:{ 'content-type':'application/json' } });
-                  if (!v || !v.ok) throw new Error((v && v.detail) || 'failed'); }, 'Tested')}>Test selected<//>
-                <${Button} variant="ghost" sm onClick=${() => bulk('ben', (c) => patchConn(c.id, { enabled:true }), 'Enabled')}>Enable<//>
-                <${Button} variant="ghost" sm onClick=${() => bulk('bdis', (c) => patchConn(c.id, { enabled:false }), 'Disabled')}>Disable<//>
-                <${Button} variant="ghost" sm disabled=${b === 'sync'} onClick=${syncProvider}>${b === 'sync' ? 'Syncing…' : 'Sync models'}<//>
-                <${Button} variant="ghost" sm disabled=${bulkRunning} onClick=${(e) => {
-                  if (!window.uiArmConfirm(e.currentTarget, 'Confirm delete ' + sel.size)) return;
-                  bulk('bdel', (c) => api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' }), 'Deleted'); }}>Delete (${sel.size})<//>
-                <${Button} variant="ghost" sm onClick=${() => setSel(new Set())}>Clear<//>
-              </div>`}
-              ${bulkMsg && html`<p class="ui-small" role="status" style="margin:0">${bulkMsg}</p>`}
-              ${panel === 'proxies' && html`<div id="pv2-distribute-panel"><${DistributeS} g=${g} reload=${reload} /></div>`}
-              ${panel === 'reorder' && html`<div class="pv2-tip" role="status">
-                <div>Priority order — #1 preferred between near-equal accounts. Saved immediately.</div>
-                ${orderedConns.slice(0, reorderLimit).map((c, i) => { const st = rowStatus(c, p);
-                  return html`<div key=${c.id} style="display:flex;gap:8px;align-items:center;margin-top:6px">
-                  <span class="ui-mono">#${i + 1}</span><span class="pv2-grow">${c.name || c.id}</span>
-                  ${(st.k === 'auth' || st.k === 'credits') && html`<${Badge} tone="err">${st.label}<//>`}
-                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' up'}
-                    disabled=${i === 0 || b === 'reorder'} onClick=${() => moveConn(c, -1)}><${Icon} name="arrow_upward" /></button>
-                  <button type="button" class="ui-iconbtn" aria-label=${'Move ' + (c.name || c.id) + ' down'}
-                    disabled=${i === orderedConns.length - 1 || b === 'reorder'} onClick=${() => moveConn(c, 1)}><${Icon} name="arrow_downward" /></button>
-                </div>`; })}
-                ${orderedConns.length > reorderLimit && html`<div style="margin-top:8px">
-                  <${Button} variant="ghost" sm onClick=${() => setReorderLimit(reorderLimit + 50)}>
-                    Show more (${orderedConns.length - reorderLimit} left)<//></div>`}
-              </div>`}
-            </div>
-            ${conns.length ? (aview === 'cards'
-              ? html`<div class="pv2-acct-grid">${pageConns.map(acctCard)}</div>`
-              : pageConns.map(row))
-              : html`<${Empty} icon="search_off" text="No account matches this filter." />`}
-            ${conns.length > PAGE && html`<nav class="pv2-pager" aria-label="Account pages">
-              <${Button} variant="ghost" sm disabled=${page === 0}
-                onClick=${() => setApage(page - 1)}>Previous<//>
-              <span class="ui-small ui-muted">Page ${page + 1} of ${pages} ·
-                showing ${page * PAGE + 1}–${Math.min(conns.length, page * PAGE + PAGE)} of ${conns.length}</span>
-              <${Button} variant="ghost" sm disabled=${page >= pages - 1}
-                onClick=${() => setApage(page + 1)}>Next<//>
-              ${conns.length > PAGE && html`<${Button} variant="ghost" sm
-                onClick=${() => setSel(new Set(conns.map((c) => c.id)))}>Select all ${conns.length} filtered<//>`}
-            </nav>`}
-          <//>
           <${Card} title=${'Available models ' + modelNames.size}
             actions=${html`<span class="pv2-bulk">
               <${Button} variant="ghost" sm icon="visibility" disabled=${!g.conns.length || !modelNames.size}
