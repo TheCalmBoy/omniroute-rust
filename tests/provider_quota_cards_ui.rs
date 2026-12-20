@@ -119,3 +119,43 @@ fn no_local_executors_tab_ollama_is_a_normal_provider() {
     // Old deep link lands on Providers, not a dead tab.
     assert!(APP_JS.contains("'/dashboard/providers/services': ['providers', 'main']"));
 }
+
+#[test]
+fn upstream_quota_is_summary_first_and_card_bars_are_thin() {
+    // Pedro 2026-12-20: six identical full upstream rows were a wall.
+    // Summary first, per-account only behind an expand toggle.
+    for needle in [
+        "pv2-uq-sum",
+        "Per account (",
+        "uqOpen",
+        "pv2-uq-line",
+        // Track/fill were inline spans: height was ignored and the
+        // fill rendered as a giant pill over the card actions.
+        ".pv2-keyquota .track{display:block;height:4px;",
+        ".pv2-keyquota .fill{display:block;height:100%;",
+        "grid-auto-rows:1fr",
+        "pv2-errslot",
+    ] {
+        assert!(PROVIDERS_JS.contains(needle), "missing {needle}");
+    }
+    assert!(
+        !PROVIDERS_JS.contains("Show more readings"),
+        "upstream readings are expandable, not a paginated wall"
+    );
+    assert!(
+        !PROVIDERS_JS.contains("upstream reading${uqReadings.length"),
+        "explanatory wall paragraph removed from summary"
+    );
+}
+
+#[test]
+fn failed_test_turns_account_status_red_or_yellow() {
+    for needle in [
+        "c.last_probe_ok === false",
+        "label:'Test failed'",
+        "label:'Egress blocked'",
+        "const effStatus = (c)",
+    ] {
+        assert!(PROVIDERS_JS.contains(needle), "missing {needle}");
+    }
+}

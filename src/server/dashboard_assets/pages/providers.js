@@ -100,19 +100,37 @@
 @media(max-width:560px){.pv2-limits{grid-template-columns:1fr}}
 .pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
 .pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
-.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
+.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));grid-auto-rows:1fr;gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
 .pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2);height:100%;background:var(--color-surface);min-width:0;overflow:hidden} .pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:wrap;min-width:0} .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
 .pv2-acct.off,.pv2-row.off,.pv2-tile.off{opacity:.55;filter:grayscale(.7)}
 .pv2-acct.off:hover,.pv2-acct.off:focus-within,.pv2-row.off:hover,.pv2-row.off:focus-within,.pv2-tile.off:hover,.pv2-tile.off:focus-within{opacity:.85;filter:grayscale(.3)}
-.pv2-keyquota{display:grid;gap:5px;border-top:1px solid var(--table-cell-border);padding-top:7px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
+.pv2-keyquota{display:grid;gap:5px;align-content:start;min-height:64px;border-top:1px solid var(--table-cell-border);padding-top:7px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
 .pv2-keyquota .qh{display:flex;justify-content:space-between;gap:8px;color:var(--color-text-muted)} .pv2-keyquota .qh b{color:var(--color-text-main);font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv2-keyquota .track{height:4px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}.pv2-keyquota .fill{height:100%;background:var(--ui-ok,#3fb68b);border-radius:99px}.pv2-keyquota .fill.warn{background:var(--ui-warn,#d9a441)}.pv2-keyquota .fill.err{background:var(--ui-err)}
+.pv2-keyquota .track{display:block;height:4px;flex:0 0 auto;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}.pv2-keyquota .fill{display:block;height:100%;background:var(--ui-ok,#3fb68b);border-radius:99px}.pv2-keyquota .fill.warn{background:var(--ui-warn,#d9a441)}.pv2-keyquota .fill.err{background:var(--ui-err)}
 .pv2-totalquota{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);background:var(--color-surface)}
 .pv2-totalquota h3{margin:0;font-size:var(--fs-3)} .pv2-totalgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:var(--sp-2)}
 .pv2-totalitem{display:grid;gap:4px;border:1px solid var(--table-cell-border);border-radius:var(--r-1);padding:8px 10px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
 .pv2-totalitem .big{font-size:16px;font-weight:700}.pv2-totalitem .sub{color:var(--color-text-muted)}
 .pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
+.pv2-acct .pv2-row-name{flex-wrap:nowrap;overflow:hidden;white-space:nowrap}
+.pv2-acct .pv2-keychip{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pv2-acct .pv2-chips{flex-wrap:nowrap;overflow:hidden;height:22px}
+.pv2-acct .pv2-errslot{min-height:18px}
+.pv2-uq-sum{display:flex;align-items:center;gap:var(--sp-3);flex-wrap:wrap;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
+.pv2-uq-sum .big{font-size:16px;font-weight:700}
+.pv2-uq-sum .track{display:block;flex:1 1 140px;height:4px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}
+.pv2-uq-sum .fill{display:block;height:100%;background:var(--ui-ok,#3fb68b);border-radius:99px}
+.pv2-uq-sum .fill.warn{background:var(--ui-warn,#d9a441)} .pv2-uq-sum .fill.err{background:var(--ui-err)}
+.pv2-uq-list{max-height:320px;overflow:auto;border-top:1px solid var(--table-cell-border)}
+.pv2-uq-line{display:grid;grid-template-columns:minmax(90px,1.1fr) minmax(70px,1fr) auto auto;gap:10px;align-items:center;padding:5px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);font-variant-numeric:tabular-nums}
+.pv2-uq-line:last-child{border-bottom:0}
+.pv2-uq-line .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-uq-line .track{display:block;height:4px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}
+.pv2-uq-line .fill{display:block;height:100%;background:var(--ui-ok,#3fb68b);border-radius:99px}
+.pv2-uq-line .fill.warn{background:var(--ui-warn,#d9a441)} .pv2-uq-line .fill.err{background:var(--ui-err)}
+.pv2-uq-line .muted{color:var(--color-text-muted);white-space:nowrap}
+@media(max-width:700px){.pv2-uq-line{grid-template-columns:minmax(80px,1fr) auto auto}.pv2-uq-line .track{display:none}}
 .pv2-testbar{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:var(--r-2);padding:8px 12px;margin:var(--sp-3) 0;font-size:var(--fs-2);background:var(--color-surface)} .pv2-testbar .track{flex:1 1 160px;height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden} .pv2-testbar .fill{display:block;height:100%;background:var(--color-primary);border-radius:99px;transition:width .2s} .pv2-tres{display:grid;gap:2px} .pv2-trow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);min-width:0} .pv2-trow:last-child{border-bottom:0} .pv2-trow .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-trow .prov{color:var(--color-text-muted);font-family:ui-monospace,monospace;font-size:11px} .pv2-trow .err{grid-column:1/-1;color:var(--ui-err);overflow-wrap:anywhere} .pv2-tsum{display:flex;gap:6px;flex-wrap:wrap;align-items:center} .pv2-uq{display:grid;gap:4px} .pv2-uq-row{display:grid;gap:4px;padding:6px 0;border-bottom:1px solid var(--table-cell-border)} .pv2-uq-row:last-child{border-bottom:0} .pv2-uq-fail{font-size:var(--fs-2);color:var(--ui-err);overflow-wrap:anywhere} .pv2-uq-fail .who{color:var(--color-text-muted)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
 .pv2-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-height:calc(1.45em * 3)}
@@ -205,6 +223,14 @@
     if (num(p && p.cooldownMs) > 0) return { k:'cooldown', label:'Cooldown ' + fmtDur(p.cooldownMs), tone:'warn' };
     if (c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
     if (c.last_error) return { k:'err', label:'Error', tone:'err' };
+    // A failed manual test is the account's health until a success
+    // clears it — never green "Connected" after a failed test.
+    if (c.last_probe_ok === false) {
+      const d = String(c.last_probe_error || '');
+      if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
+      if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+      return { k:'err', label:'Test failed', tone:'err' };
+    }
     const oa = oauthOf(c);
     if (oa && oa.hasAccessToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
     if (oa && oa.hasRefreshToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
@@ -1425,39 +1451,25 @@
       function UpstreamReading({ r }) {
         const unit = r.unit || 'units';
         const alloc = num(r.allocationPerDay);
-        const anchorUsed = num(r.upstreamUsedToday != null ? r.upstreamUsedToday : r.usedToday);
-        const lag = num(r.lagCoveredNeurons != null ? r.lagCoveredNeurons : r.localDeltaNeurons);
         const hasEst = r.estimatedRemainingToday != null;
-        const used = hasEst ? num(r.estimatedUsedToday != null ? r.estimatedUsedToday : anchorUsed + lag) : anchorUsed;
         const left = hasEst ? num(r.estimatedRemainingToday) : num(r.remainingToday);
         const headRaw = r.estimatedHeadroom != null ? r.estimatedHeadroom : r.headroom;
         const head = headRaw != null ? Math.max(0, Math.min(1, num(headRaw)))
           : alloc > 0 ? Math.max(0, Math.min(1, left / alloc)) : 0;
-        const fmtN = (v) => v == null || !Number.isFinite(Number(v)) ? '—'
+        const fmtN = (v) => v == null || !Number.isFinite(Number(v)) ? '\u2014'
           : Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 });
-        const detail = hasEst
-          ? 'anchor ' + fmtN(anchorUsed) + ' used'
-            + (r.anchorFetchedAtMs ? ' (fetched ' + rel(r.anchorFetchedAtMs) + ')' : '')
-            + ' + ' + fmtN(lag) + ' through this gateway since'
-            + (r.localDeltaRequests != null ? ' (' + fmtExact(num(r.localDeltaRequests)) + ' requests'
-              + (num(r.localDeltaEstimatedRequests) > 0
-                ? ', ' + fmtExact(num(r.localDeltaEstimatedRequests)) + ' priced from tokens' : '') + ')' : '')
-            + (num(r.localUnpricedRequests) > 0
-              ? ' · ' + fmtExact(num(r.localUnpricedRequests)) + ' unpriced, remaining may be lower' : '')
-          : '';
-        return html`<div class="pv2-uq-row" key=${r.connectionId}>
-          <div class="pv2-chips">
-            <${Badge}>${r.connectionName || r.connectionId}<//>
-            ${r.accountIdMasked && html`<${Badge}>account ${r.accountIdMasked}<//>`}
-            ${r.error
-              ? html`<${Badge} tone="warn" title=${'Last refresh failed: ' + r.error + ' — estimate still trusted (anchor same-day, under 6h old)'}>refresh failed · estimate trusted<//>`
-              : html`<${Badge} tone=${r.stale ? 'warn' : 'ok'}>${r.stale ? 'stale' : 'fresh'} · fetched ${rel(r.fetchedAtMs)}<//>`}
-            ${r.resetsAtMs && html`<${Badge}>resets ${abs(r.resetsAtMs)}<//>`}
-          </div>
-          <${ShareBar} label=${fmtN(left) + ' of ' + fmtN(alloc) + ' ' + unit + ' left today'}
-            value=${fmtN(used) + ' used · ' + Math.round(head * 100) + '% left'} pct=${head * 100}
-            tone=${head <= 0.1 ? 'err' : head <= 0.3 ? 'warn' : ''} />
-          ${detail && html`<span class="ui-small ui-muted">${detail}</span>`}
+        const tone = head <= 0.1 ? ' err' : head <= 0.3 ? ' warn' : '';
+        const note = r.error ? 'refresh failed \u00b7 estimate trusted'
+          : (r.stale ? 'stale' : 'fresh') + ' \u00b7 ' + rel(r.fetchedAtMs);
+        return html`<div class="pv2-uq-line" key=${r.connectionId}
+            title=${(r.accountIdMasked ? 'account ' + r.accountIdMasked + ' \u00b7 ' : '')
+              + note + (r.resetsAtMs ? ' \u00b7 resets ' + abs(r.resetsAtMs) : '')
+              + (r.error ? ' \u00b7 ' + r.error : '')}>
+          <span class="who">${r.connectionName || r.connectionId}</span>
+          <span class="track" aria-hidden="true"><span class=${'fill' + tone}
+            style=${'width:' + Math.round(head * 100) + '%'}></span></span>
+          <span>${fmtN(left)} / ${fmtN(alloc)} ${unit}</span>
+          <span class="muted">${Math.round(head * 100)}% left</span>
         </div>`;
       }
       // One line per distinct refresh error, naming the accounts —
@@ -1497,7 +1509,7 @@
         const [reorderLimit, setReorderLimit] = useState(50);
         const [bulkMsg, setBulkMsg] = useState('');
         const [bulkRunning, setBulkRunning] = useState(false);
-        const [uqLimit, setUqLimit] = useState(10);
+        const [uqOpen, setUqOpen] = useState(false);
         const addAccount = () => {
           if (isOauthProv(p) || isCookieProv(p)) {
             od({ kind:'oauth-notice', provider:g.id, name:p.name || g.id,
@@ -1663,8 +1675,7 @@
             style=${'display:block;width:' + Math.max(0, Math.min(100, pct)) + '%'}></span></span>`;
         const quotaSection = (c) => { const wins = quotaWindows(c);
           const a = d.acct[c.id];
-          if (!wins.length && !(a && a.balance != null)) return null;
-          const shown = wins.slice(0, 5);
+          const shown = wins.slice(0, 2);
           return html`<div class="pv2-keyquota" aria-label=${'Quota for ' + (c.name || c.id)}>
             ${shown.map((w) => html`<div key=${qLabel(w)}>
               <div class="qh"><b title=${qLabel(w) + ' · ' + w.source}>${qLabel(w)}</b>
@@ -1674,8 +1685,9 @@
             ${a && a.balance != null && html`<div class="qh"><b>balance</b>
               <span>${a.currency || 'USD'} ${a.balance}</span></div>`}
             ${wins.length > shown.length && html`<span class="ui-muted"
-              title=${wins.slice(5).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
+              title=${wins.slice(2).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
               +${wins.length - shown.length} more window${wins.length - shown.length === 1 ? '' : 's'}</span>`}
+            ${!wins.length && !(a && a.balance != null) && html`<span class="ui-muted">no quota reported</span>`}
           </div>`; };
         // Provider total: sum numeric windows across accounts, average
         // percent-only ones. A credential registered twice is one quota,
@@ -1803,6 +1815,15 @@
           say('Proxy set: ' + (px.name || px.id) + ' (' + liveText + ')'
             + (dead ? ' · ' + dead + ' known-dead skipped' : ''));
           reload(); });
+        const effStatus = (c) => { const r = testRun && testRun.byId[c.id];
+          if (r && !r.pending && !r.running && !r.valid && c.enabled) {
+            const d = String(r.error || '');
+            if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
+            if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+            return { k:'err', label:'Test failed', tone:'err' };
+          }
+          if (r && r.running && c.enabled) return { k:'cooldown', label:'Testing\u2026', tone:'warn' };
+          return rowStatus(c, p); };
         const testBadge = (c) => { const r = testRun && testRun.byId[c.id];
           if (!r) return null;
           const when = testRun.finishedAt
@@ -1812,7 +1833,7 @@
             : r.valid ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}${when}<//>`
             : html`<${Badge} tone="err" dot title=${(r.error || 'Test failed') + (when ? ' (tested' + when + ')' : '')}
 >test failed${when}<//>`; };
-        const row = (c, i) => { const st = rowStatus(c, p);
+        const row = (c, i) => { const st = effStatus(c);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
           return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
             <input type="checkbox" checked=${sel.has(c.id)} aria-label=${'Select ' + (c.name || c.id)}
@@ -1860,7 +1881,7 @@
                   say('Account deleted'); reload(); }); }} />
             </div>
           </div>`; };
-        const acctCard = (c) => { const st = rowStatus(c, p);
+        const acctCard = (c) => { const st = effStatus(c);
           const models2 = cModels(c).length + arr(c.syncedModels || c.synced_models).length;
           return html`<article class=${'pv2-acct' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
             <div class="pv2-acct-top">
@@ -1883,7 +1904,7 @@
               ${testBadge(c)}
               ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
             ${quotaSection(c)}
-            ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}
+            <div class="pv2-errslot">${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}</div>
             <div class="pv2-acts">
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test message<//>
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, false)}>Test key<//>
@@ -2123,13 +2144,33 @@
             ${uqReadings.length ? (() => { const trusted = uqReadings.filter(uqTrusted);
               const failed = uqReadings.filter((r) => !uqTrusted(r));
               const notes = [...new Set(uqReadings.map((r) => r.note).filter(Boolean))];
+              const unit = (trusted[0] && trusted[0].unit) || 'units';
+              const leftOf = (r) => num(r.estimatedRemainingToday != null
+                ? r.estimatedRemainingToday : r.remainingToday);
+              const totLeft = trusted.reduce((a, r) => a + leftOf(r), 0);
+              const totAlloc = trusted.reduce((a, r) => a + num(r.allocationPerDay), 0);
+              const pct = totAlloc > 0 ? Math.max(0, Math.min(100, totLeft / totAlloc * 100)) : null;
+              const fmtN = (v) => Number(v).toLocaleString('en-US', { maximumFractionDigits: 1 });
+              const resets = trusted.map((r) => num(r.resetsAtMs)).filter(Boolean);
               return html`<div class="pv2-stack">
-              <span class="ui-small ui-muted">${trusted.length} of ${uqReadings.length} upstream reading${uqReadings.length === 1 ? '' : 's'} trusted (accounts sharing one credential share one reading). Estimate = upstream anchor + usage through this gateway since; upstream analytics lag real usage. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
-              ${trusted.slice(0, uqLimit).map((r) => html`<${UpstreamReadingS} r=${r} key=${r.connectionId} />`)}
-              ${trusted.length > uqLimit ? html`<div><${Button} variant="ghost" sm
-                onClick=${() => setUqLimit(uqLimit + 25)}>Show more readings (${trusted.length - uqLimit} left)<//></div>` : null}
-              ${failed.length ? html`<${UpstreamFailuresS} rows=${failed} />` : null}
-              ${notes.map((n) => html`<span class="ui-small ui-muted" key=${n}>${n}</span>`)}
+              <div class="pv2-uq-sum">
+                ${trusted.length ? html`<span class="big">${fmtN(totLeft)} / ${fmtN(totAlloc)} ${unit} left</span>
+                  ${pct != null && html`<span class="track" aria-hidden="true"><span
+                    class=${'fill' + (pct <= 10 ? ' err' : pct <= 30 ? ' warn' : '')}
+                    style=${'width:' + Math.round(pct) + '%'}></span></span>
+                  <span>${Math.round(pct)}% left</span>`}` : html`<span class="big">No trusted reading</span>`}
+                <span class="ui-muted">${trusted.length} of ${uqReadings.length} reporting${failed.length
+                  ? ' \u00b7 ' + failed.length + ' no reading' : ''}${resets.length
+                  ? ' \u00b7 resets ' + abs(Math.min(...resets)) : ''}</span>
+                <${Button} variant="ghost" sm aria-expanded=${uqOpen ? 'true' : 'false'}
+                  onClick=${() => setUqOpen(!uqOpen)}>${uqOpen ? 'Hide accounts' : 'Per account (' + uqReadings.length + ')'}<//>
+              </div>
+              ${uqOpen && html`<div class="pv2-uq-list">
+                ${trusted.map((r) => html`<${UpstreamReadingS} r=${r} key=${r.connectionId} />`)}
+                ${failed.length ? html`<${UpstreamFailuresS} rows=${failed} />` : null}
+                ${notes.map((n) => html`<div class="ui-small ui-muted" key=${n}>${n}</div>`)}
+                <div class="ui-small ui-muted">Estimate = upstream anchor + usage through this gateway since. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</div>
+              </div>`}
             </div>`; })()
               : html`<div class="pv2-stack">
                   <span class="ui-small ui-muted">No upstream reading yet. Refreshes every 15 minutes.</span>

@@ -139,6 +139,11 @@ pub enum AccountVerdict {
 struct ConnHealth {
     /// Last Auth/Payment verdict for this account; cleared on success.
     verdict: Option<AccountVerdict>,
+    /// Last manual test (probe) outcome: (ok, detail, epoch ms). A
+    /// failed test must show on the account even when it is neither
+    /// auth nor payment (429/5xx/transport/egress block recorded
+    /// nothing before, so the card stayed green "Connected").
+    last_probe: Option<(bool, String, u128)>,
     cooldown_until: Option<Instant>,
     backoff_level: i64,
     failures: VecDeque<Instant>,
@@ -449,6 +454,7 @@ impl CircuitStore {
         h.breaker_open_until = None;
         h.failures.clear();
         h.verdict = None;
+        h.last_probe = None;
         h.last_success = Some(Instant::now());
     }
 
@@ -464,7 +470,23 @@ impl CircuitStore {
     pub fn clear_account_verdict(&self, provider: &str) {
         if let Some(mut h) = self.map.get_mut(provider) {
             h.verdict = None;
+            h.last_probe = None;
         }
+    }
+
+    /// Record a manual test outcome for display health. Success also
+    /// clears the standing verdict (see record_success callers).
+    pub fn record_probe(&self, provider: &str, ok: bool, detail: &str) {
+        let at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        self.entry(provider).last_probe =
+            Some((ok, detail.chars().take(300).collect(), at_ms));
+    }
+
+    pub fn last_probe(&self, provider: &str) -> Option<(bool, String, u128)> {
+        self.map.get(provider).and_then(|h| h.last_probe.clone())
     }
 
     /// In-flight request accounting (least-used strategy + concurrency cap).
