@@ -294,6 +294,8 @@
   "returned": 100,
   "offset": 0,
   "has_more": true,
+  "cursor": null,
+  "next_cursor": "fixture-next-cursor",
   "next_offset": 100,
   "scanned": 102,
   "ring_entries": 102,
@@ -315,7 +317,8 @@
       "count": 10
      }
     ],
-    "distinct": 2
+    "distinct": 2,
+    "matched": 2
    },
    "provider": {
     "values": [
@@ -328,7 +331,8 @@
       "count": 10
      }
     ],
-    "distinct": 2
+    "distinct": 2,
+    "matched": 2
    },
    "combo": {
     "values": [
@@ -337,7 +341,8 @@
       "count": 102
      }
     ],
-    "distinct": 1
+    "distinct": 1,
+    "matched": 1
    },
    "endpoint": {
     "values": [
@@ -346,7 +351,50 @@
       "count": 102
      }
     ],
-    "distinct": 1
+    "distinct": 1,
+    "matched": 1
+   },
+   "model": {
+    "values": [
+     {
+      "value": "CF/glm-4.7-flash",
+      "count": 92
+     },
+     {
+      "value": "GLM/glm-4.7-flash",
+      "count": 10
+     }
+    ],
+    "distinct": 2,
+    "matched": 2
+   },
+   "account": {
+    "values": [
+     {
+      "value": "acct-1",
+      "count": 92
+     },
+     {
+      "value": "acct-2",
+      "count": 10
+     }
+    ],
+    "distinct": 2,
+    "matched": 2
+   },
+   "api_key": {
+    "values": [
+     {
+      "value": "key-a",
+      "count": 92
+     },
+     {
+      "value": "key-b",
+      "count": 10
+     }
+    ],
+    "distinct": 2,
+    "matched": 2
    },
    "stream": {
     "values": [
@@ -359,7 +407,8 @@
       "count": 10
      }
     ],
-    "distinct": 2
+    "distinct": 2,
+    "matched": 2
    }
   }
  },
@@ -379,9 +428,11 @@
    "totalTokens": 120000,
    "avgLatencyMs": 700,
    "uniqueModels": 2,
+   "uniqueProviders": 2,
    "uniqueAccounts": 2,
+   "enabledApiKeys": 2,
    "uniqueApiKeys": 2,
-   "fallbackCount": 10,
+   "errorCount": 10,
    "firstRequest": "2026-11-02T10:00:00Z",
    "lastRequest": "2026-12-20T00:00:00Z"
   },

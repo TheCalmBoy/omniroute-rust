@@ -6,10 +6,12 @@
  * exposes (PAGES, CURRENT_PAGE, api, esc, toast, $, readLogs, uiStyle).
  *
  * Endpoints, and the fields each one really returns:
- *   GET /v1/logs?limit&offset&q&provider&combo&endpoint&account&requester
- *        &class&errors&stream&since_ms   { logs[], total, returned, offset,
- *        has_more, next_offset, facets{provider|combo|endpoint|status_class|
- *        stream:{values[{value,count}],distinct}}, scanned, ring_entries,
+ *   GET /v1/logs?limit&cursor&q&provider&combo&endpoint&account&api_key
+ *        &model_exact&class&errors&stream&since_ms&facet_q&facet_dim
+ *        { logs[], total, returned, cursor, next_cursor, has_more,
+ *        next_offset (offset fallback), facets{provider|combo|endpoint|
+ *        status_class|stream|model|account|api_key:
+ *        {values[{value,count}],distinct,matched}}, scanned, ring_entries,
  *        ring_capacity, scan_truncated }
  *   GET /v1/usage/analytics?range=1|7|all
  *                                      { summary{…no totalCost}, dailyTrend[],
@@ -115,6 +117,7 @@ html[data-theme="light"] .lg-pill.err { color:var(--ui-err); }
 .lg-filters { display: flex; flex-direction: column; gap: var(--sp-3); }
 .lg-filters .ui-search { min-width: 0; width: 100%; }
 .lg-facet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3) var(--sp-4); }
+.lg-facet-search { width: 100%; min-height: 28px !important; padding: 2px 8px !important; font-size: var(--fs-2) !important; margin-bottom: var(--sp-2); }
 .lg-facet h3 { margin: 0 0 var(--sp-2); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); font-weight: 650; }
 .lg-facet-list { display: flex; flex-direction: column; gap: 1px; max-height: 168px; overflow: auto; }
 .lg-check { display: flex; align-items: center; gap: 7px; padding: 3px 4px; border-radius: 4px; font-size: var(--fs-2); cursor: pointer; min-height: 24px; }
@@ -463,9 +466,18 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       const [filters, setFilters] = useState({ status: [], provider: [], combo: [], model: [],
         requester: [], account: [], endpoint: [], streamOnly: false });
       const [filtersOpen, setFiltersOpen] = useState(false);
-      const [facetQ, setFacetQ] = useState('');
+      /* Per-dimension facet search text; only one dimension searches at a
+         time (facet_dim scopes the server search to that dimension). */
+      const [facetInputs, setFacetInputs] = useState({ provider: '', combo: '',
+        model: '', account: '', requester: '', endpoint: '' });
+      const [facetSearch, setFacetSearch] = useState({ group: '', q: '' });
       const [sort, setSort] = useState({ key: 'ts', dir: 'desc' });
       const [page, setPage] = useState(0);
+      /* Cursor stack: cursors[i] is the cursor that fetches page i
+         (cursors[0] is null — the first page needs none). Next pushes the
+         response's next_cursor; Previous reuses the stack. A gateway
+         without cursor fields falls back to offset (see goPage/fetch). */
+      const [cursors, setCursors] = useState([null]);
       const [nonce, setNonce] = useState(0);
       const [sel, setSel] = useState(null);
       const [exportOpen, setExportOpen] = useState(false);
@@ -486,6 +498,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
          else it pauses (labelled) instead of fighting pagination/filters. */
       const liveEligible = page === 0 && !filtersActive;
       stateRef.current = { live, liveEligible };
+      /* UI group -> backend facet dimension / filter parameter names. */
+      const FACET_KEY = { status: 'status_class', provider: 'provider',
+        combo: 'combo', endpoint: 'endpoint', model: 'model',
+        account: 'account', requester: 'api_key' };
+      /* Every filter change returns to the first page and drops the
+         cursor stack — cursors are only valid for the matched set and
+         ordering they were minted under. */
+      const resetPage = () => { setPage(0); setCursors([null]); };
 
       /* One query builder for the page fetch and the export, so both
          describe the same matched set. Absent-value buckets ((unrouted) /
@@ -498,8 +518,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         if (filters.combo.length) p.set('combo', filters.combo.join(','));
         if (filters.endpoint.length) p.set('endpoint', filters.endpoint.join(','));
         if (filters.account.length) p.set('account', filters.account.join(','));
-        if (filters.requester.length) p.set('requester', filters.requester.join(','));
-        if (filters.model.length) p.set('model', filters.model[0]);
+        if (filters.requester.length) p.set('api_key', filters.requester.join(','));
+        if (filters.model.length) p.set('model_exact', filters.model.join(','));
         let classes = filters.status.map((v) => v.replace('xx', ''));
         if (seg === 'success') {
           classes = classes.length ? classes.filter((c) => c === '2' || c === '3') : ['2', '3'];
@@ -517,7 +537,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         setLoading(true);
         const p = filterParams();
         p.set('limit', String(LOG_PAGE));
-        p.set('offset', String(page * LOG_PAGE));
+        const cursor = cursors[page] || null;
+        if (cursor) p.set('cursor', cursor);
+        else if (page > 0) p.set('offset', String(page * LOG_PAGE)); // older gateway, no cursors
+        if (facetSearch.q) {
+          p.set('facet_q', facetSearch.q);
+          p.set('facet_dim', FACET_KEY[facetSearch.group]);
+          p.set('facet_limit', '50');
+        }
         (() => { const url = '/v1/logs?' + p.toString();
           /* Bypass the 10s client GET cache so Live/Refresh are real.
              (api()'s {cache:false} leaks into fetch() as an invalid
@@ -531,6 +558,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           if (typeof o.total === 'number' && o.facets) {
             setMeta({ server: true, total: o.total, returned: o.returned ?? logs.length,
               offset: o.offset ?? page * LOG_PAGE, hasMore: !!o.has_more,
+              cursorMode: 'next_cursor' in o || 'cursor' in o,
+              nextCursor: o.next_cursor ?? null,
               nextOffset: o.next_offset ?? null, facets: o.facets,
               scanned: o.scanned, ringEntries: o.ring_entries,
               ringCapacity: o.ring_capacity, scanTruncated: !!o.scan_truncated,
@@ -538,7 +567,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               durableAvailable: o.durable_available, source: o.source || null });
           } else {
             setMeta({ server: false, total: logs.length, returned: logs.length,
-              offset: 0, hasMore: false, nextOffset: null, facets: null,
+              offset: 0, hasMore: false, cursorMode: false, nextCursor: null,
+              nextOffset: null, facets: null,
               scanned: logs.length, ringEntries: null, ringCapacity: null,
               scanTruncated: false });
           }
@@ -548,20 +578,37 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           setError(null);
           setPending(false);
         }).catch((e) => {
-          if (seq === seqRef.current) {
-            failRef.current += 1;
-            setError((e && e.message) || 'request failed');
+          if (seq !== seqRef.current) return;
+          const msg = (e && e.message) || 'request failed';
+          if (cursor && /invalid cursor/i.test(msg)) {
+            resetPage();
+            if (typeof toast === 'function') {
+              toast('That page link expired — back to the first page', false);
+            }
+            return;
           }
+          failRef.current += 1;
+          setError(msg);
         }).finally(() => {
           if (seq === seqRef.current) setLoading(false);
         });
-      }, [q, seg, win, filters, page, nonce]);
+      }, [q, seg, win, filters, page, cursors, facetSearch, nonce]);
       const load = () => setNonce((n) => n + 1);
       /* Debounce search; every filter change returns to the first page. */
       useEffect(() => {
-        const t = setTimeout(() => { setPage(0); setQ(qInput); }, 350);
+        const t = setTimeout(() => { resetPage(); setQ(qInput); }, 350);
         return () => clearTimeout(t);
       }, [qInput]);
+      /* Debounce facet search: typing refetches with facet_q+facet_dim so
+         values past the top 50 are findable (search runs before the cap). */
+      useEffect(() => {
+        const entry = Object.entries(facetInputs).find(([, v]) => v.trim());
+        const group = entry ? entry[0] : '';
+        const qv = entry ? entry[1].trim() : '';
+        const t = setTimeout(() => setFacetSearch((prev) =>
+          prev.group === group && prev.q === qv ? prev : { group, q: qv }), 300);
+        return () => clearTimeout(t);
+      }, [facetInputs]);
       useEffect(() => {
         if (!live) return undefined;
         let tick = 0;
@@ -597,10 +644,23 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         const c = typeof va === 'string' ? va.localeCompare(vb) : va - vb;
         return sort.dir === 'asc' ? c : -c;
       });
-      const pages = Math.max(1, Math.ceil(total / LOG_PAGE));
+      const cursorMode = !!(meta && meta.cursorMode);
+      const totalPages = Math.max(1, Math.ceil(total / LOG_PAGE));
+      /* has_more is the truth for Next in cursor mode; total only sizes
+         the "Page x of y" label. Offset fallback keeps total paging. */
+      const pages = cursorMode
+        ? (meta.hasMore ? Math.max(totalPages, page + 2) : Math.max(1, page + 1))
+        : totalPages;
+      const goPage = (n) => {
+        if (n === page || n < 0) return;
+        if (!cursorMode || n < page) { setPage(Math.min(n, pages - 1)); return; }
+        if (n !== page + 1 || !meta.nextCursor) return; // cursors only step forward one page
+        setCursors((c) => { const next = c.slice(0, page + 1); next[page + 1] = meta.nextCursor; return next; });
+        setPage(page + 1);
+      };
       const effPage = Math.min(page, pages - 1);
       const paged = { page: effPage, pages,
-        setPage: (n) => setPage(Math.max(0, Math.min(pages - 1, n))),
+        setPage: goPage,
         from: total && shown.length ? effPage * LOG_PAGE + 1 : 0,
         to: Math.min(total, effPage * LOG_PAGE + shown.length), total };
       /* Total shrank under the current page: step back to the last real
@@ -635,9 +695,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       }
       const selected = sel ? rows.find((r) => keyOf(r) === sel) : null;
 
-      const FACET_KEY = { status: 'status_class', provider: 'provider',
-        combo: 'combo', endpoint: 'endpoint' };
-      const facetEntries = (group, ignoreQ) => {
+      const facetEntries = (group) => {
         let entries;
         if (server && meta.facets && meta.facets[FACET_KEY[group]]) {
           entries = (meta.facets[FACET_KEY[group]].values || [])
@@ -648,30 +706,39 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           for (const r of rows) {
             const k = group === 'status' ? Math.floor(N(r.status) / 100) + 'xx'
               : group === 'provider' ? providerOf(r)
-              : group === 'combo' ? comboOf(r) : endpointOf(r);
+              : group === 'combo' ? comboOf(r)
+              : group === 'model' ? modelOf(r)
+              : group === 'account' ? accountOf(r)
+              : group === 'requester' ? requesterOf(r) : endpointOf(r);
             map.set(k, (map.get(k) || 0) + 1);
           }
           entries = [...map.entries()].sort((a, b) => (b[1] - a[1]) || a[0].localeCompare(b[0]));
         }
         /* Selected values stay visible even when capped out of the top-50
-           facet list or absent from the current matched set. */
+           facet list or absent from the current matched set — except while
+           searching this dimension, where only matches belong in the list
+           (the server already applied facet_q before the cap). */
+        const searching = facetSearch.group === group && !!facetSearch.q;
         for (const v of filters[group]) {
+          if (searching && !v.toLowerCase().includes(facetSearch.q.toLowerCase())) continue;
           if (!entries.some(([k]) => k === v)) entries.unshift([v, 0]);
         }
-        return entries.filter(([k]) => ignoreQ || !facetQ ||
-          k.toLowerCase().includes(facetQ.trim().toLowerCase()));
+        return entries;
       };
-      const facetDistinct = (group) => (server && meta.facets && meta.facets[FACET_KEY[group]]
-        ? N(meta.facets[FACET_KEY[group]].distinct) : 0);
+      const facetMeta = (group) => (server && meta.facets ? meta.facets[FACET_KEY[group]] : null);
+      const facetDistinct = (group) => { const f = facetMeta(group); return f ? N(f.distinct) : 0; };
+      const facetMatched = (group) => { const f = facetMeta(group);
+        return f ? N(f.matched != null ? f.matched : f.distinct) : 0; };
       const streamCount = server && meta.facets && meta.facets.stream
         ? N(((meta.facets.stream.values || []).find((v) => v.value === 'true') || {}).count)
         : null;
-      const toggleFacet = (group, value, on) => { setPage(0); setFilters((f) => ({
+      const toggleFacet = (group, value, on) => { resetPage(); setFilters((f) => ({
         ...f,
         [group]: on ? [...f[group], value] : f[group].filter((v) => v !== value),
       })); };
       const clearAll = () => {
-        setQInput(''); setQ(''); setSeg('all'); setWin('all'); setPage(0);
+        setQInput(''); setQ(''); setSeg('all'); setWin('all'); resetPage();
+        setFacetInputs({ provider: '', combo: '', model: '', account: '', requester: '', endpoint: '' });
         setFilters({ status: [], provider: [], combo: [], model: [],
           requester: [], account: [], endpoint: [], streamOnly: false });
       };
@@ -683,7 +750,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         /* Initialise from the page every open — stale modal values from a
            previous open must not silently widen/narrow the export. */
         provider: filters.provider.join(','),
-        model: filters.model[0] || '',
+        model: filters.model.join(','),
         combo: filters.combo.join(','),
         cls: filters.status.length === 1 ? filters.status[0].replace('xx', '') : '',
         errors: seg === 'errors',
@@ -697,7 +764,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         p.set('format', 'json');
         p.set('days', exp.days || '7');
         if (exp.provider.trim()) p.set('provider', exp.provider.trim()); else p.delete('provider');
-        if (exp.model.trim()) p.set('model', exp.model.trim()); else p.delete('model');
+        if (exp.model.trim()) p.set('model_exact', exp.model.trim()); else p.delete('model_exact');
         if (exp.combo.trim()) p.set('combo', exp.combo.trim()); else p.delete('combo');
         if (exp.cls) p.set('class', exp.cls);
         if (exp.errors) p.set('errors', 'true'); else p.delete('errors');
@@ -762,13 +829,24 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         if (el) { el.focus(); el.scrollIntoView({ block: 'nearest' }); }
       };
 
-      const BUCKETS = ['(unrouted)', '(none)', '(unknown)'];
+      const BUCKETS = ['(unrouted)', '(none)', '(unknown)', '(no key)'];
       const facetGroup = (group, label) => {
         const entries = facetEntries(group);
         const distinct = facetDistinct(group);
+        const matched = facetMatched(group);
+        const searching = facetSearch.group === group && !!facetSearch.q;
+        const f = facetMeta(group);
+        const shownCount = f && Array.isArray(f.values) ? f.values.length : entries.length;
         return html`
         <div class="lg-facet">
           <h3>${label}</h3>
+          ${group !== 'status' ? html`<input type="search" class="ui-input lg-facet-search"
+            aria-label=${'Search ' + label.toLowerCase() + ' values'}
+            placeholder=${'Search ' + label.toLowerCase() + '…'}
+            value=${facetInputs[group] || ''} spellcheck="false"
+            onInput=${(e) => { const v = e.currentTarget.value;
+              setFacetInputs({ provider: '', combo: '', model: '', account: '',
+                requester: '', endpoint: '', [group]: v }); }} />` : null}
           <div class="lg-facet-list">
             ${entries.length
               ? entries.map(([k, n]) => {
@@ -782,9 +860,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                   <span class="lbl" title=${k}>${k}</span>
                   <span class="n">${fmtExact(n)}</span>
                 </label>`; })
-              : html`<span class="obs-note">no values match${distinct > 50
-                ? ' in the top 50 — narrower values are not searchable here yet' : ''}</span>`}
-            ${distinct > 50 ? html`<span class="lg-facet-note">top 50 of ${fmtExact(distinct)} values</span>` : null}
+              : html`<span class="obs-note">${searching
+                  ? 'no ' + label.toLowerCase() + ' values match “' + facetSearch.q + '”'
+                  : 'no values'}</span>`}
+            ${searching && matched > shownCount
+              ? html`<span class="lg-facet-note">showing ${fmtExact(shownCount)} of ${fmtExact(matched)} matching values — narrow the search</span>`
+              : !searching && distinct > shownCount && shownCount > 0
+                ? html`<span class="lg-facet-note">top ${fmtExact(shownCount)} of ${fmtExact(distinct)} values — search to find the rest</span>`
+                : null}
           </div>
         </div>`;
       };
@@ -794,8 +877,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
          full searchable lists + endpoint). Top values by count; selected
          values always stay visible. */
       const quickGroup = (group, label, cap) => {
-        const all = facetEntries(group, true)
-          .filter(([k]) => !BUCKETS.includes(k));
+        /* While this dimension is being searched in the popover its facet
+           list is the search results, not the top values — quick chips
+           then show only the selected values rather than lying. */
+        const searching = facetSearch.group === group && !!facetSearch.q;
+        const all = facetEntries(group)
+          .filter(([k]) => !BUCKETS.includes(k) && (!searching || filters[group].includes(k)));
         const shownQ = all.slice(0, cap);
         for (const v of filters[group]) {
           if (!shownQ.some(([k]) => k === v)) {
@@ -943,18 +1030,18 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           <div class="obs-tick"><span>0</span><span>p50 ${Math.round(stats.p50)} ms</span>
             <span>p95 ${Math.round(stats.p95)} ms</span><span>${Math.round(max)} ms</span></div>
           <div class="lg-drawer-actions">
-            ${r.provider ? html`<${Button} variant="ghost" icon="filter_alt"
-              onClick=${() => { setPage(0); setFilters((f) => ({ ...f, provider: [r.provider] })); setSel(null); }}>
-              Filter to provider</${Button}>` : null}
             <${Button} variant="ghost" icon="filter_alt"
-              onClick=${() => { setPage(0); setFilters((f) => ({ ...f, model: [modelOf(r)] })); setSel(null); }}>
+              onClick=${() => { resetPage(); setFilters((f) => ({ ...f, provider: [providerOf(r)] })); setSel(null); }}>
+              Filter to provider</${Button}>
+            <${Button} variant="ghost" icon="filter_alt"
+              onClick=${() => { resetPage(); setFilters((f) => ({ ...f, model: [modelOf(r)] })); setSel(null); }}>
               Filter to model</${Button}>
-            ${r.requester ? html`<${Button} variant="ghost" icon="key"
-              onClick=${() => { setPage(0); setFilters((f) => ({ ...f, requester: [requesterOf(r)] })); setSel(null); }}>
-              Filter to API key</${Button}>` : null}
-            ${r.account ? html`<${Button} variant="ghost" icon="account_circle"
-              onClick=${() => { setPage(0); setFilters((f) => ({ ...f, account: [accountOf(r)] })); setSel(null); }}>
-              Filter to account</${Button}>` : null}
+            <${Button} variant="ghost" icon="key"
+              onClick=${() => { resetPage(); setFilters((f) => ({ ...f, requester: [requesterOf(r)] })); setSel(null); }}>
+              Filter to API key</${Button}>
+            <${Button} variant="ghost" icon="account_circle"
+              onClick=${() => { resetPage(); setFilters((f) => ({ ...f, account: [accountOf(r)] })); setSel(null); }}>
+              Filter to account</${Button}>
           </div>`;
       })() : null;
 
@@ -974,12 +1061,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             <${Toolbar} label="Log filters" wrap>
               <${Search} id="lg-q" label="Search requests" value=${qInput} onInput=${setQInput}
                 placeholder="Model, provider, API key, account, endpoint…  ( / )" />
-              <${Segmented} label="Status" value=${seg} onChange=${(v) => { setPage(0); setSeg(v); }} options=${[
+              <${Segmented} label="Status" value=${seg} onChange=${(v) => { resetPage(); setSeg(v); }} options=${[
                 { value: 'all', label: 'All' },
                 { value: 'errors', label: 'Errors' },
                 { value: 'success', label: 'Success' },
               ]} />
-              <${Segmented} label="Time window" value=${win} onChange=${(v) => { setPage(0); setWin(v); }} options=${[
+              <${Segmented} label="Time window" value=${win} onChange=${(v) => { resetPage(); setWin(v); }} options=${[
                 { value: '15m', label: '15m' }, { value: '1h', label: '1h' },
                 { value: '24h', label: '24h' }, { value: 'all', label: 'All' },
               ]} />
@@ -992,17 +1079,18 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                 <${Popover} open=${filtersOpen} onClose=${() => setFiltersOpen(false)}
                   label="Log filters">
                   <div class="lg-filters">
-                    <${Search} label="Search filter values" value=${facetQ}
-                      onInput=${setFacetQ} placeholder="Search filter values…" />
                     <div class="lg-facet-grid">
                       ${facetGroup('status', 'Status')}
                       ${facetGroup('provider', 'Provider')}
+                      ${facetGroup('model', 'Model')}
+                      ${facetGroup('account', 'Account')}
+                      ${facetGroup('requester', 'API key')}
                       ${facetGroup('combo', 'Combo')}
                       ${facetGroup('endpoint', 'Endpoint')}
                     </div>
                     <label class="lg-check">
                       <input type="checkbox" checked=${filters.streamOnly}
-                        onChange=${(e) => { setPage(0); setFilters((f) => ({ ...f, streamOnly: e.currentTarget.checked })); }} />
+                        onChange=${(e) => { resetPage(); setFilters((f) => ({ ...f, streamOnly: e.currentTarget.checked })); }} />
                       <span class="lbl">Stream only</span>
                       ${streamCount != null ? html`<span class="n">${fmtExact(streamCount)}</span>` : null}
                     </label>
@@ -1028,7 +1116,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               <span class="lg-qgroup" role="group" aria-label="Stream quick filter">
                 <button type="button" class="lg-qchip"
                   aria-pressed=${String(filters.streamOnly)}
-                  onClick=${() => { setPage(0); setFilters((f) => ({ ...f, streamOnly: !f.streamOnly })); }}>
+                  onClick=${() => { resetPage(); setFilters((f) => ({ ...f, streamOnly: !f.streamOnly })); }}>
                   <span class="lbl">Stream only</span>
                   ${streamCount != null ? html`<span class="n">${fmtExact(streamCount)}</span>` : null}
                 </button>
@@ -1038,10 +1126,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               <div class="lg-chips" aria-label="Active filters">
                 ${chips.map(([group, value]) => html`
                   <span class="lg-chip" key=${group + ':' + value}>
-                    ${group}: ${value}
-                    <button type="button" aria-label=${`Remove ${group} filter ${value}`}
+                    ${group === 'requester' ? 'api key' : group}: ${value}
+                    <button type="button" aria-label=${`Remove ${group === 'requester' ? 'api key' : group} filter ${value}`}
                       onClick=${() => group === 'streamOnly'
-                        ? setFilters((f) => ({ ...f, streamOnly: false }))
+                        ? (resetPage(), setFilters((f) => ({ ...f, streamOnly: false })))
                         : toggleFacet(group, value, false)}>
                       <${Icon} name="close" />
                     </button>
@@ -1067,8 +1155,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                   ? html`<div class="lg-state"><${Empty} icon="last_page"
                       text="This page is past the end of the matching requests."
                       action=${html`<${Button} variant="ghost"
-                        onClick=${() => setPage(Math.max(0, pages - 1))}>
-                        Go to last page</${Button}>`} /></div>`
+                        onClick=${() => cursorMode ? resetPage() : setPage(Math.max(0, pages - 1))}>
+                        ${cursorMode ? 'Back to first page' : 'Go to last page'}</${Button}>`} /></div>`
                   : !shown.length && filtersActive
                   ? html`<div class="lg-state"><${Empty} icon="filter_alt_off"
                       text="No request matches these filters."
@@ -1185,7 +1273,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                   <input class="ui-input" aria-label="Export provider filter" value=${exp.provider}
                     placeholder="any provider" spellcheck="false"
                     onInput=${(e) => setExp((x) => ({ ...x, provider:e.currentTarget.value }))} /></label>
-                <label class="ui-small">Model contains
+                <label class="ui-small">Model (exact, comma-separated)
                   <input class="ui-input" aria-label="Export model filter" value=${exp.model}
                     placeholder="any model" spellcheck="false"
                     onInput=${(e) => setExp((x) => ({ ...x, model:e.currentTarget.value }))} /></label>
@@ -1262,7 +1350,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     data: null, provs: null, stats: null,
     days: [], loading: true, error: null, seq: 0,
     range: 'all', fmt: 'compact', on: { requests: true, totalTokens: true },
-    sort: { provider: ['requests', -1], model: ['requests', -1], key: ['requests', -1], error: ['count', -1], tier: ['requests', -1] },
+    sort: { provider: ['requests', -1], model: ['requests', -1], key: ['requests', -1], error: ['count', -1] },
     tab: 'overview',
     wired: false, resizeT: null,
   };
@@ -1594,13 +1682,16 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
   function modelTable() {
     const src = (U.data && U.data.byModel) || [];
+    /* Rows are provider+model pairs: the same model name on two providers
+       is two rows. Pre-sort by pair so equal keys (same model, or tied
+       requests) keep a stable provider order under the chosen sort. */
     const rows = sortRows(src.map((m) => ({
-      model: m.model, provider: m.provider, requests: N(m.requests),
+      model: m.model, provider: m.provider || '(unrouted)', requests: N(m.requests),
       promptTokens: N(m.promptTokens), completionTokens: N(m.completionTokens),
       totalTokens: N(m.totalTokens) || N(m.promptTokens) + N(m.completionTokens),
       avgLatencyMs: N(m.avgLatencyMs),
       lastUsedMs: N(m.lastUsedMs) || msOf(m.lastUsed),
-    })), 'model');
+    })).sort((a, b) => (a.provider + ' ' + a.model).localeCompare(b.provider + ' ' + b.model)), 'model');
     if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">model_training</span><div>No model usage in this window.</div></div>`;
     const total = Math.max(1, rows.reduce((s, r) => s + N(r.totalTokens), 0));
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by model</caption>
@@ -1612,7 +1703,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           <td class="num" title="${fmtTitle(r.promptTokens)}">${fmtN(r.promptTokens)}</td>
           <td class="num" title="${fmtTitle(r.completionTokens)}">${fmtN(r.completionTokens)}</td>
           <td class="num" title="${fmtTitle(r.totalTokens)}">${fmtN(r.totalTokens)}</td>
-          <td class="num">${uiH() ? uiH().shareBar({ label: r.model + ' token share', pct: share, inline: true }) : ''}<span class="ui-small ui-muted">${share.toFixed(1)}%</span></td>
+          <td class="num">${uiH() ? uiH().shareBar({ label: r.provider + ' · ' + r.model + ' token share', pct: share, inline: true }) : ''}<span class="ui-small ui-muted">${share.toFixed(1)}%</span></td>
           <td class="num">${r.avgLatencyMs ? nMs(r.avgLatencyMs) : '—'}</td>
           <td class="num">${lastUsedCell(r.lastUsedMs)}</td></tr>`;
       }).join('')}</tbody></table>`;
@@ -1642,8 +1733,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const totalReqs = N(U.data && U.data.summary && U.data.summary.totalRequests);
     const labelOf = (t) => {
       const m = /^http_(\d{3})$/.exec(String(t || ''));
-      if (m) return 'HTTP ' + m[1] + (STATUS_TEXT[N(m[1])] ? ' · ' + STATUS_TEXT[N(m[1])] : '');
-      return t === 'unclassified' ? 'Unclassified (non-4xx)' : String(t || 'unknown');
+      if (m) {
+        const code = N(m[1]);
+        const plain = STATUS_TEXT[code] || (code >= 500 ? 'server error' : 'client error');
+        return 'HTTP ' + m[1] + ' · ' + plain;
+      }
+      return t === 'unclassified' ? 'Other errors' : String(t || 'unknown');
     };
     if (!raw.length) {
       return cardHtml('Errors by type', windowLabel(),
@@ -1657,7 +1752,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const html = `<table class="ui-tbl"><caption class="ua-sr">Errors by type</caption>
       <thead><tr>${sortTh('error', 'errorType', 'Error type')}${sortTh('error', 'count', 'Count', 1)}${sortTh('error', 'share', 'Share of errors', 1)}<th class="num">Of requests</th></tr></thead>
       <tbody>${rows.map((r) => `<tr>
-        <td><b>${esc(labelOf(r.errorType))}</b> <span class="ui-muted ui-small ui-mono">${esc(r.errorType)}</span></td>
+        <td><b>${esc(labelOf(r.errorType))}</b></td>
         <td class="num" title="${fmtTitle(r.count)}"><span class="ua-err-num">${fmtN(r.count)}</span></td>
         <td class="num">${uiH() ? uiH().shareBar({ label: labelOf(r.errorType) + ' share of errors', pct: r.share, inline: true }) : ''}<span class="ui-small ui-muted">${r.share.toFixed(1)}%</span></td>
         <td class="num">${r.ofReqs == null ? '—' : r.ofReqs.toFixed(2) + '%'}</td>
@@ -1844,8 +1939,12 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const completion = N(s.completionTokens) || sumDay('completionTokens');
     const toks = N(s.totalTokens) || sumDay('totalTokens');
     const breakdownErrs = (A.errorBreakdown || []).reduce((a, e) => a + N(e.count), 0);
-    const errs = s.successfulRequests != null
-      ? Math.max(0, reqs - N(s.successfulRequests)) : breakdownErrs;
+    const errs = s.errorCount != null ? N(s.errorCount)
+      : s.successfulRequests != null
+        ? Math.max(0, reqs - N(s.successfulRequests)) : breakdownErrs;
+    const providersN = s.uniqueProviders != null ? s.uniqueProviders : s.uniqueAccounts;
+    const enabledKeysN = s.enabledApiKeys != null ? s.enabledApiKeys
+      : s.uniqueApiKeys != null ? s.uniqueApiKeys : (A.byApiKey || []).length;
     const errRate = reqs ? (errs / reqs) * 100 : 0;
     const peak = U.days.reduce((mx, d) => (N(d.requests) > N(mx.requests) ? d : mx), { requests: 0, date: '—' });
     const winLabel = windowLabel();
@@ -1862,7 +1961,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     }
 
     if (sub) {
-      sub.textContent = `${fmtN(reqs)} requests · ${fmtN(toks)} tokens · ${nInt(s.uniqueModels)} models · ${nInt(s.uniqueProviders != null ? s.uniqueProviders : s.uniqueAccounts)} providers · ${winLabel}`;
+      sub.textContent = `${fmtN(reqs)} requests · ${fmtN(toks)} tokens · ${nInt(s.uniqueModels)} model/provider pairs · ${nInt(providersN)} providers · ${winLabel}`;
     }
 
     const spark = (k) => U.days.map((d) => N(d[k]));
@@ -1871,16 +1970,13 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const modelSrc = A.byModel || [];
     const topModel = modelSrc.slice().sort((a, b) => N(b.requests) - N(a.requests))[0];
     const topProv = provRows.slice().sort((a, b) => N(b.requests) - N(a.requests))[0];
-    const failed = s.errorCount != null ? N(s.errorCount)
-      : s.fallbackCount != null ? N(s.fallbackCount) : breakdownErrs;
-    const failedRate = reqs ? (failed / reqs) * 100 : 0;
     const busiest = U.days.slice().sort((a, b) => N(b.totalTokens) - N(a.totalTokens))[0];
 
     const statsBody = `<div class="ua-pad"><div class="ui-stat-grid">
       ${statSection('Used in period', [
-        { icon: 'dns', label: 'Providers', value: nInt(s.uniqueProviders != null ? s.uniqueProviders : s.uniqueAccounts) },
-        { icon: 'model_training', label: 'Models', value: nInt(s.uniqueModels) },
-        { icon: 'key', label: 'API keys (enabled)', value: nInt(s.uniqueApiKeys != null ? s.uniqueApiKeys : (A.byApiKey || []).length) },
+        { icon: 'dns', label: 'Providers', value: nInt(providersN) },
+        { icon: 'model_training', label: 'Models (per provider)', value: nInt(s.uniqueModels), title: 'distinct provider + model pairs' },
+        { icon: 'key', label: 'API keys (enabled)', value: nInt(enabledKeysN) },
         { icon: 'schedule', label: 'First request in window', value: stampLabel(s.firstRequest), title: s.firstRequest ? String(s.firstRequest) : 'no requests in this window' },
         { icon: 'schedule', label: 'Last request in window', value: stampLabel(s.lastRequest), title: s.lastRequest ? String(s.lastRequest) : 'no requests in this window' },
       ])}
@@ -1888,13 +1984,13 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         { icon: 'check_circle', label: 'Success rate', value: s.successRatePct != null && N(s.totalRequests) ? N(s.successRatePct).toFixed(1) + '%' : '—', title: s.successfulRequests != null ? fmtTitle(s.successfulRequests) + ' of ' + fmtTitle(s.totalRequests) + ' requests succeeded' : '' },
         { icon: 'token', label: 'Avg tokens / request', value: reqs ? fmtN(Math.round(toks / reqs)) : '—' },
         { icon: 'compare_arrows', label: 'Input / output', value: io ? io.toFixed(1) + '×' : '—' },
-        { icon: 'error', label: 'Failed', value: fmtN(failed), title: fmtTitle(failed) + ' error responses in this window' },
+        { icon: 'error', label: 'Errors', value: fmtN(errs), title: fmtTitle(errs) + ' error responses in this window' },
       ])}
       ${statSection('Highlights', [
-        { icon: 'star', label: 'Top model', value: topModel ? topModel.model : '—', title: topModel ? fmtTitle(topModel.requests) + ' requests' : '' },
+        { icon: 'star', label: 'Top model', value: topModel ? (topModel.provider ? topModel.provider + ' · ' : '') + topModel.model : '—', title: topModel ? fmtTitle(topModel.requests) + ' requests' : '' },
         { icon: 'dns', label: 'Top provider', value: topProv ? topProv.provider : '—', title: topProv ? fmtTitle(topProv.requests) + ' requests' : '' },
         { icon: 'calendar_month', label: 'Busiest day', value: busiest ? busiest.date : '—', title: busiest ? fmtTitle(busiest.totalTokens) + ' tokens' : '' },
-        { icon: 'error', label: 'Failed rate', value: failedRate.toFixed(1) + '%', title: fmtTitle(failed) + ' error responses in this window' },
+        { icon: 'error', label: 'Error rate', value: errRate.toFixed(1) + '%', title: fmtTitle(errs) + ' error responses' },
       ])}
     </div></div>`;
 
