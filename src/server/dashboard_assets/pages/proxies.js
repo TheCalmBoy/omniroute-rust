@@ -578,7 +578,7 @@
         <span style="text-align:right">Actions</span></div>
       ${shown.map(rowHtml).join('')}
       <div class="ui-card-foot"><span>${shown.length < rows.length
-        ? 'Showing ' + shown.length + ' of ' + rows.length + ' matching proxies · scroll loads the rest'
+        ? 'Showing ' + shown.length + ' of ' + rows.length + ' matching proxies · Show more loads the rest'
         : rows.length === state.proxies.length
         ? state.proxies.length + ' ' + (state.proxies.length === 1 ? 'proxy' : 'proxies')
         : rows.length + ' of ' + state.proxies.length + ' proxies'} · disabled proxies are greyed and skipped when distributing</span>
@@ -1405,7 +1405,7 @@
   }
   function testAllLabel() {
     const shown = visibleProxies().filter((p) => p.enabled).length;
-    return 'Test all';
+    return 'Test matching (' + shown + ')';
   }
 
   // ── batch actions ─────────────────────────────────────────────────────────
@@ -1414,21 +1414,31 @@
     return rows.filter((p) => usedBy(p.id).length || pinsBy(p.id).length
       || (state.upstream && state.upstream.proxy_id === p.id && state.upstream.enabled)).length;
   }
+  // Bounded concurrency: sequential PATCHes crawl at pool scale,
+  // unbounded would burst the gateway. Six in flight is plenty.
+  async function patchEnabledBatch(rows, enabled) {
+    const done = []; let failed = 0; let next = 0;
+    async function worker() {
+      while (next < rows.length) {
+        const p = rows[next]; next += 1;
+        try { await patchProxy(p.id, { enabled }); done.push(p); } catch (e) { failed += 1; }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(6, rows.length) }, worker));
+    return { done, failed };
+  }
   async function setEnabledBatch(rows, enabled, verb) {
     const targets = rows.filter((p) => !!p.enabled !== enabled);
     if (!targets.length) { say('Nothing to ' + verb + ' — already ' + (enabled ? 'enabled' : 'disabled')); return; }
     state.batchBusy = true; paint();
-    const done = []; let failed = 0;
-    for (const p of targets) {
-      try { await patchProxy(p.id, { enabled }); done.push(p); } catch (e) { failed += 1; }
-    }
+    const { done, failed } = await patchEnabledBatch(targets, enabled);
     state.batchBusy = false;
     await refresh(true);
     const msg = done.length + ' prox' + (done.length === 1 ? 'y' : 'ies') + ' ' + (enabled ? 'enabled' : 'disabled')
       + (failed ? ' · ' + failed + ' failed' : '');
     if (done.length) {
       sayUndo(msg, async () => {
-        for (const p of done) { try { await patchProxy(p.id, { enabled: !enabled }); } catch (e) { /* reported on refresh */ } }
+        await patchEnabledBatch(done, !enabled);
         say('Undone — ' + done.length + ' prox' + (done.length === 1 ? 'y' : 'ies') + ' ' + (enabled ? 'disabled again' : 're-enabled'));
         await refresh(true);
       });

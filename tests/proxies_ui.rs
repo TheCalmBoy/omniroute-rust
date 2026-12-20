@@ -72,7 +72,7 @@ fn proxy_list_batch_and_disable_failed() {
         "Disable failed (",
         "failedProxies",
         "sayUndo",
-        "px-row disabled",
+        ".px-row.disabled",
         "filter: grayscale(.7)",
         "summaryHtml",
         "chain-toggle",
