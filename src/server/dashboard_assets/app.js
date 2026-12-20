@@ -220,7 +220,10 @@ window.__backendUi = (() => {
     const saved = await api('/v1/settings', { method: 'PATCH',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ ui: partial }) });
-    if (saved && saved.ui) cache = saved.ui;
+    // Only adopt the response as the cache once load/migrate has
+    // run; an early patch (locale write-through at boot) must not
+    // mark the cache loaded and skip local migration.
+    if (cache && saved && saved.ui) cache = saved.ui;
     else if (cache) cache = { ...cache, ...partial };
     return cache;
   };
