@@ -916,11 +916,9 @@ impl ProviderConnectionStore {
     /// here too so no caller can overwrite a secret with its own mask.
     pub fn set_extras(&self, id: &str, extras: ConnectionExtras) -> Result<(), String> {
         reject_masked_header_values(&extras.headers)?;
-        let mut snapshot = self
-            .extras
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // Same write-lock discipline as `upsert` (see there).
+        let mut stored = self.extras.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = stored.clone();
         let extras = extras.normalized();
         if extras.is_empty() {
             snapshot.remove(id);
@@ -928,7 +926,7 @@ impl ProviderConnectionStore {
             snapshot.insert(id.to_string(), extras);
         }
         self.persist_extras(&snapshot)?;
-        *self.extras.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        *stored = snapshot;
         Ok(())
     }
 
@@ -1085,44 +1083,41 @@ impl ProviderConnectionStore {
     }
 
     pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
-        let mut snapshot = self
-            .connections
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // Hold the write lock across snapshot + persist + swap: creates
+        // spawn an immediate model sync that upserts too, and two
+        // snapshot-swap writers interleaving silently drop each other's
+        // rows (a just-added account vanished from the store).
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = connections.clone();
         if let Some(pos) = snapshot.iter().position(|x| x.id == conn.id) {
             snapshot[pos] = conn;
         } else {
             snapshot.push(conn);
         }
         self.persist(&snapshot)?;
-        *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        *connections = snapshot;
         Ok(())
     }
 
     /// Remove the connection and everything keyed to it, so a re-created id
     /// does not inherit a dead account's headers.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        let mut snapshot = self
-            .connections
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // Same write-lock discipline as `upsert` (see there).
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = connections.clone();
         let before = snapshot.len();
         snapshot.retain(|x| x.id != id);
         if snapshot.len() == before {
             return Ok(false);
         }
         self.persist(&snapshot)?;
-        *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-        let mut extras = self
-            .extras
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        if extras.remove(id).is_some() {
-            self.persist_extras(&extras)?;
-            *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+        *connections = snapshot;
+        drop(connections);
+        let mut extras = self.extras.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = extras.clone();
+        if snapshot.remove(id).is_some() {
+            self.persist_extras(&snapshot)?;
+            *extras = snapshot;
         }
         Ok(true)
     }
@@ -1240,13 +1235,17 @@ pub async fn test_connection(
     else {
         return ConnectionTestVerdict::unreachable(0, "no upstream base URL configured");
     };
-    // The guard runs on every probe too, not just on write: a row hand-edited
-    // into the store file must not turn this endpoint into an internal scanner.
-    if let Err(e) = validate_base_url(&base, SsrfPolicy::PublicOnly) {
+    // Shape rules run on every probe too, not just on write, but internal
+    // hosts stay allowed: this is a stored, management-authenticated
+    // connection the operator configured, and save/sync/chat already dial
+    // the same base (a local vLLM/Ollama account). A public-only probe
+    // reported those accounts unreachable while they served traffic, and
+    // its error named an `allow_internal` switch that does not exist.
+    if let Err(e) = validate_base_url(&base, SsrfPolicy::AllowInternal) {
         return ConnectionTestVerdict::unreachable(0, format!("base URL rejected: {e}"));
     }
 
-    let mut verdict = match probe_models_listing(state, conn, &base, &extras, timeout).await {
+    let mut verdict = match probe_models_listing(state, conn, &base, timeout).await {
         Ok((latency, ids)) => {
             let count = ids.len() as u64;
             ConnectionTestVerdict::ok(latency, count, ids)
@@ -1290,17 +1289,16 @@ async fn probe_models_listing(
     state: &Arc<crate::server::AppState>,
     conn: &ProviderConnection,
     base: &str,
-    extras: &ConnectionExtras,
     timeout_ms: u64,
 ) -> Result<(u64, Vec<String>), (u64, String)> {
     let Some(entry) = state.registry.get(&conn.provider) else {
         return Err((0, format!("provider '{}' not registered", conn.provider)));
     };
     let url = crate::server::admin::models_url_for(base);
-    // Mirror the chat path's header derivation so auth behaves identically, then
-    // layer this account's custom headers on top (they win: a custom gateway
-    // may need its own auth scheme).
-    let mut hdrs = match crate::upstream::executor::build_upstream_request(
+    // Mirror the chat path's header derivation so auth behaves identically.
+    // `exit_for_egress` layers this account's custom headers on top (they
+    // win: a custom gateway may need its own auth scheme).
+    let hdrs = match crate::upstream::executor::build_upstream_request(
         &state.config,
         &state.registry,
         &entry,
@@ -1313,15 +1311,26 @@ async fn probe_models_listing(
         Ok((_, h)) => h,
         Err(e) => return Err((0, e.message)),
     };
-    for (name, value) in effective_headers(extras) {
-        hdrs.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
-        hdrs.push((name, value));
-    }
+    // Same egress as real traffic for this account: a proxied account's
+    // probe must leave through its exit, not dial direct from this host
+    // (false unreachable for IP-allowlisted upstreams, and the key leaves
+    // from the wrong address). Fail-closed like dispatch.
+    let (exit, hdrs) = match state.exit_for_egress(
+        &conn.provider,
+        &conn.id,
+        conn.proxy_url.as_deref(),
+        &url,
+        None,
+        hdrs,
+    ) {
+        Ok(resolved) => resolved,
+        Err(e) => return Err((0, e.message)),
+    };
 
     let started = std::time::Instant::now();
     let result = state
         .upstream
-        .execute(&url, reqwest::Method::GET, hdrs, None, timeout_ms)
+        .execute_via(exit, &url, reqwest::Method::GET, hdrs, None, timeout_ms)
         .await;
     let latency = started.elapsed().as_millis() as u64;
     match result {
