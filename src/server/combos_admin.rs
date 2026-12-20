@@ -525,6 +525,16 @@ impl ManagedCombo {
             target.allowed_connection_ids = seen;
         }
         self.targets.retain(|t| !t.target.is_empty());
+        // Tags are display chips: trim, drop blanks, dedupe in order so
+        // the editor's comma-split and a raw API write store the same list.
+        let mut tags: Vec<String> = Vec::new();
+        for tag in self.tags.drain(..) {
+            let tag = tag.trim().to_string();
+            if !tag.is_empty() && !tags.contains(&tag) {
+                tags.push(tag);
+            }
+        }
+        self.tags = tags;
         if !self.targets.is_empty() {
             self.providers = self.member_specs();
         }
@@ -661,6 +671,19 @@ impl ComboStore {
             })?
             .expect("upsert always applies");
         Ok(saved)
+    }
+
+    /// An update that omits `tags` entirely keeps the stored tags; only an
+    /// explicit list (including `[]`, the editor's cleared field) replaces
+    /// them. Without this, any client that round-trips a combo shape
+    /// without the field silently wipes the operator's tags on save.
+    pub fn preserve_omitted_tags(&self, combo: &mut ManagedCombo, tags_present: bool) {
+        if tags_present || combo.id.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.get(&combo.id) {
+            combo.tags = existing.tags;
+        }
     }
 
     pub fn remove(&self, id: &str) -> Result<bool, String> {
@@ -1132,6 +1155,52 @@ mod validation_tests {
             .expect_err("persist failure must not report success");
         assert!(err.contains("persist"), "{err}");
         assert!(quotas.list().is_empty(), "rolled back");
+    }
+
+    #[test]
+    fn tags_survive_editor_round_trip_export_and_an_omitting_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ComboStore::new(dir.path());
+        let mut tagged = combo("coding", vec![step("alpha/m")]);
+        tagged.tags = vec![" team ".into(), "coding".into(), "team".into(), "".into()];
+        let saved = store.try_upsert(tagged).unwrap();
+        assert_eq!(saved.tags, vec!["team", "coding"], "normalized on store");
+
+        // Editor round-trip: the managed JSON the editor hydrates from
+        // carries the tags, and the payload it posts back (comma-split
+        // tagsText) parses to the same list.
+        let emitted = serde_json::to_value(&saved).unwrap();
+        assert_eq!(emitted["tags"], serde_json::json!(["team", "coding"]));
+        let editor_payload = serde_json::json!({
+            "id": saved.id, "name": "coding", "strategy": "priority",
+            "enabled": true,
+            "tags": emitted["tags"].as_array().unwrap().iter()
+                .map(|t| t.as_str().unwrap()).collect::<Vec<_>>().join(", ")
+                .split(',').map(|s| s.trim()).filter(|s| !s.is_empty())
+                .collect::<Vec<_>>(),
+            "targets": [{"target": "alpha/m", "enabled": true}],
+        });
+        let reparsed: ManagedCombo = serde_json::from_value(editor_payload).unwrap();
+        assert_eq!(reparsed.tags, vec!["team", "coding"]);
+
+        // Export shape (the stored list, as combos.json / a backup carries
+        // it) keeps the tags across a reload.
+        let reloaded = ComboStore::new(dir.path());
+        assert_eq!(reloaded.list()[0].tags, vec!["team", "coding"]);
+
+        // A save that omits `tags` must not wipe them; an explicit empty
+        // list (the editor's cleared field) still clears.
+        let mut omitting: ManagedCombo = serde_json::from_value(serde_json::json!({
+            "id": saved.id, "name": "coding",
+            "targets": [{"target": "alpha/m", "enabled": true}],
+        }))
+        .unwrap();
+        reloaded.preserve_omitted_tags(&mut omitting, false);
+        assert_eq!(omitting.tags, vec!["team", "coding"], "omitted tags preserved");
+        let mut clearing = omitting.clone();
+        clearing.tags = Vec::new();
+        reloaded.preserve_omitted_tags(&mut clearing, true);
+        assert!(clearing.tags.is_empty(), "explicit [] clears");
     }
 
     /// The legacy `providers` mirror follows the step order, so config readers
