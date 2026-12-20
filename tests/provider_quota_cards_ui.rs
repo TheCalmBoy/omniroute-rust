@@ -158,6 +158,11 @@ fn failed_test_turns_account_status_red_or_yellow() {
         "label:'Test failed'",
         "label:'Egress blocked'",
         "const effStatus = (c)",
+        // One verdict per account: newest of batch test vs backend
+        // probe wins; never "test ok" and "Test failed" together.
+        "const testVerdict = (c)",
+        "c.last_probe_at_ms",
+        "!hasVerdict(c) && st.k !== 'ok'",
     ] {
         assert!(PROVIDERS_JS.contains(needle), "missing {needle}");
     }
