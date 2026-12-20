@@ -2838,6 +2838,7 @@
         // unchanged stored fields ride along, a field cleared back to
         // blank/inferred is removed from the row, and clearing the last
         // field deletes the row instead of posting an empty override.
+        const [scope, setScope] = useState('provider'); // 'provider' | 'all'
         const [stored, setStored] = useState(undefined); // undefined=loading
         const [storedErr, setStoredErr] = useState('');
         useEffect(() => { let alive = true;
@@ -2845,7 +2846,7 @@
             const rows = arr(d && d.overrides);
             const exact = rows.find((r) => r.provider === dr.provider && r.model === dr.model);
             const wild = rows.find((r) => (r.provider === '*' || !r.provider) && r.model === dr.model);
-            setStored({ exact: exact || null, base: exact || wild || null });
+            setStored({ exact: exact || null, wild: wild || null });
           }).catch((e) => { if (alive) { setStored(null);
             setStoredErr((e && e.message) || 'Could not read the stored override'); } });
           return () => { alive = false; }; }, []);
@@ -2859,6 +2860,10 @@
           map.forEach(([camel, snake]) => { const v = pick(camel, snake);
             if (v != null) out[camel] = v; });
           return out; };
+        const targetProvider = scope === 'all' ? '*' : dr.provider;
+        const storedTarget = stored ? (scope === 'all' ? stored.wild : stored.exact) : null;
+        const storedBase = stored
+          ? (scope === 'all' ? stored.wild : (stored.exact || stored.wild)) : null;
         const save = async () => {
           if (!stored) return;
           for (const [label, v] of [['Context window', f.contextWindow],
@@ -2867,8 +2872,8 @@
                 || !Number.isInteger(Number(v)))) {
               say(label + ' must be a positive whole number of tokens, or blank for inferred. Nothing was saved.', false);
               return; } }
-          const body = { provider: dr.provider, model: dr.model,
-            ...storedFields(stored.base) };
+          const body = { provider: targetProvider, model: dr.model,
+            ...storedFields(storedBase) };
           const setOrClear = (key, changed, value) => { if (!changed) return;
             if (value == null || value === '' || (Array.isArray(value) && !value.length))
               delete body[key]; else body[key] = value; };
@@ -2892,17 +2897,18 @@
           setBusy2(true);
           try {
             if (!fields.length) {
-              if (stored.exact) {
+              if (storedTarget) {
                 await api('/v1/model-capability-overrides', { method:'DELETE',
                   headers:{ 'content-type':'application/json' },
-                  body: JSON.stringify({ provider: dr.provider, model: dr.model }) });
+                  body: JSON.stringify({ provider: targetProvider, model: dr.model }) });
                 say('Override removed — inferred details apply again');
               } else say('Nothing to save — no manual detail is set');
               setDrawer(null); load(); setBusy2(false); return;
             }
             await api('/v1/model-capability-overrides', { method:'POST',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
-            say('Model details saved for ' + dr.model);
+            say('Model details saved for ' + dr.model
+              + (scope === 'all' ? ' on all providers' : ''));
             setDrawer(null); load();
           } catch (e) { say((e && e.message) || 'Save failed', false); }
           setBusy2(false);
@@ -2914,7 +2920,7 @@
           try {
             await api('/v1/model-capability-overrides', { method:'DELETE',
               headers:{ 'content-type':'application/json' },
-              body: JSON.stringify({ provider: dr.provider, model: dr.model }) });
+              body: JSON.stringify({ provider: targetProvider, model: dr.model }) });
             say('Override removed — inferred details apply again');
             setDrawer(null); load();
           } catch (e) { say((e && e.message) || 'Remove failed', false); }
@@ -2939,21 +2945,31 @@
         return html`<${Drawer} open title=${'Edit details · ' + dr.model}
           onClose=${() => setDrawer(null)}
           footer=${html`<span class="pv2-bulk">
-            <${Button} variant="ghost" disabled=${busy2 || !stored || !stored.exact}
-              title=${stored && !stored.exact ? 'No stored override for this provider and model' : ''}
+            <${Button} variant="ghost" disabled=${busy2 || !stored || !storedTarget}
+              title=${stored && !storedTarget ? 'No stored override at this scope' : ''}
               onClick=${clear}>${armRemove ? 'Confirm remove override' : 'Remove override'}<//>
             <${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
             <${Button} variant="primary" disabled=${busy2 || !stored} onClick=${save}>Save details<//></span>`}>
           <div class="pv2-stack">
             <p class="ui-small ui-muted" style="margin:0">Manual details for
-              <span class="ui-mono"> ${dr.provider}/${dr.model}</span> override the catalog.
-              Blank fields stay inferred.</p>
+              <span class="ui-mono"> ${dr.model}</span> override the catalog.
+              Blank fields stay inferred. A provider-specific row wins over the
+              all-providers row.</p>
+            <${Field} id="pv2-me-scope" label="Applies to">
+              <select class="ui-select" id="pv2-me-scope" value=${scope}
+                onChange=${(e) => { setScope(e.currentTarget.value); setArmRemove(false); }}>
+                <option value="provider">This provider (${dr.provider})</option>
+                <option value="all">All providers</option>
+              </select><//>
             ${stored === undefined && html`<p class="ui-small ui-muted" style="margin:0">
               Reading the stored override…</p>`}
-            ${stored && stored.base && !stored.exact && html`<p class="ui-small" role="status" style="margin:0">
-              This model currently follows the shared (wildcard) override. Saving creates a
+            ${stored && scope === 'provider' && stored.wild && !stored.exact && html`<p class="ui-small" role="status" style="margin:0">
+              This model currently follows the all-providers override. Saving here creates a
               provider-specific copy for ${dr.provider} starting from those values; the
-              shared row itself is not changed.</p>`}
+              all-providers row itself is not changed.</p>`}
+            ${stored && scope === 'all' && stored.exact && html`<p class="ui-small" role="status" style="margin:0">
+              ${dr.provider} has its own override for this model, which keeps winning
+              there. Saving here changes the row other providers follow.</p>`}
             ${storedErr && html`<div class="ui-error" role="alert">Could not read the stored
               override (${storedErr}) — saving is disabled so earlier manual details are
               not wiped. Close and reopen to retry.</div>`}

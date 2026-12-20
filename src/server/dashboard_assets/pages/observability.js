@@ -1862,7 +1862,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     }
 
     if (sub) {
-      sub.textContent = `${fmtN(reqs)} requests · ${fmtN(toks)} tokens · ${nInt(s.uniqueModels)} models · ${nInt(s.uniqueAccounts)} providers · ${winLabel}`;
+      sub.textContent = `${fmtN(reqs)} requests · ${fmtN(toks)} tokens · ${nInt(s.uniqueModels)} models · ${nInt(s.uniqueProviders != null ? s.uniqueProviders : s.uniqueAccounts)} providers · ${winLabel}`;
     }
 
     const spark = (k) => U.days.map((d) => N(d[k]));
@@ -1871,13 +1871,14 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     const modelSrc = A.byModel || [];
     const topModel = modelSrc.slice().sort((a, b) => N(b.requests) - N(a.requests))[0];
     const topProv = provRows.slice().sort((a, b) => N(b.requests) - N(a.requests))[0];
-    const fallback = s.fallbackCount != null ? N(s.fallbackCount) : breakdownErrs;
-    const fallbackRate = reqs ? (fallback / reqs) * 100 : 0;
+    const failed = s.errorCount != null ? N(s.errorCount)
+      : s.fallbackCount != null ? N(s.fallbackCount) : breakdownErrs;
+    const failedRate = reqs ? (failed / reqs) * 100 : 0;
     const busiest = U.days.slice().sort((a, b) => N(b.totalTokens) - N(a.totalTokens))[0];
 
     const statsBody = `<div class="ua-pad"><div class="ui-stat-grid">
       ${statSection('Used in period', [
-        { icon: 'dns', label: 'Providers', value: nInt(s.uniqueAccounts) },
+        { icon: 'dns', label: 'Providers', value: nInt(s.uniqueProviders != null ? s.uniqueProviders : s.uniqueAccounts) },
         { icon: 'model_training', label: 'Models', value: nInt(s.uniqueModels) },
         { icon: 'key', label: 'API keys (enabled)', value: nInt(s.uniqueApiKeys != null ? s.uniqueApiKeys : (A.byApiKey || []).length) },
         { icon: 'schedule', label: 'First request in window', value: stampLabel(s.firstRequest), title: s.firstRequest ? String(s.firstRequest) : 'no requests in this window' },
@@ -1887,13 +1888,13 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         { icon: 'check_circle', label: 'Success rate', value: s.successRatePct != null && N(s.totalRequests) ? N(s.successRatePct).toFixed(1) + '%' : '—', title: s.successfulRequests != null ? fmtTitle(s.successfulRequests) + ' of ' + fmtTitle(s.totalRequests) + ' requests succeeded' : '' },
         { icon: 'token', label: 'Avg tokens / request', value: reqs ? fmtN(Math.round(toks / reqs)) : '—' },
         { icon: 'compare_arrows', label: 'Input / output', value: io ? io.toFixed(1) + '×' : '—' },
-        { icon: 'alt_route', label: 'Failed (fallback count)', value: fmtN(fallback), title: fmtTitle(fallback) + ' error responses — the gateway counts errors here; it does not track fallbacks separately yet' },
+        { icon: 'error', label: 'Failed', value: fmtN(failed), title: fmtTitle(failed) + ' error responses in this window' },
       ])}
       ${statSection('Highlights', [
         { icon: 'star', label: 'Top model', value: topModel ? topModel.model : '—', title: topModel ? fmtTitle(topModel.requests) + ' requests' : '' },
         { icon: 'dns', label: 'Top provider', value: topProv ? topProv.provider : '—', title: topProv ? fmtTitle(topProv.requests) + ' requests' : '' },
         { icon: 'calendar_month', label: 'Busiest day', value: busiest ? busiest.date : '—', title: busiest ? fmtTitle(busiest.totalTokens) + ' tokens' : '' },
-        { icon: 'alt_route', label: 'Failed rate (fallback count)', value: fallbackRate.toFixed(1) + '%', title: fmtTitle(fallback) + ' error responses — no separate fallback signal yet' },
+        { icon: 'error', label: 'Failed rate', value: failedRate.toFixed(1) + '%', title: fmtTitle(failed) + ' error responses in this window' },
       ])}
     </div></div>`;
 
