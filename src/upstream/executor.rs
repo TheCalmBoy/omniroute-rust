@@ -1015,6 +1015,60 @@ fn push_extra_headers(headers: &mut Vec<(String, String)>, entry: &RegistryEntry
     }
 }
 
+/// Session header Command Code's Provider API requires from 2026-12-23
+/// 00:00 UTC: GOAT/Pro/Max requests to `/provider/v1/chat/completions`,
+/// `/responses` and `/messages` without one fail `400
+/// session_id_required`. One stable value per conversation, 1-256
+/// printable ASCII characters (a UUID works).
+pub const COMMAND_CODE_SESSION_HEADER: &str = "CommandCode-Session-Id";
+
+/// True when this attempt talks to Command Code: the registered
+/// `command-code` provider, or any compatible-family node whose base
+/// points at the Command Code API host.
+pub fn is_command_code_target(provider: &str, base_or_url: &str) -> bool {
+    provider == "command-code"
+        || reqwest::Url::parse(base_or_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .is_some_and(|host| host.eq_ignore_ascii_case("api.commandcode.ai"))
+}
+
+/// Point the Command Code session header at `session`, replacing any
+/// value already present so exactly one goes on the wire.
+pub fn set_command_code_session_header(headers: &mut Vec<(String, String)>, session: &str) {
+    match headers
+        .iter_mut()
+        .find(|(key, _)| key.eq_ignore_ascii_case(COMMAND_CODE_SESSION_HEADER))
+    {
+        Some(slot) => slot.1 = session.to_string(),
+        None => headers.push((COMMAND_CODE_SESSION_HEADER.to_string(), session.to_string())),
+    }
+}
+
+/// Guarantee a session header on Command Code attempts built here
+/// (probes, model sync, onboarding: single-shot calls with no
+/// conversation, so a fresh UUID each). The chat path overwrites it
+/// with a conversation-stable value. A static value from registry
+/// extra headers is left alone; per-connection custom headers still
+/// win later in `exit_for_egress`.
+fn ensure_command_code_session_header(
+    provider: &str,
+    base: &str,
+    headers: &mut Vec<(String, String)>,
+) {
+    if !is_command_code_target(provider, base)
+        || headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case(COMMAND_CODE_SESSION_HEADER))
+    {
+        return;
+    }
+    headers.push((
+        COMMAND_CODE_SESSION_HEADER.to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    ));
+}
+
 /// Resolve the upstream URL + auth headers for (provider, model, stream).
 ///
 /// `key_override` is the attempt's already-resolved credential (see the
@@ -1081,7 +1135,7 @@ pub fn build_upstream_request(
     let key = key_override.filter(|k| crate::config::is_usable_api_key(k));
 
     let mut headers: Vec<(String, String)> = Vec::new();
-    match entry.format {
+    let (url, mut headers) = match entry.format {
         Format::Claude => {
             headers.push(("content-type".into(), "application/json".into()));
             headers.push(("accept".into(), "application/json".into()));
@@ -1109,7 +1163,7 @@ pub fn build_upstream_request(
                 url.push_str(if url.contains('?') { "&" } else { "?" });
                 url.push_str("stream=true");
             }
-            Ok((url, headers))
+            (url, headers)
         }
         Format::Gemini => {
             headers.push(("content-type".into(), "application/json".into()));
@@ -1121,7 +1175,7 @@ pub fn build_upstream_request(
                 "generateContent"
             };
             let url = format!("{base}/models/{model}:{action}");
-            Ok((url, headers))
+            (url, headers)
         }
         Format::OpenAI | Format::OpenAIResponses => {
             headers.push(("content-type".into(), "application/json".into()));
@@ -1150,20 +1204,23 @@ pub fn build_upstream_request(
                     headers,
                 ));
             }
-            if entry.format == Format::OpenAIResponses {
+            let url = if entry.format == Format::OpenAIResponses {
                 match entry.chat_path.clone() {
-                    Some(p) => Ok((format!("{base}{p}"), headers)),
-                    None if base.ends_with("/responses") => Ok((base.to_string(), headers)),
-                    None => Ok((format!("{base}/responses"), headers)),
+                    Some(p) => format!("{base}{p}"),
+                    None if base.ends_with("/responses") => base.to_string(),
+                    None => format!("{base}/responses"),
                 }
             } else {
                 match entry.chat_path.clone() {
-                    Some(p) => Ok((format!("{base}{p}"), headers)),
-                    None => Ok((normalize_openai_chat_url(&base), headers)),
+                    Some(p) => format!("{base}{p}"),
+                    None => normalize_openai_chat_url(&base),
                 }
-            }
+            };
+            (url, headers)
         }
-    }
+    };
+    ensure_command_code_session_header(provider, base, &mut headers);
+    Ok((url, headers))
 }
 
 /// Extract status/body/error info from an upstream response into an ApiError.
@@ -2614,5 +2671,70 @@ mod tests {
         );
         let body = sniffed.bytes().await.unwrap();
         assert_eq!(&body[..], &payload[..], "every byte is retained exactly once");
+    }
+
+    #[test]
+    fn command_code_attempts_carry_a_session_header() {
+        // From 2026-12-23 Command Code 400s GOAT/Pro/Max Provider API
+        // requests with no session id. Every attempt built here (chat,
+        // probe, sync) must carry exactly one; chat overwrites the
+        // value with a conversation-stable one.
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        let e = reg.get("command-code").unwrap();
+        let session_values = |headers: &[(String, String)]| -> Vec<String> {
+            headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(COMMAND_CODE_SESSION_HEADER))
+                .map(|(_, v)| v.clone())
+                .collect()
+        };
+        let (url, headers) = build_upstream_request(
+            &c, &reg, &e, "command-code", "deepseek/deepseek-v4-flash-fast",
+            false, Some("sk-cc".into()), None,
+        )
+        .unwrap();
+        assert_eq!(url, "https://api.commandcode.ai/provider/v1/chat/completions");
+        let values = session_values(&headers);
+        assert_eq!(values.len(), 1, "{headers:?}");
+        assert!(uuid::Uuid::parse_str(&values[0]).is_ok(), "{values:?}");
+        // Single-shot builds get a fresh value each (probe semantics).
+        let (_, headers) = build_upstream_request(
+            &c, &reg, &e, "command-code", "deepseek/deepseek-v4-flash-fast",
+            false, Some("sk-cc".into()), None,
+        )
+        .unwrap();
+        assert_ne!(session_values(&headers), values);
+        // A compatible-family node pointed at the Command Code host is
+        // covered even though its provider id is not `command-code`.
+        let openai = reg.get("openai").unwrap();
+        let (_, headers) = build_upstream_request(
+            &c, &reg, &openai, "openai-compatible-cc", "m", false,
+            Some("sk-cc".into()),
+            Some("https://api.commandcode.ai/provider/v1".into()),
+        )
+        .unwrap();
+        assert_eq!(session_values(&headers).len(), 1, "{headers:?}");
+        // Other providers never see the header.
+        let (_, headers) = build_upstream_request(
+            &c, &reg, &openai, "openai", "gpt-4o", false,
+            Some("sk-oai".into()), None,
+        )
+        .unwrap();
+        assert!(session_values(&headers).is_empty(), "{headers:?}");
+        // A static extra header is respected, not duplicated.
+        let mut e = (*e).clone();
+        e.extra_headers
+            .push((COMMAND_CODE_SESSION_HEADER.into(), "operator-fixed".into()));
+        let (_, headers) = build_upstream_request(
+            &c, &reg, &e, "command-code", "m", false,
+            Some("sk-cc".into()), None,
+        )
+        .unwrap();
+        assert_eq!(session_values(&headers), vec!["operator-fixed".to_string()]);
+        // The chat-path overwrite replaces, never appends a second.
+        let mut headers = headers;
+        set_command_code_session_header(&mut headers, "omni-stable");
+        assert_eq!(session_values(&headers), vec!["omni-stable".to_string()]);
     }
 }
