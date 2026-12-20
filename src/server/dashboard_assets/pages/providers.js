@@ -100,17 +100,19 @@
 @media(max-width:560px){.pv2-limits{grid-template-columns:1fr}}
 .pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
 .pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
-.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));grid-auto-rows:1fr;gap:14px;padding:16px}
-.pv2-acct{border:1px solid var(--color-border);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px;height:100%;background:var(--color-surface);min-width:0;overflow:hidden;transition:border-color .15s,box-shadow .15s}
+.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr));grid-auto-rows:1fr;gap:10px;padding:12px}
+.pv2-acct{border:1px solid var(--color-border);border-radius:11px;padding:10px 12px;display:flex;flex-direction:column;gap:7px;height:100%;background:var(--color-surface);min-width:0;overflow:hidden;transition:border-color .15s,box-shadow .15s}
 .pv2-acct:hover{border-color:rgba(229,172,130,.45);box-shadow:0 8px 24px rgba(0,0,0,.24)}
 @media(prefers-reduced-motion:reduce){.pv2-acct{transition:none}}
-.pv2-acct-top{display:flex;align-items:center;gap:10px}
-.pv2-acct-name{font-size:16px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.pv2-acct-meta{font-family:ui-monospace,monospace;font-size:12px;color:var(--color-text-muted);white-space:nowrap}
-.pv2-dotwrap{display:flex;align-items:center;gap:6px;margin-left:auto;font-size:11px;font-weight:700;color:#2fbf71}
-.pv2-dot{width:8px;height:8px;border-radius:50%;flex:none;margin-left:auto;background:#2fbf71;box-shadow:0 0 0 4px rgba(47,191,113,.13)}
+.pv2-acct-top{display:flex;align-items:center;gap:7px;min-width:0}
+.pv2-acct-name{font-size:14.5px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pv2-acct-meta{font-family:ui-monospace,monospace;font-size:11px;flex:none;color:var(--color-text-muted);white-space:nowrap}
+.pv2-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#2fbf71}
+.pv2-acct-status{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:650;white-space:nowrap;color:#57d992}.pv2-acct-status.warn{color:#f2b04e}.pv2-acct-status.err{color:#ff7a72}.pv2-acct-status.off{color:var(--color-text-muted)}
 .pv2-dot.err{background:#f0564f;box-shadow:0 0 0 4px rgba(240,86,79,.13)} .pv2-dot.warn{background:#f2b04e;box-shadow:0 0 0 4px rgba(242,176,78,.13)} .pv2-dot.off{background:var(--color-text-muted);box-shadow:none}
-.pv2-acct-sub{font-family:ui-monospace,monospace;font-size:12px;color:var(--color-text-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-acct-sub{display:flex;align-items:center;gap:6px;font-family:ui-monospace,monospace;font-size:11.5px;color:var(--color-text-muted);min-width:0}
+.pv2-acct-subtext{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.pv2-planchip{font-family:inherit;font-size:10.5px;padding:1px 7px;border-radius:999px;color:var(--color-primary);background:rgba(229,172,130,.14);white-space:nowrap;flex:none}.pv2-planchip.paid{color:#9ecbff;background:rgba(80,140,220,.16)}
 .pv2-acct-sub button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer} .pv2-acct-sub button:hover{color:var(--color-primary)}
 .pv2-acct .pv2-chips{flex-wrap:wrap;overflow:hidden;min-height:22px;gap:6px}
 .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
@@ -136,11 +138,55 @@
 .pv2-keyquota .fill{display:block;height:100%;background:linear-gradient(90deg,#249e5f,#3ddc84);border-radius:99px}
 .pv2-keyquota .fill.warn{background:#f2b04e}.pv2-keyquota .fill.err{background:#f0564f}
 .pv2-noquota .qh b{color:var(--color-text-muted);font-weight:600}
-.pv2-summary{display:flex;gap:18px;align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:14px;padding:14px 16px;background:var(--color-surface)}
-.pv2-summary h3{margin:0;font-size:15px} .pv2-summary .sub{color:var(--color-text-muted);font-size:13px}
-.pv2-summary .sum{display:grid;gap:6px;min-width:min(260px,100%)} .pv2-summary .sumline{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
-.pv2-summary .big{font-size:20px;font-weight:750;font-variant-numeric:tabular-nums} .pv2-summary .also{flex-basis:100%;color:var(--color-text-muted);font-size:12.5px}
-.pv2-summary .warn{color:#f2b04e;font-size:13px;white-space:nowrap} .pv2-summary .sp{flex:1}
+.pv2-acct .pv2-chips{min-height:0}.pv2-acct .pv2-acts{padding-top:7px}
+.pv2-acct>*{min-width:0;max-width:100%}
+.pv2-qslots{display:grid;gap:6px;align-content:start;font-variant-numeric:tabular-nums;min-width:0;max-width:100%}
+.pv2-qslots>*{min-width:0}.pv2-qnote{min-width:0}
+.pv2-qallow{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;min-width:0}.pv2-qallow.one{grid-template-columns:1fr}
+.pv2-qslot{background:var(--color-bg-alt);border:1px solid var(--color-border);border-radius:8px;padding:6px 9px;min-width:0}
+.pv2-qslot.na,.pv2-qcell.na{opacity:.45;border-style:dashed}
+.pv2-qlabel{font-size:11px;color:var(--color-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pv2-qvalue{font-size:17px;font-weight:750;white-space:nowrap;line-height:1.25;overflow:hidden;text-overflow:ellipsis}
+.pv2-qvalue small{font-size:11px;color:var(--color-text-muted);font-weight:500}
+.pv2-qslots .track{display:block;height:4px;border-radius:99px;background:var(--color-border);overflow:hidden;margin-top:5px}
+.pv2-qslots .track.unknown{background:repeating-linear-gradient(45deg,var(--color-border) 0 6px,transparent 6px 12px);border:1px dashed var(--color-border)}
+.pv2-qslots .fill{display:block;height:100%;background:#2fbf71;border-radius:99px}
+.pv2-qslots .fill.warn{background:#f2b04e}.pv2-qslots .fill.err{background:#e5484d}
+.pv2-qslots .fill.est{background-image:repeating-linear-gradient(45deg,rgba(255,255,255,.38) 0 5px,transparent 5px 10px)}
+.pv2-qsec{font-size:9.5px;font-weight:750;letter-spacing:.08em;text-transform:uppercase;color:var(--color-text-muted);margin-top:2px}
+.pv2-qsec small{letter-spacing:0;text-transform:none;font-weight:500;font-size:10.5px;opacity:.75}
+.pv2-qcells{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}
+.pv2-qcell{background:var(--color-bg-alt);border:1px solid var(--color-border);border-radius:7px;padding:4px 2px;min-width:0;text-align:center}
+.pv2-qcells.pace .pv2-qcell{background:transparent}
+.pv2-qcell .cl{font-size:9.5px;color:var(--color-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 2px}
+.pv2-qcell .cv{font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 2px}
+.pv2-qcell .cv small{color:var(--color-text-muted);font-weight:500;font-size:10.5px}
+.pv2-qcell .cv.warn{color:#f2b04e}.pv2-qcell .cv.err{color:#ff7a72}.pv2-qcell .cv.unk{color:var(--color-text-muted)}
+.pv2-qcell .track{height:3px;margin:3px 4px 1px}
+.pv2-qnote{display:flex;align-items:center;gap:8px;min-height:20px}
+.pv2-qnote .note{color:var(--color-text-muted);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
+.pv2-qsee{flex:none;background:none;border:0;color:var(--color-primary);padding:2px 0;font:inherit;font-size:11.5px;font-weight:650;white-space:nowrap;cursor:pointer}
+.pv2-qdetail{display:grid;gap:2px;font-size:11.5px;color:var(--color-text-muted)}
+.pv2-qdetail .drow{display:flex;justify-content:space-between;gap:10px;min-width:0}
+.pv2-qdetail .drow span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-qdetail .drow span:last-child{white-space:nowrap;color:var(--color-text-main)}
+.pv2-summary{border:1px solid var(--color-border);border-radius:11px;padding:9px 12px;background:var(--color-surface);font-variant-numeric:tabular-nums}
+.pv2-summary .sumhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
+.pv2-summary h3{margin:0;font-size:13px} .pv2-summary .sub{color:var(--color-text-muted);font-size:12px}
+.pv2-summary .warn{color:#f2b04e;font-size:12px;white-space:nowrap} .pv2-summary .sp{flex:1}
+.pv2-sumcells{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr))}
+.pv2-sumcell{min-width:0;padding:0 10px;border-left:1px solid var(--color-border)}
+.pv2-sumcell:first-child{border-left:0;padding-left:0}
+.pv2-sumcell .sl{font-size:10px;letter-spacing:.05em;text-transform:uppercase;color:var(--color-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pv2-sumcell .sv{font-size:16px;font-weight:750;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pv2-sumcell .sv small{font-size:11px;color:var(--color-text-muted);font-weight:500}
+.pv2-sumcell .ss{font-size:10px;color:var(--color-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pv2-summary .also{color:var(--color-text-muted);font-size:12px;margin-top:6px}
+@media(max-width:700px){.pv2-sumcell{border-left:0;padding:4px 6px}.pv2-acct-idpart{display:none}
+.pv2-qvalue{font-size:15px}.pv2-qlabel{font-size:10.5px}
+.pv2-qcell .cv{font-size:11.5px}.pv2-qcell .cl{font-size:9px}
+.pv2-page .ui-seg{flex-wrap:wrap;max-width:100%}
+.pv2-search{flex-basis:120px;min-width:0}.pv2-page .ui-search{min-width:0}}
 .pv2-testbar{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:var(--r-2);padding:8px 12px;margin:var(--sp-3) 0;font-size:var(--fs-2);background:var(--color-surface)} .pv2-testbar .track{flex:1 1 160px;height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden} .pv2-testbar .fill{display:block;height:100%;background:var(--color-primary);border-radius:99px;transition:width .2s} .pv2-tres{display:grid;gap:2px} .pv2-trow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);min-width:0} .pv2-trow:last-child{border-bottom:0} .pv2-trow .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-trow .prov{color:var(--color-text-muted);font-family:ui-monospace,monospace;font-size:11px} .pv2-trow .err{grid-column:1/-1;color:var(--ui-err);overflow-wrap:anywhere} .pv2-tsum{display:flex;gap:6px;flex-wrap:wrap;align-items:center}          
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
 .pv2-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-height:calc(1.45em * 3)}
@@ -237,11 +283,11 @@
       : k.slice(0, 4) + '••••' + k.slice(-4); };
   const cModels = (c) => arr(c.models && c.models.length ? c.models : c.model_list);
   const cSynced = (c) => num(c.syncedAtMs || c.synced_at_ms);
-  function rowStatus(c, p, ignoreProbe) {
+  function rowStatus(c, p, ignoreStale) {
     if (!c.enabled) return { k:'off', label:'Disabled', tone:'' };
     // Standing upstream verdicts (cleared by a success or credential edit).
     // "Auth rejected", not "banned": 401/403 proves rejection, not a ban.
-    if (!ignoreProbe && c.last_probe_ok === false) {
+    if (!ignoreStale && c.last_probe_ok === false) {
       const d = String(c.last_probe_error || '');
       if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
       if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
@@ -250,8 +296,8 @@
     if (c.credits_exhausted) return { k:'credits', label:'Credits exhausted', tone:'err' };
     if (c.auth_rejected) return { k:'auth', label:'Auth rejected', tone:'err' };
     if (num(p && p.cooldownMs) > 0) return { k:'cooldown', label:'Cooldown ' + fmtDur(p.cooldownMs), tone:'warn' };
-    if (c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
-    if (c.last_error) return { k:'err', label:'Error', tone:'err' };
+    if (!ignoreStale && c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+    if (!ignoreStale && c.last_error) return { k:'err', label:'Error', tone:'err' };
     const oa = oauthOf(c);
     if (oa && oa.hasAccessToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
     if (oa && oa.hasRefreshToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
@@ -1473,6 +1519,7 @@
         const [sort, setSort] = useState('priority');
         const [sel, setSel] = useState(new Set());
         const [panel, setPanel] = useState(''); // batch|proxies|reorder
+        const [qOpen, setQOpen] = useState(new Set());
         const [aview, setAview] = useState('cards'); const [apage, setApage] = useState(0);
         const [mq, setMq] = useState(''); const [mvis, setMvis] = useState('all'); const [mfree, setMfree] = useState(false);
         const [msort, setMsort] = useState('name'); const [mlimit, setMlimit] = useState(24);
@@ -1600,8 +1647,8 @@
           let pct = qFinite(w.remainingPercent);
           if (pct == null && limit && remaining != null) pct = remaining / limit * 100;
           if (pct != null) pct = Math.min(100, Math.max(0, pct));
-          return { name:w.name || '', kind:w.kind || 'window', unit:w.unit || '',
-            used, limit, remaining, pct, source,
+          return { name:String(w.name || ''), kind:String(w.kind || 'window'), unit:String(w.unit || ''),
+            used, limit, remaining, pct, source, estimated:w.estimated === true,
             resetsAtMs:qFinite(w.resetsAtMs || w.resetAtMs) }; };
         // Distinct budgets stay distinct: a local cap (tpd neurons, or
         // rpm vs tpm both per-minute requests) is a different budget
@@ -1609,7 +1656,9 @@
         // windows key by name and never merge into upstream ones.
         // Within one source class, kind/unit/name dedupes the same
         // window reported twice (account-quotas + upstream reading).
-        const quotaWindows = (c) => { const byKey = new Map();
+        const qWinCache = new Map();
+        const quotaWindows = (c) => { if (qWinCache.has(c.id)) return qWinCache.get(c.id);
+          const byKey = new Map();
           const add = (raw, source) => { if (!raw || typeof raw !== 'object') return;
             const w = qNorm(raw, source);
             if (w.limit == null && w.pct == null) return;
@@ -1630,125 +1679,345 @@
             used:uq.estimatedUsedToday, limit:uq.allocationPerDay,
             remaining:uq.estimatedRemainingToday,
             remainingPercent:uq.estimatedHeadroom != null ? num(uq.estimatedHeadroom) * 100 : null,
+            estimated:uq.estimatedRemainingToday != null || uq.estimatedHeadroom != null,
             resetsAtMs:uq.resetsAtMs }, 'upstream');
-          const order = { 'per second':0, 'per minute':1, rolling:2, 'per hour':3,
-            daily:4, weekly:5, monthly:6 };
-          return [...byKey.values()].sort((a, b2) =>
-            ((order[a.kind] ?? 7) - (order[b2.kind] ?? 7))
-            || (a.pct ?? 101) - (b2.pct ?? 101)); };
-        const qLabel = (w) => { const kind = String(w.kind || 'quota');
-          const head = kind.charAt(0).toUpperCase() + kind.slice(1);
-          return [head, w.name && w.name !== w.kind ? w.name : '', w.unit,
-            w.source === 'local' ? '· local cap' : ''].filter(Boolean).join(' '); };
-        const qValue = (w) => w.limit != null
-          ? fmtCompactN(w.remaining || 0) + ' / ' + fmtCompactN(w.limit)
-            + (w.unit ? ' ' + w.unit : '') + ' left'
-          : Math.round(w.pct) + '% left';
-        // Option A: big remaining number, quiet "/ limit left · %".
-        const qBig = (w) => w.limit != null
-          ? html`<span class="qnum">${fmtCompactN(w.remaining || 0)} <small>/ ${fmtCompactN(w.limit)} left${w.pct != null ? ' · ' + Math.round(w.pct) + '%' : ''}</small></span>`
-          : html`<span class="qnum">${Math.round(w.pct)}% <small>left</small></span>`;
-        const qBar = (pct) => pct == null ? null : html`<span class="track" aria-hidden="true">
-          <span class=${'fill' + (pct <= 10 ? ' err' : pct <= 30 ? ' warn' : '')}
-            style=${'display:block;width:' + Math.max(0, Math.min(100, pct)) + '%'}></span></span>`;
-        const quotaSection = (c, reserve) => { const wins = quotaWindows(c);
+          const out = [...byKey.values()];
+          qWinCache.set(c.id, out); return out; };
+        // Fixed slots: the provider defines the slot list once (union of
+        // every account's quota types + paid balance), in one fixed
+        // order, and every card renders that same list — only values
+        // and colours change. Free allowance left, paid right; daily /
+        // monthly strip next; pace (per-second/minute) last, never the
+        // headline. Simple providers get only the slots they have, so
+        // their cards stay short with no empty boxes.
+        const qKey = (w) => [w.source, w.name, w.kind, w.unit].join('\u0000');
+        const qTrim = (n, dec) => String(Number(n.toFixed(dec)));
+        const qFmt = (v, unit) => { if (v == null) return '—'; const n = Number(v);
+          if (!Number.isFinite(n)) return '—';
+          const a = Math.abs(n);
+          // Small countable units stay exact (1,620 requests); token /
+          // neuron budgets compact (14.2K neurons).
+          if (['requests', 'images', 'searches'].includes(String(unit || '').toLowerCase())
+              && a < 100000 && Number.isInteger(n)) return n.toLocaleString();
+          if (a >= 1e9) return qTrim(n / 1e9, a >= 1e10 ? 1 : 2) + 'B';
+          if (a >= 1e6) return qTrim(n / 1e6, a >= 1e7 ? 1 : 2) + 'M';
+          if (a >= 1e3) return qTrim(n / 1e3, a % 1000 ? 1 : 0) + 'K';
+          return qTrim(n, a % 1 ? 1 : 0); };
+        const qMoney = (v, cur) => { const n = Number(v) || 0;
+          const amt = Math.abs(n).toFixed(2);
+          return (n < 0 ? '-' : '') + (!cur || cur === 'USD' ? '$' + amt : cur + ' ' + amt); };
+        const qUnitLabel = (u) => ({ requests:'Requests', tokens:'Tokens', neurons:'Neurons',
+          images:'Images', searches:'Searches', credits:'Credits', usd:'USD',
+          concurrent:'Concurrent', units:'Units' }[String(u || '').toLowerCase()]
+          || (u ? String(u).charAt(0).toUpperCase() + String(u).slice(1) : ''));
+        const qIsPace = (w) => ['per second', 'per minute', 'second', 'minute'].includes(w.kind)
+          || ['rps', 'tps', 'rpm', 'tpm', 'concurrent'].includes(w.name)
+          || w.unit === 'concurrent';
+        const qIsPaid = (w) => !!w.balance || ['usd', 'credits', 'credit'].includes(String(w.unit).toLowerCase())
+          || /paid|credit|balance/.test(String(w.name).toLowerCase());
+        const qBaseLabel = (w) => { if (w.balance) return 'Paid credits';
+          const name = String(w.name || '').toLowerCase(), unit = qUnitLabel(w.unit);
+          const tok = w.unit === 'neurons' ? 'Neurons' : w.unit === 'usd' ? 'USD' : 'Tok';
+          const codes = { rpm:'Req/min', rps:'Req/s', rph:'Req/hour', concurrent:'Concurrent',
+            tpm:tok + '/min', tps:tok + '/s', tph:tok + '/hour',
+            rpd:'Requests / day', tpd:unit + ' / day', rpw:'Requests / week',
+            tpw:unit + ' / week', rp_month:'Requests / month', tp_month:unit + ' / month' };
+          if (codes[name]) return codes[name];
+          if (/input|in[_-]?tok/.test(name) && qIsPace(w)) return 'In tok/min';
+          if (/output|out[_-]?tok/.test(name) && qIsPace(w)) return 'Out tok/min';
+          if (name && name !== w.kind) { const pretty = name.replace(/[_-]+/g, ' ')
+              .replace(/^./, (ch) => ch.toUpperCase());
+            const suffix = { daily:' / day', monthly:' / month', weekly:' / week',
+              'per hour':' / hour', 'per minute':' / min', 'per second':' / s' }[w.kind];
+            return suffix && !/day|month|week|hour|min|second/.test(name) ? pretty + suffix : pretty; }
+          const head = { daily:'Daily', weekly:'Weekly', monthly:'Monthly', rolling:'Rolling',
+            'per hour':'Hourly', 'per minute':'Per minute', 'per second':'Per second' }[w.kind]
+            || (w.kind.charAt(0).toUpperCase() + w.kind.slice(1));
+          return unit ? head + ' ' + unit.toLowerCase() : head; };
+        const qUnitRank = (w) => ({ tokens:0, requests:1, neurons:2, images:3, searches:4 }
+          [String(w.unit).toLowerCase()] ?? 5);
+        const qAllowRank = (w) => w.kind === 'daily' && w.unit === 'requests' ? 0
+          : w.kind === 'monthly' && w.unit === 'requests' ? 1
+          : w.kind === 'daily' && w.unit === 'neurons' ? 2
+          : w.kind === 'daily' ? 3 : w.kind === 'monthly' ? 4
+          : w.kind === 'weekly' ? 5 : w.kind === 'rolling' ? 6
+          : w.kind === 'per hour' ? 7 : 99;
+        const qSchema = (() => { const byKey = new Map();
+          g.conns.forEach((c) => { quotaWindows(c).forEach((w) => {
+              const key = qKey(w);
+              if (!byKey.has(key)) byKey.set(key, { ...w, key }); });
+            const a = d.acct[c.id];
+            if (a && a.balance != null) { const cur = a.currency || 'USD';
+              const key = 'balance\u0000' + cur;
+              if (!byKey.has(key)) byKey.set(key, { key, kind:'balance', name:'balance',
+                unit:cur, currency:cur, source:'upstream', balance:true }); } });
+          const slots = [...byKey.values()];
+          slots.forEach((s) => { s.paid = qIsPaid(s); s.pace = !s.paid && qIsPace(s);
+            s.label = qBaseLabel(s); });
+          const labelCount = {};
+          slots.forEach((s) => { labelCount[s.label] = (labelCount[s.label] || 0) + 1; });
+          slots.forEach((s) => { if (labelCount[s.label] > 1 && s.source === 'local')
+            s.label += ' · local cap'; });
+          const nonPace = slots.filter((s) => !s.pace);
+          let allow;
+          if (slots.length <= 2) allow = nonPace.slice();
+          else { const free = nonPace.filter((s) => !s.paid)
+              .sort((a, b2) => qAllowRank(a) - qAllowRank(b2)
+                || qUnitRank(a) - qUnitRank(b2) || a.label.localeCompare(b2.label))
+              .find((s) => qAllowRank(s) < 90);
+            allow = [...(free ? [free] : []),
+              ...nonPace.filter((s) => s.paid)
+                .sort((a, b2) => String(a.currency || '').localeCompare(String(b2.currency || '')))]; }
+          allow.sort((a, b2) => (a.paid - b2.paid) || a.label.localeCompare(b2.label));
+          const allowKeys = new Set(allow.map((s) => s.key));
+          slots.forEach((s) => { s.strip = s.pace ? 'pace' : allowKeys.has(s.key) ? 'allow' : 'long'; });
+          allow.forEach((s) => { if (!s.paid && p.freeTier && s.kind === 'daily'
+              && s.unit === 'requests') s.label = 'Free requests today'; });
+          const kindRank = (w) => ({ daily:0, weekly:1, monthly:2, rolling:3, 'per hour':4 }[w.kind] ?? 5);
+          const long = slots.filter((s) => s.strip === 'long')
+            .sort((a, b2) => qUnitRank(a) - qUnitRank(b2) || kindRank(a) - kindRank(b2)
+              || a.label.localeCompare(b2.label));
+          const paceRank = (w) => w.name === 'rpm' ? 0 : /input|in[_-]?tok/.test(w.name) ? 1
+            : /output|out[_-]?tok/.test(w.name) ? 2 : w.name === 'tpm' ? 3
+            : w.name === 'concurrent' || w.unit === 'concurrent' ? 4
+            : w.name === 'rps' ? 5 : w.name === 'tps' ? 6 : 7;
+          const pace = slots.filter((s) => s.strip === 'pace')
+            .sort((a, b2) => paceRank(a) - paceRank(b2) || a.label.localeCompare(b2.label));
+          return { slots, allow, long, pace, total:slots.length }; })();
+        const qValues = (c) => { const map = new Map();
+          quotaWindows(c).forEach((w) => map.set(qKey(w), w));
           const a = d.acct[c.id];
-          if (!wins.length && !(a && a.balance != null)) return reserve
+          if (a && a.balance != null) { const cur = a.currency || 'USD';
+            map.set('balance\u0000' + cur, { kind:'balance', name:'balance', unit:cur,
+              currency:cur, source:'upstream', balance:true, used:null, limit:null,
+              remaining:Number(a.balance) || 0, pct:null, estimated:false, resetsAtMs:null }); }
+          return map; };
+        const qEvidence = (c, vals) => { const a = d.acct[c.id];
+          const uq = uqReadings.find((r) => r.connectionId === c.id
+            || (a && a.credential && r.credential === a.credential));
+          return { a, uq, upstream:!!((a && num(a.fetchedAtMs) && !a.error)
+            || [...vals.values()].some((w) => w.source === 'upstream')
+            || (uq && uqTrusted(uq))) }; };
+        // Missing slot: a local cap that is not set is known absence.
+        // An allowance slot missing on an account with a real upstream
+        // reading is not on this plan (free-only / paid-only); the free
+        // allowance itself stays unknown when no allowance reading
+        // arrived at all. A missing daily/pace reading is just unknown
+        // — dash + hatched, never a fake zero.
+        const qState = (slot, vals, ev) => { const v = vals.get(slot.key);
+          if (v) return { kind:'value', v };
+          if (slot.source === 'local') return { kind:'nocap' };
+          if (slot.strip === 'allow' && ev.upstream) {
+            if (!slot.paid && !qSchema.allow.some((s) => vals.has(s.key)))
+              return { kind:'unknown' };
+            return { kind:'na' }; }
+          return { kind:'unknown' }; };
+        const qTone = (pct) => pct == null ? '' : pct <= 10 ? 'err' : pct < 25 ? 'warn' : '';
+        const qTrack = (v) => v.pct == null ? null : html`<span class="track" aria-hidden="true">
+          <span class=${'fill' + (qTone(v.pct) ? ' ' + qTone(v.pct) : '') + (v.estimated ? ' est' : '')}
+            style=${'width:' + Math.max(0, Math.min(100, v.pct)) + '%'}></span></span>`;
+        const qValue = (v) => v.balance ? qMoney(v.remaining, v.currency) + ' credits left'
+          : v.limit != null ? qFmt(v.remaining, v.unit) + ' / ' + qFmt(v.limit, v.unit)
+              + (v.unit ? ' ' + v.unit : '') + ' left'
+              + (v.pct != null ? ' · ' + Math.round(v.pct) + '%' : '')
+          : v.pct != null ? Math.round(v.pct) + '% left' : qFmt(v.remaining, v.unit) + ' left';
+        const qTitle = (slot, st) => slot.label + ' · ' + (st.kind === 'value'
+            ? qValue(st.v) + (st.v.estimated ? ' · estimated' : '')
+              + ' · ' + (slot.source === 'local' ? 'local cap' : 'upstream')
+              + (st.v.resetsAtMs ? ' · resets ' + abs(st.v.resetsAtMs) : '')
+            : st.kind === 'na' ? 'not on this plan'
+            : st.kind === 'nocap' ? 'no local cap set' : 'unknown — no reading yet');
+        const qSlotHtml = (slot, vals, ev) => { const st = qState(slot, vals, ev);
+          if (st.kind !== 'value') return html`<div class=${'pv2-qslot' + (st.kind === 'unknown' ? '' : ' na')}
+              key=${slot.key} title=${qTitle(slot, st)}>
+            <div class="pv2-qlabel">${slot.label}</div>
+            <div class="pv2-qvalue">— <small>${st.kind === 'na' ? 'not on this plan'
+              : st.kind === 'nocap' ? 'no cap set' : 'unknown'}</small></div>
+            ${st.kind === 'unknown' && html`<span class="track unknown" aria-hidden="true"></span>`}
+          </div>`;
+          const v = st.v;
+          const big = v.balance ? qMoney(v.remaining, v.currency)
+            : v.limit != null ? qFmt(v.remaining, v.unit)
+            : v.pct != null ? Math.round(v.pct) + '%' : qFmt(v.remaining, v.unit);
+          const small = (v.balance ? 'credits left'
+            : v.limit != null ? '/ ' + qFmt(v.limit, v.unit) + ' left'
+                + (v.pct != null ? ' · ' + Math.round(v.pct) + '%' : '')
+            : 'left') + (v.estimated ? ' · est.' : '');
+          return html`<div class="pv2-qslot" key=${slot.key} title=${qTitle(slot, st)}>
+            <div class="pv2-qlabel">${slot.label}</div>
+            <div class="pv2-qvalue">${big} <small>${small}</small></div>
+            ${qTrack(v)}</div>`; };
+        const qCellHtml = (slot, vals, ev) => { const st = qState(slot, vals, ev);
+          if (st.kind !== 'value') return html`<div class=${'pv2-qcell' + (st.kind === 'unknown' ? '' : ' na')}
+              key=${slot.key} title=${qTitle(slot, st)}>
+            <div class="cl">${slot.label}</div><div class="cv unk">—</div>
+            ${st.kind === 'unknown' && html`<span class="track unknown" aria-hidden="true"></span>`}
+          </div>`;
+          const v = st.v;
+          const main = slot.strip === 'pace' && v.pct != null ? Math.round(v.pct) + '%'
+            : v.limit != null ? qFmt(v.remaining, v.unit)
+            : v.pct != null ? Math.round(v.pct) + '%' : qFmt(v.remaining, v.unit);
+          const pctSmall = slot.strip !== 'pace' && v.limit != null && v.pct != null
+            ? ' ' + Math.round(v.pct) + '%' : '';
+          return html`<div class="pv2-qcell" key=${slot.key} title=${qTitle(slot, st)}>
+            <div class="cl">${slot.label}</div>
+            <div class=${'cv' + (qTone(v.pct) ? ' ' + qTone(v.pct) : '')}>${main}${pctSmall
+              ? html` <small>${pctSmall.trim()}</small>` : ''}</div>
+            ${qTrack(v)}</div>`; };
+        const qNote = (vals, ev) => { if (!vals.size) return 'No readings yet — unknown is not zero.';
+          const paceZero = qSchema.pace.map((s) => vals.get(s.key))
+            .find((v) => v && v.pct != null && v.pct <= 0);
+          const longVals = [...qSchema.allow, ...qSchema.long]
+            .map((s) => ({ s, v:vals.get(s.key) }))
+            .filter((x) => x.v && x.v.pct != null)
+            .sort((a, b2) => a.v.pct - b2.pct);
+          const tight = longVals[0];
+          if (paceZero && (!tight || tight.v.pct > 10))
+            return 'Paused' + (paceZero.resetsAtMs && paceZero.resetsAtMs > Date.now()
+              ? ' ~' + fmtDur(paceZero.resetsAtMs - Date.now()) : '')
+              + ' by pace — allowance has room.';
+          if (tight && tight.v.pct <= 10) { const paidRoom = qSchema.allow
+              .some((s) => s.paid && vals.has(s.key)
+                && (vals.get(s.key).pct == null || vals.get(s.key).pct > 10)
+                && (vals.get(s.key).remaining == null || vals.get(s.key).remaining > 0));
+            return tight.s.label.replace(/ today$/, '') + ' nearly gone'
+              + (!tight.s.paid && paidRoom ? ' — paid credits take over.' : '.'); }
+          if (tight && tight.v.pct < 25)
+            return tight.s.label.replace(/ today$/, '').replace(/ \/ (day|month)$/, '')
+              + ' runs out first' + (tight.s.kind === 'daily' ? ' today.' : '.');
+          return 'Nothing low.'; };
+        const qPlanChip = (c) => { const vals = qValues(c);
+          const hasPaid = qSchema.allow.some((s) => s.paid && vals.has(s.key));
+          const hasFree = qSchema.allow.some((s) => !s.paid && vals.has(s.key));
+          if (hasPaid && hasFree) return html`<span class="pv2-planchip">free + paid</span>`;
+          if (hasPaid) return html`<span class="pv2-planchip paid">paid</span>`;
+          if (p.freeTier) return html`<span class="pv2-planchip">free tier</span>`;
+          return null; };
+        const quotaSection = (c, reserve) => {
+          if (!qSchema.total) return reserve
             ? html`<div class="pv2-keyquota pv2-noquota" aria-label=${'Quota for ' + (c.name || c.id)}>
                 <div class="qwin"><div class="qh"><b>Quota</b>
                 <span class="qnum">— <small>no reading yet</small></span></div>
                 <span class="track unknown" aria-hidden="true"></span></div></div>` : null;
-          const shown = wins.slice(0, 2);
-          return html`<div class="pv2-keyquota" aria-label=${'Quota for ' + (c.name || c.id)}>
-            ${shown.map((w) => html`<div class="qwin" key=${qLabel(w)}>
-              <div class="qh"><b title=${qLabel(w) + ' · ' + w.source + ' · ' + qValue(w)}>${qLabel(w)}</b>
-                ${qBig(w)}</div>
-              ${qBar(w.pct)}</div>`)}
-            ${a && a.balance != null && html`<div class="qh"><b>Credits</b>
-              <span class="qnum">${a.currency || 'USD'} ${a.balance}</span></div>`}
-            ${wins.length > shown.length && html`<span class="ui-muted"
-              title=${wins.slice(2).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
-              +${wins.length - shown.length} more window${wins.length - shown.length === 1 ? '' : 's'}</span>`}
+          const vals = qValues(c), ev = qEvidence(c, vals);
+          const open = qOpen.has(c.id);
+          const cellsStyle = (n) => 'grid-template-columns:repeat('
+            + (n < 4 ? Math.max(2, n) : 4) + ',minmax(0,1fr))';
+          const longHead = qSchema.long.every((s) => ['daily', 'weekly', 'monthly'].includes(s.kind))
+            ? 'Daily / monthly' : 'Longer windows';
+          const paceSub = qSchema.pace.some((s) => s.kind === 'per second')
+            ? 'short windows — never the headline'
+            : 'refills in about a minute — never the headline';
+          return html`<div class="pv2-qslots" aria-label=${'Quota for ' + (c.name || c.id)}>
+            ${qSchema.allow.length > 0 && html`<div class=${'pv2-qallow'
+                + (qSchema.allow.length === 1 ? ' one' : '')}>
+              ${qSchema.allow.map((s) => qSlotHtml(s, vals, ev))}</div>`}
+            ${qSchema.long.length > 0 && html`<div class="pv2-qsec">${longHead}</div>
+              <div class="pv2-qcells" style=${cellsStyle(qSchema.long.length)}>
+                ${qSchema.long.map((s) => qCellHtml(s, vals, ev))}</div>`}
+            ${qSchema.pace.length > 0 && html`<div class="pv2-qsec">Pace <small>${paceSub}</small></div>
+              <div class="pv2-qcells pace" style=${cellsStyle(qSchema.pace.length)}>
+                ${qSchema.pace.map((s) => qCellHtml(s, vals, ev))}</div>`}
+            ${reserve && qSchema.total > 2 && html`<div class="pv2-qnote">
+              <span class="note" title=${qNote(vals, ev)}>${qNote(vals, ev)}</span>
+              <button type="button" class="pv2-qsee" aria-expanded=${open ? 'true' : 'false'}
+                onClick=${() => { const next = new Set(qOpen);
+                  open ? next.delete(c.id) : next.add(c.id); setQOpen(next); }}>
+                ${open ? 'Hide quotas' : 'See all quotas ›'}</button></div>`}
+            ${reserve && open && html`<div class="pv2-qdetail">
+              ${[...qSchema.allow, ...qSchema.long, ...qSchema.pace].map((s) => {
+                const st = qState(s, vals, ev);
+                return html`<div class="drow" key=${s.key}><span>${s.label}</span>
+                  <span>${st.kind === 'value' ? qValue(st.v)
+                      + (st.v.estimated ? ' · estimated' : '')
+                      + (st.v.resetsAtMs ? ' · resets ' + abs(st.v.resetsAtMs) : '')
+                    : st.kind === 'na' ? 'not on this plan'
+                    : st.kind === 'nocap' ? 'no local cap set' : 'unknown'}</span></div>`; })}
+            </div>`}
           </div>`; };
-        // Provider total: sum numeric windows across accounts, average
-        // percent-only ones. A credential registered twice is one quota,
-        // so upstream windows/balance count once per credential.
-        const providerQuota = () => { const totals = new Map(); const balances = new Map();
-          const seenCred = new Set(); let reporting = 0;
-          g.conns.filter((c) => c.enabled).forEach((c) => { const a = d.acct[c.id];
-            const uq = uqReadings.find((r) => r.connectionId === c.id
-              || (a && a.credential && r.credential === a.credential));
-            const cred = (a && a.credential) || (uq && uq.credential);
+        // Sum only at the top: one summed cell per fixed slot, same
+        // order as the cards, pace collapsed to a paused count. No
+        // per-account rows here — each account's quota is on its card.
+        // Numeric windows sum; percent-only windows average, labelled.
+        // A credential registered twice is one quota, so upstream
+        // windows/balance count once per credential (seenCred).
+        const summarySection = () => { const trusted = uqReadings.filter(uqTrusted);
+          const failed = uqReadings.filter((r) => !uqTrusted(r));
+          if (!qSchema.total && !uqReadings.length && !uqFetcher) return null;
+          const sums = new Map(qSchema.slots.map((s) => [s.key,
+            { slot:s, rem:0, lim:0, numeric:0, pcts:[], reporting:0, unknown:0, na:0, est:false }]));
+          const seenCred = new Set(); let reportingAccounts = 0, paused = 0;
+          g.conns.filter((c) => c.enabled).forEach((c) => { const vals = qValues(c);
+            const ev = qEvidence(c, vals);
+            if (vals.size) reportingAccounts++;
+            if (qSchema.pace.some((s) => { const v = vals.get(s.key);
+              return v && v.pct != null && v.pct <= 0; })) paused++;
+            const cred = (ev.a && ev.a.credential) || (ev.uq && ev.uq.credential);
             const dupCred = cred && seenCred.has(cred);
             if (cred) seenCred.add(cred);
-            // A shared credential's upstream window counts once; each
-            // account's own local cap is still its own budget.
-            const wins = quotaWindows(c).filter((w) => !dupCred || w.source === 'local');
-            if (wins.length || (a && a.balance != null && !dupCred)) reporting++;
-            wins.forEach((w) => { const key = [w.source, w.name, w.kind, w.unit].join('\u0000');
-              if (!totals.has(key)) totals.set(key, { name:w.name, kind:w.kind, unit:w.unit, source:w.source,
-                used:0, limit:0, remaining:0, numeric:0, pcts:[], accounts:0, lowest:null });
-              const t = totals.get(key); t.accounts++;
-              if (w.pct != null) t.lowest = t.lowest == null ? w.pct : Math.min(t.lowest, w.pct);
-              if (w.limit != null) { t.numeric++; t.used += w.used || 0;
-                t.limit += w.limit; t.remaining += w.remaining || 0; }
-              else if (w.pct != null) t.pcts.push(w.pct); });
-            if (a && a.balance != null && !dupCred) {
-              const cur = a.currency || 'USD';
-              balances.set(cur, (balances.get(cur) || 0) + (Number(a.balance) || 0)); } });
-          return { totals:[...totals.values()], balances:[...balances.entries()], reporting }; };
-        // Sum only: one headline total, other windows as one quiet
-        // line of sums. No per-account rows here — each account's own
-        // quota lives on its card below.
-        const summarySection = () => { const { totals, balances, reporting } = providerQuota();
-          const trusted = uqReadings.filter(uqTrusted);
-          const failed = uqReadings.filter((r) => !uqTrusted(r));
-          if (!totals.length && !balances.length && !uqReadings.length && !uqFetcher) return null;
-          const pctOf = (t) => t.numeric ? (t.limit ? t.remaining / t.limit * 100 : null)
-            : (t.pcts.length ? t.pcts.reduce((x, y) => x + y, 0) / t.pcts.length : null);
-          const primary = totals.filter((t) => t.numeric)
-              .sort((a, b2) => ((b2.source === 'upstream') - (a.source === 'upstream'))
-                || b2.limit - a.limit)[0] || totals[0] || null;
-          const others = totals.filter((t) => t !== primary);
+            qSchema.slots.forEach((slot) => { const t = sums.get(slot.key);
+              const st = qState(slot, vals, ev);
+              if (st.kind === 'value') { if (dupCred && slot.source !== 'local') return;
+                t.reporting++; const v = st.v;
+                if (v.estimated) t.est = true;
+                if (slot.balance) { t.numeric++; t.rem += v.remaining || 0; }
+                else if (v.limit != null) { t.numeric++; t.rem += v.remaining || 0; t.lim += v.limit; }
+                else if (v.pct != null) t.pcts.push(v.pct); }
+              else if (st.kind === 'unknown') t.unknown++;
+              else t.na++; }); });
           const resetMs = trusted.map((r) => num(r.resetsAtMs)).filter(Boolean)
             .sort((a, b2) => a - b2)[0];
-          const repN = primary ? primary.accounts : uqReadings.length ? trusted.length : reporting;
-          const repOf = uqReadings.length || g.conns.length;
-          const pct = primary ? pctOf(primary) : null;
-          const also = [...others.map((t) => qLabel(t) + ' ' + (t.numeric
-              ? fmtCompactN(t.remaining) + ' / ' + fmtCompactN(t.limit)
-                + (t.unit ? ' ' + t.unit : '') + ' left'
-              : Math.round(pctOf(t)) + '% left avg')),
-            ...(primary ? balances.map(([cur, amt]) => 'balance ' + cur + ' ' + amt) : [])];
+          const sumCell = (slot) => { const t = sums.get(slot.key);
+            const pct = t.lim ? t.rem / t.lim * 100
+              : t.pcts.length ? t.pcts.reduce((x, y) => x + y, 0) / t.pcts.length : null;
+            const big = !t.reporting ? '—'
+              : slot.balance ? qMoney(t.rem, slot.currency)
+              : t.numeric ? qFmt(t.rem, slot.unit)
+              : pct != null ? Math.round(pct) + '%' : '—';
+            const small = !t.reporting ? 'unknown'
+              : slot.balance ? 'credits left'
+              : t.numeric && t.lim ? '/ ' + qFmt(t.lim, slot.unit) + ' left'
+                  + (pct != null ? ' · ' + Math.round(pct) + '%' : '')
+              : t.numeric ? 'left'
+              : 'left avg';
+            const sub = (slot.balance
+                ? t.reporting + ' paid account' + (t.reporting === 1 ? '' : 's')
+                : t.reporting + ' reporting')
+              + (t.unknown ? ' · ' + t.unknown + ' unknown' : '')
+              + (t.est ? ' · est.' : '');
+            return html`<div class="pv2-sumcell" key=${slot.key}
+                title=${slot.label + ' sum · ' + sub
+                  + (t.na ? ' · ' + t.na + ' not on plan' : '')}>
+              <div class="sl">${slot.label}</div>
+              <div class="sv">${big} <small>${small}</small></div>
+              <div class="ss">${sub}</div></div>`; };
           return html`<section class="pv2-summary" aria-label="Upstream quota">
-            <div><h3>${uqReadings.length || uqFetcher ? 'Upstream quota' : 'Total quota'}</h3>
-              <div class="sub">${repN} of ${repOf} accounts reporting${resetMs
-                ? ' · resets ' + abs(resetMs) : primary ? '' : ' · no reading yet'}</div></div>
-            ${primary ? html`<div class="sum">
-              <div class="sumline"><span class="big">${primary.numeric
-                  ? fmtCompactN(primary.remaining) : Math.round(pct) + '%'}</span>
-                <span class="sub">${primary.numeric
-                  ? '/ ' + fmtCompactN(primary.limit) + (primary.unit ? ' ' + primary.unit : '')
-                    + ' left' + (pct != null ? ' · ' + Math.round(pct) + '%' : '')
-                  : 'left avg'}${primary.source === 'local' ? ' · local cap' : ''}</span></div>
-              <span class="pv2-keyquota" style="width:min(220px,100%)">${qBar(pct)}</span>
-            </div>` : balances.length ? html`<div class="sum">
-              <div class="sumline"><span class="big">${balances[0][0]} ${balances[0][1]}</span>
-                <span class="sub">credits left, summed</span></div></div>` : null}
-            <span class="sp"></span>
-            ${failed.length ? html`<span class="warn" role="status"
-              title=${'No trusted reading for ' + failed.length + ' account'
-                + (failed.length === 1 ? '' : 's') + (failed[0].error ? ': ' + failed[0].error : '')
-                + '. Their quota is unknown, not zero, and is not counted in the sum.'}>
-              ⚠ ${failed.length} reading${failed.length === 1 ? '' : 's'} failed</span>` : null}
-            ${(uqReadings.length || uqFetcher) ? html`<${Button} variant="ghost" sm icon="sync"
-              disabled=${uqBusy} title="Refreshes upstream quota for every provider, not just this one"
-              onClick=${async () => { setUqBusy(true);
-                try { const d = await api('/v1/quota/upstream/refresh', { method:'POST' });
-                  setUpstream(d || {}); say('Upstream quota refreshed'); }
-                catch (e) { say((e && e.message) || 'Refresh failed', false); }
-                setUqBusy(false); }}>Refresh<//>` : null}
-            ${also.length ? html`<div class="also">${also.join(' · ')}</div>` : null}
+            <div class="sumhead">
+              <h3>${uqReadings.length || uqFetcher ? 'Upstream quota' : 'Total quota'}</h3>
+              <span class="sub">${reportingAccounts} of ${g.conns.length} accounts reporting${resetMs
+                ? ' · resets ' + abs(resetMs) : qSchema.total ? '' : ' · no reading yet'}</span>
+              <span class="sp"></span>
+              ${failed.length ? html`<span class="warn" role="status"
+                title=${'No trusted reading for ' + failed.length + ' account'
+                  + (failed.length === 1 ? '' : 's') + (failed[0].error ? ': ' + failed[0].error : '')
+                  + '. Their quota is unknown, not zero, and is not counted in the sum.'}>
+                ⚠ ${failed.length} reading${failed.length === 1 ? '' : 's'} failed</span>` : null}
+              ${(uqReadings.length || uqFetcher) ? html`<${Button} variant="ghost" sm icon="sync"
+                disabled=${uqBusy} title="Refreshes upstream quota for every provider, not just this one"
+                onClick=${async () => { setUqBusy(true);
+                  try { const d = await api('/v1/quota/upstream/refresh', { method:'POST' });
+                    setUpstream(d || {}); say('Upstream quota refreshed'); }
+                  catch (e) { say((e && e.message) || 'Refresh failed', false); }
+                  setUqBusy(false); }}>Refresh<//>` : null}
+            </div>
+            ${qSchema.total > 0 && html`<div class="pv2-sumcells">
+              ${[...qSchema.allow, ...qSchema.long].map(sumCell)}
+              ${qSchema.pace.length > 0 && html`<div class="pv2-sumcell"
+                  title="Accounts whose pace window is at 0 right now. Pace refills itself and is never the headline.">
+                <div class="sl">Pace right now</div>
+                <div class="sv">${paused} <small>paused</small></div>
+                <div class="ss">refills itself</div></div>`}
+            </div>`}
             ${!uqReadings.length && uqFetcher && uqFetcher.requiredPermissions
               ? html`<div class="also">Token needs: ${uqFetcher.requiredPermissions} to read remaining quota. Refreshes every 15 minutes.</div>` : null}
           </section>`; };
@@ -1830,24 +2099,31 @@
           say('Proxy set: ' + (px.name || px.id) + ' (' + liveText + ')'
             + (dead ? ' · ' + dead + ' known-dead skipped' : ''));
           reload(); });
-        // One verdict per account: the newest test result wins, whether
-        // it came from a batch test in this tab (testRun) or the backend
-        // probe record (last_probe_*). Rendering both independently put
-        // "test ok" and "Test failed" chips on the same card.
+        // One verdict per account: the newest result wins, whether it
+        // came from a batch test in this tab (testRun), the backend
+        // probe record (last_probe_*), or a served-request failure
+        // (last_error). Rendering them independently put "test ok" and
+        // "Test failed" chips on the same card, and a stale last_error
+        // kept the dot red after a batch success (a manual test writes
+        // no request-ring entry, so last_error survives the reload).
+        // A backend verdict only supersedes the local one when its
+        // timestamp proves it is newer.
         const testVerdict = (c) => { const r = testRun && testRun.byId[c.id];
           if (!r || !c.enabled) return null;
           if (r.running) return { kind:'running', r };
           if (r.pending) return { kind:'pending', r };
           const probeAt = num(c.last_probe_at_ms), runAt = num(testRun.finishedAt);
           if (probeAt && runAt && probeAt > runAt) return null;
+          const errAt = num(c.last_error_at_ms);
+          if (c.last_error && errAt && runAt && errAt > runAt) return null;
           return { kind: r.valid ? 'ok' : 'fail', r }; };
         const testBadge = (c) => { const v = testVerdict(c); if (!v) return null;
           const r = v.r;
           const when = testRun.finishedAt
-            ? ' \u00b7 ' + new Date(testRun.finishedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) : '';
-          return v.kind === 'running' ? html`<${Badge} tone="warn" dot>testing\u2026<//>`
+            ? ' · ' + new Date(testRun.finishedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) : '';
+          return v.kind === 'running' ? html`<${Badge} tone="warn" dot>testing…<//>`
             : v.kind === 'pending' ? html`<${Badge}>queued<//>`
-            : v.kind === 'ok' ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' \u00b7 ' + r.latencyMs + 'ms' : ''}${when}<//>`
+            : v.kind === 'ok' ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}${when}<//>`
             : html`<${Badge} tone="err" dot title=${(r.error || 'Test failed') + (when ? ' (tested' + when + ')' : '')}
 >test failed${when}<//>`; };
         const effStatus = (c) => { const v = testVerdict(c);
@@ -1858,8 +2134,8 @@
             return { k:'err', label:'Test failed', tone:'err' };
           }
           if (v && v.kind === 'running') return { k:'cooldown', label:'Testing\u2026', tone:'warn' };
-          // A newer local success supersedes the stale probe verdict;
-          // other standing verdicts (auth, credits) still apply.
+          // A newer local success supersedes stale probe/last_error
+          // verdicts; other standing verdicts (auth, credits) apply.
           return rowStatus(c, p, !!(v && v.kind === 'ok')); };
         const hasVerdict = (c) => { const v = testVerdict(c);
           return !!(v && (v.kind === 'ok' || v.kind === 'fail')); };
@@ -1913,14 +2189,21 @@
                   say('Account deleted'); reload(); }); }} />
             </div>
           </div>`; };
-        // Option A card: name + #n/id + status dot, masked key/proxy
-        // line, chips, big quota number over a 5px bar, footer actions
+        // Compact fixed-slot card: name + #n/id + status dot with its
+        // text (OK next to the green dot), masked key/proxy line with
+        // plan chip, the provider's fixed quota slots, footer actions
         // with the Enabled switch on the right.
         const acctCard = (c) => { const st = effStatus(c);
-          const dotCls = !c.enabled ? 'off' : st.tone === 'err' ? 'err'
-            : st.tone === 'warn' ? 'warn' : '';
           const noQuota = !quotaWindows(c).length
             && !(d.acct[c.id] && d.acct[c.id].balance != null);
+          const noReading = c.enabled && st.k === 'ok' && noQuota && qSchema.total > 0;
+          const statusLabel = noReading ? 'No reading' : st.k === 'ok' ? 'OK' : st.label;
+          const statusTone = !c.enabled ? 'off' : noReading ? 'err'
+            : st.tone === 'err' ? 'err' : st.tone === 'warn' ? 'warn' : '';
+          const dotCls = statusTone;
+          const badges = [testBadge(c), pinBadge(c),
+            c.last_error && st.k === 'ok' && !hasVerdict(c)
+              ? html`<${Badge} tone="err" title=${c.last_error}>last error<//>` : null];
           const sub = [maskKey(c) || (oauthOf(c) ? 'OAuth' : 'no key'),
             cProxy(c) ? 'proxy ' + maskProxy(cProxy(c))
               : proxySel && proxySel.value ? 'proxy: provider assignment'
@@ -1933,26 +2216,21 @@
               <button class="pv2-acct-meta" title=${'Copy account ID · '
                   + (c.priority != null ? 'Priority #' + c.priority : 'List position (no priority set)')}
                 style="background:none;border:0;padding:0;cursor:pointer"
-                onClick=${() => copyText(c.id, 'account ID')}>#${g.conns.indexOf(c) + 1} · ${shortId(c.id)}</button>
-              <span class="pv2-dotwrap"><span class=${'pv2-dot' + (dotCls ? ' ' + dotCls : '')} role="img"
-                aria-label=${st.label} title=${st.label}></span>${st.k === 'ok' && c.enabled ? 'OK' : ''}</span>
+                onClick=${() => copyText(c.id, 'account ID')}>#${g.conns.indexOf(c) + 1}<span class="pv2-acct-idpart"> · ${shortId(c.id)}</span></button>
+              <span class=${'pv2-acct-status' + (statusTone ? ' ' + statusTone : '')}
+                title=${noReading
+                  ? 'No quota reading for this account yet. Unknown is not zero: it still routes, and selection learns from real errors.'
+                  : st.label}>
+                <span class=${'pv2-dot' + (dotCls ? ' ' + dotCls : '')} aria-hidden="true"></span>${statusLabel}</span>
             </div>
-            <div class="pv2-acct-sub" title=${sub}>${c.apiKeyFull && cKey(c)
+            <div class="pv2-acct-sub" title=${sub}><span class="pv2-acct-subtext">${c.apiKeyFull && cKey(c)
               ? html`<button title="Copy API key" onClick=${() => {
                   if (navigator.clipboard && navigator.clipboard.writeText)
                     navigator.clipboard.writeText(cKey(c))
                       .then(() => say('Copied API key'), () => say('Copy failed', false));
                   else say('Copy failed', false); }}>${maskKey(c)}</button>${sub.slice(maskKey(c).length)}`
-              : sub}</div>
-            <div class="pv2-chips">
-              ${testBadge(c)}
-              ${!hasVerdict(c) && st.k !== 'ok' && st.k !== 'off' && html`<${Badge} tone=${st.tone}>${st.label}<//>`}
-              ${!c.enabled && html`<${Badge}>disabled<//>`}
-              ${noQuota && c.enabled && html`<${Badge} tone="warn"
-                title="No quota reading for this account yet. Unknown is not zero: it still routes, and selection learns from real errors.">no reading<//>`}
-              ${pinBadge(c)}
-              ${c.last_error && st.k === 'ok' && !hasVerdict(c) && html`<${Badge} tone="err" title=${c.last_error}>last error<//>`}
-              ${p.freeTier && html`<${Badge} tone="accent">free tier<//>`}</div>
+              : sub}</span>${qPlanChip(c)}</div>
+            ${badges.some(Boolean) && html`<div class="pv2-chips">${badges}</div>`}
             ${quotaSection(c, true)}
             <div class="pv2-acts">
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test message<//>
