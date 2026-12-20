@@ -2487,8 +2487,7 @@
           if (!pre.conn) { say('No working account to test ' + m + ' with — '
             + pre.tried.length + ' enabled account'
             + (pre.tried.length === 1 ? '' : 's') + ' failed preflight'
-            + (pre.tried.length ? ' (' + pre.tried.map((t) => t.name + ': '
-              + (t.httpStatus ? 'HTTP ' + t.httpStatus + ' ' : '') + t.detail).join('; ') + ')' : ''),
+            + (pre.tried.length ? ' (' + pre.tried.map((t) => t.name + ': ' + t.detail).join('; ') + ')' : ''),
             false); reload(); return; }
           const c = pre.conn;
           const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
@@ -2565,7 +2564,7 @@
             run.preflightTotal = total; paint(true); });
           run.preflightTried = pre.tried;
           if (!pre.conn) {
-            run.running = false; run.phase = 'done';
+            run.running = false; run.phase = 'done'; run.accountName = '';
             run.cancelled = !!pre.cancelled || mtestCancel.current;
             targets.forEach((m) => { results[m] = { state:'skipped' }; });
             paint(true);
@@ -2573,8 +2572,7 @@
               ? 'Model tests cancelled during account preflight · nothing hidden'
               : 'No working account — ' + pre.tried.length + ' enabled account'
                 + (pre.tried.length === 1 ? '' : 's') + ' failed preflight ('
-                + pre.tried.map((t) => t.name + ': '
-                  + (t.httpStatus ? 'HTTP ' + t.httpStatus + ' ' : '') + t.detail).join('; ')
+                + pre.tried.map((t) => t.name + ': ' + t.detail).join('; ')
                 + ') · no models tested, nothing hidden', false);
             reload(); return; }
           const c = pre.conn;
