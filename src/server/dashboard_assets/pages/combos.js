@@ -486,12 +486,14 @@
       .cs-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--ui-err); flex: 0 0 auto; }
       .cs-dot.ok { background: var(--ui-ok); }
       .cs-chain { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
-      .cs-node { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; align-items: center; gap: var(--sp-2); height: 40px; padding: 0 var(--sp-2); border-bottom: 1px solid var(--table-cell-border); }
+      .cs-node { display: grid; grid-template-columns: 26px minmax(0, 1fr) auto; align-items: start; gap: var(--sp-2); min-height: 40px; padding: var(--sp-2); border-bottom: 1px solid var(--table-cell-border); box-sizing: border-box; }
       .cs-node.is-sel { background: var(--ci-color-accent-surface-subtle); }
-      .cs-ord { font-variant-numeric: tabular-nums; color: var(--color-text-muted); font-size: var(--fs-2); text-align: right; }
-      .cs-tmain { display: flex; flex-direction: column; min-width: 0; line-height: 1.3; }
+      .cs-ord { font-variant-numeric: tabular-nums; color: var(--color-text-muted); font-size: var(--fs-2); text-align: right; padding-top: 2px; }
+      .cs-tmain { display: flex; flex-direction: column; min-width: 0; line-height: 1.35; gap: 2px; }
       .cs-tmain code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .cs-chips { display: flex; gap: 4px; align-items: center; }
+      .cs-tmain .ui-small { overflow-wrap: anywhere; }
+      .cs-chips { display: flex; gap: 4px; align-items: center; padding-top: 1px; }
+      .cb-wrap-anywhere { overflow-wrap: anywhere; }
       .cs-stat { display: flex; align-items: baseline; justify-content: space-between; gap: var(--sp-2); padding: 6px 0; border-bottom: 1px solid var(--table-cell-border); font-size: var(--fs-3); }
       .cs-stat b { font-variant-numeric: tabular-nums; font-weight: 650; }
       .cs-bymodel { display: flex; flex-direction: column; }
@@ -1725,12 +1727,12 @@
                 const chosen = test.candidates.find(candidateReachable) === c;
                 const meta = candidateText(c);
                 return html`<li class=${'cs-node' + (chosen ? ' is-sel' : '')}><span class="cs-ord">${i + 1}</span>
-                <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
+                <span class="cs-tmain"><code title=${c.provider + (c.model ? '/' + c.model : '')}>${c.provider}${c.model ? '/' + c.model : ''}</code>
                   <span class="ui-small ui-muted">${chosen ? 'first reachable' : uiSkipReason(c) ? `would skip — ${uiSkipReason(c)}` : 'fallback'}${meta ? ` · ${meta}` : ''}</span></span>
                 <span class="cs-chips"><${Badge} tone=${uiSkipReason(c) ? 'warn' : candidateReachable(c) ? 'ok' : 'err'}>${uiSkipReason(c) ? 'would skip' : c.modelBanned ? 'model banned' : candidateReachable(c) ? 'reachable' : 'unavailable'}<//></span></li>`;
               })}</ol>
               ${test.candidates.length > 50 ? html`<div class="ui-small ui-muted">+${test.candidates.length - 50} more candidates not shown.</div>` : null}
-              ${test.skipReasons && test.skipReasons.length ? html`<div class="ui-small ui-muted">Skipped steps: ${test.skipReasons.slice(0, 20).map((r) => `step ${r.step} (${r.target}) — ${r.reason}`).join(' · ')}${test.skipReasons.length > 20 ? ` · +${test.skipReasons.length - 20} more` : ''}</div>` : null}`)
+              ${test.skipReasons && test.skipReasons.length ? html`<div class="ui-small ui-muted cb-wrap-anywhere">Skipped steps: ${test.skipReasons.slice(0, 20).map((r) => `step ${r.step} (${r.target}) — ${r.reason}`).join(' · ')}${test.skipReasons.length > 20 ? ` · +${test.skipReasons.length - 20} more` : ''}</div>` : null}`)
             : html`<div class="ui-small ui-muted">Test routing checks these edits without saving.</div>`}
           ${probe ? (probe.error
             ? html`<${ErrorBox} message=${`Probe failed — ${probe.error}`} />`
@@ -1740,12 +1742,12 @@
                 const meta = candidateText(c);
                 const attempts = Array.isArray(c.attempts) ? c.attempts : [];
                 return html`<li class="cs-node"><span class="cs-ord">${i + 1}</span>
-                <span class="cs-tmain"><code>${c.provider}${c.model ? '/' + c.model : ''}</code>
+                <span class="cs-tmain"><code title=${c.provider + (c.model ? '/' + c.model : '')}>${c.provider}${c.model ? '/' + c.model : ''}</code>
                   <span class="ui-small ui-muted">${skipped ? 'skipped, not tested' : c.servedBy ? `served by ${c.servedBy}` : 'tested'}${c.latency_ms != null && !skipped ? ` · ${c.latency_ms} ms` : ''}${c.detail ? ` · ${c.detail}` : ''}${meta ? ` · ${meta}` : ''}${attempts.length > 1 ? ` · ${attempts.length} accounts tried: ${attempts.map((a) => `${a.connection || a.connectionId} ${a.skipped ? 'skipped' : a.ok ? 'ok' : 'failed'}`).join(', ')}` : ''}</span></span>
                 <span class="cs-chips"><${Badge} tone=${skipped ? 'warn' : c.ok ? 'ok' : 'err'}>${skipped ? 'skipped' : c.ok ? 'ok' : 'failed'}<//></span></li>`;
               })}</ol>
               ${probe.candidates.length > 50 ? html`<div class="ui-small ui-muted">+${probe.candidates.length - 50} more candidates not shown.</div>` : null}
-              ${probe.skipReasons && probe.skipReasons.length ? html`<div class="ui-small ui-muted">Skipped steps: ${probe.skipReasons.slice(0, 20).map((r) => `step ${r.step} (${r.target}) — ${r.reason}`).join(' · ')}</div>` : null}`) : null}
+              ${probe.skipReasons && probe.skipReasons.length ? html`<div class="ui-small ui-muted cb-wrap-anywhere">Skipped steps: ${probe.skipReasons.slice(0, 20).map((r) => `step ${r.step} (${r.target}) — ${r.reason}`).join(' · ')}</div>` : null}`) : null}
         <//>
         <div class="cb-editor-foot">
           <${Button} variant="ghost" onClick=${(e) => { if (!dirty || window.uiArmConfirm(e.currentTarget, 'Confirm discard')) setPage('combos'); }}>Cancel<//>
@@ -1783,14 +1785,14 @@
         const meta = candidateText(c);
         return `<li class="cs-node${c === chosen ? ' is-sel' : ''}">
           <span class="cs-ord">${i + 1}</span>
-          <span class="cs-tmain"><code>${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}</code>
+          <span class="cs-tmain"><code title="${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}">${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}</code>
             <span class="ui-small ui-muted">${c === chosen ? 'first reachable' : uiSkipReason(c) ? `would skip — ${esc(uiSkipReason(c))}` : 'fallback'}${meta ? ` · ${esc(meta)}` : ''}</span></span>
           <span class="cs-chips"><span class="ui-chip ${uiSkipReason(c) ? 'warn' : ok ? 'ok' : 'err'}"><span class="ui-dot"></span>${esc(uiSkipReason(c) ? 'would skip' : c.modelBanned ? 'model banned' : ok ? 'reachable' : 'unavailable')}</span></span>
         </li>`;
       }).join('')}</ol>${chain.length > 50 ? `<div class="ui-small ui-muted">+${chain.length - 50} more candidates not shown.</div>` : ''}
-      ${skipReasons.length ? `<div class="ui-small ui-muted">Skipped steps: ${skipReasons.slice(0, 20).map((r) => `step ${esc(r.step)} (${esc(r.target)}) — ${esc(r.reason)}`).join(' · ')}${skipReasons.length > 20 ? ` · +${skipReasons.length - 20} more` : ''}</div>` : ''}`
+      ${skipReasons.length ? `<div class="ui-small ui-muted cb-wrap-anywhere">Skipped steps: ${skipReasons.slice(0, 20).map((r) => `step ${esc(r.step)} (${esc(r.target)}) — ${esc(r.reason)}`).join(' · ')}${skipReasons.length > 20 ? ` · +${skipReasons.length - 20} more` : ''}</div>` : ''}`
       : `<div class="ui-empty">${ICON('block')}<div>No resolved steps.</div></div>
-         ${skipReasons.length ? `<div class="ui-small ui-muted">Skipped steps: ${skipReasons.map((r) => `step ${esc(r.step)} (${esc(r.target)}) — ${esc(r.reason)}`).join(' · ')}</div>` : ''}`;
+         ${skipReasons.length ? `<div class="ui-small ui-muted cb-wrap-anywhere">Skipped steps: ${skipReasons.map((r) => `step ${esc(r.step)} (${esc(r.target)}) — ${esc(r.reason)}`).join(' · ')}</div>` : ''}`;
   }
 
   // ════════════════════════════════════════════════════════════════════
@@ -1871,11 +1873,11 @@
           const chosenDry = dry.candidates.find(candidateReachable) === c;
           return `<li class="cs-node${chosenDry ? ' is-sel' : ''}">
           <span class="cs-ord">${i + 1}</span>
-          <span class="cs-tmain"><code>${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}</code>
+          <span class="cs-tmain"><code title="${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}">${esc(c.provider)}${c.model ? '/' + esc(c.model) : ''}</code>
             <span class="ui-small ui-muted">${chosenDry ? 'first reachable' : uiSkipReason(c) ? `would skip — ${esc(uiSkipReason(c))}` : 'fallback'}${candidateText(c) ? ` · ${esc(candidateText(c))}` : ''}</span></span>
           <span class="cs-chips"><span class="ui-chip ${uiSkipReason(c) ? 'warn' : candidateReachable(c) ? 'ok' : 'err'}"><span class="ui-dot"></span>${esc(uiSkipReason(c) ? 'would skip' : c.modelBanned ? 'model banned' : candidateReachable(c) ? 'reachable' : 'unavailable')}</span></span>
         </li>`; }).join('')}</ol>
-        ${dry.skipReasons && dry.skipReasons.length ? `<div class="ui-small ui-muted">Skipped steps: ${dry.skipReasons.slice(0, 10).map((r) => `step ${esc(r.step)} (${esc(r.target)}) — ${esc(r.reason)}`).join(' · ')}</div>` : ''}
+        ${dry.skipReasons && dry.skipReasons.length ? `<div class="ui-small ui-muted cb-wrap-anywhere">Skipped steps: ${dry.skipReasons.slice(0, 10).map((r) => `step ${esc(r.step)} (${esc(r.target)}) — ${esc(r.reason)}`).join(' · ')}</div>` : ''}
         ${dry.candidates.length > 6 ? `<div class="ui-small ui-muted">+${dry.candidates.length - 6} more candidates not shown.</div>` : ''}
       </div>` : ''}`;
   }
