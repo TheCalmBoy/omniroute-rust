@@ -98,3 +98,16 @@ fn only_appearance_and_session_stay_browser_local() {
     // Migration reads then removes the old local copies.
     assert!(APP_JS.contains("storeRemove(k)"));
 }
+
+const UI_CSS: &str = include_str!("../src/server/dashboard_assets/ui/ui.css");
+const KEYS_JS: &str = include_str!("../src/server/dashboard_assets/pages/keys.js");
+
+#[test]
+fn armed_confirm_never_overlaps_row_actions() {
+    // "Confirm rotate" inside a 30px icon button spilled over the
+    // neighbouring actions; armed buttons grow in flow instead.
+    assert!(UI_CSS.contains(".ui-armed {"));
+    assert!(UI_CSS.contains("width: auto !important"));
+    assert!(KEYS_JS.contains(".keys-actions .ui-armed"));
+    assert!(KEYS_JS.contains("flex-wrap: wrap"));
+}
