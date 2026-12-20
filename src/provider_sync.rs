@@ -178,7 +178,13 @@ async fn sync_one(
     }
 
     // Upsert the connection with updated synced_models and metadata.
-    let mut updated_conn = conn.clone();
+    // Re-read the stored row first: the sync ran against a snapshot,
+    // and writing it back whole would revert edits (or resurrect a
+    // deleted account) made while the upstream call was in flight.
+    // Only the synced fields are ours to update.
+    let Some(mut updated_conn) = state.provider_connections.get(&conn.id) else {
+        return Err("connection deleted during sync".to_string());
+    };
     updated_conn.synced_models = models.clone();
     updated_conn.model_metadata = metadata;
     updated_conn.synced_at_ms = crate::server::security::now_ms();

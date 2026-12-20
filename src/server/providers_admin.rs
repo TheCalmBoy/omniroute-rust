@@ -916,11 +916,8 @@ impl ProviderConnectionStore {
     /// here too so no caller can overwrite a secret with its own mask.
     pub fn set_extras(&self, id: &str, extras: ConnectionExtras) -> Result<(), String> {
         reject_masked_header_values(&extras.headers)?;
-        let mut snapshot = self
-            .extras
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut guard = self.extras.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = guard.clone();
         let extras = extras.normalized();
         if extras.is_empty() {
             snapshot.remove(id);
@@ -928,7 +925,7 @@ impl ProviderConnectionStore {
             snapshot.insert(id.to_string(), extras);
         }
         self.persist_extras(&snapshot)?;
-        *self.extras.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        *guard = snapshot;
         Ok(())
     }
 
@@ -1085,44 +1082,44 @@ impl ProviderConnectionStore {
     }
 
     pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
-        let mut snapshot = self
-            .connections
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // Hold the write lock across read-modify-persist-replace, like
+        // reorder/batch-visibility: immediate model syncs upsert in the
+        // background while the operator adds accounts, and a snapshot
+        // taken before a concurrent create would otherwise replace the
+        // roster without it — silently deleting the new account.
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = connections.clone();
         if let Some(pos) = snapshot.iter().position(|x| x.id == conn.id) {
             snapshot[pos] = conn;
         } else {
             snapshot.push(conn);
         }
         self.persist(&snapshot)?;
-        *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
+        *connections = snapshot;
         Ok(())
     }
 
     /// Remove the connection and everything keyed to it, so a re-created id
     /// does not inherit a dead account's headers.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        let mut snapshot = self
-            .connections
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        // Same lock discipline as upsert: a background sync replacing
+        // the roster from a pre-delete snapshot would resurrect the
+        // removed account (and drop concurrently created ones).
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = connections.clone();
         let before = snapshot.len();
         snapshot.retain(|x| x.id != id);
         if snapshot.len() == before {
             return Ok(false);
         }
         self.persist(&snapshot)?;
-        *self.connections.write().unwrap_or_else(|e| e.into_inner()) = snapshot;
-        let mut extras = self
-            .extras
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        *connections = snapshot;
+        drop(connections);
+        let mut extras_guard = self.extras.write().unwrap_or_else(|e| e.into_inner());
+        let mut extras = extras_guard.clone();
         if extras.remove(id).is_some() {
             self.persist_extras(&extras)?;
-            *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+            *extras_guard = extras;
         }
         Ok(true)
     }

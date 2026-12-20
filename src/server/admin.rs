@@ -870,7 +870,7 @@ pub async fn provider_connections_list(
 /// Refresh a just-created or just-edited connection without waiting for the
 /// background cadence. A dashboard connection starts with an empty model list,
 /// so the operator would otherwise see no models until the next TTL round.
-fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnection) {
+pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnection) {
     if !conn.enabled {
         return;
     }
@@ -994,10 +994,18 @@ pub async fn provider_connections_update(
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
-    if let Some(k) = body.get("api_key").and_then(|x| x.as_str()) {
+    if let Some(k) = body
+        .get("api_key")
+        .or_else(|| body.get("apiKey"))
+        .and_then(|x| x.as_str())
+    {
         conn.api_key = Some(k.to_string());
     }
-    if let Some(b) = body.get("baseUrl").and_then(|x| x.as_str()) {
+    if let Some(b) = body
+        .get("baseUrl")
+        .or_else(|| body.get("base_url"))
+        .and_then(|x| x.as_str())
+    {
         conn.base_url = Some(b.to_string());
     }
     if let Some(n) = body.get("name").and_then(|x| x.as_str()) {
@@ -1006,7 +1014,11 @@ pub async fn provider_connections_update(
     if let Some(e) = body.get("enabled").and_then(|x| x.as_bool()) {
         conn.enabled = e;
     }
-    if let Some(a) = body.get("api_type").and_then(|x| x.as_str()) {
+    if let Some(a) = body
+        .get("api_type")
+        .or_else(|| body.get("apiType"))
+        .and_then(|x| x.as_str())
+    {
         conn.api_type = Some(a.to_string());
     }
     // `null` (or an empty string) clears a custom chat path and returns the
@@ -1256,7 +1268,7 @@ pub fn apply_connection(
     state: &Arc<AppState>,
     conn: &mut ProviderConnection,
 ) -> Result<(), String> {
-    for field in [&mut conn.api_key, &mut conn.base_url] {
+    for field in [&mut conn.api_key, &mut conn.base_url, &mut conn.api_type] {
         if field
             .as_deref()
             .map(str::trim)
@@ -1783,9 +1795,16 @@ pub async fn provider_connections_delete(
         return crate::errors::ApiError::new(500, e).into();
     }
     state.audit("provider_connection.remove", format!("id={id}"), true);
-    if !crate::registry::static_registry()
-        .iter()
-        .any(|e| e.id == conn.provider)
+    // A dynamic provider's registry entry is shared by every account on
+    // it: unregister only when the last connection goes, or deleting
+    // one key silently unroutes all its siblings until a restart.
+    let siblings_remain = state
+        .provider_connections
+        .with_connections(|conns| conns.iter().any(|c| c.provider == conn.provider));
+    if !siblings_remain
+        && !crate::registry::static_registry()
+            .iter()
+            .any(|e| e.id == conn.provider)
     {
         state.registry.unregister(&conn.provider);
     }
