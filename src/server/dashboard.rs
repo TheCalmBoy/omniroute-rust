@@ -1292,7 +1292,8 @@ fn merged_logs(
     let durable_total = durable.total.saturating_sub(dup_total);
     let mut maps: FacetMaps = durable
         .facets
-        .into_iter()
+        .iter()
+        .map(|(dim, values)| (*dim, values.clone()))
         .map(|(dim, values)| (dim, values.into_iter().collect()))
         .collect();
     let add_maps = |maps: &mut FacetMaps, other: FacetMaps, sign: i64| {
