@@ -332,7 +332,7 @@ label.keys-opt {
   min-height: 40px;
 }
 .keys-row:last-child { border-bottom: 0; }
-.keys-off { opacity: .78; filter: grayscale(.4); }
+.keys-off { opacity: .55; filter: grayscale(.7); }
 .keys-off:hover, .keys-off:focus-within { opacity: .85; filter: grayscale(.3); }
 .keys-row code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
