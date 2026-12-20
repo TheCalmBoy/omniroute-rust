@@ -1160,7 +1160,7 @@ fn open_connection(path: &Path) -> DbResult<Connection> {
         "PRAGMA auto_vacuum = INCREMENTAL;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA cache_size = -4000;
+         PRAGMA cache_size = -1024;
          PRAGMA temp_store = MEMORY;",
     )?;
     Ok(conn)
@@ -1448,6 +1448,10 @@ fn start_sqlite(
     let path = dir.join(DB_FILE);
     let conn = open_connection(&path)?;
     ensure_schema(&conn)?;
+    // First-boot index/FTS/facet backfills over a large imported
+    // history leave SQLite holding tens of MB of cache; hand it
+    // back so idle RSS reflects the gateway, not the migration.
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
     let _ = crate::set_file_mode_600(&path);
     migrate_jsonl_dir(&conn, dir, "history")?;
     migrate_jsonl_dir(&conn, dir, "audit")?;
@@ -3483,7 +3487,7 @@ mod tests {
         let cache: i64 = conn
             .query_row("PRAGMA cache_size", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cache, -4000, "4 MB page cache cap");
+        assert_eq!(cache, -1024, "1 MB page cache cap");
     }
 
     #[test]
