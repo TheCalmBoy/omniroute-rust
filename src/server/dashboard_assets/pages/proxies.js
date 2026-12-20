@@ -133,8 +133,11 @@
     masterSaving: false,
     testRun: null, // {total, done, currentId, currentName, hit, hitsPerProxy, cancelled, finished}
     testResults: new Map(), // id -> {hits: [{ok, latency_ms, status, error}], done}
+    poolShown: 100, // windowed pool rows; Show more grows by 100
+    testAbort: null, // AbortController for the in-flight test run
   };
   const TEST_HITS_PER_PROXY = 5;
+  const TEST_CONCURRENCY = 6; // bounded: 300 dead proxies must not take 15 min sequential, nor stampede
 
   const say = (m, ok) => { try { toast(m, ok !== false); } catch (e) { /* headless */ } };
   const write = (path, opts) => (typeof apiDetailed === 'function' ? apiDetailed(path, opts) : api(path, opts));
@@ -356,7 +359,7 @@
     const okHits = r.hits.filter((h) => h.ok);
     const lat = okHits.map((h) => num(h.latency_ms)).filter((n) => n > 0);
     const avg = lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : 0;
-    const running = state.testRun && !state.testRun.finished && state.testRun.currentId === p.id;
+    const running = !!(state.testRun && !state.testRun.finished && state.testing.has(p.id));
     const lastBad = [...r.hits].reverse().find((h) => !h.ok);
     // A run where every hit landed in the same non-ok state is named by
     // that state ("Not probed — proxies off", "Chain proxy failed"), not
@@ -508,7 +511,11 @@
   }
 
   function poolCard(rows) {
-    const body = rows.map(rowHtml).join('');
+    // Windowed: 300 rows repainted via innerHTML on every test tick
+    // was the scale jank. Exceptions stay reachable via search/filter;
+    // Show more grows the window in bounded steps.
+    const shown = rows.slice(0, state.poolShown);
+    const body = shown.map(rowHtml).join('');
     return `<section class="ui-card"><div class="px-table-wrap" tabindex="0" aria-label="Proxy pool">
       <table class="ui-tbl">
         <thead><tr>
@@ -521,9 +528,12 @@
         </tr></thead>
         <tbody>${body}</tbody>
       </table></div>
-      <div class="ui-card-foot"><span>${rows.length === state.proxies.length
+      <div class="ui-card-foot"><span>${shown.length < rows.length
+        ? 'Showing ' + shown.length + ' of ' + rows.length + ' matching proxies'
+        : rows.length === state.proxies.length
         ? state.proxies.length + ' ' + (state.proxies.length === 1 ? 'proxy' : 'proxies')
-        : rows.length + ' of ' + state.proxies.length + ' proxies'}</span></div>
+        : rows.length + ' of ' + state.proxies.length + ' proxies'}</span>
+        ${shown.length < rows.length ? `<button class="ui-btn ghost sm" data-act="pool-more">Show more (${rows.length - shown.length} left)</button>` : ''}</div>
     </section>`;
   }
 
@@ -658,7 +668,8 @@
     const otherProxies = results.filter((r) => r.done && resultClass(r) === 'other').length;
     const title = run.finished
       ? (run.cancelled ? 'Proxy test cancelled' : 'Proxy test finished')
-      : 'Testing proxies — ' + run.currentName + ' · hit ' + run.hit + '/' + run.hitsPerProxy;
+      : 'Testing proxies — ' + state.testing.size + ' at a time (max ' + TEST_CONCURRENCY + ')'
+        + (run.currentName ? ' · latest ' + run.currentName : '');
     return `<section class="ui-card px-test-progress" id="px-test-progress" aria-label="Proxy test progress">
       <div class="px-test-head"><b>${esc(title)}</b>
         <span class="ui-small ui-muted" role="status">${run.done}/${run.total} proxies · ${doneHits}/${totalHits} hits${skippedHits ? ' · ' + skippedHits + ' skipped (dead)' : ''} · ${okProxies} reachable${failedProxies ? ' · ' + failedProxies + ' failed' : ''}${otherProxies ? ' · ' + otherProxies + ' not probed or chain issue' : ''}</span>
@@ -1168,79 +1179,95 @@
     }
   }
 
-  // Sequential by design: one proxy at a time, with the progress card and
-  // that proxy's row updated after every hit. A live exit gets all five
-  // hits (one proves almost nothing about a flaky exit; five show the
-  // pattern), but a dead verdict before any success stops that proxy at
-  // once — re-dialling a corpse four more times only burns timeouts.
+  // Bounded concurrency: up to TEST_CONCURRENCY proxies at once, hits
+  // sequential per proxy. A live exit gets all five hits (one proves
+  // almost nothing about a flaky exit; five show the pattern), but a
+  // dead verdict before any success stops that proxy at once —
+  // re-dialling a corpse four more times only burns timeouts. Cancel
+  // aborts in-flight probes via AbortController, not just between
+  // hits; an aborted hit is not recorded as a failure verdict.
   async function runProxyTests(rows) {
     if (state.testRun && !state.testRun.finished) return;
     if (!rows.length) { say('Nothing to test', false); return; }
     state.testResults = new Map();
+    state.testAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
     state.testRun = {
       total: rows.length, done: 0, doneHits: 0, skippedHits: 0,
       currentId: null, currentName: '', hit: 0,
       hitsPerProxy: TEST_HITS_PER_PROXY, cancelled: false, finished: false,
     };
     paint();
-    for (const proxy of rows) {
-      if (state.testRun.cancelled) break;
-      const result = { hits: [], done: false };
-      state.testResults.set(proxy.id, result);
-      state.testing.add(proxy.id);
-      state.testRun.currentId = proxy.id;
-      state.testRun.currentName = proxy.name || proxy.id;
-      for (let hit = 1; hit <= TEST_HITS_PER_PROXY; hit += 1) {
-        if (state.testRun.cancelled) break;
-        state.testRun.hit = hit;
+    let next = 0;
+    const worker = async () => {
+      while (next < rows.length) {
+        if (state.testRun.cancelled) return;
+        const proxy = rows[next++];
+        const result = { hits: [], done: false };
+        state.testResults.set(proxy.id, result);
+        state.testing.add(proxy.id);
+        state.testRun.currentId = proxy.id;
+        state.testRun.currentName = proxy.name || proxy.id;
         updateTestUi(proxy.id);
-        try {
-          const v = await api('/v1/proxies/' + encodeURIComponent(proxy.id) + '/test', { method: 'POST' });
-          // PX-06 state wins; an older gateway only sends ok/error.
-          const hitState = (v && typeof v.state === 'string' && v.state)
-            || (v && v.ok ? 'ok' : 'failed');
-          result.hits.push({
-            ok: hitState === 'ok',
-            state: hitState,
-            detail: (v && v.detail) || '',
-            scope: (v && v.scope) || '',
-            target: targetText(v, ''),
-            exit: exitText(v, ''),
-            chainExit: (v && (v.chain_exit_ip || v.chain_exit_host)) || '',
-            chainId: (v && v.chain_proxy_id) || '',
-            latency_ms: num(v && v.latency_ms),
-            status: v && v.status,
-            error: hitState === 'failed' ? ((v && v.error) || '') : '',
-          });
-        } catch (e) {
-          result.hits.push({ ok: false, state: 'failed', detail: '', scope: '', target: '', exit: '', chainExit: '', chainId: '', latency_ms: 0, error: (e && e.message) || 'Test failed' });
+        for (let hit = 1; hit <= TEST_HITS_PER_PROXY; hit += 1) {
+          if (state.testRun.cancelled) break;
+          state.testRun.hit = hit;
+          try {
+            const v = await api('/v1/proxies/' + encodeURIComponent(proxy.id) + '/test',
+              { method: 'POST', signal: state.testAbort ? state.testAbort.signal : undefined });
+            if (state.testRun.cancelled) break;
+            // PX-06 state wins; an older gateway only sends ok/error.
+            const hitState = (v && typeof v.state === 'string' && v.state)
+              || (v && v.ok ? 'ok' : 'failed');
+            result.hits.push({
+              ok: hitState === 'ok',
+              state: hitState,
+              detail: (v && v.detail) || '',
+              scope: (v && v.scope) || '',
+              target: targetText(v, ''),
+              exit: exitText(v, ''),
+              chainExit: (v && (v.chain_exit_ip || v.chain_exit_host)) || '',
+              chainId: (v && v.chain_proxy_id) || '',
+              latency_ms: num(v && v.latency_ms),
+              status: v && v.status,
+              error: hitState === 'failed' ? ((v && v.error) || '') : '',
+            });
+          } catch (e) {
+            if (state.testRun.cancelled) break; // aborted: no verdict
+            result.hits.push({ ok: false, state: 'failed', detail: '', scope: '', target: '', exit: '', chainExit: '', chainId: '', latency_ms: 0, error: (e && e.message) || 'Test failed' });
+          }
+          state.testRun.doneHits += 1;
+          updateTestUi(proxy.id);
+          // Fail fast: until a hit succeeds, any non-ok verdict is the
+          // answer for this proxy; skip its remaining hits. Once one
+          // hit is ok the exit is alive and earns the full five.
+          const lastHit = result.hits[result.hits.length - 1];
+          if (lastHit && !lastHit.ok && !result.hits.some((h) => h.ok)) {
+            state.testRun.skippedHits += TEST_HITS_PER_PROXY - hit;
+            break;
+          }
         }
-        state.testRun.doneHits += 1;
+        state.testing.delete(proxy.id);
+        if (!state.testRun.cancelled) {
+          result.done = true;
+          state.testRun.done += 1;
+        }
         updateTestUi(proxy.id);
-        // Fail fast: until a hit succeeds, any non-ok verdict — failed,
-        // chain/path failure, a gate that never dialled — is the answer
-        // for this proxy; skip its remaining hits and move on. Once one
-        // hit is ok the exit is alive and earns the full five.
-        const lastHit = result.hits[result.hits.length - 1];
-        if (lastHit && !lastHit.ok && !result.hits.some((h) => h.ok)) {
-          state.testRun.skippedHits += TEST_HITS_PER_PROXY - hit;
-          break;
-        }
       }
-      result.done = true;
-      state.testing.delete(proxy.id);
-      state.testRun.done += 1;
-      updateTestUi(proxy.id);
-    }
+    };
+    await Promise.all(Array.from(
+      { length: Math.min(TEST_CONCURRENCY, rows.length) }, () => worker()));
     state.testRun.finished = true;
     state.testRun.currentId = null;
+    state.testAbort = null;
     const results = [...state.testResults.values()].filter((r) => r.done);
     const ok = results.filter((r) => resultClass(r) === 'ok').length;
     const fail = results.filter((r) => resultClass(r) === 'failed').length;
     const other = results.length - ok - fail;
     const chainBad = results.some((r) => r.hits.some((h) => isChainState(h.state)));
     const summary = ok + ' reachable' + (fail ? ' · ' + fail + ' failed' : '')
-      + (other ? ' · ' + other + ' not probed or chain issue' : '');
+      + (other ? ' · ' + other + ' not probed or chain issue' : '')
+      + (state.testRun.cancelled
+        ? ' · ' + (state.testRun.total - results.length) + ' not finished' : '');
     say(state.testRun.cancelled ? 'Proxy test cancelled — ' + summary : summary,
       fail === 0 && !chainBad && !state.testRun.cancelled);
     await refresh(true);
@@ -1259,7 +1286,7 @@
   }
   function testAllLabel() {
     const shown = visibleProxies().filter((p) => p.enabled).length;
-    return 'Test ' + shown + ' shown · ' + TEST_HITS_PER_PROXY + ' hits each if alive, sequential';
+    return 'Test ' + shown + ' matching · ' + TEST_HITS_PER_PROXY + ' hits each if alive, ' + TEST_CONCURRENCY + ' at a time';
   }
 
   const acts = {
@@ -1267,7 +1294,9 @@
     add: () => openProxyDrawer(null),
     batch: () => openBatchDrawer(),
     'test-all': () => testAll(),
-    'test-cancel': () => { if (state.testRun) { state.testRun.cancelled = true; updateTestUi(state.testRun.currentId); } },
+    'test-cancel': () => { if (state.testRun) { state.testRun.cancelled = true;
+      if (state.testAbort) { try { state.testAbort.abort(); } catch (e) {} }
+      updateTestUi(state.testRun.currentId); } },
     'test-clear': () => { state.testRun = null; state.testResults = new Map(); paint(); },
     'upstream-save': () => saveUpstream(),
     'master-toggle': async (el) => {
@@ -1314,7 +1343,8 @@
       if (q) q.value = '';
       paint();
     },
-    kind: (el) => { state.kind = el.dataset.kind || ''; paint(); },
+    kind: (el) => { state.kind = el.dataset.kind || ''; state.poolShown = 100; paint(); },
+    'pool-more': () => { state.poolShown += 100; paint(); },
     test: (el) => testProxy(el.dataset.id),
     toggle: async (el) => {
       const on = el.dataset.on === '1';
@@ -1401,7 +1431,7 @@
     root.addEventListener('input', (e) => {
       const el = e.target;
       if (!el) return;
-      if (el.id === 'px-q') { state.q = el.value; paint(); }
+      if (el.id === 'px-q') { state.q = el.value; state.poolShown = 100; paint(); }
     });
   }
 

@@ -449,13 +449,20 @@
     if (pct != null) pct = Math.min(100, Math.max(0, pct));
     return { name: w.name || '', kind: w.kind || 'window', unit: w.unit || '',
       used, limit, remaining, pct, resetsAtMs: finiteOrNull(w.resetsAtMs || w.resetAtMs),
-      status: w.status || '', source: w.source || source };
+      status: w.status || '', source: w.source || source, sharedKey: w.sharedKey || null };
   }
 
   function windowSource(a) {
-    let base = String(a.source || a.groupSource || 'upstream').split(' · ')[0].trim() || 'upstream';
-    return a.probe && base.indexOf(a.probe) !== 0 ? a.probe + ' · ' + base : base;
+    // Plain labels, never raw fetcher/probe ids: an upstream reading
+    // is an upstream reading whichever fetcher produced it.
+    if (a.upstreamReading) return 'upstream reading';
+    const raw = String(a.source || a.groupSource || 'upstream');
+    if (raw === 'upstream') return 'upstream';
+    if (raw === 'local') return 'local';
+    if (raw === 'error' || raw === 'unknown') return raw === 'error' ? 'upstream (read failed)' : 'upstream (no reading)';
+    return raw;
   }
+  const isUpstreamSource = (src) => /^upstream/.test(String(src || ''));
 
   function addWindows(row, wins, source) {
     const keyOf = (w) => [w.name || '', w.kind, w.unit].join('\u0000');
@@ -466,9 +473,16 @@
       const at = row.windows.findIndex((x) => keyOf(x) === key);
       if (at < 0) { row.windows.push(w); continue; }
       const old = row.windows[at];
-      if ((w.source === 'upstream' && old.source !== 'upstream')
+      // Same name+kind+unit from two sources is one budget reported
+      // twice; the upstream reading wins. Distinct names (rpm vs tpm,
+      // local tpd cap vs unnamed upstream allocation) never reach
+      // here — their keys differ, so both stay visible.
+      if ((isUpstreamSource(w.source) && !isUpstreamSource(old.source))
         || (old.limit == null && w.limit != null)
-        || (old.limit == null && w.pct != null && (old.pct == null || w.pct < old.pct))) row.windows[at] = w;
+        || (old.limit == null && w.pct != null && (old.pct == null || w.pct < old.pct))) {
+        w.sharedKey = w.sharedKey || old.sharedKey;
+        row.windows[at] = w;
+      } else if (w.sharedKey && !old.sharedKey) old.sharedKey = w.sharedKey;
     }
     row.windows.sort((a, b) => (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
       || (a.name || '').localeCompare(b.name || '')
@@ -556,13 +570,25 @@
     // Upstream readings (Cloudflare neurons today) live on their own
     // endpoint — without this merge Cloudflare never surfaces here and
     // its accounts land in "No quota reported" despite real readings.
+    // Accounts sharing one credential share one reading. The reading
+    // names only one connection; account-quotas groups name every
+    // connection on a credential, so expand through that match when
+    // it exists. (When it does not, the backend must list the sharing
+    // connections on the reading — ledgered for eris.)
+    const connsByCredential = new Map();
+    upstream.forEach((a) => { if (a.credential && Array.isArray(a.accounts)) {
+      connsByCredential.set(a.credential, a.accounts); } });
     ((d.upstreamQuota && Array.isArray(d.upstreamQuota.readings)) ? d.upstreamQuota.readings : [])
       .forEach((r) => { if (!r || typeof r !== 'object') return;
         const trusted = !!Number(r.anchorFetchedAtMs)
           && (r.estimatedRemainingToday == null || !!r.estimatedFresh);
-        upstream.push({ accounts: [{ account: r.connectionName || r.connectionId,
-            connectionId: r.connectionId, provider: r.provider }],
+        const shared = (r.credential && connsByCredential.get(r.credential)) || null;
+        upstream.push({ accounts: shared && shared.length
+            ? shared.slice()
+            : [{ account: r.connectionName || r.connectionId,
+                connectionId: r.connectionId, provider: r.provider }],
           providers: [r.provider].filter(Boolean), probe: r.fetcher || 'upstream',
+          upstreamReading: true, credential: r.credential || null,
           source: 'upstream', fetchedAtMs: r.fetchedAtMs,
           error: trusted ? null : (r.error || 'no trusted reading (anchor over 6h old)'),
           windows: trusted ? [{ kind: 'daily', unit: r.unit || 'units',
@@ -618,41 +644,69 @@
       const provider = providers[0] || 'other';
       const accts = (Array.isArray(a.accounts) ? a.accounts : [])
         .filter((x) => x && typeof x === 'object');
-      let row = null;
-      for (const x of accts) {
-        if (!x.connectionId) continue;
+      const findRow = (x) => {
+        if (!x.connectionId) return null;
         const scopes = [x.provider, ...providers].filter(Boolean);
         for (const scope of scopes) {
-          row = byConn.get(scope + '\u0000' + String(x.connectionId)) || null;
-          if (row) break;
+          const row = byConn.get(scope + '\u0000' + String(x.connectionId));
+          if (row) return row;
         }
-        if (row) break;
-      }
-      if (!row) {
-        const label = accts.map((x) => x.account).filter(Boolean).join(', ')
-          || providers.join(', ') || 'account';
-        row = rowFor(provider, accts[0] && accts[0].connectionId,
-          (accts[0] && accts[0].account) || label);
-        if (!row.name || row.name === provider) row.name = label;
-      }
-      for (const x of accts) {
-        register(row, x.connectionId, x.account, x.provider || provider);
-        if (!row.connectionId && x.connectionId) row.connectionId = x.connectionId;
-        if (x.account && x.account !== row.name && !row.aliases.includes(x.account)) {
-          row.aliases.push(x.account);
+        return null;
+      };
+      // Several accounts on one credential (same provider) share this
+      // reading: every account row shows it, marked shared so the
+      // combined total counts it once. Accounts spanning providers
+      // keep the old single-row merge (one subscription, listed once).
+      const sameProvider = accts.length > 1 && accts.every((x) => x.connectionId
+        && (!x.provider || x.provider === provider));
+      let rows;
+      if (sameProvider) {
+        rows = [...new Set(accts.map((x) => findRow(x)
+          || rowFor(provider, x.connectionId, x.account)))];
+      } else {
+        let row = null;
+        for (const x of accts) { row = findRow(x); if (row) break; }
+        if (!row) {
+          const label = accts.map((x) => x.account).filter(Boolean).join(', ')
+            || providers.join(', ') || 'account';
+          row = rowFor(provider, accts[0] && accts[0].connectionId,
+            (accts[0] && accts[0].account) || label);
+          if (!row.name || row.name === provider) row.name = label;
         }
+        rows = [row];
       }
-      for (const p of providers.slice(1)) {
-        if (p !== row.provider && !row.otherProviders.includes(p)) row.otherProviders.push(p);
+      const shared = rows.length > 1;
+      const wins = (Array.isArray(a.windows) ? a.windows : []).map((w) => shared
+        ? { ...w, sharedKey: [a.credential || rows.map((r) => r.connectionId).sort().join(','),
+            w.name || '', w.kind || '', w.unit || '', windowSource(a)].join('\u0000') }
+        : w);
+      for (const row of rows) {
+        for (const x of accts) {
+          if (shared && x.connectionId && row.connectionId !== x.connectionId) continue;
+          register(row, x.connectionId, x.account, x.provider || provider);
+          if (!row.connectionId && x.connectionId) row.connectionId = x.connectionId;
+          if (!shared && x.account && x.account !== row.name && !row.aliases.includes(x.account)) {
+            row.aliases.push(x.account);
+          }
+        }
+        for (const p of providers.slice(1)) {
+          if (p !== row.provider && !row.otherProviders.includes(p)) row.otherProviders.push(p);
+        }
+        const srcLabel = windowSource(a);
+        if (srcLabel === 'upstream reading') {
+          row.sources = row.sources.filter((x) => x !== 'upstream');
+        }
+        if (srcLabel && !(srcLabel === 'upstream' && row.sources.includes('upstream reading'))
+            && !row.sources.includes(srcLabel)) row.sources.push(srcLabel);
+        if (a.fetchedAtMs) row.fetchedAtMs = Math.max(row.fetchedAtMs || 0, a.fetchedAtMs);
+        if (a.error && !row.error) row.error = a.error;
+        if (a.synthetic) row.synthetic = true;
+        if (a.balance != null && !shared) row.balance = a.balance;
+        else if (a.balance != null && shared && row === rows[0]) row.balance = a.balance;
+        if (a.manualBalance != null) row.manualBalance = a.manualBalance;
+        if (a.currency) row.currency = a.currency;
+        addWindows(row, wins, windowSource(a));
       }
-      if (a.source && !row.sources.includes(a.source)) row.sources.push(a.source);
-      if (a.fetchedAtMs) row.fetchedAtMs = Math.max(row.fetchedAtMs || 0, a.fetchedAtMs);
-      if (a.error && !row.error) row.error = a.error;
-      if (a.synthetic) row.synthetic = true;
-      if (a.balance != null) row.balance = a.balance;
-      if (a.manualBalance != null) row.manualBalance = a.manualBalance;
-      if (a.currency) row.currency = a.currency;
-      addWindows(row, a.windows, windowSource(a));
     }
 
     for (const a of ((d.usage && Array.isArray(d.usage.accounts)) ? d.usage.accounts : [])) {
@@ -669,6 +723,7 @@
       g.counts = { critical: 0, warning: 0, healthy: 0, unknown: 0 };
       g.flight = 0; g.cooling = 0; g.maxCooldown = 0; g.flightKnown = false;
       const combined = new Map();
+      const combinedShared = new Set();
       for (const row of g.rows) {
         g.counts[rowHealth(row)]++;
         if (row.concurrent != null) { g.flightKnown = true; g.flight += Number(row.concurrent) || 0; }
@@ -678,6 +733,10 @@
         }
         for (const w of row.windows) {
           const key = [w.name || '', w.kind, w.unit, w.source].join('\u0000');
+          // Shared-credential window shown on several rows: count the
+          // accounts, sum the numbers once.
+          const sharedSeen = w.sharedKey && combinedShared.has(w.sharedKey);
+          if (w.sharedKey) combinedShared.add(w.sharedKey);
           if (!combined.has(key)) {
             combined.set(key, { name: w.name || '', kind: w.kind, unit: w.unit,
               source: w.source, used: 0, limit: 0, remaining: 0, numeric: 0,
@@ -685,6 +744,8 @@
           }
           const c = combined.get(key);
           c.accounts++;
+          if (sharedSeen) { c.sharedAccounts = (c.sharedAccounts || 1) + 1; continue; }
+          if (w.sharedKey) c.sharedAccounts = c.sharedAccounts || 1;
           if (w.pct != null) {
             c.lowest = c.lowest == null ? w.pct : Math.min(c.lowest, w.pct);
           }
@@ -777,6 +838,7 @@
             + ' · percent-only';
         }
         nums += ' · ' + c.accounts + ' account' + (c.accounts === 1 ? '' : 's')
+          + (c.sharedAccounts > 1 ? ' sharing one credential — counted once' : '')
           + (reset ? ' · earliest ' + reset : '');
         return `<div class="pq-comb">
           <div><b>${esc(c.kind)}</b>${c.name && c.name !== c.kind ? ' <span class="ui-muted">' + esc(c.name) + '</span>' : ''}${c.unit ? ' <span class="ui-muted">' + esc(c.unit) + '</span>' : ''}
