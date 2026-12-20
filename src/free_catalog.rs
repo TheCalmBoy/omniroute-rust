@@ -412,30 +412,103 @@ pub fn baseline() -> &'static CatalogFile {
     })
 }
 
-/// Is `model` an active free-catalog model for `provider`? Provider
-/// having a free tier does NOT make its paid models free — only models
-/// the catalog lists active count (plus `:free`/`-free` naming and $0
-/// pricing, judged by the caller). Static set, built once.
+/// Does one catalog row state a genuinely free offer? Only an active
+/// `permanent`/`keyless` model on an active provider counts: trial and
+/// one-time-credit offers are spent, not free; `unknown` is not a
+/// verdict; a discontinued/`disabledBy` row is retired whatever its
+/// category says; and a `tos: avoid` row's terms forbid this use, so it
+/// must not be auto-routed as free. A stated `freeType` must likewise
+/// be a recurring/keyless kind — a permanent badge over a
+/// `one-time-initial` kind is the source disagreeing with itself, and
+/// the stricter reading wins.
+pub fn catalog_model_is_free(provider: &CatalogProvider, model: &CatalogModel) -> bool {
+    if provider.status != "active" || provider.disabled_by.is_some() {
+        return false;
+    }
+    if model.status != "active" || model.disabled_by.is_some() {
+        return false;
+    }
+    if !matches!(model.category.as_deref(), Some("permanent") | Some("keyless")) {
+        return false;
+    }
+    if let Some(free_type) = model.free_type.as_deref() {
+        if !matches!(
+            free_type,
+            "permanent-free"
+                | "recurring-daily"
+                | "recurring-monthly"
+                | "recurring-uncapped"
+                | "keyless"
+        ) {
+            return false;
+        }
+    }
+    provider.tos.as_deref() != Some("avoid") && model.tos.as_deref() != Some("avoid")
+}
+
+/// The catalog provider id a connection/provider token names exactly:
+/// the id itself, or a legacy compatible-family id whose slug is the
+/// id (`openai-compatible-openrouter` names `openrouter` — that family
+/// prefix is stored provenance, not a guess). Anything else — a
+/// `-free` suffix, a shared slug, a lookalike — names nothing here, so
+/// one provider can never inherit another's free verdict by collision.
+fn exact_catalog_provider_id(provider: &str) -> &str {
+    if crate::registry::legacy_custom_kind(provider).is_some() {
+        crate::registry::short_provider_slug(provider)
+    } else {
+        provider
+    }
+}
+
+/// Is `model` a free model of exactly `provider` in this provider
+/// list? The list is the caller's to choose: pass the merged catalog
+/// ([`merged_free_model`]) so overlay retirements and local tombstones
+/// bind; the embedded baseline alone cannot see either.
+pub fn free_model_in(providers: &[CatalogProvider], provider: &str, model: &str) -> bool {
+    let want = exact_catalog_provider_id(provider);
+    providers
+        .iter()
+        .find(|entry| entry.id == want)
+        .is_some_and(|entry| {
+            entry
+                .models
+                .iter()
+                .any(|m| m.id == model && catalog_model_is_free(entry, m))
+        })
+}
+
+/// [`free_model_in`] over the merged catalog (baseline <- overlay <-
+/// local): a tombstoned or locally retired model is not free, however
+/// the baseline lists it. This is the verdict routing should use; it
+/// needs the data dir's layers, so it cannot be a static set.
+pub fn merged_free_model(merged: &MergedCatalog, provider: &str, model: &str) -> bool {
+    free_model_in(&merged.providers, provider, model)
+}
+
+/// Is `model` a free model of exactly `provider` in the embedded
+/// baseline? Provider having a free tier does NOT make its paid models
+/// free, and trial/credit/unknown offers do not count (see
+/// [`catalog_model_is_free`]). Baseline-only: it cannot see overlay
+/// retirements or local tombstones — callers with a data dir must use
+/// [`merged_free_model`] so those bind. Static set, built once.
 pub fn baseline_free_model(provider: &str, model: &str) -> bool {
     static SET: std::sync::OnceLock<std::collections::HashSet<(String, String)>> =
         std::sync::OnceLock::new();
     let set = SET.get_or_init(|| {
         let mut out = std::collections::HashSet::new();
         for entry in &baseline().providers {
-            for m in entry.models.iter().filter(|m| m.status == "active") {
-                out.insert((entry.id.clone(), m.id.clone()));
-                if let Some(base) = entry.id.strip_suffix("-free") {
-                    out.insert((base.to_string(), m.id.clone()));
+            for m in &entry.models {
+                if catalog_model_is_free(entry, m) {
+                    out.insert((entry.id.clone(), m.id.clone()));
                 }
             }
         }
         out
     });
-    set.contains(&(provider.to_string(), model.to_string()))
-        || set.contains(&(
-            crate::registry::short_provider_slug(provider).to_string(),
-            model.to_string(),
-        ))
+    set.contains(&(
+        exact_catalog_provider_id(provider).to_string(),
+        model.to_string(),
+    ))
 }
 
 /// Load an overlay/local document from disk. Missing file is normal
@@ -1862,4 +1935,104 @@ mod tests {
         );
     }
 
+    #[test]
+    fn free_verdict_requires_active_permanent_or_keyless_exact_provider() {
+        let catalog = file(
+            r#"{"schemaVersion":1,"providers":[
+              {"id":"perm","status":"active","models":[
+                {"id":"ok","category":"permanent","freeType":"recurring-daily","status":"active"},
+                {"id":"keyless-ok","category":"keyless","freeType":"keyless","status":"active"},
+                {"id":"trial-m","category":"trial","freeType":"one-time-initial","status":"active"},
+                {"id":"credit-m","category":"credits","freeType":"one-time-initial","status":"active"},
+                {"id":"unknown-m","category":"unknown","status":"active"},
+                {"id":"retired","category":"permanent","status":"discontinued",
+                 "disabledBy":{"source":"local"}},
+                {"id":"badge-over-onetime","category":"permanent",
+                 "freeType":"one-time-initial","status":"active"},
+                {"id":"avoid-m","category":"permanent","status":"active","tos":"avoid"}
+              ]},
+              {"id":"perm-free","status":"active","models":[
+                {"id":"sibling","category":"permanent","status":"active"}
+              ]},
+              {"id":"gone","status":"discontinued","models":[
+                {"id":"ok","category":"permanent","status":"active"}
+              ]}
+            ]}"#,
+        );
+        let providers = &catalog.providers;
+        assert!(free_model_in(providers, "perm", "ok"));
+        assert!(free_model_in(providers, "perm", "keyless-ok"));
+        // Trial/credit/unknown offers are spent or unproven, never free.
+        for model in ["trial-m", "credit-m", "unknown-m"] {
+            assert!(!free_model_in(providers, "perm", model), "{model}");
+        }
+        assert!(!free_model_in(providers, "perm", "retired"));
+        assert!(!free_model_in(providers, "perm", "badge-over-onetime"));
+        assert!(!free_model_in(providers, "perm", "avoid-m"));
+        assert!(!free_model_in(providers, "gone", "ok"), "discontinued provider");
+        // No slug inheritance in either direction: `perm` does not
+        // inherit `perm-free`'s models, and a lookalike provider id
+        // inherits nothing. The legacy family spelling is exact
+        // provenance and still resolves.
+        assert!(!free_model_in(providers, "perm", "sibling"));
+        assert!(free_model_in(providers, "perm-free", "sibling"));
+        assert!(!free_model_in(providers, "evil-perm", "ok"));
+        assert!(free_model_in(providers, "openai-compatible-perm", "ok"));
+    }
+
+    #[test]
+    fn merged_free_verdict_respects_tombstones_and_local_retirement() {
+        let base = file(
+            r#"{"schemaVersion":1,"providers":[
+              {"id":"perm","status":"active","models":[
+                {"id":"ok","category":"permanent","status":"active"},
+                {"id":"hidden","category":"permanent","status":"active"}
+              ]}
+            ]}"#,
+        );
+        let local = file(
+            r#"{"schemaVersion":1,"providers":[
+                 {"id":"perm","models":[
+                   {"id":"ok","category":"permanent","status":"discontinued",
+                    "disabledBy":{"source":"local"}}
+                 ]}],
+               "modelTombstones":["perm/hidden"]}"#,
+        );
+        let merged = merge(&base, None, Some(&local));
+        assert!(!merged_free_model(&merged, "perm", "ok"), "locally retired");
+        assert!(!merged_free_model(&merged, "perm", "hidden"), "tombstoned");
+        // The baseline-only verdict cannot see either layer; that is
+        // exactly why routing must use the merged one.
+        assert!(free_model_in(&base.providers, "perm", "ok"));
+    }
+
+    #[test]
+    fn baseline_free_verdict_excludes_trial_credit_and_unknown_offers() {
+        // 100milionseek's only model is a credits offer; tokenrouter's
+        // are unknown-category. Neither counts as free, `-free` name
+        // or not.
+        assert!(!baseline_free_model("100milionseek", "deepseek-v4.1-flash-free"));
+        let tokenrouter = baseline()
+            .providers
+            .iter()
+            .find(|p| p.id == "tokenrouter")
+            .unwrap();
+        for m in &tokenrouter.models {
+            assert!(!baseline_free_model("tokenrouter", &m.id), "{}", m.id);
+        }
+        // A permanent OpenRouter free model still counts, exactly and
+        // under its legacy family spelling — but not under a lookalike.
+        assert!(baseline_free_model(
+            "openrouter",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        ));
+        assert!(baseline_free_model(
+            "openai-compatible-openrouter",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        ));
+        assert!(!baseline_free_model(
+            "evil-openrouter",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        ));
+    }
 }

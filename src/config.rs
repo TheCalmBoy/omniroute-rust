@@ -1049,10 +1049,26 @@ impl Config {
         // Env-var keys: <PROVIDER>_API_KEY with provider ids uppercased and
         // dashes kept (e.g. OPENAI_API_KEY, GEMINI_API_KEY, ZAI_API_KEY,
         // OPENROUTER_API_KEY, ANTHROPIC_API_KEY...).
+        //
+        // Local lanes are the exception: an `OLLAMA_API_KEY` sitting in the
+        // environment (commonly exported for other tools) must not by
+        // itself opt the operator's loopback runtime into routing. The env
+        // key only fills in a credential the operator already stored and
+        // left enabled; it never creates one, and never resurrects a
+        // disabled one.
         for &id in known_provider_ids() {
             let var = format!("{}_API_KEY", id.to_uppercase());
             if let Some(key) = env_get(&var) {
-                credentials.entry(id.to_string()).or_default().api_key = Some(key);
+                if is_local_provider_id(id) {
+                    match credentials.get_mut(id) {
+                        Some(existing) if existing.enabled != Some(false) => {
+                            existing.api_key = Some(key);
+                        }
+                        _ => continue,
+                    }
+                } else {
+                    credentials.entry(id.to_string()).or_default().api_key = Some(key);
+                }
             }
         }
 
@@ -1350,13 +1366,23 @@ impl Config {
                 .is_some_and(|base| !is_usable_base_url(base));
             // Local lanes (Ollama/LM Studio) are normal listed
             // providers, but mere registration must not make them
-            // routable candidates — only an explicit credential,
-            // tuning entry, or dashboard connection opts them in.
+            // routable candidates — only an explicit, enabled credential,
+            // tuning entry, or dashboard connection opts them in. A
+            // disabled credential/tuning entry is the operator switching
+            // the lane off, not an opt-in, and a stray key on a disabled
+            // entry must not resurrect it through `has_key` either.
             // Otherwise every request expands onto a possibly-absent
             // 127.0.0.1 runtime and quota-gated answers turn into 502s.
-            let local_configured = self.credentials.contains_key(&id)
-                || self.tuning.contains_key(&id);
-            if ((local && local_configured) || has_key) && !placeholder_base {
+            let local_configured = self
+                .credentials
+                .get(&id)
+                .is_some_and(|c| c.enabled != Some(false))
+                || self
+                    .tuning
+                    .get(&id)
+                    .is_some_and(|t| t.enabled != Some(false));
+            let usable = if local { local_configured } else { has_key };
+            if usable && !placeholder_base {
                 out.push(id);
             }
         }
@@ -1415,6 +1441,13 @@ impl Config {
             .map(|e| e.format)
             .unwrap_or(Format::OpenAI)
     }
+}
+
+/// Is `id` a built-in local lane (loopback runtime) in the static registry?
+fn is_local_provider_id(id: &str) -> bool {
+    crate::registry::static_registry()
+        .iter()
+        .any(|entry| entry.id == id && entry.is_local)
 }
 
 /// Ids that participate in `<ID>_API_KEY` env lookup (static registry ids).
@@ -1498,6 +1531,53 @@ mod tests {
         assert_eq!(cfg.port, 21234);
         assert_eq!(cfg.api_key.as_deref(), Some("sk-master"));
         assert_eq!(cfg.api_key_for("zai").as_deref(), Some("z-key"));
+    }
+
+    #[test]
+    fn a_local_lane_env_key_alone_does_not_opt_it_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = |k: &str| match k {
+            "OLLAMA_API_KEY" => Some("ollama-env-key".to_string()),
+            "LMSTUDIO_API_KEY" => Some("lmstudio-env-key".to_string()),
+            _ => None,
+        };
+        let cfg = Config::load_with_process_env(dir.path().to_path_buf(), None, &env).unwrap();
+        let providers = cfg.providers_with_keys();
+        assert!(!providers.iter().any(|p| p == "ollama"), "{providers:?}");
+        assert!(!providers.iter().any(|p| p == "lmstudio"), "{providers:?}");
+        assert_eq!(cfg.api_key_for("ollama"), None);
+        assert!(!cfg.credentials.contains_key("ollama"));
+    }
+
+    #[test]
+    fn a_disabled_local_credential_does_not_opt_it_in() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("provider-credentials.json"),
+            r#"{"ollama":{"apiKey":"stored-key","enabled":false}}"#,
+        )
+        .unwrap();
+        let env = |k: &str| (k == "OLLAMA_API_KEY").then(|| "env-key".to_string());
+        let cfg = Config::load_with_process_env(dir.path().to_path_buf(), None, &env).unwrap();
+        assert!(
+            !cfg.providers_with_keys().iter().any(|p| p == "ollama"),
+            "disabled credential must not make the lane routable"
+        );
+        assert_eq!(cfg.api_key_for("ollama"), None);
+    }
+
+    #[test]
+    fn an_enabled_local_credential_opts_it_in_and_takes_the_env_key() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("provider-credentials.json"),
+            r#"{"ollama":{"enabled":true}}"#,
+        )
+        .unwrap();
+        let env = |k: &str| (k == "OLLAMA_API_KEY").then(|| "env-key".to_string());
+        let cfg = Config::load_with_process_env(dir.path().to_path_buf(), None, &env).unwrap();
+        assert!(cfg.providers_with_keys().iter().any(|p| p == "ollama"));
+        assert_eq!(cfg.api_key_for("ollama").as_deref(), Some("env-key"));
     }
 
     #[test]

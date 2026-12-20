@@ -638,6 +638,7 @@ json_passthrough_handler!(passthrough_music_generations, "music/generations");
 // A body with no query also keeps the legacy passthrough for explicit
 // providers, so provider-native search bodies keep working.
 
+#[derive(Clone)]
 struct SearchCandidate {
     provider: String,
     kind: crate::search::SearchKind,
@@ -649,6 +650,9 @@ struct SearchCandidate {
     /// Set when the credential is a generic-OAuth access token to be
     /// resolved (and refreshed) at dispatch time.
     oauth_connection: Option<String>,
+    /// Combo step marked fallback-only-on-quota-exhaustion: held in
+    /// reserve until an earlier candidate in the chain exhausts quota.
+    quota_only: bool,
 }
 
 impl SearchCandidate {
@@ -697,6 +701,7 @@ fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
             connection_id: conn.id.clone(),
             proxy_url: conn.proxy_url.clone(),
             oauth_connection,
+            quota_only: false,
         });
     }
     // Env/config-keyed search providers with no managed connection.
@@ -722,10 +727,219 @@ fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
                 connection_id: String::new(),
                 proxy_url: None,
                 oauth_connection: None,
+                quota_only: false,
             });
         }
     }
     out
+}
+
+/// Step restrictions a search combo expansion carries down through nested
+/// combos. Outer and inner restrictions both apply (pin must agree, subsets
+/// intersect, quota-only accumulates) — a nested step never widens what an
+/// enclosing step allowed.
+#[derive(Clone, Default)]
+struct SearchStepRestriction {
+    pin: Option<String>,
+    subset: Vec<String>,
+    quota_only: bool,
+}
+
+impl SearchStepRestriction {
+    /// Merge one step's metadata; `None` when the step can never be
+    /// satisfied (conflicting pins, or subsets with an empty intersection).
+    fn merged(
+        &self,
+        target: &crate::server::combos_admin::ComboTarget,
+    ) -> Option<Self> {
+        let pin = match (&self.pin, &target.connection_id) {
+            (Some(outer), Some(inner)) if outer != inner => return None,
+            (Some(outer), _) => Some(outer.clone()),
+            (None, inner) => inner.clone(),
+        };
+        let subset = if self.subset.is_empty() {
+            target.allowed_connection_ids.clone()
+        } else if target.allowed_connection_ids.is_empty() {
+            self.subset.clone()
+        } else {
+            let intersection: Vec<String> = self
+                .subset
+                .iter()
+                .filter(|id| target.allowed_connection_ids.contains(id))
+                .cloned()
+                .collect();
+            if intersection.is_empty() {
+                return None;
+            }
+            intersection
+        };
+        Some(Self {
+            pin,
+            subset,
+            quota_only: self.quota_only || target.fallback_only_on_quota_exhaustion,
+        })
+    }
+
+    fn admits(&self, candidate: &SearchCandidate) -> bool {
+        if let Some(pin) = &self.pin {
+            if candidate.connection_id != *pin {
+                return false;
+            }
+        }
+        self.subset.is_empty() || self.subset.contains(&candidate.connection_id)
+    }
+}
+
+/// Steps of the named combo (managed enabled first, then config), with
+/// legacy `providers` strings lifted to default-metadata steps.
+fn search_combo_steps(
+    state: &AppState,
+    name: &str,
+) -> Option<Vec<crate::server::combos_admin::ComboTarget>> {
+    let lift = |providers: &[String]| {
+        providers
+            .iter()
+            .map(|target| crate::server::combos_admin::ComboTarget {
+                target: target.clone(),
+                enabled: true,
+                ..Default::default()
+            })
+            .collect::<Vec<_>>()
+    };
+    if let Some(combo) = state
+        .combos
+        .list()
+        .into_iter()
+        .find(|c| c.enabled && c.name == name)
+    {
+        return Some(if combo.targets.is_empty() {
+            lift(&combo.providers)
+        } else {
+            combo.targets
+        });
+    }
+    state
+        .config
+        .combos
+        .iter()
+        .find(|c| c.name == name)
+        .map(|combo| lift(&combo.providers))
+}
+
+/// Expand a named search combo into candidates, honoring every step
+/// restriction chat dispatch honors: enabled, active-hours schedule,
+/// hidden, connection pin, account subset, quota-only reserve, and nested
+/// combo steps (bounded by the same depth/cycle rules). `None` when
+/// `model` names no combo; `Some(empty)` when it does but no step is
+/// usable right now, so the caller can fail honestly instead of silently
+/// substituting an unrestricted account.
+fn search_combo_candidates(
+    state: &AppState,
+    model: &str,
+) -> Option<Vec<SearchCandidate>> {
+    let name = model.strip_prefix("combo/").unwrap_or(model);
+    search_combo_steps(state, name)?;
+    let all = search_candidates(state);
+    let now = crate::router::schedule::now_unix();
+    let mut out: Vec<SearchCandidate> = Vec::new();
+    let mut chain = vec![name.to_string()];
+    expand_search_combo(
+        state,
+        name,
+        &SearchStepRestriction::default(),
+        0,
+        &mut chain,
+        &all,
+        now,
+        &mut out,
+    );
+    Some(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_search_combo(
+    state: &AppState,
+    name: &str,
+    inherited: &SearchStepRestriction,
+    depth: usize,
+    chain: &mut Vec<String>,
+    all: &[SearchCandidate],
+    now: i64,
+    out: &mut Vec<SearchCandidate>,
+) {
+    let Some(steps) = search_combo_steps(state, name) else {
+        return;
+    };
+    for step in &steps {
+        if !step.enabled || step.hidden {
+            continue;
+        }
+        if let Some(schedule) = &step.schedule {
+            if !schedule.is_active_at(now) {
+                continue;
+            }
+        }
+        let Some(restriction) = inherited.merged(step) else {
+            continue;
+        };
+        let target = step.target.trim();
+        let spec_name = target
+            .rsplit_once('=')
+            .map(|(head, _)| head)
+            .filter(|head| !head.is_empty())
+            .unwrap_or(target);
+        let head = spec_name.split('/').next().unwrap_or(spec_name);
+        // A registered provider always wins over a same-named combo,
+        // mirroring chat expansion; anything else naming a combo expands
+        // recursively instead of being silently dropped.
+        if !state.registry.contains(head) {
+            let nested_name = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
+            if search_combo_steps(state, nested_name).is_some() {
+                if depth >= crate::router::combo::MAX_COMBO_DEPTH
+                    || chain.iter().any(|seen| seen == nested_name)
+                {
+                    continue;
+                }
+                chain.push(nested_name.to_string());
+                expand_search_combo(
+                    state,
+                    nested_name,
+                    &restriction,
+                    depth + 1,
+                    chain,
+                    all,
+                    now,
+                    out,
+                );
+                chain.pop();
+                continue;
+            }
+        }
+        let parsed = parse_model_with_registry(state, spec_name);
+        let provider = parsed
+            .provider
+            .clone()
+            .unwrap_or_else(|| spec_name.to_string());
+        for candidate in all
+            .iter()
+            .filter(|c| c.provider == provider || c.kind.id() == provider)
+            .filter(|c| restriction.admits(c))
+            .filter(|c| {
+                !state.model_is_hidden(&c.provider, "search")
+                    && !state.model_is_hidden(&c.provider, &parsed.model)
+            })
+        {
+            let mut candidate = candidate.clone();
+            candidate.quota_only = restriction.quota_only;
+            if !out.iter().any(|existing: &SearchCandidate| {
+                existing.provider == candidate.provider
+                    && existing.connection_id == candidate.connection_id
+                    && existing.quota_only == candidate.quota_only
+            }) {
+                out.push(candidate);
+            }
+        }
+    }
 }
 
 /// Whether `provider` can serve normalized search (known search
@@ -788,7 +1002,16 @@ async fn execute_search(
     let mut last_account: Option<String> = None;
     let mut quota_denial: Option<(u64, &'static str)> = None;
     let mut dispatched_any = false;
+    // Quota-only combo steps are a reserve: tried only after an earlier
+    // candidate actually exhausts quota (admission denial or upstream
+    // 429), never as a plain failover for auth/server/network failures.
+    let mut quota_seen = false;
+    let mut held_quota_only = false;
     for cand in ordered {
+        if cand.quota_only && !quota_seen {
+            held_quota_only = true;
+            continue;
+        }
         // Resolve the credential. A generic-OAuth connection refreshes
         // here (single-flight, before expiry); a refresh failure fails
         // this candidate over instead of locking the request out.
@@ -826,6 +1049,7 @@ async fn execute_search(
             {
                 Ok(permit) => permit,
                 Err(denial) => {
+                    quota_seen = true;
                     quota_denial = Some(match quota_denial {
                         Some((known, limit)) if known <= denial.0 => (known, limit),
                         _ => denial,
@@ -913,6 +1137,9 @@ async fn execute_search(
                         crate::registry::AuthType::ApiKey,
                     );
                 }
+                if status == 429 {
+                    quota_seen = true;
+                }
                 last_error = Some(ApiError::new(
                     status,
                     format!(
@@ -992,7 +1219,16 @@ async fn execute_search(
             return quota_denied_response(retry_after_ms, limit);
         }
     }
-    let error = last_error.unwrap_or_else(|| ApiError::new(502, "all search providers failed"));
+    let error = last_error.unwrap_or_else(|| {
+        if held_quota_only {
+            ApiError::new(
+                503,
+                "quota-only search fallback held until an earlier candidate exhausts quota",
+            )
+        } else {
+            ApiError::new(502, "all search providers failed")
+        }
+    });
     ctx.log(
         &state,
         last_provider.as_deref(),
@@ -1187,63 +1423,18 @@ async fn passthrough_search_inner(
     }
 
     // A named combo whose targets include search providers fails over
-    // across those targets, in combo order.
-    let combo_targets: Option<Vec<String>> = state
-        .combos
-        .list()
-        .into_iter()
-        .find(|c| c.enabled && c.name == model)
-        .map(|c| {
-            if c.targets.is_empty() {
-                c.providers.clone()
-            } else {
-                c.targets
-                    .iter()
-                    .filter(|t| t.enabled)
-                    .map(|t| t.target.clone())
-                    .collect()
-            }
-        })
-        .or_else(|| {
-            state
-                .config
-                .combos
-                .iter()
-                .find(|c| c.name == model)
-                .map(|c| c.providers.clone())
-        });
-    if let Some(targets) = combo_targets {
-        let all = search_candidates(&state);
-        let mut candidates: Vec<SearchCandidate> = Vec::new();
-        for target in &targets {
-            let parsed = parse_model_with_registry(&state, target);
-            let provider = parsed
-                .provider
-                .unwrap_or_else(|| target.clone());
-            for cand in all
-                .iter()
-                .filter(|c| c.provider == provider || c.kind.id() == provider)
-            {
-                if !candidates.iter().any(|existing: &SearchCandidate| {
-                    existing.provider == cand.provider
-                        && existing.connection_id == cand.connection_id
-                }) {
-                    candidates.push(SearchCandidate {
-                        provider: cand.provider.clone(),
-                        kind: cand.kind,
-                        base_url: cand.base_url.clone(),
-                        api_key: cand.api_key.clone(),
-                        connection_id: cand.connection_id.clone(),
-                        proxy_url: cand.proxy_url.clone(),
-                        oauth_connection: cand.oauth_connection.clone(),
-                    });
-                }
-            }
-        }
+    // across those targets, in combo order, honoring each step's pin,
+    // subset, schedule, hidden and quota-only restrictions (nested steps
+    // included) exactly as chat dispatch does.
+    if let Some(candidates) = search_combo_candidates(&state, &model) {
         if candidates.is_empty() {
             return ApiError::new(
                 400,
-                format!("combo '{model}' has no search-capable targets"),
+                format!(
+                    "combo '{model}' has no usable search-capable targets \
+                     (steps may be disabled, hidden, outside their active \
+                     hours, or pinned/restricted to unavailable accounts)"
+                ),
             )
             .into();
         }
@@ -1299,6 +1490,7 @@ async fn passthrough_search_inner(
                 connection_id: String::new(),
                 proxy_url: None,
                 oauth_connection: None,
+                quota_only: false,
             });
         }
     }
@@ -1898,7 +2090,7 @@ async fn forward_single_provider_owned(
 
 #[cfg(test)]
 mod tests {
-    use super::{multipart_has_field, native_model_for, rewrite_multipart_field};
+    use super::{multipart_has_field, native_model_for, rewrite_multipart_field, search_combo_candidates};
 
     /// A realistic Whisper translation form: routing id + file part.
     fn form(model: &str) -> Vec<u8> {
@@ -1964,6 +2156,134 @@ mod tests {
         );
         // Bare-model alias resolution is not a prefix to strip/expand.
         assert_eq!(native_model_for(&parse("sonnet"), "anthropic"), None);
+    }
+
+    #[test]
+    fn search_combo_expansion_honors_step_restrictions() {
+        use crate::server::combos_admin::{ComboTarget, ManagedCombo};
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let conn = |id: &str, provider: &str| crate::server::providers_admin::ProviderConnection {
+            custom_kind: None,
+            oauth: Default::default(),
+            id: id.into(),
+            provider: provider.into(),
+            name: id.into(),
+            api_key: Some(format!("key-{id}")),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            search_provider: None,
+            account_id: None,
+            proxy_url: None,
+            model_list: vec!["search".into()],
+            synced_models: Vec::new(),
+            model_metadata: std::collections::HashMap::new(),
+            synced_at_ms: 0,
+            hidden_models: Vec::new(),
+            enabled: true,
+            priority: None,
+            created_at_ms: 0,
+            requires_plain_string_content: false,
+        };
+        for (id, provider) in [
+            ("conn-t1", "tavily"),
+            ("conn-t2", "tavily"),
+            ("conn-e1", "exa"),
+        ] {
+            state.provider_connections.upsert(conn(id, provider)).unwrap();
+        }
+        let step = |target: &str| ComboTarget {
+            target: target.into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let combo = |name: &str, targets: Vec<ComboTarget>| {
+            state.combos.upsert(ManagedCombo {
+                id: format!("combo_{name}"),
+                name: name.into(),
+                targets,
+                enabled: true,
+                ..Default::default()
+            });
+        };
+        let ids = |name: &str| {
+            search_combo_candidates(&state, name)
+                .unwrap_or_else(|| panic!("{name} is a combo"))
+                .iter()
+                .map(|c| (c.connection_id.clone(), c.quota_only))
+                .collect::<Vec<_>>()
+        };
+
+        combo("pinned", vec![ComboTarget {
+            connection_id: Some("conn-t2".into()),
+            ..step("tavily/search")
+        }]);
+        assert_eq!(ids("pinned"), vec![("conn-t2".to_string(), false)]);
+
+        combo("subset", vec![ComboTarget {
+            allowed_connection_ids: vec!["conn-t1".into()],
+            ..step("tavily/search")
+        }]);
+        assert_eq!(ids("subset"), vec![("conn-t1".to_string(), false)]);
+
+        // A pin on an account that does not exist fails closed, never
+        // substitutes a sibling.
+        combo("pin-missing", vec![ComboTarget {
+            connection_id: Some("conn-gone".into()),
+            ..step("tavily/search")
+        }]);
+        assert!(ids("pin-missing").is_empty());
+
+        combo("inner", vec![step("exa/search")]);
+        combo("outer", vec![ComboTarget {
+            allowed_connection_ids: vec!["conn-e1".into()],
+            ..step("inner")
+        }]);
+        assert_eq!(ids("outer"), vec![("conn-e1".to_string(), false)]);
+
+        combo("reserve", vec![
+            step("tavily/search"),
+            ComboTarget {
+                fallback_only_on_quota_exhaustion: true,
+                ..step("exa/search")
+            },
+        ]);
+        assert_eq!(
+            ids("reserve"),
+            vec![
+                ("conn-t1".to_string(), false),
+                ("conn-t2".to_string(), false),
+                ("conn-e1".to_string(), true),
+            ]
+        );
+
+        combo("hidden-step", vec![
+            ComboTarget { hidden: true, ..step("tavily/search") },
+            step("exa/search"),
+        ]);
+        assert_eq!(ids("hidden-step"), vec![("conn-e1".to_string(), false)]);
+
+        combo("scheduled", vec![
+            ComboTarget {
+                schedule: Some(crate::router::schedule::TargetSchedule {
+                    timezone: "UTC".into(),
+                    mode: None,
+                    windows: Vec::new(),
+                }),
+                ..step("tavily/search")
+            },
+            step("exa/search"),
+        ]);
+        assert_eq!(ids("scheduled"), vec![("conn-e1".to_string(), false)]);
+
+        // Cycles terminate and still field the reachable leaf.
+        combo("cycle-a", vec![step("cycle-b")]);
+        combo("cycle-b", vec![step("cycle-a"), step("exa/search")]);
+        assert_eq!(ids("cycle-a"), vec![("conn-e1".to_string(), false)]);
+
+        assert!(search_combo_candidates(&state, "not-a-combo").is_none());
     }
 
     #[test]

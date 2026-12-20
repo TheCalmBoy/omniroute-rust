@@ -1,12 +1,17 @@
 //! Free-provider catalog onboarding (phase 2: one-click add).
 //!
 //! * `POST /v1/free-catalog/providers/{id}/onboarding/preview` — dry run:
-//!   resolve the base URL, optionally discover models (`GET {base}/models`)
-//!   and probe a budgeted subset, and report exactly what an add would
-//!   create (connection, quota limits/pools, combo offer). Writes nothing.
+//!   resolve the base URL and report the plan an add would execute
+//!   (connection, quota limits/pools, combo offer). A preview never
+//!   probes, never discovers, and writes nothing — no network traffic
+//!   leaves and the operator's key is never sent anywhere.
 //! * `POST /v1/free-catalog/providers/{id}/onboarding/add` — the same plan,
-//!   then the writes: connection + models, quota defaults from catalog
-//!   hints, and an optional combo. `dryRun: true` makes it a preview.
+//!   then discovery + a budgeted probe subset, then the writes:
+//!   connection + models, quota defaults from catalog hints, and an
+//!   optional combo. `dryRun: true` makes it a preview (same no-network,
+//!   no-write guarantee). Request fields are strictly typed: a
+//!   wrong-typed field (`dryRun: "true"`, `probe: "false"`) is a 400,
+//!   never a silent default.
 //!
 //! Contract for the dashboard wizard: `docs/free-provider-catalog.md`
 //! ("Onboarding API"). The rules that matter here:
@@ -39,7 +44,17 @@
 //!   store a broken account (retry with `probe: false` to force it).
 //! * Adds are idempotent: the same connection id, or the same key on the
 //!   same provider, updates the existing connection instead of creating
-//!   a duplicate; quota pools and combo targets dedupe the same way.
+//!   a duplicate; quota pools and combo targets dedupe the same way. The
+//!   write target is only ever an exact-id or stored-provenance
+//!   connection — a `-<id>` suffix or shared base-URL host is a display
+//!   hint, never a target, so onboarding cannot overwrite an unrelated
+//!   connection that merely resembles the catalog provider.
+//! * Only probed-ok models are routable (verified, or 429 quota-blocked
+//!   with the credential accepted): unprobed, probe-skipped, failed,
+//!   auth-rejected and 402 payment-required models stay out of the
+//!   connection roster and any combo. `probe: false` is the explicit
+//!   operator force: selected models are stored unverified, but they
+//!   are still not routable and never enter a combo.
 //! * Writes roll back: if the quota document or combo cannot be stored
 //!   after the connection was written, the connection (and any registry /
 //!   credential-overlay state it touched) is restored to its prior state.
@@ -56,7 +71,10 @@ use crate::free_catalog::{merged_from_data_dir, today_iso, CatalogModel};
 use crate::registry::{AuthHeader, AuthType, Format, RegistryEntry, StoredCompatApiType};
 use crate::router::quota::{LimitSet, PoolMember, QuotaLimits, QuotaPool};
 use crate::server::combos_admin::{validate_combo, ComboTarget, ManagedCombo};
-use crate::server::free_catalog_admin::{connection_state, host_of, render_provider};
+use crate::server::free_catalog_admin::{
+    connection_hints, connection_state, host_of, load_onboarding_provenance, render_provider,
+    save_onboarding_provenance, ProvenanceEntry, ONBOARDING_PROVENANCE_FILE,
+};
 use crate::server::providers_admin::{
     mask_key, validate_base_url, validate_proxy_url_of, ProviderConnection, SsrfPolicy,
 };
@@ -139,21 +157,111 @@ struct OnboardingRequest {
     dry_run: bool,
 }
 
-fn get_str(obj: &Map<String, Value>, keys: &[&str]) -> Option<String> {
-    keys.iter()
-        .find_map(|k| obj.get(*k))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+fn type_name(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
 }
 
-fn get_bool(obj: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
-    keys.iter().find_map(|k| obj.get(*k)).and_then(Value::as_bool)
+/// Strictly-typed optional string. Absent or `null` is unset; any other
+/// non-string is an error — a wrong-typed field must never silently
+/// default (`dryRun: "true"` writing, `probe: "false"` probing). Every
+/// supplied alias is type-checked, the first non-empty wins.
+fn get_str(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+    label: &str,
+) -> Result<Option<String>, String> {
+    let mut found = None;
+    for key in keys {
+        match obj.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(raw)) => {
+                let trimmed = raw.trim();
+                if found.is_none() && !trimmed.is_empty() {
+                    found = Some(trimmed.to_string());
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "{label} must be a string, got {}",
+                    type_name(other)
+                ))
+            }
+        }
+    }
+    Ok(found)
 }
 
-fn get_u64(obj: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|k| obj.get(*k)).and_then(Value::as_u64)
+fn get_bool(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+    label: &str,
+) -> Result<Option<bool>, String> {
+    let mut found = None;
+    for key in keys {
+        match obj.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Bool(value)) => {
+                if found.is_none() {
+                    found = Some(*value);
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "{label} must be a boolean, got {}",
+                    type_name(other)
+                ))
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn get_u64(
+    obj: &Map<String, Value>,
+    keys: &[&str],
+    label: &str,
+) -> Result<Option<u64>, String> {
+    let mut found = None;
+    for key in keys {
+        match obj.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(value) => match value.as_u64() {
+                Some(number) => {
+                    if found.is_none() {
+                        found = Some(number);
+                    }
+                }
+                None => {
+                    return Err(format!(
+                        "{label} must be a non-negative integer, got {}",
+                        type_name(value)
+                    ))
+                }
+            },
+        }
+    }
+    Ok(found)
+}
+
+/// Strictly-typed optional nested object (`quota`, `combo`): absent or
+/// `null` is unset, anything else non-object is an error rather than
+/// silently dropping the operator's nested flags.
+fn get_obj<'a>(
+    obj: &'a Map<String, Value>,
+    key: &str,
+) -> Result<Option<&'a Map<String, Value>>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(map)) => Ok(Some(map)),
+        Some(other) => Err(format!("{key} must be an object, got {}", type_name(other))),
+    }
 }
 
 fn parse_request(body: &[u8]) -> Result<OnboardingRequest, String> {
@@ -165,86 +273,110 @@ fn parse_request(body: &[u8]) -> Result<OnboardingRequest, String> {
     let obj = value
         .as_object()
         .ok_or_else(|| "body must be a JSON object".to_string())?;
-    let quota = obj.get("quota").and_then(Value::as_object);
-    let combo = obj.get("combo").and_then(Value::as_object);
+    let quota = get_obj(obj, "quota")?;
+    let combo = get_obj(obj, "combo")?;
 
-    let models = match obj.get("models").or_else(|| obj.get("modelIds")) {
-        None => None,
-        Some(Value::Array(items)) => {
-            if items.len() > MAX_SELECTED_MODELS {
-                return Err(format!(
-                    "models accepts at most {MAX_SELECTED_MODELS} ids, got {}",
-                    items.len()
-                ));
-            }
-            let mut out: Vec<String> = Vec::new();
-            for item in items {
-                let model = item
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-                    .ok_or_else(|| "every model id must be a non-empty string".to_string())?;
-                if model.chars().count() > 200 || model.chars().any(char::is_control) {
-                    return Err(format!("model id '{model}' is not a usable model id"));
+    // Both spellings are type-checked when supplied; `models` wins.
+    let parse_models = |raw: Option<&Value>| -> Result<Option<Vec<String>>, String> {
+        match raw {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::Array(items)) => {
+                if items.len() > MAX_SELECTED_MODELS {
+                    return Err(format!(
+                        "models accepts at most {MAX_SELECTED_MODELS} ids, got {}",
+                        items.len()
+                    ));
                 }
-                if !out.iter().any(|seen| seen == model) {
-                    out.push(model.to_string());
+                let mut out: Vec<String> = Vec::new();
+                for item in items {
+                    let model = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .ok_or_else(|| {
+                            "every model id must be a non-empty string".to_string()
+                        })?;
+                    if model.chars().count() > 200 || model.chars().any(char::is_control) {
+                        return Err(format!("model id '{model}' is not a usable model id"));
+                    }
+                    if !out.iter().any(|seen| seen == model) {
+                        out.push(model.to_string());
+                    }
                 }
+                if out.is_empty() {
+                    return Err("models must not be empty when supplied".to_string());
+                }
+                Ok(Some(out))
             }
-            if out.is_empty() {
-                return Err("models must not be empty when supplied".to_string());
-            }
-            Some(out)
+            Some(_) => Err("models must be an array of model ids".to_string()),
         }
-        Some(_) => return Err("models must be an array of model ids".to_string()),
     };
+    let models = parse_models(obj.get("models"))?;
+    let model_ids = parse_models(obj.get("modelIds"))?;
+    let models = models.or(model_ids);
 
-    let connection_id = get_str(obj, &["connectionId", "connection_id"]);
+    let connection_id = get_str(obj, &["connectionId", "connection_id"], "connectionId")?;
     if let Some(id) = &connection_id {
         if id.chars().count() > 200 || id.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("connectionId must be 1..=200 chars without whitespace".to_string());
         }
     }
 
+    // Nested flags are validated even when a top-level alias would win,
+    // so a wrong-typed nested field cannot hide behind a correct one.
+    let quota_apply = quota.map(|q| get_bool(q, &["apply"], "quota.apply")).transpose()?.flatten();
+    let quota_overwrite_nested = quota
+        .map(|q| get_bool(q, &["overwrite", "force"], "quota.overwrite"))
+        .transpose()?
+        .flatten();
+    let combo_create_nested = combo
+        .map(|c| get_bool(c, &["create"], "combo.create"))
+        .transpose()?
+        .flatten();
+    let combo_name_nested = combo
+        .map(|c| get_str(c, &["name"], "combo.name"))
+        .transpose()?
+        .flatten();
+    let combo_strategy_nested = combo
+        .map(|c| get_str(c, &["strategy"], "combo.strategy"))
+        .transpose()?
+        .flatten();
+
     Ok(OnboardingRequest {
-        api_key: get_str(obj, &["apiKey", "api_key", "key"]),
-        base_url: get_str(obj, &["baseUrl", "base_url"]),
-        name: get_str(obj, &["name"]),
-        proxy_url: get_str(obj, &["proxyUrl", "proxy_url"]),
+        api_key: get_str(obj, &["apiKey", "api_key", "key"], "apiKey")?,
+        base_url: get_str(obj, &["baseUrl", "base_url"], "baseUrl")?,
+        name: get_str(obj, &["name"], "name")?,
+        proxy_url: get_str(obj, &["proxyUrl", "proxy_url"], "proxyUrl")?,
         models,
-        discover: get_bool(obj, &["discover"]).unwrap_or(true),
-        probe: get_bool(obj, &["probe"]).unwrap_or(true),
-        probe_limit: get_u64(obj, &["probeLimit", "probe_limit"])
+        discover: get_bool(obj, &["discover"], "discover")?.unwrap_or(true),
+        probe: get_bool(obj, &["probe"], "probe")?.unwrap_or(true),
+        probe_limit: get_u64(obj, &["probeLimit", "probe_limit"], "probeLimit")?
             .map(|n| (n as usize).min(MAX_PROBE_MODELS))
             .unwrap_or(DEFAULT_PROBE_MODELS),
-        probe_timeout_ms: get_u64(obj, &["probeTimeoutMs", "probe_timeout_ms"])
+        probe_timeout_ms: get_u64(obj, &["probeTimeoutMs", "probe_timeout_ms"], "probeTimeoutMs")?
             .map(|n| n.clamp(1_000, MAX_PROBE_TIMEOUT_MS))
             .unwrap_or(DEFAULT_PROBE_TIMEOUT_MS),
-        probe_max_tokens: get_u64(obj, &["probeMaxTokens", "probe_max_tokens"])
+        probe_max_tokens: get_u64(obj, &["probeMaxTokens", "probe_max_tokens"], "probeMaxTokens")?
             .map(|n| (n as u32).clamp(1, MAX_PROBE_TOKENS))
             .unwrap_or(MAX_PROBE_TOKENS),
-        apply_quota: quota
-            .and_then(|q| get_bool(q, &["apply"]))
-            .or_else(|| get_bool(obj, &["applyQuota", "apply_quota"]))
+        apply_quota: quota_apply
+            .or(get_bool(obj, &["applyQuota", "apply_quota"], "applyQuota")?)
             .unwrap_or(true),
-        quota_overwrite: quota
-            .and_then(|q| get_bool(q, &["overwrite", "force"]))
-            .or_else(|| get_bool(obj, &["quotaOverwrite", "quota_overwrite"]))
+        quota_overwrite: quota_overwrite_nested
+            .or(get_bool(obj, &["quotaOverwrite", "quota_overwrite"], "quotaOverwrite")?)
             .unwrap_or(false),
-        combo_create: combo
-            .and_then(|c| get_bool(c, &["create"]))
-            .or_else(|| get_bool(obj, &["createCombo", "create_combo"]))
+        combo_create: combo_create_nested
+            .or(get_bool(obj, &["createCombo", "create_combo"], "createCombo")?)
             .unwrap_or(false),
-        combo_name: combo
-            .and_then(|c| get_str(c, &["name"]))
-            .or_else(|| get_str(obj, &["comboName", "combo_name"])),
-        combo_strategy: combo
-            .and_then(|c| get_str(c, &["strategy"]))
-            .or_else(|| get_str(obj, &["comboStrategy", "combo_strategy"])),
-        enabled: get_bool(obj, &["enabled"]),
+        combo_name: combo_name_nested
+            .or(get_str(obj, &["comboName", "combo_name"], "comboName")?),
+        combo_strategy: combo_strategy_nested
+            .or(get_str(obj, &["comboStrategy", "combo_strategy"], "comboStrategy")?),
+        enabled: get_bool(obj, &["enabled"], "enabled")?,
         connection_id,
-        allow_internal: get_bool(obj, &["allowInternal", "allow_internal"]).unwrap_or(false),
-        dry_run: get_bool(obj, &["dryRun", "dry_run"]).unwrap_or(false),
+        allow_internal: get_bool(obj, &["allowInternal", "allow_internal"], "allowInternal")?
+            .unwrap_or(false),
+        dry_run: get_bool(obj, &["dryRun", "dry_run"], "dryRun")?.unwrap_or(false),
     })
 }
 
@@ -344,6 +476,7 @@ fn scrub(text: &str, api_key: Option<&str>) -> String {
 enum ProbeStatus {
     Verified,
     QuotaBlocked,
+    PaymentRequired,
     AuthFailed,
     Failed,
     Unprobed,
@@ -355,30 +488,33 @@ impl ProbeStatus {
         match self {
             ProbeStatus::Verified => "verified",
             ProbeStatus::QuotaBlocked => "quota-blocked",
+            ProbeStatus::PaymentRequired => "payment-required",
             ProbeStatus::AuthFailed => "auth-failed",
             ProbeStatus::Failed => "failed",
             ProbeStatus::Unprobed => "unprobed",
             ProbeStatus::Skipped => "skipped",
         }
     }
-    /// Whether the model belongs on the connection / in a combo. A
-    /// quota-blocked model is a real model whose budget is spent; a failed
-    /// or auth-rejected one is not evidence of anything routable.
+    /// Whether the model is routable: on the connection roster and in
+    /// any combo. Only a probed-ok verdict counts — verified, or 429
+    /// quota-blocked (the credential was accepted; the budget is
+    /// spent, which routing already handles). Unprobed and
+    /// probe-skipped models have no verdict, a 402 means the offer is
+    /// not free for this account, and failed/auth-rejected models are
+    /// evidence of nothing routable. None of those may ride the
+    /// catalog's say-so into routing.
     fn routable(&self) -> bool {
-        matches!(
-            self,
-            ProbeStatus::Verified
-                | ProbeStatus::QuotaBlocked
-                | ProbeStatus::Unprobed
-                | ProbeStatus::Skipped
-        )
+        matches!(self, ProbeStatus::Verified | ProbeStatus::QuotaBlocked)
     }
 }
 
 fn classify_probe(http_status: Option<u16>, body_has_error: bool) -> ProbeStatus {
     match http_status {
         Some(200..=299) if !body_has_error => ProbeStatus::Verified,
-        Some(429) | Some(402) => ProbeStatus::QuotaBlocked,
+        Some(429) => ProbeStatus::QuotaBlocked,
+        // 402 is not a spent free budget, it is a demand to pay: the
+        // model is not free for this account and must not route.
+        Some(402) => ProbeStatus::PaymentRequired,
         Some(401) | Some(403) => ProbeStatus::AuthFailed,
         _ => ProbeStatus::Failed,
     }
@@ -819,6 +955,9 @@ async fn probe_one(
     let detail = match classified {
         ProbeStatus::Verified => "connection ok".to_string(),
         ProbeStatus::QuotaBlocked => format!("HTTP {status}: quota or rate limit reached"),
+        ProbeStatus::PaymentRequired => {
+            format!("HTTP {status}: payment required; not free for this account")
+        }
         ProbeStatus::AuthFailed => format!("HTTP {status}: credential rejected"),
         _ => format!("HTTP {status}: {text}"),
     };
@@ -928,15 +1067,25 @@ async fn run(
 
     let mut warnings: Vec<String> = Vec::new();
     let connections = state.provider_connections.all_unmasked();
-    let (matching_ids, _, _) = connection_state(provider, &connections);
+    let (provenance, provenance_warning) =
+        load_onboarding_provenance(&state.config.data_dir);
+    if let Some(warning) = provenance_warning {
+        warnings.push(warning);
+    }
+    // Owned connections only: exact id or stored provenance. Suffix/host
+    // resemblances are hints (reported below), never write targets —
+    // a same-key or keyless add must not overwrite an unrelated
+    // connection that merely ends in `-<id>` or shares the host.
+    let (matching_ids, _, _) = connection_state(provider, &connections, &provenance);
     let matching: Vec<&ProviderConnection> = connections
         .iter()
         .filter(|c| matching_ids.contains(&c.id))
         .collect();
+    let hint_ids = connection_hints(provider, &connections, &provenance);
 
-    // Idempotency target: an explicit id, else the same key already stored
-    // for this catalog provider (under any family name), else — for keyless
-    // providers — the existing matching connection.
+    // Idempotency target: an explicit id naming an owned connection,
+    // else the same key already stored on an owned connection, else —
+    // for keyless providers — the existing owned connection.
     let (mut connection_provider, slug_fell_back) =
         connection_provider_id(&state, &provider.id, &connections, &matching_ids);
     let target: Option<ProviderConnection> = if let Some(id) = &req.connection_id {
@@ -962,6 +1111,12 @@ async fn run(
     };
     if let Some(conn) = &target {
         connection_provider = conn.provider.clone();
+    }
+    if target.is_none() && !hint_ids.is_empty() {
+        warnings.push(format!(
+            "existing connection(s) {} resemble this provider by name suffix or base-URL host only; they are not adopted or modified — onboarding creates its own connection",
+            hint_ids.join(", ")
+        ));
     }
     if slug_fell_back && target.is_none() {
         warnings.push(format!(
@@ -1123,10 +1278,11 @@ async fn run(
         }
     }
 
-    // Discovery + probes. Both are skipped (not failed) when the wizard
-    // has not supplied a base URL / key yet, so a preview can still render
-    // the plan and name what is missing.
-    let network_ready = base_url.is_some() && !requires_api_key;
+    // Discovery + probes. A preview (dry run) never touches the network:
+    // no discovery, no probes, the key is never sent. On an add, both
+    // are skipped (not failed) when the wizard has not supplied a base
+    // URL / key yet, so the plan can still name what is missing.
+    let network_ready = !dry_run && base_url.is_some() && !requires_api_key;
     let entry = base_url
         .as_deref()
         .map(|base| probe_entry(&state, &connection_provider, base, &selected));
@@ -1176,11 +1332,19 @@ async fn run(
     let discovered_set: HashSet<&str> = discovery.models.iter().map(String::as_str).collect();
     let mut model_rows: Vec<Value> = Vec::new();
     let mut routable: Vec<String> = Vec::new();
-    let mut failed: Vec<String> = Vec::new();
+    // Stored on the connection roster: routable models, plus — only
+    // under the operator's explicit `probe: false` force — unverified
+    // selected models. Everything else selected (unprobed, skipped,
+    // failed, auth-rejected, payment-required) is kept off the roster
+    // and hidden, so it cannot route on the catalog's say-so.
+    let mut stored: Vec<String> = Vec::new();
+    let mut not_stored: Vec<String> = Vec::new();
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for (index, model) in selected.iter().enumerate() {
         let outcome = if let Some(outcome) = outcomes.get(model) {
             outcome.clone()
+        } else if dry_run {
+            ProbeOutcome::unprobed("preview: discovery and probing run only on add")
         } else if req.probe && network_ready && index >= req.probe_limit {
             ProbeOutcome::skipped()
         } else if !req.probe {
@@ -1197,8 +1361,11 @@ async fn run(
         *counts.entry(outcome.status.as_str()).or_default() += 1;
         if outcome.status.routable() {
             routable.push(model.clone());
+            stored.push(model.clone());
+        } else if !req.probe && outcome.status == ProbeStatus::Unprobed {
+            stored.push(model.clone());
         } else {
-            failed.push(model.clone());
+            not_stored.push(model.clone());
         }
         let catalog_model = catalog_models.get(model.as_str());
         model_rows.push(json!({
@@ -1209,8 +1376,15 @@ async fn run(
             "discovered": if discovery.ok { json!(discovered_set.contains(model.as_str())) } else { Value::Null },
             "selected": true,
             "routable": outcome.status.routable(),
+            "stored": stored.contains(model),
             "probe": outcome.to_json(),
         }));
+    }
+    if !dry_run && !req.probe && routable.is_empty() && !stored.is_empty() {
+        warnings.push(
+            "probing was disabled: selected models are stored unverified, are not routable, and stay out of combos until a probed add verifies them"
+                .to_string(),
+        );
     }
     let extra_models: Vec<&String> = discovery
         .models
@@ -1336,19 +1510,21 @@ async fn run(
             "existing": target.is_some(),
             "created": created,
             "apiKeyMasked": effective_key.as_deref().map(mask_key),
-            "models": routable,
-            "hiddenModels": failed,
+            "models": stored,
+            "routableModels": routable,
+            "hiddenModels": not_stored,
         })
     };
     let base_response = |applied: bool, created: bool, combo_result: Value| {
         let connections_now = state.provider_connections.all_unmasked();
+        let (provenance_now, _) = load_onboarding_provenance(&state.config.data_dir);
         let today = today_iso();
         json!({
             "ok": true,
             "dryRun": dry_run,
             "applied": applied,
             "providerId": provider.id,
-            "catalogProvider": render_provider(&state, provider, &connections_now, true, true, &today),
+            "catalogProvider": render_provider(&state, provider, &connections_now, &provenance_now, true, true, &today),
             "connection": connection_json(created),
             "baseUrl": base_url,
             "baseUrlSource": base_url_source,
@@ -1420,13 +1596,12 @@ async fn run(
             "every probed model rejected the credential; check the api key and baseUrl, or retry with probe:false to store the connection anyway",
         );
     }
-    if routable.is_empty() {
+    if routable.is_empty() && stored.is_empty() {
         return err(
             422,
-            "no selected model is routable after probing; fix the baseUrl/key or retry with probe:false to store the connection anyway",
+            "no selected model is routable after probing; fix the baseUrl/key, raise probeLimit, or retry with probe:false to store the connection unverified (stored models are not routable and stay out of combos)",
         );
     }
-
     // ---- writes, with rollback -------------------------------------------
     let prior_conn = target.clone();
     let prior_combo = existing_combo.clone();
@@ -1437,6 +1612,10 @@ async fn run(
         .get(&connection_provider)
         .cloned();
     let registry_existed = state.registry.contains(&connection_provider);
+    // Prior provenance document, restored verbatim on rollback so a
+    // failed add leaves no record claiming a connection it removed.
+    let prior_provenance_bytes =
+        std::fs::read(state.config.data_dir.join(ONBOARDING_PROVENANCE_FILE)).ok();
 
     // The quota document this add installed, if it got that far.
     // Rollback may only undo that document: restoring the pre-add
@@ -1520,6 +1699,19 @@ async fn run(
                 }
             }
         }
+        match &prior_provenance_bytes {
+            Some(bytes) => {
+                let _ = std::fs::write(
+                    state.config.data_dir.join(ONBOARDING_PROVENANCE_FILE),
+                    bytes,
+                );
+            }
+            None => {
+                let _ = std::fs::remove_file(
+                    state.config.data_dir.join(ONBOARDING_PROVENANCE_FILE),
+                );
+            }
+        }
         crate::server::admin::refresh_account_pool(state, &connection_provider);
     };
 
@@ -1539,12 +1731,13 @@ async fn run(
     if conn.created_at_ms == 0 {
         conn.created_at_ms = crate::server::security::now_ms();
     }
-    for model in &routable {
+    for model in &stored {
         if !conn.model_list.contains(model) {
             conn.model_list.push(model.clone());
         }
     }
-    conn.model_list.retain(|m| !failed.contains(m) || !selected.contains(m));
+    conn.model_list
+        .retain(|m| !not_stored.contains(m) || !selected.contains(m));
     if discovery.ok {
         conn.synced_models = discovery.models.clone();
         for (model, metadata) in &discovery.metadata {
@@ -1552,10 +1745,10 @@ async fn run(
         }
         conn.synced_at_ms = crate::server::security::now_ms();
     } else if conn.synced_models.is_empty() {
-        conn.synced_models = routable.clone();
+        conn.synced_models = stored.clone();
     }
-    conn.hidden_models.retain(|m| !routable.contains(m));
-    for model in &failed {
+    conn.hidden_models.retain(|m| !stored.contains(m));
+    for model in &not_stored {
         if !conn.hidden_models.contains(model) {
             conn.hidden_models.push(model.clone());
         }
@@ -1579,6 +1772,35 @@ async fn run(
         return err(500, format!("could not persist connection (rolled back): {message}"));
     }
     crate::server::admin::refresh_account_pool(&state, &connection_provider);
+
+    // Stored provenance: record that this connection belongs to this
+    // catalog provider, so a later add recognises it (collision
+    // fallback slugs included) without suffix/host guessing. Reloaded
+    // at write time so a concurrent add's record survives.
+    {
+        let (mut provenance_now, _) = load_onboarding_provenance(&state.config.data_dir);
+        provenance_now.insert(
+            planned_id.clone(),
+            ProvenanceEntry {
+                catalog_provider: provider.id.clone(),
+                connection_provider: conn.provider.clone(),
+            },
+        );
+        if let Err(message) =
+            save_onboarding_provenance(&state.config.data_dir, &provenance_now)
+        {
+            rollback(&state, None);
+            state.audit(
+                "free_catalog.onboarding_add",
+                format!("provider={catalog_id} id={planned_id} provenance persist failed; rolled back"),
+                false,
+            );
+            return err(
+                500,
+                format!("could not persist onboarding provenance (rolled back): {message}"),
+            );
+        }
+    }
 
     // Quota defaults. Existing operator limits are kept unless overwrite
     // was asked for: onboarding must not silently widen or narrow a budget
@@ -1850,12 +2072,23 @@ mod tests {
         assert_eq!(classify_probe(Some(200), false), ProbeStatus::Verified);
         assert_eq!(classify_probe(Some(200), true), ProbeStatus::Failed);
         assert_eq!(classify_probe(Some(429), false), ProbeStatus::QuotaBlocked);
-        assert_eq!(classify_probe(Some(402), false), ProbeStatus::QuotaBlocked);
+        assert_eq!(classify_probe(Some(402), false), ProbeStatus::PaymentRequired);
         assert_eq!(classify_probe(Some(401), false), ProbeStatus::AuthFailed);
         assert_eq!(classify_probe(Some(404), false), ProbeStatus::Failed);
         assert_eq!(classify_probe(None, false), ProbeStatus::Failed);
+        // Only probed-ok verdicts route: verified, or 429 with the
+        // credential accepted. Unprobed/skipped/402/failed/auth never do.
+        assert!(ProbeStatus::Verified.routable());
         assert!(ProbeStatus::QuotaBlocked.routable());
-        assert!(!ProbeStatus::AuthFailed.routable());
+        for status in [
+            ProbeStatus::PaymentRequired,
+            ProbeStatus::AuthFailed,
+            ProbeStatus::Failed,
+            ProbeStatus::Unprobed,
+            ProbeStatus::Skipped,
+        ] {
+            assert!(!status.routable(), "{status:?}");
+        }
     }
 
     #[test]
@@ -1882,5 +2115,41 @@ mod tests {
         assert_eq!(req.combo_name.as_deref(), Some("free-x"));
         assert!(parse_request(br#"{"models":[]}"#).is_err());
         assert!(parse_request(br#"{"connectionId":"has space"}"#).is_err());
+    }
+
+    #[test]
+    fn wrong_typed_fields_are_rejected_not_defaulted() {
+        // The dangerous defaults: a string "true" dryRun must not
+        // write, a string "false" probe must not probe.
+        for body in [
+            &br#"{"dryRun":"true"}"#[..],
+            br#"{"probe":"false"}"#,
+            br#"{"discover":1}"#,
+            br#"{"enabled":"yes"}"#,
+            br#"{"allowInternal":"true"}"#,
+            br#"{"apiKey":42}"#,
+            br#"{"baseUrl":true}"#,
+            br#"{"probeLimit":"5"}"#,
+            br#"{"probeLimit":-1}"#,
+            br#"{"probeTimeoutMs":1.5}"#,
+            br#"{"quota":"apply"}"#,
+            br#"{"quota":{"apply":"false"}}"#,
+            br#"{"combo":{"create":"true"}}"#,
+            br#"{"combo":{"name":7}}"#,
+            br#"{"models":"ok-model"}"#,
+            br#"{"modelIds":[42]}"#,
+            // A wrong-typed alias cannot hide behind a correct one.
+            br#"{"dryRun":true,"dry_run":"true"}"#,
+            br#"{"quota":{"apply":false},"applyQuota":"false"}"#,
+        ] {
+            assert!(
+                parse_request(body).is_err(),
+                "{} must be rejected",
+                String::from_utf8_lossy(body)
+            );
+        }
+        // Absent and explicit null stay unset; correct types parse.
+        let req = parse_request(br#"{"dryRun":null,"probe":false,"apiKey":null}"#).unwrap();
+        assert!(!req.dry_run && !req.probe && req.api_key.is_none());
     }
 }

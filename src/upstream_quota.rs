@@ -822,12 +822,21 @@ pub fn headroom_for_key(api_key: Option<&str>, now: u128) -> Option<f64> {
     reading.estimated_fresh(now).then_some(reading.estimated_headroom)
 }
 
-/// Record a failed refresh without losing the last good numbers.
+/// Record a failed refresh without losing the last good numbers. A
+/// reading that carries a trusted anchor (`anchor_fetched_at_ms > 0`)
+/// survives any number of consecutive failures: only the error text and
+/// the stale flag move, so the anchor + local delta keeps driving
+/// selection until it ages out on its own (`estimated_fresh`). Gating
+/// the keep on `error.is_empty()` made the *second* consecutive failure
+/// replace the anchored reading with a blank placeholder.
 pub fn install_error(credential: &str, provider: &str, connection_id: &str, name: &str, error: String, now: u128) {
     let mut guard = cache().write().unwrap_or_else(|e| e.into_inner());
     match guard.get(credential) {
-        Some(prev) if prev.error.is_empty() => {
+        Some(prev) if prev.anchor_fetched_at_ms > 0 => {
             let mut stale = (**prev).clone();
+            stale.provider = provider.into();
+            stale.connection_id = connection_id.into();
+            stale.connection_name = name.into();
             stale.stale = true;
             stale.error = error;
             guard.insert(credential.to_string(), Arc::new(stale));
@@ -1153,6 +1162,17 @@ mod tests {
         assert!(r.stale);
         assert_eq!(r.used_today, 100.0);
         assert!(!r.fresh(now), "errored reading must not drive selection");
+        // A second (and third) consecutive failure must not wipe the
+        // trusted anchor: the numbers stay, only the error text moves.
+        install_error(&cred, "cloudflare-workers-ai", "c1", "cf", "boom again".into(), now + 1_000);
+        install_error(&cred, "cloudflare-workers-ai", "c1", "cf", "still down".into(), now + 2_000);
+        let r = snapshot_for_credential(&cred).unwrap();
+        assert!(r.stale);
+        assert_eq!(r.error, "still down");
+        assert_eq!(r.used_today, 100.0);
+        assert_eq!(r.anchor_fetched_at_ms, now);
+        assert_eq!(r.estimated_remaining_today, 9_900.0);
+        assert!(r.estimated_fresh(now), "anchor+delta stays trusted across failures");
     }
     fn priced(model: &str, input: f64, output: f64) -> ModelPrice {
         ModelPrice {

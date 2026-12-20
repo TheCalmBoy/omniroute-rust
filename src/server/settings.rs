@@ -888,7 +888,22 @@ pub async fn patch_settings(
     }
     let stored_origins = next.security.cors_allowed_origins.clone();
     let stored_show_full = next.security.show_full_api_keys;
+    // The stored document, pre-seed: untouched inert groups are
+    // restored from it before persisting (see
+    // `restore_untouched_inert_groups`), so an unrelated save cannot
+    // erase stored legacy values seeding replaced for display.
+    let stored = next.clone();
     seed_inert_groups(&state, &mut next);
+    // A patch that explicitly carries `egress_proxy_url` (a masked
+    // round-trip, a new URL, or an explicit null clear) resolves
+    // against the stored secret, not the seeded `None`.
+    if patch
+        .proxy_defaults
+        .as_ref()
+        .is_some_and(|p| p.egress_proxy_url.is_some())
+    {
+        next.proxy_defaults.egress_proxy_url = stored.proxy_defaults.egress_proxy_url.clone();
+    }
     if let Err(e) = apply_patch(&mut next, &patch) {
         return bad_request(e);
     }
@@ -911,16 +926,25 @@ pub async fn patch_settings(
     mark_patched_groups(&mut next, &patch);
     next.updated_at_ms = crate::server::security::now_ms();
 
+    // Validate the seeded+patched document (what activation would put
+    // in force), then put untouched inert groups back to their stored
+    // values: a legacy value that predates validation must neither be
+    // erased by, nor block, an unrelated save.
     let errors = validate(&next);
     if !errors.is_empty() {
         return bad_request(errors.join("; "));
     }
+    restore_untouched_inert_groups(&stored, &mut next, &patch);
 
     match store(&state).replace(next) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
             state.audit("settings.patch", "settings document patched", true);
-            (StatusCode::OK, axum::Json(view(&saved))).into_response()
+            // Answer with the same seeded view a GET would give, not
+            // the restored stored legacy values.
+            let mut shown = saved.clone();
+            seed_inert_groups(&state, &mut shown);
+            (StatusCode::OK, axum::Json(view(&shown))).into_response()
         }
         Err(e) => {
             state.audit("settings.patch", "persist failed", false);
@@ -1207,6 +1231,37 @@ pub fn seed_inert_groups(state: &AppState, doc: &mut Settings) {
     }
 }
 
+/// Undo seeding for the inert groups a PATCH did not touch, before the
+/// document is persisted. Seeding is a display/edit baseline ("what is
+/// actually in force"), not a statement about the stored document:
+/// persisting it on an unrelated save erased stored legacy values the
+/// operator never edited — most destructively `proxy_defaults`, whose
+/// seed is `egress_proxy_url: None`, so saving e.g. the UI theme
+/// silently deleted a stored egress proxy. Untouched inert groups go
+/// back to their stored values (still inert: `live_groups` is
+/// untouched, so runtime keeps winning) until the operator edits that
+/// group itself, at which point the seeded baseline is what activates.
+fn restore_untouched_inert_groups(stored: &Settings, next: &mut Settings, patch: &SettingsPatch) {
+    if !stored.group_live("compression_defaults") && patch.compression_defaults.is_none() {
+        next.compression_defaults = stored.compression_defaults.clone();
+    }
+    if !stored.group_live("prompt_cache") && patch.prompt_cache.is_none() {
+        next.prompt_cache = stored.prompt_cache.clone();
+    }
+    if !stored.group_live("proxy_defaults") && patch.proxy_defaults.is_none() {
+        next.proxy_defaults = stored.proxy_defaults.clone();
+    }
+    if !stored.group_live("provider_defaults") && patch.provider_defaults.is_none() {
+        next.provider_defaults = stored.provider_defaults.clone();
+    }
+    if !stored.group_live("log_retention") && patch.log_retention.is_none() {
+        next.log_retention = stored.log_retention.clone();
+    }
+    if !stored.group_live("runtime_limits") && patch.runtime_limits.is_none() {
+        next.runtime_limits = stored.runtime_limits.clone();
+    }
+}
+
 /// Mark the groups a PATCH actually touched as live: that edit is the
 /// operator opting into the group (its other fields were just seeded
 /// from the runtime, so activation itself changes nothing else).
@@ -1429,5 +1484,64 @@ mod live_group_tests {
         assert!(doc.group_live("provider_defaults"));
         assert!(!doc.group_live("log_retention"));
         assert!(!doc.group_live("proxy_defaults"));
+    }
+
+    #[test]
+    fn unrelated_save_does_not_erase_stored_inert_values() {
+        // A legacy document: no live groups, but stored values in the
+        // inert groups (an egress proxy above all). Seeding replaces
+        // them for display; an unrelated PATCH (UI theme) must persist
+        // the stored values back, not the seed.
+        let mut stored = Settings::default();
+        stored.proxy_defaults.egress_proxy_url =
+            Some("http://user:s3cr3t@proxy.internal:8080".into());
+        stored.proxy_defaults.default_strategy = "round-robin".into();
+        stored.provider_defaults.request_timeout_ms = 42_000;
+        stored.log_retention.max_entries = 10_000;
+        stored.prompt_cache.cache_tool_definitions = true;
+
+        // Simulate patch_settings: seed, apply an unrelated patch, restore.
+        let mut next = stored.clone();
+        next.proxy_defaults.egress_proxy_url = None; // the seed
+        next.proxy_defaults.default_strategy = "priority".into();
+        next.provider_defaults.request_timeout_ms = 600_000;
+        next.log_retention.max_entries = 500;
+        next.prompt_cache.cache_tool_definitions = false;
+        let patch: SettingsPatch =
+            serde_json::from_str(r#"{"ui": {"theme": "dark"}}"#).unwrap();
+        apply_patch(&mut next, &patch).unwrap();
+        restore_untouched_inert_groups(&stored, &mut next, &patch);
+        assert_eq!(
+            next.proxy_defaults.egress_proxy_url.as_deref(),
+            Some("http://user:s3cr3t@proxy.internal:8080"),
+            "unrelated save erased the stored egress proxy"
+        );
+        assert_eq!(next.proxy_defaults.default_strategy, "round-robin");
+        assert_eq!(next.provider_defaults.request_timeout_ms, 42_000);
+        assert_eq!(next.log_retention.max_entries, 10_000);
+        assert!(next.prompt_cache.cache_tool_definitions);
+        assert!(next.live_groups.is_empty(), "restore must not activate");
+
+        // Editing proxy_defaults itself activates the seeded baseline:
+        // the stored legacy egress is not resurrected.
+        let mut next = stored.clone();
+        next.proxy_defaults.egress_proxy_url = None; // the seed
+        let patch: SettingsPatch = serde_json::from_str(
+            r#"{"proxy_defaults": {"default_strategy": "round-robin"}}"#,
+        )
+        .unwrap();
+        apply_patch(&mut next, &patch).unwrap();
+        restore_untouched_inert_groups(&stored, &mut next, &patch);
+        assert_eq!(next.proxy_defaults.egress_proxy_url, None);
+
+        // A live group is never restored over a patch.
+        let mut stored_live = stored.clone();
+        stored_live.mark_group_live("proxy_defaults");
+        let mut next = stored_live.clone();
+        next.proxy_defaults.egress_proxy_url = None;
+        let patch: SettingsPatch =
+            serde_json::from_str(r#"{"ui": {"theme": "dark"}}"#).unwrap();
+        restore_untouched_inert_groups(&stored_live, &mut next, &patch);
+        assert_eq!(next.proxy_defaults.egress_proxy_url, None);
     }
 }

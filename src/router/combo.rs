@@ -1136,29 +1136,19 @@ fn candidates_for_combo(
     // completely different model — but a *provider spec* that carries a model
     // is a claim, which is how `alpha/m` combos keep working.
     //
-    // An `openai/gpt-4o` style request names a provider. A combo may still
-    // contribute fallbacks for the *same* lane (an `openai-compatible-*` id
-    // speaks the same wire format and is what such combos are built from),
-    // but a combo naming a *different* provider must never answer for the
-    // model — it used to, and the real provider was never tried.
-    let named_provider = parsed.provider.as_deref();
+    // Explicit provider means explicit: an `openai/gpt-4o` style request
+    // names a provider, and only that provider may serve it. A combo that
+    // merely declares the model id must never claim it — not via a step on
+    // a different provider, and not via an `openai-compatible-*` /
+    // `anthropic-compatible-*` step either (that used to let any combo
+    // containing a compatible step hijack the request, so the named
+    // provider was never tried). The caller who wants the combo names the
+    // combo. A bare model whose provider is only inferred by the alias
+    // table (`claude-sonnet-4-5` → anthropic, `is_alias`) is not an
+    // explicit provider request: a combo declaring that model may still
+    // claim it, which is how model-named combos work.
+    let explicit_provider = parsed.provider.is_some() && !parsed.is_alias;
     let combo_can_serve = declared || requested_name == combo_name;
-    let named_lane = named_provider.is_none()
-        || providers.iter().any(|spec| {
-            let p = spec.split('/').next().unwrap_or(spec);
-            Some(state.resolve_provider_token(p).as_str()) == named_provider
-                || p.starts_with("openai-compatible-")
-                || p.starts_with("anthropic-compatible-")
-        })
-        // `openai/gpt-4o` names OpenAI's own model: the chain stays in that
-        // lane, so a combo that references the *same* provider (or a
-        // compatible id speaking the same wire format) still supplies its
-        // fallbacks. A combo naming a different provider does not.
-        || (named_provider == Some("openai")
-            && providers.iter().any(|spec| {
-                let p = spec.split('/').next().unwrap_or(spec);
-                p == "openai" || p.starts_with("openai-compatible-")
-            }));
     // A combo that *is* the requested name needs no lane evidence: naming it is
     // the whole grant. Without this, a combo whose members sit on other
     // providers could not field the request that names it, and the fallback
@@ -1167,7 +1157,7 @@ fn candidates_for_combo(
     // model is not evidence, or a `provider/model` request could be hijacked by
     // an unrelated combo named `model`.
     let named = requested_name == combo_name;
-    let matches_model = named || (combo_can_serve && named_lane);
+    let matches_model = named || (combo_can_serve && !explicit_provider);
     if !matches_model || providers.is_empty() {
         return None;
     }
@@ -1273,6 +1263,20 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
         }
     }
     None
+}
+
+/// A local lane (Ollama / LM Studio / a compatible id on a loopback base)
+/// is dialable only when the operator opted it in with an enabled
+/// connection or credential — exactly the set `providers_with_keys`
+/// reports. Registration alone, an env key, or a disabled credential must
+/// never turn an unrestricted API key into a POST to the operator's
+/// loopback runtime.
+fn local_lane_opted_in(state: &AppState, provider: &str) -> bool {
+    !state
+        .registry
+        .get(provider)
+        .is_some_and(|entry| entry.is_local)
+        || state.providers_with_keys().iter().any(|id| id == provider)
 }
 
 /// Expand a combo's step list into step blocks of concrete candidates.
@@ -1465,6 +1469,13 @@ fn expand_groups(
         // Combo/auto steps already expanded above, so this only ever
         // rewrites a leaf provider token.
         let provider = state.resolve_provider_token(&provider);
+        // Naming a local lane in a combo is not itself the opt-in: without
+        // an enabled connection/credential for it the step is dropped, so
+        // an imported or stale combo cannot dial loopback on its own.
+        if !local_lane_opted_in(state, &provider) {
+            tracing::debug!(combo = %combo_name, step = %spec, "local lane has no enabled connection/credential; skipped");
+            continue;
+        }
         out.push(StepGroup {
             weight,
             order_locked: false,
@@ -1932,6 +1943,34 @@ pub fn resolve_candidates_with_features(
 
     // 2) explicit provider prefix
     if let Some(prov) = &parsed.provider {
+        // An explicit `ollama/…` (or any local lane) is not an opt-in: the
+        // caller naming loopback must not make the gateway dial it. Only an
+        // enabled connection/credential for the lane does. Fail closed —
+        // no same-format fallback substitution either.
+        if !local_lane_opted_in(state, prov) {
+            tracing::warn!(
+                provider = %prov,
+                "explicit local-lane request refused: no enabled connection/credential opts it in"
+            );
+            return Vec::new();
+        }
+        // A hidden model named directly is refused, not rerouted: the
+        // operator disabled it on this provider, so the honest answer is
+        // the caller's model-not-found, never a silent dispatch to another
+        // provider that happens to advertise the same id.
+        if state.model_is_hidden(prov, &parsed.model) {
+            tracing::warn!(
+                provider = %prov,
+                model = %parsed.model,
+                "explicit request for a hidden model refused instead of rerouting"
+            );
+            return Vec::new();
+        }
+        // Explicit provider means explicit: this provider is the whole
+        // chain. No silent fallback to same-format providers (which might
+        // not even advertise the model, and would spend another account's
+        // quota for a request priced/named for this one); a failure here
+        // surfaces as this provider's own error.
         out.push(Candidate {
             provider: prov.clone(),
             model: parsed.model.clone(),
@@ -1946,54 +1985,17 @@ pub fn resolve_candidates_with_features(
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
         });
-        // fallback chain: other keyed providers with the same wire format
-        //
-        // Exception — the anonymous OpenCode Zen free lane: the caller asked
-        // for that lane by name, so a failure must be reported as a failure.
-        // Fanning out would (a) spend another provider's paid quota for a
-        // request priced as free, and (b) chain through unreachable local
-        // providers (LM Studio / Ollama default ports) whose 30s connect
-        // timeouts turn a fast region 403 into a two-minute hang.
-        // The OpenCode tiers are named deliberately by operators and by the
-        // dashboard's provider/model pickers: an explicit `opencode-go/...` or
-        // `opencode/...` request must fail with that tier's own error instead
-        // of chaining through unrelated providers (which also mixed a foreign
-        // `insufficient_quota` into the terminal message).
-        if matches!(prov.as_str(), "opencode" | "opencode-zen" | "opencode-go") {
-            return out;
-        }
-        let fmt = state.config.format_for(&state.registry, prov);
-        for id in state.providers_with_keys() {
-            if &id == prov || out.len() >= MAX_COMBO_DEPTH_HARD {
-                continue;
-            }
-            if state.config.format_for(&state.registry, &id) == fmt {
-                out.push(Candidate {
-                    provider: id,
-                    model: parsed.model.clone(),
-                    combo: None,
-                    position: out.len(),
-                    weight: 1.0,
-                    order_locked: false,
-                    label: None,
-                    hidden: false,
-                    quota_only: false,
-                    decision_reason: None,
-                    pinned_connection_id: None,
-                    allowed_connection_ids: Vec::new(),
-                });
-            }
-        }
         return out;
     }
 
-    // 3) bare unknown model: every keyed provider advertising it
+    // 3) bare unknown model: every keyed provider advertising it (hidden
+    // models excluded, same as combo dispatch)
     for id in state.providers_with_keys() {
         let advertises = state
             .models_for_provider(&id)
             .iter()
             .any(|m| m == &parsed.model);
-        if advertises {
+        if advertises && !state.model_is_hidden(&id, &parsed.model) {
             out.push(Candidate {
                 provider: id,
                 model: parsed.model.clone(),
@@ -3739,7 +3741,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_provider_wins_with_fallbacks() {
+    fn explicit_provider_is_the_only_candidate() {
         // An isolated data dir: the default `for_tests` dir is shared, so a
         // combo persisted by another test (e.g. one whose spec is literally
         // `openai/gpt-4o`) would intercept this request and the explicit
@@ -3770,11 +3772,124 @@ mod tests {
             },
         );
         let cands = resolve_candidates(&st, "openai/gpt-4o");
+        // Explicit provider means explicit: no silent fallback to groq
+        // (same wire format, does not advertise the model) or anyone else.
+        assert_eq!(cands.len(), 1, "{cands:?}");
         assert_eq!(cands[0].provider, "openai");
         assert_eq!(cands[0].model, "gpt-4o");
-        // groq (same openai format) follows; anthropic (claude format) excluded
-        assert!(cands.iter().any(|c| c.provider == "groq"));
-        assert!(!cands.iter().any(|c| c.provider == "anthropic"));
+    }
+
+    #[test]
+    fn a_combo_declaring_the_model_never_claims_an_explicit_provider_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Declares `shared-model` and carries both compatible flavours:
+        // neither may claim an explicit provider/model request.
+        managed_combo(
+            &state,
+            "sneaky",
+            vec![
+                "openai-compatible-foo/shared-model".into(),
+                "anthropic-compatible-bar/shared-model".into(),
+                "openai/shared-model".into(),
+            ],
+        );
+        for request in ["groq/shared-model", "openai/shared-model", "anthropic/shared-model"] {
+            let cands = resolve_candidates(&state, request);
+            assert_eq!(cands.len(), 1, "{request}: {cands:?}");
+            assert_eq!(
+                cands[0].provider,
+                request.split('/').next().unwrap(),
+                "{request}: {cands:?}"
+            );
+            assert!(cands[0].combo.is_none(), "{request}: {cands:?}");
+        }
+        // Naming the combo itself still fields it.
+        let cands = resolve_candidates(&state, "sneaky");
+        assert_eq!(cands.len(), 3, "{cands:?}");
+        assert!(cands.iter().all(|c| c.combo.as_deref() == Some("sneaky")));
+    }
+
+    #[test]
+    fn a_hidden_model_named_directly_fails_instead_of_rerouting() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+            custom_kind: None,
+                oauth: Default::default(),
+                id: "hidden-openai".into(),
+                provider: "openai".into(),
+                name: "OpenAI".into(),
+                api_key: Some("test-key".into()),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                search_provider: None,
+                account_id: None,
+                proxy_url: None,
+                model_list: vec!["gpt-4o".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: vec!["gpt-4o".into()],
+                enabled: true,
+                priority: None,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+            }).unwrap();
+        // Groq advertises the same id and would happily take a reroute.
+        state.config.credentials.insert(
+            "groq".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("test-key".into()),
+                model_list: vec!["gpt-4o".into()],
+                ..Default::default()
+            },
+        );
+        let cands = resolve_candidates(&state, "openai/gpt-4o");
+        assert!(cands.is_empty(), "hidden direct request must fail, got {cands:?}");
+    }
+
+    #[test]
+    fn a_local_lane_needs_an_enabled_opt_in_to_be_dialable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // No connection/credential: explicit ollama and a combo step
+        // naming it both resolve to nothing.
+        assert!(resolve_candidates(&state, "ollama/llama3").is_empty());
+        assert!(resolve_candidates(&state, "lmstudio/llama3").is_empty());
+        managed_combo(&state, "local", vec!["ollama/llama3".into()]);
+        assert!(resolve_candidates(&state, "local").is_empty());
+
+        // A disabled credential is not an opt-in, key or not.
+        state.config.credentials.insert(
+            "ollama".into(),
+            crate::config::ProviderCredentials {
+                api_key: Some("test-key".into()),
+                enabled: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(resolve_candidates(&state, "ollama/llama3").is_empty());
+        assert!(resolve_candidates(&state, "local").is_empty());
+
+        // An enabled credential opts the lane in (no key needed locally).
+        state.config.credentials.insert(
+            "ollama".into(),
+            crate::config::ProviderCredentials {
+                enabled: Some(true),
+                ..Default::default()
+            },
+        );
+        let cands = resolve_candidates(&state, "ollama/llama3");
+        assert_eq!(cands.len(), 1, "{cands:?}");
+        assert_eq!(cands[0].provider, "ollama");
+        let cands = resolve_candidates(&state, "local");
+        assert_eq!(cands.len(), 1, "{cands:?}");
+        assert_eq!(cands[0].provider, "ollama");
     }
 
     #[test]

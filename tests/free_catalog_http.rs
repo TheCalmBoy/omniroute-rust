@@ -245,11 +245,13 @@ async fn overlay_and_local_files_merge_through_the_data_dir() {
 }
 
 #[tokio::test]
-async fn connected_state_matches_connections_by_id_and_base_url_host() {
+async fn connected_state_is_exact_id_only_and_host_match_is_a_hint() {
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path().to_path_buf());
-    // TokenRouter is a registry provider: match by provider id.
-    // 100milionseek is not: match by base-URL host on a compatible family.
+    // TokenRouter is a registry provider: exact provider id connects.
+    // 100milionseek's connection only shares the base-URL host: that
+    // is a display hint, never connected state (and never an
+    // onboarding write target).
     for (id, provider, base_url) in [
         ("c1", "tokenrouter", None),
         (
@@ -286,12 +288,23 @@ async fn connected_state_matches_connections_by_id_and_base_url_host() {
         .map(|p| p["id"].as_str().unwrap())
         .collect();
     assert!(ids.contains(&"tokenrouter"), "{ids:?}");
-    assert!(ids.contains(&"100milionseek"), "{ids:?}");
+    assert!(!ids.contains(&"100milionseek"), "host hint is not connected: {ids:?}");
     assert!(body["providers"]
         .as_array()
         .unwrap()
         .iter()
         .all(|p| p["connected"] == true && p["enabledConnections"].as_u64().unwrap() >= 1));
+
+    let (status, body) = get(
+        &client,
+        &format!("{gw}/v1/free-catalog/providers/100milionseek"),
+        Some(MASTER),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["provider"]["connected"], false);
+    assert_eq!(body["provider"]["connectionIds"], json!([]));
+    assert_eq!(body["provider"]["possibleConnectionIds"], json!(["c2"]));
 }
 
 #[tokio::test]

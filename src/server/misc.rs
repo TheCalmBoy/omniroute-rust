@@ -29,6 +29,49 @@ pub async fn method_not_allowed(
         .into_response_for(crate::format::detect_format_from_endpoint(uri.path()))
 }
 
+/// Hard bounds on one combo-test execute run. Candidates × sibling
+/// accounts is otherwise unbounded (a 1024-step combo over many accounts),
+/// and each probe is a real upstream request: cap the total number of
+/// probes, cap each probe, and cap the whole run — the timeout drops the
+/// in-flight probe future, cancelling it server-side instead of letting
+/// it run to the upstream's own request timeout.
+const MAX_COMBO_TEST_PROBES: usize = 64;
+const COMBO_TEST_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const COMBO_TEST_PROBE_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+
+enum ProbeGate {
+    /// Run one probe, cancelling it after this long.
+    Allowed(std::time::Duration),
+    CapReached,
+    DeadlineExceeded,
+}
+
+fn probe_gate(probes_done: usize, elapsed: std::time::Duration) -> ProbeGate {
+    if probes_done >= MAX_COMBO_TEST_PROBES {
+        return ProbeGate::CapReached;
+    }
+    let Some(remaining) = COMBO_TEST_PROBE_BUDGET.checked_sub(elapsed) else {
+        return ProbeGate::DeadlineExceeded;
+    };
+    if remaining.is_zero() {
+        return ProbeGate::DeadlineExceeded;
+    }
+    ProbeGate::Allowed(remaining.min(COMBO_TEST_PROBE_TIMEOUT))
+}
+
+fn probe_gate_detail(gate: &ProbeGate) -> String {
+    match gate {
+        ProbeGate::Allowed(_) => String::new(),
+        ProbeGate::CapReached => format!(
+            "combo test probe cap reached ({MAX_COMBO_TEST_PROBES} probes); not probed"
+        ),
+        ProbeGate::DeadlineExceeded => format!(
+            "combo test probe budget exhausted ({}s); not probed",
+            COMBO_TEST_PROBE_BUDGET.as_secs()
+        ),
+    }
+}
+
 /// `POST /v1/combos/test` — resolve a combo candidate chain. With
 /// `{"execute":true}` it also sends a one-token probe to every model in the
 /// resolved combo (the dashboard's Test button); without it this remains a
@@ -168,7 +211,9 @@ pub async fn combos_test(
             })
         })
         .collect();
+    let mut probes_used = 0usize;
     if execute {
+        let probe_started = std::time::Instant::now();
         // A provider can hold several connections (one per account), and each
         // account carries its own upstream budget. Probing only the first one
         // reports an exhausted account as a broken provider while a sibling
@@ -215,6 +260,16 @@ pub async fn combos_test(
                     combo::candidate_skip_reason(&state, candidate)
                         .unwrap_or_else(|| "no eligible connection for this step".to_string())
                 );
+                result["attempts"] = json!([]);
+                continue;
+            }
+            let gate = probe_gate(probes_used, probe_started.elapsed());
+            if !matches!(gate, ProbeGate::Allowed(_)) {
+                result["tested"] = json!(false);
+                result["ok"] = json!(false);
+                result["skipped"] = json!(true);
+                result["accountsAvailable"] = json!(accounts);
+                result["detail"] = json!(probe_gate_detail(&gate));
                 result["attempts"] = json!([]);
                 continue;
             }
@@ -297,13 +352,44 @@ pub async fn combos_test(
                         continue;
                     }
                 }
+                // Re-check per sibling: the cap/deadline can land
+                // mid-candidate, and remaining siblings must not probe.
+                let timeout = match probe_gate(probes_used, probe_started.elapsed()) {
+                    ProbeGate::Allowed(timeout) => timeout,
+                    gate => {
+                        attempts.push(json!({
+                            "connectionId": connection.id,
+                            "connection": connection.name,
+                            "ok": false,
+                            "skipped": true,
+                            "latency_ms": 0,
+                            "detail": probe_gate_detail(&gate),
+                        }));
+                        break;
+                    }
+                };
                 probed += 1;
-                let (ok, latency, detail) = crate::server::admin::probe_connection_with_model(
-                    &state,
-                    connection,
-                    Some(candidate.model.clone()),
+                probes_used += 1;
+                let (ok, latency, detail) = match tokio::time::timeout(
+                    timeout,
+                    crate::server::admin::probe_connection_with_model(
+                        &state,
+                        connection,
+                        Some(candidate.model.clone()),
+                    ),
                 )
-                .await;
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => (
+                        false,
+                        timeout.as_millis() as u64,
+                        format!(
+                            "probe timed out after {}ms; cancelled",
+                            timeout.as_millis()
+                        ),
+                    ),
+                };
                 attempts.push(json!({
                     "connectionId": connection.id,
                     "connection": connection.name,
@@ -364,6 +450,7 @@ pub async fn combos_test(
             },
             "skipReasons": skip_reasons,
             "candidates": chain,
+            "probeBudget": if execute { json!({"maxProbes": MAX_COMBO_TEST_PROBES, "probesUsed": probes_used, "probeTimeoutMs": COMBO_TEST_PROBE_TIMEOUT.as_millis(), "budgetMs": COMBO_TEST_PROBE_BUDGET.as_millis()}) } else { Value::Null },
             "summary": if execute { json!({"total": tested, "passed": passed, "failed": tested - passed, "skipped": chain.iter().filter(|c| c["skipped"].as_bool().unwrap_or(false)).count()}) } else { Value::Null },
         })),
     )
@@ -394,7 +481,43 @@ fn probe_failure_is_account_scoped(provider: &str, model: &str, detail: &str) ->
 
 #[cfg(test)]
 mod tests {
-    use super::probe_failure_is_account_scoped;
+    use super::{
+        probe_failure_is_account_scoped, probe_gate, ProbeGate, COMBO_TEST_PROBE_BUDGET,
+        COMBO_TEST_PROBE_TIMEOUT, MAX_COMBO_TEST_PROBES,
+    };
+    use std::time::Duration;
+
+    #[test]
+    fn probe_gate_caps_total_probes_and_time() {
+        // Under both bounds: one probe, capped at the per-probe timeout.
+        match probe_gate(0, Duration::ZERO) {
+            ProbeGate::Allowed(timeout) => assert_eq!(timeout, COMBO_TEST_PROBE_TIMEOUT),
+            _ => panic!("first probe must be allowed"),
+        }
+        // Near the deadline the per-probe timeout shrinks to what remains.
+        match probe_gate(1, COMBO_TEST_PROBE_BUDGET - Duration::from_secs(5)) {
+            ProbeGate::Allowed(timeout) => assert_eq!(timeout, Duration::from_secs(5)),
+            _ => panic!("probe inside the budget must be allowed"),
+        }
+        // The candidate x sibling fan-out stops at the total cap.
+        assert!(matches!(
+            probe_gate(MAX_COMBO_TEST_PROBES, Duration::ZERO),
+            ProbeGate::CapReached
+        ));
+        assert!(matches!(
+            probe_gate(MAX_COMBO_TEST_PROBES + 100, Duration::ZERO),
+            ProbeGate::CapReached
+        ));
+        // And at the overall deadline, however few probes ran.
+        assert!(matches!(
+            probe_gate(0, COMBO_TEST_PROBE_BUDGET),
+            ProbeGate::DeadlineExceeded
+        ));
+        assert!(matches!(
+            probe_gate(0, COMBO_TEST_PROBE_BUDGET + Duration::from_secs(60)),
+            ProbeGate::DeadlineExceeded
+        ));
+    }
 
     #[test]
     fn account_scoped_refusals_walk_to_a_sibling() {
