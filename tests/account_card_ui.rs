@@ -104,11 +104,13 @@ fn upstream_readings_feed_compact_and_total_quota() {
     // Cloudflare-style upstream readings are in neither account-quotas
     // nor local usage, so per-account compact quota and the summed
     // provider header were empty for those providers.
-    assert!(PROVIDERS_JS.contains("const uq = uqReadings.find((r) => r.connectionId === c.id);"));
+    assert!(PROVIDERS_JS.contains("const uq = uqReadings.find((r) => r.connectionId === c.id"));
     assert!(PROVIDERS_JS.contains("if (uq && uqTrusted(uq)) add({ kind:'daily'"));
     assert!(PROVIDERS_JS.contains("remaining:uq.estimatedRemainingToday"));
-    // Same kind+unit from two sources is one budget, never summed twice.
-    assert!(PROVIDERS_JS.contains("const key = [w.kind, w.unit].join('\\u0000');"));
+    // Distinct budgets stay distinct: a local cap (tpd neurons, rpm vs
+    // tpm) never merges into the upstream allocation of the same
+    // kind/unit; dedupe is within one source class by name+kind+unit.
+    assert!(PROVIDERS_JS.contains("const key = [source, w.name, w.kind, w.unit].join('\\u0000');"));
 }
 
 #[test]
@@ -117,8 +119,11 @@ fn batch_test_has_no_warning_modal_and_drawer_opens_at_end() {
     assert!(PROVIDERS_JS.contains("const [testRun, setTestRun] = useState(null);"));
     assert!(PROVIDERS_JS.contains("testing…"));
     assert!(PROVIDERS_JS.contains("test failed"));
-    // Drawer set only after the loop, never while running.
-    assert_eq!(PROVIDERS_JS.matches("setDrawer({ kind:'test'").count(), 1);
+    // Results drawer opens at the end only when no other drawer/modal
+    // is open (never clobbers typed input); otherwise the finished-run
+    // bar carries View results.
+    assert!(PROVIDERS_JS.contains("if (drawerRef.current || onboardRef.current)"));
+    assert!(PROVIDERS_JS.contains("View results"));
     assert!(PROVIDERS_JS.contains("cancelled:testCancel.current"));
     // Failures first in the summary.
     assert!(PROVIDERS_JS.contains("${fails.map(trow)}${passes.map(trow)}"));
@@ -138,7 +143,10 @@ fn paid_models_on_free_tier_provider_are_not_free() {
 fn hide_model_is_instant_provider_toggle_no_modal() {
     assert!(!PROVIDERS_JS.contains("accounts?', hide ? 'Hide' : 'Show'"));
     assert!(PROVIDERS_JS.contains("title=${r.hidden ? 'Show model' : 'Hide model'}"));
-    assert!(PROVIDERS_JS.contains("'Undo',\n            () => setModelHidden(m, !hide)"));
+    // Undo restores the exact prior per-account state, not the
+    // inverse toggle (which wiped deliberate partial hides).
+    assert!(PROVIDERS_JS.contains("restoreHidden(prior)"));
+    assert!(!PROVIDERS_JS.contains("() => setModelHidden(m, !hide)"));
 }
 
 #[test]

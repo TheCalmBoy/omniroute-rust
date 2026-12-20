@@ -4,8 +4,10 @@ const KIT_JS: &str = include_str!("../src/server/dashboard_assets/ui/kit.js");
 
 #[test]
 fn model_sync_shows_busy_state_and_surfaces_errors() {
-    // Re-entry guard: spamming Sync must not queue a refresh storm.
-    assert!(PROVIDERS_JS.contains("if (busyRef.current) return;"));
+    // Re-entry guard: spamming Sync must not queue a refresh storm,
+    // and a blocked action says so instead of silently no-oping.
+    assert!(PROVIDERS_JS.contains("if (busyRef.current) {"));
+    assert!(PROVIDERS_JS.contains("that action was not run"));
     // Available-models Sync disables and relabels while running; it syncs
     // once through the first account in priority order (provider-level
     // catalog) and surfaces the failure detail instead of ignoring it.
