@@ -203,7 +203,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "contextLength": caps.context_known.then_some(caps.context_window),
                 "contextWindow": caps.context_known.then_some(caps.context_window),
                 "maxOutputTokens": caps.output_known.then_some(caps.max_output_tokens),
-                "maxTokens": caps.max_output_tokens,
+                "maxTokens": caps.output_known.then_some(caps.max_output_tokens),
                 "supportsReasoning": caps.supports_reasoning,
                 "reasoning": caps.supports_reasoning,
                 "supportsThinking": caps.supports_reasoning,

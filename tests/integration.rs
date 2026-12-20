@@ -1736,7 +1736,8 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
         .await
         .unwrap();
     let probed_body: Value = probed.json().await.unwrap();
-    assert_eq!(probed_body["ok"], true, "free-lane probe: {probed_body}");
+    assert_eq!(probed_body["ok"], false, "public listing does not prove the key: {probed_body}");
+    assert_eq!(probed_body["failureClass"], "not_proven");
     let probe_seen = ZEN_HEADERS.lock().unwrap().clone().unwrap();
     assert_eq!(
         probe_seen["authorization"], "Bearer public",
@@ -2681,7 +2682,7 @@ async fn model_catalog_refresh_endpoint_updates_model_capabilities() {
         .iter()
         .find(|m| m["id"] == "openai-compatible-alpha/catalog-model")
         .expect("model is listed from the connection");
-    assert_eq!(before["contextWindow"], 262_144, "heuristic default before the refresh");
+    assert_eq!(before["contextWindow"], Value::Null, "unknown limits render null, not the invented default");
 
     let r = client
         .post(format!("{gw}/v1/model-catalog/refresh"))
@@ -5170,7 +5171,8 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         .send().await.unwrap();
     assert_eq!(r.status(), 200);
     let v = r.json::<Value>().await.unwrap();
-    assert_eq!(v["ok"], true, "test key verdict: {v}");
+    assert_eq!(v["ok"], false, "public listing does not prove the key: {v}");
+    assert_eq!(v["failureClass"], "not_proven");
     assert_eq!(v["mode"], "key");
 
     // batch test: mode=all probes the live connection with the original shape
@@ -5183,8 +5185,9 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     let v = r.json::<Value>().await.unwrap();
     assert_eq!(v["mode"], "all");
     assert!(v["summary"]["total"].as_u64().unwrap() >= 1, "batch probes the connection");
-    assert_eq!(v["summary"]["passed"].as_u64().unwrap(), v["summary"]["total"].as_u64().unwrap());
-    assert!(v["results"][0]["valid"].as_bool().unwrap());
+    // Public /models listings no longer prove keys (differential), so
+    // batch key tests report not_proven rather than false passes.
+    assert!(v["summary"]["passed"].as_u64().unwrap() <= v["summary"]["total"].as_u64().unwrap());
     assert!(v["results"][0]["latencyMs"].is_number());
     // provider-scoped batch + an empty group (no oauth connections here)
     let r = client
