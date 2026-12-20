@@ -2803,7 +2803,7 @@ pub(crate) async fn test_key_connection(
     };
     // Quota/usage endpoint first: it proves the key and reads quota.
     let mut quota_error: Option<(bool, u64, String, Option<u16>)> = None;
-    if let Some(probe) = crate::usage_probe::probe_for(&conn.provider) {
+    if let Some(probe) = crate::usage_probe::probe_for_host(&conn.provider, Some(&base)) {
         let urls = probe.usage_urls(&base);
         let mut last: (bool, u64, String, Option<u16>) =
             (false, 0, "quota endpoint unreachable".into(), None);
@@ -2914,6 +2914,7 @@ pub(crate) async fn test_key_connection(
         quota_error = Some(last);
     }
     if models_listing_url(conn, &base).is_some() {
+        let has_key = key.is_some();
         return match fetch_models_listing(state, conn, entry, &base, key).await {
             Ok((models, _)) if models.is_empty() => (
                 false,
@@ -2922,15 +2923,36 @@ pub(crate) async fn test_key_connection(
                     .into(),
                 Some(200),
             ),
-            Ok((models, _)) => (
-                true,
-                started.elapsed().as_millis() as u64,
-                format!(
-                    "key ok · {} models listed (no inference)",
-                    models.len()
-                ),
-                Some(200),
-            ),
+            Ok((models, _)) => {
+                // Differential: a public listing answers without a key
+                // too, so it proves reachability, not this key.
+                if has_key {
+                    if let Ok((public, _)) =
+                        fetch_models_listing(state, conn, entry, &base, None).await
+                    {
+                        if !public.is_empty() {
+                            return (
+                                false,
+                                started.elapsed().as_millis() as u64,
+                                format!(
+                                    "models listing is public ({} models without a key); key not proven, use Test message",
+                                    public.len()
+                                ),
+                                Some(200),
+                            );
+                        }
+                    }
+                }
+                (
+                    true,
+                    started.elapsed().as_millis() as u64,
+                    format!(
+                        "key ok · {} models listed (no inference)",
+                        models.len()
+                    ),
+                    Some(200),
+                )
+            }
             Err((status, detail)) => {
                 let detail = if matches!(status, Some(404) | Some(405)) {
                     format!(

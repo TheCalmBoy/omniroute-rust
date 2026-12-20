@@ -408,6 +408,11 @@ pub fn is_local_hostname(url: &str) -> bool {
 pub struct ModelCapabilities {
     pub context_window: i64,
     pub max_output_tokens: i64,
+    /// False when the value is the invented fallback default
+    /// (262144/32768): APIs render null, never a guessed number.
+    /// Internal routing may still use the default as a bound.
+    pub context_known: bool,
+    pub output_known: bool,
     pub input: Vec<String>,
     pub supports_vision: bool,
     pub supports_pdf: bool,
@@ -509,9 +514,11 @@ impl ModelCapabilities {
         let input_declared = metadata.input.as_ref().is_some_and(|v| !v.is_empty());
         if let Some(v) = metadata.context_window.filter(|v| *v > 0) {
             self.context_window = v;
+            self.context_known = true;
         }
         if let Some(v) = metadata.max_output_tokens.filter(|v| *v > 0) {
             self.max_output_tokens = v;
+            self.output_known = true;
         }
         if let Some(v) = &metadata.input {
             if !v.is_empty() {
@@ -657,6 +664,46 @@ pub fn model_max_output_tokens(provider: &str, model: &str) -> i64 {
         "kimi" => 262_144,
         _ => 32_768,
     }
+}
+
+/// Context window when a family/provider rule actually knows it;
+/// `None` for the invented fallback default.
+pub fn model_context_length_known(provider: &str, model: &str) -> Option<i64> {
+    let v = model_context_length(provider, model);
+    let m = model_name(model);
+    let known_family = m.starts_with("gpt-")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.contains("claude-sonnet-4")
+        || m.contains("deepseek-v4")
+        || m.contains("kimi-k3")
+        || m.contains("glm-5")
+        || m.contains("qwen3.6")
+        || m.contains("qwen3.7")
+        || m.contains("qwen3.8")
+        || m.contains("qwen3-plus")
+        || m.contains("qwen3-max");
+    let known_provider = matches!(
+        provider.to_ascii_lowercase().as_str(),
+        "anthropic" | "zai" | "gemini" | "openai" | "groq" | "deepseek" | "kimi" | "glm"
+    );
+    (known_family || known_provider).then_some(v)
+}
+
+/// Max output when a family/provider rule actually knows it.
+pub fn model_max_output_tokens_known(provider: &str, model: &str) -> Option<i64> {
+    let v = model_max_output_tokens(provider, model);
+    let m = model_name(model);
+    let known_family = m.starts_with("gpt-")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+        || m.contains("deepseek-v4")
+        || m.contains("kimi-k3")
+        || m.contains("glm-5")
+        || m.contains("gemini")
+        || m.contains("claude");
+    let known_provider = matches!(provider.to_ascii_lowercase().as_str(), "deepseek" | "kimi");
+    (known_family || known_provider).then_some(v)
 }
 
 pub fn model_supports_reasoning(provider: &str, model: &str) -> bool {
@@ -813,6 +860,8 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
     let mut caps = ModelCapabilities {
         context_window: model_context_length(provider, model),
         max_output_tokens: model_max_output_tokens(provider, model),
+        context_known: model_context_length_known(provider, model).is_some(),
+        output_known: model_max_output_tokens_known(provider, model).is_some(),
         input,
         supports_vision: vision,
         supports_pdf: pdf,
@@ -830,9 +879,11 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
     if let Some(entry) = crate::model_catalog::lookup(provider, model) {
         if entry.context_window > 0 {
             caps.context_window = entry.context_window;
+            caps.context_known = true;
         }
         if entry.max_output_tokens > 0 {
             caps.max_output_tokens = entry.max_output_tokens;
+            caps.output_known = true;
         }
         if !entry.modalities.is_empty() {
             caps.input = entry.modalities.clone();

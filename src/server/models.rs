@@ -200,9 +200,9 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "name": m,
                 "provider": id,
                 "api": model_format.as_str(),
-                "contextLength": caps.context_window,
-                "contextWindow": caps.context_window,
-                "maxOutputTokens": caps.max_output_tokens,
+                "contextLength": caps.context_known.then_some(caps.context_window),
+                "contextWindow": caps.context_known.then_some(caps.context_window),
+                "maxOutputTokens": caps.output_known.then_some(caps.max_output_tokens),
                 "maxTokens": caps.max_output_tokens,
                 "supportsReasoning": caps.supports_reasoning,
                 "reasoning": caps.supports_reasoning,
@@ -342,7 +342,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 .iter()
                 .map(|c| state.capabilities_for_model(&c.provider, &c.model))
                 .collect();
-            let context_length = caps.iter().map(|c| c.context_window).max().unwrap_or(262_144);
+            let context_length = caps.iter().filter(|c| c.context_known).map(|c| c.context_window).max();
             let combo_vision = caps.iter().any(|c| c.supports_vision);
             let combo_pdf = caps.iter().any(|c| c.supports_pdf);
             let combo_reasoning = caps.iter().any(|c| c.supports_reasoning);
@@ -353,7 +353,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             let mut input = vec!["text".to_string()];
             if combo_vision { input.push("image".into()); }
             if combo_pdf { input.push("pdf".into()); }
-            let max_tokens = caps.iter().map(|c| c.max_output_tokens).max().unwrap_or(32_768);
+            let max_tokens = caps.iter().filter(|c| c.output_known).map(|c| c.max_output_tokens).max();
             data.push(json!({
                 "id": name,
                 "name": name,
@@ -1002,7 +1002,9 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
         if !conn.enabled {
             continue;
         }
-        let Some(probe) = crate::usage_probe::probe_for(&conn.provider) else {
+        let Some(probe) =
+            crate::usage_probe::probe_for_host(&conn.provider, conn.base_url.as_deref())
+        else {
             continue;
         };
         let Some(key) = conn.api_key.as_deref().filter(|k| !k.trim().is_empty()) else {
@@ -1143,8 +1145,8 @@ pub async fn combos(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
                 "supportsTools": combo_tri_state(&caps, |c| c.supports_tools),
                 "supportsStructuredOutput": combo_tri_state(&caps, |c| c.supports_structured_output),
                 "modalities": if combo_pdf { json!(["text", "image", "pdf"]) } else if combo_vision { json!(["text", "image"]) } else { json!(["text"]) },
-                "contextWindow": caps.iter().map(|cap| cap.context_window).max().unwrap_or(262_144),
-                "maxTokens": caps.iter().map(|cap| cap.max_output_tokens).max().unwrap_or(32_768),
+                "contextWindow": caps.iter().filter(|cap| cap.context_known).map(|cap| cap.context_window).max(),
+                "maxTokens": caps.iter().filter(|cap| cap.output_known).map(|cap| cap.max_output_tokens).max(),
             })
         })
         .collect();
