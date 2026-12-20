@@ -1136,6 +1136,8 @@ fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     let mut builder = Client::builder()
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
         .redirect(crate::upstream::executor::same_origin_redirect_policy())
+        .pool_max_idle_per_host(crate::upstream::executor::PROXY_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(crate::upstream::executor::POOL_IDLE_TIMEOUT)
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .timeout(Duration::from_millis(request_timeout_ms));
     builder = match proxy.scheme {
@@ -1168,6 +1170,8 @@ fn build_worker_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     Client::builder()
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
         .redirect(crate::upstream::executor::same_origin_redirect_policy())
+        .pool_max_idle_per_host(crate::upstream::executor::PROXY_POOL_MAX_IDLE_PER_HOST)
+        .pool_idle_timeout(crate::upstream::executor::POOL_IDLE_TIMEOUT)
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
         .timeout(Duration::from_millis(request_timeout_ms))
         .build()
@@ -1562,6 +1566,8 @@ impl EgressPlan {
             // `x-api-key` / `x-relay-auth` attached (and could bounce the
             // gateway at an internal address).
             .redirect(crate::upstream::executor::same_origin_redirect_policy())
+            .pool_max_idle_per_host(crate::upstream::executor::PROXY_POOL_MAX_IDLE_PER_HOST)
+            .pool_idle_timeout(crate::upstream::executor::POOL_IDLE_TIMEOUT)
             .connect_timeout(Duration::from_millis(connect_timeout_ms))
             .timeout(Duration::from_millis(request_timeout_ms));
         if let Some(url) = plan.proxy_url() {

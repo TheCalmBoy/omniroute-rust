@@ -243,7 +243,9 @@ impl SecretRedactionStore {
         if migrate {
             // Best effort at boot: a read-only data dir must not stop
             // the gateway; the next explicit save surfaces the error.
-            let _ = store.persist(&store.get());
+            if let Err(e) = store.persist(&store.get()) {
+                tracing::warn!(error = %e, "failed to persist secret-redaction config migration");
+            }
         }
         store
     }
@@ -339,7 +341,9 @@ impl SecretRedactionStore {
             *guard.counters.entry(t.clone()).or_insert(0) += 1;
         }
         // Counters are best-effort history; never fail a request on them.
-        let _ = self.persist(&guard);
+        if let Err(e) = self.persist(&guard) {
+            tracing::warn!(error = %e, "failed to persist secret-redaction counters");
+        }
     }
 
     /// Effective (enabled, mode) for one requester key id, if any.

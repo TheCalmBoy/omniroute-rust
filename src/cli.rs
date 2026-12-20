@@ -37,6 +37,35 @@ fn pid_alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// Startup security warnings: open inference and the default password
+/// are survivable on loopback, dangerous on a shared bind — either way
+/// the operator hears about it at boot, not after an incident.
+pub fn startup_security_warnings(
+    host: &str,
+    has_master_key: bool,
+    has_enabled_api_keys: bool,
+    using_default_password: bool,
+) -> Vec<String> {
+    let loopback_bind = host
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(host.eq_ignore_ascii_case("localhost"));
+    let mut warnings = Vec::new();
+    if !has_master_key && !has_enabled_api_keys {
+        warnings.push(if loopback_bind {
+            "inference is OPEN (no OMNIROUTE_API_KEY and no dashboard API keys): anyone who can reach this port can spend provider quota".to_string()
+        } else {
+            format!("inference is OPEN on non-loopback bind {host} (no OMNIROUTE_API_KEY and no dashboard API keys): anyone who can reach this port can spend provider quota — set OMNIROUTE_API_KEY or create an API key")
+        });
+    }
+    if using_default_password && !loopback_bind {
+        warnings.push(format!(
+            "dashboard still uses the default CHANGEME password on non-loopback bind {host}: remote default-password login is refused, but change it (Settings, OMNIROUTE_ADMIN_PASSWORD, or `omniroute reset-password`)"
+        ));
+    }
+    warnings
+}
+
 /// `serve` — start the gateway in the foreground (records a pidfile).
 pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()> {
     let mut config = Config::load(port).context("loading config")?;
@@ -150,6 +179,15 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     if state.config.provider_sync_auto_update {
         crate::provider_sync::spawn_background(state.clone(), state.config.provider_sync_ttl_seconds);
     }
+    for warning in startup_security_warnings(
+        &state.config.host,
+        state.config.api_key.as_deref().is_some_and(crate::config::is_usable_api_key),
+        state.api_keys.list().iter().any(|k| k.enabled),
+        state.auth.is_default_password(),
+    ) {
+        tracing::warn!("{warning}");
+        eprintln!("[SECURITY] WARNING: {warning}");
+    }
     let app = crate::server::build_router(state.clone());
     std::fs::write(pid_file(), std::process::id().to_string()).ok();
 
@@ -242,11 +280,15 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     // budget and session memo. This is the final state flush the drain
     // grace exists to protect.
     state.flush_persisted_state();
-    let _ = crate::opencode_free_budget::save_disk(&state.config.data_dir);
-    let _ = crate::opencode_free::save_sessions_disk(
+    if let Err(e) = crate::opencode_free_budget::save_disk(&state.config.data_dir) {
+        tracing::warn!(error = %e, "failed to persist free-lane budget on shutdown");
+    }
+    if let Err(e) = crate::opencode_free::save_sessions_disk(
         &state.config.data_dir,
         &state.config.opencode_free_session_memo_file,
-    );
+    ) {
+        tracing::warn!(error = %e, "failed to persist free-lane sessions on shutdown");
+    }
     let action = *requested_action
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -476,10 +518,12 @@ pub async fn models(base: Option<String>, port: u16, api_key: Option<String>) ->
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({"raw": text}));
     if crate::is_json_output() {
         println!("{}", serde_json::to_string_pretty(&v)?);
-        return Ok(());
     }
     if !status.is_success() {
         return Err(anyhow!("HTTP {status}: {text}"));
+    }
+    if crate::is_json_output() {
+        return Ok(());
     }
     println!("{:<44} {:<12}", "MODEL ID", "PROVIDER");
     if let Some(arr) = v.pointer("/data").and_then(|d| d.as_array()) {
@@ -506,6 +550,7 @@ pub async fn providers(base: Option<String>, port: u16, api_key: Option<String>)
         req = req.bearer_auth(k.trim());
     }
     let resp = req.send().await.context("GET /v1/providers")?;
+    let status = resp.status();
     let text = crate::upstream::executor::read_response_text_capped(
         resp,
         crate::upstream::executor::MAX_CATALOG_BODY_BYTES,
@@ -514,6 +559,11 @@ pub async fn providers(base: Option<String>, port: u16, api_key: Option<String>)
     let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::json!({}));
     if crate::is_json_output() {
         println!("{}", serde_json::to_string_pretty(&v)?);
+    }
+    if !status.is_success() {
+        return Err(anyhow!("HTTP {status}: {text}"));
+    }
+    if crate::is_json_output() {
         return Ok(());
     }
     println!("{:<20} {:<10} {:<8} {:<10}", "PROVIDER", "FORMAT", "LOCAL", "KEY");
@@ -661,7 +711,10 @@ pub async fn doctor() -> anyhow::Result<()> {
             .map(|(name, ok, detail)| serde_json::json!({"check": name, "ok": ok, "detail": detail}))
             .collect();
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({"checks": arr}))?);
-        return Ok(());
+        if checks.iter().all(|(_, ok, _)| *ok) {
+            return Ok(());
+        }
+        return Err(anyhow!("doctor found problems"));
     }
     for (name, ok, detail) in &checks {
         println!("{:<6} {:<28} {}", if *ok { "OK" } else { "FAIL" }, name, detail);
@@ -735,6 +788,18 @@ pub fn reset_password(password: Option<String>, password_stdin: bool) -> anyhow:
 mod drain_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn startup_warnings_cover_open_inference_and_default_password() {
+        let w = startup_security_warnings("0.0.0.0", false, false, true);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].contains("OPEN on non-loopback"), "{}", w[0]);
+        assert!(w[1].contains("CHANGEME"), "{}", w[1]);
+        let w = startup_security_warnings("127.0.0.1", false, false, true);
+        assert_eq!(w.len(), 1, "loopback open inference still warns: {w:?}");
+        assert!(startup_security_warnings("0.0.0.0", true, false, false).is_empty());
+        assert!(startup_security_warnings("0.0.0.0", false, true, false).is_empty());
+    }
 
     #[test]
     fn shutdown_grace_parsing() {

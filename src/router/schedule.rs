@@ -215,6 +215,13 @@ fn zone_cache() -> &'static Mutex<HashMap<String, Option<&'static ZoneData>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Cap on cached zones. Entries are leaked `ZoneData` (the `&'static`
+/// is the point), and the key is operator-supplied text, misses
+/// included -- uncapped, every distinct typo'd zone name in a schedule
+/// was retained for the life of the process. Real installs name a
+/// handful of zones; past the cap the cache clears and re-reads.
+const MAX_CACHED_ZONES: usize = 64;
+
 fn zone_data(zone: &str) -> Option<&'static ZoneData> {
     if let Ok(cache) = zone_cache().lock() {
         if let Some(hit) = cache.get(zone) {
@@ -223,6 +230,9 @@ fn zone_data(zone: &str) -> Option<&'static ZoneData> {
     }
     let parsed = read_zone(zone).map(|data| &*Box::leak(Box::new(data)));
     if let Ok(mut cache) = zone_cache().lock() {
+        if cache.len() >= MAX_CACHED_ZONES && !cache.contains_key(zone) {
+            cache.clear();
+        }
         cache.insert(zone.to_string(), parsed);
     }
     parsed

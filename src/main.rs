@@ -135,10 +135,13 @@ async fn async_main() {
 
     let result = match &cli.command {
         Some(Command::Serve { port, host, .. }) => omniroute_rust::cli::serve(*port, host.clone()).await,
-        Some(Command::Status { port }) => {
-            let _ = omniroute_rust::cli::status(*port).await;
-            Ok(())
-        }
+        Some(Command::Status { port }) => match omniroute_rust::cli::status(*port).await {
+            // Scripts/supervisors key off the exit code: not running or
+            // unhealthy is a failure, not a successful status print.
+            Ok(true) => Ok(()),
+            Ok(false) => Err(anyhow::anyhow!("gateway not running or unhealthy")),
+            Err(e) => Err(e),
+        },
         Some(Command::Stop) => omniroute_rust::cli::stop().await,
         Some(Command::Models { port }) => omniroute_rust::cli::models(cli.base_url.clone(), *port, cli.api_key.clone()).await,
         Some(Command::Providers { port }) => {

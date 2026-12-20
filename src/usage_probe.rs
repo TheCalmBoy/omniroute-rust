@@ -769,12 +769,73 @@ pub fn probes() -> &'static [&'static dyn UsageProbe] {
     PROBES
 }
 
-/// The probe covering `provider`, if any.
+/// The probe covering `provider`, if any. Classification only: callers
+/// that will send a credential must use [`probe_for_host`].
 pub fn probe_for(provider: &str) -> Option<&'static dyn UsageProbe> {
     // Catalog-created search connections keep the `-search` id
     // (tavily-search, firecrawl-search); the probe is the same.
     let canonical = provider.strip_suffix("-search").unwrap_or(provider);
     probes().iter().copied().find(|p| p.supports(canonical))
+}
+
+/// Base hosts a probe's credential may be sent for. Most probes hardcode
+/// the official usage host, so a connection whose configured base points
+/// elsewhere (custom gateway, relay, regional alias we do not know) must
+/// not have its key sent to the official host: that key may belong to
+/// the custom endpoint, not the provider. Exact parsed-host equality
+/// only, mirroring the Cloudflare fetcher rule.
+fn allowed_base_hosts(probe_id: &str) -> &'static [&'static str] {
+    match probe_id {
+        "opencode" => &["opencode.ai"],
+        "openrouter" => &["openrouter.ai"],
+        "deepseek" => &["api.deepseek.com"],
+        "moonshot" => &["api.moonshot.ai", "api.moonshot.cn"],
+        "siliconflow" => &["api.siliconflow.cn", "api.siliconflow.com"],
+        "stepfun" => &["api.stepfun.com", "api.stepfun.ai"],
+        "novita" => &["api.novita.ai"],
+        "hyperbolic" => &["api.hyperbolic.xyz", "api.hyperbolic.ai"],
+        "venice" => &["api.venice.ai"],
+        "chutes" => &["llm.chutes.ai", "api.chutes.ai"],
+        "tavily" => &["api.tavily.com"],
+        "inference-net" => &["api.inference.net"],
+        "aimlapi" => &["api.aimlapi.com"],
+        "vercel-ai-gateway" => &["ai-gateway.vercel.sh"],
+        "xiaomi-mimo" => &["api.xiaomimimo.com"],
+        "firecrawl" => &["api.firecrawl.dev"],
+        _ => &[],
+    }
+}
+
+fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+}
+
+/// The probe covering `provider` when the connection's configured base
+/// proves the credential belongs to that provider. `None`/blank base
+/// means the registry default applies, which is the official host.
+/// A base-derived usage URL (StepFun, Xiaomi token-plan) passes when
+/// its host equals the base host; fixed-host probes pass only for
+/// their known official/regional base hosts.
+pub fn probe_for_host(provider: &str, base: Option<&str>) -> Option<&'static dyn UsageProbe> {
+    let probe = probe_for(provider)?;
+    let Some(base) = base.map(str::trim).filter(|b| !b.is_empty()) else {
+        return Some(probe);
+    };
+    let host = url_host(base)?;
+    if allowed_base_hosts(probe.id()).contains(&host.as_str()) {
+        return Some(probe);
+    }
+    // Base-derived probes (StepFun, Xiaomi token-plan) send the key
+    // back to the configured host itself, where the operator already
+    // sends inference, so host equality is sufficient there.
+    if matches!(probe.id(), "stepfun" | "xiaomi-mimo-token-plan")
+        && url_host(&probe.usage_url(base)).as_deref() == Some(host.as_str())
+    {
+        return Some(probe);
+    }
+    None
 }
 
 /// Stable, non-reversible id for a credential.
@@ -856,7 +917,23 @@ mod tests {
         );
     }
 
-    #[test]
+        #[test]
+    fn probe_host_binding_refuses_custom_base() {
+        // Official / regional bases pass; blank base = registry default.
+        assert!(probe_for_host("openrouter", Some("https://openrouter.ai/api/v1")).is_some());
+        assert!(probe_for_host("openrouter", None).is_some());
+        assert!(probe_for_host("moonshot", Some("https://api.moonshot.ai/v1")).is_some());
+        assert!(probe_for_host("chutes", Some("https://llm.chutes.ai/v1")).is_some());
+        // Custom gateway / relay / lookalike: key must not go to official host.
+        assert!(probe_for_host("openrouter", Some("https://my-gateway.example/v1")).is_none());
+        assert!(probe_for_host("openrouter", Some("https://openrouter.ai.evil.example/v1")).is_none());
+        assert!(probe_for_host("deepseek", Some("http://127.0.0.1:8080/v1")).is_none());
+        // Base-derived probes answer on the configured host itself.
+        assert!(probe_for_host("stepfun", Some("https://api.stepfun.com/v1")).is_some());
+        assert!(probe_for_host("xiaomi-mimo-token-plan", Some("https://token-plan-sgp.xiaomimimo.com/v1")).is_some());
+    }
+
+#[test]
     fn probes_do_not_overlap() {
         for provider in [
             "opencode", "opencode-zen", "opencode-go", "openrouter", "deepseek",

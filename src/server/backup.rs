@@ -668,9 +668,13 @@ fn redact_dashboard_auth(text: &str) -> Result<String, String> {
     let object = value.as_object_mut().ok_or_else(|| {
         "dashboard auth document is not an object; cannot redact safely".to_string()
     })?;
-    for field in ["password_sha256", "salt"] {
+    for field in ["password_sha256", "salt", "kdf"] {
         mask_string_field(object, field)?;
     }
+    // Non-string KDF metadata: drop it rather than mask (a masked
+    // iteration count / default flag would not parse on restore).
+    object.remove("kdf_iterations");
+    object.remove("default_password");
     redact_credential_shaped(&mut value);
     finish_redaction(&value)
 }

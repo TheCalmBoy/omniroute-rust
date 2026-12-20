@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub async fn login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
     let body: Value = match serde_json::from_slice(&bytes) {
@@ -38,14 +39,42 @@ pub async fn login(
         .into();
     }
     let password = body.get("password").and_then(|p| p.as_str()).unwrap_or("");
+    // CHANGEME restricted: the published default password authenticates
+    // from loopback only. On a LAN/public bind it would otherwise be a
+    // known credential for the whole management surface; remote first
+    // setup goes through OMNIROUTE_ADMIN_PASSWORD or reset-password.
+    if password == crate::server::security::CHANGEME
+        && state.auth.is_default_password()
+        && !remote.ip().is_loopback()
+    {
+        state.auth.record_failed_login(remote.ip(), now);
+        state.audit("auth.login", "default password refused from non-loopback", false);
+        return crate::errors::ApiError::new(
+            403,
+            "default password login is loopback-only: set OMNIROUTE_ADMIN_PASSWORD or run `omniroute reset-password`, then log in",
+        )
+        .into();
+    }
     match state.auth.login(password) {
         Some(token) => {
             state.auth.record_successful_login(remote.ip());
             // Path=/ so the browser sends the session to /v1/* as well as
             // /dashboard (parity: the original's persistent dashboard
             // session — a refresh must not drop the login).
+            // SameSite=Strict: the dashboard is same-origin and also
+            // carries the token as Bearer, so no cross-site flow needs
+            // the cookie. Secure when a TLS-terminating proxy says so.
+            let secure = if headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+            {
+                "; Secure"
+            } else {
+                ""
+            };
             let cookie = format!(
-                "omniroute_session={token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax"
+                "omniroute_session={token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Strict{secure}"
             );
             state.audit("auth.login", "password accepted", true);
             (
@@ -84,7 +113,7 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
         [
             (
                 axum::http::header::SET_COOKIE,
-                "omniroute_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax".to_string(),
+                "omniroute_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict".to_string(),
             ),
             (
                 axum::http::header::CONTENT_TYPE,
@@ -2774,7 +2803,7 @@ pub(crate) async fn test_key_connection(
     };
     // Quota/usage endpoint first: it proves the key and reads quota.
     let mut quota_error: Option<(bool, u64, String, Option<u16>)> = None;
-    if let Some(probe) = crate::usage_probe::probe_for(&conn.provider) {
+    if let Some(probe) = crate::usage_probe::probe_for_host(&conn.provider, Some(&base)) {
         let urls = probe.usage_urls(&base);
         let mut last: (bool, u64, String, Option<u16>) =
             (false, 0, "quota endpoint unreachable".into(), None);
@@ -2885,6 +2914,7 @@ pub(crate) async fn test_key_connection(
         quota_error = Some(last);
     }
     if models_listing_url(conn, &base).is_some() {
+        let has_key = key.is_some();
         return match fetch_models_listing(state, conn, entry, &base, key).await {
             Ok((models, _)) if models.is_empty() => (
                 false,
@@ -2893,15 +2923,36 @@ pub(crate) async fn test_key_connection(
                     .into(),
                 Some(200),
             ),
-            Ok((models, _)) => (
-                true,
-                started.elapsed().as_millis() as u64,
-                format!(
-                    "key ok · {} models listed (no inference)",
-                    models.len()
-                ),
-                Some(200),
-            ),
+            Ok((models, _)) => {
+                // Differential: a public listing answers without a key
+                // too, so it proves reachability, not this key.
+                if has_key {
+                    if let Ok((public, _)) =
+                        fetch_models_listing(state, conn, entry, &base, None).await
+                    {
+                        if !public.is_empty() {
+                            return (
+                                false,
+                                started.elapsed().as_millis() as u64,
+                                format!(
+                                    "models listing is public ({} models without a key); key not proven, use Test message",
+                                    public.len()
+                                ),
+                                Some(200),
+                            );
+                        }
+                    }
+                }
+                (
+                    true,
+                    started.elapsed().as_millis() as u64,
+                    format!(
+                        "key ok · {} models listed (no inference)",
+                        models.len()
+                    ),
+                    Some(200),
+                )
+            }
             Err((status, detail)) => {
                 let detail = if matches!(status, Some(404) | Some(405)) {
                     format!(

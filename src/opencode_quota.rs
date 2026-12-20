@@ -772,23 +772,24 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
         if !conn.enabled {
             continue;
         }
-        let Some(probe) = crate::usage_probe::probe_for(&conn.provider) else {
-            continue;
-        };
-        let _ = probe;
         let Some(key) = conn.api_key.clone().filter(|k| !k.trim().is_empty()) else {
             continue;
         };
-        let credential = crate::usage_probe::credential_id(&key);
-        if !seen.insert(credential.clone()) {
-            continue;
-        }
         let base = conn
             .base_url
             .clone()
             .filter(|b| !b.trim().is_empty())
             .or_else(|| state.config.base_url_for(&state.registry, &conn.provider))
             .unwrap_or_else(|| "https://opencode.ai/zen/go/v1".to_string());
+        // Host-bound: a custom-base connection's key is never sent to
+        // the provider's official usage host.
+        let Some(probe) = crate::usage_probe::probe_for_host(&conn.provider, Some(&base)) else {
+            continue;
+        };
+        let credential = crate::usage_probe::credential_id(&key);
+        if !seen.insert(credential.clone()) {
+            continue;
+        }
         // The OpenCode lane keeps its dedicated request path (the free lane is
         // fingerprint-sensitive), so it is flagged as "no probe" here.
         let probe = (probe.id() != "opencode").then_some(probe);

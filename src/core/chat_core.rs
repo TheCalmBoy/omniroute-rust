@@ -10,7 +10,10 @@ use crate::format::Format;
 use crate::registry::{Format as ProvFormat, RegistryEntry};
 use crate::router::combo::{self, AttemptBudget};
 use crate::router::quota::{Permit, Verdict};
-use crate::sse::{frame_data, frame_event, frame_keepalive, SseEvent, SseParser, DONE_MARKER};
+use crate::sse::{
+    frame_data, frame_data_json, frame_event_json, frame_keepalive, json_len, SseEvent,
+    SseParser, DONE_MARKER,
+};
 use crate::state::AppState;
 use crate::translate::gemini::{
     gemini_response_to_openai, gemini_stream_to_openai_chunks, openai_chunk, GeminiStreamState,
@@ -6010,15 +6013,29 @@ impl UpstreamSource {
         if !matches!(self, UpstreamSource::Claude(_) | UpstreamSource::Responses(_)) {
             return false;
         }
+        // Substring prefilter before the JSON parse: this runs on every
+        // upstream chunk, and the translator parses the same payload
+        // again right after. A terminal type must appear verbatim in
+        // the data (or escape-encoded, hence the `\u` fallback) for the
+        // parse to find it, so ordinary deltas skip a whole Value tree.
+        let may_be_terminal = ev.data.contains("message_stop")
+            || ev.data.contains("response.completed")
+            || ev.data.contains("response.incomplete")
+            || ev.data.contains("response.failed")
+            || ev.data.contains("\\u");
         let kind = ev
             .event
             .as_deref()
             .filter(|name| !name.is_empty())
             .map(str::to_string)
             .or_else(|| {
-                serde_json::from_str::<Value>(&ev.data)
-                    .ok()
-                    .and_then(|data| data.get("type").and_then(Value::as_str).map(str::to_string))
+                may_be_terminal.then(|| {
+                    serde_json::from_str::<Value>(&ev.data)
+                        .ok()
+                        .and_then(|data| {
+                            data.get("type").and_then(Value::as_str).map(str::to_string)
+                        })
+                })?
             });
         match self {
             UpstreamSource::Claude(_) => kind.as_deref() == Some("message_stop"),
@@ -6094,19 +6111,19 @@ impl InboundSink {
 
     fn emit(&mut self, chunk: &Value) -> Vec<Bytes> {
         match self {
-            InboundSink::Openai => vec![frame_data(&chunk.to_string())],
+            InboundSink::Openai => vec![frame_data_json(chunk)],
             InboundSink::Claude(conv) => conv
                 .translate(chunk, false)
                 .into_iter()
-                .map(|(name, data)| frame_event(&name, &data.to_string()))
+                .map(|(name, data)| frame_event_json(&name, &data))
                 .collect(),
             InboundSink::Responses(st, resp_id) => st
                 .translate_chunk(chunk, false, resp_id)
                 .into_iter()
-                .map(|v| frame_event(v["type"].as_str().unwrap_or("event"), &v.to_string()))
+                .map(|v| frame_event_json(v["type"].as_str().unwrap_or("event"), &v))
                 .collect(),
             InboundSink::Completions => {
-                vec![frame_data(&chat_chunk_to_completions(chunk).to_string())]
+                vec![frame_data_json(&chat_chunk_to_completions(chunk))]
             }
         }
     }
@@ -6117,12 +6134,12 @@ impl InboundSink {
             InboundSink::Claude(conv) => conv
                 .translate(&json!({"choices": []}), true)
                 .into_iter()
-                .map(|(name, data)| frame_event(&name, &data.to_string()))
+                .map(|(name, data)| frame_event_json(&name, &data))
                 .collect(),
             InboundSink::Responses(st, resp_id) => st
                 .translate_chunk(&json!({}), true, resp_id)
                 .into_iter()
-                .map(|v| frame_event(v["type"].as_str().unwrap_or("event"), &v.to_string()))
+                .map(|v| frame_event_json(v["type"].as_str().unwrap_or("event"), &v))
                 .collect(),
             InboundSink::Completions => vec![frame_data(DONE_MARKER)],
         }
@@ -6134,30 +6151,25 @@ impl InboundSink {
     /// Responses SDKs unable to parse the failure they were handed.
     fn error_frame(&self, code: &str, message: &str) -> Bytes {
         match self {
-            InboundSink::Claude(_) => frame_event(
+            InboundSink::Claude(_) => frame_event_json(
                 "error",
                 &json!({
                     "type": "error",
                     "error": {"type": "api_error", "message": message, "code": code}
-                })
-                .to_string(),
+                }),
             ),
-            InboundSink::Responses(_, _) => frame_event(
+            InboundSink::Responses(_, _) => frame_event_json(
                 "error",
                 &json!({
                     "type": "error",
                     "code": code,
                     "message": message,
                     "param": Value::Null
-                })
-                .to_string(),
+                }),
             ),
-            _ => frame_data(
-                &json!({
-                    "error": {"message": message, "type": "upstream_error", "code": code}
-                })
-                .to_string(),
-            ),
+            _ => frame_data_json(&json!({
+                "error": {"message": message, "type": "upstream_error", "code": code}
+            })),
         }
     }
 }
@@ -6170,6 +6182,19 @@ impl InboundSink {
 /// a 200 log row. Returns the upstream message, length-capped.
 fn upstream_stream_error(ev: &SseEvent) -> Option<String> {
     if ev.data.trim() == DONE_MARKER {
+        return None;
+    }
+    // Substring prefilter, same reasoning as `is_terminal`: every
+    // upstream chunk passes through here, and an error event must
+    // carry an `error` key/type or `response.failed` verbatim (or
+    // escape-encoded) for the parse below to find one. Ordinary
+    // deltas skip a full Value tree that translation then rebuilds.
+    let named_error = matches!(ev.event.as_deref(), Some("error" | "response.failed"));
+    if !named_error
+        && !ev.data.contains("\"error\"")
+        && !ev.data.contains("response.failed")
+        && !ev.data.contains("\\u")
+    {
         return None;
     }
     let data = serde_json::from_str::<Value>(&ev.data).ok();
@@ -6450,7 +6475,7 @@ fn stream_response_pump(
                                     // frames, and past the cap the stream is not
                                     // answering at all.
                                     buffered_bytes = buffered_bytes
-                                        .saturating_add(chunk.to_string().len());
+                                        .saturating_add(json_len(&chunk));
                                     if buffered.len() >= 64
                                         || buffered_bytes > crate::sse::MAX_SSE_EVENT_BYTES
                                     {
@@ -10009,6 +10034,7 @@ mod quota_dispatch_tests {
             combos,
             log_level: "warn".into(),
             cors_allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
             opencode_free_credential_mode: Default::default(),
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: 0,

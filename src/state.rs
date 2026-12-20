@@ -866,6 +866,7 @@ impl AppState {
             combos,
             log_level: "info".into(),
             cors_allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
             admin_password: None,
             history_retention_days: None,
         };
@@ -1339,7 +1340,10 @@ impl AppState {
             f.write_all(text.as_bytes())?;
             f.sync_all()
         });
-        if written.is_err() || std::fs::rename(&tmp, &self.aggregates_file).is_err() {
+        let renamed = written.and_then(|()| std::fs::rename(&tmp, &self.aggregates_file));
+        if let Err(e) = renamed {
+            tracing::warn!(path = %self.aggregates_file.display(), error = %e,
+                "failed to persist model aggregates; will retry");
             self.aggregates_save
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2201,11 +2205,21 @@ impl AppState {
         let path = custom_prompt_path(&self.config.data_dir);
         match value {
             Some(v) => {
-                let _ = std::fs::write(&path, v);
-                let _ = crate::set_file_mode_600(&path);
+                if let Err(e) = std::fs::write(&path, v) {
+                    tracing::warn!(path = %path.display(), error = %e,
+                        "failed to persist custom system prompt; it will revert on restart");
+                } else if let Err(e) = crate::set_file_mode_600(&path) {
+                    tracing::warn!(path = %path.display(), error = %e,
+                        "failed to restrict custom system prompt file permissions");
+                }
             }
             None => {
-                let _ = std::fs::remove_file(&path);
+                if let Err(e) = std::fs::remove_file(&path) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(path = %path.display(), error = %e,
+                            "failed to delete custom system prompt file; it will return on restart");
+                    }
+                }
             }
         }
     }

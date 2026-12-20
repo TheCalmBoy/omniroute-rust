@@ -22,10 +22,31 @@ fn dashboard_cache_get(state: &AppState, key: &str) -> Option<bytes::Bytes> {
     (stored_at.elapsed() < DASHBOARD_CACHE_TTL).then(|| body.clone())
 }
 
+/// Hard bounds on the aggregate cache, on top of the TTL. Keys carry
+/// generation counters, so an edit-heavy session mints a fresh key (and
+/// a fresh ~255KB catalog body) per edit; TTL-only retention kept every
+/// generation's body until a later put happened to sweep. The live set
+/// is five surfaces, so 16 entries / 4MiB never evicts a working entry.
+const DASHBOARD_CACHE_MAX_ENTRIES: usize = 16;
+const DASHBOARD_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
 fn dashboard_cache_put(state: &AppState, key: String, body: bytes::Bytes) {
     let mut cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (stored_at, _)| stored_at.elapsed() < DASHBOARD_CACHE_TTL);
     cache.insert(key, (std::time::Instant::now(), body));
+    while cache.len() > DASHBOARD_CACHE_MAX_ENTRIES
+        || cache.values().map(|(_, body)| body.len()).sum::<usize>()
+            > DASHBOARD_CACHE_MAX_BYTES
+    {
+        let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (stored_at, _))| *stored_at)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
 }
 
 /// Single-flight locks for cached dashboard computes, one per surface.
@@ -4775,6 +4796,29 @@ mod combo_attribution_tests {
 #[cfg(test)]
 mod asset_response_tests {
     use super::*;
+
+#[test]
+fn dashboard_aggregate_cache_is_entry_and_byte_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    // Generation-keyed bodies: far more distinct keys than the cap,
+    // each catalog-sized. Oldest generations must evict, newest stays.
+    for generation in 0..64 {
+        dashboard_cache_put(
+            &state,
+            format!("provider-catalog:{generation}:0"),
+            bytes::Bytes::from(vec![b'x'; 256 * 1024]),
+        );
+    }
+    let cache = state.dashboard_cache.lock().unwrap();
+    assert!(cache.len() <= DASHBOARD_CACHE_MAX_ENTRIES, "entries {}", cache.len());
+    assert!(
+        cache.values().map(|(_, body)| body.len()).sum::<usize>()
+            <= DASHBOARD_CACHE_MAX_BYTES
+    );
+    assert!(cache.contains_key("provider-catalog:63:0"), "newest retained");
+    assert!(!cache.contains_key("provider-catalog:0:0"), "oldest evicted");
+}
 
 #[test]
 fn asset_response_gzips_and_revalidates() {
