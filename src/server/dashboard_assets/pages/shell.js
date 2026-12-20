@@ -285,24 +285,53 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       && window.__backendUi.cache.shell_pins) || [];
     return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string') : [];
   }
-  function setPinned(ids) {
-    const next = ids.slice(0, 12);
-    if (window.__backendUi) {
-      if (window.__backendUi.cache) window.__backendUi.cache.shell_pins = next;
-      window.__backendUi.patch({ shell_pins: next }).catch(() => {});
+  // Pin ids come from the gateway now, so another client can store
+  // any 1-128 char id. Never interpolate one into a selector — a
+  // quote in the id threw on every decoration pass. Compare dataset
+  // values instead.
+  function navAnchor(root, id) {
+    for (const a of root.querySelectorAll('a[data-item-id]')) {
+      if (a.dataset.itemId === id) return a;
     }
+    return null;
   }
   function togglePin(id) {
     const ids = pinnedIds();
     const at = ids.indexOf(id);
-    if (at >= 0) ids.splice(at, 1);
-    else if (ids.length >= 12) {
+    const adding = at < 0;
+    if (adding && ids.length >= 12) {
       if (typeof toast === 'function') toast('Pinned list is full (12) — unpin an item first', false);
       return;
-    } else ids.push(id);
-    setPinned(ids);
+    }
+    // Optimistic render, delta write against a fresh gateway list.
+    // On failure roll the toggle back and say so — pins used to
+    // fake-save: shown now, silently gone after reload.
+    const optimistic = adding ? [...ids, id] : ids.filter((x) => x !== id);
+    if (window.__backendUi && window.__backendUi.cache) {
+      window.__backendUi.cache.shell_pins = optimistic;
+    }
     const nav = D.getElementById('sidebar-nav');
     if (nav) { renderPinned(nav); syncPinButtons(nav); }
+    if (!window.__backendUi) return;
+    window.__backendUi.mutateList('shell_pins', (list) => {
+      const next = list.filter((x) => typeof x === 'string');
+      const i = next.indexOf(id);
+      if (adding) { if (i < 0 && next.length < 12) next.push(id); }
+      else if (i >= 0) next.splice(i, 1);
+      return next.slice(0, 12);
+    }).then(() => {
+      const n = D.getElementById('sidebar-nav');
+      if (n) { renderPinned(n); syncPinButtons(n); }
+    }).catch(() => {
+      if (window.__backendUi.cache) {
+        const cur = pinnedIds();
+        window.__backendUi.cache.shell_pins = cur.includes(id)
+          ? cur.filter((x) => x !== id) : [...cur, id].slice(0, 12);
+      }
+      const n = D.getElementById('sidebar-nav');
+      if (n) { renderPinned(n); syncPinButtons(n); }
+      if (typeof toast === 'function') toast('Could not save pinned items on the gateway', false);
+    });
   }
 
   // ── sidebar decoration ───────────────────────────────────────────────────
@@ -406,7 +435,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     if (!ids.length || (search && search.value.trim())) { if (block) block.remove(); return; }
     // Only pins whose live row exists can render (a hidden-section preference
     // can remove the row); the head count must match the rows shown.
-    const liveIds = ids.filter((id) => nav.querySelector(`a[data-item-id="${id}"]`));
+    const liveIds = ids.filter((id) => navAnchor(nav, id));
     if (!liveIds.length) { if (block) block.remove(); return; }
     const sig = liveIds.join('|');
     if (block && block.dataset.sig === sig) return;
@@ -419,7 +448,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       `<span class="shell-count">${liveIds.length}</span></div>`;
 
     for (const id of liveIds) {
-      const live = nav.querySelector(`a[data-item-id="${id}"]`);
+      const live = navAnchor(nav, id);
       if (!live) continue;
       const row = D.createElement('div');
       row.className = 'shell-row';
@@ -447,19 +476,22 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
   }
 
   function goToPinned(id) {
-    const sel = `#sidebar-nav a[data-item-id="${id}"]`;
-    let a = D.querySelector(sel);
+    const find = () => {
+      const nav = D.getElementById('sidebar-nav');
+      return nav ? navAnchor(nav, id) : null;
+    };
+    let a = find();
     if (!a) return;
     // Reveal the two kinds of collapsed ancestor before clicking through.
     const wrap = a.closest('.grp-items.collapsed');
     if (wrap) {
       const tgl = wrap.previousElementSibling;
-      if (tgl && tgl.classList.contains('grp-toggle')) { tgl.click(); a = D.querySelector(sel); }
+      if (tgl && tgl.classList.contains('grp-toggle')) { tgl.click(); a = find(); }
     }
     const grpBody = a && a.closest('.shell-grp-body[hidden]');
     if (grpBody) {
       const head = grpBody.parentElement && grpBody.parentElement.querySelector('.shell-grp-head');
-      if (head && head.getAttribute('aria-expanded') !== 'true') { head.click(); a = D.querySelector(sel); }
+      if (head && head.getAttribute('aria-expanded') !== 'true') { head.click(); a = find(); }
     }
     if (a) a.click();
   }
