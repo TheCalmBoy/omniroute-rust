@@ -1999,7 +1999,7 @@ fn log_filter_clauses(f: &LogFilter, until_inclusive_ms: Option<u128>) -> LogCla
         if m.chars().count() >= 3 {
             params.push(format!("{{model routed_model}} : {}", fts_phrase(m)).into());
             non_dim.push(format!(
-                "id IN (SELECT rowid FROM history_search \\
+                "id IN (SELECT rowid FROM history_search \
                  WHERE history_search MATCH ?{})",
                 params.len()
             ));
@@ -2007,7 +2007,7 @@ fn log_filter_clauses(f: &LogFilter, until_inclusive_ms: Option<u128>) -> LogCla
             params.push(m.clone().into());
             let n = params.len();
             non_dim.push(format!(
-                "(instr(lower(model), ?{n}) > 0 \\
+                "(instr(lower(model), ?{n}) > 0 \
                   OR instr(lower(coalesce(routed_model,'')), ?{n}) > 0)"
             ));
         }
@@ -2020,7 +2020,7 @@ fn log_filter_clauses(f: &LogFilter, until_inclusive_ms: Option<u128>) -> LogCla
                     .into(),
             );
             non_dim.push(format!(
-                "id IN (SELECT rowid FROM history_search \\
+                "id IN (SELECT rowid FROM history_search \
                  WHERE history_search MATCH ?{})",
                 params.len()
             ));
@@ -2028,9 +2028,9 @@ fn log_filter_clauses(f: &LogFilter, until_inclusive_ms: Option<u128>) -> LogCla
             params.push(text.clone().into());
             let n = params.len();
             non_dim.push(format!(
-                "(instr(lower(model || ' ' || coalesce(routed_model,'') || ' ' \\
-                  || coalesce(provider,'') || ' ' || coalesce(combo,'') || ' ' \\
-                  || coalesce(account,'') || ' ' || coalesce(requester,'') || ' ' \\
+                "(instr(lower(model || ' ' || coalesce(routed_model,'') || ' ' \
+                  || coalesce(provider,'') || ' ' || coalesce(combo,'') || ' ' \
+                  || coalesce(account,'') || ' ' || coalesce(requester,'') || ' ' \
                   || endpoint), ?{n}) > 0 OR CAST(status AS TEXT) = ?{n})"
             ));
         }
@@ -2070,7 +2070,7 @@ fn query_logs_rows(
     let mut params = clauses.params;
     params.push((fetch.min(i64::MAX as usize) as i64).into());
     let mut stmt = conn.prepare(&format!(
-        "{HISTORY_SELECT}{where_sql} \\
+        "{HISTORY_SELECT}{where_sql} \
          ORDER BY ts_ms DESC, {LOG_ROW_ID_EXPR} DESC LIMIT ?{}",
         params.len()
     ))?;
@@ -2145,8 +2145,8 @@ fn log_facet_scan(
         let mut total: i64 = maps[0].values().sum();
         if let Some(bound) = until_inclusive_ms {
             let mut stmt = conn.prepare(
-                "SELECT provider, combo, endpoint, status, stream, \\
-                        routed_model, model, account, requester \\
+                "SELECT provider, combo, endpoint, status, stream, \
+                        routed_model, model, account, requester \
                  FROM history INDEXED BY history_ts WHERE ts_ms > ?1",
             )?;
             let rows = stmt.query_map([i64_of(bound)], |row| {
@@ -2212,9 +2212,10 @@ fn log_facet_scan(
         ""
     };
     let mut stmt = conn.prepare(&format!(
-        "SELECT provider, combo, endpoint, status, stream, \\
-                routed_model, model, account, requester, {} \\
-         FROM history{indexed_by}{where_sql}",
+        "SELECT provider, combo, endpoint, status, stream, \
+                routed_model, model, account, requester, {}, COUNT(*) \
+         FROM history{indexed_by}{where_sql} \
+         GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17",
         flags.join(", ")
     ))?;
     let rows = stmt.query_map(
@@ -2304,7 +2305,7 @@ fn query_logs_page(
     };
     params.push((fetch.min(i64::MAX as usize) as i64).into());
     let mut stmt = conn.prepare(&format!(
-        "{HISTORY_SELECT}{where_sql} \\
+        "{HISTORY_SELECT}{where_sql} \
          ORDER BY ts_ms DESC, {LOG_ROW_ID_EXPR} DESC LIMIT ?{}",
         params.len()
     ))?;
@@ -3887,21 +3888,21 @@ mod tests {
             rows.collect::<Result<Vec<_>, _>>().unwrap().join(" | ")
         };
         let cursor_plan = plan(&format!(
-            "SELECT * FROM history \\
-             WHERE (ts_ms, {LOG_ROW_ID_EXPR}) < (1010, '7-10') \\
+            "SELECT * FROM history \
+             WHERE (ts_ms, {LOG_ROW_ID_EXPR}) < (1010, '7-10') \
              ORDER BY ts_ms DESC, {LOG_ROW_ID_EXPR} DESC LIMIT 5"
         ));
         assert!(cursor_plan.contains("history_ts_cursor"), "{cursor_plan}");
         let search_plan = plan(
-            "SELECT * FROM history WHERE id IN \\
-             (SELECT rowid FROM history_search \\
+            "SELECT * FROM history WHERE id IN \
+             (SELECT rowid FROM history_search \
               WHERE history_search MATCH '\"deep\"')",
         );
         assert!(search_plan.contains("history_search"), "{search_plan}");
         let facet_plan = plan(
-            "SELECT provider, combo, endpoint, status, stream, \\
-                    routed_model, model, account, requester \\
-             FROM history INDEXED BY history_log_facets_v2 \\
+            "SELECT provider, combo, endpoint, status, stream, \
+                    routed_model, model, account, requester \
+             FROM history INDEXED BY history_log_facets_v2 \
              WHERE ts_ms <= 2000",
         );
         assert!(facet_plan.contains("history_log_facets_v2"), "{facet_plan}");

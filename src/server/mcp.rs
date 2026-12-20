@@ -521,6 +521,20 @@ fn usage_summary(state: &AppState, arguments: &Value) -> Result<Value, ToolError
             cum_latency += aggregate.latency_total;
         }
     }
+    let mut by_model_rows: Vec<Value> = by_model
+        .into_iter()
+        .map(|((provider, model), (requests, tokens))| {
+            json!({"provider": provider, "model": model,
+                   "requests": requests, "tokens": tokens})
+        })
+        .collect();
+    by_model_rows.sort_by(|a, b| {
+        b["requests"].as_u64().unwrap_or(0)
+            .cmp(&a["requests"].as_u64().unwrap_or(0))
+            .then_with(|| a["provider"].as_str().cmp(&b["provider"].as_str()))
+            .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
+    });
+    by_model_rows.truncate(20);
     Ok(json!({
         "recent": {
             "entries": recent,
@@ -533,23 +547,7 @@ fn usage_summary(state: &AppState, arguments: &Value) -> Result<Value, ToolError
             "completionTokens": completion_tokens,
             "totalTokens": prompt_tokens + completion_tokens,
             "avgLatencyMs": latency_total.checked_div(recent).unwrap_or(0),
-            "byModel": {
-                let mut rows: Vec<Value> = by_model
-                    .into_iter()
-                    .map(|((provider, model), (requests, tokens))| {
-                        json!({"provider": provider, "model": model,
-                               "requests": requests, "tokens": tokens})
-                    })
-                    .collect();
-                rows.sort_by(|a, b| {
-                    b["requests"].as_u64().unwrap_or(0)
-                        .cmp(&a["requests"].as_u64().unwrap_or(0))
-                        .then_with(|| a["provider"].as_str().cmp(&b["provider"].as_str()))
-                        .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
-                });
-                rows.truncate(20);
-                rows
-            },
+            "byModel": by_model_rows,
             "byProvider": top(by_provider, "provider"),
         },
         "cumulative": {
