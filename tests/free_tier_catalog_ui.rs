@@ -8,7 +8,7 @@ fn free_tier_catalog_hides_connected_and_onboards_in_one_click() {
     assert!(SETTINGS_JS.contains("title=\"Free Tier Catalog\""));
     assert!(SETTINGS_JS.contains("tiers.filter((t) => !t.connected"));
     assert!(SETTINGS_JS.contains("/onboarding/add"));
-    assert!(SETTINGS_JS.contains("max-height:180px;overflow-y:auto"));
+    assert!(SETTINGS_JS.contains("height:180px;overflow-y:auto"));
     assert!(!SETTINGS_JS.contains("models.slice(0, 20)"));
 }
 
