@@ -20,6 +20,7 @@
 //! | `model-capability-overrides.json` | capability overrides | operator model corrections |
 //! | `provider-prefixes.json` | prefix registry | custom provider prefixes |
 //! | `free-catalog-local.json` | free catalog | operator overrides + tombstones |
+//! | `free-catalog-onboarding.json` | free catalog | onboarding provenance (which catalog provider each onboarded connection belongs to) |
 //!
 //! A **full** export also carries a consistent snapshot of `history.db`
 //! (request history + audit, `VACUUM INTO`, base64 in the manifest): it is
@@ -168,6 +169,17 @@ const TRACKED: &[TrackedFile] = &[
     },
     TrackedFile {
         name: "free-catalog-local.json",
+        secret: false,
+        text: false,
+    },
+    TrackedFile {
+        // Onboarding provenance: without it a restored connection
+        // whose provider id is a collision fallback (`cf-free` for
+        // catalog `cf`) is no longer recognised as that catalog
+        // provider's, so re-adding it would create a duplicate
+        // instead of updating the restored connection. Ids only, no
+        // secrets.
+        name: "free-catalog-onboarding.json",
         secret: false,
         text: false,
     },
@@ -1145,6 +1157,37 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
             }
             Ok(())
         }
+        "free-catalog-onboarding.json" => {
+            let doc: serde_json::Value = serde_json::from_str(text)
+                .map_err(|e| format!("invalid onboarding provenance document: {e}"))?;
+            if doc.get("schemaVersion").and_then(|v| v.as_u64()) != Some(1) {
+                return Err(
+                    "invalid onboarding provenance document: unsupported schemaVersion (expected 1)"
+                        .to_string(),
+                );
+            }
+            let connections = doc
+                .get("connections")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| {
+                    "invalid onboarding provenance document: connections must be an object"
+                        .to_string()
+                })?;
+            for (id, entry) in connections {
+                let valid = ["catalogProvider", "connectionProvider"].iter().all(|field| {
+                    entry
+                        .get(field)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|v| !v.trim().is_empty())
+                });
+                if !valid {
+                    return Err(format!(
+                        "invalid onboarding provenance document: entry '{id}' needs catalogProvider and connectionProvider"
+                    ));
+                }
+            }
+            Ok(())
+        }
         other => Err(format!("unknown tracked file \"{other}\"")),
     }
 }
@@ -1911,12 +1954,17 @@ mod backup_tests {
                 "free-catalog-local.json",
                 r#"{"schemaVersion":1,"providers":[],"tombstones":["gone"]}"#,
             ),
+            (
+                "free-catalog-onboarding.json",
+                r#"{"schemaVersion":1,"connections":{"conn-1":{"catalogProvider":"cf","connectionProvider":"cf-free"}}}"#,
+            ),
         ]);
         let backup = export(dir.path(), false).unwrap();
         for name in [
             "model-capability-overrides.json",
             "provider-prefixes.json",
             "free-catalog-local.json",
+            "free-catalog-onboarding.json",
         ] {
             assert!(backup.file(name).unwrap().present, "{name} not tracked");
         }
@@ -1926,6 +1974,7 @@ mod backup_tests {
             "model-capability-overrides.json",
             "provider-prefixes.json",
             "free-catalog-local.json",
+            "free-catalog-onboarding.json",
         ] {
             assert_eq!(
                 std::fs::read_to_string(target.path().join(name)).unwrap(),
@@ -1939,6 +1988,11 @@ mod backup_tests {
             ("provider-prefixes.json", r#"{"openai":"auto"}"#),
             ("provider-prefixes.json", r#"{"openai":"Bad Prefix"}"#),
             ("free-catalog-local.json", r#"{"schemaVersion":99}"#),
+            ("free-catalog-onboarding.json", r#"{"schemaVersion":99,"connections":{}}"#),
+            (
+                "free-catalog-onboarding.json",
+                r#"{"schemaVersion":1,"connections":{"conn-1":{"catalogProvider":"cf"}}}"#,
+            ),
         ] {
             let bad_backup = backup_with(vec![BackupFile {
                 name: name.into(),

@@ -1242,22 +1242,54 @@ pub fn seed_inert_groups(state: &AppState, doc: &mut Settings) {
 /// untouched, so runtime keeps winning) until the operator edits that
 /// group itself, at which point the seeded baseline is what activates.
 fn restore_untouched_inert_groups(stored: &Settings, next: &mut Settings, patch: &SettingsPatch) {
-    if !stored.group_live("compression_defaults") && patch.compression_defaults.is_none() {
+    let mut touched: Vec<&str> = Vec::new();
+    if patch.compression_defaults.is_some() {
+        touched.push("compression_defaults");
+    }
+    if patch.prompt_cache.is_some() {
+        touched.push("prompt_cache");
+    }
+    if patch.proxy_defaults.is_some() {
+        touched.push("proxy_defaults");
+    }
+    if patch.provider_defaults.is_some() {
+        touched.push("provider_defaults");
+    }
+    if patch.log_retention.is_some() {
+        touched.push("log_retention");
+    }
+    if patch.runtime_limits.is_some() {
+        touched.push("runtime_limits");
+    }
+    restore_seeded_inert_groups(stored, next, &touched);
+}
+
+/// [`restore_untouched_inert_groups`] for writers that are not a
+/// settings PATCH: every inert group not named in `touched` goes back
+/// to its stored value before persisting, so seeding for one group's
+/// edit cannot erase another group's stored legacy values. The
+/// compression mirror in `models.rs` is the other such writer.
+pub(crate) fn restore_seeded_inert_groups(
+    stored: &Settings,
+    next: &mut Settings,
+    touched: &[&str],
+) {
+    if !stored.group_live("compression_defaults") && !touched.contains(&"compression_defaults") {
         next.compression_defaults = stored.compression_defaults.clone();
     }
-    if !stored.group_live("prompt_cache") && patch.prompt_cache.is_none() {
+    if !stored.group_live("prompt_cache") && !touched.contains(&"prompt_cache") {
         next.prompt_cache = stored.prompt_cache.clone();
     }
-    if !stored.group_live("proxy_defaults") && patch.proxy_defaults.is_none() {
+    if !stored.group_live("proxy_defaults") && !touched.contains(&"proxy_defaults") {
         next.proxy_defaults = stored.proxy_defaults.clone();
     }
-    if !stored.group_live("provider_defaults") && patch.provider_defaults.is_none() {
+    if !stored.group_live("provider_defaults") && !touched.contains(&"provider_defaults") {
         next.provider_defaults = stored.provider_defaults.clone();
     }
-    if !stored.group_live("log_retention") && patch.log_retention.is_none() {
+    if !stored.group_live("log_retention") && !touched.contains(&"log_retention") {
         next.log_retention = stored.log_retention.clone();
     }
-    if !stored.group_live("runtime_limits") && patch.runtime_limits.is_none() {
+    if !stored.group_live("runtime_limits") && !touched.contains(&"runtime_limits") {
         next.runtime_limits = stored.runtime_limits.clone();
     }
 }
@@ -1543,5 +1575,29 @@ mod live_group_tests {
             serde_json::from_str(r#"{"ui": {"theme": "dark"}}"#).unwrap();
         restore_untouched_inert_groups(&stored_live, &mut next, &patch);
         assert_eq!(next.proxy_defaults.egress_proxy_url, None);
+
+        // The compression mirror's shape: compression + prompt-cache
+        // touched and marked live, every other inert group restored
+        // from the stored document instead of persisting its seed.
+        let mut next = stored.clone();
+        next.proxy_defaults.egress_proxy_url = None; // the seed
+        next.provider_defaults.request_timeout_ms = 600_000; // the seed
+        next.compression_defaults.enabled = true; // the mirror's edit
+        next.mark_group_live("compression_defaults");
+        next.mark_group_live("prompt_cache");
+        restore_seeded_inert_groups(
+            &stored,
+            &mut next,
+            &["compression_defaults", "prompt_cache"],
+        );
+        assert_eq!(
+            next.proxy_defaults.egress_proxy_url.as_deref(),
+            Some("http://user:s3cr3t@proxy.internal:8080"),
+            "compression mirror erased the stored egress proxy"
+        );
+        assert_eq!(next.provider_defaults.request_timeout_ms, 42_000);
+        assert!(next.compression_defaults.enabled, "touched group keeps its edit");
+        assert!(next.group_live("compression_defaults"));
+        assert!(!next.group_live("proxy_defaults"), "restore must not activate");
     }
 }

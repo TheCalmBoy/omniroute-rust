@@ -2736,6 +2736,7 @@ PAGES.storage = {
             <label class="st-export-doc"><input type="checkbox" data-export-doc="quotas.json" checked><span><b>Quota overrides</b><small>quotas.json</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="quota-limits.json" checked><span><b>Quota limits</b><small>quota-limits.json</small></span></label>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="free-catalog-local.json" checked><span><b>Free catalog local data</b><small>free-catalog-local.json</small></span></label>
+            <label class="st-export-doc"><input type="checkbox" data-export-doc="free-catalog-onboarding.json" checked><span><b>Free catalog onboarding</b><small>free-catalog-onboarding.json</small></span></label>
           </fieldset>
           <fieldset class="st-export-group"><legend>Providers &amp; proxies</legend>
             <label class="st-export-doc"><input type="checkbox" data-export-doc="provider-connections.json" data-secret="1" checked><span><b>Provider accounts</b><small>provider-connections.json · contains secrets</small></span></label>

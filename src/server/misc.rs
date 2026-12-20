@@ -401,7 +401,7 @@ pub async fn combos_test(
                     winner = Some((connection.name.clone(), latency, detail));
                     break;
                 }
-                if !probe_failure_is_account_scoped(&candidate.provider, &candidate.model, &detail) {
+                if !probe_failure_is_account_scoped(&state, &candidate.provider, &candidate.model, &detail) {
                     break;
                 }
             }
@@ -463,7 +463,12 @@ pub async fn combos_test(
 /// paid Go tier's 429. Everything else — a bad request, a broken model, a
 /// transport failure — moves to the next candidate, so the probe must not walk
 /// accounts that will repeat the answer.
-fn probe_failure_is_account_scoped(provider: &str, model: &str, detail: &str) -> bool {
+fn probe_failure_is_account_scoped(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    detail: &str,
+) -> bool {
     let Some(rest) = detail.strip_prefix("HTTP ") else {
         return false;
     };
@@ -476,7 +481,7 @@ fn probe_failure_is_account_scoped(provider: &str, model: &str, detail: &str) ->
         return matches!(code, 401 | 403) && crate::oauth::is_subscription_provider(provider);
     }
     crate::oauth::is_subscription_provider(provider)
-        || (provider == "opencode-go" && !crate::router::combo::is_free_model(provider, model))
+        || (provider == "opencode-go" && !crate::router::combo::is_free_model(state, provider, model))
 }
 
 #[cfg(test)]
@@ -521,9 +526,11 @@ mod tests {
 
     #[test]
     fn account_scoped_refusals_walk_to_a_sibling() {
+        let state = crate::state::AppState::for_tests(Vec::new(), None);
         // The paid Go tier's 429 answers the account, so the next one is worth
         // a probe.
         assert!(probe_failure_is_account_scoped(
+            &state,
             "opencode-go",
             "deepseek-v4.1-flash",
             "HTTP 429: OpenCode Go usage limit reached (monthly, resets in 7d 5h)."
@@ -531,7 +538,7 @@ mod tests {
         // A subscription provider rotates its accounts on auth and quota alike.
         for detail in ["HTTP 401: expired token", "HTTP 403: forbidden", "HTTP 429: limit"] {
             assert!(
-                probe_failure_is_account_scoped("codex", "gpt-5.6", detail),
+                probe_failure_is_account_scoped(&state, "codex", "gpt-5.6", detail),
                 "a sibling may still answer: {detail}"
             );
         }
@@ -539,6 +546,7 @@ mod tests {
 
     #[test]
     fn request_scoped_refusals_stop_the_walk() {
+        let state = crate::state::AppState::for_tests(Vec::new(), None);
         for detail in [
             "HTTP 400: model not supported",
             "HTTP 404: no such route",
@@ -552,13 +560,13 @@ mod tests {
             "Subscription upstream network error",
         ] {
             assert!(
-                !probe_failure_is_account_scoped("opencode-go", "deepseek-v4.1-flash", detail),
+                !probe_failure_is_account_scoped(&state, "opencode-go", "deepseek-v4.1-flash", detail),
                 "every account repeats this: {detail}"
             );
         }
         // A keyed provider's 429 answers the model, not another account.
-        assert!(!probe_failure_is_account_scoped("openrouter", "some-model", "HTTP 429: too many"));
+        assert!(!probe_failure_is_account_scoped(&state, "openrouter", "some-model", "HTTP 429: too many"));
         // The free Go tier is a shared lane, not a per-account subscription.
-        assert!(!probe_failure_is_account_scoped("opencode-go", "beam-free", "HTTP 429: limit"));
+        assert!(!probe_failure_is_account_scoped(&state, "opencode-go", "beam-free", "HTTP 429: limit"));
     }
 }

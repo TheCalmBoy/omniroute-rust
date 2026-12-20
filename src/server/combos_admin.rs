@@ -562,6 +562,32 @@ impl ManagedCombo {
     }
 }
 
+/// Why a combo upsert was refused. The distinction is the HTTP
+/// status: a duplicate name is the caller's conflict (409), a persist
+/// failure is the gateway's fault (500). Lumping both into one string
+/// made every duplicate-name save a 500.
+#[derive(Debug)]
+pub enum ComboUpsertError {
+    DuplicateName(String),
+    Persist(String),
+}
+
+impl std::fmt::Display for ComboUpsertError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateName(message) | Self::Persist(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for ComboUpsertError {}
+
+impl From<String> for ComboUpsertError {
+    fn from(message: String) -> Self {
+        Self::Persist(message)
+    }
+}
+
 pub struct ComboStore {
     combos: RwLock<Vec<ManagedCombo>>,
     path: PathBuf,
@@ -631,10 +657,10 @@ impl ComboStore {
     /// [`Self::mutate`] with a validation error channel: the check runs
     /// under the same write lock as the mutation (no check-then-act race),
     /// and a rejected mutation neither persists nor bumps the generation.
-    fn mutate_checked<T>(
+    fn mutate_checked<T, E: From<String>>(
         &self,
-        apply: impl FnOnce(&mut Vec<ManagedCombo>) -> Result<Option<T>, String>,
-    ) -> Result<Option<T>, String> {
+        apply: impl FnOnce(&mut Vec<ManagedCombo>) -> Result<Option<T>, E>,
+    ) -> Result<Option<T>, E> {
         let mut list = self.combos.write().unwrap_or_else(|e| e.into_inner());
         let backup = list.clone();
         let Some(out) = apply(&mut list)? else {
@@ -642,7 +668,7 @@ impl ComboStore {
         };
         if let Err(e) = self.persist(&list) {
             *list = backup;
-            return Err(e);
+            return Err(E::from(e));
         }
         Ok(Some(out))
     }
@@ -663,7 +689,10 @@ impl ComboStore {
             .unwrap_or_else(|e| panic!("combo upsert failed to persist: {e}"))
     }
 
-    pub fn try_upsert(&self, mut combo: ManagedCombo) -> Result<ManagedCombo, String> {
+    pub fn try_upsert(
+        &self,
+        mut combo: ManagedCombo,
+    ) -> Result<ManagedCombo, ComboUpsertError> {
         combo.normalize();
         if combo.id.is_empty() {
             combo.id = format!("combo_{}", crate::server::security::random_id(8));
@@ -682,10 +711,10 @@ impl ComboStore {
                     .iter()
                     .any(|c| c.id != combo.id && c.name.trim() == combo.name)
                 {
-                    return Err(format!(
+                    return Err(ComboUpsertError::DuplicateName(format!(
                         "a combo named '{}' already exists",
                         combo.name
-                    ));
+                    )));
                 }
                 match list.iter_mut().find(|c| c.id == combo.id) {
                     Some(slot) => *slot = combo.clone(),
@@ -1176,7 +1205,11 @@ mod validation_tests {
         let err = combos
             .try_upsert(combo("x", vec![step("alpha/m")]))
             .expect_err("persist failure must not report success");
-        assert!(err.contains("persist"), "{err}");
+        assert!(
+            matches!(err, ComboUpsertError::Persist(_)),
+            "persist failure must classify as Persist: {err}"
+        );
+        assert!(err.to_string().contains("persist"), "{err}");
         assert!(combos.list().is_empty(), "rolled back");
 
         let quotas = QuotaStore::new(dir.path());
@@ -1268,7 +1301,11 @@ mod validation_tests {
         let err = store
             .try_upsert(combo(" coding ", vec![step("beta/m")]))
             .expect_err("duplicate name must be rejected");
-        assert!(err.contains("already exists"), "{err}");
+        assert!(
+            matches!(err, ComboUpsertError::DuplicateName(_)),
+            "duplicate must classify as a conflict, not a persist failure: {err}"
+        );
+        assert!(err.to_string().contains("already exists"), "{err}");
         assert_eq!(store.list().len(), 1);
         // Updating the same combo under its own name still works, as does
         // renaming it onto a free name.
