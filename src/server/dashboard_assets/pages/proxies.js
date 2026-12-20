@@ -1157,7 +1157,7 @@
     }
     if (currentId) {
       const proxy = state.proxies.find((x) => x.id === currentId);
-      const row = document.querySelector('tr[data-proxy="' + CSS.escape(currentId) + '"]');
+      const row = document.querySelector('tr[data-proxy="' + window.CSS.escape(currentId) + '"]');
       const cell = row && row.querySelector('.px-col-state');
       if (proxy && cell) cell.innerHTML = stateCell(proxy);
       const testBtn = row && row.querySelector('[data-act="test"]');
