@@ -2358,11 +2358,15 @@ pub async fn provider_connections_import(
                     continue;
                 }
                 let provider = conn.provider.clone();
-                if let Err(e) = state.provider_connections.upsert(conn) {
+                if let Err(e) = state.provider_connections.upsert(conn.clone()) {
                     errors.push(serde_json::json!({ "index": i, "error": e }));
                     continue;
                 }
                 crate::server::admin::refresh_account_pool(&state, &provider);
+                // Bulk-add/import accounts start with no synced models,
+                // exactly like a single create: kick the same immediate
+                // sync or they sit model-less until the background cadence.
+                crate::server::admin::spawn_connection_sync(&state, conn);
                 imported += 1;
             }
             Err(e) => errors.push(serde_json::json!({"index": i, "error": e.to_string()})),

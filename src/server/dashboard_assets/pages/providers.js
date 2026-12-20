@@ -2053,7 +2053,7 @@
             // baseUrl to none, so the account inherits the provider default.
             if (f.base.trim() !== cBase(c)) body.baseUrl = f.base.trim();
             if (f.key.trim()) body.api_key = f.key.trim();
-            if (f.apitype.trim() && f.apitype.trim() !== (c.apiType || c.api_type || '')) body.api_type = f.apitype.trim();
+            if (f.apitype.trim() !== (c.apiType || c.api_type || '')) body.api_type = f.apitype.trim();
             if (models.join('\n') !== cModels(c).join('\n')) body.models = models;
             if (f.proxyClear) body.proxy_url = null; else if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
             if (!Object.keys(body).length) { say('Nothing changed'); setDrawer(null); return; }
