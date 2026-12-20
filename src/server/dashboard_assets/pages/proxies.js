@@ -114,6 +114,7 @@
     error: null,
     proxies: [],
     assignments: {},
+    accountAssignments: {}, // connection_id -> proxy_id (account pins)
     upstream: null,
     proxiesEnabled: true, // {enabled, proxy_id, proxy(masked)|null, limits[]}
     loadError: null,
@@ -171,7 +172,7 @@
   function probeState(p) {
     if (!p.enabled) return { k: 'off', label: 'Disabled', cls: '' };
     if (p.last_error) return { k: 'err', label: 'Probe failed', cls: 'err' };
-    if (num(p.last_ok_ms)) return { k: 'ok', label: 'Reachable', cls: 'ok' };
+    if (num(p.last_ok_ms)) return { k: 'ok', label: Date.now() - num(p.last_ok_ms) > 86400e3 ? 'Reachable at last probe (stale)' : 'Reachable at last probe', cls: 'ok' };
     return { k: 'idle', label: 'Not tested', cls: 'warn' };
   }
 
@@ -180,7 +181,7 @@
     return state.proxies.filter((p) => {
       if (state.kind && p.kind !== state.kind) return false;
       if (!q) return true;
-      return [p.name, p.id, p.url, p.kind, KIND_LABEL[p.kind]].concat(usedBy(p.id)).some((x) => x && String(x).toLowerCase().indexOf(q) >= 0);
+      return [p.name, p.id, p.url, p.kind, KIND_LABEL[p.kind]].concat(usedBy(p.id), pinsBy(p.id)).some((x) => x && String(x).toLowerCase().indexOf(q) >= 0);
     });
   }
 
@@ -296,6 +297,27 @@
   function usedBy(proxyId) {
     return Object.keys(state.assignments || {}).filter((k) => state.assignments[k] === proxyId);
   }
+  function pinsBy(proxyId) {
+    return Object.keys(state.accountAssignments || {})
+      .filter((k) => state.accountAssignments[k] === proxyId).sort();
+  }
+  // Tunnel (non-relay) provider assignments + account pins: these clash
+  // with a tunnel global chain (two tunnels cannot nest, fail closed).
+  function tunnelClashes() {
+    const byId = new Map(state.proxies.map((x) => [x.id, x]));
+    const isTunnel = (id) => { const px = byId.get(id); return px && px.kind !== 'cf_relay' && px.enabled !== false; };
+    return {
+      providers: Object.keys(state.assignments || {}).filter((k) => isTunnel(state.assignments[k])).sort(),
+      pins: Object.keys(state.accountAssignments || {}).filter((k) => isTunnel(state.accountAssignments[k])).sort(),
+    };
+  }
+  function clashText(c) {
+    const bits = [];
+    if (c.providers.length) bits.push(c.providers.length + ' provider assignment' + (c.providers.length===1?'':'s') + ' (' + c.providers.slice(0,6).join(', ') + (c.providers.length>6?', +'+(c.providers.length-6)+' more':'') + ')');
+    if (c.pins.length) bits.push(c.pins.length + ' pinned account' + (c.pins.length===1?'':'s') + ' (' + c.pins.slice(0,6).join(', ') + (c.pins.length>6?', +'+(c.pins.length-6)+' more':'') + ')');
+    return bits.join(' and ');
+  }
+  const credentialledName = (name) => /:\/\/[^/\s]*@/.test(name) || /^[^\s:]+:[^\s@]+@/.test(name);
 
   function rowHtml(p) {
     const testing = state.testing.has(p.id) || !!(state.testRun && !state.testRun.finished);
@@ -307,10 +329,13 @@
       ? `<div class="ui-small ui-muted">${esc(creds.join(' · '))} set</div>`
       : '';
     const users = usedBy(p.id);
+    const pins = pinsBy(p.id);
     const isUpstream = !!(state.upstream && state.upstream.proxy_id === p.id);
-    const usedParts = users.slice(0, 2).concat(isUpstream ? ['global chain'] : []);
+    const usedParts = users.slice(0, 2)
+      .concat(pins.length ? [pins.length + ' pinned account' + (pins.length === 1 ? '' : 's')] : [])
+      .concat(isUpstream ? ['global chain'] : []);
     const usedCell = usedParts.length
-      ? `<span title="${esc(users.concat(isUpstream ? ['global upstream chain'] : []).join(', '))}">${esc(usedParts.join(', '))}${users.length > 2 ? ' +' + (users.length - 2) : ''}</span>`
+      ? `<span title="${esc(users.concat(pins.map((id) => 'pinned: ' + id), isUpstream ? ['global upstream chain'] : []).join(', '))}">${esc(usedParts.join(', '))}${users.length > 2 ? ' +' + (users.length - 2) : ''}</span>`
       : '<span class="ui-muted">—</span>';
     return `<tr data-proxy="${esc(p.id)}">
       <td><span class="px-name" title="${esc(p.id)}">${esc(p.name || p.id)}</span></td>
@@ -389,8 +414,8 @@
       </div>
       <div class="px-up-body">
         <div class="ui-small ui-muted">The gateway-wide exit for requests with no account or provider proxy of their own. One hop composes with a Cloudflare relay, but two tunnels cannot nest: a tunnel chain plus a tunnel account/provider proxy fails those requests closed — make one of the two a relay, or clear one.</div>
-        ${up.enabled && cur && cur.kind !== 'cf_relay' && Object.values(state.assignments).some((id) => { const px = state.proxies.find((x) => x.id === id); return px && px.kind !== 'cf_relay'; })
-          ? '<div class="ui-small" role="alert" style="color:var(--ui-err)">Conflict: this tunnel chain and a tunnel provider assignment cannot nest — requests for those providers fail closed until one side becomes a relay or is cleared.</div>' : ''}
+        ${up.enabled && cur && cur.kind !== 'cf_relay' && (tunnelClashes().providers.length || tunnelClashes().pins.length)
+          ? `<div class="ui-small" role="alert" style="color:var(--ui-err)">Conflict: this tunnel chain cannot nest with ${esc(clashText(tunnelClashes()))} — those requests fail closed until one side becomes a relay or is cleared.</div>` : ''}
         <div class="ui-small px-up-current" role="status">${up.enabled && !state.proxiesEnabled
           ? `Stored chain proxy <b>${esc(cur ? (cur.name || cur.id) : (up.proxy_id || 'none'))}</b> — not in use while the master switch is off.`
           : up.enabled
@@ -402,9 +427,6 @@
           : (cur
             ? `Stored proxy (chain off): <b>${esc(cur.name || cur.id)}</b> · <span class="ui-mono">${esc(cur.url || '—')}</span>`
             : 'No chain proxy stored.')}</div>
-        <div class="px-up-row">
-          <label class="px-check" for="px-master-enabled"><input type="checkbox" id="px-master-enabled"${state.proxiesEnabled ? ' checked' : ''}${state.masterSaving ? ' disabled' : ''}>Proxies enabled (master switch)${state.masterSaving ? ' · saving…' : ''}</label>
-        </div>
         <div class="px-up-row">
           <label class="px-check" for="px-up-enabled"><input type="checkbox" id="px-up-enabled"${draft.enabled ? ' checked' : ''}>Enabled</label>
           <label class="sr-only" for="px-up-proxy">Chain proxy</label>
@@ -419,8 +441,31 @@
     </section>`;
   }
 
+  function masterCard() {
+    const provN = Object.keys(state.assignments || {}).length;
+    const pinN = Object.keys(state.accountAssignments || {}).length;
+    const chainOn = !!(state.upstream && state.upstream.enabled);
+    const scope = provN + ' provider assignment' + (provN === 1 ? '' : 's') + ', '
+      + pinN + ' pinned account' + (pinN === 1 ? '' : 's')
+      + ', global chain ' + (chainOn ? 'on' : 'off');
+    return `<section class="ui-card" aria-label="Proxies master switch"><div class="px-up-body">
+      <div class="px-up-row">
+        <label class="px-check" for="px-master-enabled"><input type="checkbox" id="px-master-enabled"${state.proxiesEnabled ? ' checked' : ''}${state.masterSaving ? ' disabled' : ''}><b>Proxies enabled (master switch)</b>${state.masterSaving ? ' · saving…' : ''}</label>
+        ${state.proxiesEnabled ? chip('on', 'ok', true) : chip('off — traffic direct', 'warn', true)}
+      </div>
+      <div class="ui-small ui-muted">${state.proxiesEnabled
+        ? 'Covers everything proxy-shaped: ' + esc(scope) + ', plus per-account proxy URLs. Turning it off sends all of that traffic direct.'
+        : 'Off: ' + esc(scope) + ' and per-account proxy URLs are all ignored — traffic goes direct. Stored assignments are kept.'}</div>
+    </div></section>`;
+  }
+
   function assignmentsCard() {
     const list = assignmentsList();
+    const byId2 = new Map(state.proxies.map((x) => [x.id, x]));
+    const pinRows = Object.keys(state.accountAssignments || {}).sort().map((conn) => {
+      const pid = state.accountAssignments[conn]; const px = byId2.get(pid);
+      return { conn, proxyId: pid, proxyName: px ? (px.name || px.id) : null };
+    });
     const rows = list.map((a) => `<tr>
       <td><span class="px-name" title="${esc(a.provider)}">${esc(a.provider)}</span></td>
       <td>${a.proxyName
@@ -433,11 +478,12 @@
       <div class="pv-ghead" style="padding:var(--sp-2) var(--sp-4);border-bottom:1px solid var(--table-cell-border)">
         <span class="pv-logo">${icon('lan')}</span>
         <h2 style="margin:0;font-size:var(--fs-4);font-weight:650">Assigned to providers</h2>
-        <div class="pv-chips">${chip(list.length + (list.length === 1 ? ' provider' : ' providers'))}</div>
+        <div class="pv-chips">${chip(list.length + (list.length === 1 ? ' provider' : ' providers'))}${pinRows.length ? chip(pinRows.length + ' pinned account' + (pinRows.length === 1 ? '' : 's')) : ''}</div>
       </div>
       ${list.length
         ? `<div class="px-table-wrap" tabindex="0" aria-label="Provider proxy assignments"><table class="ui-tbl"><thead><tr><th scope="col">Provider</th><th scope="col">Proxy</th><th scope="col" class="px-col-kind">State</th></tr></thead><tbody>${rows}</tbody></table></div>`
         : `<div class="ui-small ui-muted px-assign-empty">No provider is assigned a proxy yet.</div>`}
+      ${pinRows.length ? `<div class="ui-small ui-muted px-assign-note">Pinned accounts (${pinRows.length}): ${pinRows.slice(0, 12).map((r) => esc(r.conn) + ' → ' + esc(r.proxyName || ('missing proxy (' + r.proxyId + ')'))).join(' · ')}${pinRows.length > 12 ? ' · +' + (pinRows.length - 12) + ' more' : ''}</div>` : ''}
       <div class="ui-small ui-muted px-assign-note">Assigned on the provider page; read-only here.${!state.proxiesEnabled
         ? ' Master switch off — none apply, traffic goes direct.'
         : ' A disabled or missing assigned proxy fails closed, with no fallback.'}</div>
@@ -471,7 +517,7 @@
   function listHtml() {
     if (state.loading && !state.proxies.length) return skeleton();
     if (state.error) return errorState();
-    const head = testProgressHtml() + loadErrorBanner() + upstreamCard();
+    const head = testProgressHtml() + loadErrorBanner() + masterCard() + upstreamCard();
     const rows = visibleProxies();
     if (!state.proxies.length) {
       return head + emptyState('none') + assignmentsCard();
@@ -494,6 +540,8 @@
     if (failed) parts.push(failed + ' probe' + (failed === 1 ? '' : 's') + ' failed');
     const n = Object.keys(state.assignments || {}).length;
     if (n) parts.push(n + (n === 1 ? ' provider' : ' providers') + ' assigned');
+    const pinN = Object.keys(state.accountAssignments || {}).length;
+    if (pinN) parts.push(pinN + ' pinned account' + (pinN === 1 ? '' : 's'));
     if (!state.proxiesEnabled) parts.push('master switch off — traffic direct');
     else if (state.upstream && state.upstream.enabled) {
       const cur = state.upstream.proxy;
@@ -511,6 +559,10 @@
     if (sub) sub.textContent = subLine();
     const list = document.getElementById('px-list');
     if (list) list.innerHTML = listHtml();
+    const testBtn = root.querySelector('[data-act="test-all"]');
+    if (testBtn && !(state.testRun && !state.testRun.finished)) {
+      testBtn.innerHTML = icon('play_arrow') + esc(testAllLabel());
+    }
     root.querySelectorAll('#px-kind button').forEach((b) => {
       b.setAttribute('aria-pressed', b.dataset.kind === state.kind ? 'true' : 'false');
     });
@@ -534,6 +586,7 @@
       const res = await api('/v1/proxies', fresh ? { cache: false } : {});
       state.proxies = pickProxies(res);
       state.assignments = pickAssignments(res && res.provider_assignments);
+      state.accountAssignments = pickAssignments(res && res.account_assignments);
       state.upstream = (res && res.upstream && typeof res.upstream === 'object' && !Array.isArray(res.upstream)) ? res.upstream : null;
       state.proxiesEnabled = !res || res.proxies_enabled !== false;
       state.loadError = (res && typeof res.load_error === 'string' && res.load_error) || null;
@@ -619,6 +672,17 @@
     if (passRow) passRow.hidden = isRelay;
     const url = scrim.querySelector('#px-d-url');
     if (url) url.placeholder = KIND_PH[kind] || KIND_PH.http;
+    const warn = scrim.querySelector('#px-d-kindwarn');
+    if (warn) {
+      const orig = scrim.dataset.origKind || '';
+      const changed = orig && orig !== kind;
+      warn.hidden = !changed;
+      warn.textContent = changed
+        ? (kind === 'cf_relay'
+          ? 'Changing kind clears the stored username and password — a relay uses a relay token instead.'
+          : 'Changing kind clears the stored relay token — a tunnel uses username and password instead.')
+        : '';
+    }
   }
 
   function readVal(root, id) {
@@ -643,6 +707,7 @@
       <div class="ui-field"><label for="px-d-name">Name</label>
         <input class="ui-input" id="px-d-name" value="${esc(p.name || '')}" placeholder="eu-proxy" spellcheck="false"></div>
       <div class="ui-field"><label for="px-d-kind">Kind</label>
+        <div class="ui-help" id="px-d-kindwarn" role="alert" hidden></div>
         <select class="ui-select" id="px-d-kind">
           ${KINDS.map(([id, label]) => `<option value="${esc(id)}"${kind === id ? ' selected' : ''}>${esc(label)}</option>`).join('')}
         </select></div>
@@ -682,7 +747,7 @@
       foot,
       mount: (root) => {
         root.dataset.mode = isEdit ? 'edit' : 'add';
-        if (isEdit) root.dataset.proxy = p.id;
+        if (isEdit) { root.dataset.proxy = p.id; root.dataset.origKind = p.kind || ''; }
       },
     });
     if (scrim) syncKindFields(scrim);
@@ -698,6 +763,12 @@
     const pass = readVal(root, 'px-d-pass');
     const token = readVal(root, 'px-d-token').trim();
     const enabled = readChecked(root, 'px-d-enabled');
+    if (credentialledName(name)) { say('Name must not contain credentials (user:pass@…) — names are shown unmasked', false); return; }
+    if (kind === 'cf_relay' && /^https?:\/\/[^/]*@/.test(url)) { say('Relay URL must not contain user:pass@ — put the credential in Relay token', false); return; }
+    if (kind === 'cf_relay' && (!token && !(isEdit && (state.proxies.find((x) => x.id === root.dataset.proxy) || {}).has_relay_token) || /^http:\/\//i.test(url))) {
+      const why = /^http:\/\//i.test(url) ? 'plain http (not https)' : 'no relay token';
+      if (!await window.uiConfirmDialog('Save relay anyway?', 'This relay has ' + why + '. Anyone who can reach it may be able to use it as an open exit.', 'Save anyway')) return;
+    }
     const btn = el;
     btn.disabled = true;
     try {
@@ -807,13 +878,19 @@
     const out = root.querySelector('#px-b-out');
     const forced = (root.querySelector('#px-b-kind') || {}).value || 'auto';
     const prefix = String((root.querySelector('#px-b-prefix') || {}).value || '').trim() || 'proxy';
-    const lines = String((root.querySelector('#px-b-lines') || {}).value || '')
+    const rawLines = String((root.querySelector('#px-b-lines') || {}).value || '')
       .split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const seen = new Set(); const lines = []; let dupes = 0;
+    for (const l of rawLines) { if (seen.has(l)) dupes += 1; else { seen.add(l); lines.push(l); } }
     if (!lines.length) { if (out) out.textContent = 'Paste at least one proxy URL.'; return; }
+    if (credentialledName(prefix)) { if (out) out.textContent = 'Name prefix must not contain credentials — names are shown unmasked.'; return; }
+    const ambiguous = forced === 'auto' ? lines.filter((l) => /^https:\/\/[^/:]+\/?$/i.test(l)) : [];
     el.disabled = true;
-    let ok = 0, fail = 0, firstErr = '';
+    root.dataset.batchCancelled = '';
+    let ok = 0; const failed = [];
     try {
       for (let i = 0; i < lines.length; i++) {
+        if (root.dataset.batchCancelled === '1' || !document.body.contains(root)) break;
         const url = lines[i];
         const kind = forced === 'auto' ? detectKind(url) : forced;
         try {
@@ -823,17 +900,21 @@
           });
           ok += 1;
         } catch (e) {
-          fail += 1;
-          if (!firstErr) firstErr = (e && e.message) || 'rejected';
+          failed.push(url);
+          if (out) out.textContent = 'Line ' + (i + 1) + ' failed: ' + ((e && e.message) || 'rejected');
         }
-        if (out) out.textContent = 'Adding… ' + (i + 1) + '/' + lines.length;
+        if (out && !failed.length) out.textContent = 'Adding… ' + (i + 1) + '/' + lines.length;
       }
-      if (out) {
-        out.textContent = ok + ' added' + (fail ? ' · ' + fail + ' failed (' + firstErr + ')' : '');
-      }
-      say(ok + ' prox' + (ok === 1 ? 'y' : 'ies') + ' added' + (fail ? ', ' + fail + ' failed' : ''), fail === 0);
+      const cancelled = root.dataset.batchCancelled === '1';
+      const notes = [dupes ? dupes + ' duplicate line' + (dupes===1?'':'s') + ' skipped' : '',
+        ambiguous.length ? ambiguous.length + ' https URL' + (ambiguous.length===1?'':'s') + ' without a port treated as Cloudflare relay — pin Kind if that is wrong' : ''].filter(Boolean).join(' · ');
+      if (out) out.textContent = (cancelled ? 'Cancelled. ' : '') + ok + ' added'
+        + (failed.length ? ' · ' + failed.length + ' failed — kept below so retry does not duplicate the rest' : '')
+        + (notes ? ' · ' + notes : '');
+      say(ok + ' prox' + (ok === 1 ? 'y' : 'ies') + ' added' + (failed.length ? ', ' + failed.length + ' failed' : ''), !failed.length && !cancelled);
+      if (failed.length) { const ta = root.querySelector('#px-b-lines'); if (ta) ta.value = failed.join('\n'); }
       if (ok) await refresh();
-      if (ok && !fail) closeDrawer();
+      if (ok && !failed.length && !cancelled && document.getElementById('px-scrim') === root) closeDrawer();
     } finally {
       el.disabled = false;
     }
@@ -869,10 +950,16 @@
     if (draft.enabled && draftPx && !draftPx.enabled) { say('That proxy is disabled — enable it first', false); return; }
     const px = state.proxies.find((x) => x.id === draft.proxy_id);
     const exitName = px ? (px.name || px.id) : draft.proxy_id;
+    const clashes = draft.enabled && px && px.kind !== 'cf_relay' ? tunnelClashes() : { providers: [], pins: [] };
+    const clashWarn = (clashes.providers.length || clashes.pins.length)
+      ? ' Warning: this is a tunnel, and ' + clashText(clashes) + ' already use a tunnel — two tunnels cannot nest, so those requests will fail closed until one side becomes a relay or is cleared.'
+      : '';
     if (draft.enabled && !up.enabled) {
-      if (!await window.uiConfirmDialog('Enable global upstream chain', 'Route traffic with no account/provider proxy through "' + exitName + '"?', 'Enable chain')) return;
+      if (!await window.uiConfirmDialog('Enable global upstream chain', 'Route traffic with no account/provider proxy through "' + exitName + '"?' + clashWarn, 'Enable chain')) return;
     } else if (draft.enabled && up.enabled && draft.proxy_id !== (up.proxy_id || '')) {
-      if (!await window.uiConfirmDialog('Switch chain proxy', 'Move chain traffic to "' + exitName + '" immediately?', 'Switch')) return;
+      if (!await window.uiConfirmDialog('Switch chain proxy', 'Move chain traffic to "' + exitName + '" immediately?' + clashWarn, 'Switch')) return;
+    } else if (clashWarn) {
+      if (!await window.uiConfirmDialog('Save chain anyway?', 'Saving this tunnel chain.' + clashWarn, 'Save chain')) return;
     }
     state.upSaving = true;
     syncUpstreamCard();
@@ -908,7 +995,7 @@
       const run = state.testRun;
       btn.disabled = !!(run && !run.finished);
       btn.innerHTML = icon(run && !run.finished ? 'hourglass_empty' : 'play_arrow')
-        + (run && !run.finished ? 'Testing ' + run.done + '/' + run.total : 'Test all');
+        + (run && !run.finished ? 'Testing ' + run.done + '/' + run.total : testAllLabel());
     }
     if (currentId) {
       const proxy = state.proxies.find((x) => x.id === currentId);
@@ -983,7 +1070,14 @@
   }
 
   async function testAll() {
-    await runProxyTests(visibleProxies());
+    const shown = visibleProxies();
+    const enabled = shown.filter((p) => p.enabled);
+    if (shown.length !== enabled.length) say('Skipping ' + (shown.length - enabled.length) + ' disabled prox' + (shown.length - enabled.length === 1 ? 'y' : 'ies'), true);
+    await runProxyTests(enabled);
+  }
+  function testAllLabel() {
+    const shown = visibleProxies().filter((p) => p.enabled).length;
+    return 'Test ' + shown + ' shown · ' + TEST_HITS_PER_PROXY + ' hits each, sequential';
   }
 
   const acts = {
@@ -998,6 +1092,19 @@
       if (state.masterSaving) return;
       const previous = state.proxiesEnabled;
       const wanted = !!el.checked;
+      if (!wanted) {
+        const provN = Object.keys(state.assignments || {}).length;
+        const pinN = Object.keys(state.accountAssignments || {}).length;
+        const chainOn = !!(state.upstream && state.upstream.enabled);
+        if (provN || pinN || chainOn) {
+          const okOff = await window.uiConfirmDialog('Turn all proxies off?',
+            'This ignores ' + provN + ' provider assignment' + (provN===1?'':'s') + ', ' + pinN
+            + ' pinned account' + (pinN===1?'':'s') + (chainOn ? ', the global chain' : '')
+            + ' and per-account proxy URLs — all that traffic goes direct. Stored assignments are kept.',
+            'Turn proxies off');
+          if (!okOff) { paint(); const cb = document.getElementById('px-master-enabled'); if (cb) cb.focus(); return; }
+        }
+      }
       state.proxiesEnabled = wanted;
       state.masterSaving = true;
       paint();
@@ -1015,6 +1122,7 @@
         state.masterSaving = false;
       }
       await refresh(true);
+      const cb = document.getElementById('px-master-enabled'); if (cb) cb.focus();
     },
     'upstream-reset': () => { state.upDraft = null; paint(); },
     'clear-filters': () => {
@@ -1028,6 +1136,12 @@
     test: (el) => testProxy(el.dataset.id),
     toggle: async (el) => {
       const on = el.dataset.on === '1';
+      if (on) {
+        const users = usedBy(el.dataset.id); const pins = pinsBy(el.dataset.id);
+        const chain = !!(state.upstream && state.upstream.proxy_id === el.dataset.id && state.upstream.enabled);
+        if ((users.length || pins.length || chain)
+          && !window.uiArmConfirm(el, 'Confirm disable — ' + [users.length ? users.length + ' provider(s)' : '', pins.length ? pins.length + ' pinned account(s)' : '', chain ? 'global chain' : ''].filter(Boolean).join(', ') + ' will fail closed')) return;
+      }
       try {
         await patchProxy(el.dataset.id, { enabled: !on });
         say(on ? 'Proxy disabled' : 'Proxy enabled');
@@ -1043,7 +1157,11 @@
       if (!p) return;
       const wasChain = !!(state.upstream && state.upstream.proxy_id === p.id);
       const chainWasOn = wasChain && !!state.upstream.enabled;
-      if (!window.uiArmConfirm(el)) return;
+      const pinCount = pinsBy(p.id).length;
+      const provCount = usedBy(p.id).length;
+      if (!window.uiArmConfirm(el, (pinCount || provCount || wasChain)
+        ? 'Confirm delete — unassigns ' + provCount + ' provider(s), ' + pinCount + ' pinned account(s)' + (wasChain ? ', clears chain' : '')
+        : undefined)) return;
       try {
         const res = await write('/v1/proxies/' + encodeURIComponent(p.id), { method: 'DELETE' });
         const unassigned = (res && Array.isArray(res.unassigned_providers)) ? res.unassigned_providers : [];
@@ -1051,10 +1169,11 @@
         if (chainOff) state.upDraft = null;
         const bits = [];
         if (unassigned.length) bits.push(unassigned.length + ' provider' + (unassigned.length === 1 ? '' : 's') + ' unassigned');
+        if (pinCount) bits.push(pinCount + ' pinned account' + (pinCount === 1 ? '' : 's') + ' unpinned');
         if (chainOff) bits.push(chainWasOn ? 'global chain disabled' : 'global chain selection cleared');
         say('Proxy deleted' + (bits.length ? ' — ' + bits.join(' · ') : ''));
         await refresh();
-        if (unassigned.length || chainOff) {
+        if (unassigned.length || chainOff || pinCount) {
           openDrawer({
             title: 'Proxy deleted',
             body: `<div class="ui-small">“${esc(p.name || p.id)}” was removed.${chainOff
@@ -1064,7 +1183,7 @@
               : ''}</div>
               ${unassigned.length ? `<div class="ui-eyebrow" style="margin-top:var(--sp-3)">Providers unassigned (${unassigned.length})</div>
               <div class="ui-small ui-muted">These now use the global chain${state.upstream && state.upstream.enabled ? ' (on)' : ' (off — direct)'}:</div>
-              <ul class="px-del-list ui-small">${unassigned.map((name) => `<li>${esc(name)}</li>`).join('')}</ul>` : ''}`,
+              <ul class="px-del-list ui-small">${unassigned.map((name) => `<li>${esc(name)}</li>`).join('')}</ul>` : ''}${pinCount ? '<div class="ui-small ui-muted" style="margin-top:var(--sp-2)">' + pinCount + ' pinned account' + (pinCount === 1 ? ' was' : 's were') + ' unpinned and now follow the provider/chain route.</div>' : ''}`,
             foot: '<button class="ui-btn primary" data-act="close">Done</button>',
           });
         }
@@ -1072,7 +1191,7 @@
     },
   };
 
-  drawerActs.close = () => closeDrawer();
+  drawerActs.close = (el, root) => { if (root) root.dataset.batchCancelled = '1'; closeDrawer(); };
   drawerActs['proxy-save'] = (el, root) => saveProxy(el, root);
   drawerActs['batch-save'] = (el, root) => batchSave(el, root);
 
@@ -1133,7 +1252,7 @@
             ${kindBtn('', 'All')}${kindBtn('http', 'HTTP')}${kindBtn('socks5', 'SOCKS5')}${kindBtn('cf_relay', 'Cloudflare relay')}
           </div>
           <span class="ui-spacer"></span>
-          <button class="ui-btn ghost" data-act="test-all" ${state.testRun && !state.testRun.finished ? 'disabled' : ''}>${icon(state.testRun && !state.testRun.finished ? 'hourglass_empty' : 'play_arrow')}${state.testRun && !state.testRun.finished ? 'Testing ' + state.testRun.done + '/' + state.testRun.total : 'Test all'}</button>
+          <button class="ui-btn ghost" data-act="test-all" ${state.testRun && !state.testRun.finished ? 'disabled' : ''}>${icon(state.testRun && !state.testRun.finished ? 'hourglass_empty' : 'play_arrow')}${state.testRun && !state.testRun.finished ? 'Testing ' + state.testRun.done + '/' + state.testRun.total : esc(testAllLabel())}</button>
           <button class="ui-btn ghost" data-act="batch">${icon('playlist_add')}Batch add</button>
           <button class="ui-btn primary" data-act="add">${icon('add')}Add proxy</button>
         </div>
