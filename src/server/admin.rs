@@ -1854,7 +1854,12 @@ fn probe_model(
         }
         return saved;
     }
-    if let Some(default) = entry.default_models.first().cloned() {
+    if let Some(default) = entry
+        .default_models
+        .iter()
+        .find(|m| !conn.hidden_models.contains(m) && !is_retired_probe_model(&entry.id, m))
+        .cloned()
+    {
         return default;
     }
     // A custom `openai-compatible-*` endpoint has no registry defaults, yet the
@@ -2208,6 +2213,12 @@ fn metadata_from_model(
         output,
         supports_tools,
         supports_structured_output,
+        kind: value
+            .get("kind")
+            .or_else(|| value.get("type"))
+            .or_else(|| value.get("category"))
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_ascii_lowercase()),
     }
 }
 
@@ -2259,8 +2270,11 @@ pub(crate) fn parse_models_list_with_metadata(
                         .pointer("/task/name")
                         .and_then(|t| t.as_str())
                         .unwrap_or("");
-                    if !task.is_empty()
-                        && !matches!(task, "Text Generation" | "Image-to-Text")
+                    // Fail closed: unknown/missing task is not chat, and
+                    // System One decision/extraction models are labelled
+                    // Text Generation by CF but cannot serve chat.
+                    if crate::registry::cloudflare_system_one_kind(&name).is_some()
+                        || !matches!(task, "Text Generation" | "Image-to-Text")
                     {
                         return None;
                     }
@@ -2271,6 +2285,38 @@ pub(crate) fn parse_models_list_with_metadata(
                 .iter()
                 .map(|(id, value)| {
                     let mut meta = metadata_from_model(format, value);
+                    // CF properties are authoritative stated capabilities;
+                    // parse them instead of discarding everything but ctx.
+                    if let Some(props) = value.get("properties").and_then(|p| p.as_array()) {
+                        let has = |id: &str| {
+                            props.iter().any(|prop| {
+                                prop.get("property_id").and_then(|v| v.as_str()) == Some(id)
+                                    && !matches!(prop.get("value"), Some(serde_json::Value::Bool(false)))
+                                    && prop.get("value").and_then(|v| v.as_str()) != Some("false")
+                            })
+                        };
+                        if meta.supports_tools.is_none() {
+                            meta.supports_tools = Some(has("function_calling"));
+                        }
+                        if has("vision") {
+                            meta.supports_vision = Some(true);
+                        }
+                        if has("reasoning") {
+                            meta.supports_reasoning = Some(true);
+                        }
+                    }
+                    let task = value.pointer("/task/name").and_then(|t| t.as_str()).unwrap_or("");
+                    if meta.kind.is_none() {
+                        meta.kind = crate::registry::known_model_kind("cloudflare-ai", id)
+                            .or_else(|| Some(if task == "Image-to-Text" { "image-to-text".into() } else { "chat".into() }));
+                    }
+                    if meta.output.is_none() {
+                        meta.output = Some(vec!["text".into()]);
+                    }
+                    if task == "Image-to-Text" && meta.input.is_none() {
+                        meta.input = Some(vec!["text".into(), "image".into()]);
+                        meta.supports_vision = Some(true);
+                    }
                     if meta.context_window.is_none() {
                         meta.context_window = value
                             .get("properties")
@@ -3391,6 +3437,7 @@ fn connection_models_view(
             "output": if caps.output.is_empty() { serde_json::Value::Null } else { serde_json::json!(caps.output) },
             "supportsTools": caps.supports_tools,
             "supportsStructuredOutput": caps.supports_structured_output,
+            "kind": caps.kind,
         });
         capabilities.insert(model.clone(), capability.clone());
         cards.push(serde_json::json!({
@@ -3861,14 +3908,36 @@ mod tests {
             {"name": "@cf/baai/bge-base-en-v1.5",
              "task": {"name": "Text Embeddings"}},
             {"name": "@cf/black-forest-labs/flux-1-schnell",
-             "task": {"name": "Text-to-Image"}}
+             "task": {"name": "Text-to-Image"}},
+            {"name": "@cf/cloudflare/clef",
+             "task": {"name": "Text Generation"}},
+            {"name": "@cf/cloudflare/clairic-flash",
+             "task": {"name": "Text Generation"}},
+            {"name": "@cf/example/no-task"},
+            {"name": "@cf/example/unknown-task",
+             "task": {"name": "System One"}},
+            {"name": "@cf/google/gemma-4-26b-a4b-it",
+             "task": {"name": "Text Generation"},
+             "properties": [
+               {"property_id": "context_window", "value": "256000"},
+               {"property_id": "function_calling", "value": "true"},
+               {"property_id": "vision", "value": "true"},
+               {"property_id": "reasoning", "value": "true"}]}
         ], "result_info": {"total_pages": 1}});
         let (models, metadata) = parse_models_list_with_metadata(Format::OpenAI, &body);
-        assert_eq!(models, vec!["@cf/meta/llama-3.1-8b-instruct-fp8-fast"]);
+        assert_eq!(models, vec![
+            "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+            "@cf/google/gemma-4-26b-a4b-it",
+        ]);
         assert_eq!(
             metadata[&models[0]].context_window,
             Some(131072)
         );
+        let gemma = &metadata[&models[1]];
+        assert_eq!(gemma.supports_tools, Some(true));
+        assert_eq!(gemma.supports_vision, Some(true));
+        assert_eq!(gemma.supports_reasoning, Some(true));
+        assert_eq!(gemma.kind.as_deref(), Some("chat"));
     }
 
     #[test]

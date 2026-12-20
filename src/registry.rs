@@ -418,6 +418,34 @@ pub struct ModelCapabilities {
     pub supports_tools: Option<bool>,
     /// Structured/JSON-schema output, same tri-state honesty.
     pub supports_structured_output: Option<bool>,
+    /// Model kind (`chat|decision|extraction|moderation|embedding|...`)
+    /// when a source states it or the family is known. None = unknown;
+    /// never mint `chat` from text input alone.
+    pub kind: Option<String>,
+}
+
+/// Cloudflare System One models: decision/extraction, not chat. CF's
+/// catalogue labels them Text Generation, so task alone leaks them.
+pub fn cloudflare_system_one_kind(model: &str) -> Option<&'static str> {
+    match model {
+        "@cf/cloudflare/clef" | "@cf/cloudflare/clef-2" | "@cf/cloudflare/clef-flash"
+        | "@cf/cloudflare/clef-omni" => Some("decision"),
+        "@cf/cloudflare/clairic" | "@cf/cloudflare/clairic-flash" => Some("extraction"),
+        _ => None,
+    }
+}
+
+pub fn known_model_kind(provider: &str, model: &str) -> Option<String> {
+    if is_cloudflare_ai(provider) {
+        if let Some(k) = cloudflare_system_one_kind(model) {
+            return Some(k.to_string());
+        }
+    }
+    let m = model_name(model);
+    if m.contains("llama-guard") || m.contains("moderation") {
+        return Some("moderation".into());
+    }
+    None
 }
 
 /// Capability values returned by a provider's model discovery endpoint. All
@@ -468,6 +496,8 @@ pub struct ModelMetadata {
         alias = "structuredOutput"
     )]
     pub supports_structured_output: Option<bool>,
+    #[serde(default, alias = "type", alias = "category")]
+    pub kind: Option<String>,
 }
 
 impl ModelCapabilities {
@@ -506,6 +536,11 @@ impl ModelCapabilities {
         }
         if let Some(v) = metadata.supports_structured_output {
             self.supports_structured_output = Some(v);
+        }
+        if let Some(v) = &metadata.kind {
+            if !v.is_empty() {
+                self.kind = Some(v.clone());
+            }
         }
         if !self.supports_reasoning {
             self.reasoning_efforts.clear();
@@ -784,6 +819,7 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
         output: Vec::new(),
         supports_tools: None,
         supports_structured_output: None,
+        kind: known_model_kind(provider, model),
     };
     // Providers whose upstream listing carries no limits or modalities resolve
     // from the shared model catalog so newly published models stay accurate.
@@ -814,6 +850,9 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
         if entry.structured_output.is_some() {
             caps.supports_structured_output = entry.structured_output;
         }
+    }
+    if caps.max_output_tokens > caps.context_window && caps.context_window > 0 {
+        caps.max_output_tokens = caps.context_window;
     }
     if model == "search" && crate::search::SearchKind::for_provider(provider).is_some() {
         caps.output = vec!["search".to_string()];

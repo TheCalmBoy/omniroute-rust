@@ -1700,6 +1700,9 @@ pub fn is_free_model_with(
         // tombstoned). The withdrawal binds.
         return false;
     }
+    if crate::free_catalog::allocation_free_model(provider, model) {
+        return true;
+    }
     free_verdict(
         crate::model_catalog::lookup(provider, model).as_ref(),
         model,
@@ -1730,7 +1733,9 @@ fn free_verdict(entry: Option<&crate::model_catalog::CatalogEntry>, model: &str)
 /// With no speaking catalog pricing, a `-free` id is explicit zero.
 /// Anything else is unknown (`None`) and must score neutral.
 pub fn model_cost(provider: &str, model: &str) -> Option<crate::model_catalog::ModelCost> {
-    if matches!(provider, "ollama" | "lmstudio" | "vllm") {
+    if matches!(provider, "ollama" | "lmstudio" | "vllm")
+        || crate::free_catalog::allocation_free_model(provider, model)
+    {
         return Some(crate::model_catalog::ModelCost::FREE);
     }
     let catalog = crate::model_catalog::lookup(provider, model).and_then(|entry| entry.cost);

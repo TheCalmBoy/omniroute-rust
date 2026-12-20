@@ -68,6 +68,19 @@ pub fn capability_tags(
     models: &[String],
     api_type: Option<&str>,
 ) -> Vec<String> {
+    capability_tags_visible(state, provider, catalog_row, models, api_type, false)
+}
+
+/// `visible_only`: connected provider — model-derived tags come from
+/// the visible model list only, never hidden/catalogue models.
+pub fn capability_tags_visible(
+    state: &AppState,
+    provider: &str,
+    catalog_row: Option<&serde_json::Value>,
+    models: &[String],
+    api_type: Option<&str>,
+    visible_only: bool,
+) -> Vec<String> {
     let mut tags: BTreeSet<&'static str> = BTreeSet::new();
     tags.extend(curated_tags(provider));
 
@@ -136,6 +149,7 @@ pub fn capability_tags(
     // Its `image` modality is input-side (vision), matching how the
     // catalog records multimodal chat models.
     let slug = crate::registry::short_provider_slug(provider);
+    if !visible_only {
     if let Some(entry) = crate::free_catalog::baseline()
         .providers
         .iter()
@@ -155,6 +169,7 @@ pub fn capability_tags(
                 tags.insert("tools");
             }
         }
+    }
     }
 
     TAG_ORDER
