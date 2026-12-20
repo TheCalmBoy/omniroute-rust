@@ -100,20 +100,37 @@
 @media(max-width:560px){.pv2-limits{grid-template-columns:1fr}}
 .pv2-cap{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px;align-content:start}
 .pv2-cap h4{margin:0;font-size:var(--fs-3)} .pv2-cap .pv2-check{font-size:var(--fs-2)} .pv2-grow{flex:1;min-width:0}
-.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(300px,100%),1fr));gap:var(--sp-3);padding:var(--sp-3) var(--sp-4)}
-.pv2-acct{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:flex;flex-direction:column;gap:var(--sp-2);height:100%;background:var(--color-surface);min-width:0;overflow:hidden} .pv2-acct .pv2-acts{margin-top:auto;justify-content:flex-end;flex-wrap:wrap;min-width:0} .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-acct-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(320px,100%),1fr));gap:12px;padding:var(--sp-3) var(--sp-4)}
+.pv2-acct{border:1px solid var(--color-border);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:10px;height:100%;background:linear-gradient(180deg,rgba(255,255,255,.025),transparent 72px),var(--color-surface);min-width:0;overflow:hidden;transition:border-color .15s,box-shadow .15s}
+.pv2-acct:hover{border-color:rgba(229,172,130,.45);box-shadow:0 8px 24px rgba(0,0,0,.24)}
+@media(prefers-reduced-motion:reduce){.pv2-acct{transition:none}}
+.pv2-acct .pv2-row-name{font-size:15px;letter-spacing:-.01em}
+.pv2-acct .pv2-chips{flex-wrap:nowrap;overflow:hidden;min-height:22px}
+.pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
+.pv2-acct .pv2-proxybadge{flex:0 1 auto;min-width:0}
+.pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:10px;justify-content:flex-start;flex-wrap:nowrap;gap:4px;min-width:0}
+.pv2-acct .pv2-acts .ui-btn{padding:0 7px;flex:0 0 auto} .pv2-acct .pv2-acts .ui-iconbtn{flex:0 0 auto}
+.pv2-acct .pv2-actspace{flex:1 1 8px}
+@media(max-width:560px){.pv2-acct .pv2-acts .ui-small{display:none}}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
 .pv2-acct.off,.pv2-row.off,.pv2-tile.off{opacity:.55;filter:grayscale(.7)}
 .pv2-acct.off:hover,.pv2-acct.off:focus-within,.pv2-row.off:hover,.pv2-row.off:focus-within,.pv2-tile.off:hover,.pv2-tile.off:focus-within{opacity:.85;filter:grayscale(.3)}
-.pv2-keyquota{display:grid;gap:5px;border-top:1px solid var(--table-cell-border);padding-top:7px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
-.pv2-keyquota .qh{display:flex;justify-content:space-between;gap:8px;color:var(--color-text-muted)} .pv2-keyquota .qh b{color:var(--color-text-main);font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pv2-keyquota .track{height:4px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}.pv2-keyquota .fill{height:100%;background:var(--ui-ok,#3fb68b);border-radius:99px}.pv2-keyquota .fill.warn{background:var(--ui-warn,#d9a441)}.pv2-keyquota .fill.err{background:var(--ui-err)}
+.pv2-keyquota{display:grid;gap:6px;align-content:start;border-top:1px solid var(--table-cell-border);padding-top:9px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
+.pv2-acct .pv2-keyquota{min-height:46px}
+.pv2-keyquota .qwin{display:grid;gap:5px;min-width:0}
+.pv2-keyquota .qh{display:flex;justify-content:space-between;align-items:baseline;gap:10px;color:var(--color-text-muted)}
+.pv2-keyquota .qh b{color:var(--color-text-main);font-weight:650;white-space:normal;overflow-wrap:anywhere}
+.pv2-keyquota .qh span{white-space:nowrap}
+.pv2-keyquota .track{display:block;height:6px;flex:none;border-radius:99px;background:var(--color-bg-alt);overflow:hidden}
+.pv2-keyquota .fill{display:block;height:100%;background:linear-gradient(90deg,#c98a5e,var(--color-primary));border-radius:99px}
+.pv2-keyquota .fill.warn{background:var(--ui-warn,#d9a441)}.pv2-keyquota .fill.err{background:var(--ui-err)}
+.pv2-noquota .qh b{color:var(--color-text-muted);font-weight:600}
 .pv2-totalquota{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:var(--sp-2);background:var(--color-surface)}
 .pv2-totalquota h3{margin:0;font-size:var(--fs-3)} .pv2-totalgrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));gap:var(--sp-2)}
 .pv2-totalitem{display:grid;gap:4px;border:1px solid var(--table-cell-border);border-radius:var(--r-1);padding:8px 10px;font-size:var(--fs-2);font-variant-numeric:tabular-nums}
 .pv2-totalitem .big{font-size:16px;font-weight:700}.pv2-totalitem .sub{color:var(--color-text-muted)}
 .pv2-acct-top{display:flex;gap:var(--sp-2);align-items:flex-start}
-.pv2-testbar{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:var(--r-2);padding:8px 12px;margin:var(--sp-3) 0;font-size:var(--fs-2);background:var(--color-surface)} .pv2-testbar .track{flex:1 1 160px;height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden} .pv2-testbar .fill{display:block;height:100%;background:var(--color-primary);border-radius:99px;transition:width .2s} .pv2-tres{display:grid;gap:2px} .pv2-trow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);min-width:0} .pv2-trow:last-child{border-bottom:0} .pv2-trow .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-trow .prov{color:var(--color-text-muted);font-family:ui-monospace,monospace;font-size:11px} .pv2-trow .err{grid-column:1/-1;color:var(--ui-err);overflow-wrap:anywhere} .pv2-tsum{display:flex;gap:6px;flex-wrap:wrap;align-items:center} .pv2-uq{display:grid;gap:4px} .pv2-uq-row{display:grid;gap:4px;padding:6px 0;border-bottom:1px solid var(--table-cell-border)} .pv2-uq-row:last-child{border-bottom:0} .pv2-uq-fail{font-size:var(--fs-2);color:var(--ui-err);overflow-wrap:anywhere} .pv2-uq-fail .who{color:var(--color-text-muted)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+.pv2-testbar{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;border:1px solid var(--color-border);border-radius:var(--r-2);padding:8px 12px;margin:var(--sp-3) 0;font-size:var(--fs-2);background:var(--color-surface)} .pv2-testbar .track{flex:1 1 160px;height:5px;border-radius:99px;background:var(--color-bg-alt);overflow:hidden} .pv2-testbar .fill{display:block;height:100%;background:var(--color-primary);border-radius:99px;transition:width .2s} .pv2-tres{display:grid;gap:2px} .pv2-trow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:7px 0;border-bottom:1px solid var(--table-cell-border);font-size:var(--fs-2);min-width:0} .pv2-trow:last-child{border-bottom:0} .pv2-trow .who{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap} .pv2-trow .prov{color:var(--color-text-muted);font-family:ui-monospace,monospace;font-size:11px} .pv2-trow .err{grid-column:1/-1;color:var(--ui-err);overflow-wrap:anywhere} .pv2-tsum{display:flex;gap:6px;flex-wrap:wrap;align-items:center} .pv2-uq{display:grid;gap:4px} .pv2-uq-row{display:grid;gap:4px;padding:6px 0;border-bottom:1px solid var(--table-cell-border)} .pv2-uq-row:last-child{border-bottom:0} .pv2-uq-fail{font-size:var(--fs-2);color:var(--color-text-muted);border-left:3px solid var(--ui-warn,#d9a441);padding:2px 0 2px 10px;overflow-wrap:anywhere;line-height:1.45} .pv2-uq-fail b{color:var(--color-text-main);font-weight:650} .pv2-uq-fail .who{color:var(--color-text-muted)} .pv2-uq table{width:100%;border-collapse:collapse;font-size:var(--fs-2)} .pv2-uq th,.pv2-uq td{padding:6px 8px;border-bottom:1px solid var(--table-cell-border);text-align:left;vertical-align:top} .pv2-uq td.num,.pv2-uq th.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .pv2-uq .mono{font-family:ui-monospace,monospace;overflow-wrap:anywhere}
 .pv2-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-3) var(--sp-4);border-top:1px solid var(--table-cell-border)}
 .pv2-desc{margin:0;font-size:var(--fs-2);line-height:1.45;color:var(--color-text-muted);display:-webkit-box;-webkit-line-clamp:3;line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;min-height:calc(1.45em * 3)}
 .pv2-desc-empty{font-style:italic}
@@ -1473,10 +1490,14 @@
             // not a failed refresh.
             const staleOnly = /^no trusted reading/.test(err);
             const anyAnchor = rs.some((r) => num(r.anchorFetchedAtMs));
+            const shortErr = staleOnly ? 'last reading is too old to trust'
+              : String(err).replace(/https?:\/\/([^/\s)]+)[^\s)]*/g, '$1').slice(0, 110);
             return html`<div class="pv2-uq-fail" key=${err} role="status"
-              title=${names.join(', ')}>
-              ${rs.length} reading${rs.length === 1 ? '' : 's'}: ${staleOnly ? 'anchor too old to trust' : anyAnchor ? 'last refresh failed' : 'no reading yet'} — ${err}
-              <span class="who"> (${names.slice(0, 6).join(', ')}${names.length > 6 ? ' +' + (names.length - 6) + ' more' : ''}; no estimate shown, selection ignores ${rs.length === 1 ? 'it' : 'them'})</span>
+              title=${err + ' — ' + names.join(', ')}>
+              <b>${rs.length} account${rs.length === 1 ? '' : 's'}:</b>
+              ${staleOnly ? ' quota reading too old' : anyAnchor ? ' quota refresh failed' : ' no quota reading yet'}
+              — ${shortErr}
+              <span class="who"> (${names.slice(0, 6).join(', ')}${names.length > 6 ? ' +' + (names.length - 6) + ' more' : ''}; no estimate shown)</span>
             </div>`; })}
         </div>`;
       }
@@ -1497,7 +1518,7 @@
         const [reorderLimit, setReorderLimit] = useState(50);
         const [bulkMsg, setBulkMsg] = useState('');
         const [bulkRunning, setBulkRunning] = useState(false);
-        const [uqLimit, setUqLimit] = useState(10);
+        const [uqLimit, setUqLimit] = useState(3);
         const addAccount = () => {
           if (isOauthProv(p) || isCookieProv(p)) {
             od({ kind:'oauth-notice', provider:g.id, name:p.name || g.id,
@@ -1651,9 +1672,10 @@
           return [...byKey.values()].sort((a, b2) =>
             ((order[a.kind] ?? 7) - (order[b2.kind] ?? 7))
             || (a.pct ?? 101) - (b2.pct ?? 101)); };
-        const qLabel = (w) => [w.kind, w.name && w.name !== w.kind ? w.name : '',
-          w.unit, w.source === 'local' ? 'local cap' : w.source === 'upstream' ? 'upstream' : '']
-          .filter(Boolean).join(' · ');
+        const qLabel = (w) => { const kind = String(w.kind || 'quota');
+          const head = kind.charAt(0).toUpperCase() + kind.slice(1);
+          return [head, w.name && w.name !== w.kind ? w.name : '', w.unit,
+            w.source === 'local' ? '· local cap' : ''].filter(Boolean).join(' '); };
         const qValue = (w) => w.limit != null
           ? fmtCompactN(w.remaining || 0) + ' / ' + fmtCompactN(w.limit)
             + (w.unit ? ' ' + w.unit : '') + ' left'
@@ -1661,12 +1683,15 @@
         const qBar = (pct) => pct == null ? null : html`<span class="track" aria-hidden="true">
           <span class=${'fill' + (pct <= 10 ? ' err' : pct <= 30 ? ' warn' : '')}
             style=${'display:block;width:' + Math.max(0, Math.min(100, pct)) + '%'}></span></span>`;
-        const quotaSection = (c) => { const wins = quotaWindows(c);
+        const quotaSection = (c, reserve) => { const wins = quotaWindows(c);
           const a = d.acct[c.id];
-          if (!wins.length && !(a && a.balance != null)) return null;
-          const shown = wins.slice(0, 5);
+          if (!wins.length && !(a && a.balance != null)) return reserve
+            ? html`<div class="pv2-keyquota pv2-noquota" aria-label=${'Quota for ' + (c.name || c.id)}>
+                <div class="qwin"><div class="qh"><b>Quota</b><span>No reading yet</span></div>
+                <span class="track" aria-hidden="true"></span></div></div>` : null;
+          const shown = wins.slice(0, 2);
           return html`<div class="pv2-keyquota" aria-label=${'Quota for ' + (c.name || c.id)}>
-            ${shown.map((w) => html`<div key=${qLabel(w)}>
+            ${shown.map((w) => html`<div class="qwin" key=${qLabel(w)}>
               <div class="qh"><b title=${qLabel(w) + ' · ' + w.source}>${qLabel(w)}</b>
                 <span>${qValue(w)}${w.pct != null && w.limit != null
                   ? ' · ' + Math.round(w.pct) + '%' : ''}</span></div>
@@ -1674,7 +1699,7 @@
             ${a && a.balance != null && html`<div class="qh"><b>balance</b>
               <span>${a.currency || 'USD'} ${a.balance}</span></div>`}
             ${wins.length > shown.length && html`<span class="ui-muted"
-              title=${wins.slice(5).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
+              title=${wins.slice(2).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
               +${wins.length - shown.length} more window${wins.length - shown.length === 1 ? '' : 's'}</span>`}
           </div>`; };
         // Provider total: sum numeric windows across accounts, average
@@ -1882,7 +1907,7 @@
               ${pinBadge(c)}
               ${testBadge(c)}
               ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}</div>
-            ${quotaSection(c)}
+            ${quotaSection(c, true)}
             ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 120)}</div>`}
             <div class="pv2-acts">
               <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} onClick=${() => tc(c, true)}>Test message<//>
@@ -1893,6 +1918,7 @@
                   doAct('toggle', async () => {
                     await patchConn(c.id, { enabled }); reload(); }); }} /></label>
               <span class="ui-small ui-muted">${c.enabled ? 'Enabled' : 'Disabled'}</span>
+              <span class="pv2-actspace"></span>
               ${firstConn && c.id === firstConn.id && html`<${IconButton} icon="sync" title=${b === 'sync' ? 'Syncing models…' : 'Sync models'} disabled=${b === 'sync'} onClick=${syncProvider} />`}
               <${IconButton} icon="edit" title="Edit account" onClick=${() => od({ kind:'conn', conn:c })} />
               <${IconButton} icon="lan" title="Set a random proxy from the pool (any not known dead; the result says if it is untested)" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
@@ -2124,7 +2150,7 @@
               const failed = uqReadings.filter((r) => !uqTrusted(r));
               const notes = [...new Set(uqReadings.map((r) => r.note).filter(Boolean))];
               return html`<div class="pv2-stack">
-              <span class="ui-small ui-muted">${trusted.length} of ${uqReadings.length} upstream reading${uqReadings.length === 1 ? '' : 's'} trusted (accounts sharing one credential share one reading). Estimate = upstream anchor + usage through this gateway since; upstream analytics lag real usage. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
+              <span class="ui-small ui-muted">${trusted.length} of ${uqReadings.length} readings trusted · estimates can lag upstream usage · exhaustion never hard-blocks dispatch</span>
               ${trusted.slice(0, uqLimit).map((r) => html`<${UpstreamReadingS} r=${r} key=${r.connectionId} />`)}
               ${trusted.length > uqLimit ? html`<div><${Button} variant="ghost" sm
                 onClick=${() => setUqLimit(uqLimit + 25)}>Show more readings (${trusted.length - uqLimit} left)<//></div>` : null}
