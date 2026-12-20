@@ -34,11 +34,14 @@
   const SELECTION_MODES = ['smart', 'headroom', 'round-robin'];
   const SELECTION_LABELS = { smart: 'smart (recommended)', headroom: 'headroom — most quota left', 'round-robin': 'round-robin — rotate accounts' };
   const THINKING_MODES = ['passthrough', 'auto', 'custom', 'adaptive'];
+  // auto and adaptive do the same thing in the gateway today: both
+  // strip the client's thinking settings. Say so instead of
+  // promising a picked budget / difficulty scaling that never happens.
   const THINKING_LABELS = {
     passthrough: 'passthrough — client setting unchanged',
-    auto: 'auto — gateway picks a budget',
+    auto: 'auto — remove client thinking settings (same as adaptive)',
     custom: 'custom — fixed budget below',
-    adaptive: 'adaptive — scales with difficulty',
+    adaptive: 'adaptive — remove client thinking settings (same as auto)',
   };
 
   const SECTIONS = [
@@ -91,7 +94,7 @@
         { key: 'rate_concurrent_requests', label: 'Concurrent requests', type: 'int', unit: 'req', min: 1, max: 10000, help: 'The rest queue.' },
         { key: 'rate_max_wait_ms', label: 'Max queue wait', type: 'int', unit: 'ms', min: 0, max: 600000, help: '0 means refuse at once when full.' },
         { key: 'thinking_mode', label: 'Thinking mode', type: 'select', options: THINKING_MODES, optionLabels: THINKING_LABELS, help: 'Used when the client does not set one.' },
-        { key: 'thinking_budget', label: 'Thinking budget', type: 'int', unit: 'tok', min: 0, max: 1000000, placeholder: 'none', help: 'Custom mode only. Empty means none.' },
+        { key: 'thinking_budget', label: 'Thinking budget', type: 'int', unit: 'tok', min: 0, max: 1000000, placeholder: 'none', help: 'Custom mode only. Empty or 0 means custom changes nothing.' },
         { key: 'stream_readiness_timeout_ms', label: 'Stream readiness timeout', type: 'int', unit: 'ms', min: 0, max: 3600000, help: 'Time to first token. Must not exceed the max below.' },
         { key: 'stream_readiness_max_timeout_ms', label: 'Stream readiness max', type: 'int', unit: 'ms', min: 0, max: 3600000, help: 'Highest readiness timeout on retries. 0 means no ceiling.' },
         { key: 'disconnect_grace_ms', label: 'Disconnect grace', type: 'int', unit: 'ms', min: 0, max: 600000, help: 'Keep an upstream stream alive this long after the client disconnects.' },
@@ -272,6 +275,9 @@
       const root = document.getElementById('st-page');
       if (!root) return;
       bind(root);
+      // Coming back with unsaved edits keeps the draft instead of
+      // reloading over it. Revert is the explicit way to discard.
+      if (state.doc && diff().count) { paint(); return; }
       if (!state.doc && !state.loading) return;
       await load();
     },
@@ -402,6 +408,9 @@
     }
     state.saving = true;
     repaintBar();
+    // Freeze the fields while the save is in flight so typing
+    // cannot be wiped by the completion repaint.
+    document.querySelectorAll('#st-page [data-path]').forEach((el) => { el.disabled = true; });
     try {
       const localPatch = d.patch.ui;
       const gatewayPatch = { ...d.patch };
@@ -423,8 +432,11 @@
       state.draft = JSON.parse(JSON.stringify(state.doc));
       state.doc.ui = keepUi;
       state.draft.ui = JSON.parse(JSON.stringify(keepUi || {}));
-      toast(localPatch && !Object.keys(gatewayPatch).length
-        ? 'Preferences saved' : 'Settings saved');
+      const thinkingNoop = at(state.draft, 'runtime_limits.thinking_mode') === 'custom'
+        && !(Number(at(state.draft, 'runtime_limits.thinking_budget')) > 0);
+      toast((localPatch && !Object.keys(gatewayPatch).length
+        ? 'Preferences saved' : 'Settings saved')
+        + (thinkingNoop ? ' — custom thinking has no budget, so it changes nothing' : ''));
     } catch (e) {
       toast((e && e.message) || 'Save failed', false);
     } finally {
@@ -729,7 +741,6 @@
       const [onlyCool, setOnlyCool] = useState(false);
       const [sort, setSort] = useState({ key: 'cooldownMs', dir: 'desc' });
       const [busy, setBusy] = useState('');
-      const [ov, setOv] = useState({ provider: '', model: '', contextWindow: '', maxOutputTokens: '', vision: '', pdf: '', reasoning: '' });
       const load = useLoad(() => Promise.all([
         api('/v1/quotas'),
         api('/v1/resilience/cooldowns').catch(() => null),
@@ -748,30 +759,6 @@
           toast('Cooldowns cleared for ' + label + ' (' + fmtExact(obj(r).cleared) + ' entries)');
           load.reload();
         } catch (e) { toast((e && e.message) || 'Reset failed', false); }
-        setBusy('');
-      };
-      const saveOverride = async () => {
-        const body = { model: ov.model.trim() };
-        if (ov.provider.trim()) body.provider = ov.provider.trim();
-        if (ov.contextWindow) body.contextWindow = N(ov.contextWindow);
-        if (ov.maxOutputTokens) body.maxOutputTokens = N(ov.maxOutputTokens);
-        if (ov.vision) body.supportsVision = ov.vision === 'yes';
-        if (ov.pdf) body.supportsPdf = ov.pdf === 'yes';
-        if (ov.reasoning) body.supportsReasoning = ov.reasoning === 'yes';
-        setBusy('override');
-        try { await post('/v1/model-capability-overrides', body);
-          toast('Capability override saved for ' + body.model);
-          setOv({ provider: '', model: '', contextWindow: '', maxOutputTokens: '', vision: '', pdf: '', reasoning: '' });
-          load.reload();
-        } catch (e) { toast((e && e.message) || 'Override failed', false); }
-        setBusy('');
-      };
-      const dropOverride = async (o, btn) => {
-        if (!window.uiArmConfirm(btn, 'Confirm remove')) return;
-        setBusy('override');
-        try { await post('/v1/model-capability-overrides', { provider: o.provider, model: o.model }, 'DELETE');
-          toast('Override removed for ' + o.model); load.reload();
-        } catch (e) { toast((e && e.message) || 'Remove failed', false); }
         setBusy('');
       };
       const all = arr(d.quotas.quotas).map(obj);
@@ -851,9 +838,9 @@
             <//>
           </div>
           <${Card} title="Model capability overrides"
-            sub="Blank provider means every provider.">
+            sub="Read-only here — edit them in Providers, on the model's details. Blank provider means every provider.">
             <${DataTable} caption="Capability overrides" wrapLabel="Capability overrides, scrollable"
-              cols=${[{ key: 'model', label: 'Model' }, { key: 'caps', label: 'Override' }, { key: 'act', label: '' }]}
+              cols=${[{ key: 'model', label: 'Model' }, { key: 'caps', label: 'Override' }]}
               rows=${d.overrides} rowKey=${(r) => (r.provider || '*') + '/' + r.model}
               empty=${html`<${Empty} icon="tune" text="No overrides." />`}
               render=${(r, c) => c.key === 'model' ? ((r.provider && r.provider !== '*') ? r.provider + '/' : '') + r.model
@@ -867,31 +854,7 @@
                       vis != null ? 'vision ' + (vis ? 'yes' : 'no') : null,
                       pdf != null ? 'pdf ' + (pdf ? 'yes' : 'no') : null,
                       rsn != null ? 'reasoning ' + (rsn ? 'yes' : 'no') : null,
-                    ].filter(Boolean).join(' · ') || '—'; })()
-                : html`<${Button} variant="ghost" sm disabled=${!!busy}
-                    onClick=${(e) => dropOverride(r, e.currentTarget)}>Remove<//>`} />
-            <div class="sys-form" style="margin-top:var(--sp-3)">
-              <${Field} id="sys-ov-model" label="Model id">
-                <input class="ui-input" id="sys-ov-model" value=${ov.model} placeholder="e.g. claude-sonnet-4-5"
-                  onInput=${(e) => setOv({ ...ov, model: e.currentTarget.value })} /><//>
-              <${Field} id="sys-ov-provider" label="Provider (blank = every provider)">
-                <input class="ui-input" id="sys-ov-provider" value=${ov.provider} placeholder="e.g. anthropic"
-                  onInput=${(e) => setOv({ ...ov, provider: e.currentTarget.value })} /><//>
-              <${Field} id="sys-ov-ctx" label="Context window (tokens)">
-                <input class="ui-input" id="sys-ov-ctx" type="number" min="1" value=${ov.contextWindow}
-                  onInput=${(e) => setOv({ ...ov, contextWindow: e.currentTarget.value })} /><//>
-              <${Field} id="sys-ov-out" label="Max output (tokens)">
-                <input class="ui-input" id="sys-ov-out" type="number" min="1" value=${ov.maxOutputTokens}
-                  onInput=${(e) => setOv({ ...ov, maxOutputTokens: e.currentTarget.value })} /><//>
-              ${[['vision', 'Vision (image input)'], ['pdf', 'PDF input'], ['reasoning', 'Reasoning / thinking']].map(([k, label]) => html`
-                <${Field} key=${k} id=${'sys-ov-' + k} label=${label}>
-                  <select class="ui-select" id=${'sys-ov-' + k} value=${ov[k]}
-                    onChange=${(e) => setOv({ ...ov, [k]: e.currentTarget.value })}>
-                    <option value="">Automatic</option><option value="yes">Yes</option><option value="no">No</option>
-                  </select><//>`)}
-              <div><${Button} variant="primary" disabled=${busy === 'override' || !ov.model.trim() || !(ov.contextWindow || ov.maxOutputTokens || ov.vision || ov.pdf || ov.reasoning)}
-                onClick=${saveOverride}>Save override<//></div>
-            </div>
+                    ].filter(Boolean).join(' · ') || '—'; })() : ''} />
           <//>`}
       <//>`;
     }
@@ -962,12 +925,11 @@
       } : null);
       const setCfg = (patch) => { if (cfg) setDraft({ ...cfg, ...patch }); };
       const redactDirty = !!draft;
-      // Unlocking only gates Save when this draft newly switches storage
-      // to encrypted. If encrypted was already saved and a restart locked
-      // the vault, other edits still save; the unlock field stands alone.
-      const savedStorage = (d.redaction && d.redaction.storage) || 'ram';
-      const unlockForSave = vaultNeedsPass && !!cfg && cfg.storage === 'encrypted'
-        && savedStorage !== 'encrypted';
+      // Saving with encrypted storage while the vault needs a
+      // passphrase must create/unlock it first — including when
+      // encrypted was already saved but no vault file exists yet.
+      // Otherwise Save reported success and created nothing.
+      const unlockForSave = vaultNeedsPass && !!cfg && cfg.storage === 'encrypted';
       const vaultPassReady = vaultCreating
         ? vaultPassLen >= 8 && vaultConfirmOk : vaultPassLen > 0;
       function readVaultPass() {
@@ -978,6 +940,14 @@
         if (cf) cf.value = '';
         setVaultPassLen(0); setVaultConfirmOk(false); setVaultConfirmLen(0);
         return pass;
+      }
+      function clearVaultPass() {
+        const el = document.getElementById('sys-vault-pass');
+        const cf = document.getElementById('sys-vault-confirm');
+        if (el) el.value = '';
+        if (cf) cf.value = '';
+        setVaultPassLen(0); setVaultConfirmOk(false); setVaultConfirmLen(0);
+        setVaultMsg(null); setVaultLockArm(false);
       }
       function trackVaultPass() {
         const el = document.getElementById('sys-vault-pass');
@@ -998,6 +968,9 @@
           body: JSON.stringify(body || {}) });
         let j = null;
         try { j = await r.json(); } catch (e) { /* empty/plain body */ }
+        // Direct fetch bypasses api()'s cache invalidation: without
+        // this, load.reload() served the pre-lock/unlock state.
+        if (window.__apiCache) window.__apiCache.clear();
         if (r.ok) return j;
         const err = new Error('vault ' + r.status); err.status = r.status;
         throw err;
@@ -1029,7 +1002,7 @@
         try {
           await vaultPost('/v1/security/secret-redaction/vault/unlock',
             { passphrase: pass });
-          setVaultMsg({ ok: true, text: 'Vault unlocked.' });
+          setVaultMsg({ ok: true, text: vaultExists ? 'Vault unlocked.' : 'Vault created and unlocked.' });
           load.reload();
         } catch (e) {
           setVaultMsg({ ok: false, text: await vaultErrorText(e, 'unlock') });
@@ -1074,6 +1047,7 @@
           await api('/v1/security/secret-redaction', { method: 'PUT',
             headers: { 'content-type': 'application/json' }, body: JSON.stringify(cfg) });
           setDraft(null);
+          clearVaultPass();
           setRedactMsg({ ok: true, text: unlocked
             ? (vaultCreating ? 'Vault created and unlocked; secret redaction saved.'
               : 'Vault unlocked; secret redaction saved.')
@@ -1124,6 +1098,7 @@
           }
           setCorsDraft(null);
           setCorsMsg({ ok: true, text: 'Allowed origins saved.' });
+          if (window.__apiCache) window.__apiCache.clear();
           load.reload();
         } catch (e) {
           setCorsMsg({ ok: false, text: (e && e.message) || 'Save failed.' });
@@ -1223,6 +1198,14 @@
                   help="Off by default."
                   checked=${!!(cfg && cfg.enabled)} disabled=${!redactReady || redactBusy}
                   onChange=${(v) => setCfg({ enabled: v })} />
+                ${cfg ? html`<p class="sys-note" role="status">${cfg.enabled
+                  ? (cfg.mode === 'off'
+                      ? 'Masking is on but the mode is Off \u2014 secrets are still sent plain. Pick a mode in Advanced.'
+                      : cfg.mode === 'block' ? 'Requests containing a secret are blocked.'
+                      : cfg.mode === 'placeholder' ? 'Secrets are labelled and never restored.'
+                      : 'Secrets are labelled, then restored in your answer'
+                        + (cfg.restore_tool_args ? ' and into tool calls.' : ', but not into tool calls.'))
+                  : 'Masking is off \u2014 secrets are sent as written.'}</p>` : null}
                 <div class="sys-checks" aria-label="Secret types to mask">
                 ${[['provider_keys', 'Provider API keys (OpenAI, Anthropic, GitHub, AWS…)'],
                    ['generic', 'Unknown keys and tokens'],
@@ -1236,7 +1219,7 @@
               <section class="sys-redact-card"><h3>Storage & label</h3><div class="sys-form">
                 <${Field} id="sys-redact-storage" label="Storage"
                   help="Lossy labels can never be restored.">
-                  <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.storage) || 'ram'} onChange=${(e) => { setCfg({ storage: e.currentTarget.value }); setVaultPassLen(0); setVaultConfirmOk(false); setVaultConfirmLen(0); setVaultMsg(null); }}>
+                  <select class="ui-select" id="sys-redact-storage" disabled=${!redactReady || redactBusy} value=${(cfg && cfg.storage) || 'ram'} onChange=${(e) => { setCfg({ storage: e.currentTarget.value }); clearVaultPass(); }}>
                     <option value="ram">Memory only — lost on restart</option>
                     <option value="encrypted" disabled=${!vaultUsable && !vaultNeedsPass && (!cfg || cfg.storage !== 'encrypted') || null}>${vaultUsable
                       ? 'Encrypted vault — restorable after restart'
@@ -1278,10 +1261,13 @@
                       autocomplete="new-password" disabled=${redactBusy || vaultBusy}
                       onInput=${trackVaultPass}
                       onKeyDown=${(e) => { if (e.key === 'Enter') { e.preventDefault(); saveRedaction(); } }} /><//>` : null}
-                  ${vaultExists ? html`<div>
+                  <div>
                     <button type="button" class="ui-btn" disabled=${redactBusy || vaultBusy || !vaultPassReady || null}
-                      onClick=${unlockVault}>${vaultBusy ? 'Unlocking…' : 'Unlock vault'}</button>
-                  </div>` : html`<p class="sys-note">Saving creates and unlocks the vault.</p>`}
+                      onClick=${unlockVault}>${vaultBusy
+                        ? (vaultExists ? 'Unlocking…' : 'Creating…')
+                        : (vaultExists ? 'Unlock vault' : 'Create vault')}</button>
+                  </div>
+                  ${vaultExists ? null : html`<p class="sys-note">Create the vault now, or Save secret redaction to create it and save together.</p>`}
                 ` : null}
                 ${vaultUsable && vault.key_source === 'settings' ? html`<div>
                   <button type="button" class="ui-btn ghost" disabled=${redactBusy || vaultBusy || null}
@@ -1300,7 +1286,10 @@
               </div></section>
             </div>
             <details class="sys-advanced">
-              <summary>Advanced</summary>
+              <summary>Advanced${cfg ? ' \u2014 mode: ' + ({ off: 'off (send plain)', vault: 'label + restore', placeholder: 'label, never restore', block: 'block request' }[cfg.mode] || cfg.mode)
+                + ' \u00b7 tool-call restore ' + (cfg.restore_tool_args ? 'on' : 'off')
+                + ' \u00b7 ' + Object.keys(cfg.overrides || {}).length + ' per-key override'
+                + (Object.keys(cfg.overrides || {}).length === 1 ? '' : 's') : ''}</summary>
               <div class="sys-advanced-body">
                 <div class="sys-form">
                 <${Field} id="sys-redact-mode" label="When a secret is found">
@@ -1326,7 +1315,7 @@
               ${cfg && Object.keys(cfg.overrides).length ? html`<div class="sys-form">
                 ${Object.entries(cfg.overrides).map(([id, ov]) => html`
                   <div key=${id} style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-                    <code>${(d.keys.find((k) => String(k.id) === id) || {}).name || id}</code>
+                    <code>${(d.keys.find((k) => String(k.id) === id) || {}).name || (id + ' (key not found \u2014 deleted?)')}</code>
                     <select class="ui-select" aria-label=${'Masking for ' + id} disabled=${redactBusy}
                       value=${ov && ov.enabled === false ? 'off' : ov && ov.enabled ? 'on' : 'inherit'}
                       onChange=${(e) => { const v = e.currentTarget.value;
@@ -1375,7 +1364,7 @@
               <button type="button" class="ui-btn primary" disabled=${!redactReady || redactBusy || !redactDirty}
                 onClick=${saveRedaction}>${redactBusy ? 'Saving…' : 'Save secret redaction'}</button>
               ${redactDirty ? html`<button type="button" class="ui-btn ghost" disabled=${redactBusy}
-                onClick=${() => { setDraft(null); setRedactMsg(null); }}>Revert</button>` : null}
+                onClick=${() => { setDraft(null); setRedactMsg(null); clearVaultPass(); }}>Revert</button>` : null}
               ${redactMsg ? html`<span class="ui-small" role="status"
                 style=${redactMsg.ok ? 'color:var(--ui-ok)' : 'color:var(--ui-err)'}>${redactMsg.text}</span>` : null}
             </div>
@@ -2612,9 +2601,6 @@
             <${Kpi} icon="link" label="Enabled accounts"
               value=${fmtExact(tiers.reduce((a, t) => a + N(t.enabledConnections), 0))}
               sub=${'of ' + fmtExact(tiers.reduce((a, t) => a + N(t.totalConnections), 0)) + ' total accounts'} />
-            <${Kpi} icon="model_training" label="Free models"
-              value=${fmtExact(tiers.reduce((a, t) => a + arr(t.models).length, 0))}
-              sub="across the catalog" />
             <${Kpi} icon="category" label="Categories" value=${fmtExact(Object.keys(byCat).length)}
               sub=${Object.entries(byCat).map(([k, v]) => k + ' ' + v).join(' · ') || '—'} />
           </div>
@@ -2630,7 +2616,7 @@
                   <b>${t.name || t.provider}</b><${Spacer} />
                   <${Badge} tone="ok">Free<//>
                 </div>
-                <p class="lb3-note">${t.freeNote || 'Free tier available — see the provider site for current quotas.'}</p>
+                ${t.freeNote ? html`<p class="lb3-note">${t.freeNote}</p>` : null}
                 <div class="lb3-chips">
                   <${Badge} tone="accent">${t.category || 'apikey'}<//>
                   ${arr(t.capabilityTags).map((k) => html`<${Badge} key=${k}>${k}<//>`)}
@@ -2688,7 +2674,7 @@
                   ${reasons.map((r) => html`<div class="lb3-detail" key=${r}>${r}</div>`)}</div>`;
                 if (col.key === 'data') return html`<div class="lb3-detail">
                   trains on data: ${c.trains_on_data == null ? 'unknown' : c.trains_on_data ? 'yes' : 'no'}<br />
-                  card required: ${c.card_required ? 'yes' : 'no'}</div>`;
+                  card required: ${c.card_required == null ? 'unknown' : c.card_required ? 'yes' : 'no'}</div>`;
                 if (col.key === 'quota') return html`<span class="lb3-detail">${quotaText(c.quota)}</span>`;
                 if (col.key === 'models') return models.length
                   ? html`<details><summary aria-label=${models.length + ' models for ' + (c.name || c.id)}>${models.length} models</summary>
@@ -2830,7 +2816,7 @@
                 if (c.key === 'windowHits') {
                   const pct = N(r.sharedRpm) ? (N(r.windowHits) / N(r.sharedRpm)) * 100 : 0;
                   return html`<div class="lb3-share"><${ShareBar} inline label=${(r.provider || '') + ' window use'}
-                    pct=${pct} tone=${pct >= 90 ? 'err' : pct >= 70 ? 'warn' : null} />
+                    pct=${pct} tone=${pct >= 90 ? 'err' : pct >= 75 ? 'warn' : null} />
                     <span class="lb3-detail">${fmtExact(r.windowHits)} / ${fmtExact(r.sharedRpm)} (${pct.toFixed(0)}%)</span></div>`;
                 }
                 if (c.key === 'concurrent') return fmtExact(r.inFlight) + ' / ' + fmtExact(r.concurrent);
