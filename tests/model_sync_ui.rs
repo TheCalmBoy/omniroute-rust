@@ -36,4 +36,10 @@ fn error_toasts_unwrap_raw_upstream_json() {
     assert!(APP_JS.contains("const clean = plainErrorText(detail);"));
     assert!(BOOT_JS.contains("plainErrorText(raw)"));
     assert!(!PROVIDERS_JS.contains(": ((r && r.detail) || 'Sync failed')"));
+    // A prefixed no-message envelope ("Sync failed: {\"success\":false}")
+    // must not fall through to plain text and render verbatim; the
+    // composed prefix + generic line is scrubbed and capped as a whole.
+    assert!(APP_JS.contains("the provider returned an error with no explanation."));
+    assert!(APP_JS.contains("return finish(prefix"));
+    assert!(!APP_JS.contains("if (start === 0)"));
 }

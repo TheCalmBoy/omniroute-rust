@@ -48,12 +48,17 @@ const scrubDetail = (v) => String(v ?? '')
 // verbatim tells the operator nothing: pull the human message out,
 // keep any plain prefix ("Sync failed: {...}"), scrub, and cap length.
 const plainErrorText = (v, depth = 0) => {
+  // Every composed string (prefix included) is scrubbed and capped.
+  const finish = (t) => {
+    const clean = scrubDetail(t).replace(/\s+/g, ' ').trim();
+    return clean.length > 240 ? clean.slice(0, 237).trimEnd() + '…' : clean;
+  };
   if (v && typeof v === 'object') {
     const o = obj(v);
     const first = arr(o.errors)[0];
     if (first && typeof first === 'object' && first.message && depth < 5) {
       const m = plainErrorText(first.message, depth + 1);
-      return m && first.code ? `${m} (code ${first.code})` : m;
+      return m && first.code ? finish(`${m} (code ${first.code})`) : m;
     }
     const inner = (typeof first === 'string' ? first : '')
       || obj(o.error).message || (typeof o.error === 'string' ? o.error : '')
@@ -63,20 +68,20 @@ const plainErrorText = (v, depth = 0) => {
   const s = String(v ?? '').trim();
   if (!s) return '';
   const start = s.search(/[{[]/);
-  if (start >= 0 && depth < 5) {
+  if (start >= 0) {
     try {
       const end = s.lastIndexOf(s[start] === '{' ? '}' : ']');
       const inner = plainErrorText(JSON.parse(s.slice(start, end + 1)), depth + 1);
-      if (inner) {
-        const prefix = s.slice(0, start).replace(/[:\-\s]+$/, '').trim();
-        return prefix ? prefix + ': ' + inner : inner;
-      }
-      // Parsed as JSON but holds no human message: never show the envelope.
-      if (start === 0) return 'The provider returned an error with no explanation.';
+      const prefix = s.slice(0, start).replace(/[:\-\s]+$/, '').trim();
+      if (inner) return finish(prefix ? prefix + ': ' + inner : inner);
+      // Parsed as JSON but holds no human message: never show the
+      // envelope, prefixed or not.
+      return finish(prefix
+        ? prefix + ': the provider returned an error with no explanation.'
+        : 'The provider returned an error with no explanation.');
     } catch { /* not JSON; plain text below */ }
   }
-  const clean = scrubDetail(s).replace(/\s+/g, ' ').trim();
-  return clean.length > 240 ? clean.slice(0, 237).trimEnd() + '…' : clean;
+  return finish(s);
 };
 window.plainErrorText = plainErrorText;
 // ApiError renders {error:{message,type,code}}; some handlers return
