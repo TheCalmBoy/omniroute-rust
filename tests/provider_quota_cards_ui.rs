@@ -111,3 +111,11 @@ fn armed_confirm_never_overlaps_row_actions() {
     assert!(KEYS_JS.contains(".keys-actions .ui-armed"));
     assert!(KEYS_JS.contains("flex-wrap: wrap"));
 }
+
+#[test]
+fn no_local_executors_tab_ollama_is_a_normal_provider() {
+    assert!(!APP_JS.contains("Local & executors"));
+    assert!(!SHELL_JS.contains("Local & executors"));
+    // Old deep link lands on Providers, not a dead tab.
+    assert!(APP_JS.contains("'/dashboard/providers/services': ['providers', 'main']"));
+}

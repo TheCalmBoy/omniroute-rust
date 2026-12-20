@@ -649,7 +649,6 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       ['batch-files', 'batchfiles', 'Batch · Upload files', 'Files API', 'folder'],
       ['settings-appearance', 'appearance', 'Settings · Appearance', 'Theme & language', 'palette'],
       ['settings-sidebar', 'sidebarsettings', 'Settings · Sidebar', 'Visible sections', 'view_sidebar'],
-      ['providers-local', 'embeddedservices', 'Providers · Local & executors', 'Local models', 'deployed_code'],
     ];
     for (const [tid, page, label, sub, icon] of TABS) {
       if (seen.has(tid)) continue;

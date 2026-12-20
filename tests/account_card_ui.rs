@@ -74,6 +74,12 @@ fn upstream_quota_is_compact_and_never_fakes_zero_left() {
     // Pedro 2026-12-20: per-account wall repeating the same explanation,
     // red banner, and "0 of 10,000 · 0% left" for failed refreshes.
     assert!(PROVIDERS_JS.contains("const uqTrusted = (r) => !!num(r.anchorFetchedAtMs)"));
+    // Detail is a hoisted function declared after the component's
+    // return; a const defined down there is in its temporal dead zone
+    // when Detail renders and crashes the upstream quota wall.
+    let uq_def = PROVIDERS_JS.find("const uqTrusted").unwrap();
+    let detail_publish = PROVIDERS_JS.find("pvLatest.Detail = Detail").unwrap();
+    assert!(uq_def < detail_publish, "uqTrusted must be defined before the return");
     assert!(PROVIDERS_JS.contains("const failed = uqReadings.filter((r) => !uqTrusted(r));"));
     assert!(PROVIDERS_JS.contains("function UpstreamFailures({ rows })"));
     assert!(PROVIDERS_JS.contains("no reading yet"));

@@ -818,28 +818,6 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
     caps
 }
 
-/// Whether the local inference lanes (`ollama`, `lmstudio`) are registered.
-///
-/// Default **off**: a stock deployment must not advertise endpoints that only
-/// exist when a local runtime happens to be listening on `127.0.0.1`. Set
-/// `OMNIROUTE_ENABLE_LOCAL_AI` to `1`/`true`/`yes`/`on` to include them.
-///
-/// Read at [`static_registry`] construction time, so tests and production
-/// agree: the flag is checked once per registry build, not per request.
-pub fn local_ai_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("OMNIROUTE_ENABLE_LOCAL_AI")
-            .map(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "yes" | "on"
-                )
-            })
-            .unwrap_or(false)
-    })
-}
-
 /// Build the static registry table (146 plain-HTTP API-key providers extracted
 /// from the original ~240-entry registry; the rest need oauth/cookie/web
 /// Build the static registry table: HTTP API-key providers plus Codex and
@@ -2672,13 +2650,10 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     e.aliases = vec!["serper-search".into()];
     v.push(e);
 
-    // Local inference lanes ship **default-off**. The original lets a local
-    // runtime be picked up implicitly; here every local provider is hidden
-    // from the registry unless the operator opts in with
-    // `OMNIROUTE_ENABLE_LOCAL_AI=1` (or a truthy `true`/`yes`/`on`). This keeps
-    // a stock deployment from advertising endpoints that only exist when
-    // Ollama/LM Studio is running on the host.
-    if local_ai_enabled() {
+    // Local inference lanes are normal providers, listed like any
+    // other; they only serve traffic once the operator adds a
+    // connection, same as a cloud provider without a key.
+    {
         let mut e = entry(
             "ollama",
             Format::OpenAI,
@@ -3339,18 +3314,10 @@ mod tests {
         let kimi = reg.get("kimi").unwrap();
         assert!(kimi.force_stream);
 
-        let ollama = reg.get("ollama");
-        if crate::registry::local_ai_enabled() {
-            let ollama = ollama.expect("local AI opted in: ollama must be registered");
-            assert!(ollama.is_local);
-            assert_eq!(ollama.auth_header, AuthHeader::None);
-        } else {
-            assert!(
-                ollama.is_none(),
-                "local AI is default-off: ollama must not be registered"
-            );
-            assert!(reg.get("lmstudio").is_none());
-        }
+        let ollama = reg.get("ollama").expect("ollama is a normal provider");
+        assert!(ollama.is_local);
+        assert_eq!(ollama.auth_header, AuthHeader::None);
+        assert!(reg.get("lmstudio").is_some());
 
         assert!(is_local_hostname("http://127.0.0.1:8080/v1"));
         assert!(is_local_hostname("http://192.168.1.5:8080"));
@@ -3493,14 +3460,10 @@ mod tests {
     }
 
     #[test]
-    fn local_lanes_are_gated_by_the_opt_in_flag() {
-        // The whole point of the flag: whatever `local_ai_enabled()` says, the
-        // registry must agree with it. `OnceLock` pins the value for this
-        // process, so assert the contract rather than mutating the env var.
+    fn local_lanes_are_normal_providers() {
         let reg = Registry::new(static_registry());
-        let enabled = crate::registry::local_ai_enabled();
-        assert_eq!(reg.get("ollama").is_some(), enabled);
-        assert_eq!(reg.get("lmstudio").is_some(), enabled);
+        assert!(reg.get("ollama").is_some());
+        assert!(reg.get("lmstudio").is_some());
         // A gated-out local lane must not linger as an alias either: otherwise
         // `ollama` would resolve to nothing while `local` still pointed at it.
         assert_eq!(
@@ -3515,14 +3478,9 @@ mod tests {
         let reg = Registry::new(static_registry());
         // 26 hand-written + 122 bulk-extracted plain-HTTP entries, plus the two
         // subscription OAuth executors (`codex`, `antigravity`) and the four
-        // search providers (`tavily`, `exa`, `brave`, `serper`). The two local
-        // lanes (`ollama`, `lmstudio`) are default-off, so they only contribute
-        // to the total when the operator opted in.
-        let expected = if crate::registry::local_ai_enabled() {
-            154
-        } else {
-            152
-        };
+        // search providers (`tavily`, `exa`, `brave`, `serper`) and the
+        // two local lanes (`ollama`, `lmstudio`).
+        let expected = 154;
         assert_eq!(reg.ids().len(), expected);
         assert_eq!(reg.get("codex").unwrap().format, Format::OpenAIResponses);
         for search in ["tavily", "exa", "brave", "serper"] {

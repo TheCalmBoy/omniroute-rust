@@ -323,7 +323,7 @@ const NAV = [
   { title: 'Gateway', k: 'gatewaySection', items: [
     { id: 'endpoints', p: 'endpoints', k: 'endpoints', icon: 'api', label: 'Endpoints', sub: 'Served AI surface · connect a client' },
     { id: 'api-manager', p: 'apikeys', k: 'apiManager', icon: 'vpn_key', label: 'API Manager', sub: 'Client API keys' },
-    { id: 'providers', p: 'providers', k: 'providers', icon: 'dns', label: 'Providers', sub: 'Connections · catalog · local services' },
+    { id: 'providers', p: 'providers', k: 'providers', icon: 'dns', label: 'Providers', sub: 'Connections · catalog' },
     { id: 'proxies', p: 'proxies', k: 'proxies', icon: 'lan', label: 'Proxies', sub: 'Egress pool' },
     { id: 'combos', p: 'combos', k: 'combos', icon: 'layers', label: 'Combos', sub: 'Routing chains · live cascade' },
     { id: 'context-settings', p: 'compression', k: 'compressionMerged', icon: 'compress', label: 'Compression', sub: 'Modes, engines & savings' },
@@ -641,7 +641,7 @@ function pageFromPath() {
     '/dashboard/batch/files': ['batch', 'files'],
     '/dashboard/settings/appearance': ['settings', 'appearance'],
     '/dashboard/settings/sidebar': ['settings', 'sidebar'],
-    '/dashboard/providers/services': ['providers', 'local'] };
+    '/dashboard/providers/services': ['providers', 'main'] };
   if (HOST_BY_PATH[cleanPath]) { const [host, tab] = HOST_BY_PATH[cleanPath];
     window.__hostTab = { ...(window.__hostTab || {}), [host]: tab }; return host; }
   if (tabParam) {
@@ -696,13 +696,13 @@ function syncPath(id, itemId, { push = false, search = null } = {}) {
 // ── merged-page host tabs (IA consolidation) ─────────────────────────────
 // Thin pages merged into a host as tabs, reusing their existing renderers:
 // CLI Code→Endpoints, Translator→Playground, Batch files→Batch,
-// Appearance/Sidebar→Settings General, Embedded→Providers.
+// Appearance/Sidebar→Settings General. Local providers (Ollama…)
+// are normal Providers entries — no separate local tab.
 const HOST_TABS = {
   endpoints: [['main', 'Endpoints'], ['connect', 'Connect a client', 'clicode']],
   playground: [['main', 'Playground'], ['translator', 'Translator probe', 'translator']],
   batch: [['main', 'Jobs'], ['files', 'Upload files', 'batchfiles']],
   settings: [['main', 'General'], ['appearance', 'Appearance', 'appearance'], ['sidebar', 'Sidebar', 'sidebarsettings']],
-  providers: [['main', 'Providers'], ['local', 'Local & executors', 'embeddedservices']],
 };
 function wrapHostTabs(id) {
   const tabs = HOST_TABS[id];
@@ -777,7 +777,7 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
     batchfiles: ['batch', 'files', 'batch'],
     appearance: ['settings', 'appearance', 'settings-general'],
     sidebarsettings: ['settings', 'sidebar', 'settings-general'],
-    embeddedservices: ['providers', 'local', 'providers'] };
+    embeddedservices: ['providers', 'main', 'providers'] };
   if (MERGED[id]) { const [host, tab, item] = MERGED[id];
     window.__hostTab = { ...(window.__hostTab || {}), [host]: tab }; id = host; itemId = item; }
   if (!BOOT_READY) { CURRENT_PAGE = id; if (itemId) CURRENT_ITEM = itemId; return; }

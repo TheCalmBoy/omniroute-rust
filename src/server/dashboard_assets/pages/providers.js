@@ -696,6 +696,16 @@
           history.replaceState(null, '', u.pathname + u.search); } catch (e) {} }, 400);
         return () => clearTimeout(t); }, [q]);
 
+      // Compact upstream-quota rows. Trusted readings get one bar row;
+      // failed / untrusted ones never render a bar (an error-only
+      // reading carries 0 remaining by construction, which read as a
+      // fake "0% left") — they group into one line per error below.
+      // Defined before the return: Detail is a hoisted function below
+      // it, so a const down there is still in its dead zone when
+      // Detail renders (Eli's #285 rendered check caught exactly that).
+      const uqTrusted = (r) => !!num(r.anchorFetchedAtMs)
+        && (r.estimatedRemainingToday == null || !!r.estimatedFresh);
+
       pvLatest.Detail = Detail; pvLatest.List = List;
       pvLatest.ProviderDrawer = ProviderDrawer; pvLatest.ConnDrawer = ConnDrawer;
       pvLatest.ModelsDrawer = ModelsDrawer; pvLatest.ModelEditDrawer = ModelEditDrawer;
@@ -1302,12 +1312,6 @@
       }
 
 
-      // Compact upstream-quota rows. Trusted readings get one bar row;
-      // failed / untrusted ones never render a bar (an error-only
-      // reading carries 0 remaining by construction, which read as a
-      // fake "0% left") — they group into one line per error below.
-      const uqTrusted = (r) => !!num(r.anchorFetchedAtMs)
-        && (r.estimatedRemainingToday == null || !!r.estimatedFresh);
       function UpstreamReading({ r }) {
         const unit = r.unit || 'units';
         const alloc = num(r.allocationPerDay);
