@@ -295,8 +295,14 @@
       const [q, setQ] = useState(''); const [mode, setMode] = useState('all');
       const [filt, setFilt] = useState({ cat:'', media:'', model:'', free:false });
       const [pop, setPop] = useState(false); const [detail, setDetail] = useState(null);
-      const [drawer, setDrawer] = useState(null); const [busy, setBusy] = useState(''); const busyRef = useRef('');
-      const [testRun, setTestRun] = useState(null); // {byId, summary, running, mode}
+      const [drawer, setDrawerRaw] = useState(null); const [busy, setBusy] = useState(''); const busyRef = useRef('');
+      // Mirror of drawer/onboard for async completions (batch test): a
+      // run finishing minutes later must not clobber a drawer the
+      // operator opened meanwhile and typed a key into.
+      const drawerRef = useRef(null); const sideBusyRef = useRef('');
+      const setDrawer = (v) => { drawerRef.current = typeof v === 'function' ? v(drawerRef.current) : v;
+        setDrawerRaw(drawerRef.current); };
+      const [testRun, setTestRun] = useState(null); // {byId, summary, running, mode, finishedAt, results}
       const [addShow, setAddShow] = useState(48); const [addTag, setAddTag] = useState('');
       // Free-provider catalog (#159 backend): browsable with no search term,
       // facet chips carry counts, grid pages with limit/offset. State lives
@@ -306,7 +312,13 @@
         total:0, hasMore:false, offset:0, moreBusy:false });
       const [catF, setCatF] = useState({ q:'', cats:[], caps:[], tags:[], key:'', card:'',
         sort:'category', status:'active', hideConnected:true });
-      const [onboard, setOnboard] = useState(null);
+      const [onboard, setOnboardRaw] = useState(null);
+      const onboardRef = useRef(null);
+      const setOnboard = (v) => { onboardRef.current = typeof v === 'function' ? v(onboardRef.current) : v;
+        setOnboardRaw(onboardRef.current); };
+      // Tile aggregates (model union etc.) cached per data identity so a
+      // search keystroke does not re-union 300 accounts x 200 models.
+      const tileAggCache = useRef({ conns:null, models:null, catalog:null, map:new Map(), hay:new Map() });
       const idx = new Map(data.catalog.map((p) => [p.id, p]));
       const meta = (id) => idx.get(id) || data.compat.find((n) => n.id === id)
         || { id, name:id, icon:'dns', capabilityTags:[], models:[] };
@@ -577,17 +589,44 @@
           out.push({ id:pid, p, conns, st }); });
         return out.sort((a, b) => (b.st.err - a.st.err) || (b.conns.length - a.conns.length)
           || String(a.p.name).localeCompare(String(b.p.name))); })();
+      const aggCache = () => { const c = tileAggCache.current;
+        if (c.conns !== data.conns || c.models !== data.models || c.catalog !== data.catalog) {
+          c.conns = data.conns; c.models = data.models; c.catalog = data.catalog;
+          c.map = new Map(); c.hay = new Map(); }
+        return c; };
+      // Model union + hidden count for a tile, computed once per data
+      // load instead of per render/keystroke (300 x 200 at scale).
+      const tileModels = (g) => { const cache = aggCache();
+        if (cache.map.has(g.id)) return cache.map.get(g.id);
+        const modelSet = new Set(); const hiddenSet = new Set(); let hadAccountModels = false;
+        g.conns.forEach((c) => { const hid = new Set(arr(c.hiddenModels || c.hidden_models));
+          hid.forEach((m) => hiddenSet.add(m));
+          if (cModels(c).length || arr(c.syncedModels || c.synced_models).length) hadAccountModels = true;
+          cModels(c).concat(arr(c.syncedModels || c.synced_models))
+            .forEach((m) => { if (m && !hid.has(m)) modelSet.add(String(m)); }); });
+        if (!modelSet.size && !hadAccountModels) arr(g.p.models).forEach((m) => modelSet.add(String(m)));
+        if (!modelSet.size) arr(data.models).forEach((m) => {
+          if (m && m.provider === g.id) modelSet.add(String(m.name || m.id)); });
+        const out = { modelList:[...modelSet].sort(), hiddenN:hiddenSet.size };
+        cache.map.set(g.id, out); return out; };
       const matchP = (p, conns) => {
         if (!inCat(p, filt.cat) || (filt.free && !p.freeTier)) return false;
         if (filt.media && !mediaHit(p, filt.media)) return false;
-        const allModels = arr(p.models).slice();
-        (conns || []).forEach((c) => { cModels(c).forEach((m) => allModels.push(m));
-          arr(c.syncedModels || c.synced_models).forEach((m) => allModels.push(m)); });
-        if (filt.model && allModels.join(' ').toLowerCase().indexOf(filt.model.toLowerCase()) < 0) return false;
+        const cache = aggCache();
+        const hayKey = p.id + '\u0000' + (conns && conns.length ? 'c' : 'a');
+        let hay = cache.hay.get(hayKey);
+        if (hay == null) {
+          const allModels = arr(p.models).slice();
+          (conns || []).forEach((c) => { cModels(c).forEach((m) => allModels.push(m));
+            arr(c.syncedModels || c.synced_models).forEach((m) => allModels.push(m)); });
+          const parts = [p.name, p.id, p.alias].concat(allModels);
+          (conns || []).forEach((c) => parts.push(c.name, c.id, cBase(c), c.apiType || c.api_type));
+          hay = { all:parts.filter(Boolean).join('\n').toLowerCase(),
+            models:allModels.join(' ').toLowerCase() };
+          cache.hay.set(hayKey, hay); }
+        if (filt.model && hay.models.indexOf(filt.model.toLowerCase()) < 0) return false;
         const n = q.trim().toLowerCase(); if (!n) return true;
-        const hay = [p.name, p.id, p.alias].concat(allModels);
-        (conns || []).forEach((c) => hay.push(c.name, c.id, cBase(c), c.apiType || c.api_type));
-        return hay.some((x) => x && String(x).toLowerCase().indexOf(n) >= 0); };
+        return hay.all.indexOf(n) >= 0; };
       const vis = groups.filter((g) => matchP(g.p, g.conns) && (mode !== 'errors' || g.st.err > 0 || num(g.p.cooldownMs) > 0));
       const have = new Set(groups.map((g) => g.id));
       const catShown = new Set(cat.providers.map((p) => p.id));
@@ -613,7 +652,28 @@
         || data.compat.some((n) => n.id === detail) || data.live.has(detail);
       const dg = detail ? (dgFound
         || { id:detail, p:meta(detail), conns:[], st:{ ok:0, err:0, off:0 } }) : null;
-      async function act(label, fn) { if (busyRef.current) return;
+      const busyLabel = (l) => ({ testall:'account tests are running', save:'a save is in progress',
+        toggle:'an account change is in progress', sync:'a model sync is in progress' }[l]
+        || 'another action is in progress');
+      async function act(label, fn) {
+        if (busyRef.current) {
+          // A batch test run can take minutes at scale and only reads:
+          // it must not silently swallow every toggle/save meanwhile.
+          // Other actions run alongside it; a second test run, or any
+          // action during a real mutation, says so instead of no-oping.
+          if (busyRef.current === 'testall' && label !== 'testall') {
+            if (sideBusyRef.current) {
+              say('Busy — ' + busyLabel(sideBusyRef.current) + '; that action was not run. Try again in a moment.', false);
+              return;
+            }
+            sideBusyRef.current = label;
+            try { await fn(); } catch (e) { say((e && e.message) || 'Failed', false); }
+            sideBusyRef.current = '';
+            return;
+          }
+          say('Busy — ' + busyLabel(busyRef.current) + '; that action was not run. Try again in a moment.', false);
+          return;
+        }
         busyRef.current = label; setBusy(label);
         try { await fn(); } catch (e) { say((e && e.message) || 'Failed', false); }
         busyRef.current = ''; setBusy(''); }
@@ -637,10 +697,17 @@
         const results = targets.map((c) => ({ connectionId:c.id, connectionName:c.name || c.id,
           provider:c.provider, pending:true }));
         const summary = { total:targets.length, passed:0, failed:0, done:0 };
-        const paint = (running) => setTestRun({ running, mode:m || 'all',
-          summary:{ ...summary },
-          byId:Object.fromEntries(results.map((r) => [r.connectionId, { ...r }])) });
-        paint(true);
+        // Throttle repaints: at 300 accounts an unthrottled paint per
+        // account re-renders Detail (quota + model rows) 600 times.
+        let lastPaint = 0;
+        const paint = (running, force) => { const t = Date.now();
+          if (!force && running && t - lastPaint < 250) return;
+          lastPaint = t;
+          setTestRun({ running, mode:m || 'all', summary:{ ...summary },
+            finishedAt: running ? null : t, results: results.slice(),
+            cancelled: testCancel.current,
+            byId:Object.fromEntries(results.map((r) => [r.connectionId, { ...r }])) }); };
+        paint(true, true);
         for (let i = 0; i < targets.length; i++) {
           if (testCancel.current) break;
           const c = targets[i];
@@ -659,12 +726,27 @@
           summary.done++; if (results[i].valid) summary.passed++; else summary.failed++;
           paint(i + 1 < targets.length && !testCancel.current);
         }
-        paint(false);
-        setDrawer({ kind:'test', results:results.slice(), summary:{ ...summary },
-          mode:m || 'all', running:false, cancelled:testCancel.current });
-        say((testCancel.current ? 'Test run cancelled · ' : '')
+        paint(false, true);
+        const finishedAt = Date.now();
+        // Badges expire instead of reading as current truth forever.
+        setTimeout(() => setTestRun((r) => r && !r.running
+          && r.finishedAt && Date.now() - r.finishedAt >= 10 * 60e3 ? null : r), 10 * 60e3 + 500);
+        const openResults = () => setDrawer({ kind:'test', results:results.slice(),
+          summary:{ ...summary }, mode:m || 'all', running:false,
+          cancelled:testCancel.current, finishedAt });
+        const summaryText = (testCancel.current ? 'Test run cancelled · ' : '')
           + summary.passed + ' passed, ' + summary.failed + ' failed of '
-          + summary.done + ' tested', !summary.failed);
+          + summary.done + ' tested';
+        if (drawerRef.current || onboardRef.current) {
+          // Never clobber a drawer/modal opened during the run (typed
+          // keys live there). Results stay reachable from the toast
+          // and from the finished-run bar.
+          say(summaryText + ' — results are in the bar above the list',
+            !summary.failed, 'View results', openResults);
+        } else {
+          openResults();
+          say(summaryText, !summary.failed);
+        }
         load(); });
       // Detail is breadcrumb-only: hide the host Providers/Local tab bar
       // on the in-page transition too (deep links omit it in app.js).
@@ -746,11 +828,18 @@
             onClick=${() => batchTest('all', null)}>Test all<//>
           <${Button} variant="ghost" icon="upload_file"
             onClick=${() => setDrawer({ kind:'import' })}>Import<//>`} />`}
-        ${testRun && testRun.running && html`<div class="pv2-testbar" role="status" aria-live="polite">
-          <span>Testing accounts · <b>${testRun.summary.done}/${testRun.summary.total}</b>
+        ${testRun && html`<div class="pv2-testbar" role="status" aria-live="polite">
+          <span>${testRun.running ? 'Testing accounts' : 'Account tests' + (testRun.cancelled ? ' cancelled' : ' finished')
+              + (testRun.finishedAt ? ' · ' + new Date(testRun.finishedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) : '')}
+            · <b>${testRun.summary.done}/${testRun.summary.total}</b>
             · ${testRun.summary.passed} passed${testRun.summary.failed ? ' · ' + testRun.summary.failed + ' failed' : ''}</span>
           <span class="track"><span class="fill" style=${'width:' + (testRun.summary.total ? Math.round(testRun.summary.done / testRun.summary.total * 100) : 0) + '%'}></span></span>
-          <${Button} variant="ghost" sm onClick=${() => { testCancel.current = true; }}>Cancel run<//></div>`}
+          ${testRun.running
+            ? html`<${Button} variant="ghost" sm onClick=${() => { testCancel.current = true; }}>Cancel run<//>`
+            : html`<${Button} variant="ghost" sm onClick=${() => setDrawer({ kind:'test',
+                results:testRun.results || [], summary:testRun.summary, mode:testRun.mode,
+                running:false, cancelled:testRun.cancelled, finishedAt:testRun.finishedAt })}>View results<//>
+              <${Button} variant="ghost" sm onClick=${() => setTestRun(null)}>Dismiss<//>`}</div>`}
         ${dg && !dgKnown && !data.loading ? html`<div class="pv2-stack">
             <div><${Button} variant="ghost" sm icon="arrow_back" onClick=${closeDetail}>All providers<//></div>
             <${Empty} icon="search_off"
@@ -843,7 +932,7 @@
             <div class="pv2-tsum">
               <${Badge} tone=${fails.length ? 'err' : 'ok'} dot>${drawer.summary.passed || 0}/${drawer.summary.done || 0} passed<//>
               ${fails.length ? html`<${Badge} tone="err">${fails.length} failed<//>` : null}
-              ${avg ? html`<${Badge}>avg ${avg}ms<//>` : null}
+              ${avg ? html`<${Badge} title="Average latency of passing tests only">avg ok ${avg}ms<//>` : null}
               ${drawer.cancelled ? html`<${Badge} tone="warn">cancelled · ${skipped} not tested<//>` : null}
               <span class="ui-small ui-muted">${drawer.mode === 'provider' ? 'this provider' : 'all providers'}</span>
             </div>
@@ -1175,22 +1264,14 @@
             ? g.st.err + (g.st.err === 1 ? ' error' : ' errors') + (g.st.ok ? ' · ' + g.st.ok + ' connected' : '')
             : g.st.ok ? g.st.ok + ' connected' : 'Disabled';
           // Real routable models: union across accounts (manual + synced,
-          // hidden excluded), then catalogue, then /v1/models. The old
-          // card read catalogue models only, so imported providers with
-          // synced account models showed a blank dash.
-          const modelSet = new Set(); const hiddenSet = new Set(); let hadAccountModels = false;
-          g.conns.forEach((c) => { const hid = new Set(arr(c.hiddenModels || c.hidden_models));
-            hid.forEach((m) => hiddenSet.add(m));
-            if (cModels(c).length || arr(c.syncedModels || c.synced_models).length) hadAccountModels = true;
-            cModels(c).concat(arr(c.syncedModels || c.synced_models))
-              .forEach((m) => { if (m && !hid.has(m)) modelSet.add(String(m)); }); });
-          const hiddenN = hiddenSet.size;
-          // All account models hidden is a real state, not a reason to
-          // fall back to catalogue models the operator hid.
-          if (!modelSet.size && !hadAccountModels) arr(p.models).forEach((m) => modelSet.add(String(m)));
-          if (!modelSet.size) arr(data.models).forEach((m) => {
-            if (m && m.provider === g.id) modelSet.add(String(m.name || m.id)); });
-          const modelList = [...modelSet].sort();
+          // hidden excluded), then catalogue, then /v1/models — cached
+          // per data load (tileModels), not rebuilt per keystroke.
+          const { modelList, hiddenN } = tileModels(g);
+          const testAgg = (() => { if (!testRun) return null;
+            let pass = 0, fail = 0, live = 0;
+            g.conns.forEach((c) => { const r = testRun.byId[c.id]; if (!r) return;
+              if (r.running || r.pending) live++; else if (r.valid) pass++; else fail++; });
+            return (pass || fail || live) ? { pass, fail, live } : null; })();
           const kinds = {}; g.conns.forEach((c) => { const k = rowStatus(c, p).k;
             kinds[k] = (kinds[k] || 0) + 1; });
           const proto = protocolOf(g.id);
@@ -1258,7 +1339,8 @@
               ${hiddenN ? html`<span><b>${hiddenN}</b> distinct models hidden on at least one account</span>` : null}
               ${synced.length && synced.length < g.conns.length
                 ? html`<span><b>${synced.length}/${g.conns.length}</b> synced</span>` : null}
-              ${!hasFacts ? html`<span>${g.st.ok ? 'no errors reported' : 'all accounts disabled'}</span>` : null}
+              ${testAgg ? html`<span class=${testAgg.fail ? 'bad' : ''}>tests <b>${testAgg.live ? testAgg.live + ' running' : testAgg.pass + ' ok' + (testAgg.fail ? ' · ' + testAgg.fail + ' failed' : '')}</b>${testRun.finishedAt ? ' · ' + rel(testRun.finishedAt) : ''}</span>` : null}
+              ${!hasFacts && !testAgg ? html`<span>${g.st.ok ? 'no errors reported' : 'all accounts disabled'}</span>` : null}
             </div>
             ${qPct != null ? html`<div class="pv2-qbar">
               <span class="row"><span>Local window${quota.severity ? ' · ' + quota.severity : ''}</span><span><b>${quota.windowHits}</b>/${quota.cutoff} hits · ${qPct}% · ${quota.cutoffPerAccount}/account</span></span>
@@ -1387,10 +1469,13 @@
           groups.get(key).push(r); });
         return html`<div class="pv2-uq">
           ${[...groups.entries()].map(([err, rs]) => { const names = rs.map((r) => r.connectionName || r.connectionId);
-            const anyGood = rs.some((r) => num(r.anchorFetchedAtMs));
+            // Label by cause: a stale anchor with no refresh error is
+            // not a failed refresh.
+            const staleOnly = /^no trusted reading/.test(err);
+            const anyAnchor = rs.some((r) => num(r.anchorFetchedAtMs));
             return html`<div class="pv2-uq-fail" key=${err} role="status"
               title=${names.join(', ')}>
-              ${rs.length} account${rs.length === 1 ? '' : 's'}: ${anyGood ? 'last refresh failed' : 'no reading yet'} — ${err}
+              ${rs.length} reading${rs.length === 1 ? '' : 's'}: ${staleOnly ? 'anchor too old to trust' : anyAnchor ? 'last refresh failed' : 'no reading yet'} — ${err}
               <span class="who"> (${names.slice(0, 6).join(', ')}${names.length > 6 ? ' +' + (names.length - 6) + ' more' : ''}; no estimate shown, selection ignores ${rs.length === 1 ? 'it' : 'them'})</span>
             </div>`; })}
         </div>`;
@@ -1533,15 +1618,18 @@
           return { name:w.name || '', kind:w.kind || 'window', unit:w.unit || '',
             used, limit, remaining, pct, source,
             resetsAtMs:qFinite(w.resetsAtMs || w.resetAtMs) }; };
-        // One window per kind/unit per key: upstream numeric beats local
-        // numeric beats percent-only, so the same quota is never shown
-        // (or summed) twice under two sources.
+        // Distinct budgets stay distinct: a local cap (tpd neurons, or
+        // rpm vs tpm both per-minute requests) is a different budget
+        // from the upstream allocation of the same kind/unit, so local
+        // windows key by name and never merge into upstream ones.
+        // Within one source class, kind/unit/name dedupes the same
+        // window reported twice (account-quotas + upstream reading).
         const quotaWindows = (c) => { const byKey = new Map();
           const add = (raw, source) => { if (!raw || typeof raw !== 'object') return;
             const w = qNorm(raw, source);
             if (w.limit == null && w.pct == null) return;
-            const key = [w.kind, w.unit].join('\u0000');
-            const score = (w.limit != null ? 2 : 0) + (source === 'upstream' ? 1 : 0);
+            const key = [source, w.name, w.kind, w.unit].join('\u0000');
+            const score = (w.limit != null ? 2 : 0);
             const old = byKey.get(key);
             if (!old || score > old.score) byKey.set(key, { ...w, score }); };
           arr(d.usage[c.id] && d.usage[c.id].windows).forEach((w) => add(w, 'local'));
@@ -1550,7 +1638,9 @@
           // account-quotas nor local usage — without this the compact
           // per-account quota and the summed header stay empty for
           // exactly the providers that report upstream quota.
-          const uq = uqReadings.find((r) => r.connectionId === c.id);
+          const cred = d.acct[c.id] && d.acct[c.id].credential;
+          const uq = uqReadings.find((r) => r.connectionId === c.id
+            || (cred && r.credential && r.credential === cred));
           if (uq && uqTrusted(uq)) add({ kind:'daily', unit:uq.unit || 'units',
             used:uq.estimatedUsedToday, limit:uq.allocationPerDay,
             remaining:uq.estimatedRemainingToday,
@@ -1562,7 +1652,8 @@
             ((order[a.kind] ?? 7) - (order[b2.kind] ?? 7))
             || (a.pct ?? 101) - (b2.pct ?? 101)); };
         const qLabel = (w) => [w.kind, w.name && w.name !== w.kind ? w.name : '',
-          w.unit].filter(Boolean).join(' · ');
+          w.unit, w.source === 'local' ? 'local cap' : w.source === 'upstream' ? 'upstream' : '']
+          .filter(Boolean).join(' · ');
         const qValue = (w) => w.limit != null
           ? fmtCompactN(w.remaining || 0) + ' / ' + fmtCompactN(w.limit)
             + (w.unit ? ' ' + w.unit : '') + ' left'
@@ -1573,7 +1664,7 @@
         const quotaSection = (c) => { const wins = quotaWindows(c);
           const a = d.acct[c.id];
           if (!wins.length && !(a && a.balance != null)) return null;
-          const shown = wins.slice(0, 3);
+          const shown = wins.slice(0, 5);
           return html`<div class="pv2-keyquota" aria-label=${'Quota for ' + (c.name || c.id)}>
             ${shown.map((w) => html`<div key=${qLabel(w)}>
               <div class="qh"><b title=${qLabel(w) + ' · ' + w.source}>${qLabel(w)}</b>
@@ -1583,7 +1674,7 @@
             ${a && a.balance != null && html`<div class="qh"><b>balance</b>
               <span>${a.currency || 'USD'} ${a.balance}</span></div>`}
             ${wins.length > shown.length && html`<span class="ui-muted"
-              title=${wins.slice(3).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
+              title=${wins.slice(5).map((w) => qLabel(w) + ' ' + qValue(w)).join(' · ')}>
               +${wins.length - shown.length} more window${wins.length - shown.length === 1 ? '' : 's'}</span>`}
           </div>`; };
         // Provider total: sum numeric windows across accounts, average
@@ -1592,14 +1683,17 @@
         const providerQuota = () => { const totals = new Map(); const balances = new Map();
           const seenCred = new Set(); let reporting = 0;
           g.conns.filter((c) => c.enabled).forEach((c) => { const a = d.acct[c.id];
-            const uq = uqReadings.find((r) => r.connectionId === c.id);
+            const uq = uqReadings.find((r) => r.connectionId === c.id
+              || (a && a.credential && r.credential === a.credential));
             const cred = (a && a.credential) || (uq && uq.credential);
             const dupCred = cred && seenCred.has(cred);
             if (cred) seenCred.add(cred);
-            const wins = dupCred ? [] : quotaWindows(c);
+            // A shared credential's upstream window counts once; each
+            // account's own local cap is still its own budget.
+            const wins = quotaWindows(c).filter((w) => !dupCred || w.source === 'local');
             if (wins.length || (a && a.balance != null && !dupCred)) reporting++;
-            wins.forEach((w) => { const key = [w.name, w.kind, w.unit].join('\u0000');
-              if (!totals.has(key)) totals.set(key, { name:w.name, kind:w.kind, unit:w.unit,
+            wins.forEach((w) => { const key = [w.source, w.name, w.kind, w.unit].join('\u0000');
+              if (!totals.has(key)) totals.set(key, { name:w.name, kind:w.kind, unit:w.unit, source:w.source,
                 used:0, limit:0, remaining:0, numeric:0, pcts:[], accounts:0, lowest:null });
               const t = totals.get(key); t.accounts++;
               if (w.pct != null) t.lowest = t.lowest == null ? w.pct : Math.min(t.lowest, w.pct);
@@ -1653,32 +1747,71 @@
           const r = await api('/v1/provider-connections/' + encodeURIComponent(firstConn.id) + '/sync-models', { method:'POST' });
           say(r && r.ok ? (r.synced || 0) + ' models synced' : ((r && r.detail) || 'Sync failed'), !!(r && r.ok)); reload(); });
         const randomProxy = (c) => doAct('proxy' + c.id, async () => {
-          const enabled = arr(proxySel && proxySel.list).filter((x) => x.enabled !== false);
-          const { usable: pool, skipped } = alivePool(enabled);
+          if (!proxySel) { say('Still reading the proxy pool — try again in a moment', false); return; }
+          if (proxySel.failed) { say('Could not read the proxy pool, so no proxy was set', false); return; }
+          const enabled = arr(proxySel.list).filter((x) => x.enabled !== false);
+          // Random means random: uniform over everything not known
+          // dead. Alive-wins (distribute's rule) meant one alive relay
+          // starved every untested tunnel forever. The pick's proof
+          // state is named in the result instead.
+          const pool = enabled.filter((x) => proxyLiveness(x) !== 'dead');
+          const dead = enabled.length - pool.length;
           if (!pool.length) { say(enabled.length
-            ? 'No alive proxies in the pool \u2014 ' + skippedText({ ...skipped, total: enabled.length })
-              + '; test them first'
+            ? 'Every enabled proxy is known dead (' + dead + ' dead) — test or fix them first; nothing was set'
             : 'No enabled proxies in the pool', false); return; }
           const px = pool[Math.floor(Math.random() * pool.length)];
+          const live = proxyLiveness(px);
+          const liveText = live === 'alive' ? 'recently tested ok'
+            : live === 'stale' ? 'last test ok but stale' : 'untested — not yet proven';
+          const prevPin = (proxySel.pins && proxySel.pins[c.id]) || null;
           if (px.kind === 'cf_relay') {
             await api('/v1/proxies/account/' + encodeURIComponent(c.id), { method:'PUT',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify({ proxy_id: px.id }) });
-            if (cProxy(c)) await patchConn(c.id, { proxy_url:null });
+            if (cProxy(c)) {
+              try { await patchConn(c.id, { proxy_url:null }); }
+              catch (e) {
+                // Partial: pin is set but the account Proxy URL still
+                // wins over it. Try to put the old pin back and say
+                // exactly which state the account is in.
+                let rolled = false;
+                try { await api('/v1/proxies/account/' + encodeURIComponent(c.id), { method:'PUT',
+                  headers:{ 'content-type':'application/json' },
+                  body: JSON.stringify({ proxy_id: prevPin }) }); rolled = true; } catch (x) {}
+                say('Partly applied: pinned to ' + (px.name || px.id)
+                  + ', but removing the account Proxy URL failed (' + ((e && e.message) || 'error')
+                  + '), so that URL still wins over the pin'
+                  + (rolled ? '; the pin was put back to how it was' : '; the new pin is still stored and will apply if the URL is removed'),
+                  false);
+                reload(); return;
+              }
+            }
           } else {
             await api('/v1/proxies/distribute', { method:'POST',
               headers:{ 'content-type':'application/json' },
               body: JSON.stringify({ connection_ids:[c.id], proxy_ids:[px.id] }) });
-            if (proxySel.pins && proxySel.pins[c.id])
-              await api('/v1/proxies/account/' + encodeURIComponent(c.id), { method:'PUT',
-                headers:{ 'content-type':'application/json' }, body: JSON.stringify({ proxy_id:null }) });
+            if (prevPin) {
+              try { await api('/v1/proxies/account/' + encodeURIComponent(c.id), { method:'PUT',
+                headers:{ 'content-type':'application/json' }, body: JSON.stringify({ proxy_id:null }) }); }
+              catch (e) {
+                say('Proxy set: ' + (px.name || px.id) + ' (' + liveText
+                  + '), but the old pinned exit could not be cleared — it is overridden by the new Proxy URL and would resurface if that URL is removed',
+                  false);
+                reload(); return;
+              }
+            }
           }
-          say('Proxy set: ' + (px.name || px.id)); reload(); });
+          say('Proxy set: ' + (px.name || px.id) + ' (' + liveText + ')'
+            + (dead ? ' · ' + dead + ' known-dead skipped' : ''));
+          reload(); });
         const testBadge = (c) => { const r = testRun && testRun.byId[c.id];
           if (!r) return null;
+          const when = testRun.finishedAt
+            ? ' · ' + new Date(testRun.finishedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) : '';
           return r.running ? html`<${Badge} tone="warn" dot>testing…<//>`
             : r.pending ? html`<${Badge}>queued<//>`
-            : r.valid ? html`<${Badge} tone="ok" dot>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}<//>`
-            : html`<${Badge} tone="err" dot title=${r.error || 'Test failed'}>test failed<//>`; };
+            : r.valid ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}${when}<//>`
+            : html`<${Badge} tone="err" dot title=${(r.error || 'Test failed') + (when ? ' (tested' + when + ')' : '')}
+>test failed${when}<//>`; };
         const row = (c, i) => { const st = rowStatus(c, p);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
           return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
@@ -1720,7 +1853,7 @@
               <span class="ui-small ui-muted">${c.enabled ? 'Enabled' : 'Disabled'}</span>
               ${firstConn && c.id === firstConn.id && html`<${IconButton} icon="sync" title=${b === 'sync' ? 'Syncing models…' : 'Sync models'} disabled=${b === 'sync'} onClick=${syncProvider} />`}
               <${IconButton} icon="edit" title="Edit account" onClick=${() => od({ kind:'conn', conn:c })} />
-              <${IconButton} icon="lan" title="Set random proxy from pool" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
+              <${IconButton} icon="lan" title="Set a random proxy from the pool (any not known dead; the result says if it is untested)" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
               <${IconButton} icon="delete" title="Delete account" disabled=${!!b} onClick=${(e) => {
                 if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
@@ -1762,7 +1895,7 @@
               <span class="ui-small ui-muted">${c.enabled ? 'Enabled' : 'Disabled'}</span>
               ${firstConn && c.id === firstConn.id && html`<${IconButton} icon="sync" title=${b === 'sync' ? 'Syncing models…' : 'Sync models'} disabled=${b === 'sync'} onClick=${syncProvider} />`}
               <${IconButton} icon="edit" title="Edit account" onClick=${() => od({ kind:'conn', conn:c })} />
-              <${IconButton} icon="lan" title="Set random proxy from pool" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
+              <${IconButton} icon="lan" title="Set a random proxy from the pool (any not known dead; the result says if it is untested)" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
               <${IconButton} icon="delete" title="Delete account" disabled=${!!b} onClick=${(e) => {
                 if (!window.uiArmConfirm(e.currentTarget)) return;
                 doAct('del', async () => { await api('/v1/provider-connections/' + encodeURIComponent(c.id), { method:'DELETE' });
@@ -1778,8 +1911,34 @@
         g.conns.forEach((c) => { cModels(c).forEach((m) => modelNames.add(m));
           arr(c.syncedModels || c.synced_models).forEach((m) => modelNames.add(m)); });
         metaBy.forEach((x, m) => modelNames.add(m));
-        const hiddenOn = (m) => g.conns.filter((c) =>
-          arr(c.hiddenModels || c.hidden_models).includes(m)).length;
+        // One pass over accounts, not models x accounts per render.
+        const hiddenCounts = new Map();
+        g.conns.forEach((c) => arr(c.hiddenModels || c.hidden_models)
+          .forEach((m) => hiddenCounts.set(m, (hiddenCounts.get(m) || 0) + 1)));
+        const hiddenOn = (m) => hiddenCounts.get(m) || 0;
+        // Exact visibility restore: prior per-model hidden-account sets,
+        // grouped by identical set so Undo is a few batch calls, and a
+        // partly-hidden model returns to partly hidden — the old
+        // inverse toggle showed it on every account, wiping deliberate
+        // per-account hides.
+        const priorHidden = (names) => { const map = new Map();
+          names.forEach((m) => map.set(m, g.conns
+            .filter((c) => arr(c.hiddenModels || c.hidden_models).includes(m))
+            .map((c) => c.id)));
+          return map; };
+        const restoreHidden = async (prior) => {
+          const groups = new Map();
+          prior.forEach((hiddenIds, m) => {
+            const key = hiddenIds.slice().sort().join('\u0000');
+            if (!groups.has(key)) groups.set(key, { hiddenIds, models:[] });
+            groups.get(key).models.push(m); });
+          for (const { hiddenIds, models:ms } of groups.values()) {
+            const visibleIds = g.conns.map((c) => c.id).filter((id) => !hiddenIds.includes(id));
+            if (hiddenIds.length) await batchVisibility('hide', ms,
+              { connection_ids:hiddenIds }, () => reload());
+            if (visibleIds.length) await batchVisibility('show', ms,
+              { connection_ids:visibleIds }, () => reload());
+          } };
         const fmtCtx2 = (n) => n >= 1000000 ? (n / 1000000).toFixed(n % 1000000 ? 1 : 0) + 'M'
           : n >= 1000 ? Math.round(n / 1000) + 'K' : String(n || '—');
         let modelRows = Array.from(modelNames).map((m) => {
@@ -1796,12 +1955,20 @@
           && (!mq || r.m.toLowerCase().includes(mq.toLowerCase())));
         modelRows.sort((a, b2) => msort === 'context' ? b2.ctx - a.ctx : a.m.localeCompare(b2.m));
         // Provider-level instant toggle, no warning modal (Pedro
-        // 2026-12-20): hiding a model is one click, undo is the same
-        // toggle. Per-account counts are implementation detail.
+        // 2026-12-20): hiding a model is one click. Undo restores the
+        // exact prior per-account state, not the inverse toggle.
         const setModelHidden = (m, hide) => doAct('mhide', async () => {
-          await batchVisibility(hide ? 'hide' : 'show', [m], { provider:g.id }, () => reload());
-          say((hide ? 'Hidden ' : 'Shown ') + m, true, 'Undo',
-            () => setModelHidden(m, !hide)); reload(); });
+          const prior = priorHidden([m]);
+          const r = await batchVisibility(hide ? 'hide' : 'show', [m], { provider:g.id }, () => reload());
+          if (!r.entries_changed) {
+            say(m + (hide ? ' was already hidden on every account' : ' was already shown on every account'));
+          } else {
+            say((hide ? 'Hidden ' : 'Shown ') + m + ' · ' + r.entries_changed
+              + ' account' + (r.entries_changed === 1 ? '' : 's') + ' changed', true, 'Undo',
+              () => doAct('mhide', async () => { await restoreHidden(prior);
+                say('Restored ' + m + ' to its previous visibility'); reload(); }));
+          }
+          reload(); });
         const testModel = (m) => doAct('mtest', async () => {
           const c = g.conns.find((x) => x.enabled) || g.conns[0];
           if (!c) { say('No account to test with', false); return; }
@@ -1957,7 +2124,7 @@
               const failed = uqReadings.filter((r) => !uqTrusted(r));
               const notes = [...new Set(uqReadings.map((r) => r.note).filter(Boolean))];
               return html`<div class="pv2-stack">
-              <span class="ui-small ui-muted">${trusted.length} of ${uqReadings.length} account${uqReadings.length === 1 ? '' : 's'} reporting. Estimate = upstream anchor + usage through this gateway since; upstream analytics lag real usage. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
+              <span class="ui-small ui-muted">${trusted.length} of ${uqReadings.length} upstream reading${uqReadings.length === 1 ? '' : 's'} trusted (accounts sharing one credential share one reading). Estimate = upstream anchor + usage through this gateway since; upstream analytics lag real usage. Exhaustion only lowers smart-selection headroom; it never hard-blocks dispatch.</span>
               ${trusted.slice(0, uqLimit).map((r) => html`<${UpstreamReadingS} r=${r} key=${r.connectionId} />`)}
               ${trusted.length > uqLimit ? html`<div><${Button} variant="ghost" sm
                 onClick=${() => setUqLimit(uqLimit + 25)}>Show more readings (${trusted.length - uqLimit} left)<//></div>` : null}
@@ -2074,12 +2241,13 @@
                     if (window.uiConfirmDialog && !await window.uiConfirmDialog('Hide all models?',
                       'Hide ' + names.length + ' models on every account of this provider? '
                       + 'They leave /v1/models and routing until shown again.', 'Hide all')) return;
+                    const prior = priorHidden(names);
                     const r = await batchVisibility('hide', names, { provider:g.id }, () => reload());
                     say('All models hidden on ' + r.connections_matched + ' accounts · '
                       + r.entries_changed + ' entries changed — they leave /v1/models and routing',
                       true, 'Undo', () => doAct('showall', async () => {
-                        await batchVisibility('show', names, { provider:g.id }, () => reload());
-                        say('Models shown again'); reload(); }));
+                        await restoreHidden(prior);
+                        say('Model visibility restored to how it was'); reload(); }));
                     reload(); }); }}>Hide all<//>
               <${Button} variant="ghost" sm icon="sync" disabled=${!g.conns.length || b === 'sync'}
               onClick=${syncProvider}>${b === 'sync' ? 'Syncing…' : 'Sync'}<//></span>`}>
@@ -2236,15 +2404,56 @@
               + ' \u2014 round-robin'
             : 'All ' + targets.length + ' accounts share one proxy')
           : null;
-        // A stale pin would resurface if the assigned URL were later removed.
-        const clearPins = async () => { let fail = 0;
-          for (const c of targets) {
-            if (pool && pool.pins[c.id]) {
-              try { await api('/v1/proxies/account/' + encodeURIComponent(c.id),
-                { method:'PUT', headers:{ 'content-type':'application/json' },
-                  body: JSON.stringify({ proxy_id:null }) }); }
-              catch (e) { fail++; } } }
+        // A stale pin would resurface if the assigned URL were later
+        // removed. Pins are re-read right before distributing (the
+        // panel-load snapshot goes stale), cleared with progress, and
+        // named in the confirm. Atomic server-side clearing is ledgered
+        // for eris; until then this is one PUT per pinned account.
+        const freshPins = async () => {
+          try { const d = await api('/v1/proxies', { cache:false });
+            return { pins:(d && d.account_assignments) || {}, fresh:true }; }
+          catch (e) { return { pins:(pool && pool.pins) || {}, fresh:false }; } };
+        const pinnedTargets = (pins) => targets.filter((c) => pins[c.id]);
+        const clearPins = async (pins) => { const list2 = pinnedTargets(pins); let fail = 0;
+          for (let i = 0; i < list2.length; i++) {
+            setOut('Clearing pinned exits\u2026 ' + (i + 1) + '/' + list2.length
+              + ' (' + (list2[i].name || list2[i].id) + ')');
+            try { await api('/v1/proxies/account/' + encodeURIComponent(list2[i].id),
+              { method:'PUT', headers:{ 'content-type':'application/json' },
+                body: JSON.stringify({ proxy_id:null }) }); }
+            catch (e) { fail++; } }
           return fail; };
+        const pinNote = (pins, fresh) => { const n = pinnedTargets(pins).length;
+          return (n ? ' ' + n + ' pinned exit' + (n === 1 ? '' : 's')
+              + ' on these accounts will be cleared (the new Proxy URL replaces '
+              + (n === 1 ? 'it' : 'them') + ').' : ' No pinned exits on these accounts.')
+            + (fresh ? '' : ' Pins could not be re-read just now, so a pin added since this panel opened may survive.'); };
+        const copiedNote = ' The proxy URL is copied onto each account: editing, '
+          + 'rotating or disabling the pool proxy later does not update these '
+          + 'accounts until you redistribute.';
+        // Mirror backend proxy-URL rules (egress ProxyUrl::parse +
+        // masked check) so every pasted URL is validated before the
+        // first write — a bad URL at position k must not leave earlier
+        // accounts overwritten. Errors name line + reason only, never
+        // the pasted URL (it can carry user:pass@).
+        const validateManual = (urls) => { const bad = [];
+          urls.forEach((u, i) => { const line = i + 1;
+            if (/[\u0000-\u001f\u007f]/.test(u)) { bad.push({ line, why:'contains control characters' }); return; }
+            const authority = (u.split('://')[1] || '').split(/[/?#]/)[0];
+            if (u.startsWith('<') || authority.includes('**') || authority.includes('.*')
+                || authority.includes('*.') || authority.includes('\u2022') || authority.includes('\u2026')) {
+              bad.push({ line, why:'looks masked — paste the full URL, not the display form' }); return; }
+            let parsed;
+            try { parsed = new URL(u); } catch (e) {
+              bad.push({ line, why:'not a URL (needs scheme://host:port)' }); return; }
+            const scheme = parsed.protocol.replace(':', '').toLowerCase();
+            if (!['http','https','socks5','socks5h'].includes(scheme)) {
+              bad.push({ line, why:'unsupported scheme "' + scheme + '" (use http, https, socks5 or socks5h)' }); return; }
+            if (!parsed.hostname) { bad.push({ line, why:'no host' }); return; }
+            if ((scheme === 'socks5' || scheme === 'socks5h') && !parsed.port) {
+              bad.push({ line, why:'socks needs an explicit port, e.g. socks5://host:1080' }); return; }
+          });
+          return bad; };
         const go = async () => {
           if (!targets.length) { setOut('No enabled accounts on this provider.'); return; }
           if (usePool) {
@@ -2252,12 +2461,14 @@
               ? 'No alive proxies to distribute \u2014 ' + skippedText({ ...pool.skipped, total: pool.skippedTotal })
                 + '. Test the proxies or add a working one first; nothing was assigned.'
               : 'No enabled proxies in the pool.'); return; }
+            const { pins, fresh } = await freshPins();
             if (window.uiConfirmDialog && !await window.uiConfirmDialog('Distribute pool proxies?',
               'Assign ' + (pool.fallback ? 'untested/stale (none recently tested ok)' : 'alive')
               + ' pool proxies to ' + targets.length + ' enabled account'
               + (targets.length === 1 ? '' : 's') + (rotate ? ' round-robin' : ' (one proxy for all)')
               + ', overwriting their current proxy assignment?'
               + (pool.skippedTotal ? ' ' + skippedText({ ...pool.skipped, total: pool.skippedTotal }) + '.' : '')
+              + pinNote(pins, fresh) + copiedNote
               + ' Disabled accounts are untouched.',
               'Distribute')) return;
             setBusy2(true); setOut('Distributing to ' + targets.length + ' accounts\u2026');
@@ -2265,7 +2476,7 @@
               const r = await api('/v1/proxies/distribute', { method:'POST',
                 headers:{ 'content-type':'application/json' },
                 body: JSON.stringify({ connection_ids: targets.map((c) => c.id), rotate }) });
-              const pinFail = await clearPins();
+              const pinFail = await clearPins(pins);
               const skipped = skippedText(r && r.skipped);
               setOut(num(r && r.assigned) + ' accounts updated'
                 + (r && r.selection === 'not_known_dead'
@@ -2278,23 +2489,29 @@
             setBusy2(false); return; }
           const urls = manualUrls;
           if (!urls.length) { setOut('Paste at least one proxy URL, one per line.'); return; }
-          if (urls.some((u) => u.includes('***') || u.includes('<unparsable-proxy>'))) {
-            setOut('A masked URL (***) cannot be dialled \u2014 paste the full URL. Nothing was changed.');
+          const bad = validateManual(urls);
+          if (bad.length) {
+            setOut(bad.length + ' of ' + urls.length + ' pasted URL' + (urls.length === 1 ? '' : 's')
+              + ' cannot be used — ' + bad.slice(0, 5).map((b) => 'line ' + b.line + ': ' + b.why).join('; ')
+              + (bad.length > 5 ? '; and ' + (bad.length - 5) + ' more' : '')
+              + '. Nothing was changed.');
             return; }
-          const badUrl = urls.find((u) => !/^[a-z][a-z0-9+.-]*:\/\//i.test(u));
-          if (badUrl) { setOut('Not a proxy URL (needs scheme://): ' + badUrl.slice(0, 60) + '. Nothing was changed.'); return; }
+          const { pins, fresh } = await freshPins();
           if (window.uiConfirmDialog && !await window.uiConfirmDialog('Distribute proxies?',
             'Overwrite the Proxy URL on ' + targets.length + ' enabled account'
             + (targets.length === 1 ? '' : 's') + ' with ' + urls.length + ' pasted URL'
             + (urls.length === 1 ? '' : 's') + (rotate ? ' round-robin' : ' (same URL for all)')
-            + '? Disabled accounts are untouched; pinned exits are cleared.', 'Distribute')) return;
+            + '?' + pinNote(pins, fresh) + copiedNote
+            + ' Disabled accounts are untouched.', 'Distribute')) return;
           setBusy2(true); let ok = 0; const failed = [];
           for (let i = 0; i < targets.length; i++) {
             try { await patchConn(targets[i].id, { proxy_url: rotate ? urls[i % urls.length] : urls[0] }); ok++; }
             catch (e) { failed.push((targets[i].name || targets[i].id) + ' (' + ((e && e.message) || 'failed') + ')'); }
             setOut('Applying\u2026 ' + (i + 1) + '/' + targets.length); }
-          const pinFail = await clearPins();
-          setOut(ok + ' accounts updated' + (failed.length ? ' \u00b7 failed: ' + failed.slice(0, 5).join(', ') : '')
+          const pinFail = await clearPins(pins);
+          setOut(ok + ' of ' + targets.length + ' accounts updated'
+            + (failed.length ? ' \u00b7 ' + failed.length + ' failed: ' + failed.slice(0, 5).join(', ')
+              + (failed.length > 5 ? ', and ' + (failed.length - 5) + ' more' : '') : '')
             + (pinFail ? ' \u00b7 ' + pinFail + ' pin(s) not cleared' : ''));
           setBusy2(false); reload(); };
         return html`<div class="pv2-stack">
@@ -2333,7 +2550,7 @@
               disabled=${busy2 || !targets.length || (usePool ? !(pool && pool.count) : !manualCount)}
               onClick=${go}>${busy2 ? 'Distributing\u2026' : 'Distribute'}<//></div>
           ${preview && html`<span class="ui-small" role="status">${preview}</span>`}
-          <span class="ui-small ui-muted">Assignments stick until redistributed. Disabled accounts are untouched.</span>
+          <span class="ui-small ui-muted">The proxy URL is copied onto each account and sticks until redistributed — later pool edits do not propagate. Disabled accounts are untouched.</span>
           ${out && html`<span class="ui-small" role="status">${out}</span>`}
         </div>`;
       }

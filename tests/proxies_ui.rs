@@ -23,9 +23,10 @@ fn master_switch_is_optimistic_and_refreshes_fresh() {
 }
 
 #[test]
-fn proxy_tests_run_sequentially_with_five_live_hits() {
+fn proxy_tests_run_bounded_concurrency_with_five_live_hits() {
     assert!(PROXIES_JS.contains("const TEST_HITS_PER_PROXY = 5;"));
-    assert!(PROXIES_JS.contains("for (const proxy of rows)"));
+    assert!(PROXIES_JS.contains("const TEST_CONCURRENCY = 6;"));
+    assert!(PROXIES_JS.contains("state.testAbort.abort()"));
     assert!(PROXIES_JS.contains("for (let hit = 1; hit <= TEST_HITS_PER_PROXY; hit += 1)"));
     assert!(PROXIES_JS.contains("updateTestUi(proxy.id);"));
     assert!(PROXIES_JS.contains("px-test-progress"));
@@ -49,5 +50,6 @@ fn pool_distribute_uses_the_by_id_endpoint() {
     assert!(!PROVIDERS_JS.contains("Pool distribute is off"));
     assert!(!PROVIDERS_JS.contains("pv2-pool-off"));
     // Manual masked URLs are still refused before anything is written.
-    assert!(PROVIDERS_JS.contains("A masked URL (***) cannot be dialled"));
+    assert!(PROVIDERS_JS.contains("looks masked — paste the full URL"));
+    assert!(PROVIDERS_JS.contains("validateManual(urls)"));
 }
