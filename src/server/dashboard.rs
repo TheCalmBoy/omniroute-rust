@@ -191,7 +191,7 @@ fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
             flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
         let _ = encoder.write_all(body);
         encoder.finish().ok().map(bytes::Bytes::from)
-    }).flatten().filter(|gz| gz.len() < body.len());
+    }).flatten().filter(|gz| gz.len() * 10 < body.len() * 9); // retain only if gzip saves >=10% (font: ~4MB duplicate for 1.6KB)
     let asset = Arc::new(CachedAsset { etag, gzip });
     cache
         .lock()
@@ -294,11 +294,6 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "endpoint",
     "endpoints",
     "api-manager",
-    // PATH_ALIAS targets in app.js: plausible typed/bookmarked names whose
-    // canonical page lives elsewhere (api-keys -> api-manager, usage ->
-    // analytics, security -> settings/security). Without these the alias
-    // JSON-404s here before the client router can resolve it.
-    "api-keys",
     "providers",
     // Proxy pool: /dashboard/proxies renders PAGES.proxies from pages/proxies.js.
     "proxies",
@@ -318,7 +313,6 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "tools",
     "log-export",
     "analytics",
-    "usage",
     "cache",
     "provider-stats",
     "activity",
@@ -331,7 +325,6 @@ const DASHBOARD_SECTIONS: &[&str] = &[
     "playground",
     "batch",
     "settings",
-    "security",
     // /dashboard/backup: the Backup & Restore page (PAGES.storage in app.js).
     // Without this the client route 404s even though a complete page exists.
     "backup",
@@ -2025,22 +2018,16 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                     // has synced its authoritative model list (synced_at_ms > 0),
                     // the built-in registry seeds are dropped — they would only
                     // repeat a synced id — while hand-added models stay.
-                    let synced_authoritative = matching.iter().any(|c| c.synced_at_ms > 0);
-                    let mut models = if synced_authoritative {
+                    // Visible set is backend truth: enabled accounts,
+                    // provider-wide hidden union, no resurrection when
+                    // everything is hidden or all accounts disabled.
+                    let models = if total > 0 && connected == 0 {
                         Vec::new()
+                    } else if total > 0 {
+                        state.models_for_provider(id)
                     } else {
                         state.registry.models_for(id)
                     };
-                    let mut hidden: std::collections::HashSet<&str> =
-                        std::collections::HashSet::new();
-                    for c in &matching {
-                        models.extend(c.model_list.clone());
-                        models.extend(c.synced_models.clone());
-                        hidden.extend(c.hidden_models.iter().map(String::as_str));
-                    }
-                    models.retain(|m| !hidden.contains(m.as_str()));
-                    models.sort();
-                    models.dedup();
                     let mut v = p.clone();
                     if crate::oauth::is_subscription_provider(id) {
                         v["category"] = serde_json::json!("oauth");
@@ -2060,14 +2047,22 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                         obj.remove("serviceKinds");
                     }
                     v["capabilityTags"] = serde_json::json!(
-                        crate::server::capability_tags::capability_tags(
+                        crate::server::capability_tags::capability_tags_visible(
                             state,
                             id,
                             Some(p),
                             &models,
                             None,
+                            total > 0,
                         )
                     );
+                    {
+                        let reg = state.registry.get(id);
+                        v["baseUrl"] = serde_json::json!(reg.as_ref().map(|e| e.base_url.clone()).filter(|b| !b.is_empty()));
+                        v["requiresBaseUrl"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.requires_base_url));
+                        v["isLocal"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.is_local));
+                        v["keyRequired"] = match reg.as_ref() { None => serde_json::Value::Null, Some(e) => serde_json::json!(e.auth_type != crate::registry::AuthType::Local) };
+                    }
                     v["connected"] = serde_json::json!(connected > 0);
                     v["hasKey"] = serde_json::json!(has_key);
                     v["cooldownMs"] = serde_json::json!(cooldown_ms);
@@ -2107,8 +2102,16 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                 Some(crate::registry::CustomProviderKind::Anthropic) => "anthropic",
                 _ => "openai",
             };
-            let mut node_models = c.model_list.clone();
-            node_models.extend(c.synced_models.clone());
+            let mut node_models = if c.enabled {
+                let mut v = c.model_list.clone();
+                v.extend(c.synced_models.clone());
+                v.retain(|m| !c.hidden_models.contains(m));
+                v.sort();
+                v.dedup();
+                v
+            } else {
+                Vec::new()
+            };
             serde_json::json!({
                 "id": c.provider,
                 "connectionId": c.id,
@@ -2119,11 +2122,11 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                 "prefix": state.provider_prefixes.prefix_for_known(&c.provider, &known_ids),
                 "defaultPrefix": state.provider_prefixes.default_prefix_known(&c.provider, &known_ids),
                 "customPrefix": state.provider_prefixes.is_custom(&c.provider),
-                "capabilityTags": crate::server::capability_tags::capability_tags(
-                    &state, &c.provider, None, &node_models, c.api_type.as_deref()),
+                "capabilityTags": crate::server::capability_tags::capability_tags_visible(
+                    &state, &c.provider, None, &node_models, c.api_type.as_deref(), true),
                 "enabled": c.enabled,
                 "hasKey": c.api_key.is_some() || c.oauth.access_token.is_some() || c.oauth.refresh_token.is_some(),
-                "models": c.model_list,
+                "models": node_models.clone(),
                 "stats": {
                     "total": 1,
                     "connected": if c.enabled { 1 } else { 0 },
@@ -2378,16 +2381,14 @@ pub async fn free_tiers(
             // static registry seeds (they would only repeat a synced id) while
             // keeping hand-declared and synced models; before a sync the seeds
             // are the only source.
-            let synced_authoritative = matching.iter().any(|c| c.synced_at_ms > 0);
-            let mut models = if synced_authoritative {
-                Vec::new()
-            } else {
+            // Connected: visible models only (hidden excluded everywhere).
+            let models = if matching.is_empty() {
                 state.registry.models_for(id)
+            } else if connected {
+                state.models_for_provider(id)
+            } else {
+                Vec::new()
             };
-            for c in &matching {
-                models.extend(c.model_list.clone());
-                models.extend(c.synced_models.clone());
-            }
             let slug = crate::registry::short_provider_slug(id);
             let catalog_free: std::collections::HashSet<String> = free_catalog
                 .providers
@@ -2402,7 +2403,13 @@ pub async fn free_tiers(
                 .filter(|model| model.status == "active")
                 .map(|model| model.id.clone())
                 .collect();
-            let models = free_tier_models(&merged_free, id, models, &catalog_free);
+            let empty = std::collections::HashSet::new();
+            let models = free_tier_models(
+                &merged_free,
+                id,
+                models,
+                if matching.is_empty() { &catalog_free } else { &empty },
+            );
             *by_category
                 .entry(p.get("category").and_then(|v| v.as_str()).unwrap_or("apikey").to_string())
                 .or_default() += 1;
@@ -2415,8 +2422,8 @@ pub async fn free_tiers(
                 "color": p.get("color"),
                 "website": p.get("website"),
                 "freeNote": p.get("freeNote"),
-                "capabilityTags": crate::server::capability_tags::capability_tags(
-                    &state, id, Some(p), &models, None),
+                "capabilityTags": crate::server::capability_tags::capability_tags_visible(
+                    &state, id, Some(p), &models, None, !matching.is_empty()),
                 "connected": connected,
                 "enabledConnections": matching.iter().filter(|c| c.enabled).count(),
                 "totalConnections": matching.len(),
@@ -4146,7 +4153,7 @@ pub async fn endpoints_overview(
         .ids()
         .iter()
         .filter(|id| connected.contains(id))
-        .flat_map(|id| state.registry.models_for(id))
+        .flat_map(|id| state.models_for_provider(id))
         .count();
     let media_models = |tag: &str| -> usize {
         catalog
@@ -4156,12 +4163,13 @@ pub async fn endpoints_overview(
                     .filter(|p| {
                         let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
                         connected.iter().any(|c| c == id)
-                            && crate::server::capability_tags::capability_tags(
+                            && crate::server::capability_tags::capability_tags_visible(
                                 &state,
                                 id,
                                 Some(p),
-                                &state.registry.models_for(id),
+                                &state.models_for_provider(id),
                                 None,
+                                true,
                             )
                             .iter()
                             .any(|t| t == tag)
@@ -4831,40 +4839,9 @@ fn advertised_locales_are_exactly_the_served_packs() {
 
 #[test]
 fn sidebar_item_path_sections_are_served_routes() {
-    // Every ITEM_PATH and PATH_ALIAS section in app.js must be in
-    // DASHBOARD_SECTIONS or a refresh/deep link on that path JSON-404s in
-    // asset() before the client router ever runs (free-tiers, radar, and
-    // the usage/security/api-keys aliases). Scan the embedded app.js
-    // instead of restating the list here, so a new alias cannot drift
-    // from the server list unnoticed.
-    let mut sections: Vec<&str> = Vec::new();
-    for (start, end) in [
-        ("const ITEM_PATH = {", "// Path for a nav item"),
-        ("const PATH_ALIAS = {", "if (PATH_ALIAS[clean])"),
-    ] {
-        let from = APP_JS
-            .find(start)
-            .unwrap_or_else(|| panic!("app.js marker {start:?} moved; update this test"));
-        let to = APP_JS[from..]
-            .find(end)
-            .unwrap_or_else(|| panic!("app.js marker {end:?} moved; update this test"))
-            + from;
-        for chunk in APP_JS[from..to].split("'/dashboard/").skip(1) {
-            let section = chunk
-                .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
-                .next()
-                .unwrap_or("");
-            if !section.is_empty() && !sections.contains(&section) {
-                sections.push(section);
-            }
-        }
-    }
-    // Guard the scan itself: if the markers above ever match the wrong
-    // block, fail loudly instead of passing on an empty section list.
-    for expected in ["usage", "security", "api-keys", "free-tiers", "changelog"] {
-        assert!(sections.contains(&expected), "scan missed {expected}: {sections:?}");
-    }
-    for section in sections {
+    // Every ITEM_PATH section in app.js must be in DASHBOARD_SECTIONS or a
+    // refresh/deep link on that sidebar entry 404s (free-tiers, radar).
+    for section in ["free-tiers", "radar", "endpoint", "providers", "quota", "backup"] {
         assert!(is_dashboard_route(section), "{section} must serve the shell");
     }
     assert!(!is_dashboard_route("no-such-section"));

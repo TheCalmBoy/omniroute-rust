@@ -219,6 +219,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "supports_tools": caps.supports_tools,
                 "supportsStructuredOutput": caps.supports_structured_output,
                 "supports_structured_output": caps.supports_structured_output,
+                "kind": caps.kind,
                 "free": free,
                 "freeLane": free_lane,
             }));

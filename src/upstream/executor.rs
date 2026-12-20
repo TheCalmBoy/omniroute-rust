@@ -2502,6 +2502,7 @@ mod tests {
             compatible_api_type: StoredCompatApiType::None,
             is_compatible: true,
             requires_plain_string_content: false,
+        requires_base_url: false,
         };
         entry.chat_path = Some("/custom".into());
         assert_eq!(
@@ -2548,6 +2549,7 @@ mod tests {
             compatible_api_type: StoredCompatApiType::None,
             is_compatible: true,
             requires_plain_string_content: false,
+        requires_base_url: false,
         };
         let mut forced = entry.clone();
         forced.format = Format::OpenAIResponses;
@@ -2598,6 +2600,7 @@ mod tests {
             compatible_api_type: StoredCompatApiType::None,
             is_compatible: true,
             requires_plain_string_content: false,
+        requires_base_url: false,
         };
         let plain = json!({"messages": [{"role": "user", "content": "hi"}]});
         assert_eq!(

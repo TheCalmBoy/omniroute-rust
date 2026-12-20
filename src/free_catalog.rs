@@ -1895,6 +1895,17 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn cloudflare_allocation_free_except_paid_only_and_discontinued() {
+        assert!(allocation_free_model("cloudflare-ai", "@cf/meta/llama-guard-3-8b"));
+        assert!(allocation_free_model("cf", "@cf/qwen/qwen3-30b-a3b-fp8"));
+        assert!(!allocation_free_model("cloudflare-ai", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"));
+        assert!(!allocation_free_model("cloudflare-ai", "@cf/zai-org/glm-5.3"));
+        assert!(!allocation_free_model("cloudflare-ai", "not-a-cf-model"));
+        assert!(!allocation_free_model("openrouter", "@cf/meta/llama-guard-3-8b"));
+    }
+
+    #[test]
     fn cloudflare_quota_is_daily_neurons_and_default_model_is_free() {
         // Both Llamas draw on the same 10,000 neurons/day free
         // allocation; the 8B fp8-fast default probe model was missing
@@ -2138,4 +2149,42 @@ mod tests {
             "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
         ));
     }
+}
+
+/// Cloudflare Workers AI free allocation: every `@cf/` model draws on
+/// the shared 10,000 neurons/day free allocation, so a synced model
+/// need not have its own catalog row to be free within allocation.
+/// Exceptions are the paid-access frontier models CF gates behind
+/// Workers Paid / prepaid credits (developers.cloudflare.com/
+/// workers-ai/platform/pricing/, checked 2026-12-21) and baseline
+/// rows that exist but are not free (discontinued).
+const CF_PAID_ONLY: &[&str] = &[
+    "@cf/zai-org/glm-5.3",
+    "@cf/zai-org/glm-5.3-flash",
+    "@cf/zai-org/glm-5.2",
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+    "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+    "@cf/deepseek-ai/deepseek-v4-flash-0731",
+    "@cf/deepseek-ai/deepseek-v4-pro-0813",
+    "@cf/thinkingmachines/inkling-2-small",
+    "@cf/moonshotai/kimi-k2.6",
+    "@cf/moonshotai/kimi-k2.7-code",
+];
+
+pub fn allocation_free_model(provider: &str, model: &str) -> bool {
+    if !crate::registry::is_cloudflare_ai(provider) || !model.starts_with("@cf/") {
+        return false;
+    }
+    if CF_PAID_ONLY.contains(&model) {
+        return false;
+    }
+    // A baseline row that exists but is not free (discontinued) binds.
+    for entry in &baseline().providers {
+        if entry.id == "cloudflare-ai" {
+            if let Some(row) = entry.models.iter().find(|m| m.id == model) {
+                return catalog_model_is_free(entry, row);
+            }
+        }
+    }
+    true
 }
