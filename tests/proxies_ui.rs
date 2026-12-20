@@ -53,3 +53,33 @@ fn pool_distribute_uses_the_by_id_endpoint() {
     assert!(PROVIDERS_JS.contains("looks masked — paste the full URL"));
     assert!(PROVIDERS_JS.contains("validateManual(urls)"));
 }
+
+#[test]
+fn proxy_list_batch_and_disable_failed() {
+    // Compact grid rows with the ping column, batch selection, the
+    // Disable failed button, and greyed disabled rows.
+    for needle in [
+        "px-row",
+        "Ping · ",
+        "data-select=",
+        "px-select-all",
+        "batchBar",
+        "'batch-test'",
+        "'batch-enable'",
+        "'batch-disable'",
+        "'batch-delete'",
+        "'disable-failed'",
+        "Disable failed (",
+        "failedProxies",
+        "sayUndo",
+        ".px-row.disabled",
+        "filter: grayscale(.7)",
+        "summaryHtml",
+        "chain-toggle",
+    ] {
+        assert!(PROXIES_JS.contains(needle), "missing {needle}");
+    }
+    // Failed means the record failed its probe — gates and chain states
+    // are never counted as failed for Disable failed.
+    assert!(PROXIES_JS.contains("const isFailed = (p) => !!p.enabled && effectiveState(p) === 'failed';"));
+}
