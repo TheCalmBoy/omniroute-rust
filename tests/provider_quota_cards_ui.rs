@@ -180,3 +180,42 @@ fn failed_test_turns_account_status_red_or_yellow() {
         assert!(PROVIDERS_JS.contains(needle), "missing {needle}");
     }
 }
+
+#[test]
+fn key_info_quota_free_and_cap_show_once() {
+    // Key-info style rows (free daily allowance + USD key cap, balance
+    // = cap remaining) must show both budgets exactly once: balance
+    // never doubles the cap, a capless free key gets no fake $0, an
+    // exhausted allowance is 0 (not missing), and a shared credential
+    // sums once in the provider header and on the quota tab.
+    for needle in [
+        "acctRow.freeRequests",
+        "name:'free models'",
+        "acctRow.limitRemaining",
+        "name:'key limit'",
+        "w.remaining == null) return",
+        "capKey:capSlot ? capSlot.key : null",
+        "already shown — adding it again would double the money",
+        "seenRows.has(ev.a)",
+        "'Free requests today'",
+        "qNum(slot, t.rem)",
+    ] {
+        assert!(PROVIDERS_JS.contains(needle), "providers.js missing {needle}");
+    }
+    for needle in [
+        "a.freeRequests",
+        "a.limitRemaining",
+        "row.isFreeTier = !!a.isFreeTier",
+        "row.sharedBalance = a.balance",
+        "balanceCredSeen",
+        "rowCapCovers(r, cur)",
+        "w.remaining != null && w.limit != null",
+        "c.remOnlyCount",
+        "'Free requests today'",
+        // Balance-only providers are reporting/healthy, not unknown.
+        "bal <= 0 ? 'critical' : 'healthy'",
+        "r.sharedBalance != null) counts.reporting++",
+    ] {
+        assert!(QUOTA_JS.contains(needle), "quota.js missing {needle}");
+    }
+}

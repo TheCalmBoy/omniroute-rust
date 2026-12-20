@@ -31,6 +31,7 @@ pub mod opencode_free_egress;
 pub mod opencode_quota;
 pub mod oauth;
 pub mod provider_sync;
+pub mod quota_coverage;
 pub mod registry;
 pub mod router;
 pub mod search;
