@@ -253,11 +253,7 @@ impl StepFunProbe {
         if object.get("object").and_then(Value::as_str) != Some("account") {
             return None;
         }
-        let balance = match object.get("balance")? {
-            Value::Number(number) => number.as_f64(),
-            Value::String(text) => text.trim().parse::<f64>().ok(),
-            _ => None,
-        }?;
+        let balance = json_num(object.get("balance"))?;
         Some(crate::opencode_quota::Usage {
             provider: "stepfun".to_string(),
             url: url.to_string(),

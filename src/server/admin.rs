@@ -2409,6 +2409,18 @@ pub async fn probe_connection_with_model(
         Some(e) => e,
         None => return (false, 0, format!("unknown provider '{}'", conn.provider)),
     };
+    // Search/fetch providers have no chat endpoint: every probe
+    // surface (Advanced probe, combo cascade, onboarding) must send
+    // a minimal search, never a chat completion they 404.
+    if let Some(kind) = crate::search::SearchKind::resolve(
+        conn.search_provider.as_deref(),
+        &conn.provider,
+        conn.base_url.as_deref(),
+    ) {
+        let (ok, latency, detail, _status) =
+            probe_search_connection(state, conn, kind).await;
+        return (ok, latency, detail);
+    }
     let model = model_override
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| probe_model(conn, &entry));
@@ -3097,16 +3109,32 @@ pub(crate) async fn fetch_models_listing(
             ));
         }
         let body: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
+        // Cloudflare may omit result_info: a full page (per_page=100
+        // raw entries, before chat filtering) means there may be
+        // another; a short page ends it. Cap 10 pages either way.
+        let raw_count = body
+            .get("result")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
         let total_pages = body
             .pointer("/result_info/total_pages")
             .and_then(|v| v.as_u64())
-            .unwrap_or(1)
-            .min(10) as u32;
+            .map(|n| (n as u32).min(10))
+            .unwrap_or_else(|| {
+                if first_url.contains("/ai/models/search") && raw_count >= 100 {
+                    10
+                } else {
+                    1
+                }
+            });
         let (page_models, page_metadata) =
             parse_models_list_with_metadata(entry.format, &body);
         models.extend(page_models);
         metadata.extend(page_metadata);
-        if page >= total_pages {
+        if page >= total_pages
+            || (first_url.contains("/ai/models/search") && raw_count < 100)
+        {
             break;
         }
         page += 1;

@@ -914,12 +914,31 @@ pub fn diff_catalog(
     // otherwise. Flag it so the dashboard holds auto-apply and the
     // operator reviews instead of rubber-stamping 111 changes.
     let catalog_providers = before.providers.len();
+    let catalog_models: usize = before.providers.iter().map(|p| p.models.len()).sum();
     let sanity_warning = if catalog_providers >= 20
         && providers_changed.len() * 2 > catalog_providers
     {
         Some(format!(
             "implausible diff: {} of {} providers changed in one sync; review before applying",
             providers_changed.len(),
+            catalog_providers
+        ))
+    } else if catalog_models >= 40
+        && (models_retired.len() * 2 > catalog_models
+            || models_changed.len() * 2 > catalog_models
+            || models_added.len() * 2 > catalog_models)
+    {
+        Some(format!(
+            "implausible diff: {} added, {} changed, {} retired of {} catalog models in one sync; review before applying",
+            models_added.len(),
+            models_changed.len(),
+            models_retired.len(),
+            catalog_models
+        ))
+    } else if catalog_providers >= 20 && providers_added.len() * 2 > catalog_providers {
+        Some(format!(
+            "implausible diff: {} providers added to a {}-provider catalog in one sync; review before applying",
+            providers_added.len(),
             catalog_providers
         ))
     } else {
@@ -949,6 +968,7 @@ pub fn diff_catalog(
         "counts": counts,
         "sanity": {
             "catalogProviders": catalog_providers,
+            "catalogModels": catalog_models,
             "metadataOnlyProviders": metadata_only_providers,
             "warning": sanity_warning,
         },

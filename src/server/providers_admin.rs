@@ -1280,16 +1280,53 @@ pub async fn test_connection(
         return ConnectionTestVerdict::unreachable(0, format!("base URL rejected: {e}"));
     }
 
-    let mut verdict = match probe_models_listing(state, conn, &base, timeout).await {
+    // Search providers have no models listing: the key/search probe
+    // is the verdict, not an unreachable listing.
+    let is_search = crate::search::SearchKind::resolve(
+        conn.search_provider.as_deref(),
+        &conn.provider,
+        conn.base_url.as_deref(),
+    )
+    .is_some();
+    let mut verdict = if is_search {
+        match state.registry.get(&conn.provider) {
+            Some(entry) => {
+                let (ok, latency, detail, _status) =
+                    crate::server::admin::test_key_connection(state, conn, &entry).await;
+                if ok {
+                    ConnectionTestVerdict::ok(latency, 0, Vec::new())
+                } else if detail.contains("key not proven") && want_chat {
+                    // Chat probe below decides; listing absence is not
+                    // unreachability.
+                    ConnectionTestVerdict::ok(latency, 0, Vec::new())
+                } else {
+                    ConnectionTestVerdict::unreachable(latency, detail)
+                }
+            }
+            None => ConnectionTestVerdict::unreachable(
+                0,
+                format!("provider '{}' not registered", conn.provider),
+            ),
+        }
+    } else {
+        match probe_models_listing(state, conn, &base, timeout).await {
         Ok((latency, ids)) => {
             let count = ids.len() as u64;
             ConnectionTestVerdict::ok(latency, count, ids)
         }
-        Err((latency, err)) => ConnectionTestVerdict::unreachable(latency, err),
+            Err((latency, err)) => ConnectionTestVerdict::unreachable(latency, err),
+        }
     };
 
     if want_chat {
-        match pinned_model.or_else(|| conn.model_list.first().cloned()) {
+        match pinned_model.or_else(|| {
+            conn.model_list
+                .iter()
+                .find(|m| {
+                    !crate::server::admin::is_retired_probe_model(&conn.provider, m)
+                })
+                .cloned()
+        }) {
             Some(model) => {
                 let (ok, latency, detail) = crate::server::admin::probe_connection_with_model(
                     state,
