@@ -376,7 +376,9 @@ async fn restore_refuses_redacted_unless_allowed() {
         "mode": "redacted",
         "created_at_ms": 1,
         "app_version": "test",
-        "files": []
+        "files": [
+            {"name": "settings.json", "present": true, "json": "{\"b\":2}"}
+        ]
     })
     .to_string();
 
@@ -713,7 +715,7 @@ async fn inspect_and_dry_run_reject_what_restore_would_reject() {
     }).to_string();
     let redacted = serde_json::json!({
         "format_version": 1, "mode": "redacted", "created_at_ms": 1, "app_version": "t",
-        "files": []
+        "files": [{"name": "settings.json", "present": true, "json": "{\"b\":2}"}]
     }).to_string();
     let absent_with_content = serde_json::json!({
         "format_version": 1, "mode": "full", "created_at_ms": 1, "app_version": "t",
@@ -878,5 +880,74 @@ async fn concurrent_restores_on_separate_gateways_do_not_conflict() {
     for h in handles {
         let (s, b) = h.await.unwrap();
         assert_eq!(s, 200, "a sibling gateway's restore must not 409 this one: {b}");
+    }
+}
+
+/// Selective JSON restore: `documents=` restores only the ticked
+/// documents, an unticked secret document in a redacted backup does
+/// not demand the placeholder opt-in, and unknown/empty selections
+/// are 400s rather than silent full restores.
+#[tokio::test]
+async fn selective_restore_only_writes_ticked_documents() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+    std::fs::write(gw._dir.path().join("settings.json"), r#"{"a":1}"#).unwrap();
+    std::fs::write(gw._dir.path().join("custom-system-prompt.txt"), "old").unwrap();
+
+    let payload = serde_json::json!({
+        "format_version": 1,
+        "mode": "redacted",
+        "created_at_ms": 1,
+        "app_version": "test",
+        "files": [
+            {"name": "settings.json", "present": true, "json": "{\"b\":2}"},
+            {"name": "custom-system-prompt.txt", "present": true, "json": "new prompt"}
+        ]
+    })
+    .to_string();
+
+    // Only the prompt ticked: redacted mode must not block it, and
+    // settings.json stays byte-identical.
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/restore?documents=custom-system-prompt.txt",
+            Some(&token),
+            Some(payload.clone()),
+        )
+        .await;
+    assert_eq!(s, 200, "selective non-secret restore: {b}");
+    assert_eq!(
+        std::fs::read_to_string(gw._dir.path().join("custom-system-prompt.txt")).unwrap(),
+        "new prompt"
+    );
+    assert_eq!(
+        std::fs::read_to_string(gw._dir.path().join("settings.json")).unwrap(),
+        r#"{"a":1}"#,
+        "unticked document must stay untouched"
+    );
+
+    // Ticking the secret-bearing document from the same redacted
+    // backup still needs the opt-in.
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/restore?documents=settings.json",
+            Some(&token),
+            Some(payload.clone()),
+        )
+        .await;
+    assert_eq!(s, 400, "redacted secret document must be refused: {b}");
+    assert!(b.contains("settings.json"), "refusal names the document: {b}");
+
+    for path in [
+        "/v1/backup/restore?documents=mystery.json",
+        "/v1/backup/restore?documents=",
+        "/v1/backup/restore?documents=settings.json&docs=combos.json",
+    ] {
+        let (s, _, b) = gw
+            .call(reqwest::Method::POST, path, Some(&token), Some(payload.clone()))
+            .await;
+        assert_eq!(s, 400, "{path} must be refused: {b}");
     }
 }

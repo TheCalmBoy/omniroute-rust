@@ -74,10 +74,10 @@
       id: 'timeouts', title: 'Upstream timeouts', path: 'provider_defaults',
       blurb: 'Gateway-wide upstream budgets; a connection timeout override wins over the request budget.',
       fields: [
-        { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', help: 'Total budget for one upstream request.' },
-        { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', help: 'Time allowed to establish the connection.' },
-        { key: 'stream_idle_timeout_ms', label: 'Stream idle timeout', type: 'int', unit: 'ms', help: 'Give up when a stream produces nothing for this long.' },
-        { key: 'heartbeat_ms', label: 'Heartbeat', type: 'int', unit: 'ms', help: 'Keep-alive interval on idle streams.' },
+        { key: 'request_timeout_ms', label: 'Request timeout', type: 'int', unit: 'ms', min: 1000, max: 3600000, help: 'Total budget for one upstream request.' },
+        { key: 'connect_timeout_ms', label: 'Connect timeout', type: 'int', unit: 'ms', min: 1000, max: 600000, help: 'Time allowed to establish the connection.' },
+        { key: 'stream_idle_timeout_ms', label: 'Stream idle timeout', type: 'int', unit: 'ms', min: 1000, max: 3600000, help: 'Give up when a stream produces nothing for this long.' },
+        { key: 'heartbeat_ms', label: 'Heartbeat', type: 'int', unit: 'ms', min: 1000, max: 300000, help: 'Keep-alive interval on idle streams.' },
       ],
     },
     {
@@ -105,8 +105,8 @@
       id: 'logs', title: 'Log retention', path: 'log_retention',
       blurb: 'How much request history the dashboard keeps on disk.',
       fields: [
-        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', help: 'Older entries are pruned. Default 30 days.' },
-        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', help: 'Oldest entries are dropped past this count; also sizes the in-memory ring. Default 500.' },
+        { key: 'max_age_days', label: 'Keep for', type: 'int', unit: 'days', min: 1, max: 365, help: 'Older entries are pruned. Default 30 days.' },
+        { key: 'max_entries', label: 'Maximum entries', type: 'int', unit: 'rows', min: 100, max: 1000000, help: 'Oldest entries are dropped past this count; also sizes the in-memory ring. Default 500.' },
       ],
     },
     {
@@ -136,8 +136,8 @@
       blurb: 'Yours, not the gateway\'s: saved in this browser and applied immediately.',
       fields: [
         { key: 'theme', label: 'Theme', type: 'select', options: THEMES },
-        { key: 'locale', label: 'Locale', type: 'text', placeholder: 'en' },
-        { key: 'log_page_size', label: 'Log page size', type: 'int', unit: 'rows' },
+        { key: 'locale', label: 'Locale', type: 'select', options: ['en', 'zh-CN'], optionLabels: { en: 'English', 'zh-CN': '中文 (简体)' }, help: 'Only these message packs are served; the Appearance page has the same picker.' },
+        { key: 'log_page_size', label: 'Log page size', type: 'select', numeric: true, options: ['25', '50', '100', '200'], help: 'Rows per page on the log tables.' },
         { key: 'show_token_breakdown', label: 'Show token breakdown', type: 'bool', help: 'Per-request input/output/cached counts in the log tables.' },
         { key: 'default_combo', label: 'Default combo', type: 'text', nullable: true, placeholder: 'combo id', help: 'Combo that opens first when you visit the playground.' },
       ],
@@ -179,7 +179,7 @@
 
   function ctl(f, path, inert) {
     const v = at(state.draft, path);
-    const attrs = `data-path="${esc(path)}" data-type="${f.type}" aria-label="${esc(f.label)}"${inert ? ' disabled aria-disabled="true"' : ''}`;
+    const attrs = `data-path="${esc(path)}" data-type="${f.type}"${f.numeric ? ' data-numeric="1"' : ''} aria-label="${esc(f.label)}"${inert ? ' disabled aria-disabled="true"' : ''}`;
     if (f.type === 'bool') {
       return `<label class="ui-toggle st-toggle"><input type="checkbox" ${attrs} ${v ? 'checked' : ''}><span></span></label>`;
     }
@@ -338,6 +338,7 @@
   function readField(el) {
     const type = el.dataset.type;
     if (type === 'bool') return el.checked;
+    if (el.dataset.numeric) return Number(el.value);
     if (type === 'int' || type === 'float') {
       const raw = el.value.trim();
       if (raw === '') return null;
@@ -418,6 +419,12 @@
       try {
         const local = JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null');
         if (local && typeof local === 'object') {
+          // Only en/zh-CN packs are served; a stored code from the
+          // old catalogue snaps to its served equivalent instead of
+          // rendering as a removed legacy value.
+          if (local.locale && !['en', 'zh-CN'].includes(local.locale)) {
+            local.locale = /^zh/i.test(local.locale) ? 'zh-CN' : 'en';
+          }
           state.doc.ui = { ...(state.doc.ui || {}), ...local };
           state.draft.ui = { ...(state.draft.ui || {}), ...local };
         }
@@ -435,6 +442,25 @@
   async function save() {
     const d = diff();
     if (!d.count) return;
+    // A cleared numeric field is not a value: the gateway would
+    // keep the old one and still report success. Name the field
+    // and stop here instead. Thinking budget is the one numeric
+    // field where empty legitimately clears.
+    for (const sec of SECTIONS) {
+      for (const f of sec.fields) {
+        if (!(sec.path in d.patch) || !(f.key in d.patch[sec.path])) continue;
+        const v = d.patch[sec.path][f.key];
+        if ((f.type === 'int' || f.type === 'float') && v == null
+            && !(sec.path === 'runtime_limits' && f.key === 'thinking_budget')) {
+          toast(f.label + ' needs a number — clearing it does not reset it', false);
+          return;
+        }
+        if (typeof v === 'number' && ((f.min != null && v < f.min) || (f.max != null && v > f.max))) {
+          toast(f.label + ' must be between ' + f.min + ' and ' + f.max, false);
+          return;
+        }
+      }
+    }
     // Catch a scheme typo here instead of a round-trip: the gateway
     // accepts exactly these four proxy schemes (empty clears to none).
     if (d.patch.proxy_defaults && 'egress_proxy_url' in d.patch.proxy_defaults) {
@@ -1189,6 +1215,11 @@
       }
       async function saveRedaction() {
         if (!cfg || redactBusy || vaultBusy) return;
+        const ttl = Number(cfg.vault_ttl_hours);
+        if (!Number.isInteger(ttl) || ttl < 1 || ttl > 720) {
+          setRedactMsg({ ok: false, text: 'Vault entry lifetime must be between 1 and 720 hours.' });
+          return;
+        }
         if (unlockForSave && !vaultPassReady) {
           setVaultMsg({ ok: false, text: vaultCreating
             ? 'Set a vault password (at least 8 characters, typed twice the same) before saving.'
@@ -1395,8 +1426,8 @@
                   help="1 to 720 hours. After that a stored label can no longer be restored. Only used by the encrypted vault.">
                   <input class="ui-input" id="sys-redact-vault-ttl" type="number" min="1" max="720" step="1"
                     disabled=${!redactReady || redactBusy || !(vault.configured || vaultExists || (cfg && cfg.storage === 'encrypted'))}
-                    value=${(cfg && cfg.vault_ttl_hours) || 24}
-                    onInput=${(e) => setCfg({ vault_ttl_hours: Math.min(720, Math.max(1, Math.round(Number(e.currentTarget.value) || 24))) })} /><//>
+                    value=${cfg && cfg.vault_ttl_hours !== '' && cfg.vault_ttl_hours != null ? cfg.vault_ttl_hours : ''}
+                    onInput=${(e) => setCfg({ vault_ttl_hours: e.currentTarget.value === '' ? '' : Math.round(Number(e.currentTarget.value)) })} /><//>
                 <${SwitchField} id="sys-redact-tools" label="Restore secrets into tool calls"
                   help="On by default in vault mode with memory or encrypted storage, so an agent can set a secret locally. Turn it off if you do not want a model-chosen tool call to carry the real value — a poisoned reply could aim it at an attacker address through your own tools. Lossy and never-restore modes never restore anywhere."
                   checked=${!!(cfg && cfg.restore_tool_args)} disabled=${!redactReady || redactBusy}
@@ -1409,7 +1440,26 @@
                 ${Object.entries(cfg.overrides).map(([id, ov]) => html`
                   <div key=${id} style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                     <code>${(d.keys.find((k) => String(k.id) === id) || {}).name || id}</code>
-                    <span class="ui-small ui-muted">${ov && ov.enabled === false ? 'off' : ov && ov.enabled ? 'on' : 'inherit on/off'}${ov && ov.mode ? ' · ' + ov.mode : ''}</span>
+                    <select class="ui-select" aria-label=${'Masking for ' + id} disabled=${redactBusy}
+                      value=${ov && ov.enabled === false ? 'off' : ov && ov.enabled ? 'on' : 'inherit'}
+                      onChange=${(e) => { const v = e.currentTarget.value;
+                        setCfg({ overrides: { ...cfg.overrides, [id]: { ...(ov || {}),
+                          enabled: v === 'inherit' ? null : v === 'on' } } }); }}>
+                      <option value="inherit">Inherit on/off</option>
+                      <option value="on">Masking on</option>
+                      <option value="off">Masking off</option>
+                    </select>
+                    <select class="ui-select" aria-label=${'Mode for ' + id} disabled=${redactBusy}
+                      value=${(ov && ov.mode) || 'inherit'}
+                      onChange=${(e) => { const v = e.currentTarget.value;
+                        setCfg({ overrides: { ...cfg.overrides, [id]: { ...(ov || {}),
+                          mode: v === 'inherit' ? null : v } } }); }}>
+                      <option value="inherit">Inherit mode</option>
+                      <option value="off">Off — send the plain secret</option>
+                      <option value="vault">Label it, restore in my answer</option>
+                      <option value="placeholder">Label it, never restore</option>
+                      <option value="block">Block the request</option>
+                    </select>
                     <button type="button" class="ui-btn ghost" disabled=${redactBusy}
                       onClick=${() => { const o = { ...cfg.overrides }; delete o[id]; setCfg({ overrides: o }); }}>Remove</button>
                   </div>`)}
@@ -1994,7 +2044,7 @@
 .lb3-avatar{display:inline-flex;align-items:center;justify-content:center;width:34px;height:34px;border-radius:8px;flex:0 0 auto;background:var(--ci-color-accent-surface-subtle);color:var(--color-primary);font-weight:650}
 .lb3-linkbtn{background:none;border:0;padding:4px 2px;min-height:24px;font:inherit;font-weight:650;color:var(--color-primary);text-decoration:underline;cursor:pointer;text-align:left;overflow-wrap:anywhere}
 .lb3-actions{display:flex;gap:6px;flex-wrap:wrap;align-items:center}
-.lb3-models{margin:6px 0 0;padding-left:18px;max-height:180px;overflow:auto}
+.lb3-models{margin:6px 0 0;padding:6px 6px 6px 24px;height:180px;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;border:1px solid var(--color-border);border-radius:8px}
 .lb3-share{min-width:130px}
 @media(max-width:720px){.lb3-search{max-width:none}.lb3-grid{grid-template-columns:1fr}}
 `;
@@ -2194,7 +2244,7 @@
       return html`<${Shell} title="Local services"
         sub="Local inference providers (Ollama, LM Studio…) and bundled executors. Connections are managed on Providers; this is the live status view."
         actions=${html`<span class="lb3-actions">
-          <${Button} variant="ghost" icon="dns" onClick=${() => { if (typeof setPage === 'function') setPage('providers'); }}>Manage connections<//>
+          <${Button} variant="ghost" icon="dns" onClick=${() => { if (typeof setPage === 'function') setPage('providers', { push: true }); }}>Manage connections<//>
           <${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//></span>`}>
         ${load.data && !local.length && !execs.length ? null : html`<${Toolbar} label="Embedded service controls" standalone wrap>
           <div class="lb3-search"><${Search} id="lb3-es-q" label="Search embedded services"
@@ -2347,8 +2397,13 @@
           setWarnings(arr(r.warnings).map(String));
           if (r.sync) setSync(r.sync);
           const n = FT_SECTIONS.reduce((a, [k]) => a + N(obj(obj(r.diff).counts)[k]), 0);
-          setNotice(n ? `Checked — ${fmtExact(n)} change${n === 1 ? '' : 's'} waiting for your review below. Nothing applied yet.`
-            : 'Checked — the source matches your catalog. Nothing to apply.');
+          if (n && r.previewId) {
+            const a = obj(await ftCall('/v1/free-catalog/sync/apply', { previewId: r.previewId }));
+            if (a.sync) setSync(a.sync);
+            setApplied(true);
+            setNotice(`Catalog updated — ${fmtExact(n)} change${n === 1 ? '' : 's'} applied. New providers are listed below; local overrides still win.`);
+            load.reload();
+          } else setNotice('Checked — the source matches your catalog. Nothing to apply.');
         } catch (e) {
           setActionError(/409/.test((e && e.message) || '')
             ? 'Sync is off, so nothing was fetched. Turn it on first.'
@@ -2448,7 +2503,7 @@
         </div>
         ${arr(meta.warnings).map((w, i) => html`<div class="ui-error ft-warn" role="alert" key=${i}>${String(w)}</div>`)}` : null}
         <${Card} title="Catalog updates" labelledBy="ft-sync-h"
-          sub="Opt-in sync from a public free-provider list — you review every change before it applies"
+          sub="Sync pulls new free providers into this catalog automatically"
           chip=${html`<span class="lb3-chips">
             <${Badge} tone=${enabled ? 'ok' : ''}>${enabled ? 'sync on' : 'sync off'}<//>
             ${pending ? html`<${Badge} tone="warn">update waiting for review<//>` : null}
@@ -2458,10 +2513,10 @@
             <input type="checkbox" id="ft-enabled" checked=${enabled} disabled=${!!busy}
               onChange=${(e) => toggle(e.currentTarget.checked)} />
             <span>Check for catalog updates</span></label>`}>
-          <p class="ft-brief">Off by default. When on, the gateway <b>fetches</b> the free-provider list from
+          <p class="ft-brief">When on, the gateway <b>fetches</b> the free-provider list from
             ${' '}${srcUrl ? html`<a href=${srcUrl} target="_blank" rel="noopener noreferrer">${src.name || 'mnfst/awesome-free-llm-apis'}</a>`
               : (src.name || 'mnfst')} (${src.license || 'CC0-1.0'}) at most once a day and stages it for your review.
-            It <b>never applies on its own</b> — you see exactly what would change first, and your local
+            New providers appear in this catalog automatically; your local
             overrides always win over anything sync brings in.</p>
           <p class="ft-brief ui-muted">${s.privacy || 'GET-only; no prompts, credentials, config, or telemetry are sent'}
             — the source only sees your IP address.
@@ -2528,19 +2583,20 @@
 
     function FreeTiers() {
       const [q, setQ] = useState(''); const [cat, setCat] = useState('all');
-      const [conn, setConn] = useState('all');
       const [probeFor, setProbeFor] = useState(null);
       const [probeModel, setProbeModel] = useState('');
       const [probeBusy, setProbeBusy] = useState(false);
       const [probeResult, setProbeResult] = useState(null);
+      const [addFor, setAddFor] = useState(null);
+      const [addBusy, setAddBusy] = useState('');
+      const [addError, setAddError] = useState('');
       const tiersLoad = useLoad(async () => obj(await api('/v1/free-tiers')));
       const discLoad = useLoad(async () => obj(await apiDetailed('/v1/discovery/candidates')));
       const tiers = arr(tiersLoad.data && tiersLoad.data.tiers).map(obj);
       const summary = obj(tiersLoad.data && tiersLoad.data.summary);
       const byCat = obj(summary.byCategory);
       const cats = ['all', ...Object.keys(byCat).sort()];
-      const shown = tiers.filter((t) => (cat === 'all' || t.category === cat)
-        && (conn === 'all' || (conn === 'connected') === !!t.connected)
+      const shown = tiers.filter((t) => !t.connected && (cat === 'all' || t.category === cat)
         && (!q.trim() || ((t.name || '') + ' ' + (t.provider || '') + ' ' + arr(t.models).join(' '))
           .toLowerCase().includes(q.trim().toLowerCase())));
       const candidates = arr(discLoad.data && discLoad.data.candidates).map(obj);
@@ -2555,13 +2611,45 @@
       };
       const verdictTone = (v) => (v === 'free' ? 'ok' : v === 'paid_or_invalid' ? 'err' : 'warn');
       const openProviders = (provider) => {
-        try {
-          const u = new URL(location.href);
-          u.searchParams.set('search', provider);
-          history.replaceState(history.state, '', u.toString());
-        } catch (e) {}
-        if (typeof setPage === 'function') setPage('providers');
+        // Push a new history entry: replacing the Free Tiers entry made
+        // Back skip it and land on whatever tab came before.
+        window.__hostTab = { ...(window.__hostTab || {}), providers: null };
+        if (typeof setPage === 'function') setPage('providers', { push: true, search: provider });
       };
+      async function onboard(tier, body) {
+        const r = obj(await apiDetailed('/v1/free-catalog/providers/'
+          + encodeURIComponent(tier.provider) + '/onboarding/add', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body || {}) }));
+        toast((tier.name || tier.provider) + ' added to your providers');
+        setAddFor(null); tiersLoad.reload();
+        return r;
+      }
+      async function addClick(tier) {
+        if (addBusy) return;
+        setAddBusy(tier.provider); setAddError('');
+        try {
+          const d = obj(await apiDetailed('/v1/free-catalog/providers/' + encodeURIComponent(tier.provider)));
+          const p = obj(d.provider);
+          if (p.requiresExecutor) { setAddFor({ tier, p, executor: true }); return; }
+          if (p.authType === 'oauth' || p.authType === 'cookie') { openProviders(tier.provider); return; }
+          if (p.keyRequired === false && p.resolvedBaseUrl) { await onboard(tier, {}); return; }
+          setAddFor({ tier, p, base: p.resolvedBaseUrl || '' });
+        } catch (e) { toast(ftScrub(e), false); }
+        finally { setAddBusy(''); }
+      }
+      async function addSubmit() {
+        if (!addFor || addBusy) return;
+        const keyEl = document.getElementById('ft-add-key');
+        const baseEl = document.getElementById('ft-add-base');
+        const body = {};
+        if (keyEl && keyEl.value.trim()) body.apiKey = keyEl.value.trim();
+        if (baseEl && baseEl.value.trim()) body.baseUrl = baseEl.value.trim();
+        setAddBusy(addFor.tier.provider); setAddError('');
+        try { await onboard(addFor.tier, body); }
+        catch (e) { setAddError(ftScrub(e)); }
+        finally { if (keyEl) keyEl.value = ''; setAddBusy(''); }
+      }
       async function refreshDiscovery() {
         try {
           const j = obj(await apiDetailed('/v1/discovery/candidates?refresh=1'));
@@ -2617,8 +2705,8 @@
         }
       }
       const probeModels = probeFor ? arr(probeFor.models).map(String).filter(Boolean) : [];
-      return html`<${Shell} title="Free tiers"
-        sub="Providers with a free tier, from the gateway catalog — connected ones first"
+      return html`<${Shell} title="Free Tier Catalog"
+        sub="Free providers not in your catalog yet — Add onboards in one click"
         actions=${html`<${Button} variant="primary" icon="refresh" onClick=${() => { tiersLoad.reload(); discLoad.reload(); }}>Refresh<//>`}>
         <${Toolbar} label="Free tier controls" standalone wrap>
           <div class="lb3-search"><${Search} id="lb3-ft-q" label="Search free providers"
@@ -2628,11 +2716,8 @@
               onChange=${(e) => setCat(e.currentTarget.value)}>
               ${cats.map((c) => html`<option key=${c} value=${c}>${c} (${c === 'all' ? tiers.length : byCat[c]})</option>`)}
             </select><//>
-          <${Segmented} label="Connection" value=${conn} onChange=${setConn}
-            options=${[{ value: 'all', label: 'All' }, { value: 'connected', label: 'Connected' },
-              { value: 'not', label: 'Not connected' }]} />
           <${Spacer} />
-          <span class="ui-small ui-muted" role="status">${shown.length} of ${tiers.length} providers</span>
+          <span class="ui-small ui-muted" role="status">${shown.length} not yet added</span>
         <//>
         <${CatalogSync} />
         ${tiersLoad.error ? html`<${ErrorBox} message=${tiersLoad.error} onRetry=${tiersLoad.reload} />`
@@ -2640,7 +2725,7 @@
         : html`
           <div class="lb3-kpis">
             <${Kpi} icon="request_quote" label="Free-tier providers" value=${fmtExact(summary.freeProviders ?? tiers.length)}
-              sub=${fmtExact(summary.connected || 0) + ' connected'} />
+              sub=${fmtExact(summary.connected || 0) + ' already in your catalog (hidden)'} />
             <${Kpi} icon="link" label="Enabled accounts"
               value=${fmtExact(tiers.reduce((a, t) => a + N(t.enabledConnections), 0))}
               sub=${'of ' + fmtExact(tiers.reduce((a, t) => a + N(t.totalConnections), 0)) + ' total accounts'} />
@@ -2660,30 +2745,29 @@
                 <div class="lb3-cardtitle">
                   <span class="lb3-avatar" aria-hidden="true">${String(t.iconText || (t.name || t.provider || '?').slice(0, 1)).slice(0, 2)}</span>
                   <b>${t.name || t.provider}</b><${Spacer} />
-                  <${Badge} status=${t.connected ? 'ok' : ''} dot>${t.connected ? 'connected' : 'not connected'}<//>
+                  <${Badge} tone="ok">Free<//>
                 </div>
                 <p class="lb3-note">${t.freeNote || 'Free tier available — see the provider site for current quotas.'}</p>
                 <div class="lb3-chips">
                   <${Badge} tone="accent">${t.category || 'apikey'}<//>
                   ${arr(t.capabilityTags).map((k) => html`<${Badge} key=${k}>${k}<//>`)}
-                  <${Badge}>${fmtExact(t.enabledConnections)} of ${fmtExact(t.totalConnections)} accounts enabled<//>
-                  <${Badge}>${models.length} models<//>
+                  <${Badge}>${models.length} free models<//>
                 </div>
-                ${models.length ? html`<details><summary aria-label=${models.length + ' models for ' + (t.name || t.provider)}>
-                    ${models.length} models</summary>
-                    <ul class="lb3-models">${models.slice(0, 20).map((m) => html`<li key=${m}>${m}</li>`)}
-                    ${models.length > 20 ? html`<li class="lb3-detail">+${models.length - 20} more</li>` : null}</ul>
+                ${models.length ? html`<details><summary aria-label=${models.length + ' free models for ' + (t.name || t.provider)}>
+                    ${models.length} free models</summary>
+                    <ul class="lb3-models" tabindex="0">${models.map((m) => html`<li key=${m}>${m}</li>`)}</ul>
                   </details>` : null}
                 <div class="lb3-actions">
                   ${extLink(t.website, 'Site')}
-                  <${Button} variant="ghost" sm onClick=${() => openProviders(t.provider)}>Open in Providers<//>
+                  <${Button} variant="primary" sm disabled=${!!addBusy}
+                    onClick=${() => addClick(t)}>${addBusy === t.provider ? 'Adding…' : 'Add'}<//>
                 </div>
               </div>
             </article>`;
           })}</div>`
           : html`<${Empty} icon="request_quote" title="No free-tier providers match"
               text="Clear the search or filters."
-              action=${html`<${Button} variant="ghost" onClick=${() => { setQ(''); setCat('all'); setConn('all'); }}>Clear filters<//>`} />`}`}
+              action=${html`<${Button} variant="ghost" onClick=${() => { setQ(''); setCat('all'); }}>Clear filters<//>`} />`}`}
         <${Card} title="Discovered candidates"
           sub="Free providers found in external catalogs — candidates only, never auto-enabled"
           actions=${html`<${Button} variant="ghost" icon="refresh" onClick=${refreshDiscovery}>Refresh catalogs<//>`}>
@@ -2725,8 +2809,7 @@
                 if (col.key === 'quota') return html`<span class="lb3-detail">${quotaText(c.quota)}</span>`;
                 if (col.key === 'models') return models.length
                   ? html`<details><summary aria-label=${models.length + ' models for ' + (c.name || c.id)}>${models.length} models</summary>
-                      <ul class="lb3-models">${models.slice(0, 12).map((m) => html`<li key=${m}>${m}</li>`)}
-                      ${models.length > 12 ? html`<li class="lb3-detail">+${models.length - 12} more</li>` : null}</ul></details>`
+                      <ul class="lb3-models" tabindex="0">${models.map((m) => html`<li key=${m}>${m}</li>`)}</ul></details>`
                   : '—';
                 if (col.key === 'eligibility') return html`<div class="lb3-chips">
                   <${Badge} status=${c.auto_free_eligible ? 'ok' : ''}>${c.auto_free_eligible ? 'auto-free eligible' : 'not auto-free eligible'}<//>
@@ -2744,6 +2827,23 @@
                 return html`<${Button} variant="ghost" sm ariaLabel=${'Probe ' + (c.name || c.id)}
                   onClick=${() => { setProbeFor(c); setProbeModel(models[0] || ''); setProbeResult(null); }}>Probe<//>`;
               }} />`}
+        <//>
+        <${Drawer} open=${!!addFor} title=${addFor ? 'Add — ' + (addFor.tier.name || addFor.tier.provider) : 'Add'}
+          onClose=${() => setAddFor(null)}
+          footer=${addFor && !addFor.executor ? html`<div class="lb3-actions">
+            <${Button} variant="ghost" onClick=${() => setAddFor(null)}>Cancel<//>
+            <${Button} variant="primary" disabled=${!!addBusy} onClick=${addSubmit}>${addBusy ? 'Adding…' : 'Add provider'}<//>
+          </div>` : null}>
+          ${addFor ? html`<div class="lb3-form">
+            ${addFor.executor ? html`<p class="lb3-note">This provider has no OpenAI-compatible API root — it needs a dedicated executor and cannot be added yet.</p>`
+            : html`
+            <p class="lb3-note">One click adds the connection with catalog quota defaults and keeps only models that answer.</p>
+            ${addFor.p.keyRequired !== false ? html`<${Field} id="ft-add-key" label="API key">
+              <input class="ui-input" type="password" id="ft-add-key" autocomplete="off" /><//>` : null}
+            ${!addFor.p.resolvedBaseUrl ? html`<${Field} id="ft-add-base" label="Base URL">
+              <input class="ui-input" id="ft-add-base" autocomplete="off" placeholder="https://…/v1" /><//>` : null}
+            ${addError ? html`<div class="ui-error" role="alert">${addError}</div>` : null}`}
+          </div>` : null}
         <//>
         <${Drawer} open=${!!probeFor} title=${probeFor ? 'Probe — ' + (probeFor.name || probeFor.id) : 'Probe'}
           onClose=${() => { const i = document.getElementById('lb3-probe-key'); if (i) i.value = ''; setProbeFor(null); }}

@@ -247,8 +247,13 @@ fn preview_config(
         return Ok(c);
     };
     if stack {
-        if let Some(v) = obj.get("enabled").and_then(|v| v.as_bool()) {
-            c.enabled = v;
+        // Known-but-mistyped values error instead of silently
+        // previewing the live value: a preview that ignores the
+        // draft it was given is worse than no preview.
+        if let Some(v) = obj.get("enabled") {
+            c.enabled = v
+                .as_bool()
+                .ok_or_else(|| "enabled must be a boolean".to_string())?;
         }
         for (key, slot, profile_slot) in [
             ("default_mode", &mut c.default_mode, &mut c.default_mode_profile),
@@ -258,7 +263,10 @@ fn preview_config(
                 &mut c.auto_trigger_mode_profile,
             ),
         ] {
-            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+            if let Some(raw) = obj.get(key) {
+                let v = raw
+                    .as_str()
+                    .ok_or_else(|| format!("{key} must be a string"))?;
                 let parsed = crate::compression::CompressionMode::parse(v)
                     .ok_or_else(|| format!("unknown {key}: {v}"))?;
                 *slot = parsed;
@@ -266,7 +274,13 @@ fn preview_config(
                     crate::compression::CompressionMode::legacy_profile(v).map(str::to_string);
             }
         }
-        if let Some(v) = obj.get("auto_trigger_tokens").and_then(|v| v.as_i64()) {
+        if let Some(raw) = obj.get("auto_trigger_tokens") {
+            let v = raw
+                .as_i64()
+                .ok_or_else(|| "auto_trigger_tokens must be an integer".to_string())?;
+            if !(0..=10_000_000).contains(&v) {
+                return Err("auto_trigger_tokens must be between 0 and 10000000".into());
+            }
             c.auto_trigger_tokens = v;
         }
         if let Some(v) = obj.get("pipeline") {
@@ -323,13 +337,27 @@ fn preview_config(
         match obj.get(key) {
             Some(Value::Null) => *slot = None,
             Some(v) => {
-                if let Some(v) = v.as_str() {
-                    *slot = if v == "preset" {
-                        None
-                    } else {
-                        Some(v.to_string())
+                let v = v
+                    .as_str()
+                    .ok_or_else(|| format!("{key} must be a string or null"))?;
+                let valid = v == "preset"
+                    || match key {
+                        "lrc_schema" => {
+                            crate::compression::lrc::schema::SchemaMode::parse(v).is_some()
+                        }
+                        "lrc_reasoning" => {
+                            crate::compression::lrc::TrimReasoning::parse(v).is_some()
+                        }
+                        _ => crate::compression::lrc::filter::FilterMode::parse(v).is_some(),
                     };
+                if !valid {
+                    return Err(format!("unknown {key}: {v}"));
                 }
+                *slot = if v == "preset" {
+                    None
+                } else {
+                    Some(v.to_string())
+                };
             }
             None => {}
         }
@@ -342,50 +370,73 @@ fn preview_config(
         match obj.get(key) {
             Some(Value::Null) => *slot = None,
             Some(v) => {
-                if let Some(v) = v.as_bool() {
-                    *slot = Some(v);
-                }
+                *slot = Some(
+                    v.as_bool()
+                        .ok_or_else(|| format!("{key} must be a boolean or null"))?,
+                );
             }
             None => {}
         }
     }
-    for (key, slot) in [
-        ("lrc_args_min_tokens", &mut c.lrc_args_min_tokens),
-        ("lrc_text_min_tokens", &mut c.lrc_text_min_tokens),
+    for (key, slot, max) in [
+        ("lrc_args_min_tokens", &mut c.lrc_args_min_tokens, 4_096i64),
+        ("lrc_text_min_tokens", &mut c.lrc_text_min_tokens, 8_192i64),
     ] {
         match obj.get(key) {
             Some(Value::Null) => *slot = None,
             Some(v) => {
-                if let Some(v) = v.as_i64() {
-                    *slot = Some(v);
+                let v = v
+                    .as_i64()
+                    .ok_or_else(|| format!("{key} must be an integer or null"))?;
+                if !(0..=max).contains(&v) {
+                    return Err(format!("{key} must be between 0 and {max}"));
                 }
+                *slot = Some(v);
             }
             None => {}
         }
     }
-    for (key, slot) in [
-        ("lrc_recent_turns", &mut c.lrc_recent_turns),
-        ("lrc_head_lines", &mut c.lrc_head_lines),
-        ("lrc_tail_lines", &mut c.lrc_tail_lines),
+    for (key, slot, max) in [
+        ("lrc_recent_turns", &mut c.lrc_recent_turns, 50u64),
+        ("lrc_head_lines", &mut c.lrc_head_lines, 500u64),
+        ("lrc_tail_lines", &mut c.lrc_tail_lines, 500u64),
     ] {
         match obj.get(key) {
             Some(Value::Null) => *slot = None,
             Some(v) => {
-                if let Some(v) = v.as_u64() {
-                    *slot = Some(v as usize);
+                let v = v
+                    .as_u64()
+                    .ok_or_else(|| format!("{key} must be an integer or null"))?;
+                if v > max {
+                    return Err(format!("{key} must be between 0 and {max}"));
                 }
+                *slot = Some(v as usize);
             }
             None => {}
         }
     }
-    if let Some(v) = obj.get("rtk_max_lines").and_then(|v| v.as_u64()) {
-        c.rtk_max_lines = (v as usize).clamp(10, 5000);
+    if let Some(raw) = obj.get("rtk_max_lines") {
+        let v = raw
+            .as_u64()
+            .ok_or_else(|| "rtk_max_lines must be an integer".to_string())?;
+        if !(10..=5_000).contains(&v) {
+            return Err("rtk_max_lines must be between 10 and 5000".into());
+        }
+        c.rtk_max_lines = v as usize;
     }
-    if let Some(v) = obj.get("min_message_length").and_then(|v| v.as_u64()) {
+    if let Some(raw) = obj.get("min_message_length") {
+        let v = raw
+            .as_u64()
+            .ok_or_else(|| "min_message_length must be an integer".to_string())?;
+        if v > 1_000_000 {
+            return Err("min_message_length must be at most 1000000".into());
+        }
         c.min_message_length = v as usize;
     }
-    if let Some(v) = obj.get("preserve_system_prompt").and_then(|v| v.as_bool()) {
-        c.preserve_system_prompt = v;
+    if let Some(raw) = obj.get("preserve_system_prompt") {
+        c.preserve_system_prompt = raw
+            .as_bool()
+            .ok_or_else(|| "preserve_system_prompt must be a boolean".to_string())?;
     }
     if let Some(v) = obj.get("caveman_intensity").and_then(|v| v.as_str()) {
         if v != "lite" {
@@ -728,6 +779,28 @@ mod tests {
         assert!(!config.lrc_dump, "preview must never write dump files");
         assert_eq!(config.lrc_profile, "extreme");
         assert!(preview_config(&base, &json!({"caveman_intensity": "ultra"}), false).is_err());
+    }
+
+    #[test]
+    fn preview_config_rejects_mistyped_and_out_of_range_draft_values() {
+        let base = crate::compression::CompressionConfig::default();
+        for bad in [
+            json!({"enabled": "yes"}),
+            json!({"default_mode": 3}),
+            json!({"auto_trigger_tokens": -5}),
+            json!({"auto_trigger_tokens": "5000"}),
+            json!({"rtk_max_lines": 5}),
+            json!({"min_message_length": 2000000}),
+            json!({"lrc_schema": "banana"}),
+            json!({"lrc_retire_args": "yes"}),
+            json!({"lrc_recent_turns": 999}),
+            json!({"preserve_system_prompt": 1}),
+        ] {
+            assert!(
+                preview_config(&base, &bad, true).is_err(),
+                "draft {bad} must error, not silently preview the live value"
+            );
+        }
     }
 
     #[test]

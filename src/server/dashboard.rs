@@ -2114,6 +2114,35 @@ fn chrono_now() -> String {
     format!("{secs}")
 }
 
+
+/// Models shown on the Free Tiers page: only models that are actually free.
+///
+/// A synced provider list contains the whole paid catalogue too, so it
+/// cannot be shown verbatim. A model counts when the free catalog lists it
+/// active for this provider (regular ids included — e.g. Cloudflare/Gemini
+/// models are free inside the tier quota), or when pricing/name says
+/// zero-cost (`:free`, `-free`, catalogued $0).
+fn free_tier_models(
+    provider: &str,
+    candidates: Vec<String>,
+    catalog_free: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut models: Vec<String> = catalog_free.iter().cloned().collect();
+    for model in candidates {
+        let lower = model.to_ascii_lowercase();
+        if catalog_free.contains(&model)
+            || lower.ends_with(":free")
+            || lower.ends_with("/free")
+            || crate::router::combo::is_free_model(provider, &model)
+        {
+            models.push(model);
+        }
+    }
+    models.sort();
+    models.dedup();
+    models
+}
+
 /// `GET /v1/free-tiers` — free-tier catalog for the Free-tiers page.
 ///
 /// Parity: the original's `/dashboard/free-tiers` budget card
@@ -2131,6 +2160,7 @@ pub async fn free_tiers(
         return e.into();
     }
     let catalog = provider_catalog_value();
+    let free_catalog = crate::free_catalog::merged_from_data_dir(&state.config.data_dir);
     let connections = state.provider_connections.all_unmasked();
     let mut tiers = Vec::new();
     let mut by_category: std::collections::BTreeMap<String, usize> =
@@ -2154,8 +2184,21 @@ pub async fn free_tiers(
                 models.extend(c.model_list.clone());
                 models.extend(c.synced_models.clone());
             }
-            models.sort();
-            models.dedup();
+            let slug = crate::registry::short_provider_slug(id);
+            let catalog_free: std::collections::HashSet<String> = free_catalog
+                .providers
+                .iter()
+                .filter(|entry| {
+                    entry.id == id
+                        || entry.id == slug
+                        || entry.id.strip_suffix("-free") == Some(id)
+                        || entry.id.strip_suffix("-free") == Some(slug)
+                })
+                .flat_map(|entry| entry.models.iter())
+                .filter(|model| model.status == "active")
+                .map(|model| model.id.clone())
+                .collect();
+            let models = free_tier_models(id, models, &catalog_free);
             *by_category
                 .entry(p.get("category").and_then(|v| v.as_str()).unwrap_or("apikey").to_string())
                 .or_default() += 1;
@@ -4561,4 +4604,33 @@ fn analytics_entries_merge_durable_and_ring_without_double_counting() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].prompt_tokens, 30);
 }
+}
+
+#[cfg(test)]
+mod free_tier_models_tests {
+    use super::free_tier_models;
+    use std::collections::HashSet;
+
+    #[test]
+    fn only_free_models_survive() {
+        let catalog: HashSet<String> = ["@cf/meta/llama".to_string()].into_iter().collect();
+        let models = free_tier_models(
+            "openrouter",
+            vec![
+                "openai/gpt-5".into(),
+                "deepseek/deepseek-r1:free".into(),
+                "some-model-free".into(),
+                "@cf/meta/llama".into(),
+            ],
+            &catalog,
+        );
+        assert_eq!(
+            models,
+            vec![
+                "@cf/meta/llama".to_string(),
+                "deepseek/deepseek-r1:free".to_string(),
+                "some-model-free".to_string(),
+            ]
+        );
+    }
 }
