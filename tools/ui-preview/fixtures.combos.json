@@ -1,0 +1,60 @@
+{
+  "/v1/combos/managed": {
+    "combos": [
+      {"id":"combo-parent","name":"coding","strategy":"priority","enabled":true,"source":"managed","description":"Main coding chain","max_retries":1,"retry_delay_ms":250,"failover_on_429":true,
+       "targets":[
+         {"target":"anthropic/claude-sonnet-4-5","weight":0,"enabled":true,"connection_id":"conn-anthropic-main","label":"primary"},
+         {"target":"cheap-pool","weight":0,"enabled":true,"allowed_connection_ids":["conn-openai-a"]},
+         {"target":"openai/gpt-5.1","weight":20,"enabled":true,"fallback_only_on_quota_exhaustion":true}
+       ]},
+      {"id":"combo-child","name":"cheap-pool","strategy":"round-robin","enabled":true,"source":"managed",
+       "targets":[
+         {"target":"openai/gpt-5.1-mini","weight":0,"enabled":true,"allowed_connection_ids":["conn-openai-a","conn-openai-b"]},
+         {"target":"groq/llama-3.3-70b-versatile","weight":0,"enabled":true,"hidden":true},
+         {"target":"deep-nest","weight":0,"enabled":true,"connection_id":"conn-anthropic-backup"}
+       ]},
+      {"id":"combo-deep","name":"deep-nest","strategy":"weighted","enabled":true,"source":"managed",
+       "targets":[
+         {"target":"gemini/gemini-2.5-flash","weight":70,"enabled":true},
+         {"target":"anthropic/claude-haiku-4","weight":30,"enabled":false}
+       ]},
+      {"id":"combo-off","name":"parked","strategy":"smart","enabled":false,"source":"managed",
+       "targets":[{"target":"openai/gpt-4.1","weight":0,"enabled":true}]},
+      {"id":"config:legacy","name":"legacy","strategy":"priority","enabled":true,"source":"config",
+       "targets":[{"target":"anthropic/claude-opus-4-1","weight":0,"enabled":true}]}
+    ]
+  },
+  "/v1/combo-health": {
+    "sampled": 200,
+    "combos": [
+      {"combo":"coding","strategy":"priority","members":["anthropic/claude-sonnet-4-5"],"models":[],"resolved":["anthropic/claude-sonnet-4-5","openai/gpt-5.1-mini","groq/llama-3.3-70b-versatile","gemini/gemini-2.5-flash","openai/gpt-5.1","anthropic/claude-haiku-4","openai/gpt-4.1","gemini/gemini-3-pro","deepseek/deepseek-chat","deepseek/deepseek-reasoner","groq/mixtral-8x7b-32768","anthropic/claude-opus-4-1"],"requests":1240,"errors":31,"success_rate":98,"avg_latency_ms":840,"by_model":[{"model":"anthropic/claude-sonnet-4-5","requests":900,"errors":12,"avg_latency_ms":810}],"model_status":[{"model":"anthropic/claude-sonnet-4-5","state":"available","reachable":true},{"model":"openai/gpt-5.1-mini","state":"available","reachable":true},{"model":"groq/llama-3.3-70b-versatile","state":"cooldown","reachable":false}],"members_available":2},
+      {"combo":"cheap-pool","strategy":"round-robin","members":[],"models":[],"resolved":["openai/gpt-5.1-mini","groq/llama-3.3-70b-versatile"],"requests":300,"errors":4,"success_rate":99,"avg_latency_ms":420,"by_model":[],"model_status":[{"model":"openai/gpt-5.1-mini","state":"available","reachable":true},{"model":"groq/llama-3.3-70b-versatile","state":"available","reachable":true}],"members_available":2},
+      {"combo":"deep-nest","strategy":"weighted","members":[],"models":[],"resolved":["gemini/gemini-2.5-flash"],"requests":80,"errors":0,"success_rate":100,"avg_latency_ms":300,"by_model":[],"model_status":[{"model":"gemini/gemini-2.5-flash","state":"available","reachable":true}],"members_available":1},
+      {"combo":"legacy","strategy":"priority","members":[],"models":[],"resolved":["anthropic/claude-opus-4-1"],"requests":10,"errors":10,"success_rate":0,"avg_latency_ms":0,"by_model":[],"model_status":[{"model":"anthropic/claude-opus-4-1","state":"provider_down","reachable":false}],"members_available":0}
+    ]
+  },
+  "/v1/routing/trace": {"traces":[{"model":"coding","ts_ms":1797033273103},{"model":"cheap-pool","ts_ms":1797030000000}]},
+  "/v1/combo-presets": {"templates":[{"id":"auto/coding","title":"Coding","strategy":"weighted","tags":["coding"]}]},
+  "/v1/combo-studio": {
+    "combos": [
+      {"combo":"coding","healthy":true,"contextLength":200000,"modalities":["text"],"candidates":[
+        {"provider":"anthropic","model":"claude-sonnet-4-5","position":0,"available":true,"cooldownMs":0,"inFlight":1,"hasKey":true,"modelBanned":false,"modelCooldownMs":0,"supportsVision":true},
+        {"provider":"openai","model":"gpt-5.1-mini","position":1,"available":true,"cooldownMs":0,"inFlight":0,"hasKey":true,"modelBanned":false,"modelCooldownMs":0,"supportsVision":false},
+        {"provider":"groq","model":"llama-3.3-70b-versatile","position":2,"available":false,"cooldownMs":30000,"inFlight":0,"hasKey":false,"modelBanned":false,"modelCooldownMs":0,"supportsVision":false}
+      ]},
+      {"combo":"cheap-pool","healthy":true,"contextLength":128000,"modalities":["text"],"candidates":[
+        {"provider":"openai","model":"gpt-5.1-mini","position":0,"available":true,"cooldownMs":0,"inFlight":0,"hasKey":true,"modelBanned":false,"modelCooldownMs":0,"supportsVision":false}
+      ]}
+    ]
+  },
+  "/v1/combos/test": {
+    "executed": false,
+    "candidates": [
+      {"provider":"anthropic","model":"claude-sonnet-4-5","combo":"coding","position":0,"label":"primary","weight":0,"hidden":false,"quotaOnly":false,"pinnedConnectionId":"conn-anthropic-main","allowedConnectionIds":[],"available":true,"modelBanned":false,"skipReason":"pinned account is cooling down"},
+      {"provider":"openai","model":"gpt-5.1-mini","combo":"cheap-pool","position":1,"label":null,"weight":0,"hidden":false,"quotaOnly":false,"pinnedConnectionId":null,"allowedConnectionIds":["conn-openai-a"],"available":true,"modelBanned":false,"skipReason":null},
+      {"provider":"openai","model":"gpt-5.1","combo":"coding","position":2,"label":null,"weight":20,"hidden":false,"quotaOnly":true,"pinnedConnectionId":null,"allowedConnectionIds":[],"available":true,"modelBanned":false,"skipReason":null}
+    ],
+    "skipReasons": [{"step":1,"target":"anthropic/claude-sonnet-4-5","reason":"pinned account is cooling down"}],
+    "summary": null
+  }
+}

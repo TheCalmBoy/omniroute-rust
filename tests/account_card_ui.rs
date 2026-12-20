@@ -11,7 +11,7 @@ fn account_card_matches_row_actions_and_shortens_id() {
     for needle in [
         "shortId(c.id)",
         "Test message",
-        "Retest",
+        "Test key",
         "proxy:",
         "randomProxy(c)",
         "List position (no priority set)",
@@ -56,5 +56,5 @@ fn disabled_keys_are_greyed_out() {
     assert!(PROVIDERS_JS.contains(".pv2-acct.off,.pv2-row.off{opacity:.55;filter:grayscale(.7)}"));
     assert_eq!(PROVIDERS_JS.matches("(c.enabled ? '' : ' off')").count(), 2);
     assert!(KEYS_JS.contains(".keys-off { opacity: .55; filter: grayscale(.7); }"));
-    assert!(KEYS_JS.contains("k.enabled ? '' : 'keys-off'"));
+    assert!(KEYS_JS.contains("const dead = !k.enabled")); assert!(KEYS_JS.contains("dead ? 'keys-off' : ''"));
 }

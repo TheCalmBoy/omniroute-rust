@@ -78,6 +78,31 @@
   </div>
 </div>
 <div id="modal" style="display:none"><div id="modal-card" class="card"></div></div>
+<div id="boot-error" style="display:none" role="alert">
+  <div class="login-card">
+    <h2>OmniRoute</h2>
+    <p class="muted small">The dashboard did not finish loading. The gateway may still be starting, or a script failed to load.</p>
+    <button class="save" onclick="location.reload()">Reload</button>
+  </div>
+</div>
+<script>
+// Boot watchdog: #app and #login-screen both start hidden and app.js
+// reveals one. If neither is visible after 8s (hung locale/auth fetch,
+// blocked storage, failed script), say so with a way out instead of a
+// blank page. No-op on a normal boot.
+setTimeout(function () {
+  var app = document.getElementById('app');
+  var login = document.getElementById('login-screen');
+  var shown = function (el) { return el && getComputedStyle(el).display !== 'none'; };
+  if (!shown(app) && !shown(login)) {
+    var err = document.getElementById('boot-error');
+    err.style.display = 'flex';
+    err.style.alignItems = 'center';
+    err.style.justifyContent = 'center';
+    err.style.minHeight = '100vh';
+  }
+}, 8000);
+</script>
 <div id="toast"></div>
 <script type="importmap">
 {"imports":{

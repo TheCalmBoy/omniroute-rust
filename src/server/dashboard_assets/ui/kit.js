@@ -121,13 +121,21 @@ export const Popover = ({ open, onClose, label, children }) => {
   const ref = useRef(null);
   useEffect(() => {
     if (!open) return;
+    const overlay = window.uiOverlay && ref.current
+      ? window.uiOverlay.push(ref.current, 'popover') : null;
     const onDoc = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
+    const onKey = (e) => {
+      if (e.key !== 'Escape') return;
+      if (overlay && !overlay.isTop()) return; // a modal above owns Escape
+      e.stopPropagation();
+      onClose();
+    };
     document.addEventListener('mousedown', onDoc);
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     return () => {
+      if (overlay) overlay.release();
       document.removeEventListener('mousedown', onDoc);
-      document.removeEventListener('keydown', onKey);
+      document.removeEventListener('keydown', onKey, true);
     };
   }, [open]);
   if (!open) return null;
@@ -394,8 +402,11 @@ export const Drawer = ({ open, title, onClose, children, footer }) => {
   useEffect(() => {
     if (!open) return;
     const prevFocus = document.activeElement;
+    const overlay = window.uiOverlay && ref.current
+      ? window.uiOverlay.push(ref.current.parentElement, 'drawer') : null;
     const onKey = (e) => {
-      if (e.key === 'Escape') { closeRef.current(); return; }
+      if (overlay && !overlay.isTop()) return; // stacked confirm owns keys
+      if (e.key === 'Escape') { e.stopPropagation(); closeRef.current(); return; }
       if (e.key !== 'Tab' || !ref.current) return;
       const focusables = ref.current.querySelectorAll(
         'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])');
@@ -404,11 +415,12 @@ export const Drawer = ({ open, title, onClose, children, footer }) => {
       if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
       else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
     };
-    document.addEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
     const first = ref.current && ref.current.querySelector('button, [href], input, select, textarea');
     if (first) first.focus();
     return () => {
-      document.removeEventListener('keydown', onKey);
+      if (overlay) overlay.release();
+      document.removeEventListener('keydown', onKey, true);
       if (prevFocus && prevFocus.isConnected && prevFocus.focus) prevFocus.focus();
     };
   }, [open]);
@@ -442,7 +454,8 @@ export function useApi(path, deps = []) {
   useEffect(() => {
     let alive = true;
     setState((s) => ({ ...s, loading: true, error: null }));
-    const token = localStorage.getItem('omniroute_session');
+    let token = null;
+    try { token = localStorage.getItem('omniroute_session'); } catch (e) { /* storage blocked */ }
     const headers = token ? { authorization: 'Bearer ' + token } : {};
     // Shared GET cache with app.js api(): in-flight dedupe + 10s TTL.
     // reload() (nonce > 0) bypasses the read so Refresh really refreshes.

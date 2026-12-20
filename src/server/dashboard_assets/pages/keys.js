@@ -104,7 +104,7 @@
 
 .keys-name { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; }
 .keys-name > .material-symbols-outlined { font-size: 16px; color: var(--color-text-muted); flex: none; }
-.keys-name-txt { display: flex; align-items: center; gap: var(--sp-2); min-width: 0; flex: 1; }
+.keys-name-txt { display: flex; align-items: center; gap: 4px var(--sp-2); min-width: 0; flex: 1; flex-wrap: wrap; }
 .keys-name-txt b {
   font-weight: 550; min-width: 0; flex: 1;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -134,7 +134,13 @@
 .keys-key .ui-iconbtn.is-dead { opacity: .28; cursor: help; }
 .keys-key .ui-iconbtn[aria-pressed="true"] { color: var(--color-primary); }
 
-.keys-actions { display: flex; justify-content: flex-end; gap: var(--sp-1); opacity: .5; }
+.keys-actions { display: flex; justify-content: flex-end; gap: var(--sp-1); opacity: .9; }
+.keys-actions .ui-iconbtn { width: 30px; height: 30px; }
+.keys-limits { font-size: var(--fs-1); color: var(--color-text-muted); margin-top: 2px; line-height: 1.45; }
+.keys-limits .is-capped { color: var(--ui-warn); font-weight: 600; }
+.keys-limits-bar { display: flex; align-items: end; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }
+.keys-limits-bar .ui-field { gap: 4px; }
+.keys-limits-bar .ui-input { width: 130px; }
 .keys-tbl tr:hover .keys-actions,
 .keys-tbl tr:focus-within .keys-actions { opacity: 1; }
 .keys-actions .keys-danger { color: var(--ui-err); }
@@ -587,6 +593,9 @@ label.keys-opt {
   }
 
   function onDialogKey(e) {
+    // A confirm stacked over this modal owns Escape/Tab until it closes;
+    // answering here too would drop the form under the confirm.
+    if (dlg && dlg.overlay && !dlg.overlay.isTop()) return;
     if (e.key === 'Escape') {
       e.stopPropagation();
       closeDialog();
@@ -611,6 +620,7 @@ label.keys-opt {
     const root = document.getElementById('keys-dlg-root');
     const st = dlg;
     dlg = null;
+    if (st && st.overlay) st.overlay.release();
     if (root) root.innerHTML = '';
     document.removeEventListener('keydown', onDialogKey, true);
     if (st) {
@@ -643,7 +653,8 @@ label.keys-opt {
          </div>
        </div>`;
     const modal = root.querySelector('.keys-modal');
-    dlg = { modal, onClose: opts.onClose, prevFocus, prevOverflow };
+    const overlay = window.uiOverlay ? window.uiOverlay.push(root.querySelector('[data-scrim]'), 'modal') : null;
+    dlg = { modal, onClose: opts.onClose, prevFocus, prevOverflow, overlay };
     try { document.documentElement.style.overflow = 'hidden'; } catch (e) {}
     document.addEventListener('keydown', onDialogKey, true);
     root.querySelector('[data-dlg-close]').addEventListener('click', closeDialog);
@@ -690,6 +701,21 @@ label.keys-opt {
          <span class="ui-eyebrow">${esc(aw('expiry', 'Expiry'))}</span>
          ${expiryFieldHtml('ks', opts.expiresAtMs || null)}
          <span class="ui-small ui-muted" role="status">${esc(expirySummary({ expiresAtMs: opts.expiresAtMs }))}</span>
+       </div>
+       <div class="keys-limits-bar">
+         <label class="ui-field"><span>Daily spend limit (USD)</span>
+           <input class="ui-input" type="number" id="ks-daily-limit" min="0" step="0.01" inputmode="decimal"
+                  placeholder="no limit" value="${opts.dailyUsageLimitUsd == null ? '' : esc(opts.dailyUsageLimitUsd)}">
+         </label>
+         <label class="ui-field"><span>Weekly spend limit (USD)</span>
+           <input class="ui-input" type="number" id="ks-weekly-limit" min="0" step="0.01" inputmode="decimal"
+                  placeholder="no limit" value="${opts.weeklyUsageLimitUsd == null ? '' : esc(opts.weeklyUsageLimitUsd)}">
+         </label>
+         <label class="ui-check" for="ks-nolog">
+           <input type="checkbox" id="ks-nolog"${opts.noLog ? ' checked' : ''}>
+           No logging for this key
+         </label>
+         <span class="ui-help">Empty limit = no cap. A reached limit blocks priced requests until the day/week resets; unpriced models are not counted.</span>
        </div>
        <div class="keys-cols" id="ks-cols">
          <div class="keys-col">
@@ -966,11 +992,21 @@ label.keys-opt {
             saveBtn.disabled = false;
             return;
           }
+          const readLimit = (id) => {
+            const raw = (qs(m, id).value || '').trim();
+            if (!raw) return null;
+            const v = Number(raw);
+            if (!Number.isFinite(v) || v < 0) throw new Error('Spend limits must be a non-negative USD amount, or empty for no limit.');
+            return v;
+          };
           await opts.onSave({
             mode,
             models: Array.from(selModels).sort(),
             combos: Array.from(selCombos).sort(),
             expiresAtMs,
+            dailyUsageLimitUsd: readLimit('#ks-daily-limit'),
+            weeklyUsageLimitUsd: readLimit('#ks-weekly-limit'),
+            noLog: !!qs(m, '#ks-nolog').checked,
           });
           closeDialog();
         } catch (e) {
@@ -1006,16 +1042,59 @@ label.keys-opt {
   const allowedCombos = (k) => (Array.isArray(k.allowedCombos) ? k.allowedCombos : []);
   const scopeCount = (k) => allowedModels(k).length + allowedCombos(k).length;
 
+  // Spend caps are enforced server-side (security.rs spend_limit_exceeded:
+  // spent >= limit blocks priced requests), but status_of() never mentions
+  // them, so a capped key used to read as a green "active". Derive the
+  // capped state from the same fields the server sends.
+  const numOrNull = (v) => (v == null || v === '' || !Number.isFinite(Number(v)) ? null : Number(v));
+  const capOf = (k) => {
+    const dailyLimit = numOrNull(k.dailyUsageLimitUsd);
+    const weeklyLimit = numOrNull(k.weeklyUsageLimitUsd);
+    const dailySpent = numOrNull(k.dailySpentUsd) || 0;
+    const weeklySpent = numOrNull(k.weeklySpentUsd) || 0;
+    const dailyHit = dailyLimit != null && dailySpent >= dailyLimit;
+    const weeklyHit = weeklyLimit != null && weeklySpent >= weeklyLimit;
+    return { dailyLimit, weeklyLimit, dailySpent, weeklySpent, dailyHit, weeklyHit,
+             capped: dailyHit || weeklyHit, hasLimit: dailyLimit != null || weeklyLimit != null };
+  };
+  const isCapped = (k) => keyStatus(k) === 'enabled' && capOf(k).capped;
+  const usd = (v) => '$' + Number(v || 0).toFixed(2);
+
   function statusChip(k) {
     const s = keyStatus(k);
+    if (s === 'enabled' && capOf(k).capped) {
+      const c = capOf(k);
+      const which = c.dailyHit && c.weeklyHit ? 'daily + weekly limit reached'
+        : c.dailyHit ? 'daily limit reached' : 'weekly limit reached';
+      return `<span class="ui-chip warn" title="${esc('Priced requests are blocked until the window resets, or the limit is raised.')}"><i class="ui-dot"></i>${esc(which)}</span>`;
+    }
     const label = {
       enabled: cw('active', 'active'),
       disabled: aw('statusDisabled', 'disabled'),
-      revoked: aw('statusRevoked', 'revoked'),
+      // Disabled restricted keys are not "revoked" — the row still has an
+      // Enable toggle. Name what the operator can undo.
+      revoked: aw('statusDisabled', 'disabled'),
       expired: aw('statusExpired', 'expired'),
     }[s] || s;
     const tone = s === 'enabled' ? 'ok' : (s === 'expired' ? 'warn' : 'err');
     return `<span class="ui-chip ${tone}"><i class="ui-dot"></i>${esc(label)}</span>`;
+  }
+
+  // One plain line under the name: what this key spent, what stops it, and
+  // whether its requests are logged. Only rendered when there is something
+  // to say, so uncapped logged keys keep the compact row.
+  function limitsLine(k) {
+    const c = capOf(k);
+    const parts = [];
+    if (c.dailyLimit != null) parts.push(`<span class="${c.dailyHit ? 'is-capped' : ''}">${esc(usd(c.dailySpent))} of ${esc(usd(c.dailyLimit))} today</span>`);
+    if (c.weeklyLimit != null) parts.push(`<span class="${c.weeklyHit ? 'is-capped' : ''}">${esc(usd(c.weeklySpent))} of ${esc(usd(c.weeklyLimit))} this week</span>`);
+    if (!c.hasLimit && Number(k.cost_usd) > 0) parts.push(esc(usd(k.cost_usd)) + ' spent in total');
+    if (k.noLog) parts.push(esc('no logging — requests with this key leave no log row'));
+    const unpriced = Number(k.unpricedRequests) || 0;
+    if (unpriced > 0 && c.hasLimit) {
+      parts.push(esc(unpriced + (unpriced === 1 ? ' unpriced request' : ' unpriced requests') + ' not counted toward the limit'));
+    }
+    return parts.length ? `<div class="keys-limits">${parts.join(' · ')}</div>` : '';
   }
 
   function scopeChip(k) {
@@ -1034,7 +1113,8 @@ label.keys-opt {
     const masked = esc(k.key || '');
     // Every interpolation below goes through esc(); the markup is built from
     // escaped strings only, so innerHTML never receives raw server text.
-    return `<tr class="${k.enabled ? '' : 'keys-off'}" data-id="${id}" data-name="${name}">
+    const dead = !k.enabled || keyStatus(k) === 'expired';
+    return `<tr class="${dead ? 'keys-off' : ''}" data-id="${id}" data-name="${name}">
       <td class="keys-name-c">
         <div class="keys-name">
           ${ICON(k.role === 'admin' ? 'vpn_key' : 'key')}
@@ -1046,13 +1126,14 @@ label.keys-opt {
             </span>
           </div>
         </div>
+        ${limitsLine(k)}
       </td>
       <td>
         <div class="keys-key">
           <code data-mask="${masked}" title="${masked}">${masked}</code>
           <button type="button" class="ui-iconbtn" data-act="reveal" aria-pressed="false"
                   title="${esc(aw('reveal', 'Reveal the secret (audited)'))}"
-                  aria-label="${esc(aw('reveal', 'Reveal the secret (audited)'))}">${ICON('lock')}</button>
+                  aria-label="${esc(aw('reveal', 'Reveal the secret (audited)') + ' — ' + (k.name || ''))}">${ICON('lock')}</button>
         </div>
       </td>
       <td><span class="keys-cell-lbl">${esc(aw('permissions', 'Access'))} </span>${scopeChip(k)}</td>
@@ -1066,16 +1147,16 @@ label.keys-opt {
         <div class="keys-actions">
           <button type="button" class="ui-iconbtn" data-act="toggle" data-on="${k.enabled ? 'true' : 'false'}"
                   title="${esc(k.enabled ? cw('disable', 'Disable') : cw('enable', 'Enable'))}"
-                  aria-label="${esc(k.enabled ? cw('disable', 'Disable') : cw('enable', 'Enable'))}">${ICON(k.enabled ? 'toggle_on' : 'toggle_off')}</button>
+                  aria-label="${esc((k.enabled ? cw('disable', 'Disable') : cw('enable', 'Enable')) + ' ' + (k.name || ''))}">${ICON(k.enabled ? 'toggle_on' : 'toggle_off')}</button>
           <button type="button" class="ui-iconbtn" data-act="scope"
                   title="${esc(aw('editScope', 'Edit model access'))}"
-                  aria-label="${esc(aw('editScope', 'Edit model access'))}">${ICON('lock_person')}</button>
+                  aria-label="${esc(aw('editScope', 'Edit model access') + ' — ' + (k.name || ''))}">${ICON('lock_person')}</button>
           <button type="button" class="ui-iconbtn" data-act="rotate"
                   title="${esc(aw('rotate', 'Rotate secret'))}"
-                  aria-label="${esc(aw('rotate', 'Rotate secret'))}">${ICON('refresh')}</button>
+                  aria-label="${esc(aw('rotate', 'Rotate secret') + ' — ' + (k.name || '') + '. The old secret stops working.')}">${ICON('refresh')}</button>
           <button type="button" class="ui-iconbtn keys-danger" data-act="delete"
                   title="${esc(aw('revoke', 'Delete key'))}"
-                  aria-label="${esc(aw('revoke', 'Delete key'))}">${ICON('delete')}</button>
+                  aria-label="${esc(aw('revoke', 'Delete key') + ' — ' + (k.name || '') + '. Clients using it stop working.')}">${ICON('delete')}</button>
         </div>
       </td>
     </tr>`;
@@ -1099,6 +1180,7 @@ label.keys-opt {
     // A dialog outlives #page (it lives on <body>); drop a stale one on render.
     const stale = document.getElementById('keys-dlg-root');
     if (stale) stale.innerHTML = '';
+    if (dlg && dlg.overlay) dlg.overlay.release();
     dlg = null;
 
     return `<div class="ui-page" id="keys-page">
@@ -1194,17 +1276,19 @@ label.keys-opt {
 
     // Status buckets come from the data, not from a fixed list: a build that
     // never expires keys should not paint an "Expired 0" segment.
-    const BUCKETS = ['active', 'disabled', 'revoked', 'expired'];
+    const BUCKETS = ['active', 'capped', 'disabled', 'expired'];
     const bucketLabel = (b) => ({
       active: cw('active', 'Active'),
+      capped: 'Limit reached',
       disabled: aw('statusDisabled', 'Disabled'),
-      revoked: aw('statusRevoked', 'Revoked'),
       expired: aw('statusExpired', 'Expired'),
     }[b] || b);
 
     function bucketOf(k) {
+      if (isCapped(k)) return 'capped';
       const s = keyStatus(k);
-      return s === 'enabled' ? 'active' : s;
+      if (s === 'enabled') return 'active';
+      return s === 'revoked' ? 'disabled' : s;
     }
 
     function activeFilterCount() {
@@ -1476,15 +1560,19 @@ label.keys-opt {
         models: allowedModels(k),
         combos: allowedCombos(k),
         expiresAtMs: expiryMs(k),
+        dailyUsageLimitUsd: numOrNull(k.dailyUsageLimitUsd),
+        weeklyUsageLimitUsd: numOrNull(k.weeklyUsageLimitUsd),
+        noLog: !!k.noLog,
         catalog: catalogCache,
         loadCatalog: () => loadCatalog(false),
-        onSave: async ({ mode, models, combos, expiresAtMs }) => {
+        onSave: async ({ mode, models, combos, expiresAtMs, dailyUsageLimitUsd, weeklyUsageLimitUsd, noLog }) => {
           // expiresAtMs must ride with the scoping fields: the PATCH handler
           // only applies update_fields (name/type/expiresAtMs) when a scoping
           // field is present. null clears the expiry server-side.
           await patchKey(k.id, {
             model_access_mode: mode, allowed_models: models, allowed_combos: combos,
             expiresAtMs: expiresAtMs == null ? null : expiresAtMs,
+            dailyUsageLimitUsd, weeklyUsageLimitUsd, noLog,
           });
           toast(cw('saved', 'saved'));
           await load();
@@ -1776,6 +1864,7 @@ label.keys-opt {
     injectCss();
     const stale = document.getElementById('keys-dlg-root');
     if (stale) stale.innerHTML = '';
+    if (dlg && dlg.overlay) dlg.overlay.release();
     dlg = null;
 
     return `<div class="ui-page" id="ep-page">
@@ -1784,7 +1873,7 @@ label.keys-opt {
           <h1>${esc(ew('title', 'Endpoints'))}</h1>
         </div>
         <div class="ui-phead-actions">
-          <a class="ui-btn primary" id="ep-test" href="#" target="_blank" rel="noopener">${ICON('play_arrow')}${esc(ew('testEndpoint', 'Test endpoint'))}</a>
+          <a class="ui-btn primary" id="ep-test" href="/v1/models" target="_blank" rel="noopener">${ICON('play_arrow')}${esc(ew('testEndpoint', 'Test endpoint'))}</a>
         </div>
       </div>
 
@@ -1824,9 +1913,24 @@ label.keys-opt {
 
   function epCard(e, rootUrl) {
     const title = EP_TITLES[e.id] || String(e.id || '').replace(/-/g, ' ');
-    const desc = EP_DESC[e.id] || '';
+    let desc = EP_DESC[e.id] || '';
     const url = rootUrl + (e.path || '');
     const models = Number(e.models || 0);
+    // The catalogue count is not always models: for media/search schemes the
+    // server counts connected providers that offer the capability.
+    const providerCounted = ['search', 'embeddings', 'images-generations', 'images-edits',
+      'images-upscale', 'videos', 'videos-generations', 'music-generations',
+      'audio-transcriptions', 'audio-translations', 'audio-speech',
+      'speech-to-text', 'text-to-speech', 'ocr'].includes(e.id);
+    let meta = '';
+    if (e.id === 'search') {
+      desc = 'POST a query, or use model search/auto in chat.';
+      meta = models > 0
+        ? fmtInt(models) + (models === 1 ? ' search provider connected' : ' search providers connected')
+        : 'No search provider connected yet — connect one on Providers first.';
+    } else if (models > 0) {
+      meta = fmtInt(models) + ' ' + (providerCounted ? (models === 1 ? 'provider' : 'providers') : cw('models', 'models'));
+    }
     return `<article class="keys-epcard" data-ep="${esc(e.id)}">
       <div class="keys-epcard-head">
         <span class="keys-epcard-title">${esc(title)}</span>
@@ -1836,8 +1940,33 @@ label.keys-opt {
       </div>
       <code class="keys-epcard-url">${esc(url)}</code>
       ${desc ? `<div class="keys-epcard-desc">${esc(desc)}</div>` : ''}
-      ${models > 0 ? `<div class="keys-epcard-meta">${fmtInt(models)} ${esc(cw('models', 'models'))}</div>` : ''}
+      ${meta ? `<div class="keys-epcard-meta">${esc(meta)}</div>` : ''}
     </article>`;
+  }
+
+  // HTTP MCP is a real route (POST /mcp, src/server/mcp.rs) that the
+  // endpoint catalogue does not list, so the page renders it directly:
+  // transport, auth, and the read-only tools, in plain words.
+  function mcpGroup(rootUrl) {
+    const url = rootUrl + '/mcp';
+    const tools = ['list_models', 'list_combos', 'usage_summary', 'health', 'selection_stats', 'quota_learned'];
+    return `<div class="keys-epgroup">
+      <div class="keys-epgroup-head"><h2>MCP</h2>
+        <span class="ui-muted ui-small">1 endpoint</span></div>
+      <div class="keys-epgrid">
+        <article class="keys-epcard" data-ep="mcp">
+          <div class="keys-epcard-head">
+            <span class="keys-epcard-title">MCP over HTTP</span>
+            <button type="button" class="ui-iconbtn" data-copy-url="${esc(url)}"
+                    title="${esc(cw('copy', 'Copy'))} ${esc(url)}"
+                    aria-label="${esc(cw('copy', 'Copy'))} ${esc(url)}">${ICON('content_copy')}</button>
+          </div>
+          <code class="keys-epcard-url">POST ${esc(url)}</code>
+          <div class="keys-epcard-desc">Point an MCP client at this URL (streamable HTTP, JSON-RPC). It needs an admin API key or dashboard session as its Bearer token — a normal inference key is not enough. Read-only tools: ${esc(tools.join(', '))}. No tool returns provider keys or secrets. A local stdio transport is also available as <code>omniroute mcp</code>.</div>
+          <div class="keys-epcard-meta">${tools.length} read-only tools</div>
+        </article>
+      </div>
+    </div>`;
   }
 
   async function endpointsAfter() {
@@ -1900,17 +2029,19 @@ label.keys-opt {
       const base = ((v.active && v.active.public) || '') || (location.origin + '/v1');
       const rootUrl = base.replace(/\/v1\/?$/, '');
       const list = Array.isArray(v.endpoints) ? v.endpoints : [];
+      testEl.href = rootUrl + '/v1/models';
       if (!list.length) {
         catalogEl.innerHTML =
           `<div class="ui-card"><div class="ui-empty">
              ${ICON('link')}
              <div>${esc(ew('emptyCatalog', 'No endpoints.'))}</div>
-           </div></div>`;
+           </div></div>` + mcpGroup(rootUrl);
         return;
       }
       const byId = {};
-      list.forEach((e) => { byId[e.id] = e; });
-      catalogEl.innerHTML = EP_GROUPS.map(([label, ids]) => {
+      list.forEach((e) => { if (e && e.id && !byId[e.id]) byId[e.id] = e; });
+      const known = new Set(EP_GROUPS.flatMap(([, ids]) => ids));
+      const groups = EP_GROUPS.map(([label, ids]) => {
         const cards = ids.filter((id) => byId[id]).map((id) => epCard(byId[id], rootUrl));
         if (!cards.length) return '';
         return `<div class="keys-epgroup">
@@ -1920,8 +2051,21 @@ label.keys-opt {
             </div>
             <div class="keys-epgrid">${cards.join('')}</div>
           </div>`;
-      }).join('');
-      testEl.href = rootUrl + '/models';
+      });
+      // Anything the catalogue serves that this page has no group for still
+      // renders — dropping it made new endpoints undiscoverable.
+      const unknown = Object.keys(byId).filter((id) => !known.has(id)).sort();
+      if (unknown.length) {
+        groups.push(`<div class="keys-epgroup">
+            <div class="keys-epgroup-head">
+              <h2>Other</h2>
+              <span class="ui-muted ui-small">${unknown.length} ${unknown.length === 1 ? 'endpoint' : 'endpoints'}</span>
+            </div>
+            <div class="keys-epgrid">${unknown.map((id) => epCard(byId[id], rootUrl)).join('')}</div>
+          </div>`);
+      }
+      groups.push(mcpGroup(rootUrl));
+      catalogEl.innerHTML = groups.join('');
     }
 
     function tunnels(v) {
@@ -1961,7 +2105,7 @@ label.keys-opt {
            </div>
            <span></span>
            <div class="keys-prompt" id="ep-prompt-box" hidden>
-             <textarea class="ui-textarea" id="ep-prompt-text" rows="4"
+             <textarea class="ui-textarea" id="ep-prompt-text" rows="4" aria-label="${esc(ew('customPrompt', 'Custom system prompt'))}"
                        placeholder="${esc(ew('customPromptPlaceholder', 'You are a concise assistant…'))}">${esc(prompt)}</textarea>
              <div class="keys-row-v">
                <button type="button" class="ui-btn" id="ep-prompt-save">${esc(cw('save', 'Save'))}</button>
@@ -1991,15 +2135,22 @@ label.keys-opt {
           msg.textContent = errText(e);
         }
       };
-      toggle.addEventListener('click', () => {
+      const confirmClear = async () => {
+        if (!v.customSystemPrompt) return true;
+        return window.uiConfirmDialog
+          ? window.uiConfirmDialog('Clear custom system prompt?',
+              'Turning this off deletes the saved prompt. This cannot be undone.', 'Delete prompt')
+          : true;
+      };
+      toggle.addEventListener('click', async () => {
         const on = toggle.getAttribute('aria-pressed') === 'true';
-        if (on) { save(''); return; }
+        if (on) { if (await confirmClear()) save(''); return; }
         box.hidden = false;
         try { text.focus(); } catch (e) {}
       });
-      qs(gatewayEl, '#ep-prompt-save').addEventListener('click', () => {
+      qs(gatewayEl, '#ep-prompt-save').addEventListener('click', async () => {
         const value = (text.value || '').trim();
-        if (!value) { save(''); return; }
+        if (!value) { if (await confirmClear()) save(''); return; }
         save(value);
       });
     }

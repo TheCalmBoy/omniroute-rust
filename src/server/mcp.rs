@@ -476,8 +476,11 @@ fn usage_summary(state: &AppState, arguments: &Value) -> Result<Value, ToolError
     let mut completion_tokens: u64 = 0;
     let mut succeeded: u64 = 0;
     let mut latency_total: u64 = 0;
-    // served model -> (requests, tokens); provider -> (requests, tokens)
-    let mut by_model: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    // (provider, served model) -> (requests, tokens): the same model
+    // name via two providers is two rows (same rule as
+    // /v1/usage/analytics); provider -> (requests, tokens)
+    let mut by_model: std::collections::BTreeMap<(String, String), (u64, u64)> =
+        Default::default();
     let mut by_provider: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
     for e in &entries {
         prompt_tokens += e.prompt_tokens;
@@ -490,12 +493,11 @@ fn usage_summary(state: &AppState, arguments: &Value) -> Result<Value, ToolError
         // Attribute to what actually served, not the combo name asked for
         // (same rule as /v1/usage/analytics).
         let served = e.routed_model.clone().unwrap_or_else(|| e.model.clone());
-        let m = by_model.entry(served).or_default();
+        let provider = e.provider.clone().unwrap_or_else(|| "(unrouted)".to_string());
+        let m = by_model.entry((provider.clone(), served)).or_default();
         m.0 += 1;
         m.1 += tokens;
-        let p = by_provider
-            .entry(e.provider.clone().unwrap_or_else(|| "(unrouted)".to_string()))
-            .or_default();
+        let p = by_provider.entry(provider).or_default();
         p.0 += 1;
         p.1 += tokens;
     }
@@ -519,6 +521,20 @@ fn usage_summary(state: &AppState, arguments: &Value) -> Result<Value, ToolError
             cum_latency += aggregate.latency_total;
         }
     }
+    let mut by_model_rows: Vec<Value> = by_model
+        .into_iter()
+        .map(|((provider, model), (requests, tokens))| {
+            json!({"provider": provider, "model": model,
+                   "requests": requests, "tokens": tokens})
+        })
+        .collect();
+    by_model_rows.sort_by(|a, b| {
+        b["requests"].as_u64().unwrap_or(0)
+            .cmp(&a["requests"].as_u64().unwrap_or(0))
+            .then_with(|| a["provider"].as_str().cmp(&b["provider"].as_str()))
+            .then_with(|| a["model"].as_str().cmp(&b["model"].as_str()))
+    });
+    by_model_rows.truncate(20);
     Ok(json!({
         "recent": {
             "entries": recent,
@@ -531,7 +547,7 @@ fn usage_summary(state: &AppState, arguments: &Value) -> Result<Value, ToolError
             "completionTokens": completion_tokens,
             "totalTokens": prompt_tokens + completion_tokens,
             "avgLatencyMs": latency_total.checked_div(recent).unwrap_or(0),
-            "byModel": top(by_model, "model"),
+            "byModel": by_model_rows,
             "byProvider": top(by_provider, "provider"),
         },
         "cumulative": {
