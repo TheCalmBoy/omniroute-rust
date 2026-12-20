@@ -427,7 +427,11 @@
       .cb-more-row { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; padding: var(--sp-2); font-size: var(--fs-2); color: var(--color-text-muted); }
 
       /* combos editor (Preact) */
-      .cb-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--sp-3); }
+      .cb-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: var(--sp-3); }
+      /* Grid items default to min-width:auto, so a number input's intrinsic
+         width overflowed its column and overlapped the next field. */
+      .cb-form-grid > .ui-field { min-width: 0; }
+      .cb-form-grid .ui-input { width: 100%; min-width: 0; box-sizing: border-box; }
       .cb-strategy-field { grid-column: 1 / -1; }
       .cb-strategies { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); gap: var(--sp-2); }
       .cb-strategy { display: flex; gap: var(--sp-2); align-items: flex-start; border: 1px solid var(--color-border);

@@ -414,7 +414,7 @@
     document.querySelectorAll('#st-page [data-path]').forEach((el) => { el.disabled = true; });
     try {
       const localPatch = d.patch.ui;
-      let saved = await api('/v1/settings', {
+      let saved = await apiDetailed('/v1/settings', {
         method: 'PATCH',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(d.patch),
@@ -1019,7 +1019,7 @@
               { passphrase: readVaultPass() });
             unlocked = true;
           }
-          await api('/v1/security/secret-redaction', { method: 'PUT',
+          await apiDetailed('/v1/security/secret-redaction', { method: 'PUT',
             headers: { 'content-type': 'application/json' }, body: JSON.stringify(cfg) });
           setDraft(null);
           clearVaultPass();
@@ -1084,15 +1084,29 @@
         if (!valid || busy) return;
         setBusy(true); setMsg(null);
         try {
-          await api('/v1/auth/change-password', { method: 'POST',
-            headers: { 'content-type': 'application/json' },
+          // Direct fetch, not api(): a wrong current password is a 401
+          // while the session is still valid, and api()'s 401-retry
+          // POSTed the change twice for one click (vault/CORS pattern).
+          const token = localStorage.getItem('omniroute_session');
+          const headers = { 'content-type': 'application/json' };
+          if (token) headers.authorization = 'Bearer ' + token;
+          const r = await fetch('/v1/auth/change-password', { method: 'POST', headers,
             body: JSON.stringify({ current_password: cur, new_password: next }) });
+          if (window.__apiCache) window.__apiCache.clear();
+          if (!r.ok) {
+            let j = null;
+            try { j = await r.json(); } catch (e) { /* empty/plain body */ }
+            const detail = j && typeof j.error === 'string' ? j.error
+              : (j && j.error && j.error.message) || '';
+            throw new Error(r.status === 401 ? 'Failed — check the current password.'
+              : detail || ('Failed (HTTP ' + r.status + ').'));
+          }
           setCur(''); setNext('');
           setMsg({ ok: true, text: 'Password updated.' });
           try { toast('Password changed'); } catch (e) {}
           load.reload();
         } catch (e) {
-          setMsg({ ok: false, text: 'Failed — check the current password.' });
+          setMsg({ ok: false, text: String((e && e.message) || 'Failed — check the current password.').slice(0, 240) });
         } finally { setBusy(false); }
       }
       return html`<${Shell} title="Security"
