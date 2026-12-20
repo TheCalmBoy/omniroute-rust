@@ -1348,7 +1348,15 @@ impl Config {
                 .and_then(|c| c.base_url.as_deref())
                 .or_else(|| self.tuning.get(&id).and_then(|t| t.base_url.as_deref()))
                 .is_some_and(|base| !is_usable_base_url(base));
-            if (local || has_key) && !placeholder_base {
+            // Local lanes (Ollama/LM Studio) are normal listed
+            // providers, but mere registration must not make them
+            // routable candidates — only an explicit credential,
+            // tuning entry, or dashboard connection opts them in.
+            // Otherwise every request expands onto a possibly-absent
+            // 127.0.0.1 runtime and quota-gated answers turn into 502s.
+            let local_configured = self.credentials.contains_key(&id)
+                || self.tuning.contains_key(&id);
+            if ((local && local_configured) || has_key) && !placeholder_base {
                 out.push(id);
             }
         }
