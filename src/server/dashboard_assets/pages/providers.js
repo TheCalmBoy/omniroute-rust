@@ -377,7 +377,22 @@
           api('/v1/models').catch(() => ({ data:[] })),
           api('/v1/account-quotas').catch(() => null),
           api('/v1/quota/usage').catch(() => null) ]).then(([quota, models, acct, usage]) => {
-          const quotas = {}; arr(quota && quota.accounts).forEach((a) => { if (a && a.provider) quotas[a.provider] = a; });
+          // Cutoff is per account: aggregate eligible accounts (hits and
+          // capacity both sum) instead of last-account-wins, which compared
+          // one account's cap against provider-wide hits.
+          const quotas = {}; const sevRank = { critical: 0, warning: 1, healthy: 2, unknown: 3 };
+          arr(quota && quota.accounts).forEach((a) => {
+            if (!a || !a.provider) return;
+            const q = quotas[a.provider] || (quotas[a.provider] = { ...a, windowHits: 0,
+              cutoff: 0, cutoffAccounts: 0, cutoffPerAccount: 0, severity: 'unknown' });
+            if (a.balance != null && q.balance == null) { q.balance = a.balance; q.currency = a.currency; }
+            if ((sevRank[a.severity] ?? 3) < (sevRank[q.severity] ?? 3)) q.severity = a.severity;
+            const cap = num(a.cutoff);
+            if (cap > 0 && a.enabled !== false && a.hasKey !== false) {
+              q.windowHits += num(a.windowHits); q.cutoff += cap;
+              q.cutoffAccounts++; q.cutoffPerAccount = Math.max(q.cutoffPerAccount, cap);
+            }
+          });
           // /v1/account-quotas returns { groups: [{ probe, accounts: [row] }] }
           // where each row is one credential with accounts[{connectionId}],
           // windows[] and balance.
@@ -1017,7 +1032,7 @@
               ${!hasFacts ? html`<span>${g.st.ok ? 'no errors reported' : 'all accounts disabled'}</span>` : null}
             </div>
             ${qPct != null ? html`<div class="pv2-qbar">
-              <span class="row"><span>Local window${quota.severity ? ' · ' + quota.severity : ''}</span><span><b>${quota.windowHits}</b>/${quota.cutoff} hits · ${qPct}%</span></span>
+              <span class="row"><span>Local window${quota.severity ? ' · ' + quota.severity : ''}</span><span><b>${quota.windowHits}</b>/${quota.cutoff} hits · ${qPct}% · ${quota.cutoffPerAccount}/account</span></span>
               <span class="track"><span class=${'fill' + (qPct >= 90 ? ' err' : qPct >= 70 ? ' warn' : '')}
                 style=${'display:block;width:' + qPct + '%'}></span></span></div>`
               : quota.severity && quota.severity !== 'unknown' ? html`<div class="pv2-tilefacts">

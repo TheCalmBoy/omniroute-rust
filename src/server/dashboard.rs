@@ -3302,9 +3302,23 @@ pub async fn provider_quotas(
         };
         let available = verdict == "available";
         let active = available;
-        let hits = state.rate.hit_count(&p.id);
+        // The cutoff is per account (each account gets its own), and
+        // admission enforces it in the quota tracker's rpm
+        // limiter — so hits/severity must read that same per-account
+        // counter, not the provider-wide rate window. Comparing total
+        // provider hits to one account's cutoff marked every sibling
+        // critical once their combined traffic crossed a single cap.
+        let hits = state
+            .quota
+            .used(
+                &connection.provider,
+                &connection.id,
+                "rpm",
+                crate::router::quota::now_ms(),
+            )
+            .unwrap_or(0);
         let severity = crate::server::combos_admin::QuotaStore::severity(
-            hits as u64,
+            hits,
             ov.and_then(|o| o.cutoff),
         );
         match severity {
@@ -3326,9 +3340,9 @@ pub async fn provider_quotas(
             "verdict": verdict,
             "retryAfterMs": retry_after_ms,
             "quotaAvailable": false,
-            "usageScope": "provider",
-            "quotaStatus": "Provider quota fetching is not implemented; counters below are local provider-wide request activity",
-            "windowHits": hits as u64,
+            "usageScope": "account",
+            "quotaStatus": "Provider quota fetching is not implemented; counters below are this account's local request activity, and the cutoff applies per account",
+            "windowHits": hits,
             "concurrent": concurrent,
             "cooldownMs": cooldown,
             "severity": severity,
@@ -3339,6 +3353,7 @@ pub async fn provider_quotas(
             "balance": ov.and_then(|o| o.balance),
             "currency": ov.and_then(|o| o.currency.clone()),
             "cutoff": ov.and_then(|o| o.cutoff),
+            "cutoffScope": "account",
             "note": ov.and_then(|o| o.note.clone()),
             "updatedAtMs": ov.map(|o| o.updated_at_ms).unwrap_or(0),
         }));
@@ -3355,6 +3370,7 @@ pub async fn provider_quotas(
                 "available": false,
                 "verdict": "not-connected",
                 "retryAfterMs": 0,
+                "usageScope": "account",
                 "windowHits": 0,
                 "concurrent": 0,
                 "cooldownMs": 0,
@@ -3364,6 +3380,7 @@ pub async fn provider_quotas(
                 "balance": ov.balance,
                 "currency": ov.currency.clone(),
                 "cutoff": ov.cutoff,
+                "cutoffScope": "account",
                 "note": ov.note.clone(),
                 "updatedAtMs": ov.updated_at_ms,
             }));

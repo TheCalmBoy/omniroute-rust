@@ -4681,6 +4681,11 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         .find(|a| a["provider"] == "openai-compatible-beta").expect("account present");
     assert_eq!(acct["currency"], "CNY");
     assert!(acct["severity"].is_string());
+    // Cutoff is per account: payload says so, and windowHits is that
+    // account's own counter, not provider-wide activity repeated per row.
+    assert_eq!(acct["usageScope"], "account");
+    assert_eq!(acct["cutoffScope"], "account");
+    assert!(acct["windowHits"].is_number());
 
     // Only connected providers may appear. The runtime snapshot enumerates the
     // whole registry, so an unfiltered page advertised every built-in provider
