@@ -79,11 +79,11 @@
 .pv2-facts dt{color:var(--color-text-muted)} .pv2-facts dd{margin:0;overflow-wrap:anywhere}
 .pv2-models{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:6px;list-style:none;margin:0;padding:0}
 .pv2-mgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(215px,100%),1fr));gap:var(--sp-2)}
-.pv2-mcard{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-2) var(--sp-3);display:grid;gap:6px;align-content:start;background:var(--color-surface)} .pv2-mcard:hover{border-color:var(--color-text-muted)} .pv2-mcard .pv2-acts{border-top:1px solid var(--table-cell-border);padding-top:4px}
+.pv2-mcard{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-2) var(--sp-3);display:flex;flex-direction:column;gap:6px;background:var(--color-surface);min-width:0} .pv2-mcard .pv2-chips{flex:0 0 auto} .pv2-mcard .pv2-acts{margin-top:auto} .pv2-mcard:hover{border-color:var(--color-text-muted)} .pv2-mcard .pv2-acts{border-top:1px solid var(--table-cell-border);padding-top:4px}
 .pv2-mcard.is-hidden{border-style:dashed;opacity:.55;filter:grayscale(.7)} .pv2-mcard.is-hidden:hover,.pv2-mcard.is-hidden:focus-within{opacity:.85;filter:grayscale(.3)}
 .pv2-mcard-top{display:flex;justify-content:space-between;gap:var(--sp-2);align-items:flex-start}
 .pv2-mname{overflow-wrap:anywhere;font-size:var(--fs-2);font-weight:650}
-.pv2-mtestslot{min-height:22px;display:flex;align-items:center;min-width:0} .pv2-mtestslot .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pv2-mtestslot{min-height:22px;display:flex;flex-wrap:wrap;align-items:flex-start;min-width:0} .pv2-mtestslot .ui-badge{max-width:100%;white-space:normal;overflow-wrap:anywhere;height:auto;line-height:1.35;text-align:left;border-radius:8px;padding:4px 8px}
 .pv2-qerr{color:#f2b04e;font-size:11.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0} .pv2-summary .warn{max-width:min(520px,100%);min-width:0;overflow:hidden;text-overflow:ellipsis}
 .pv2-models li{border:1px solid var(--color-border);border-radius:var(--r-1);padding:6px 8px;font-size:var(--fs-2);overflow-wrap:anywhere}
 .pv2-stack{display:grid;gap:var(--sp-3)}
@@ -268,6 +268,13 @@
   const isCookieProv = (p) => !!p && (p.auth === 'cookie' || p.category === 'web-cookie'
     || p.authType === 'cookie');
   const cBase = (c) => c.baseUrl || c.base_url || '';
+  // Local gateways split in two: requiresBaseUrl ones (9router…) have
+  // no usable default, so their target shows upfront/required, never
+  // buried in Advanced. isLocal alone (ollama, LM Studio) ships a
+  // default baseUrl the backend accepts blank — show that default,
+  // never demand typing it back.
+  const needsBaseOf = (p) => !!(p && p.requiresBaseUrl === true);
+  const keyOptionalOf = (p) => !!(p && p.keyRequired === false);
   const cProxy = (c) => c.proxyUrl || c.proxy_url || '';
   const shortId = (id) => { const v = String(id || ''); return v.length > 13 ? v.slice(0, 8) + '…' : v; };
   // Card sub-line shows a masked proxy only: a typed proxy URL can carry
@@ -689,18 +696,14 @@
         return c; };
       // Model union + hidden count for a tile, computed once per data
       // load instead of per render/keystroke (300 x 200 at scale).
+      // Backend provider payload models[] is already visible-only
+      // (enabled accounts, provider-wide hidden union excluded).
+      // Consume it as-is: re-unioning per-account lists here is what
+      // leaked hidden models (aion) and inflated counts (448).
       const tileModels = (g) => { const cache = aggCache();
         if (cache.map.has(g.id)) return cache.map.get(g.id);
-        const modelSet = new Set(); const hiddenSet = new Set(); let hadAccountModels = false;
-        g.conns.forEach((c) => { const hid = new Set(arr(c.hiddenModels || c.hidden_models));
-          hid.forEach((m) => hiddenSet.add(m));
-          if (cModels(c).length || arr(c.syncedModels || c.synced_models).length) hadAccountModels = true;
-          cModels(c).concat(arr(c.syncedModels || c.synced_models))
-            .forEach((m) => { if (m && !hid.has(m)) modelSet.add(String(m)); }); });
-        if (!modelSet.size && !hadAccountModels) arr(g.p.models).forEach((m) => modelSet.add(String(m)));
-        if (!modelSet.size) arr(data.models).forEach((m) => {
-          if (m && m.provider === g.id) modelSet.add(String(m.name || m.id)); });
-        const out = { modelList:[...modelSet].sort(), hiddenN:hiddenSet.size };
+        const modelList = [...new Set(arr(g.p.models).map(String).filter(Boolean))].sort();
+        const out = { modelList, hiddenN:0 };
         cache.map.set(g.id, out); return out; };
       const matchP = (p, conns) => {
         if (!inCat(p, filt.cat) || (filt.free && !p.freeTier)) return false;
@@ -710,8 +713,6 @@
         let hay = cache.hay.get(hayKey);
         if (hay == null) {
           const allModels = arr(p.models).slice();
-          (conns || []).forEach((c) => { cModels(c).forEach((m) => allModels.push(m));
-            arr(c.syncedModels || c.synced_models).forEach((m) => allModels.push(m)); });
           const parts = [p.name, p.id, p.alias].concat(allModels);
           (conns || []).forEach((c) => parts.push(c.name, c.id, cBase(c), c.apiType || c.api_type));
           hay = { all:parts.filter(Boolean).join('\n').toLowerCase(),
@@ -1388,8 +1389,9 @@
           const proto = protocolOf(g.id);
           const protoShort = proto.indexOf('catalog does not report') >= 0 ? ''
             : proto.replace(' (Anthropic Messages)', '').replace('-compatible', '');
-          const host = p.baseUrl ? String(p.baseUrl).replace(/^https?:\/\//, '').replace(/\/.*$/, '')
-            : (g.conns.map(cBase).find(Boolean) || '').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+          const connBase = g.conns.map(cBase).find(Boolean) || '';
+          const host = (needsBaseOf(p) ? connBase : (p.baseUrl || connBase))
+            .replace(/^https?:\/\//, '').replace(/\/.*$/, '');
           const names = g.conns.map((c) => c.name || c.id).filter(Boolean);
           const qPct = quota.cutoff > 0 && quota.windowHits != null
             ? Math.min(100, Math.round(100 * num(quota.windowHits) / num(quota.cutoff))) : null;
@@ -1414,7 +1416,7 @@
                 return alloc.flatMap((a) => Array(a.n).fill(a.k)); })();
           const allOff = !g.st.ok && !g.st.err && g.st.off > 0;
           const hasFacts = kinds.auth || kinds.credits || kinds.nokey || g.st.off || p.inFlight
-            || egress || hiddenN || (synced.length && synced.length < g.conns.length)
+            || egress || (synced.length && synced.length < g.conns.length)
             || quota.balance != null || tight;
           return html`<article class=${'pv2-tile pv2-prov-tile' + (allOff ? ' off' : '')} key=${g.id}
               onClick=${(e) => { if (!e.target.closest('button, a')) openDetail(g.id); }}>
@@ -1423,7 +1425,7 @@
                 aria-label=${'Open ' + (p.name || g.id) + ' — ' + status + ', ' + g.conns.length + ' accounts, ' + modelList.length + ' models'}
                 onClick=${() => openDetail(g.id)}>${p.name || g.id}</button></h3>
                 <div class="pv2-sub" title=${[proto, host, g.id].filter(Boolean).join(' · ')}>
-                  <span class="ui-mono">${prefixOf(g.id)}/</span>${protoShort ? ' · ' + protoShort : ''}${host ? ' · ' + host : ''}</div></div>
+                  <span class="ui-mono">${prefixOf(g.id)}/</span>${protoShort ? ' · ' + protoShort : ''}${host ? ' · ' + host : needsBaseOf(p) ? ' · base URL not set' : ''}</div></div>
               <${Badge} tone=${tone} dot>${status}<//></div>
             <div class="pv2-health" role="img"
                 aria-label=${g.st.ok + ' connected, ' + g.st.err + ' error, ' + g.st.off + ' disabled of ' + g.conns.length + ' accounts'}>
@@ -1447,7 +1449,6 @@
               ${g.st.off ? html`<span><b>${g.st.off}</b> disabled</span>` : null}
               ${p.inFlight ? html`<span><b>${p.inFlight}</b> in flight</span>` : null}
               ${egress ? html`<span><b>${egress}</b> via proxy</span>` : null}
-              ${hiddenN ? html`<span><b>${hiddenN}</b> distinct models hidden on at least one account</span>` : null}
               ${synced.length && synced.length < g.conns.length
                 ? html`<span><b>${synced.length}/${g.conns.length}</b> synced</span>` : null}
               ${testAgg ? html`<span class=${testAgg.fail ? 'bad' : ''}>tests <b>${testAgg.live ? testAgg.live + ' running' : testAgg.pass + ' ok' + (testAgg.fail ? ' · ' + testAgg.fail + ' failed' : '')}</b>${testRun.finishedAt ? ' · ' + rel(testRun.finishedAt) : ''}</span>` : null}
@@ -2705,7 +2706,8 @@
           <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIconS} p=${p} /></span>
             <div class="pv2-grow"><h2 style="margin:0">${p.name || g.id}</h2>
               <span class="ui-small ui-muted">${prefixOf(g.id)}/ · ${protocolOf(g.id)}${(() => {
-                const base = p.baseUrl || g.conns.map(cBase).find(Boolean);
+                const base = needsBaseOf(p) ? g.conns.map(cBase).find(Boolean)
+                  : (p.baseUrl || g.conns.map(cBase).find(Boolean));
                 if (!base) return '';
                 try { return ' · ' + new URL(base).hostname; } catch (e) { return ''; } })()}
               · ${g.conns.length} account${g.conns.length === 1 ? '' : 's'}${g.st.ok ? ' · ' + g.st.ok + ' connected' : ''}${g.st.err ? ' · ' + g.st.err + ' error' : ''}${g.st.off ? ' · ' + g.st.off + ' disabled' : ''}</span></div></div>
@@ -2717,8 +2719,9 @@
                 <span class="ui-small ui-muted">e.g. <span class="ui-mono">${gatewayId(g.id, models[0] || 'model-name')}</span></span></dd>
               <dt>Protocol</dt><dd>${protocolOf(g.id)}</dd>
               <dt>Capabilities</dt><dd>${tagsOf(p).map((k) => KIND[k] || k).join(' · ') || '—'}</dd>
-              <dt>Base URL</dt><dd>${p.baseUrl || g.conns.map(cBase).find(Boolean)
-                ? html`<span class="ui-mono">${p.baseUrl || g.conns.map(cBase).find(Boolean)}</span>${p.baseUrl ? '' : html` <span class="ui-small ui-muted">(from an account)</span>`}`
+              <dt>Base URL</dt><dd>${(needsBaseOf(p) ? g.conns.map(cBase).find(Boolean) : (p.baseUrl || g.conns.map(cBase).find(Boolean)))
+                ? html`<span class="ui-mono">${needsBaseOf(p) ? g.conns.map(cBase).find(Boolean) : (p.baseUrl || g.conns.map(cBase).find(Boolean))}</span>${needsBaseOf(p) || !p.baseUrl ? html` <span class="ui-small ui-muted">(from an account)</span>` : ''}`
+                : needsBaseOf(p) ? html`<span class="ui-small" style="color:var(--color-warning,#f2b04e)">Not set — this local gateway needs its base URL (e.g. http://127.0.0.1:20128/v1). Add it on the account below.</span>`
                 : html`<span class="ui-small ui-muted">Not in catalog. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
               <dt>Models</dt><dd>${modelNames.size} known (${models.length} catalogue)</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
@@ -3040,6 +3043,7 @@
 
       function BatchAdd({ provider, reload }) {
         const [keys, setKeys] = useState(''); const [prefix, setPrefix] = useState('acct');
+        const [bulkBase, setBulkBase] = useState('');
         const [out, setOut] = useState(null); const [busy2, setBusy2] = useState(false);
         const [masked, setMasked] = useState(true);
         const parsed = keys.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
@@ -3047,8 +3051,12 @@
         const dupes = parsed.length - unique.length;
         const grp = groups.find((g) => g.id === provider);
         const donor = grp && (grp.conns.find(isSetupConn) || grp.conns.find((x) => cBase(x)));
+        const provMetaB = meta(provider);
+        const needsBaseB = needsBaseOf(provMetaB);
         const go = async () => {
-          if (!unique.length) { setOut({ text:'Paste at least one key.', errs:[] }); return; }
+          if (needsBaseB && !bulkBase.trim() && !(donor && cBase(donor))) {
+            setOut({ text:'This local gateway needs its base URL first — e.g. http://127.0.0.1:20128/v1. Nothing was added.', errs:[] }); return; }
+          if (!unique.length && !keyOptionalOf(provMetaB)) { setOut({ text:'Paste at least one key.', errs:[] }); return; }
           // Continue numbering after existing "<prefix> N" accounts so a
           // second batch does not restart at 1 and collide by name.
           const base = prefix.trim() || 'acct';
@@ -3056,8 +3064,11 @@
           (grp ? grp.conns : []).forEach((c) => {
             const m = String(c.name || '').match(new RegExp('^' + base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' (\\d+)$'));
             if (m) next = Math.max(next, Number(m[1]) + 1); });
-          const entries = unique.map((k, i) => {
-            const entry = { provider, name:base + ' ' + (next + i), api_key:k };
+          const keyList = unique.length ? unique : [''];
+          const entries = keyList.map((k, i) => {
+            const entry = { provider, name:base + ' ' + (next + i) };
+            if (k) entry.api_key = k;
+            if (bulkBase.trim()) entry.base_url = bulkBase.trim();
             // Same donor copy as single add: compat/custom accounts are
             // unreachable without the setup record's base URL/models.
             if (donor && (isCompat(provider) || meta(provider).customKind)) {
@@ -3086,7 +3097,13 @@
               + ' \u2014 outcome unknown; check the account list before retrying so added keys are not duplicated.', errs:[] }); }
           setBusy2(false); };
         return html`<div class="pv2-stack">
-          <${Field} id="pv2-batch-keys" label="Batch add accounts \u2014 one API key per line"
+          ${needsBaseB && html`<${Field} id="pv2-batch-base" label="Base URL (required — local gateway)"
+              help=${'Where this gateway actually runs. ' + (provMetaB.baseUrl ? 'Catalog example: ' + provMetaB.baseUrl + '.' : 'Use the address it listens on.')}>
+              <input class="ui-input" id="pv2-batch-base" spellcheck="false"
+                placeholder=${provMetaB.baseUrl || 'http://127.0.0.1:20128/v1'} value=${bulkBase}
+                onInput=${(e) => setBulkBase(e.currentTarget.value)} /><//>`}
+          ${!needsBaseB && provMetaB.isLocal && provMetaB.baseUrl && html`<p class="ui-small ui-muted" style="margin:0">Uses the default base URL <span class="ui-mono">${provMetaB.baseUrl}</span> — no need to type it. Override per account after adding if yours runs elsewhere.</p>`}
+          <${Field} id="pv2-batch-keys" label=${'Batch add accounts \u2014 one API key per line' + (keyOptionalOf(provMetaB) ? ' (key optional)' : '')}
             help=${'Each key becomes an account named ' + (prefix.trim() || 'acct') + ' N, continuing after existing numbers. '
               + (donor && (isCompat(provider) || meta(provider).customKind)
                 ? 'Base URL and models are copied from the provider setup record. ' : '')
@@ -3099,7 +3116,7 @@
           ${parsed.length ? html`<span class="ui-small" role="status">${unique.length} key${unique.length === 1 ? '' : 's'} to add${dupes ? ' \u00b7 ' + dupes + ' duplicate' + (dupes === 1 ? '' : 's') + ' in the paste will be skipped' : ''}. Keys already on this provider cannot be checked here \u2014 existing keys are only shown masked.</span>` : null}
           <div class="pv2-bulk"><label class="ui-small ui-muted" for="pv2-batch-prefix">Name prefix</label><input class="ui-input" id="pv2-batch-prefix" aria-label="Account name prefix" value=${prefix}
               onInput=${(e) => setPrefix(e.currentTarget.value)} style="width:160px" />
-            <${Button} variant="primary" sm disabled=${busy2 || !unique.length} onClick=${go}>Add ${unique.length || ''} accounts<//></div>
+            <${Button} variant="primary" sm disabled=${busy2 || (!unique.length && !keyOptionalOf(provMetaB))} onClick=${go}>Add ${unique.length || (keyOptionalOf(provMetaB) ? 1 : '')} accounts<//></div>
           ${out && html`<div class="ui-small" role="status">${out.text}
             ${out.errs.length ? html`<ul>${out.errs.map((e) => html`<li key=${e.index}>
               Entry ${num(e.index) + 1}: ${e.error || e.message || 'rejected'}</li>`)}</ul>` : null}
@@ -3525,7 +3542,11 @@
             const provider = f.provider;
             if (!provider) throw new Error('pick a provider first');
             const provMeta = meta(provider);
-            if (!f.key.trim() && !isOauthProv(provMeta) && !isCookieProv(provMeta)
+            if (needsBaseOf(provMeta) && !f.base.trim()) {
+              const grp0 = groups.find((g) => g.id === provider);
+              const donor0 = grp0 && (grp0.conns.find(isSetupConn) || grp0.conns.find((x) => cBase(x)));
+              if (!donor0) throw new Error('This local gateway needs its base URL first — e.g. http://127.0.0.1:20128/v1. Nothing was saved.'); }
+            if (!f.key.trim() && !keyOptionalOf(provMeta) && !isOauthProv(provMeta) && !isCookieProv(provMeta)
                 && provMeta.auth !== 'none' && provMeta.category !== 'noauth'
                 && window.uiConfirmDialog
                 && !await window.uiConfirmDialog('Add account without a key?',
@@ -3535,7 +3556,7 @@
               name: f.name.trim() || ((meta(provider).name || provider) + ' account'), models, enabled:true };
             if (f.key.trim()) body.api_key = f.key.trim();
             if (f.base.trim()) body.base_url = f.base.trim();
-            else if (isCompat(provider) || meta(provider).customKind) {
+            else if (isCompat(provider) || meta(provider).customKind || needsBaseOf(provMeta)) {
               // Backend does not inherit a sibling's base_url for compat
               // providers, so copy it (and models if blank) from the
               // provider setup/existing account or the account is unreachable.
@@ -3590,18 +3611,23 @@
                   onInput=${(e) => set('name', e.currentTarget.value)} /><//>
             </div></fieldset>
             <fieldset class="pv2-adv"><legend>Credentials</legend><div class="pv2-stack">
-              <${Field} id="pv2-key" label="API key"
-                help="Shown masked after saving.">
+              ${needsBaseOf(meta(f.provider)) && html`<${Field} id="pv2-base" label="Base URL (required — local gateway)"
+                  help=${'Where this gateway actually runs. ' + (meta(f.provider).baseUrl ? 'Catalog example: ' + meta(f.provider).baseUrl + '.' : 'Use the address it listens on.')}>
+                  <input class="ui-input" id="pv2-base" value=${f.base} spellcheck="false"
+                    placeholder=${meta(f.provider).baseUrl || 'http://127.0.0.1:20128/v1'}
+                    onInput=${(e) => set('base', e.currentTarget.value)} /><//>`}
+              <${Field} id="pv2-key" label=${keyOptionalOf(meta(f.provider)) ? 'API key (optional)' : 'API key'}
+                help=${keyOptionalOf(meta(f.provider)) ? 'This local gateway needs no key. Leave blank unless you set one on it.' : 'Shown masked after saving.'}>
                 <input class="ui-input" id="pv2-key" type="password" autocomplete="off" spellcheck="false"
                   placeholder=${isEdit ? 'unchanged — leave blank to keep' : 'sk-…'} value=${f.key}
                   onInput=${(e) => set('key', e.currentTarget.value)} /><//>
             </div></fieldset>
             <details class="pv2-adv"><summary>Advanced account overrides — base URL, API type, models</summary>
               <div class="pv2-stack" style="margin-top:var(--sp-3)">
-              <${Field} id="pv2-base" label="Base URL override"
-                help="Empty means the provider default.">
-                <input class="ui-input" id="pv2-base" value=${f.base} placeholder="inherit provider default"
-                  spellcheck="false" onInput=${(e) => set('base', e.currentTarget.value)} /><//>
+              ${!needsBaseOf(meta(f.provider)) && html`<${Field} id="pv2-base" label="Base URL override"
+                help=${meta(f.provider).baseUrl ? 'Empty uses the provider default: ' + meta(f.provider).baseUrl + '.' : 'Empty means the provider default.'}>
+                <input class="ui-input" id="pv2-base" value=${f.base} placeholder=${meta(f.provider).baseUrl || 'inherit provider default'}
+                  spellcheck="false" onInput=${(e) => set('base', e.currentTarget.value)} /><//>`}
               <${Field} id="pv2-apitype" label="API type override" help="Wire format for this account only.">
                 <input class="ui-input" id="pv2-apitype" value=${f.apitype} placeholder="optional — e.g. responses"
                   list="pv2-apitypes" spellcheck="false" onInput=${(e) => set('apitype', e.currentTarget.value)} />

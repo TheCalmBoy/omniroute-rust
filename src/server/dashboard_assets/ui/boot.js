@@ -404,7 +404,15 @@
     if (m.supportsReasoning || m.reasoning || m.supportsThinking || caps.supportsReasoning || caps.supportsThinking) add('Reasoning');
     if (m.supportsTools || m.supports_tools || m.tools || caps.supportsTools || caps.supports_tools || caps.tools || has('tools','tool-use','function-calling')) add('Tools');
     if (m.supportsStructuredOutput || m.supports_structured_output || caps.supportsStructuredOutput || caps.supports_structured_output) add('Structured output');
-    if (has('chat','llm') || inHas('text') || outHas('text')) add('Chat');
+    const kind = String(caps.kind || m.kind || '').toLowerCase();
+    const KIND_LABEL = { chat:'Chat', decision:'Decision', extraction:'Extraction',
+      moderation:'Moderation', 'image-to-text':'Image-to-text', embedding:'Embeddings',
+      rerank:'Rerank', 'text-to-image':'Image generation' };
+    if (KIND_LABEL[kind]) add(KIND_LABEL[kind]);
+    // Chat is a stated kind or text output — never minted from text
+    // input alone (clef/clairic take text in, they are not chat), and
+    // a stated non-chat kind wins over any modality guess.
+    else if (!kind && (has('chat','llm') || outHas('text'))) add('Chat');
     if (has('code','coding')) add('Code');
     const guess = (re, label) => { if (!seen.has(label) && re.test(id)) add(label, true); };
     guess(/embed|bge-|e5-|gte-|nomic|voyage|jina-embed/, 'Embeddings');
@@ -418,7 +426,8 @@
     guess(/search|sonar|perplexity|brave|tavily/, 'Search');
     guess(/reason|thinking|qwq|deepseek-r1|(^|[-_/])o[134]([-_/]|$)|opus/, 'Reasoning');
     guess(/coder|codex|codestral|code[-_/]/, 'Code');
-    if (!tags.length && id) add('Chat', true);
+    // No metadata, no tag: an unknown kind stays unknown instead of
+    // a guessed Chat (inferred) posing as a type.
     return tags;
   }
   const modelTagLabel = (meta, idHint) =>

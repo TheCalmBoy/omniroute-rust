@@ -88,3 +88,33 @@ fn key_and_message_tests_are_distinct_and_models_auto_hide_permanent_only() {
     assert!(PROVIDERS_JS.contains("reading failed: ${rerr}"));
     assert!(PROVIDERS_JS.contains("'No quota reading — ' + rerr"));
 }
+
+#[test]
+fn cf_model_tags_and_local_base_url_ui() {
+    // Kind is stated, never minted: decision/extraction/moderation
+    // label as themselves, text input alone is not Chat, and a
+    // no-metadata model gets no guessed Chat (inferred).
+    assert!(BOOT_JS.contains("decision:'Decision'"));
+    assert!(BOOT_JS.contains("extraction:'Extraction'"));
+    assert!(BOOT_JS.contains("moderation:'Moderation'"));
+    assert!(BOOT_JS.contains("else if (!kind && (has('chat','llm') || outHas('text'))) add('Chat');"));
+    assert!(!BOOT_JS.contains("add('Chat', true)"));
+    // Cards reserve wrapped-chip height; fail detail wraps, not truncates.
+    assert!(PROVIDERS_JS.contains(".pv2-mcard{border:1px solid var(--color-border);border-radius:var(--r-2);padding:var(--sp-2) var(--sp-3);display:flex;flex-direction:column"));
+    assert!(PROVIDERS_JS.contains(".pv2-mtestslot .ui-badge{max-width:100%;white-space:normal;overflow-wrap:anywhere"));
+    // Tile consumes backend visible-only models[]; no per-account union.
+    assert!(PROVIDERS_JS.contains("const modelList = [...new Set(arr(g.p.models).map(String).filter(Boolean))].sort();"));
+    assert!(!PROVIDERS_JS.contains("distinct models hidden on at least one account"));
+    // Local gateways: base URL upfront + required only when the
+    // backend says requiresBaseUrl; isLocal with a default (ollama,
+    // LM Studio) must not be forced to retype that default.
+    assert!(PROVIDERS_JS.contains(
+        "const needsBaseOf = (p) => !!(p && p.requiresBaseUrl === true);"
+    ));
+    assert!(!PROVIDERS_JS.contains("p.isLocal === true));"));
+    assert!(PROVIDERS_JS.contains("Uses the default base URL"));
+    assert!(PROVIDERS_JS.contains("Base URL (required — local gateway)"));
+    assert!(PROVIDERS_JS.contains("pv2-batch-base"));
+    assert!(PROVIDERS_JS.contains("base URL not set"));
+    assert!(PROVIDERS_JS.contains("API key (optional)"));
+}
