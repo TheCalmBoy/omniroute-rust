@@ -433,13 +433,13 @@ struct Store {
 /// leader thread is currently scanning (singleflight markers).
 #[derive(Default)]
 struct LogsCache {
-    entries: std::collections::HashMap<String, (std::time::Instant, LogPage)>,
+    entries: std::collections::HashMap<String, (std::time::Instant, Arc<LogPage>)>,
     inflight: std::collections::HashSet<String>,
 }
 
 /// Entries kept in [`LogsCache`]; a dashboard cycling filters/pages
 /// stays resident, a scan of distinct keys evicts oldest-first.
-const LOGS_CACHE_MAX: usize = 16;
+const LOGS_CACHE_MAX: usize = 8;
 const LOGS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Handle held by [`crate::state::AppState`]: a channel sender, counters,
@@ -946,7 +946,7 @@ impl HistoryWriter {
         until_inclusive_ms: Option<u128>,
         fetch: usize,
         cursor: Option<&LogCursor>,
-    ) -> Option<LogPage> {
+    ) -> Option<Arc<LogPage>> {
         let store = self.store.as_ref()?;
         // Unfiltered: the bound moves with every ring append, so
         // keying on it made the cache useless under traffic. The
@@ -1000,15 +1000,19 @@ impl HistoryWriter {
                 .unwrap_or_else(|| open_connection(&store.path))
                 .map_err(|e| tracing::warn!(error = %e, "logs reader open failed"))
                 .ok()?;
+            // Pooled readers keep a small page cache: indexed page
+            // reads don't benefit from 4MB each, and four pooled
+            // 4MB caches were retained RSS on the perf gate.
+            let _ = conn.execute_batch("PRAGMA cache_size = -256;");
             let result = query_logs_page(&conn, filter, until_inclusive_ms, fetch, cursor)
                 .map_err(|e| tracing::warn!(error = %e, "logs page query failed"))
                 .ok();
             if let Ok(mut pool) = store.readers.lock() {
-                if pool.len() < 4 {
+                if pool.len() < 2 {
                     pool.push(conn);
                 }
             }
-            result
+            result.map(Arc::new)
         })();
         if let Ok(mut cache) = lock.lock() {
             cache.inflight.remove(&cache_key);
@@ -1064,7 +1068,7 @@ impl HistoryWriter {
             .map_err(|e| tracing::warn!(error = %e, "logs rows query failed"))
             .ok();
         if let Ok(mut pool) = store.readers.lock() {
-            if pool.len() < 4 {
+            if pool.len() < 2 {
                 pool.push(conn);
             }
         }
@@ -1160,7 +1164,7 @@ fn open_connection(path: &Path) -> DbResult<Connection> {
         "PRAGMA auto_vacuum = INCREMENTAL;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA cache_size = -4000;
+         PRAGMA cache_size = -1000;
          PRAGMA temp_store = MEMORY;",
     )?;
     Ok(conn)
@@ -1453,6 +1457,9 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
             }
         }
     }
+    // One-time index/FTS builds above can leave a large page cache
+    // resident; hand it back before the gateway starts serving.
+    let _ = conn.execute_batch("PRAGMA shrink_memory;");
     Ok(())
 }
 
@@ -3584,7 +3591,7 @@ mod tests {
         let cache: i64 = conn
             .query_row("PRAGMA cache_size", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(cache, -4000, "4 MB page cache cap");
+        assert_eq!(cache, -1000, "1 MB page cache cap");
     }
 
     #[test]

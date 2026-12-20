@@ -1188,7 +1188,7 @@ impl AppState {
         until_inclusive_ms: Option<u128>,
         fetch: usize,
         cursor: Option<&crate::history::LogCursor>,
-    ) -> Option<crate::history::LogPage> {
+    ) -> Option<std::sync::Arc<crate::history::LogPage>> {
         self.history.logs_page(filter, until_inclusive_ms, fetch, cursor)
     }
 
