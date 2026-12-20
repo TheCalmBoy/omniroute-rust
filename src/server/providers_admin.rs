@@ -804,10 +804,22 @@ impl ProviderConnectionStore {
 
     pub fn new(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join("provider-connections.json");
-        let mut connections = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<ProviderConnection>>(&t).ok())
-            .unwrap_or_default();
+        let mut connections = match std::fs::read_to_string(&path) {
+            Ok(t) => match serde_json::from_str::<Vec<ProviderConnection>>(&t) {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e,
+                        "provider-connections.json is corrupt; starting with no connections (file left untouched)");
+                    Vec::new()
+                }
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "provider-connections.json cannot be read; starting with no connections");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        };
         // Cleanup migration: a stray inert "EW" demo row
         // (openai-compatible-ew → api.fortytwo.network) turned up on a
         // fresh install whose operator never added it. Nothing in this
@@ -824,7 +836,10 @@ impl ProviderConnectionStore {
                 "removed stray inert demo connection(s) from provider-connections.json"
             );
             if let Ok(payload) = serde_json::to_string_pretty(&connections) {
-                let _ = write_private_json(&path, &payload);
+                if let Err(e) = write_private_json(&path, &payload) {
+                    tracing::warn!(path = %path.display(), error = %e,
+                        "failed to persist stray-connection cleanup; it will repeat next boot");
+                }
             }
         }
         let extras_path = data_dir.join("provider-connection-extras.json");

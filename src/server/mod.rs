@@ -267,5 +267,182 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))
         .layer(cors)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            host_and_csrf_guard,
+        ))
         .with_state(state)
+}
+
+/// DNS-rebinding + CSRF guard, outermost layer.
+///
+/// Host allowlist: a request with no `Authorization: Bearer` (cookie-only
+/// or unauthenticated — exactly what a rebound attacker page can produce)
+/// must carry a Host that is loopback, a private/link-local IP literal,
+/// the bind host, an `OMNIROUTE_ALLOWED_HOSTS` entry, or a CORS-allowed
+/// origin's host. Bearer requests skip it: a cross-origin page cannot
+/// attach that header without a CORS preflight this gateway would refuse,
+/// and API clients behind arbitrary hostnames keep working.
+///
+/// CSRF: a state-changing request carrying an `Origin` whose host differs
+/// from `Host` is refused unless that origin is CORS-allowlisted. The
+/// dashboard is same-origin, so it never trips this; a cross-site form or
+/// fetch riding the session cookie does. No-Origin clients (curl, SDKs)
+/// are unaffected.
+async fn host_and_csrf_guard(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let headers = req.headers();
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(|h| normalize_host(h));
+    let has_bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("Bearer ") && v.len() > 7);
+    if !has_bearer {
+        if let Some(host) = host.as_deref() {
+            if !host_allowed(&state, host) {
+                tracing::warn!(host, "rejected request with non-allowlisted Host header");
+                return crate::errors::ApiError::new(
+                    403,
+                    "host not allowed: set OMNIROUTE_ALLOWED_HOSTS to accept this hostname",
+                )
+                .into_response();
+            }
+        }
+    }
+    let mutating = !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if mutating {
+        if let Some(origin) = headers
+            .get(axum::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            let origin_host = origin
+                .split("://")
+                .nth(1)
+                .map(|rest| normalize_host(rest.split('/').next().unwrap_or(rest)));
+            let same_host = origin_host.is_some() && origin_host == host;
+            let cors_allowed = crate::server::settings::normalize_cors_origin(origin)
+                .is_some_and(|o| {
+                    crate::server::settings::is_local_dev_origin(&o)
+                        || state.config.cors_allowed_origins.contains(&o)
+                        || state
+                            .settings
+                            .read()
+                            .map(|doc| doc.security.cors_allowed_origins.contains(&o))
+                            .unwrap_or(false)
+                });
+            if !same_host && !cors_allowed {
+                tracing::warn!(origin, "rejected cross-origin state-changing request (CSRF guard)");
+                return crate::errors::ApiError::new(
+                    403,
+                    "cross-origin state-changing request refused",
+                )
+                .into_response();
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// `example.com:20129` / `[::1]:20129` → bare lowercase host.
+fn normalize_host(raw: &str) -> String {
+    let raw = raw.trim();
+    if let Some(rest) = raw.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest).to_ascii_lowercase();
+    }
+    raw.rsplit_once(':')
+        .filter(|(_, port)| !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()))
+        .map(|(host, _)| host)
+        .unwrap_or(raw)
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
+}
+
+fn host_allowed(state: &Arc<AppState>, host: &str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback()
+            || ip.is_unspecified()
+            || match ip {
+                std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+                std::net::IpAddr::V6(v6) => {
+                    // fe80::/10 link-local, fc00::/7 unique-local.
+                    (v6.segments()[0] & 0xffc0) == 0xfe80
+                        || (v6.segments()[0] & 0xfe00) == 0xfc00
+                }
+            };
+    }
+    if normalize_host(&state.config.host) == host {
+        return true;
+    }
+    let listed = |entry: &str| {
+        entry == host
+            || entry
+                .strip_prefix("*.")
+                .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
+    };
+    if state.config.allowed_hosts.iter().any(|e| listed(e)) {
+        return true;
+    }
+    // A CORS-allowlisted origin's host is an operator-approved name.
+    let cors_host = |origin: &str| {
+        origin
+            .split("://")
+            .nth(1)
+            .map(|rest| normalize_host(rest.split('/').next().unwrap_or(rest)))
+            .is_some_and(|h| h == host)
+    };
+    state.config.cors_allowed_origins.iter().any(|o| cors_host(o))
+        || state
+            .settings
+            .read()
+            .map(|doc| doc.security.cors_allowed_origins.iter().any(|o| cors_host(o)))
+            .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_host_strips_port_and_brackets() {
+        assert_eq!(normalize_host("Example.COM:20129"), "example.com");
+        assert_eq!(normalize_host("[::1]:20129"), "::1");
+        assert_eq!(normalize_host("localhost"), "localhost");
+        assert_eq!(normalize_host("host.example."), "host.example");
+    }
+
+    #[test]
+    fn host_allowlist_admits_local_and_listed_rejects_rebinding_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.data_dir = dir.path().to_path_buf();
+        config.allowed_hosts = vec!["gw.example.com".into(), "*.home.example".into()];
+        let state = Arc::new(AppState::build(config));
+        for ok in [
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "192.168.1.20",
+            "10.0.0.5",
+            "gw.example.com",
+            "nas.home.example",
+        ] {
+            assert!(host_allowed(&state, ok), "{ok} must be allowed");
+        }
+        for bad in ["evil.example", "8.8.8.8", "home.example", "gw.example.com.evil.example"] {
+            assert!(!host_allowed(&state, bad), "{bad} must be rejected");
+        }
+    }
 }

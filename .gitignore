@@ -10,6 +10,23 @@
 !.env.example
 provider-credentials.json
 dashboard-auth.json
+api-keys.json
+provider-connections.json
+provider-connection-extras.json
+proxies.json
+/settings.json
+secret-redaction.json
+secret-redaction-vault.json
+/omniroute.toml
+omniroute-backup-*.json
+*.sqlite
+*.sqlite-*
+history.db
+history.db-*
+.omniroute-rust/
+.omniroute/
+*.pem
+*.key
 
 # Local agent workspace (workspace-local by convention)
 .agent/

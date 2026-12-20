@@ -674,6 +674,13 @@ pub struct Config {
     /// localhost/loopback dev origins are always allowed; there is no
     /// allow-any value.
     pub cors_allowed_origins: Vec<String>,
+    /// Extra `Host` header values accepted by the DNS-rebinding guard
+    /// (env `OMNIROUTE_ALLOWED_HOSTS`, comma-separated; `*.example.com`
+    /// matches subdomains). Loopback, private/link-local IP literals, the
+    /// bind host, and CORS-origin hosts are always allowed; Bearer-
+    /// authenticated requests skip the guard (a cross-origin page cannot
+    /// attach an Authorization header without a passing preflight).
+    pub allowed_hosts: Vec<String>,
     /// Bootstrap dashboard password (`OMNIROUTE_ADMIN_PASSWORD`, process
     /// env only). Carried on the config so `AppState` never reads the
     /// process environment itself: tests construct a `Config` directly
@@ -955,6 +962,7 @@ impl Default for Config {
             aa_auto_update: true,
             log_level: "info".into(),
             cors_allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
             admin_password: None,
             history_retention_days: None,
         }
@@ -1180,6 +1188,14 @@ impl Config {
                     .collect()
             })
             .unwrap_or_default();
+        let allowed_hosts = env_get("OMNIROUTE_ALLOWED_HOSTS")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .filter(|h| !h.is_empty() && h != "*")
+                    .collect()
+            })
+            .unwrap_or_default();
 
         Ok(Self {
             host,
@@ -1271,6 +1287,7 @@ impl Config {
             aa_auto_update,
             log_level,
             cors_allowed_origins,
+            allowed_hosts,
             // Process env only, matching the historical AppState read:
             // a `.env` layer must not silently pin the dashboard password.
             admin_password: process_env("OMNIROUTE_ADMIN_PASSWORD")

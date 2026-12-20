@@ -24,7 +24,7 @@
 - Defaults: `127.0.0.1:20129`, data dir `~/.omniroute-rust`. Data dir override: `OMNIROUTE_DATA_DIR`, then `DATA_DIR` (first wins) — except a `DATA_DIR` pointing at the TypeScript gateway's dir (`~/.omniroute` or any dir with `storage.sqlite`) is ignored with a warning, so a TS-exported `DATA_DIR` cannot import TS providers into a fresh Rust install. Nothing seeds provider connections: a fresh data dir starts with zero. Never point a local or benchmark run at the live data dir.
 - `omniroute stop` reads `$DATA_DIR/omniroute.pid`; set the same data dir as the process you intend to stop.
 - Config layering (first wins): `$DATA_DIR/provider-credentials.json`, `$DATA_DIR/omniroute.toml`, `.env` in `$DATA_DIR` -> `~/.omniroute-rust` -> cwd, then process environment. Do not create `.env` in the repo.
-- `/v1/*` requires a Bearer key when `OMNIROUTE_API_KEY` or a dashboard-issued key is configured; management endpoints use a dashboard `sess_*` session or an admin key. The first dashboard password is `CHANGEME` until changed (`OMNIROUTE_ADMIN_PASSWORD` can pin it). Change it; never commit or echo it.
+- `/v1/*` requires a Bearer key when `OMNIROUTE_API_KEY` or a dashboard-issued key is configured; management endpoints use a dashboard `sess_*` session or an admin key. The first dashboard password is `CHANGEME` until changed (`OMNIROUTE_ADMIN_PASSWORD` can pin it); it only logs in from loopback, real passwords persist as PBKDF2-HMAC-SHA256, and startup warns when inference is open (no API key). Non-Bearer requests pass a Host allowlist (`OMNIROUTE_ALLOWED_HOSTS` for extra names) plus a cross-origin CSRF guard. Change it; never commit or echo it.
 
 ## Deploy
 
@@ -39,6 +39,6 @@
 - Version lives in `Cargo.toml`; release tags are `vX.Y.Z`. Do not bump the version or add/move tags unless asked.
 - The repository is public. Treat every commit, tag, branch, PR, issue, test fixture, and example as public.
 - Never commit or paste production IPs/hostnames, SSH ports, deployment URLs, tokens, cookies, API keys, provider credentials, dashboard sessions/password hashes, `$DATA_DIR` contents, or request logs containing secrets. Use `<gateway-host>`, `<ssh-port>`, `<api-key>` placeholders.
-- `.gitignore` covers `.env`, `provider-credentials.json`, `dashboard-auth.json`, `target/`, `.agent/`, and `.tmp-gh/`, but it is not a guarantee. Inspect `git diff --cached` before every commit.
+- `.gitignore` covers `.env`, the data-dir secret stores (`provider-credentials.json`, `dashboard-auth.json`, `api-keys.json`, `provider-connections.json`, `proxies.json`, vault files, backups, sqlite/history), `target/`, `.agent/`, and `.tmp-gh/`, but it is not a guarantee. Inspect `git diff --cached` before every commit.
 - Keep one-off tokens and history bundles outside the repo with mode `600`; delete or revoke them after use.
 - If sensitive data was committed: assume it is compromised, rotate it, then delete/recreate the public repo (or ask GitHub Support). A force-push or amend does not purge old GitHub objects; old SHAs remain fetchable, and recreation loses stars. Get owner approval first.

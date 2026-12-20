@@ -4,8 +4,10 @@
 //! Bootstrap policy (parity with the original's first deployment): the admin
 //! password defaults to "CHANGEME" until it is changed. `OMNIROUTE_ADMIN_PASSWORD`
 //! env pins the password at boot. Records persist in
-//! `$DATA_DIR/dashboard-auth.json` as salted sha256. Sessions are in-memory
-//! bearer tokens (7-day TTL).
+//! `$DATA_DIR/dashboard-auth.json` as PBKDF2-HMAC-SHA256 (legacy salted
+//! sha256 records verify once and upgrade on login). Sessions are in-memory
+//! bearer tokens (7-day TTL). The CHANGEME default is loopback-only at the
+//! login endpoint: a known password must never authenticate from the LAN.
 
 use sha2::{Digest, Sha256};
 use std::sync::RwLock;
@@ -17,7 +19,23 @@ pub struct DashboardAuth {
     pub salt: String,
     pub password_sha256: String,
     pub created_at_ms: u128,
+    /// KDF that produced `password_sha256`: `pbkdf2-hmac-sha256` for real
+    /// passwords; absent on legacy records (single salted sha256) and on
+    /// the public CHANGEME default, whose hash protects nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdf_iterations: Option<u32>,
+    /// True only for the untouched CHANGEME bootstrap, so checking it
+    /// never costs a PBKDF2 run. Legacy records lack it and fall back to
+    /// the cheap legacy-hash comparison.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_password: bool,
 }
+
+/// OWASP-recommended PBKDF2-HMAC-SHA256 work factor.
+pub const PASSWORD_PBKDF2_ITERATIONS: u32 = 600_000;
+pub const PASSWORD_KDF: &str = "pbkdf2-hmac-sha256";
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ApiKeyEntry {
@@ -176,12 +194,70 @@ fn random_hex(n: usize) -> String {
     (0..n).map(|_| format!("{:x}", rand::random::<u8>() % 16)).collect()
 }
 
+fn pbkdf2_hex(password: &str, salt: &str, iterations: u32) -> String {
+    let mut key = [0u8; 32];
+    ring::pbkdf2::derive(
+        ring::pbkdf2::PBKDF2_HMAC_SHA256,
+        std::num::NonZeroU32::new(iterations.max(1)).expect("non-zero"),
+        salt.as_bytes(),
+        password.as_bytes(),
+        &mut key,
+    );
+    hex(&key)
+}
+
 fn hashed(password: &str) -> DashboardAuth {
-    let salt = random_hex(16);
+    // 128-bit salt. The CHANGEME default stays on the legacy hash: it is a
+    // published constant, PBKDF2 would only slow every fresh boot/test,
+    // and loopback-only login is its actual protection.
+    let salt = random_hex(32);
+    if password == CHANGEME {
+        return DashboardAuth {
+            password_sha256: hash_with_salt(password, &salt),
+            salt,
+            created_at_ms: now_ms(),
+            kdf: None,
+            kdf_iterations: None,
+            default_password: true,
+        };
+    }
     DashboardAuth {
-        password_sha256: hash_with_salt(password, &salt),
+        password_sha256: pbkdf2_hex(password, &salt, PASSWORD_PBKDF2_ITERATIONS),
         salt,
         created_at_ms: now_ms(),
+        kdf: Some(PASSWORD_KDF.to_string()),
+        kdf_iterations: Some(PASSWORD_PBKDF2_ITERATIONS),
+        default_password: false,
+    }
+}
+
+impl DashboardAuth {
+    fn verify_password(&self, password: &str) -> bool {
+        let candidate = match self.kdf.as_deref() {
+            Some(PASSWORD_KDF) => pbkdf2_hex(
+                password,
+                &self.salt,
+                self.kdf_iterations.unwrap_or(PASSWORD_PBKDF2_ITERATIONS),
+            ),
+            // Legacy record (or the CHANGEME default): single salted sha256.
+            _ => hash_with_salt(password, &self.salt),
+        };
+        crate::constant_time_eq(&self.password_sha256, &candidate)
+    }
+
+    fn is_default(&self) -> bool {
+        self.default_password
+            || (self.kdf.is_none()
+                && crate::constant_time_eq(
+                    &self.password_sha256,
+                    &hash_with_salt(CHANGEME, &self.salt),
+                ))
+    }
+
+    fn needs_kdf_upgrade(&self) -> bool {
+        !self.default_password
+            && (self.kdf.as_deref() != Some(PASSWORD_KDF)
+                || self.kdf_iterations.unwrap_or(0) < PASSWORD_PBKDF2_ITERATIONS)
     }
 }
 
@@ -221,9 +297,25 @@ impl AuthStore {
     pub fn new(data_dir: &std::path::Path, admin_password_env: Option<String>) -> Self {
         let path = data_dir.join("dashboard-auth.json");
         let _ = std::fs::create_dir_all(data_dir);
-        let existing = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<DashboardAuth>(&t).ok());
+        let existing = match std::fs::read_to_string(&path) {
+            Ok(t) => match serde_json::from_str::<DashboardAuth>(&t) {
+                Ok(rec) => Some(rec),
+                Err(e) => {
+                    // Falling through to CHANGEME on a corrupt record is a
+                    // silent credential reset; say so loudly.
+                    tracing::warn!(path = %path.display(), error = %e,
+                        "dashboard-auth.json is corrupt; falling back to the CHANGEME default (loopback only) until the password is reset");
+                    eprintln!("[DASHBOARD] WARNING: {} is corrupt ({e}); default password restored until reset", path.display());
+                    None
+                }
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "dashboard-auth.json cannot be read; falling back to the CHANGEME default (loopback only)");
+                None
+            }
+            Err(_) => None,
+        };
 
         let mut using_default = false;
         let record = match admin_password_env.filter(|p| !p.is_empty()) {
@@ -248,10 +340,14 @@ impl AuthStore {
         };
         // The record holds the admin password hash — same rule as the other
         // credential stores: never world-readable, not even briefly.
-        let _ = crate::write_secret_file(
+        if let Err(e) = crate::write_secret_file(
             &path,
             &serde_json::to_string_pretty(&record).unwrap_or_default(),
-        );
+        ) {
+            tracing::warn!(path = %path.display(), error = %e,
+                "failed to persist dashboard auth record; password will not survive restart");
+            eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
+        }
         if using_default {
             eprintln!(
                 "[DASHBOARD] default admin password is \"CHANGEME\" — change it at /dashboard (Settings) or via OMNIROUTE_ADMIN_PASSWORD + restart"
@@ -274,7 +370,11 @@ impl AuthStore {
             if let Ok(t) = std::fs::read_to_string(dir.join("dashboard-auth.json")) {
                 if let Ok(rec) = serde_json::from_str::<DashboardAuth>(&t) {
                     let cached = self.record.read().unwrap_or_else(|e| e.into_inner());
-                    if cached.salt != rec.salt || cached.password_sha256 != rec.password_sha256 {
+                    if cached.salt != rec.salt
+                        || cached.password_sha256 != rec.password_sha256
+                        || cached.kdf != rec.kdf
+                        || cached.kdf_iterations != rec.kdf_iterations
+                    {
                         drop(cached);
                         *self.record.write().unwrap_or_else(|e| e.into_inner()) = rec.clone();
                         // The password changed outside this process
@@ -295,13 +395,37 @@ impl AuthStore {
     }
 
     pub fn is_default_password(&self) -> bool {
-        let rec = self.current_record();
-        rec.password_sha256 == hash_with_salt(CHANGEME, &rec.salt)
+        self.current_record().is_default()
     }
 
     pub fn verify(&self, password: &str) -> bool {
         let rec = self.current_record();
-        crate::constant_time_eq(&rec.password_sha256, &hash_with_salt(password, &rec.salt))
+        if !rec.verify_password(password) {
+            return false;
+        }
+        // Legacy/weak-KDF record verified: upgrade in place now that the
+        // plaintext is at hand, so the weak hash leaves disk.
+        if rec.needs_kdf_upgrade() {
+            let upgraded = hashed(password);
+            // Hold the record lock across disk+cache update: otherwise a
+            // concurrent current_record() sees disk != cache, treats our
+            // own upgrade as an external reset, and clears all sessions.
+            let mut cache = self.record.write().unwrap_or_else(|e| e.into_inner());
+            if cache.password_sha256 != rec.password_sha256 || cache.salt != rec.salt {
+                return true; // another verify already upgraded/changed it
+            }
+            if let Some(dir) = &self.record_data_dir {
+                if let Err(e) = crate::write_secret_file(
+                    &dir.join("dashboard-auth.json"),
+                    &serde_json::to_string_pretty(&upgraded).unwrap_or_default(),
+                ) {
+                    tracing::warn!(error = %e,
+                        "failed to persist PBKDF2-upgraded dashboard auth record");
+                }
+            }
+            *cache = upgraded;
+        }
+        true
     }
 
     /// Change the admin password and persist the hash.
@@ -312,13 +436,24 @@ impl AuthStore {
     /// instead of living out its 7-day TTL.
     pub fn change_password(&self, new_password: &str, keep_session: Option<&str>) {
         let rec = hashed(new_password);
+        // Same lock discipline as the KDF upgrade: disk and cache move
+        // together so current_record() cannot mistake this for an
+        // external reset and clear the keeper session too.
+        let mut cache = self.record.write().unwrap_or_else(|e| e.into_inner());
         if let Some(dir) = &self.record_data_dir {
-            let _ = crate::write_secret_file(
+            if let Err(e) = crate::write_secret_file(
                 &dir.join("dashboard-auth.json"),
                 &serde_json::to_string_pretty(&rec).unwrap_or_default(),
-            );
+            ) {
+                // In-memory password changed but disk did not: a restart
+                // silently reverts it. Never swallow that.
+                tracing::warn!(error = %e,
+                    "failed to persist changed dashboard password; it will revert on restart");
+                eprintln!("[DASHBOARD] WARNING: password change not persisted ({e}); it will revert on restart");
+            }
         }
-        *self.record.write().unwrap_or_else(|e| e.into_inner()) = rec;
+        *cache = rec;
+        drop(cache);
         self.sessions
             .retain(|token, _| Some(token.as_str()) == keep_session);
     }
@@ -484,10 +619,25 @@ fn canonical_lane(model: &str) -> String {
 impl ApiKeyStore {
     pub fn new(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join("api-keys.json");
-        let mut keys = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<ApiKeyEntry>>(&t).ok())
-            .unwrap_or_default();
+        let mut keys = match std::fs::read_to_string(&path) {
+            Ok(t) => match serde_json::from_str::<Vec<ApiKeyEntry>>(&t) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    // Empty here can reopen inference (no keys configured
+                    // = open access); that must never be silent.
+                    tracing::warn!(path = %path.display(), error = %e,
+                        "api-keys.json is corrupt; starting with no API keys (inference may be open)");
+                    eprintln!("[SECURITY] WARNING: {} is corrupt ({e}); no API keys loaded", path.display());
+                    Vec::new()
+                }
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "api-keys.json cannot be read; starting with no API keys");
+                Vec::new()
+            }
+            Err(_) => Vec::new(),
+        };
         // Older keys predate model scoping: a missing or empty mode means "all"
         // (the historical behaviour), not "restrict to nothing". Only an
         // unusable mode is corrected; a stale allow list next to `all` is
@@ -1275,6 +1425,47 @@ mod auth_tests {
         store.flush().unwrap();
         let on_disk = ApiKeyStore::new(dir.path());
         assert_eq!(on_disk.by_key(&created.key).unwrap().total_requests, 1);
+    }
+
+    #[test]
+    fn real_passwords_are_pbkdf2_and_legacy_records_upgrade_on_login() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("correct horse battery".into()));
+        let on_disk: DashboardAuth = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("dashboard-auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk.kdf.as_deref(), Some(PASSWORD_KDF));
+        assert_eq!(on_disk.kdf_iterations, Some(PASSWORD_PBKDF2_ITERATIONS));
+        assert!(!on_disk.default_password);
+        assert!(auth.verify("correct horse battery"));
+        assert!(!auth.verify("wrong horse"));
+
+        // Legacy single-sha256 record: verifies once, then disk is PBKDF2.
+        let dir2 = tempdir().unwrap();
+        let salt = "0123456789abcdef".to_string();
+        let legacy = DashboardAuth {
+            password_sha256: hash_with_salt("legacy-password", &salt),
+            salt,
+            created_at_ms: 1,
+            kdf: None,
+            kdf_iterations: None,
+            default_password: false,
+        };
+        std::fs::write(
+            dir2.path().join("dashboard-auth.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let auth2 = AuthStore::new(dir2.path(), None);
+        assert!(!auth2.is_default_password());
+        assert!(auth2.login("legacy-password").is_some());
+        let upgraded: DashboardAuth = serde_json::from_str(
+            &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(upgraded.kdf.as_deref(), Some(PASSWORD_KDF), "legacy hash upgraded");
+        assert!(auth2.verify("legacy-password"));
     }
 
     #[test]

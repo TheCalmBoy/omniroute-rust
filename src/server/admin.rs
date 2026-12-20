@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub async fn login(
     State(state): State<Arc<AppState>>,
     ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
     let body: Value = match serde_json::from_slice(&bytes) {
@@ -38,14 +39,42 @@ pub async fn login(
         .into();
     }
     let password = body.get("password").and_then(|p| p.as_str()).unwrap_or("");
+    // CHANGEME restricted: the published default password authenticates
+    // from loopback only. On a LAN/public bind it would otherwise be a
+    // known credential for the whole management surface; remote first
+    // setup goes through OMNIROUTE_ADMIN_PASSWORD or reset-password.
+    if password == crate::server::security::CHANGEME
+        && state.auth.is_default_password()
+        && !remote.ip().is_loopback()
+    {
+        state.auth.record_failed_login(remote.ip(), now);
+        state.audit("auth.login", "default password refused from non-loopback", false);
+        return crate::errors::ApiError::new(
+            403,
+            "default password login is loopback-only: set OMNIROUTE_ADMIN_PASSWORD or run `omniroute reset-password`, then log in",
+        )
+        .into();
+    }
     match state.auth.login(password) {
         Some(token) => {
             state.auth.record_successful_login(remote.ip());
             // Path=/ so the browser sends the session to /v1/* as well as
             // /dashboard (parity: the original's persistent dashboard
             // session — a refresh must not drop the login).
+            // SameSite=Strict: the dashboard is same-origin and also
+            // carries the token as Bearer, so no cross-site flow needs
+            // the cookie. Secure when a TLS-terminating proxy says so.
+            let secure = if headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+            {
+                "; Secure"
+            } else {
+                ""
+            };
             let cookie = format!(
-                "omniroute_session={token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Lax"
+                "omniroute_session={token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Strict{secure}"
             );
             state.audit("auth.login", "password accepted", true);
             (
@@ -84,7 +113,7 @@ pub async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
         [
             (
                 axum::http::header::SET_COOKIE,
-                "omniroute_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax".to_string(),
+                "omniroute_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict".to_string(),
             ),
             (
                 axum::http::header::CONTENT_TYPE,

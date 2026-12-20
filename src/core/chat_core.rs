@@ -10034,6 +10034,7 @@ mod quota_dispatch_tests {
             combos,
             log_level: "warn".into(),
             cors_allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
             opencode_free_credential_mode: Default::default(),
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: 0,
