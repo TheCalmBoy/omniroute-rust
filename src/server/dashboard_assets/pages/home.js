@@ -254,7 +254,7 @@ function Overview() {
   if (lowestRemaining != null && lowestRemaining < 25) {
     attention.push({ tone: lowestRemaining < 10 ? 'err' : 'warn', icon: 'speed',
       text: `Lowest account quota ${fmtPct(lowestRemaining, 0)} remaining`,
-      sub: 'per-credential window — see quota card' });
+      sub: 'see Quota' });
   }
   if (gatedMs > 0) {
     attention.push({ tone: 'warn', icon: 'pause_circle',
@@ -269,8 +269,8 @@ function Overview() {
   }
   if (writer && numOr(writer.dropped, 0) > 0) {
     attention.push({ tone: 'err', icon: 'history',
-      text: `History writer dropped ${fmtExact(writer.dropped)} records`,
-      sub: 'durable history is incomplete — disk not keeping up' });
+      text: `History dropped ${fmtExact(writer.dropped)} records`,
+      sub: 'history is incomplete' });
   }
   for (const c of degradedCombos) {
     const members = arr(c.model_status);
@@ -282,7 +282,7 @@ function Overview() {
   if (errRate60 != null && errRate60 >= 5) {
     attention.push({ tone: 'err', icon: 'trending_up',
       text: `Error rate ${fmtPct(errRate60)} in the last hour`,
-      sub: `${fmtExact(live60.err)} errors in sample — open logs` });
+      sub: `${fmtExact(live60.err)} errors — open logs` });
   }
 
   const summary = analytics.data?.summary || {};
@@ -318,9 +318,9 @@ function Overview() {
   return html`
     <div class="ui-page">
       <${PageHeader} title="Overview"
-        sub=${'Live cockpit, quota and savings' +
-          (uptime != null ? ` · up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m` : '') +
-          (today ? ` · ${fmtCompact(today.requests)} requests, ${fmtCompact(today.totalTokens)} tokens on ${today.date}` : '')}
+        sub=${[(uptime != null ? `up ${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m` : null),
+          (today ? `${fmtCompact(today.requests)} requests, ${fmtCompact(today.totalTokens)} tokens on ${today.date}` : null)]
+          .filter(Boolean).join(' · ') || null}
         actions=${html`
           <${Button} icon="refresh" onClick=${reloadAll}>Refresh</${Button}>
           <${Button} variant="primary" icon="play_arrow" onClick=${go('/dashboard/playground')}>
@@ -328,7 +328,7 @@ function Overview() {
           </${Button}>`} />
 
       ${analytics.error
-        ? html`<${ErrorBox} message=${'Could not load usage from /v1/usage/analytics — ' + analytics.error}
+        ? html`<${ErrorBox} message=${'Could not load usage — ' + analytics.error}
             onRetry=${analytics.reload} />`
         : null}
 
@@ -338,23 +338,22 @@ function Overview() {
           : html`
             <${Kpi} icon="compare_arrows" label="Requests / min"
               value=${(live15.floor ? '≥' : '') + (live15.req < 10 ? live15.req.toFixed(1) : fmtCompact(Math.round(live15.req)))}
-              sub=${`last 15m sample · ${fmtExact(live15.rows)} requests`} />
+              sub=${`last 15 min · ${fmtExact(live15.rows)} requests`} />
             <${Kpi} icon="token" label="Tokens / min"
               value=${(live15.floor ? '≥' : '') + fmtCompact(Math.round(live15.tok))}
-              title=${fmtExact(Math.round(live15.tok))}
-              sub=${`projected ${fmtCompact(live15.tok * 1440)} tokens/day at this rate`} />
+              title=${fmtExact(Math.round(live15.tok))} />
             <${Kpi} icon="error" label="Error rate · 1h"
               value=${errRate60 != null ? fmtPct(errRate60) : '—'}
               tone=${errRate60 != null && errRate60 >= 5 ? 'err' : errRate60 != null && errRate60 >= 2 ? 'warn' : null}
-              sub=${`${fmtExact(live60.err)} errors · ${fmtExact(live60.rows)} sampled`} />
+              sub=${`${fmtExact(live60.err)} errors · ${fmtExact(live60.rows)} requests`} />
             <${Kpi} icon="timer" label="Latency p50"
               value=${msLabel(p50)}
               sub=${p95 != null
                 ? `p95 ${msLabel(p95)} · ${fmtExact(inFlight)} in flight`
-                : 'no history sample yet'} />`}
+                : 'no requests yet'} />`}
       </div>
 
-      <${Card} title="Usage" sub=${today ? `Latest day ${today.date} · ${fmtExact(trend.length)}-day analytics window` : 'Analytics window'}
+      <${Card} title="Usage"
         actions=${html`<${Button} variant="ghost" sm icon="analytics"
           onClick=${go('/dashboard/analytics')}>Full usage</${Button}>`}>
         ${loadingMain
@@ -395,11 +394,11 @@ function Overview() {
                   </div>
                 </${CompactStatSection}>
               </div>`
-            : html`<${Empty} icon="analytics" text="No usage in the analytics window yet." />`}
+            : html`<${Empty} icon="analytics" text="No usage yet." />`}
       </${Card}>
 
       <div style=${grid2}>
-        <${Card} title="Account quotas" sub="Per-credential windows from upstream"
+        <${Card} title="Account quotas"
           chip=${lowestRemaining != null
             ? html`<${Badge} tone=${lowestRemaining < 10 ? 'err' : lowestRemaining < 25 ? 'warn' : 'ok'}>
                 lowest ${fmtPct(lowestRemaining, 0)} left</${Badge}>` : null}
@@ -429,10 +428,10 @@ function Overview() {
                         left: w.used == null ? null : 100 - w.used, resets: w.resets }))} />` : null}
                 </div>
                 ${accountRows.length > 6
-                  ? html`<div class="ui-quota-meta" style="margin-top:8px">showing 6 lowest of ${fmtExact(accountRows.length)} accounts · full list on Quota</div>`
+                  ? html`<div class="ui-quota-meta" style="margin-top:8px">6 lowest of ${fmtExact(accountRows.length)} accounts</div>`
                   : null}`
               : html`<${Empty} icon="speed"
-                    text="No per-account quota readings — connect a provider with a usage probe, or set a manual balance on the quota page." />`}
+                    text="No account quota readings yet." />`}
           ${quotaSummary ? html`<div class="ui-quota-severity" aria-label="Local window severity">
             <${Badge} tone=${numOr(quotaSummary.critical,0) ? 'err' : ''}>${fmtExact(quotaSummary.critical)} critical</${Badge}>
             <${Badge} tone=${numOr(quotaSummary.warning,0) ? 'warn' : ''}>${fmtExact(quotaSummary.warning)} warning</${Badge}>
@@ -444,9 +443,7 @@ function Overview() {
       </div>
 
       <div style=${grid2}>
-        <${Card} title="Savings & burn" sub="Cache, compression and projected usage"
-          chip=${html`<${Badge} tone=${cacheHealth.data?.semanticCache?.enabled ? 'ok' : ''}>
-            semantic cache ${cacheHealth.data?.semanticCache?.enabled ? 'on' : 'off'}</${Badge}>`}
+        <${Card} title="Savings & burn"
           actions=${html`<${Button} variant="ghost" sm icon="compress"
             onClick=${go('/dashboard/context/settings')}>Compression</${Button}>`}>
           <div class="ui-stack">
@@ -454,38 +451,26 @@ function Overview() {
               <${Kpi} icon="savings" label="Tokens saved"
                 value=${fmtCompact(dedup?.tokensSaved ?? sampleSaved)}
                 title=${fmtExact(dedup?.tokensSaved ?? sampleSaved)}
-                sub=${dedup ? 'compression + dedup, sampled' : 'in history sample'} />
+                sub=${dedup ? 'compression + dedup' : null} />
               <${Kpi} icon="compress" label="Requests compressed"
                 value=${fmtCompact(dedup?.requestsCompressed ?? sampleCompressed)}
                 title=${fmtExact(dedup?.requestsCompressed ?? sampleCompressed)}
                 sub=${`of ${fmtExact(cacheHealth.data?.sampled ?? entries.length)} sampled`} />
               <${Kpi} icon="cached" label="Cache read"
-                value=${fmtCompact(sampleCacheRead)} title=${fmtExact(sampleCacheRead)}
-                sub="tokens in history sample" />
+                value=${fmtCompact(sampleCacheRead)} title=${fmtExact(sampleCacheRead)} />
               <${Kpi} icon="local_fire_department" label="Burn"
                 value=${fmtCompact(Math.round(live15.tok)) + '/min'}
                 title=${fmtExact(Math.round(live15.tok)) + ' tokens/min'}
-                sub=${today ? `${fmtCompact(today.totalTokens)} so far on ${today.date}` : 'last 15m sample'} />
+                sub="last 15 min" />
               <${Kpi} icon="trending_up" label="Projected next 24h"
                 value=${fmtCompact(live15.tok * 1440)}
-                title=${fmtExact(Math.round(live15.tok * 1440))}
-                sub="tokens at current burn rate" />
+                title=${fmtExact(Math.round(live15.tok * 1440))} />
             </div>
             ${dedup?.savedRatioPct != null
               ? html`<${ShareBar} label="Saved ratio"
-                  value=${fmtPct(dedup.savedRatioPct) + ' of sampled prompt tokens'}
+                  value=${fmtPct(dedup.savedRatioPct) + ' of prompt tokens'}
                   pct=${numOr(dedup.savedRatioPct, 0)} />`
               : null}
-            ${writer ? html`
-              <${CompactStatSection} title="History writer">
-                <div class="ui-stat-grid">
-                  <${CompactStat} icon="edit_note" label="Written" value=${fmtExact(writer.written)} />
-                  <${CompactStat} icon="delete_sweep" label="Dropped" value=${fmtExact(writer.dropped)} />
-                  <${CompactStat} icon="cleaning_services" label="Pruned" value=${fmtExact(writer.pruned)} />
-                  <${CompactStat} icon="schedule" label="Retention"
-                    value=${fmtExact(writer.retention_days) + ' days'} />
-                </div>
-              </${CompactStatSection}>` : null}
           </div>
         </${Card}>
 
@@ -505,11 +490,11 @@ function Overview() {
                     <span style="margin-left:auto"><${Badge} tone=${a.tone}>${a.tone === 'err' ? 'error' : 'warning'}</${Badge}></span>
                   </div>`)}
                 ${attention.length > 6
-                  ? html`<div class="ui-small ui-muted">+${fmtExact(attention.length - 6)} more — see provider health and quota below</div>`
+                  ? html`<div class="ui-small ui-muted">+${fmtExact(attention.length - 6)} more</div>`
                   : null}
               </div>`
             : html`<${Empty} icon="check_circle"
-                text="Nothing needs attention — no cooldowns, quota warnings, gated lanes or degraded combos." />`}
+                text="Nothing needs attention." />`}
         </${Card}>
       </div>
 
@@ -526,21 +511,21 @@ function Overview() {
       </${Card}>
 
       <div style=${grid2}>
-        <${Card} title="Throughput today" sub="Requests per hour · errors at the base"
+        <${Card} title="Throughput today"
           actions=${html`<${Button} variant="ghost" sm icon="analytics"
             onClick=${go('/dashboard/analytics')}>Usage</${Button}>`}>
           ${history.loading && !history.data
             ? html`<${Skeleton} rows=${3} />`
             : entries.length
               ? html`<${BarChart} bars=${hourBars} height=${110}
-                  label=${`requests per hour today, ${fmtExact(entries.length)} sampled requests`} />
+                  label=${`requests per hour today, last ${fmtExact(entries.length)} requests`} />
                 <div class="ui-small ui-muted" style="display:flex;justify-content:space-between">
-                  <span>00:00</span><span>sample of last ${fmtExact(entries.length)} requests</span><span>23:00</span>
+                  <span>00:00</span><span>last ${fmtExact(entries.length)} requests</span><span>23:00</span>
                 </div>`
-              : html`<${Empty} icon="bar_chart" text="No requests in today's history sample yet." />`}
+              : html`<${Empty} icon="bar_chart" text="No requests today yet." />`}
         </${Card}>
 
-        <${Card} title="Top models" sub="By tokens, analytics window"
+        <${Card} title="Top models"
           actions=${html`<${Button} variant="ghost" sm icon="analytics"
             onClick=${go('/dashboard/analytics')}>Usage</${Button}>`}>
           ${loadingMain
@@ -552,7 +537,7 @@ function Overview() {
                       value=${`${fmtCompact(m.totalTokens)} · ${modelTotal ? fmtPct((numOr(m.totalTokens, 0) / modelTotal) * 100, 0) : '—'}`}
                       pct=${modelTotal ? (numOr(m.totalTokens, 0) / modelTotal) * 100 : 0} />`)}
                 </div>`
-              : html`<${Empty} icon="model_training" text="No model usage in the analytics window yet." />`}
+              : html`<${Empty} icon="model_training" text="No model usage yet." />`}
         </${Card}>
       </div>
 

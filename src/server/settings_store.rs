@@ -88,6 +88,17 @@ impl SettingsStore {
                 Settings::default()
             }
         };
+        // The sticky session window duplicated the affinity pin lifetime
+        // and is no longer shown in Settings. Fold a stored live value
+        // into the affinity lifetime so the visible setting is the one
+        // in force; the next write persists the cleared window.
+        if settings.group_live("proxy_defaults")
+            && settings.proxy_defaults.sticky_session_window_seconds > 0
+        {
+            settings.selection.affinity_ttl_seconds =
+                settings.proxy_defaults.sticky_session_window_seconds;
+            settings.proxy_defaults.sticky_session_window_seconds = 0;
+        }
         // A stored unknown strategy must not break boot (or poison every
         // later PATCH through validation): warn and fall back in memory.
         // The file is left untouched; the next successful write repairs it.
@@ -349,6 +360,41 @@ mod store_tests {
         assert_eq!(
             reloaded.proxy_defaults,
             ProxyDefaults::default()
+        );
+    }
+
+    #[test]
+    fn stored_sticky_window_folds_into_affinity_lifetime_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        let mut doc = Settings::default();
+        doc.mark_group_live("proxy_defaults");
+        doc.proxy_defaults.sticky_session_window_seconds = 900;
+        doc.selection.affinity_ttl_seconds = 1_800;
+        // Write directly: save() would round-trip through load() only on
+        // the next read, which is exactly the migration point.
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            serde_json::to_string(&doc).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = store.load();
+        assert_eq!(loaded.selection.affinity_ttl_seconds, 900);
+        assert_eq!(loaded.proxy_defaults.sticky_session_window_seconds, 0);
+
+        // An inert (never-edited) sticky value must not take over.
+        let mut inert = Settings::default();
+        inert.proxy_defaults.sticky_session_window_seconds = 900;
+        std::fs::write(
+            dir.path().join(SETTINGS_FILE),
+            serde_json::to_string(&inert).unwrap(),
+        )
+        .unwrap();
+        let loaded = store.load();
+        assert_eq!(
+            loaded.selection.affinity_ttl_seconds,
+            Settings::default().selection.affinity_ttl_seconds
         );
     }
 

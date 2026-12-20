@@ -747,8 +747,17 @@ fn log_matches_excluding(
     q: &Query,
     exclude: Option<&str>,
 ) -> bool {
+    // Absent-value facet buckets are filterable: (unrouted)/(none)/
+    // (unknown)/(no key) match rows with no value recorded, the same
+    // rows the facet counts under that label.
+    let bucket_match = |value: Option<&str>, bucket: &str, wanted: &[&str]| {
+        match value {
+            Some(v) if !v.is_empty() => wanted.contains(&v),
+            _ => wanted.contains(&bucket),
+        }
+    };
     let providers = q.list("provider");
-    if exclude != Some("provider") && !providers.is_empty() && !e.provider.as_deref().is_some_and(|p| providers.contains(&p)) {
+    if exclude != Some("provider") && !providers.is_empty() && !bucket_match(e.provider.as_deref(), "(unrouted)", &providers) {
         return false;
     }
     // Filter by combo *server-side*. The combo-health page used to fetch the
@@ -757,19 +766,19 @@ fn log_matches_excluding(
     // traffic and the page claimed "no requests recorded yet" while its own
     // totals showed requests. Filtering here scans the full ring first.
     let combos = q.list("combo");
-    if exclude != Some("combo") && !combos.is_empty() && !e.combo.as_deref().is_some_and(|c| combos.contains(&c)) {
+    if exclude != Some("combo") && !combos.is_empty() && !bucket_match(e.combo.as_deref(), "(none)", &combos) {
         return false;
     }
     let endpoints = q.list("endpoint");
-    if exclude != Some("endpoint") && !endpoints.is_empty() && !endpoints.contains(&e.endpoint.as_str()) {
+    if exclude != Some("endpoint") && !endpoints.is_empty() && !bucket_match(Some(e.endpoint.as_str()), "(unknown)", &endpoints) {
         return false;
     }
     let accounts = q.list("account");
-    if !accounts.is_empty() && !e.account.as_deref().is_some_and(|a| accounts.contains(&a)) {
+    if !accounts.is_empty() && !bucket_match(e.account.as_deref(), "(none)", &accounts) {
         return false;
     }
     let requesters = q.list("requester");
-    if !requesters.is_empty() && !e.requester.as_deref().is_some_and(|r| requesters.contains(&r)) {
+    if !requesters.is_empty() && !bucket_match(e.requester.as_deref(), "(no key)", &requesters) {
         return false;
     }
     if let Some(model) = q.get("model").filter(|m| !m.is_empty()).map(str::to_lowercase) {

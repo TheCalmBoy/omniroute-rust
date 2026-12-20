@@ -178,7 +178,13 @@ async fn sync_one(
     }
 
     // Upsert the connection with updated synced_models and metadata.
-    let mut updated_conn = conn.clone();
+    // Re-read the stored row first: the clone this sync started from may
+    // predate an operator edit (a distributed proxy_url, a rotated key),
+    // and upserting it whole would silently revert that edit. A row
+    // deleted mid-sync stays deleted.
+    let Some(mut updated_conn) = state.provider_connections.get(&conn.id) else {
+        return Ok(models.len());
+    };
     updated_conn.synced_models = models.clone();
     updated_conn.model_metadata = metadata;
     updated_conn.synced_at_ms = crate::server::security::now_ms();

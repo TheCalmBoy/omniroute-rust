@@ -8,10 +8,9 @@
 //   API keys — search, status filter, create (name + role + access mode),
 //   reveal (audited POST) → click-to-copy, hide again, edit model access
 //   (all | restricted over models + combos + bare ids), enable/disable,
-//   rotate (secret shown once), delete.
+//   rotate, delete.
 //   Endpoints — public/local base URL with copy, test link, local server id,
-//   tunnel states, custom system prompt toggle, endpoint surfaces with copy,
-//   VS Code alias and the protocol availability notes.
+//   tunnel states, custom system prompt toggle, endpoints with copy.
 (function () {
   'use strict';
 
@@ -503,7 +502,7 @@ label.keys-opt {
         </label>
         <button type="button" class="ui-btn ghost" id="${prefix}-expiry-clear">${esc(aw('clear', 'Clear'))}</button>
       </div>
-      <span class="ui-help" id="${prefix}-expiry-help">${esc(aw('expiryHelp', 'After this time the key is expired. Leave “No expiry” ticked for a key that never expires.'))}</span>`;
+      <span class="ui-help" id="${prefix}-expiry-help">${esc(aw('expiryHelp', 'Leave “No expiry” ticked for no expiry.'))}</span>`;
   }
 
   // Wire an expiryFieldHtml block; returns a getter yielding epoch ms, or
@@ -822,7 +821,7 @@ label.keys-opt {
         if (catalog.__error) {
           const saved = Array.from(selModels).filter((v) => v.indexOf('/') > 0).sort();
           modelsEl.innerHTML =
-            `<div class="keys-addnote">${esc(aw('catalogError', 'The model catalogue could not be loaded — only saved entries are shown.'))}</div>`
+            `<div class="keys-addnote">${esc(aw('catalogError', 'The model catalog could not be loaded — only saved entries are shown.'))}</div>`
             + saved.map((id) =>
               `<label class="keys-opt" data-search="${esc(id.toLowerCase())}">
                  <input type="checkbox" data-kind="model" value="${esc(id)}" checked>
@@ -1106,7 +1105,6 @@ label.keys-opt {
       <div class="ui-phead">
         <div class="ui-phead-main">
           <h1>${esc(aw('title', 'API keys'))}</h1>
-          <div class="ui-phead-sub">${esc(aw('subtitle', 'Keys that clients present to reach /v1. Secrets stay masked; revealing one is written to the audit log.'))}</div>
         </div>
       </div>
 
@@ -1266,7 +1264,7 @@ label.keys-opt {
           `<tr><td colspan="7" class="ui-statecell">
              <div class="ui-empty">
                ${ICON('vpn_key')}
-               <div>${esc(aw('emptyKeys', 'No API keys yet. Create one for each client that calls this gateway.'))}</div>
+               <div>${esc(aw('emptyKeys', 'No API keys yet.'))}</div>
                <button type="button" class="ui-btn ghost" data-empty-new>${ICON('add')}${esc(aw('create', 'Create key'))}</button>
              </div>
            </td></tr>`;
@@ -1500,7 +1498,7 @@ label.keys-opt {
         width: 560,
         bodyClass: 'pad',
         body: `<div class="keys-secret">
-            <p>${esc(aw('copyNow', 'Copy this secret now — it is shown once and cannot be read again.'))}</p>
+            <p>${esc(aw('copyNow', 'Copy this secret now.'))}</p>
             <div class="keys-key">
               <code class="is-shown">${esc(secret)}</code>
               <button type="button" class="ui-btn ghost" id="sec-copy">${ICON('content_copy')}${esc(cw('copy', 'Copy'))}</button>
@@ -1540,7 +1538,6 @@ label.keys-opt {
               <span>${esc(cw('name', 'Name'))}</span>
               <input class="ui-input" id="kc-name" maxlength="200" autocomplete="off"
                      placeholder="${esc(aw('keyNamePlaceholder', 'e.g. ci-pipeline'))}">
-              <span class="ui-help">${esc(aw('keyNameHelp', 'Name it after the client that will use it.'))}</span>
             </label>
             <div class="ui-field">
               <span>${esc(aw('role', 'Role'))}</span>
@@ -1548,7 +1545,7 @@ label.keys-opt {
                 <button type="button" data-role="default" aria-pressed="true">${esc(aw('roleStandard', 'Standard'))}</button>
                 <button type="button" data-role="admin" aria-pressed="false">${esc(aw('roleAdmin', 'Admin'))}</button>
               </div>
-              <span class="ui-help" id="kc-role-help">${esc(aw('roleHelp', 'Standard keys obey the model access below. Admin keys bypass the allow list.'))}</span>
+              <span class="ui-help" id="kc-role-help">${esc(aw('roleHelp', 'Admin keys bypass model access.'))}</span>
             </div>
             <div class="ui-field">
               <span>${esc(aw('accessMode', 'Model access'))}</span>
@@ -1578,7 +1575,7 @@ label.keys-opt {
               b.style.opacity = dis ? '.4' : '';
             });
             qs(m, '#kc-mode-help').textContent = role === 'admin'
-              ? aw('adminModeHelp', 'An admin key always reaches every model — the allow list would never apply.')
+              ? aw('adminModeHelp', 'Admin keys reach every model.')
               : aw('createScopeHelp', 'Restricted keys start empty — pick their models right after creating.');
           };
           qsa(m, '#kc-role button').forEach((b) => b.addEventListener('click', () => {
@@ -1765,30 +1762,8 @@ label.keys-opt {
   };
 
   const EP_DESC = {
-    chat: 'OpenAI-compatible chat completions — the surface most SDKs and tools call.',
-    responses: 'OpenAI Responses wire format, for clients that moved off chat completions.',
-    completions: 'Legacy text completions, kept for older clients.',
-    messages: 'Anthropic Messages API, native wire format.',
-    embeddings: 'Vectors for search, clustering and RAG.',
-    'images-generations': 'Text to image.',
-    'images-edits': 'Image edits and inpainting.',
-    'audio-transcriptions': 'Speech to text.',
-    'audio-speech': 'Text to speech.',
-    'images-upscale': 'Upscale an image through the connected provider.',
-    videos: 'Video generation passthrough.',
-    'audio-translations': 'Speech translated to English text.',
-    'speech-to-text': 'Alias surface for audio transcriptions.',
-    'text-to-speech': 'Alias surface for audio speech.',
-    ocr: 'Extract text from documents and images. Documents go to the chosen provider.',
-    'count-tokens': 'Anthropic token counting for a messages payload.',
-    rerank: 'Rerank documents against a query.',
-    moderations: 'Content moderation.',
-    batches: 'Batch jobs; pick the provider with the x-omniroute-provider header.',
-    files: 'Upload and fetch files for the models that need them.',
-    'models-list': 'One catalogue of every model the connected providers offer.',
-    'music-generations': 'Music generation passthrough.',
-    'videos-generations': 'Video generation passthrough.',
-    search: 'Normalized web search across the connected search providers.',
+    ocr: 'Documents go to the chosen provider.',
+    batches: 'Pick the provider with the x-omniroute-provider header.',
   };
 
   const EP_GROUPS = [
@@ -1807,7 +1782,6 @@ label.keys-opt {
       <div class="ui-phead">
         <div class="ui-phead-main">
           <h1>${esc(ew('title', 'Endpoints'))}</h1>
-          <div class="ui-phead-sub">${esc(ew('desc', 'Point a client at the base URL, then at one of the surfaces below.'))}</div>
         </div>
         <div class="ui-phead-actions">
           <a class="ui-btn primary" id="ep-test" href="#" target="_blank" rel="noopener">${ICON('play_arrow')}${esc(ew('testEndpoint', 'Test endpoint'))}</a>
@@ -1838,7 +1812,7 @@ label.keys-opt {
       </div>
 
       <section class="ui-card" id="ep-gateway">
-        <div class="ui-card-head"><h2>${esc(ew('gateway', 'Gateway behaviour'))}</h2></div>
+        <div class="ui-card-head"><h2>${esc(ew('gateway', 'Gateway'))}</h2></div>
         <div class="ui-card-body flush">
           <div class="keys-rows" id="ep-gateway-rows">
             <div class="keys-row"><span class="ui-skel" style="width:40%"></span><span class="ui-skel" style="width:30%"></span><span></span></div>
@@ -1861,7 +1835,7 @@ label.keys-opt {
                 aria-label="${esc(cw('copy', 'Copy'))} ${esc(url)}">${ICON('content_copy')}</button>
       </div>
       <code class="keys-epcard-url">${esc(url)}</code>
-      <div class="keys-epcard-desc">${esc(desc)}</div>
+      ${desc ? `<div class="keys-epcard-desc">${esc(desc)}</div>` : ''}
       ${models > 0 ? `<div class="keys-epcard-meta">${fmtInt(models)} ${esc(cw('models', 'models'))}</div>` : ''}
     </article>`;
   }
@@ -1887,7 +1861,7 @@ label.keys-opt {
            <span class="ui-muted ui-small">${esc(ew('dataUnavailable', 'endpoint data unavailable'))}</span><span></span></div>`;
       catalogEl.innerHTML =
         `<section class="ui-card"><div class="ui-error" style="margin:12px">
-           ${esc(ew('loadFailed', 'Could not load the endpoint catalogue'))} — ${esc(errText(err))}.
+           ${esc(ew('loadFailed', 'Could not load endpoints'))} — ${esc(errText(err))}.
            <button type="button" class="ui-btn ghost" id="ep-retry" style="margin-left:8px">${esc(aw('retry', 'Retry'))}</button>
          </div></section>`;
       gatewayEl.innerHTML = `<div class="keys-row"><span class="ui-muted ui-small">${esc(ew('dataUnavailable', 'endpoint data unavailable'))}</span></div>`;
@@ -1930,7 +1904,7 @@ label.keys-opt {
         catalogEl.innerHTML =
           `<div class="ui-card"><div class="ui-empty">
              ${ICON('link')}
-             <div>${esc(ew('emptyCatalog', 'This build serves no endpoints.'))}</div>
+             <div>${esc(ew('emptyCatalog', 'No endpoints.'))}</div>
            </div></div>`;
         return;
       }
@@ -1942,7 +1916,7 @@ label.keys-opt {
         return `<div class="keys-epgroup">
             <div class="keys-epgroup-head">
               <h2>${esc(label)}</h2>
-              <span class="ui-muted ui-small">${cards.length} ${cards.length === 1 ? 'surface' : 'surfaces'}</span>
+              <span class="ui-muted ui-small">${cards.length} ${cards.length === 1 ? 'endpoint' : 'endpoints'}</span>
             </div>
             <div class="keys-epgrid">${cards.join('')}</div>
           </div>`;
@@ -1976,7 +1950,6 @@ label.keys-opt {
 
     function gateway(v) {
       const prompt = v.customSystemPrompt || '';
-      const alias = v.vscodeAlias || {};
       gatewayEl.innerHTML =
         `<div class="keys-row">
            <span class="ui-eyebrow">prompt</span>
@@ -1987,7 +1960,6 @@ label.keys-opt {
              </button>
            </div>
            <span></span>
-           <div class="keys-row-help">${esc(ew('customPromptDesc', 'Injected into every chat request this gateway forwards.'))}</div>
            <div class="keys-prompt" id="ep-prompt-box" hidden>
              <textarea class="ui-textarea" id="ep-prompt-text" rows="4"
                        placeholder="${esc(ew('customPromptPlaceholder', 'You are a concise assistant…'))}">${esc(prompt)}</textarea>
@@ -1996,24 +1968,6 @@ label.keys-opt {
                <span class="ui-muted ui-small" id="ep-prompt-msg"></span>
              </div>
            </div>
-         </div>
-         <div class="keys-row">
-           <span class="ui-eyebrow">alias</span>
-           <div class="keys-row-v">
-             <span>${esc(ew('vscodeAlias', 'VS Code token alias'))}</span>
-             <span class="ui-chip ${alias.implemented ? 'ok' : ''}">${
-               esc(alias.implemented ? ew('implemented', 'active') : ew('notInBuild', 'not in this build'))}</span>
-           </div>
-           <span></span>
-           <div class="keys-row-help">${esc(alias.reason || '')}</div>
-         </div>
-         <div class="keys-row">
-           <span class="ui-eyebrow">protocols</span>
-           <div class="keys-row-v">
-             <span>${esc(ew('advancedProtocols', 'Advanced protocols'))}</span>
-           </div>
-           <span></span>
-           <div class="keys-row-help">${esc(ew('mcpNote', 'MCP is not part of the Rust build.'))} · ${esc(ew('a2aNote', 'A2A is not part of the Rust build.'))} · ${esc(ew('contextNote', 'Context sources are not part of the Rust build.'))}</div>
          </div>`;
 
       const toggle = qs(gatewayEl, '#ep-prompt-toggle');
@@ -2066,7 +2020,7 @@ label.keys-opt {
       const host = qs(page, '#ep-gateway');
       const tun = tunnels(v);
       if (host) {
-        // Tunnels are their own card between the catalogue and gateway options.
+        // Tunnels are their own card between the catalog and gateway options.
         let card = document.getElementById('ep-tunnels');
         if (!card && tun) {
           card = document.createElement('div');

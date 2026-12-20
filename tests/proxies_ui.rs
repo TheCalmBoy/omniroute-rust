@@ -31,3 +31,17 @@ fn proxy_tests_run_sequentially_with_five_live_hits() {
     assert!(PROXIES_JS.contains("px-test-progress"));
     assert!(PROXIES_JS.contains("'test-cancel'"));
 }
+
+const PROVIDERS_JS: &str = include_str!("../src/server/dashboard_assets/pages/providers.js");
+
+#[test]
+fn pool_distribute_uses_the_by_id_endpoint() {
+    // The pool checkbox must be live and wired to the server-side
+    // distribute endpoint; the stale masked-address "off" copy is gone.
+    assert!(PROVIDERS_JS.contains("api('/v1/proxies/distribute', { method:'POST',"));
+    assert!(PROVIDERS_JS.contains("connection_ids: targets.map((c) => c.id), rotate"));
+    assert!(!PROVIDERS_JS.contains("Pool distribute is off"));
+    assert!(!PROVIDERS_JS.contains("pv2-pool-off"));
+    // Manual masked URLs are still refused before anything is written.
+    assert!(PROVIDERS_JS.contains("A masked URL (***) cannot be dialled"));
+}

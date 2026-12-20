@@ -4033,8 +4033,7 @@ async fn dashboard_shell_served() {
     let r = client.get(format!("{gw}/dashboard")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     let html = r.text().await.unwrap();
-    // title + brand parity with the original (layout.tsx title, Sidebar.tsx header)
-    assert!(html.contains("AI Gateway for Multi-Provider LLMs"));
+    assert!(html.contains("<title>OmniRoute</title>"));
     assert!(html.contains("<h1>OmniRoute</h1>"), "brand name in the sidebar header");
     assert!(html.contains("logo-box"), "gradient logo box");
     assert!(html.contains("manifest.webmanifest"));
