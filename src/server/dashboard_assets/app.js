@@ -43,12 +43,48 @@ const scrubDetail = (v) => String(v ?? '')
   .replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '•••.•••.•••.•••')
   .replace(/[A-Za-z]:\\(?:[^\\\s]+\\)+[^\\\s]*/g, '•••')
   .replace(/(?:\/[\w.@~-]+){2,}/g, '/•••');
+// Upstream failures often arrive as a raw JSON envelope inside a detail
+// string ({"errors":[{"code":7001,"message":"..."}]}). Showing that
+// verbatim tells the operator nothing: pull the human message out,
+// keep any plain prefix ("Sync failed: {...}"), scrub, and cap length.
+const plainErrorText = (v, depth = 0) => {
+  if (v && typeof v === 'object') {
+    const o = obj(v);
+    const first = arr(o.errors)[0];
+    if (first && typeof first === 'object' && first.message && depth < 5) {
+      const m = plainErrorText(first.message, depth + 1);
+      return m && first.code ? `${m} (code ${first.code})` : m;
+    }
+    const inner = (typeof first === 'string' ? first : '')
+      || obj(o.error).message || (typeof o.error === 'string' ? o.error : '')
+      || o.message || o.detail || '';
+    return inner && depth < 5 ? plainErrorText(inner, depth + 1) : '';
+  }
+  const s = String(v ?? '').trim();
+  if (!s) return '';
+  const start = s.search(/[{[]/);
+  if (start >= 0 && depth < 5) {
+    try {
+      const end = s.lastIndexOf(s[start] === '{' ? '}' : ']');
+      const inner = plainErrorText(JSON.parse(s.slice(start, end + 1)), depth + 1);
+      if (inner) {
+        const prefix = s.slice(0, start).replace(/[:\-\s]+$/, '').trim();
+        return prefix ? prefix + ': ' + inner : inner;
+      }
+      // Parsed as JSON but holds no human message: never show the envelope.
+      if (start === 0) return 'The provider returned an error with no explanation.';
+    } catch { /* not JSON; plain text below */ }
+  }
+  const clean = scrubDetail(s).replace(/\s+/g, ' ').trim();
+  return clean.length > 240 ? clean.slice(0, 237).trimEnd() + '…' : clean;
+};
+window.plainErrorText = plainErrorText;
 // ApiError renders {error:{message,type,code}}; some handlers return
 // {detail}/{message}. Pull whichever detail exists instead of "HTTP 400".
 const errorDetailFrom = (j, status) => {
   const o = obj(j);
   const detail = obj(o.error).message || o.detail || o.message || (typeof o.error === 'string' ? o.error : '');
-  const clean = scrubDetail(detail).trim();
+  const clean = plainErrorText(detail);
   return clean ? `${clean} (HTTP ${status})` : `HTTP ${status}`;
 };
 // Like api(), but preserves the server's error detail. api() throws only
@@ -982,7 +1018,8 @@ function fmtUptime(s) { return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) 
 function fmtKb(kb) { return kb >= 1048576 ? (kb / 1048576).toFixed(1) + ' GB' : Math.round(kb / 1024) + ' MB'; }
 function toast(msg, ok = true, actionLabel, onAction) {
   const t = $('toast');
-  t.textContent = typeof msg === 'string' ? msg : (msg.detail || (msg.ok ? 'saved ✓' : 'error'));
+  const raw = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved ✓' : 'error'));
+  t.textContent = ok ? raw : (plainErrorText(raw) || 'Something went wrong.');
   t.style.background = ok ? 'var(--ok)' : 'var(--bad)';
   t.style.pointerEvents = actionLabel ? 'auto' : 'none';
   if (actionLabel && onAction) {

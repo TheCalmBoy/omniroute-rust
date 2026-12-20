@@ -174,7 +174,9 @@
   // be hidden early by the first one's timer).
   let toastTimer = null;
   function uiToast(msg, ok = true) {
-    const text = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved ✓' : 'error'));
+    const raw = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved ✓' : 'error'));
+    const text = ok ? raw
+      : ((typeof plainErrorText === 'function' ? plainErrorText(raw) : raw) || 'Something went wrong.');
     const t = document.getElementById('toast');
     if (t) {
       t.textContent = text;
