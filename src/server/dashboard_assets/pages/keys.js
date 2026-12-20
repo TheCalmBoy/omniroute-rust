@@ -314,6 +314,8 @@ label.keys-opt {
   min-height: 40px;
 }
 .keys-row:last-child { border-bottom: 0; }
+.keys-off { opacity: .55; filter: grayscale(.7); }
+.keys-off:hover, .keys-off:focus-within { opacity: .85; filter: grayscale(.3); }
 .keys-row code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: var(--fs-2);
@@ -1033,7 +1035,7 @@ label.keys-opt {
     const masked = esc(k.key || '');
     // Every interpolation below goes through esc(); the markup is built from
     // escaped strings only, so innerHTML never receives raw server text.
-    return `<tr data-id="${id}" data-name="${name}">
+    return `<tr class="${k.enabled ? '' : 'keys-off'}" data-id="${id}" data-name="${name}">
       <td class="keys-name-c">
         <div class="keys-name">
           ${ICON(k.role === 'admin' ? 'vpn_key' : 'key')}
@@ -1212,8 +1214,7 @@ label.keys-opt {
     }
 
     function renderSeg() {
-      const present = BUCKETS.filter((b) => all.some((k) => bucketOf(k) === b));
-      if (filter !== 'all' && present.indexOf(filter) < 0) filter = 'all';
+      const present = BUCKETS;
       const items = [{ id: 'all', label: cw('all', 'All'), n: all.length }].concat(
         present.map((b) => ({ id: b, label: bucketLabel(b), n: all.filter((k) => bucketOf(k) === b).length })));
       filterEl.innerHTML = items.map((it) =>

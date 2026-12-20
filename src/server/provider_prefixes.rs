@@ -330,7 +330,14 @@ impl ProviderPrefixStore {
             }
         }
         if let Some(canonical) = crate::registry::resolve_provider_alias(token) {
-            return Some(canonical.to_string());
+            // A catalogue default alias that is also a static alias
+            // (cf -> cloudflare-ai) stops routing once the operator
+            // replaces that provider's prefix, like any default.
+            let replaced_default = catalogue_defaults().get(canonical).is_some_and(|d| d == token)
+                && self.is_custom(canonical);
+            if !replaced_default {
+                return Some(canonical.to_string());
+            }
         }
         if catalogue_defaults().contains_key(token) {
             return Some(token.to_string());
@@ -391,7 +398,11 @@ impl ProviderPrefixStore {
             }
             // The token is a static alias for a different provider.
             if let Some(canonical) = crate::registry::resolve_provider_alias(prefix) {
-                if canonical != provider {
+                // Swapping away a catalogue default that is also a
+                // static alias (cf) frees the token in the same batch.
+                let freed_default = proposed.get(canonical).is_some_and(|p| p != prefix)
+                    && catalogue_defaults().get(canonical).is_some_and(|d| d == prefix);
+                if canonical != provider && !freed_default {
                     return Err(format!(
                         "prefix '{prefix}' already routes to provider '{canonical}'"
                     ));

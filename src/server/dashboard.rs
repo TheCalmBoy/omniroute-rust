@@ -2057,8 +2057,13 @@ pub async fn providers_test_batch(
     let mut results = Vec::new();
     for conn in targets.iter().take(200) {
         let (ok, latency, detail) = crate::server::admin::probe_connection(&state, conn).await;
+        if let Some(entry) = state.registry.get(&conn.provider) {
+            crate::server::admin::record_probe_verdict(&state, conn, ok, &detail, entry.auth_type);
+        }
         let dtype = if ok {
             serde_json::Value::Null
+        } else if detail.to_lowercase().contains("security policy") {
+            serde_json::json!({"type": "egress_blocked"})
         } else if detail.contains("401") || detail.contains("403") || detail.to_lowercase().contains("auth") {
             serde_json::json!({"type": "upstream_auth_error"})
         } else if detail.contains("429") || detail.to_lowercase().contains("rate") {
@@ -2212,6 +2217,9 @@ pub async fn provider_connections_test_all(
             continue;
         }
         let (ok, latency, detail) = crate::server::admin::probe_connection(&state, &conn).await;
+        if let Some(entry) = state.registry.get(&conn.provider) {
+            crate::server::admin::record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
+        }
         results.push(serde_json::json!({
             "id": conn.id, "provider": conn.provider, "ok": ok,
             "latency_ms": latency, "detail": detail,

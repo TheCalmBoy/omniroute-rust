@@ -173,6 +173,9 @@ async fn sync_one(
     models.sort();
     models.dedup();
     models.truncate(500);
+    if models.is_empty() {
+        return Err("upstream returned no models".to_string());
+    }
 
     // Upsert the connection with updated synced_models and metadata.
     let mut updated_conn = conn.clone();

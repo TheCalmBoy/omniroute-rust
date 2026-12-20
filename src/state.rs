@@ -590,7 +590,15 @@ impl AppState {
                     connection_id: c.id.clone(),
                     name: c.name.clone(),
                     api_key: c.api_key.clone(),
-                    base_url: c.base_url.clone(),
+                    base_url: if crate::registry::is_cloudflare_ai(&c.provider) {
+                        crate::registry::cloudflare_ai_base(
+                            c.base_url.as_deref(),
+                            c.account_id.as_deref(),
+                        )
+                        .or_else(|| c.base_url.clone())
+                    } else {
+                        c.base_url.clone()
+                    },
                     api_type: c.api_type.clone(),
                     force_responses_upstream: c.force_responses_upstream,
                     chat_path: c.chat_path.clone(),

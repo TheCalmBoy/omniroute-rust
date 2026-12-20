@@ -1407,6 +1407,23 @@ mod tests {
         assert!(router.models.iter().all(|m| m.category.as_deref() == Some("unknown")));
         assert!(router.models.iter().all(|m| m.quota_hint.uncertain));
 
+        // OpenRouter free models are request-limited, never token-limited:
+        // the TS seed's 1.2M monthlyTokens was an invented conversion.
+        let openrouter = base
+            .providers
+            .iter()
+            .find(|p| p.id == "openrouter")
+            .expect("openrouter must be in the baseline");
+        assert!(openrouter
+            .models
+            .iter()
+            .all(|m| m.quota_hint.monthly_tokens.is_none()));
+        assert!(openrouter
+            .models
+            .iter()
+            .filter(|m| m.id.ends_with(":free"))
+            .all(|m| m.quota_hint.rpm == Some(20) && m.quota_hint.rpd == Some(50)));
+
         // Attribution rides in the document itself.
         let licenses: Vec<&str> = base
             .sources
