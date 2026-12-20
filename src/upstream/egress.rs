@@ -1212,10 +1212,19 @@ pub fn rewrite_for_worker(worker_origin: &str, url: &str) -> Result<(String, Str
     Ok((rewritten.to_string(), origin))
 }
 
-/// Header the Cloudflare relay reads its shared secret from. Same name the
-/// reference relay uses (`open-sse/utils/proxyDispatcher.ts:423@v3.8.55`), so an
-/// existing relay deployment needs no header change.
+/// Headers the Cloudflare relay worker reads. This is the reference relay's
+/// envelope (`open-sse/utils/proxyFetch.ts` / `proxyDispatcher.ts` in the
+/// TypeScript gateway, and the worker script its deploy flow uploads): the
+/// request is sent to the relay URL **verbatim**, the real upstream origin
+/// rides in `x-relay-target`, the path+query in `x-relay-path`, and the
+/// shared secret in `x-relay-auth`. The worker refetches
+/// `x-relay-target` + `x-relay-path` after deleting the envelope headers.
+/// A path-prefix form (`<relay>/<scheme>/<host>/…`) is *not* understood by
+/// that worker — it answers without ever reaching the upstream — so no
+/// code here may invent one.
 pub const RELAY_AUTH_HEADER: &str = "x-relay-auth";
+pub const RELAY_TARGET_HEADER: &str = "x-relay-target";
+pub const RELAY_PATH_HEADER: &str = "x-relay-path";
 
 /// Which tier supplied the request's own proxy (parity:
 /// `src/lib/db/proxies/rotation.ts:928@v3.8.55` `resolveProxyForConnectionFromRegistry`
@@ -1256,8 +1265,9 @@ pub enum Hop {
         masked: String,
         proxy_id: Option<String>,
     },
-    /// A Cloudflare relay: the request URL is rewritten to
-    /// `<origin>/<scheme>/<host>/<path>` and nothing about the socket changes.
+    /// A Cloudflare relay: the request is addressed to the relay origin
+    /// verbatim and the real target rides in the `x-relay-*` headers;
+    /// nothing about the socket changes.
     Relay {
         origin: String,
         token: Option<String>,
@@ -1387,9 +1397,9 @@ impl Hop {
 ///
 /// It answers three questions separately, because the transports differ:
 /// * [`EgressPlan::proxy_url`] — the one `reqwest::Proxy` to install, if any.
-/// * [`EgressPlan::relay_url_for`] — the URL-prefix rewrite, if a CF relay is
-///   configured.
-/// * [`EgressPlan::headers`] — the relay auth header, if the relay has a token.
+/// * [`EgressPlan::relay_url_for`] — the relay endpoint to address, if a CF
+///   relay is configured.
+/// * [`EgressPlan::headers_for`] — the `x-relay-*` envelope for one target.
 ///
 /// Splitting them is what makes "upstream chain + second layer" expressible:
 /// a proxy and a relay rewrite compose, two proxies do not.
@@ -1435,7 +1445,11 @@ impl EgressPlan {
         None
     }
 
-    /// Rewrite `target` for the relay hop, or return it unchanged.
+    /// The URL to address for `target`: the relay endpoint verbatim when a
+    /// relay hop applies (the target itself moves into the envelope
+    /// headers), else `target` unchanged. Validates both URLs even though
+    /// only the relay endpoint is returned, so an unusable target fails
+    /// closed here instead of being handed to the worker.
     pub fn relay_url_for(&self, target: &str) -> Result<String, String> {
         match self.relay() {
             Some((origin, _)) => rewrite_for_relay(origin, target),
@@ -1443,11 +1457,13 @@ impl EgressPlan {
         }
     }
 
-    /// Headers the relay needs. Never contains the tunnel's userinfo.
-    pub fn headers(&self) -> Vec<(String, String)> {
+    /// The `x-relay-*` envelope for one target: origin, path+query, and the
+    /// auth token when the relay has one. Empty when no relay applies.
+    /// Never contains the tunnel's userinfo or the target's.
+    pub fn headers_for(&self, target: &str) -> Result<Vec<(String, String)>, String> {
         match self.relay() {
-            Some((_, Some(token))) => vec![(RELAY_AUTH_HEADER.to_string(), token.to_string())],
-            _ => Vec::new(),
+            Some((_, token)) => relay_headers_for(target, token),
+            None => Ok(Vec::new()),
         }
     }
 
@@ -1505,13 +1521,13 @@ impl EgressPlan {
         }
         if relays > 1 {
             return Err(
-                "cannot nest two Cloudflare relays: the URL-prefix rewrite has a single hop"
+                "cannot nest two Cloudflare relays: the x-relay-* envelope has a single hop"
                     .to_string(),
             );
         }
         if tunnels == 1 && relays == 1 {
             self.notes.push(
-                "the relay rewrite and the tunnel compose: the request is addressed to the relay \
+                "the relay envelope and the tunnel compose: the request is addressed to the relay \
                  origin and dialled through the tunnel"
                     .to_string(),
             );
@@ -1730,20 +1746,23 @@ fn describe_hop(hop: &Hop) -> serde_json::Value {
     }
 }
 
-/// Rewrite `url` into the relay's path-prefix form:
-/// `https://relay.example/https/api.openai.com/v1/chat/completions`.
+/// Validate a relay endpoint and the target it would carry, returning the
+/// endpoint to address verbatim.
 ///
-/// The relay is an HTTP hop, not a CONNECT tunnel, so the target scheme and
-/// authority have to ride in the path: the relay cannot see them otherwise.
+/// The worker contract is a header envelope, not a URL rewrite: the
+/// request goes to the relay URL exactly as configured (path prefix and
+/// all) and [`relay_headers_for`] names the real target. Returning
+/// anything derived from `url` here — a `<relay>/<scheme>/<host>/…`
+/// splice — produces a request the deployed worker cannot route.
 pub fn rewrite_for_relay(origin: &str, url: &str) -> Result<String, String> {
     let origin = origin.trim().trim_end_matches('/');
     if origin.is_empty() {
         return Err("relay origin is empty".to_string());
     }
-    // The origin is spliced into the request URL as a string, so a
-    // hand-edited store entry carrying userinfo, a query or a fragment
-    // would smuggle a second meaning past the splice (a fragment swallows
-    // the whole target path). Validate it as a URL, not just a prefix.
+    // The endpoint is addressed as-is, so a hand-edited store entry
+    // carrying userinfo, a query or a fragment would smuggle a second
+    // meaning past the dial (a fragment swallows the path). Validate it
+    // as a URL, not just a prefix.
     let parsed_origin =
         reqwest::Url::parse(origin).map_err(|e| format!("bad relay origin: {e}"))?;
     if !matches!(parsed_origin.scheme(), "http" | "https")
@@ -1758,28 +1777,67 @@ pub fn rewrite_for_relay(origin: &str, url: &str) -> Result<String, String> {
     {
         return Err("relay origin must not carry credentials, a query or a fragment".to_string());
     }
+    // The target is validated here too: it is about to be named in a
+    // header, and a non-http(s) or hostless target must fail closed
+    // before anything is sent, not at the worker.
+    parse_relay_target(url)?;
+    Ok(origin.to_string())
+}
+
+/// Parse and validate one upstream target for the relay envelope.
+fn parse_relay_target(url: &str) -> Result<reqwest::Url, String> {
     let target = reqwest::Url::parse(url).map_err(|e| format!("bad upstream url: {e}"))?;
     if !matches!(target.scheme(), "http" | "https") {
         return Err("upstream url must be http(s) to relay".to_string());
     }
-    let host = target
-        .host_str()
-        .filter(|host| !host.is_empty())
-        .ok_or_else(|| "upstream url has no host".to_string())?;
-    let authority = match target.port() {
-        Some(port) => format!("{host}:{port}"),
-        None => host.to_string(),
+    if target.host_str().filter(|host| !host.is_empty()).is_none() {
+        return Err("upstream url has no host".to_string());
+    }
+    Ok(target)
+}
+
+/// The `x-relay-*` envelope headers for `target`, exactly as the
+/// reference relay client builds them: `x-relay-target` is
+/// `<scheme>://<host>[:port]`, `x-relay-path` is path+query, and
+/// `x-relay-auth` carries the shared secret when one is configured.
+/// Target userinfo and fragment never ride along.
+pub fn relay_headers_for(
+    target: &str,
+    token: Option<&str>,
+) -> Result<Vec<(String, String)>, String> {
+    let target = parse_relay_target(target)?;
+    let host = target.host_str().unwrap_or_default();
+    // `host_str` drops IPv6 brackets; the worker concatenates this value
+    // with the path and fetches it, so the authority must be URL-shaped.
+    let authority = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
     };
-    let path = target.path();
-    let path = if path.is_empty() { "/" } else { path };
-    let query = target
-        .query()
-        .map(|query| format!("?{query}"))
-        .unwrap_or_default();
-    Ok(format!(
-        "{origin}/{}/{authority}{path}{query}",
-        target.scheme()
-    ))
+    let authority = match target.port() {
+        Some(port) => format!("{authority}:{port}"),
+        None => authority,
+    };
+    let path = if target.path().is_empty() {
+        "/"
+    } else {
+        target.path()
+    };
+    let path = match target.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path.to_string(),
+    };
+    let mut headers = vec![
+        (
+            RELAY_TARGET_HEADER.to_string(),
+            format!("{}://{authority}", target.scheme()),
+        ),
+        (RELAY_PATH_HEADER.to_string(), path),
+    ];
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        headers.push((RELAY_AUTH_HEADER.to_string(), token.to_string()));
+    }
+    Ok(headers)
 }
 
 impl Egress {
@@ -2499,17 +2557,26 @@ mod plan_tests {
             .unwrap();
 
         let plan = EgressPlan::resolve_parts(&store, "openai", None).unwrap();
-        // Both halves are present: the chain is the reqwest proxy, the relay is
-        // the URL-prefix rewrite the request is addressed to.
+        // Both halves are present: the chain is the reqwest proxy, and the
+        // request is addressed to the relay endpoint verbatim with the
+        // real target in the x-relay-* envelope (the deployed worker's
+        // contract — a path-prefix splice is not routed by it).
         assert_eq!(plan.source, EgressSource::Provider);
         assert_eq!(plan.proxy_url(), Some("http://10.0.0.9:3128/"));
         assert_eq!(
             plan.relay_url_for("https://api.openai.com/v1/chat/completions?stream=true").unwrap(),
-            "https://relay.example/https/api.openai.com/v1/chat/completions?stream=true"
+            "https://relay.example"
         );
         assert_eq!(
-            plan.headers(),
-            vec![(RELAY_AUTH_HEADER.to_string(), "s3cret".to_string())]
+            plan.headers_for("https://api.openai.com/v1/chat/completions?stream=true").unwrap(),
+            vec![
+                (RELAY_TARGET_HEADER.to_string(), "https://api.openai.com".to_string()),
+                (
+                    RELAY_PATH_HEADER.to_string(),
+                    "/v1/chat/completions?stream=true".to_string()
+                ),
+                (RELAY_AUTH_HEADER.to_string(), "s3cret".to_string()),
+            ]
         );
         // A plan that names a proxy must build one, not silently go direct.
         assert!(plan.build_client(1_000, 5_000).is_ok());
@@ -2588,14 +2655,38 @@ mod plan_tests {
     }
 
     #[test]
-    fn the_relay_rewrite_keeps_scheme_authority_path_and_query() {
+    fn the_relay_envelope_keeps_scheme_authority_path_and_query() {
+        // The request is addressed to the relay endpoint verbatim; the
+        // target moves into headers, never into the relay URL's path.
         assert_eq!(
             rewrite_for_relay("https://relay.example/", "https://api.openai.com/v1/models").unwrap(),
-            "https://relay.example/https/api.openai.com/v1/models"
+            "https://relay.example"
         );
         assert_eq!(
-            rewrite_for_relay("https://relay.example", "http://127.0.0.1:8080/a?b=c").unwrap(),
-            "https://relay.example/http/127.0.0.1:8080/a?b=c"
+            rewrite_for_relay("https://relay.example/edge", "http://127.0.0.1:8080/a?b=c").unwrap(),
+            "https://relay.example/edge"
+        );
+        assert_eq!(
+            relay_headers_for("http://127.0.0.1:8080/a?b=c", None).unwrap(),
+            vec![
+                (RELAY_TARGET_HEADER.to_string(), "http://127.0.0.1:8080".to_string()),
+                (RELAY_PATH_HEADER.to_string(), "/a?b=c".to_string()),
+            ],
+            "a tokenless relay sends no auth header"
+        );
+        assert_eq!(
+            relay_headers_for("https://user:pw@api.example/v1/models#frag", Some("tok")).unwrap(),
+            vec![
+                (RELAY_TARGET_HEADER.to_string(), "https://api.example".to_string()),
+                (RELAY_PATH_HEADER.to_string(), "/v1/models".to_string()),
+                (RELAY_AUTH_HEADER.to_string(), "tok".to_string()),
+            ],
+            "target userinfo and fragment never ride the envelope"
+        );
+        assert_eq!(
+            relay_headers_for("http://[::1]:8080/a", None).unwrap()[0].1,
+            "http://[::1]:8080",
+            "IPv6 authority stays bracketed for the worker's concatenation"
         );
         assert!(rewrite_for_relay("", "https://api.openai.com").is_err());
         assert!(rewrite_for_relay("https://relay.example", "not a url").is_err());

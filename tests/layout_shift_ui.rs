@@ -14,6 +14,6 @@ fn reload_keeps_stale_content_instead_of_skeleton() {
 fn key_testing_is_sequential_with_live_results() {
     assert!(PROVIDERS_JS.contains("for (let i = 0; i < targets.length; i++)"));
     assert!(PROVIDERS_JS.contains("pending:true"));
-    assert!(PROVIDERS_JS.contains("'testing…'"));
+    assert!(PROVIDERS_JS.contains(">testing…<//>"));
     assert!(!PROVIDERS_JS.contains("/v1/providers/test-batch"));
 }

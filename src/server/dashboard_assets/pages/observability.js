@@ -393,12 +393,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
    * the loaded page only (the endpoint is newest-first, no sort param).
    * Export via GET /v1/logs/export with the same filters. */
 
-  const UI_PREFS = (() => { try {
-    return JSON.parse(localStorage.getItem('omniroute_ui_prefs') || 'null') || {};
-  } catch (e) { return {}; } })();
-  const LOG_PAGE = [25, 50, 100, 200].includes(Number(UI_PREFS.log_page_size))
-    ? Number(UI_PREFS.log_page_size) : 100; // rows per page (dashboard preference)
-  const SHOW_TOKEN_BREAKDOWN = UI_PREFS.show_token_breakdown !== false;
+  // Backend-owned dashboard preferences (settings.ui), loaded at mount.
+  let LOG_PAGE = 100;
+  let SHOW_TOKEN_BREAKDOWN = true;
   const WINDOW_MS = { '15m': 9e5, '1h': 36e5, '24h': 864e5 };
   const providerOf = (r) => r.provider || '(unrouted)';
   const modelOf = (r) => r.routed_model || r.model || '(none)';
@@ -420,6 +417,13 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
        requesterOf(r), N(r.latency_ms)].join('|'));
 
   async function mountLogs(host) {
+    const uiPrefs = window.__backendUi
+      ? await window.__backendUi.load().catch(() => null) : null;
+    if (uiPrefs) {
+      LOG_PAGE = [25, 50, 100, 200].includes(Number(uiPrefs.log_page_size))
+        ? Number(uiPrefs.log_page_size) : 100;
+      SHOW_TOKEN_BREAKDOWN = uiPrefs.show_token_breakdown !== false;
+    }
     const kit = await import('../ui/kit.js');
     const { render } = await import('preact');
     const {

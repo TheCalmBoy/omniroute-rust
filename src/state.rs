@@ -1992,11 +1992,26 @@ impl AppState {
                 let relayed = plan
                     .relay_url_for(target_url)
                     .map_err(|e| egress_unavailable(&e))?;
-                headers.extend(plan.headers());
-                let url_override = if relayed == target_url {
-                    None
-                } else {
+                // The relay envelope wins over any same-named custom
+                // header: a stale x-relay-target would send the worker
+                // (and the provider key) somewhere else entirely.
+                if plan.relay().is_some() {
+                    headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case(crate::upstream::egress::RELAY_TARGET_HEADER)
+                            && !k.eq_ignore_ascii_case(crate::upstream::egress::RELAY_PATH_HEADER)
+                            && !k.eq_ignore_ascii_case(crate::upstream::egress::RELAY_AUTH_HEADER)
+                    });
+                }
+                headers.extend(
+                    plan.headers_for(target_url)
+                        .map_err(|e| egress_unavailable(&e))?,
+                );
+                // A relay plan always addresses the relay endpoint, even
+                // when it happens to spell the same as the target.
+                let url_override = if plan.relay().is_some() || relayed != target_url {
                     Some(relayed)
+                } else {
+                    None
                 };
                 return Ok((
                     Exit::Pinned {
@@ -2827,9 +2842,9 @@ mod tests {
     }
 
     /// An account pin composes with the global chain instead of bypassing
-    /// it: a relay chain rewrites the target and adds its auth header while
-    /// the pin remains the tunnel, and the client comes from the bounded
-    /// cache, built once.
+    /// it: a relay chain is addressed verbatim with the target in the
+    /// x-relay-* envelope while the pin remains the tunnel, and the
+    /// client comes from the bounded cache, built once.
     #[test]
     fn an_account_pin_composes_with_the_global_chain() {
         use crate::server::proxies_admin::{ProxyKind, UpstreamChain};
@@ -2867,8 +2882,8 @@ mod tests {
                 } => {
                     assert_eq!(
                         url_override.as_deref(),
-                        Some("https://relay.example/https/api.example/responses"),
-                        "the chain relay rewrite must apply on top of the pin"
+                        Some("https://relay.example"),
+                        "the chain relay endpoint is addressed verbatim on top of the pin"
                     );
                     assert_eq!(tunnel_url.as_deref(), Some("http://127.0.0.1:3128"));
                     assert_eq!(egress_key, "https://r***.example:443");
@@ -2878,6 +2893,12 @@ mod tests {
             assert!(headers
                 .iter()
                 .any(|(k, v)| k == "x-relay-auth" && v == "relay-test-token"));
+            assert!(headers
+                .iter()
+                .any(|(k, v)| k == "x-relay-target" && v == "https://api.example"));
+            assert!(headers
+                .iter()
+                .any(|(k, v)| k == "x-relay-path" && v == "/responses"));
         }
         assert_eq!(
             state.proxies.client_count(),

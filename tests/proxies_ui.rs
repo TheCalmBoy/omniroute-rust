@@ -30,6 +30,12 @@ fn proxy_tests_run_sequentially_with_five_live_hits() {
     assert!(PROXIES_JS.contains("updateTestUi(proxy.id);"));
     assert!(PROXIES_JS.contains("px-test-progress"));
     assert!(PROXIES_JS.contains("'test-cancel'"));
+    // Fail fast: a non-ok verdict before any success skips the remaining
+    // hits (counted as skipped so progress still completes), while an
+    // exit with one ok hit keeps earning all five.
+    assert!(PROXIES_JS.contains("!lastHit.ok && !result.hits.some((h) => h.ok)"));
+    assert!(PROXIES_JS.contains("state.testRun.skippedHits += TEST_HITS_PER_PROXY - hit;"));
+    assert!(PROXIES_JS.contains("remaining hits skipped"));
 }
 
 const PROVIDERS_JS: &str = include_str!("../src/server/dashboard_assets/pages/providers.js");

@@ -444,10 +444,7 @@ pub fn build_reading(
         per_model_usage,
         per_model_local_delta: Vec::new(),
         model_prices,
-        note: "Cloudflare analytics lag real usage by hours; upstream used is a floor. \
-               Estimated remaining adds this gateway's own per-response accounting \
-               since the anchor fetch. Free allocation is 10,000 neurons/day resetting \
-               00:00 UTC; Workers Paid bills overage instead of stopping."
+        note: "Free allocation resets 00:00 UTC; Workers Paid bills overage instead of stopping."
             .into(),
     }
 }

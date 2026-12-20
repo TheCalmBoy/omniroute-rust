@@ -24,7 +24,15 @@
   // is not callable at module load time — inject lazily, on first render.
   const CSS = `
 /* ── API keys ─────────────────────────────────────────────────────────── */
-#keys-page .keys-card { overflow: hidden; border-radius: 12px; }
+#keys-page .keys-card { overflow: hidden; border-radius: 14px; }
+#keys-page .ui-phead h1 { letter-spacing: -.02em; }
+#keys-page .keys-tbl thead th {
+  font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--color-text-muted); font-weight: 600;
+}
+#keys-page .keys-tbl tbody tr { transition: background .12s ease; }
+#keys-page .keys-tbl tbody tr:hover { background: var(--table-row-hover); }
+#keys-page .keys-tbl tbody td { padding-top: 10px; padding-bottom: 10px; vertical-align: middle; }
 
 /* ONE toolbar row: search · status segments · Filters (popover) · New key.
    .ui-toolbar is the kit's single-row strip; the rules below only tighten
@@ -96,7 +104,7 @@
 .keys-expiry-bar { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap;
   padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }
 .keys-expiry-bar .ui-input { flex: 0 1 240px; min-width: 0; }
-.keys-tbl th.keys-a { width: 140px; }
+.keys-tbl th.keys-a { width: 172px; }
 .keys-tbl td.keys-a { text-align: right; }
 .keys-tbl td.keys-name-c { max-width: 240px; }
 #keys-page .keys-tbl tbody td { font-size: 14px; }
@@ -106,7 +114,7 @@
 .keys-name > .material-symbols-outlined { font-size: 16px; color: var(--color-text-muted); flex: none; }
 .keys-name-txt { display: flex; align-items: center; gap: 4px var(--sp-2); min-width: 0; flex: 1; flex-wrap: wrap; }
 .keys-name-txt b {
-  font-weight: 550; min-width: 0; flex: 1;
+  font-weight: 600; min-width: 0; flex: 1; letter-spacing: -.01em;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .keys-name-chips { display: flex; align-items: center; gap: 4px; flex: none; margin-left: auto; }
@@ -134,8 +142,12 @@
 .keys-key .ui-iconbtn.is-dead { opacity: .28; cursor: help; }
 .keys-key .ui-iconbtn[aria-pressed="true"] { color: var(--color-primary); }
 
-.keys-actions { display: flex; justify-content: flex-end; gap: var(--sp-1); opacity: .9; }
-.keys-actions .ui-iconbtn { width: 30px; height: 30px; }
+.keys-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: var(--sp-1); opacity: .9; }
+.keys-actions .ui-iconbtn { width: 30px; height: 30px; flex: none; border-radius: 8px; }
+.keys-actions .ui-iconbtn:hover { background: var(--table-row-hover); }
+/* Armed "Confirm rotate/delete" takes its own line in the actions
+   cell instead of overlapping the neighbouring icon buttons. */
+.keys-actions .ui-armed { order: 10; flex-basis: auto; margin-left: auto; height: 30px; border-radius: 8px; }
 .keys-limits { font-size: var(--fs-1); color: var(--color-text-muted); margin-top: 2px; line-height: 1.45; }
 .keys-limits .is-capped { color: var(--ui-warn); font-weight: 600; }
 .keys-limits-bar { display: flex; align-items: end; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }

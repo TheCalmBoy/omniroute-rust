@@ -16,5 +16,8 @@ fn free_tier_catalog_hides_connected_and_onboards_in_one_click() {
 fn providers_search_reaches_free_catalog_and_free_tag_shows() {
     assert!(PROVIDERS_JS.contains("const term = f.q.trim() || q.trim();"));
     assert!(PROVIDERS_JS.contains("hideConnected:true"));
-    assert!(PROVIDERS_JS.contains("<${Badge} tone=\"ok\">Free<//>"));
+    // Provider-level badge says "Free tier" (paid models stay paid);
+    // per-model free verdicts are asserted in provider_quota_cards_ui.
+    assert!(PROVIDERS_JS.contains(">Free tier<//>"));
+    assert!(PROVIDERS_JS.contains("paid models are still paid"));
 }

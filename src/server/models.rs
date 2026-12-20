@@ -181,6 +181,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             let model_format = state.format_for_model(id, &m);
             let free_lane = crate::opencode_free::is_free_lane_provider(id)
                 && crate::opencode_free::decide(&m, id).allowed;
+            let free = free_lane || crate::router::combo::is_free_model(id, &m);
             let prefix = prefix_cache
                 .borrow_mut()
                 .entry(id.to_string())
@@ -217,7 +218,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "supports_tools": caps.supports_tools,
                 "supportsStructuredOutput": caps.supports_structured_output,
                 "supports_structured_output": caps.supports_structured_output,
-                "free": free_lane,
+                "free": free,
                 "freeLane": free_lane,
             }));
         }

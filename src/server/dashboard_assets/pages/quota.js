@@ -458,7 +458,7 @@
   }
 
   function addWindows(row, wins, source) {
-    const keyOf = (w) => [w.source, w.name || '', w.kind, w.unit].join('\u0000');
+    const keyOf = (w) => [w.name || '', w.kind, w.unit].join('\u0000');
     for (const raw of (Array.isArray(wins) ? wins : [])) {
       if (!raw || typeof raw !== 'object') continue;
       const w = normWindow(raw, source);
@@ -466,7 +466,8 @@
       const at = row.windows.findIndex((x) => keyOf(x) === key);
       if (at < 0) { row.windows.push(w); continue; }
       const old = row.windows[at];
-      if ((old.limit == null && w.limit != null)
+      if ((w.source === 'upstream' && old.source !== 'upstream')
+        || (old.limit == null && w.limit != null)
         || (old.limit == null && w.pct != null && (old.pct == null || w.pct < old.pct))) row.windows[at] = w;
     }
     row.windows.sort((a, b) => (KIND_ORDER[a.kind] ?? 7) - (KIND_ORDER[b.kind] ?? 7)
@@ -552,6 +553,23 @@
       .forEach((g) => ((g && Array.isArray(g.accounts)) ? g.accounts : [])
         .forEach((a) => { if (a && typeof a === 'object') upstream.push(
           Object.assign({}, a, { probe: g.probe, groupSource: g.source })); }));
+    // Upstream readings (Cloudflare neurons today) live on their own
+    // endpoint — without this merge Cloudflare never surfaces here and
+    // its accounts land in "No quota reported" despite real readings.
+    ((d.upstreamQuota && Array.isArray(d.upstreamQuota.readings)) ? d.upstreamQuota.readings : [])
+      .forEach((r) => { if (!r || typeof r !== 'object') return;
+        const trusted = !!Number(r.anchorFetchedAtMs)
+          && (r.estimatedRemainingToday == null || !!r.estimatedFresh);
+        upstream.push({ accounts: [{ account: r.connectionName || r.connectionId,
+            connectionId: r.connectionId, provider: r.provider }],
+          providers: [r.provider].filter(Boolean), probe: r.fetcher || 'upstream',
+          source: 'upstream', fetchedAtMs: r.fetchedAtMs,
+          error: trusted ? null : (r.error || 'no trusted reading (anchor over 6h old)'),
+          windows: trusted ? [{ kind: 'daily', unit: r.unit || 'units',
+            used: r.estimatedUsedToday, limit: r.allocationPerDay,
+            remaining: r.estimatedRemainingToday,
+            remainingPercent: r.estimatedHeadroom != null ? Number(r.estimatedHeadroom) * 100 : null,
+            resetsAtMs: r.resetsAtMs }] : [] }); });
     const sub0 = (d.opencodeUsage && d.opencodeUsage.usage) || null;
     if (sub0) {
       const wins = ['rolling', 'weekly', 'monthly'].filter((k) => sub0[k]).map((k) => {
@@ -960,7 +978,7 @@
     const seq = ++detailSeq;
     const failed = [];
     const grab = (label, path) => api(path).catch(() => { failed.push(label); return null; });
-    const [accountQuotas, usage, opencodeUsage, opencodeFree, selection, learned, pools] = await Promise.all([
+    const [accountQuotas, usage, opencodeUsage, opencodeFree, selection, learned, pools, upstreamQuota] = await Promise.all([
       grab('upstream account quotas', '/v1/account-quotas'),
       grab('local usage windows', '/v1/quota/usage'),
       grab('subscription usage', '/v1/opencode-usage'),
@@ -968,12 +986,13 @@
       grab('account selection', '/v1/quota/selection'),
       grab('learned rate limits', '/v1/quota/learned'),
       grab('shared pools', '/v1/quota/pools'),
+      grab('upstream quota readings', '/v1/quota/upstream'),
     ]);
     if (seq !== detailSeq) return; // a newer refresh superseded this one
     state.pools = pools && Array.isArray(pools.pools) ? pools.pools : null;
     state.selection = selection && typeof selection === 'object' ? selection : null;
     state.learned = learned && typeof learned === 'object' ? learned : null;
-    state.detail = { accountQuotas, usage, opencodeUsage, opencodeFree };
+    state.detail = { accountQuotas, usage, opencodeUsage, opencodeFree, upstreamQuota };
     state.detailError = failed.length
       ? 'Could not read ' + failed.join(', ') + '.'
       : null;

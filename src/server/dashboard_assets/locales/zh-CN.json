@@ -8511,7 +8511,7 @@
     "language": "语言",
     "localesNote": "66 种语言，语言包复制自上游 src/i18n/messages。",
     "topbarNote": "也可以通过顶栏的太阳/月亮按钮切换。",
-    "sidebarDesc": "导航中显示的分区与条目（按浏览器持久化）",
+    "sidebarDesc": "导航中显示的分区与条目（保存在网关上）",
     "sidebarUpdated": "侧边栏已更新",
     "adminPassword": "管理员密码",
     "resetPasswordHint": "忘记密码？运行 omniroute reset-password --password '<新密码>' —— 立即生效，无需重启。",

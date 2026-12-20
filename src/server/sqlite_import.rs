@@ -1924,12 +1924,16 @@ fn map_proxies(
             continue;
         }
         // Same exit under a second registry id: one pool record, both ids
-        // resolve to it.
-        if let Some(existing) = mapped
-            .proxies
-            .iter()
-            .find(|p| p.kind == proxy.kind && p.url == proxy.url && p.username == proxy.username)
-        {
+        // resolve to it. Credentials are part of the exit identity: two
+        // relays on one origin with different tokens (or a tokenless
+        // duplicate) must not collapse onto the first record's token.
+        if let Some(existing) = mapped.proxies.iter().find(|p| {
+            p.kind == proxy.kind
+                && p.url == proxy.url
+                && p.username == proxy.username
+                && p.password == proxy.password
+                && p.relay_token == proxy.relay_token
+        }) {
             by_ts_id.insert(id, existing.clone());
             continue;
         }
@@ -2602,7 +2606,31 @@ fn legacy_proxy_record(
     let host = json_str(value, &["host", "url", "address"]).unwrap_or("");
     let url = proxy_url_from_parts(kind, host, kv_i64(value, &["port"]))?;
     let username = json_str(value, &["username", "user"]).map(str::to_string);
-    let password = decryptor.credential(json_str(value, &["password", "pass"]));
+    // A legacy relay carries its token the same places a registry row
+    // does — `relayAuth`/`relayAuthEnc`, on the value or inside its
+    // notes JSON. Dropping it here imported a relay that could only
+    // ever answer 401 at the worker.
+    let (password, token) = if kind == ProxyKind::CfRelay {
+        let mut notes = match value.get("notes") {
+            Some(Value::String(raw)) => parse_json_text(Some(raw))
+                .and_then(|parsed| parsed.as_object().cloned())
+                .unwrap_or_default(),
+            Some(Value::Object(map)) => map.clone(),
+            _ => Map::new(),
+        };
+        for key in ["relayAuth", "relayAuthEnc"] {
+            if let Some(raw) = json_str(value, &[key]) {
+                notes.insert(key.to_string(), json!(raw));
+            }
+        }
+        let notes = Value::Object(notes).to_string();
+        (None, relay_token(decryptor, Some(&notes)))
+    } else {
+        (
+            decryptor.credential(json_str(value, &["password", "pass"])),
+            None,
+        )
+    };
     let mut proxy = Proxy {
         id,
         name,
@@ -2613,12 +2641,8 @@ fn legacy_proxy_record(
         } else {
             username
         },
-        password: if kind == ProxyKind::CfRelay {
-            None
-        } else {
-            password
-        },
-        relay_token: None,
+        password,
+        relay_token: token,
         enabled: true,
         last_ok_ms: None,
         last_error: None,
@@ -3930,6 +3954,7 @@ fn import_from_conn(
 
     if connections.is_some()
         || !mapped.account_proxies.is_empty()
+        || !mapped.account_proxy_pins.is_empty()
         || !mapped.model_fanouts.is_empty()
     {
         // Replace only replaces kinds the database actually carries: an
@@ -4122,21 +4147,50 @@ fn import_from_conn(
         };
         let mut id_remap: HashMap<String, String> = HashMap::new();
         for mut proxy in mapped.proxies.into_iter().chain(mapped.legacy_proxies) {
+            // Credentials are part of the exit identity: a same-origin
+            // relay carrying a *different* token is a different exit, not
+            // an update to the record already here. A credential missing
+            // on either side is compatible — the merge fills it in (or
+            // preserves the stored one, below).
+            let credential_compatible = |stored: &Option<String>, imported: &Option<String>| {
+                stored.is_none() || imported.is_none() || stored == imported
+            };
             if let Some(existing) = store.proxies.iter_mut().find(|e| {
                 e.id != proxy.id
                     && e.kind == proxy.kind
                     && e.url == proxy.url
                     && e.username == proxy.username
+                    && credential_compatible(&e.password, &proxy.password)
+                    && credential_compatible(&e.relay_token, &proxy.relay_token)
             }) {
                 id_remap.insert(proxy.id.clone(), existing.id.clone());
                 proxy.id = existing.id.clone();
                 // Keep probe history of the surviving record.
                 proxy.last_ok_ms = existing.last_ok_ms;
                 proxy.latency_ms = existing.latency_ms;
+                if proxy.relay_token.is_none() {
+                    proxy.relay_token = existing.relay_token.clone();
+                }
+                if proxy.password.is_none() {
+                    proxy.password = existing.password.clone();
+                }
                 *existing = proxy;
             } else if let Some(existing) = store.proxies.iter_mut().find(|e| e.id == proxy.id) {
                 proxy.last_ok_ms = existing.last_ok_ms;
                 proxy.latency_ms = existing.latency_ms;
+                // An import that could not decrypt a credential (explicit
+                // allow-without-credentials) must not wipe the working
+                // one already stored here — that turned a re-import into
+                // a relay that only answers 401.
+                if proxy.relay_token.is_none() {
+                    proxy.relay_token = existing.relay_token.clone();
+                }
+                if proxy.password.is_none() {
+                    proxy.password = existing.password.clone();
+                }
+                if proxy.username.is_none() {
+                    proxy.username = existing.username.clone();
+                }
                 *existing = proxy;
             } else {
                 store.proxies.push(proxy);
@@ -5198,6 +5252,34 @@ mod sqlite_import_tests {
         assert_eq!(store.upstream.proxy_id.as_deref(), Some("px-relay"));
         let settings: Settings = read_doc(dir.path(), "settings.json").unwrap().unwrap();
         assert_eq!(settings.proxy_defaults.egress_proxy_url, None);
+    }
+
+    #[test]
+    fn legacy_relay_record_keeps_its_token() {
+        // Legacy proxyConfig relays carry relayAuth on the value or in
+        // notes; either way the imported record must not be tokenless.
+        let mut decryptor = Decryptor::new(&[]);
+        let direct = legacy_proxy_record(
+            &mut decryptor,
+            "legacy-1".into(),
+            "legacy relay".into(),
+            &json!({"type": "cloudflare", "host": "relay.example", "port": 443,
+                    "relayAuth": "legacy-token"}),
+        )
+        .unwrap();
+        assert_eq!(direct.kind, ProxyKind::CfRelay);
+        assert_eq!(direct.url, "https://relay.example");
+        assert_eq!(direct.relay_token.as_deref(), Some("legacy-token"));
+
+        let noted = legacy_proxy_record(
+            &mut decryptor,
+            "legacy-2".into(),
+            "legacy relay".into(),
+            &json!({"type": "cloudflare", "host": "relay.example", "port": 443,
+                    "notes": "{\"relayAuth\":\"noted-token\"}"}),
+        )
+        .unwrap();
+        assert_eq!(noted.relay_token.as_deref(), Some("noted-token"));
     }
 
     #[test]

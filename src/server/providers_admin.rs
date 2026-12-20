@@ -1113,6 +1113,25 @@ impl ProviderConnectionStore {
         Ok(())
     }
 
+    /// Batch upsert with one persist: distribute over hundreds of
+    /// accounts must not clone + rewrite the whole store per account.
+    /// All-or-nothing — a persist failure changes nothing.
+    pub fn upsert_many(&self, conns: Vec<ProviderConnection>) -> Result<(), String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = connections.clone();
+        for conn in conns {
+            if let Some(pos) = snapshot.iter().position(|x| x.id == conn.id) {
+                snapshot[pos] = conn;
+            } else {
+                snapshot.push(conn);
+            }
+        }
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        Ok(())
+    }
+
     /// Remove the connection and everything keyed to it, so a re-created id
     /// does not inherit a dead account's headers.
     pub fn remove(&self, id: &str) -> Result<bool, String> {

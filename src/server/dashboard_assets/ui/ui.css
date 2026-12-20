@@ -898,7 +898,9 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
 .ui-pager{display:flex;gap:var(--sp-2);align-items:center;flex-wrap:wrap;padding:var(--sp-2) var(--sp-4);border-top:1px solid var(--table-cell-border);font-size:var(--fs-1);color:var(--color-text-muted);font-variant-numeric:tabular-nums}
 .ui-pager .ui-pager-range{margin-right:auto}
 
-.ui-armed { background: var(--ui-err) !important; color: #fff !important; border-color: var(--ui-err) !important; font-weight: 650; white-space: nowrap; }
+/* Armed confirm grows in flow (auto width, own padding) so the label
+   never spills over neighbouring row actions. */
+.ui-armed { background: var(--ui-err) !important; color: #fff !important; border-color: var(--ui-err) !important; font-weight: 650; white-space: nowrap; width: auto !important; min-width: max-content; padding: 0 10px !important; font-size: 12.5px; flex: none; position: relative; z-index: 2; }
 
 /* custom select dropdowns: styled button + listbox over native select */
 .ui-cselect { position:relative; display:inline-flex; min-width:0; max-width:100%; }

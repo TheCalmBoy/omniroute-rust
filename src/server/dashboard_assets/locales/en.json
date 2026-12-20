@@ -8513,7 +8513,7 @@
     "language": "Language",
     "localesNote": "66 locales, message packs copied from the upstream src/i18n/messages.",
     "topbarNote": "Also available from the topbar sun/moon button.",
-    "sidebarDesc": "Sections and items shown in the navigation (persisted per browser)",
+    "sidebarDesc": "Sections and items shown in the navigation (saved on the gateway)",
     "sidebarUpdated": "sidebar updated",
     "adminPassword": "Admin password",
     "resetPasswordHint": "Forgot it? Run omniroute reset-password --password '<new>' — applies immediately, no restart.",
