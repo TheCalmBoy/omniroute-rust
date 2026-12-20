@@ -105,8 +105,14 @@ fn cf_model_tags_and_local_base_url_ui() {
     // Tile consumes backend visible-only models[]; no per-account union.
     assert!(PROVIDERS_JS.contains("const modelList = [...new Set(arr(g.p.models).map(String).filter(Boolean))].sort();"));
     assert!(!PROVIDERS_JS.contains("distinct models hidden on at least one account"));
-    // Local gateways: base URL upfront + required, key optional.
-    assert!(PROVIDERS_JS.contains("const needsBaseOf = (p) =>"));
+    // Local gateways: base URL upfront + required only when the
+    // backend says requiresBaseUrl; isLocal with a default (ollama,
+    // LM Studio) must not be forced to retype that default.
+    assert!(PROVIDERS_JS.contains(
+        "const needsBaseOf = (p) => !!(p && p.requiresBaseUrl === true);"
+    ));
+    assert!(!PROVIDERS_JS.contains("p.isLocal === true));"));
+    assert!(PROVIDERS_JS.contains("Uses the default base URL"));
     assert!(PROVIDERS_JS.contains("Base URL (required — local gateway)"));
     assert!(PROVIDERS_JS.contains("pv2-batch-base"));
     assert!(PROVIDERS_JS.contains("base URL not set"));

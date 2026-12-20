@@ -268,10 +268,12 @@
   const isCookieProv = (p) => !!p && (p.auth === 'cookie' || p.category === 'web-cookie'
     || p.authType === 'cookie');
   const cBase = (c) => c.baseUrl || c.base_url || '';
-  // Local gateways (9router, vLLM, llama.cpp…): backend flags
-  // requiresBaseUrl/isLocal and keyRequired=false. Their target is
-  // the whole point, so it shows upfront, never buried in Advanced.
-  const needsBaseOf = (p) => !!(p && (p.requiresBaseUrl === true || p.isLocal === true));
+  // Local gateways split in two: requiresBaseUrl ones (9router…) have
+  // no usable default, so their target shows upfront/required, never
+  // buried in Advanced. isLocal alone (ollama, LM Studio) ships a
+  // default baseUrl the backend accepts blank — show that default,
+  // never demand typing it back.
+  const needsBaseOf = (p) => !!(p && p.requiresBaseUrl === true);
   const keyOptionalOf = (p) => !!(p && p.keyRequired === false);
   const cProxy = (c) => c.proxyUrl || c.proxy_url || '';
   const shortId = (id) => { const v = String(id || ''); return v.length > 13 ? v.slice(0, 8) + '…' : v; };
@@ -3100,6 +3102,7 @@
               <input class="ui-input" id="pv2-batch-base" spellcheck="false"
                 placeholder=${provMetaB.baseUrl || 'http://127.0.0.1:20128/v1'} value=${bulkBase}
                 onInput=${(e) => setBulkBase(e.currentTarget.value)} /><//>`}
+          ${!needsBaseB && provMetaB.isLocal && provMetaB.baseUrl && html`<p class="ui-small ui-muted" style="margin:0">Uses the default base URL <span class="ui-mono">${provMetaB.baseUrl}</span> — no need to type it. Override per account after adding if yours runs elsewhere.</p>`}
           <${Field} id="pv2-batch-keys" label=${'Batch add accounts \u2014 one API key per line' + (keyOptionalOf(provMetaB) ? ' (key optional)' : '')}
             help=${'Each key becomes an account named ' + (prefix.trim() || 'acct') + ' N, continuing after existing numbers. '
               + (donor && (isCompat(provider) || meta(provider).customKind)
@@ -3622,8 +3625,8 @@
             <details class="pv2-adv"><summary>Advanced account overrides — base URL, API type, models</summary>
               <div class="pv2-stack" style="margin-top:var(--sp-3)">
               ${!needsBaseOf(meta(f.provider)) && html`<${Field} id="pv2-base" label="Base URL override"
-                help="Empty means the provider default.">
-                <input class="ui-input" id="pv2-base" value=${f.base} placeholder="inherit provider default"
+                help=${meta(f.provider).baseUrl ? 'Empty uses the provider default: ' + meta(f.provider).baseUrl + '.' : 'Empty means the provider default.'}>
+                <input class="ui-input" id="pv2-base" value=${f.base} placeholder=${meta(f.provider).baseUrl || 'inherit provider default'}
                   spellcheck="false" onInput=${(e) => set('base', e.currentTarget.value)} /><//>`}
               <${Field} id="pv2-apitype" label="API type override" help="Wire format for this account only.">
                 <input class="ui-input" id="pv2-apitype" value=${f.apitype} placeholder="optional — e.g. responses"
