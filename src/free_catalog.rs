@@ -1159,6 +1159,14 @@ pub fn provider_quota(provider: &CatalogProvider) -> ProviderQuota {
         card_required: card_required(provider),
         unknown_reason: None,
     };
+    // Workers AI's free allocation is a daily shared neuron pool; a
+    // monthlyTokens figure on its models is a blended neuron->token
+    // conversion from an upstream seed, not a published monthly cap.
+    // Never surface it, or the provider reads "resets daily / monthly"
+    // with an invented tokens/month number.
+    if provider.id == "cloudflare-ai" {
+        quota.tokens_per_month = None;
+    }
     let mut resets: Vec<&str> = Vec::new();
     for model in &active {
         let period = match model.free_type.as_deref() {
@@ -1816,6 +1824,33 @@ mod tests {
         let quota = provider_quota(silent);
         assert_eq!(quota.card_required, None);
         assert!(quota.unknown_reason.is_some());
+    }
+
+    #[test]
+    fn cloudflare_quota_is_daily_neurons_and_default_model_is_free() {
+        // Both Llamas draw on the same 10,000 neurons/day free
+        // allocation; the 8B fp8-fast default probe model was missing
+        // from the catalog, so it read "paid / unknown" next to the
+        // catalogued 70B. And GLM's seed monthlyTokens conversion made
+        // the provider quota claim 22.7M tokens/month resetting
+        // "daily / monthly" — the published allocation is daily only.
+        for model in [
+            "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+            "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        ] {
+            assert!(baseline_free_model("cloudflare-ai", model), "{model}");
+        }
+        let merged = merge(baseline(), None, None);
+        let cf = merged
+            .providers
+            .iter()
+            .find(|p| p.id == "cloudflare-ai")
+            .unwrap();
+        let quota = provider_quota(cf);
+        assert_eq!(quota.neurons_per_day, Some(10000));
+        assert_eq!(quota.tokens_per_month, None);
+        assert_eq!(quota.reset_periods, vec!["daily"]);
+        assert!(quota.shared_pool);
     }
 
     #[test]

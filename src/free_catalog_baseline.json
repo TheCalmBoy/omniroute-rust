@@ -3449,6 +3449,34 @@
      "lastSeen": "2026-12-16"
     },
     {
+     "id": "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
+     "displayName": "Llama 3.1 8B (FP8 Fast 🆓)",
+     "category": "permanent",
+     "freeType": "recurring-daily",
+     "status": "active",
+     "modalities": [
+      "text"
+     ],
+     "quotaHint": {
+      "sharedPool": true,
+      "neuronsPerDay": 10000,
+      "raw": "10K neurons/day (shared)"
+     },
+     "poolKey": "cloudflare-ai",
+     "tos": "caution",
+     "evidenceUrls": [
+      "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "https://developers.cloudflare.com/workers-ai/models/llama-3.1-8b-instruct-fp8-fast/index.md",
+      "https://developers.cloudflare.com/workers-ai/platform/pricing/index.md"
+     ],
+     "source": "ts-omniroute",
+     "sources": [
+      "ts-omniroute"
+     ],
+     "firstSeen": "2026-12-20",
+     "lastSeen": "2026-12-20"
+    },
+    {
      "id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
      "displayName": "Llama 3.3 70B (FP8 Fast 🆓 ~150 resp/day)",
      "category": "permanent",
@@ -3622,7 +3650,6 @@
       "text"
      ],
      "quotaHint": {
-      "monthlyTokens": 22700000,
       "sharedPool": true,
       "neuronsPerDay": 10000,
       "raw": "10K neurons/day (shared)"
