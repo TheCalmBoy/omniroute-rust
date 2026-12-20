@@ -14,8 +14,10 @@
 //   POST /v1/provider-quotas/{provider}   {cutoff?, balance?, currency?, tier?, note?}
 //
 // One row is one connected provider (or one override whose provider has no live
-// registration). `windowHits` is the rate-window hit count; `cutoff` is the
-// operator's threshold for this provider. severity is computed server-side
+// registration). `windowHits` is this account's rate-window hit count;
+// `cutoff` is the operator's per-account threshold (each account gets its
+// own; provider totals are cutoff x eligible accounts). severity is
+// computed server-side
 // from the two, so this page never invents its own colour rules.
 (function () {
   'use strict';
@@ -488,7 +490,8 @@
     const byName = new Map();
     const groupOf = (provider) => {
       if (!groups.has(provider)) {
-        groups.set(provider, { provider, rows: [], hits: 0, cutoff: 0, editable: false });
+        groups.set(provider, { provider, rows: [], hits: 0, cutoff: 0,
+          cutoffAccounts: 0, cutoffPerAccount: 0, editable: false });
       }
       return groups.get(provider);
     };
@@ -526,8 +529,17 @@
         overrideBalance: a.balance, currency: a.currency || row.currency });
       const g = groupOf(provider);
       g.editable = true;
-      g.hits = Math.max(g.hits, Number(a.windowHits) || 0);
-      g.cutoff = Math.max(g.cutoff, Number(a.cutoff) || 0);
+      // Per-account cutoff: the provider total is the sum over eligible
+      // accounts (cutoff each), never one account's cap against combined
+      // hits. Disabled/keyless accounts cannot spend, so they add no
+      // capacity and their stale hits do not count either.
+      const cap = Number(a.cutoff) || 0;
+      if (cap > 0 && a.enabled !== false && a.hasKey !== false) {
+        g.hits += Number(a.windowHits) || 0;
+        g.cutoff += cap;
+        g.cutoffAccounts++;
+        g.cutoffPerAccount = Math.max(g.cutoffPerAccount, cap);
+      }
     }
 
     const d = state.detail || {};
@@ -806,7 +818,9 @@
     const meta = [g.rows.length + ' account' + (g.rows.length === 1 ? '' : 's'),
       g.flightKnown && g.flight ? g.flight + ' in flight' : null,
       g.cooling ? g.cooling + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : null,
-      g.cutoff ? 'local ' + fmtNum(g.hits) + '/' + fmtNum(g.cutoff) + ' req last 60s (whole provider)' : null,
+      g.cutoff ? 'local ' + fmtNum(g.hits) + '/' + fmtNum(g.cutoff) + ' req last 60s across '
+        + g.cutoffAccounts + ' account' + (g.cutoffAccounts === 1 ? '' : 's')
+        + ' · cutoff ' + fmtNum(g.cutoffPerAccount) + '/account' : null,
       shownRows.length !== g.rows.length
         ? 'showing ' + shownRows.length + ' of ' + g.rows.length + ' accounts' : null,
     ].filter(Boolean).join(' · ');
@@ -814,7 +828,7 @@
           <button class="ui-btn ghost sm" data-act="group-toggle" data-group="${esc(g.provider)}"
             aria-expanded="${open}">${open ? 'Hide accounts' : 'Accounts'}</button>
           ${g.editable ? `<button class="ui-btn ghost sm" data-act="edit" data-p="${esc(g.provider)}"
-            title="Edit provider cutoff / balance override">${icon('edit')}Cutoffs</button>` : ''}
+            title="Edit per-account cutoff / balance override">${icon('edit')}Cutoffs</button>` : ''}
         </span>`;
     const accounts = open ? `<div class="pq-acct-grid">${shownRows.slice(0, shownN).map(acctRowHtml).join('')}</div>
         ${shownRows.length > shownN ? `<div><button class="ui-btn ghost" data-act="group-more"
@@ -1068,9 +1082,9 @@
         </select></div>
 
       <div class="ui-eyebrow">Limits</div>
-      <div class="ui-field"><label for="pq-d-cutoff">Cutoff (requests in the last minute, whole provider)</label>
+      <div class="ui-field"><label for="pq-d-cutoff">Cutoff (requests in the last minute, per account)</label>
         <input class="ui-input" id="pq-d-cutoff" type="number" min="0" step="1" value="${a.cutoff == null ? '' : Number(a.cutoff)}" placeholder="empty = no threshold">
-        <div class="ui-help">Warning at 70%, critical at 90%. Empty = no cutoff.</div></div>
+        <div class="ui-help">Each account gets its own cutoff: 10 accounts at 50 allow 500/min in total. Warning at 70%, critical at 90% of an account's own cutoff. Empty = no cutoff.</div></div>
       <div class="ui-field"><label for="pq-d-balance">Balance</label>
         <input class="ui-input" id="pq-d-balance" type="number" step="0.01" value="${a.balance == null ? '' : Number(a.balance)}" placeholder="optional"></div>
       <div class="ui-field"><label for="pq-d-currency">Currency</label>
