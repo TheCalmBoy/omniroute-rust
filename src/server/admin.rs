@@ -1978,11 +1978,15 @@ pub(crate) fn connection_probe_creds(
         .filter(|k| crate::config::is_usable_api_key(k));
     // Own base or provider config/registry default, never the overlay
     // base naming a sibling account.
-    let base = if crate::registry::is_cloudflare_ai(&conn.provider) {
-        crate::registry::cloudflare_ai_base(conn.base_url.as_deref(), conn.account_id.as_deref())
-    } else {
-        None
+    // Cloudflare without a resolvable account id has no dialable
+    // base: falling through to the raw/placeholder base would dial
+    // `{account_id}` or the accounts root.
+    if crate::registry::is_cloudflare_ai(&conn.provider) {
+        let base =
+            crate::registry::cloudflare_ai_base(conn.base_url.as_deref(), conn.account_id.as_deref());
+        return (key, base);
     }
+    let base = None
     .or_else(|| conn
         .base_url
         .clone()

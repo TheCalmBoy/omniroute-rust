@@ -891,7 +891,12 @@
       // Defined before the return: Detail is a hoisted function below
       // it, so a const down there is still in its dead zone when
       // Detail renders (Eli's #285 rendered check caught exactly that).
-      const uqTrusted = (r) => !!num(r.anchorFetchedAtMs)
+      // Local-only readings (analytics refused, estimate from this
+      // gateway's recorded burn) are trusted as estimates: backend
+      // sets estimatedFresh only with real burn today, and the
+      // error/note stays visible as the reason.
+      const uqTrusted = (r) => (!!num(r.anchorFetchedAtMs)
+        || (r.localOnly && !!r.estimatedFresh))
         && (r.estimatedRemainingToday == null || !!r.estimatedFresh);
 
       // Alive-only selection, mirroring the backend distribute: a
@@ -1585,7 +1590,8 @@
           return () => { alive = false; }; }, [g.id]);
         const uqReadings = arr(upstream && upstream.readings).filter((r) =>
           r.provider === g.id || g.conns.some((c) => c.id === r.connectionId));
-        const uqFetcher = arr(upstream && upstream.fetchers).find((f) => f.id === g.id);
+        const uqFetcher = arr(upstream && upstream.fetchers).find((f) => f.id === g.id
+          || (g.id === 'cloudflare-ai' && f.id === 'cloudflare-workers-ai'));
         const loadProxySel = () => {
           setProxySel(null);
           return Promise.all([api('/v1/proxies').catch(() => null),
@@ -2108,6 +2114,15 @@
               <span class="sub">${reportingAccounts} of ${g.conns.length} accounts reporting${resetMs
                 ? ' · resets ' + abs(resetMs) : qSchema.total ? '' : ' · no reading yet'}</span>
               <span class="sp"></span>
+              ${(() => { const local = trusted.filter((r) => r.localOnly);
+                if (!local.length) return null;
+                const errs = [...new Set(local.map((r) => r.error || r.note).filter(Boolean))];
+                return html`<span class="warn" role="status"
+                  title=${'Upstream quota could not be read for ' + local.length + ' account'
+                    + (local.length === 1 ? '' : 's')
+                    + (errs.length ? ': ' + errs.join(' · ') : '')
+                    + '. Shown numbers are estimated from local recorded usage today.'}>
+                  ⚠ ${local.length} estimated from local usage${errs.length ? ': ' + errs[0] : ''}</span>`; })()}
               ${failed.length ? (() => { const errs = [...new Set(failed.map((r) => r.error).filter(Boolean))];
                 return html`<span class="warn" role="status"
                 title=${'No trusted reading for ' + failed.length + ' account'

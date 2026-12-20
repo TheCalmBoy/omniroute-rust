@@ -831,7 +831,26 @@ async fn discover_models(
         Ok((_, headers)) => headers,
         Err(e) => return fail(e.message),
     };
-    let url = crate::server::admin::models_url_for(base_url);
+    // Cloudflare has no GET /ai/v1/models (7001); catalogue search.
+    let url = if crate::registry::is_cloudflare_ai(connection_provider) {
+        match crate::registry::cloudflare_ai_base(Some(base_url), None) {
+            Some(normalized) => {
+                let account = normalized
+                    .split("/accounts/")
+                    .nth(1)
+                    .and_then(|rest| rest.split('/').next())
+                    .unwrap_or_default();
+                format!(
+                    "https://api.cloudflare.com/client/v4/accounts/{account}/ai/models/search?per_page=100&page=1"
+                )
+            }
+            None => return fail(
+                "Cloudflare Workers AI needs an account id in the base URL".to_string(),
+            ),
+        }
+    } else {
+        crate::server::admin::models_url_for(base_url)
+    };
     let resp = match crate::upstream::subscription::dispatch(
         state,
         connection_provider,

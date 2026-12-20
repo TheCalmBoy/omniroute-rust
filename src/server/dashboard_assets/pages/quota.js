@@ -558,7 +558,8 @@
       connsByCredential.set(a.credential, a.accounts); } });
     ((d.upstreamQuota && Array.isArray(d.upstreamQuota.readings)) ? d.upstreamQuota.readings : [])
       .forEach((r) => { if (!r || typeof r !== 'object') return;
-        const trusted = !!Number(r.anchorFetchedAtMs)
+        const trusted = (!!Number(r.anchorFetchedAtMs)
+            || (r.localOnly && !!r.estimatedFresh))
           && (r.estimatedRemainingToday == null || !!r.estimatedFresh);
         const shared = (r.credential && connsByCredential.get(r.credential)) || null;
         upstream.push({ accounts: shared && shared.length
@@ -568,7 +569,8 @@
           providers: [r.provider].filter(Boolean), probe: r.fetcher || 'upstream',
           upstreamReading: true, credential: r.credential || null,
           source: 'upstream', fetchedAtMs: r.fetchedAtMs,
-          error: trusted ? null : (r.error || 'no trusted reading (anchor over 6h old)'),
+          error: !trusted ? (r.error || 'no trusted reading (anchor over 6h old)')
+            : (r.localOnly ? (r.error || r.note || null) : null),
           windows: trusted ? [{ kind: 'daily', unit: r.unit || 'units', estimated: true,
             used: r.estimatedUsedToday, limit: r.allocationPerDay,
             remaining: r.estimatedRemainingToday,
