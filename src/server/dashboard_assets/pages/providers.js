@@ -283,11 +283,11 @@
       : k.slice(0, 4) + '••••' + k.slice(-4); };
   const cModels = (c) => arr(c.models && c.models.length ? c.models : c.model_list);
   const cSynced = (c) => num(c.syncedAtMs || c.synced_at_ms);
-  function rowStatus(c, p) {
+  function rowStatus(c, p, ignoreStale) {
     if (!c.enabled) return { k:'off', label:'Disabled', tone:'' };
     // Standing upstream verdicts (cleared by a success or credential edit).
     // "Auth rejected", not "banned": 401/403 proves rejection, not a ban.
-    if (c.last_probe_ok === false) {
+    if (!ignoreStale && c.last_probe_ok === false) {
       const d = String(c.last_probe_error || '');
       if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
       if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
@@ -296,8 +296,8 @@
     if (c.credits_exhausted) return { k:'credits', label:'Credits exhausted', tone:'err' };
     if (c.auth_rejected) return { k:'auth', label:'Auth rejected', tone:'err' };
     if (num(p && p.cooldownMs) > 0) return { k:'cooldown', label:'Cooldown ' + fmtDur(p.cooldownMs), tone:'warn' };
-    if (c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
-    if (c.last_error) return { k:'err', label:'Error', tone:'err' };
+    if (!ignoreStale && c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
+    if (!ignoreStale && c.last_error) return { k:'err', label:'Error', tone:'err' };
     const oa = oauthOf(c);
     if (oa && oa.hasAccessToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
     if (oa && oa.hasRefreshToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
@@ -2099,24 +2099,46 @@
           say('Proxy set: ' + (px.name || px.id) + ' (' + liveText + ')'
             + (dead ? ' · ' + dead + ' known-dead skipped' : ''));
           reload(); });
-        const testBadge = (c) => { const r = testRun && testRun.byId[c.id];
-          if (!r) return null;
+        // One verdict per account: the newest result wins, whether it
+        // came from a batch test in this tab (testRun), the backend
+        // probe record (last_probe_*), or a served-request failure
+        // (last_error). Rendering them independently put "test ok" and
+        // "Test failed" chips on the same card, and a stale last_error
+        // kept the dot red after a batch success (a manual test writes
+        // no request-ring entry, so last_error survives the reload).
+        // A backend verdict only supersedes the local one when its
+        // timestamp proves it is newer.
+        const testVerdict = (c) => { const r = testRun && testRun.byId[c.id];
+          if (!r || !c.enabled) return null;
+          if (r.running) return { kind:'running', r };
+          if (r.pending) return { kind:'pending', r };
+          const probeAt = num(c.last_probe_at_ms), runAt = num(testRun.finishedAt);
+          if (probeAt && runAt && probeAt > runAt) return null;
+          const errAt = num(c.last_error_at_ms);
+          if (c.last_error && errAt && runAt && errAt > runAt) return null;
+          return { kind: r.valid ? 'ok' : 'fail', r }; };
+        const testBadge = (c) => { const v = testVerdict(c); if (!v) return null;
+          const r = v.r;
           const when = testRun.finishedAt
             ? ' · ' + new Date(testRun.finishedAt).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' }) : '';
-          return r.running ? html`<${Badge} tone="warn" dot>testing…<//>`
-            : r.pending ? html`<${Badge}>queued<//>`
-            : r.valid ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}${when}<//>`
+          return v.kind === 'running' ? html`<${Badge} tone="warn" dot>testing…<//>`
+            : v.kind === 'pending' ? html`<${Badge}>queued<//>`
+            : v.kind === 'ok' ? html`<${Badge} tone="ok" dot title=${'Tested' + when}>test ok${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}${when}<//>`
             : html`<${Badge} tone="err" dot title=${(r.error || 'Test failed') + (when ? ' (tested' + when + ')' : '')}
 >test failed${when}<//>`; };
-        const effStatus = (c) => { const r = testRun && testRun.byId[c.id];
-          if (r && !r.pending && !r.running && !r.valid && c.enabled) {
-            const d = String(r.error || '');
+        const effStatus = (c) => { const v = testVerdict(c);
+          if (v && v.kind === 'fail') {
+            const d = String(v.r.error || '');
             if (/security policy/i.test(d)) return { k:'cooldown', label:'Egress blocked', tone:'warn' };
             if (/\b429\b|rate.?limit/i.test(d)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
             return { k:'err', label:'Test failed', tone:'err' };
           }
-          if (r && r.running && c.enabled) return { k:'cooldown', label:'Testing\u2026', tone:'warn' };
-          return rowStatus(c, p); };
+          if (v && v.kind === 'running') return { k:'cooldown', label:'Testing\u2026', tone:'warn' };
+          // A newer local success supersedes stale probe/last_error
+          // verdicts; other standing verdicts (auth, credits) apply.
+          return rowStatus(c, p, !!(v && v.kind === 'ok')); };
+        const hasVerdict = (c) => { const v = testVerdict(c);
+          return !!(v && (v.kind === 'ok' || v.kind === 'fail')); };
         const row = (c, i) => { const st = effStatus(c);
           const models = cModels(c).length, synced = arr(c.syncedModels || c.synced_models).length;
           return html`<div class=${'pv2-row' + (sel.has(c.id) ? ' sel' : '') + (c.enabled ? '' : ' off')} key=${c.id}>
@@ -2131,17 +2153,19 @@
                 ${keyChip(c)}
               </div>
               <div class="pv2-chips">
-                <${Badge} tone=${st.tone} dot>${st.label}<//>
-                ${testBadge(c)}
+                ${hasVerdict(c) ? testBadge(c)
+                  : html`<${Badge} tone=${st.tone} dot>${st.label}<//>${testBadge(c)}`}
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
                 ${cProxy(c) ? html`<${Badge} title="Proxy for this account (masked; full value in Edit)">proxy: ${maskProxy(cProxy(c))}<//>`
                   : proxySel && proxySel.value ? html`<${Badge} title="No proxy on this account — the provider assignment applies">proxy: provider assignment<//>`
                   : html`<${Badge} title="No proxy on this account or provider — the global chain applies if it is on">proxy: none on account<//>`}
                 ${pinBadge(c)}
-                ${c.last_error && html`<${Badge} tone="err">last error<//>`}
+                ${c.last_error && !(testVerdict(c) && testVerdict(c).kind === 'ok')
+                  && html`<${Badge} tone="err">last error<//>`}
               </div>
               ${quotaSection(c)}
-              ${c.last_error && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 140)}</div>`}
+              ${c.last_error && !(testVerdict(c) && testVerdict(c).kind === 'ok')
+                && html`<div class="pv2-err" title=${c.last_error}>${String(c.last_error).slice(0, 140)}</div>`}
               ${cBase(c) && html`<div class="pv2-row-sub"><span class="ui-mono">${cBase(c)}</span></div>`}
             </div>
             <div class="pv2-acts">
@@ -2178,7 +2202,7 @@
             : st.tone === 'err' ? 'err' : st.tone === 'warn' ? 'warn' : '';
           const dotCls = statusTone;
           const badges = [testBadge(c), pinBadge(c),
-            c.last_error && st.k === 'ok'
+            c.last_error && st.k === 'ok' && !hasVerdict(c)
               ? html`<${Badge} tone="err" title=${c.last_error}>last error<//>` : null];
           const sub = [maskKey(c) || (oauthOf(c) ? 'OAuth' : 'no key'),
             cProxy(c) ? 'proxy ' + maskProxy(cProxy(c))
