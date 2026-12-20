@@ -1,24 +1,24 @@
 {
   "/v1/combos/managed": {
     "combos": [
-      {"id":"combo-parent","name":"coding","strategy":"priority","enabled":true,"source":"managed","description":"Main coding chain","max_retries":1,"retry_delay_ms":250,"failover_on_429":true,
+      {"id":"combo-parent","name":"coding","strategy":"priority","enabled":true,"source":"managed","description":"Main coding chain","tags":["team","coding"],"max_retries":1,"retry_delay_ms":250,"failover_on_429":true,
        "targets":[
          {"target":"anthropic/claude-sonnet-4-5","weight":0,"enabled":true,"connection_id":"conn-anthropic-main","label":"primary"},
          {"target":"cheap-pool","weight":0,"enabled":true,"allowed_connection_ids":["conn-openai-a"]},
          {"target":"openai/gpt-5.1","weight":20,"enabled":true,"fallback_only_on_quota_exhaustion":true}
        ]},
-      {"id":"combo-child","name":"cheap-pool","strategy":"round-robin","enabled":true,"source":"managed",
+      {"id":"combo-child","name":"cheap-pool","strategy":"round-robin","enabled":true,"source":"managed","tags":["cheap"],
        "targets":[
          {"target":"openai/gpt-5.1-mini","weight":0,"enabled":true,"allowed_connection_ids":["conn-openai-a","conn-openai-b"]},
          {"target":"groq/llama-3.3-70b-versatile","weight":0,"enabled":true,"hidden":true},
          {"target":"deep-nest","weight":0,"enabled":true,"connection_id":"conn-anthropic-backup"}
        ]},
-      {"id":"combo-deep","name":"deep-nest","strategy":"weighted","enabled":true,"source":"managed",
+      {"id":"combo-deep","name":"deep-nest","strategy":"weighted","enabled":true,"source":"managed","tags":[],
        "targets":[
          {"target":"gemini/gemini-2.5-flash","weight":70,"enabled":true},
          {"target":"anthropic/claude-haiku-4","weight":30,"enabled":false}
        ]},
-      {"id":"combo-off","name":"parked","strategy":"smart","enabled":false,"source":"managed",
+      {"id":"combo-off","name":"parked","strategy":"smart","enabled":false,"source":"managed","tags":[],
        "targets":[{"target":"openai/gpt-4.1","weight":0,"enabled":true}]},
       {"id":"config:legacy","name":"legacy","strategy":"priority","enabled":true,"source":"config",
        "targets":[{"target":"anthropic/claude-opus-4-1","weight":0,"enabled":true}]}

@@ -817,7 +817,7 @@
       enabled: existing ? existing.enabled !== false : true,
       // Raw text while editing; split into tags only on save, so typing a
       // comma (or a trailing space) is not eaten by a re-render.
-      tagsText: existing ? (existing.tags || []).join(', ') : '',
+      tagsText: existing && Array.isArray(existing.tags) ? existing.tags.map(String).filter(Boolean).join(', ') : '',
       description: (existing && existing.description) || '',
       maxRetries: Number(existing && (existing.max_retries ?? existing.maxRetries)) || 0,
       retryDelayMs: Number(existing && (existing.retry_delay_ms ?? existing.retryDelayMs)) || 0,
@@ -1023,7 +1023,8 @@
           try {
             await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' },
               body: JSON.stringify({ id: parent.id, name: parent.name, strategy: canonicalStrategy(parent.strategy),
-                enabled: parent.enabled !== false, tags: Array.isArray(parent.tags) ? parent.tags : [],
+                enabled: parent.enabled !== false,
+                ...(Array.isArray(parent.tags) ? { tags: parent.tags.map(String).filter(Boolean) } : {}),
                 ...(parent.description ? { description: parent.description } : {}),
                 max_retries: Number(parent.max_retries ?? parent.maxRetries) || 0,
                 retry_delay_ms: Number(parent.retry_delay_ms ?? parent.retryDelayMs) || 0,
@@ -1044,7 +1045,7 @@
           if (!await window.uiConfirmDialog('Rename breaks nested steps',
             `${refs.length} combo${refs.length === 1 ? ' nests' : 's nest'} “${renamedFrom}” as a step: ${referrerText(refs)}. Their steps point at the old name. Continue with the rename?`, 'Rename')) return;
           remap = await window.uiConfirmDialog('Update parent combos?',
-            `Update ${refs.length} parent combo${refs.length === 1 ? '' : 's'} to nest “${st.name.trim()}” instead? Choosing Cancel saves the rename only and leaves those steps broken. Parent tags may be cleared until the backend sends tags with managed combos.`, 'Update parents');
+            `Update ${refs.length} parent combo${refs.length === 1 ? '' : 's'} to nest “${st.name.trim()}” instead? Choosing Cancel saves the rename only and leaves those steps broken.`, 'Update parents');
         }
         setErr(''); setSaveWarn(null); setSaving(true);
         const name = st.name.trim();
@@ -1203,7 +1204,6 @@
       const warnings = [
         ...(myRefs.length ? [`Nested as a step in ${myRefs.length} combo${myRefs.length === 1 ? '' : 's'}: ${referrerText(myRefs)}. Renaming, disabling or deleting this combo breaks that step in each parent.`] : []),
         ...(shadowed ? [`A config combo is also named “${st.name.trim()}”. This managed combo shadows it while enabled; disabling this one lets the config combo serve again.`] : []),
-        ...(existing && !Array.isArray(existing.tags) ? ['Tags were not sent by the server for this combo, so the field below may look empty even if tags are stored — saving could clear them until the backend sends tags.'] : []),
         ...st.targets.map((t, i) => {
           const n = nestedOf(t.target);
           if (!n || !n.combo) return '';
@@ -2113,15 +2113,14 @@
         if (exportBtn) exportBtn.addEventListener('click', () => {
           if (C.status !== 'ready') { toast('Combos are still loading — export waits until the list is ready.', false); return; }
           const exported = C.combos.filter((c) => c.source !== 'config');
-          const tagless = exported.filter((c) => !Array.isArray(c.tags)).length;
-          const data = { combos: exported.map(({ source, ...rest }) => rest) };
+          const data = { combos: exported.map(({ source, ...rest }) => ({ ...rest, tags: Array.isArray(rest.tags) ? rest.tags : [] })) };
           const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
           const a = document.createElement('a');
           a.href = URL.createObjectURL(blob);
           a.download = 'omniroute-combos.json';
           a.click();
           setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-          toast(`Exported ${data.combos.length} combo${data.combos.length === 1 ? '' : 's'}${tagless ? ` — warning: ${tagless} had no tags in the server response, so any stored tags are missing from this file` : ''}`, !tagless);
+          toast(`Exported ${data.combos.length} combo${data.combos.length === 1 ? '' : 's'}`);
         });
         const importBtn = $('cb-import');
         const importFile = $('cb-import-file');
@@ -2270,7 +2269,7 @@
                 const payload = {
                   id: '', name: entry.name, strategy: entry.strategy,
                   enabled: raw.enabled !== false,
-                  tags: Array.isArray(raw.tags) ? raw.tags : [],
+                  tags: Array.isArray(raw.tags) ? raw.tags.map(String).map((t) => t.trim()).filter(Boolean) : [],
                   ...(raw.description ? { description: raw.description } : {}),
                   max_retries: Number(raw.max_retries ?? raw.maxRetries) || 0,
                   retry_delay_ms: Number(raw.retry_delay_ms ?? raw.retryDelayMs) || 0,

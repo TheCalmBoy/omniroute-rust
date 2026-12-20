@@ -12,7 +12,13 @@
 //   PATCH  /v1/proxies/{id}                partial; null clears a credential
 //   DELETE /v1/proxies/{id}                {deleted, unassigned_providers, upstream_disabled}
 //   PUT    /v1/proxies/upstream            {enabled, proxy_id} global chain (GET shape embedded above)
-//   POST   /v1/proxies/{id}/test           probe; persists last_ok_ms / latency_ms / last_error
+//   POST   /v1/proxies/{id}/test           probe; state/detail/scope/target/exit
+//                                          (PX-06) + ok/latency_ms/status/error.
+//                                          Disabled gates are not dialled and
+//                                          are not failures; chain states blame
+//                                          the chain/path, not this record.
+//                                          Masked rows carry last_probe_* /
+//                                          probe_state / probe_stale (ok TTL).
 //   GET|PUT /v1/providers/{provider}/proxy provider-level assignment (owned by the provider page)
 //
 // Reads are masked server-side (url, has_username/has_password/has_relay_token,
@@ -66,6 +72,7 @@
 .px-hit-dot { width: 8px; height: 8px; border-radius: 50%; background: rgba(127,127,127,.35); }
 .px-hit-dot.ok { background: var(--ui-ok, #2e9e5b); }
 .px-hit-dot.err { background: var(--ui-err, #d64545); }
+.px-hit-dot.warn { background: var(--ui-warn, #c98a1b); }
 .px-hit-dot.live { background: var(--color-primary); }
 
 @media (max-width: 860px) {
@@ -169,11 +176,101 @@
   }
 
   // ── derivation ────────────────────────────────────────────────────────────
+  // PX-06 probe states in plain words. Gates (disabled) never dialled, so
+  // they are neutral, not failures; chain/path states are warnings about
+  // the chain, not proof this record is broken. Unknown states (newer
+  // gateway) are humanised, never guessed into ok/failed.
+  const PROBE_LABELS = {
+    ok: 'Reachable at last probe',
+    failed: 'Probe failed',
+    proxies_disabled: 'Not probed — proxies off',
+    record_disabled: 'Not probed — proxy disabled',
+    chain_disabled: 'Not probed — chain proxy disabled',
+    chain_unavailable: 'Chain unavailable — proxy not tested',
+    chain_incompatible: 'Chain cannot combine with this proxy',
+    chain_failed: 'Chain proxy failed',
+    path_failed: 'Path via chain failed',
+    stale: 'Last probe ok — stale',
+    never_probed: 'Never probed',
+  };
+  const GATE_STATES = ['proxies_disabled', 'record_disabled', 'chain_disabled'];
+  const isGateState = (s) => GATE_STATES.indexOf(s) >= 0;
+  const isChainState = (s) => typeof s === 'string' && (s.indexOf('chain_') === 0 || s === 'path_failed') && !isGateState(s);
+  function probeLabel(s) {
+    return PROBE_LABELS[s] || String(s || 'unknown').replace(/_/g, ' ');
+  }
+  function probeCls(s) {
+    if (s === 'ok') return 'ok';
+    if (s === 'failed') return 'err';
+    if (s === 'stale' || isChainState(s)) return 'warn';
+    return ''; // gates, never_probed, unknown: neutral
+  }
+  function chainName(id) {
+    const px = id && state.proxies.find((x) => x.id === id);
+    return px ? (px.name || px.id) : (id || '');
+  }
+  function scopeLabel(scope, chainId) {
+    if (scope === 'record_only') return 'this proxy only';
+    if (scope === 'record_via_chain') return 'via global chain' + (chainId ? ' (' + chainName(chainId) + ')' : '');
+    if (scope === 'chain_record') return 'as global chain proxy';
+    if (!scope || scope === 'not_probed') return '';
+    return String(scope).replace(/_/g, ' ');
+  }
+  // exit_ip is IP-literal only; fall back to host, then a masked form
+  // (string, or true with nothing else to show). Never invent an exit.
+  function exitText(o, prefix) {
+    if (!o) return '';
+    const masked = o.exit_masked;
+    return o[prefix + 'exit_ip'] || o[prefix + 'exit_host']
+      || (typeof masked === 'string' ? masked : '') || (masked === true ? 'masked' : '');
+  }
+  function targetText(o, prefix) {
+    return o ? (o[prefix + 'target_host'] || o[prefix + 'target_url'] || '') : '';
+  }
+
+  // Row probe summary from PX-06 fields, falling back to the old
+  // last_ok_ms/last_error pair on an older gateway. A stale ok (past the
+  // TTL, or probe_stale) is never presented as a fresh green ok.
+  function rowProbe(p) {
+    const ttl = num(p.probe_ok_ttl_ms) || 86400e3;
+    const at = num(p.last_probe_ms) || num(p.last_ok_ms);
+    let st = (typeof p.probe_state === 'string' && p.probe_state)
+      || (typeof p.last_probe_state === 'string' && p.last_probe_state) || '';
+    if (st === 'stale' && p.last_probe_state && p.last_probe_state !== 'ok') st = p.last_probe_state;
+    if (!st) st = p.last_error ? 'failed' : num(p.last_ok_ms) ? 'ok' : 'never_probed';
+    const stale = p.probe_stale === true || st === 'stale' || (st === 'ok' && p.probe_ok === false)
+      || ((st === 'ok' || p.probe_ok === true) && at > 0 && Date.now() - at > ttl);
+    if (stale && (st === 'ok' || st === 'stale')) st = 'stale';
+    return { st, at, ttl };
+  }
+
   function probeState(p) {
     if (!p.enabled) return { k: 'off', label: 'Disabled', cls: '' };
-    if (p.last_error) return { k: 'err', label: 'Probe failed', cls: 'err' };
-    if (num(p.last_ok_ms)) return { k: 'ok', label: Date.now() - num(p.last_ok_ms) > 86400e3 ? 'Reachable at last probe (stale)' : 'Reachable at last probe', cls: 'ok' };
-    return { k: 'idle', label: 'Not tested', cls: 'warn' };
+    const rp = rowProbe(p);
+    return { k: rp.st, label: probeLabel(rp.st), cls: probeCls(rp.st) };
+  }
+
+  function probeSummary(p) {
+    const rp = rowProbe(p);
+    if (rp.st === 'never_probed' && !rp.at) return 'Never probed.';
+    const exit = exitText(p, 'last_probe_');
+    const target = targetText(p, 'last_probe_');
+    return [
+      'Last probe: ' + probeLabel(rp.st),
+      rp.at ? absTime(rp.at) + ' (' + relTime(rp.at) + ')' : '',
+      num(p.latency_ms) && (rp.st === 'ok' || rp.st === 'stale') ? num(p.latency_ms) + 'ms' : '',
+      target ? 'target ' + target : '',
+      exit ? 'exit ' + exit : '',
+      p.last_probe_detail || (rp.st === 'failed' ? p.last_error : '') || '',
+    ].filter(Boolean).join(' · ');
+  }
+
+  // One finished test run: reachable / record-failed / other (gates and
+  // chain/path states — not counted as this record failing).
+  function resultClass(r) {
+    if (r.hits.some((h) => h.ok)) return 'ok';
+    if (r.hits.some((h) => h.state === 'failed')) return 'failed';
+    return 'other';
   }
 
   function visibleProxies() {
@@ -260,23 +357,51 @@
     const lat = okHits.map((h) => num(h.latency_ms)).filter((n) => n > 0);
     const avg = lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : 0;
     const running = state.testRun && !state.testRun.finished && state.testRun.currentId === p.id;
-    const dots = Array.from({ length: TEST_HITS_PER_PROXY }, (_, i) => {
+    const lastBad = [...r.hits].reverse().find((h) => !h.ok);
+    // A run where every hit landed in the same non-ok state is named by
+    // that state ("Not probed — proxies off", "Chain proxy failed"), not
+    // flattened into "0/5 ok". Gates stop after one hit, so they get one
+    // neutral dot, not four fake pendings.
+    const uniformBad = !running && !okHits.length
+      && r.hits.every((h) => h.state === r.hits[0].state) ? r.hits[0].state : '';
+    const gated = r.hits.some((h) => isGateState(h.state));
+    const dotCount = gated ? r.hits.length : TEST_HITS_PER_PROXY;
+    const dots = Array.from({ length: dotCount }, (_, i) => {
       const h = r.hits[i];
-      const cls = h ? (h.ok ? 'ok' : 'err') : (running && i === r.hits.length ? 'live' : '');
-      const title = h ? (h.ok ? 'hit ' + (i + 1) + ': ok' + (num(h.latency_ms) ? ' ' + num(h.latency_ms) + 'ms' : '') : 'hit ' + (i + 1) + ': ' + (h.error || 'failed')) : 'hit ' + (i + 1) + ': pending';
+      const cls = h ? (h.ok ? 'ok' : isGateState(h.state) ? '' : isChainState(h.state) ? 'warn' : 'err')
+        : (running && i === r.hits.length ? 'live' : '');
+      const why = h ? [probeLabel(h.state), h.state === 'failed' ? h.error : '', h.detail,
+        num(h.latency_ms) ? num(h.latency_ms) + 'ms' : ''].filter(Boolean).join(' · ') : '';
+      const title = h ? 'hit ' + (i + 1) + ': ' + why : 'hit ' + (i + 1) + ': pending';
       return `<span class="px-hit-dot ${cls}" title="${esc(title)}"></span>`;
     }).join('');
-    const lastErr = [...r.hits].reverse().find((h) => !h.ok);
     const label = running
       ? 'Testing ' + Math.min(r.hits.length + 1, TEST_HITS_PER_PROXY) + '/' + TEST_HITS_PER_PROXY
+      : uniformBad ? probeLabel(uniformBad)
       : okHits.length + '/' + TEST_HITS_PER_PROXY + ' ok';
-    const cls = running ? 'warn' : okHits.length === TEST_HITS_PER_PROXY ? 'ok' : okHits.length ? 'warn' : 'err';
+    const cls = running ? 'warn'
+      : uniformBad ? probeCls(uniformBad)
+      : okHits.length === TEST_HITS_PER_PROXY ? 'ok'
+      : okHits.length ? 'warn'
+      : r.hits.some((h) => h.state === 'failed') ? 'err' : 'warn';
     const detail = [
       avg ? 'avg ' + avg + 'ms' : '',
       lat.length > 1 ? Math.min(...lat) + '–' + Math.max(...lat) + 'ms' : '',
-      !running && lastErr && okHits.length < TEST_HITS_PER_PROXY ? (lastErr.error || 'failed') : '',
+      uniformBad && r.hits.length > 1 ? r.hits.length + ' hits, none ok' : '',
+      !running && lastBad && !uniformBad ? probeLabel(lastBad.state) : '',
+      // error is only set on a record failure; detail explains the rest.
+      !running && lastBad ? (lastBad.state === 'failed' ? (lastBad.error || lastBad.detail) : lastBad.detail) : '',
     ].filter(Boolean).join(' · ');
-    return `<div class="px-state">${chip(label, cls, true)}<span class="px-hit-dots" aria-label="${esc(label)}">${dots}</span>${detail ? `<span class="ui-small ui-muted px-probe-err" title="${esc(detail)}">${esc(detail)}</span>` : ''}</div>`;
+    // Scope / target / exit from the latest hit that carries them. A
+    // not-probed gate dialled nothing, so no target/exit is claimed.
+    const ctx = [...r.hits].reverse().find((h) => h.scope && h.scope !== 'not_probed');
+    const scopeLine = ctx ? [
+      scopeLabel(ctx.scope, ctx.chainId),
+      ctx.target ? 'target ' + ctx.target : '',
+      ctx.exit ? 'exit ' + ctx.exit : '',
+      ctx.chainExit && ctx.chainExit !== ctx.exit ? 'chain exit ' + ctx.chainExit : '',
+    ].filter(Boolean).join(' · ') : '';
+    return `<div class="px-state">${chip(label, cls, !!cls)}<span class="px-hit-dots" aria-label="${esc(label)}">${dots}</span>${detail ? `<span class="ui-small ui-muted px-probe-err" title="${esc(detail)}">${esc(detail)}</span>` : ''}${scopeLine ? `<span class="ui-small ui-muted px-probe-err" title="${esc(scopeLine)}">${esc(scopeLine)}</span>` : ''}</div>`;
   }
 
   function stateCell(p) {
@@ -286,12 +411,38 @@
       return `<div class="px-state">${chip('Testing 1/' + TEST_HITS_PER_PROXY, 'warn', true)}</div>`;
     }
     const st = probeState(p);
-    const probe = p.last_error
-      ? `<span class="ui-small ui-muted px-probe-err" title="${esc(p.last_error)}">${esc(p.last_error)}${num(p.last_ok_ms) ? ' · last ok ' + esc(relTime(p.last_ok_ms)) : ''}</span>`
-      : num(p.last_ok_ms)
-        ? `<span class="ui-small ui-muted" title="Last successful probe: ${esc(absTime(p.last_ok_ms))}">${esc(relTime(p.last_ok_ms))}${num(p.latency_ms) ? ' · ' + num(p.latency_ms) + 'ms' : ''}</span>`
-        : '<span class="ui-small ui-muted">not probed yet</span>';
-    return `<div class="px-state">${chip(st.label, st.cls, !!st.cls)}${probe}</div>`;
+    const rp = rowProbe(p);
+    if (rp.st === 'never_probed' && !rp.at) {
+      // Enabled: the chip already says it. Disabled: chip says Disabled,
+      // so the never-probed fact still gets its own line.
+      return `<div class="px-state">${chip(st.label, st.cls, !!st.cls)}${p.enabled ? '' : '<span class="ui-small ui-muted">never probed</span>'}</div>`;
+    }
+    const exit = exitText(p, 'last_probe_');
+    const target = targetText(p, 'last_probe_');
+    const detailText = p.last_probe_detail || (rp.st === 'failed' ? p.last_error : '') || '';
+    const chainId = p.last_probe_chain_proxy_id || '';
+    const line1 = [
+      rp.at ? relTime(rp.at) : '',
+      num(p.latency_ms) && (rp.st === 'ok' || rp.st === 'stale') ? num(p.latency_ms) + 'ms' : '',
+      exit ? 'exit ' + exit : target ? 'target ' + target : '',
+    ].filter(Boolean).join(' · ');
+    const line2 = [
+      rp.st !== 'ok' && rp.st !== 'stale' ? detailText : '',
+      chainId && chainId !== p.id ? 'via chain ' + chainName(chainId) : chainId ? 'global chain proxy' : '',
+      rp.st !== 'ok' && rp.st !== 'stale' && num(p.last_ok_ms) && num(p.last_ok_ms) !== rp.at
+        ? 'last ok ' + relTime(p.last_ok_ms) : '',
+      exit && target ? 'target ' + target : '',
+    ].filter(Boolean).join(' · ');
+    const title = [
+      rp.at ? 'Last probe: ' + absTime(rp.at) : '',
+      probeLabel(rp.st),
+      target ? 'target ' + (p.last_probe_target_url || target) : '',
+      exit ? 'exit ' + exit : '',
+      detailText,
+    ].filter(Boolean).join(' · ');
+    const lines = [line1, line2].filter(Boolean)
+      .map((l) => `<span class="ui-small ui-muted px-probe-err" title="${esc(title)}">${esc(l)}</span>`).join('');
+    return `<div class="px-state">${chip(st.label, st.cls, !!st.cls)}${lines}</div>`;
   }
 
   function usedBy(proxyId) {
@@ -497,14 +648,15 @@
     const doneHits = run.doneHits;
     const pct = totalHits ? Math.round((doneHits / totalHits) * 100) : 100;
     const results = [...state.testResults.values()];
-    const okProxies = results.filter((r) => r.done && r.hits.some((h) => h.ok)).length;
-    const failedProxies = results.filter((r) => r.done && !r.hits.some((h) => h.ok)).length;
+    const okProxies = results.filter((r) => r.done && resultClass(r) === 'ok').length;
+    const failedProxies = results.filter((r) => r.done && resultClass(r) === 'failed').length;
+    const otherProxies = results.filter((r) => r.done && resultClass(r) === 'other').length;
     const title = run.finished
       ? (run.cancelled ? 'Proxy test cancelled' : 'Proxy test finished')
       : 'Testing proxies — ' + run.currentName + ' · hit ' + run.hit + '/' + run.hitsPerProxy;
     return `<section class="ui-card px-test-progress" id="px-test-progress" aria-label="Proxy test progress">
       <div class="px-test-head"><b>${esc(title)}</b>
-        <span class="ui-small ui-muted" role="status">${run.done}/${run.total} proxies · ${doneHits}/${totalHits} hits · ${okProxies} reachable${failedProxies ? ' · ' + failedProxies + ' failed' : ''}</span>
+        <span class="ui-small ui-muted" role="status">${run.done}/${run.total} proxies · ${doneHits}/${totalHits} hits · ${okProxies} reachable${failedProxies ? ' · ' + failedProxies + ' failed' : ''}${otherProxies ? ' · ' + otherProxies + ' not probed or chain issue' : ''}</span>
         <span class="ui-spacer"></span>
         ${run.finished
           ? '<button class="ui-btn ghost" data-act="test-clear">Dismiss</button>'
@@ -532,12 +684,14 @@
     if (state.loading) return 'Loading proxies…';
     if (state.error) return 'Proxies unavailable';
     const on = state.proxies.filter((p) => p.enabled).length;
-    const failed = state.proxies.filter((p) => p.enabled && p.last_error).length;
+    const failed = state.proxies.filter((p) => p.enabled && rowProbe(p).st === 'failed').length;
+    const chainBad = state.proxies.filter((p) => p.enabled && isChainState(rowProbe(p).st)).length;
     const parts = [
       state.proxies.length + (state.proxies.length === 1 ? ' proxy' : ' proxies'),
       on + ' enabled',
     ];
     if (failed) parts.push(failed + ' probe' + (failed === 1 ? '' : 's') + ' failed');
+    if (chainBad) parts.push(chainBad + ' chain probe issue' + (chainBad === 1 ? '' : 's'));
     const n = Object.keys(state.assignments || {}).length;
     if (n) parts.push(n + (n === 1 ? ' provider' : ' providers') + ' assigned');
     const pinN = Object.keys(state.accountAssignments || {}).length;
@@ -737,8 +891,7 @@
       <label class="px-switch-row"><input type="checkbox" id="px-d-enabled"${p.enabled !== false ? ' checked' : ''}>
         Enabled</label>
       ${isEdit ? `<div class="ui-eyebrow">This proxy</div>
-      <div class="ui-help">Last successful probe ${esc(absTime(p.last_ok_ms))}${num(p.latency_ms) ? ' · ' + num(p.latency_ms) + 'ms' : ''}
-        ${p.last_error ? ' · last error: ' + esc(p.last_error) : ''}</div>` : ''}`;
+      <div class="ui-help">${esc(probeSummary(p))}</div>` : ''}`;
     const foot = `<button class="ui-btn ghost" data-act="close">Cancel</button>
       <button class="ui-btn primary" data-act="proxy-save">${isEdit ? 'Save changes' : 'Add proxy'}</button>`;
     const scrim = openDrawer({
@@ -1036,17 +1189,33 @@
         updateTestUi(proxy.id);
         try {
           const v = await api('/v1/proxies/' + encodeURIComponent(proxy.id) + '/test', { method: 'POST' });
+          // PX-06 state wins; an older gateway only sends ok/error.
+          const hitState = (v && typeof v.state === 'string' && v.state)
+            || (v && v.ok ? 'ok' : 'failed');
           result.hits.push({
-            ok: !!(v && v.ok),
+            ok: hitState === 'ok',
+            state: hitState,
+            detail: (v && v.detail) || '',
+            scope: (v && v.scope) || '',
+            target: targetText(v, ''),
+            exit: exitText(v, ''),
+            chainExit: (v && (v.chain_exit_ip || v.chain_exit_host)) || '',
+            chainId: (v && v.chain_proxy_id) || '',
             latency_ms: num(v && v.latency_ms),
             status: v && v.status,
-            error: (v && v.error) || '',
+            error: hitState === 'failed' ? ((v && v.error) || '') : '',
           });
         } catch (e) {
-          result.hits.push({ ok: false, latency_ms: 0, error: (e && e.message) || 'Test failed' });
+          result.hits.push({ ok: false, state: 'failed', detail: '', scope: '', target: '', exit: '', chainExit: '', chainId: '', latency_ms: 0, error: (e && e.message) || 'Test failed' });
         }
         state.testRun.doneHits += 1;
         updateTestUi(proxy.id);
+        // Gates never dialled and chain config states will not change
+        // between hits; one hit says it. Ok/failed/chain-failed/path
+        // failures still get all five.
+        const lastHit = result.hits[result.hits.length - 1];
+        if (lastHit && (isGateState(lastHit.state) || lastHit.scope === 'not_probed'
+          || lastHit.state === 'chain_unavailable' || lastHit.state === 'chain_incompatible')) break;
       }
       result.done = true;
       state.testing.delete(proxy.id);
@@ -1056,11 +1225,14 @@
     state.testRun.finished = true;
     state.testRun.currentId = null;
     const results = [...state.testResults.values()].filter((r) => r.done);
-    const ok = results.filter((r) => r.hits.some((h) => h.ok)).length;
-    const fail = results.length - ok;
-    say(state.testRun.cancelled
-      ? 'Proxy test cancelled — ' + ok + ' reachable' + (fail ? ' · ' + fail + ' failed' : '')
-      : ok + ' reachable' + (fail ? ' · ' + fail + ' failed' : ''), fail === 0 && !state.testRun.cancelled);
+    const ok = results.filter((r) => resultClass(r) === 'ok').length;
+    const fail = results.filter((r) => resultClass(r) === 'failed').length;
+    const other = results.length - ok - fail;
+    const chainBad = results.some((r) => r.hits.some((h) => isChainState(h.state)));
+    const summary = ok + ' reachable' + (fail ? ' · ' + fail + ' failed' : '')
+      + (other ? ' · ' + other + ' not probed or chain issue' : '');
+    say(state.testRun.cancelled ? 'Proxy test cancelled — ' + summary : summary,
+      fail === 0 && !chainBad && !state.testRun.cancelled);
     await refresh(true);
   }
 
