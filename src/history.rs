@@ -1264,6 +1264,25 @@ fn log_facet_counts_recompute_sql() -> String {
     )
 }
 
+fn log_facet_counts_delta_sql(max_id_before: i64) -> String {
+    let branches: Vec<String> = LOG_FACET_DIMS
+        .iter()
+        .zip(LOG_FACET_VALUE_EXPRS)
+        .map(|(dim, expr)| {
+            format!(
+                "SELECT '{dim}', {}, COUNT(*) FROM history \
+                 WHERE id > {max_id_before} GROUP BY 2",
+                expr.replace("{p}", "")
+            )
+        })
+        .collect();
+    format!(
+        "INSERT INTO log_facet_counts {} \
+         ON CONFLICT(dim, value) DO UPDATE SET n = n + excluded.n",
+        branches.join(" UNION ALL ")
+    )
+}
+
 /// FTS5 trigram search index over the text a logs `q`/`model`
 /// substring can hit (status included, so `q=429` is an index hit,
 /// not a scan). External-content: `history` stays the only copy.
@@ -2175,6 +2194,80 @@ fn log_facet_scan(
         }
         return Ok((total, maps));
     }
+    // Single active dimension, no search/time clauses: that
+    // dimension's exclude-own facet is the whole set, served by the
+    // aggregate (minus after-bound ring copies); total + the other
+    // facets come from the matched rows only. Scanning every row
+    // to recount the aggregate was seconds at imported scale.
+    let active_dims: Vec<usize> = clauses
+        .dim
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if active_dims.len() == 1 && clauses.non_dim_user == 0 {
+        let active = active_dims[0];
+        let mut stmt = conn.prepare(
+            "SELECT value, n FROM log_facet_counts WHERE dim = ?1 AND n > 0",
+        )?;
+        let rows = stmt.query_map([LOG_FACET_DIMS[active]], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (value, n) = row?;
+            *maps[active].entry(value).or_default() += n;
+        }
+        if let Some(bound) = until_inclusive_ms {
+            let mut stmt = conn.prepare(
+                "SELECT provider, combo, endpoint, status, stream, \
+                        routed_model, model, account, requester \
+                 FROM history INDEXED BY history_ts WHERE ts_ms > ?1",
+            )?;
+            let rows = stmt.query_map([i64_of(bound)], |row| {
+                Ok(log_facet_labels(
+                    row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
+                    row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?,
+                    row.get(8)?,
+                ))
+            })?;
+            for labels in rows {
+                let labels = labels?;
+                *maps[active].entry(labels[active].clone()).or_default() -= 1;
+            }
+        }
+        let where_sql = clauses.where_sql();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT provider, combo, endpoint, status, stream, \
+                    routed_model, model, account, requester, COUNT(*) \
+             FROM history{where_sql} \
+             GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9"
+        ))?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(clauses.params.iter()),
+            |row| {
+                Ok((
+                    log_facet_labels(
+                        row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?,
+                        row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?,
+                        row.get(8)?,
+                    ),
+                    row.get::<_, i64>(9)?,
+                ))
+            },
+        )?;
+        let mut total: i64 = 0;
+        for row in rows {
+            let (labels, count) = row?;
+            total += count;
+            for (i, (map, value)) in maps.iter_mut().zip(labels).enumerate() {
+                if i != active {
+                    *map.entry(value).or_default() += count;
+                }
+            }
+        }
+        return Ok((total, maps));
+    }
     let flags: Vec<String> = clauses
         .dim
         .iter()
@@ -2900,9 +2993,16 @@ pub fn import_history_rows_progress(
         // synced from the new rows only (replace: cleared and
         // rebuilt from the surviving set). Then the triggers that
         // keep both exact go back on.
-        ddl.push_str("DELETE FROM log_facet_counts; ");
-        ddl.push_str(&log_facet_counts_recompute_sql());
-        ddl.push_str("; ");
+        if replace {
+            ddl.push_str("DELETE FROM log_facet_counts; ");
+            ddl.push_str(&log_facet_counts_recompute_sql());
+            ddl.push_str("; ");
+        } else {
+            // Merge: add only the new rows' facet counts; a full
+            // recompute rescans the whole history per import.
+            ddl.push_str(&log_facet_counts_delta_sql(max_id_before));
+            ddl.push_str("; ");
+        }
         if replace {
             ddl.push_str(&format!(
                 "INSERT INTO history_search(history_search) VALUES ('delete-all'); \
