@@ -163,7 +163,7 @@
         if (r.synthetic) { counts.synthetic++; continue; }
         counts.total++;
         counts[r.health] = (counts[r.health] || 0) + 1;
-        if (r.windows.length) counts.reporting++;
+        if (r.windows.length || r.balance != null || r.sharedBalance != null) counts.reporting++;
       }
     }
     return counts;
@@ -459,11 +459,20 @@
   }
 
   function rowHealth(row) {
-    const pcts = row.windows.map((w) => w.pct).filter((v) => v != null);
+    const pcts = row.windows.map((w) => w.pct != null ? w.pct
+      : w.remaining === 0 ? 0 : null).filter((v) => v != null);
     row.worst = pcts.length ? Math.min(...pcts) : null;
     let sev = row.severity && row.severity !== 'unknown' ? row.severity : null;
     // A cutoff-only "healthy" with no cutoff set and no window is no basis.
-    if (sev === 'healthy' && !row.windows.length && !(Number(row.cutoff) > 0)) sev = null;
+    // A balance reading is a basis: balance-only providers are not
+    // "unknown" just because they report no windows.
+    const bal = row.balance != null ? Number(row.balance)
+      : row.sharedBalance != null ? Number(row.sharedBalance) : null;
+    if (sev === 'healthy' && !row.windows.length && !(Number(row.cutoff) > 0)
+      && !(bal != null && Number.isFinite(bal))) sev = null;
+    if (!sev && bal != null && Number.isFinite(bal)) {
+      sev = bal <= 0 ? 'critical' : 'healthy';
+    }
     const fromPct = row.worst == null ? null
       : row.worst <= 10 ? 'critical' : row.worst <= 25 ? 'warning' : 'healthy';
     if (fromPct && (!sev || SEV_ORDER[fromPct] < SEV_ORDER[sev])) sev = fromPct;
@@ -608,6 +617,7 @@
             .join(', ') : null });
       }
     }
+    const balanceCredSeen = new Set();
     for (const a of upstream) {
       const providers = Array.isArray(a.providers) ? a.providers.filter(Boolean) : [];
       const provider = providers[0] || 'other';
@@ -645,7 +655,33 @@
         rows = [row];
       }
       const shared = rows.length > 1;
-      const wins = (Array.isArray(a.windows) ? a.windows : []).map((w) => shared
+      // Key-info style rows carry flat fields beside windows[]
+      // (freeRequests, limit/limitRemaining). Synthesize only the
+      // budget windows[] did not already report.
+      const rawWins = (Array.isArray(a.windows) ? a.windows : []).slice();
+      const hasRaw = (pred) => rawWins.some((w) => w && pred(w));
+      if (a.freeRequests && typeof a.freeRequests === 'object'
+          && !hasRaw((w) => w.unit === 'requests'
+            && (w.kind === 'daily' || /free/.test(String(w.name || ''))))) {
+        rawWins.push({ kind: 'daily', unit: 'requests', name: 'free models',
+          used: a.freeRequests.used, limit: a.freeRequests.limit,
+          remaining: a.freeRequests.remaining });
+      }
+      if ((a.limit != null || a.limitRemaining != null)
+          && !hasRaw((w) => ['usd', 'credits', 'credit']
+            .includes(String(w.unit || '').toLowerCase()))) {
+        const capLim = finiteOrNull(a.limit);
+        const capRem = finiteOrNull(a.limitRemaining);
+        rawWins.push({ kind: String(a.limitReset || 'cap'),
+          unit: String(a.currency || 'usd').toLowerCase(), name: 'key limit',
+          limit: capLim, remaining: capRem,
+          used: capLim != null && capRem != null
+            ? Math.max(0, capLim - capRem) : null });
+      }
+      // One credential is one quota even when it arrives as separate
+      // rows: sharedKey by credential makes the combined sum count
+      // it once while every account row still shows it.
+      const wins = rawWins.map((w) => (shared || a.credential)
         ? { ...w, sharedKey: [a.credential || rows.map((r) => r.connectionId).sort().join(','),
             w.name || '', w.kind || '', w.unit || '', windowSource(a)].join('\u0000') }
         : w);
@@ -670,8 +706,16 @@
         if (a.fetchedAtMs) row.fetchedAtMs = Math.max(row.fetchedAtMs || 0, a.fetchedAtMs);
         if (a.error && !row.error) row.error = a.error;
         if (a.synthetic) row.synthetic = true;
-        if (a.balance != null && !shared) row.balance = a.balance;
-        else if (a.balance != null && shared && row === rows[0]) row.balance = a.balance;
+        if (a.isFreeTier != null) row.isFreeTier = !!a.isFreeTier;
+        if (a.balance != null) {
+          // Sum-owner gets balance; other rows on the same credential
+          // get sharedBalance for display only, so the provider sum
+          // counts the money once.
+          const credSeen = a.credential && balanceCredSeen.has(a.credential);
+          if ((!shared || row === rows[0]) && !credSeen) row.balance = a.balance;
+          else row.sharedBalance = a.balance;
+          if (a.credential) balanceCredSeen.add(a.credential);
+        }
         if (a.manualBalance != null) row.manualBalance = a.manualBalance;
         if (a.currency) row.currency = a.currency;
         addWindows(row, wins, windowSource(a));
@@ -703,8 +747,17 @@
         for (const w of row.windows) {
           // Free and paid never sum together: the bucket is part of the
           // combined key, so a free lane and a paid balance/window on the
-          // same provider stay separate lines.
-          const bucket = /^free lane/.test(w.source) || row.tier === 'free' ? 'free'
+          // same provider stay separate lines. Bucket is per window,
+          // not per account: one key can carry a free daily allowance
+          // and a paid USD cap at once, and the account tier alone
+          // would file both under the same word.
+          const wName = String(w.name || '').toLowerCase();
+          const bucket = /^free lane/.test(w.source) || /free/.test(wName)
+              || (row.isFreeTier && w.kind === 'daily' && w.unit === 'requests')
+            ? 'free'
+            : ['usd', 'credits', 'credit'].includes(String(w.unit).toLowerCase())
+              || /paid|credit|balance|key limit/.test(wName) ? 'paid'
+            : row.tier === 'free' ? 'free'
             : row.tier === 'paid' ? 'paid' : '';
           const key = [bucket, w.name || '', w.kind, w.unit, w.source].join('\u0000');
           // Shared-credential window shown on several rows: count the
@@ -723,13 +776,24 @@
           if (w.pct != null) {
             c.lowest = c.lowest == null ? w.pct : Math.min(c.lowest, w.pct);
           }
-          if (w.limit != null && w.used != null && w.remaining != null) {
+          // Remaining + limit is numeric even when used was not
+          // reported (a USD cap reports remaining, not spend); used
+          // derives from the two. Remaining alone (zero included)
+          // still sums — it is a reading, not a missing window.
+          if (w.remaining != null && w.limit != null) {
             c.numeric++;
             if (w.estimated) c.estimated++;
-            c.used += w.used;
+            c.used += w.used != null ? w.used : Math.max(0, w.limit - w.remaining);
             c.limit += w.limit;
             c.remaining += w.remaining;
-          } else if (w.limit != null) c.unknownNums = (c.unknownNums || 0) + 1;
+          } else if (w.remaining != null) {
+            c.remOnly = (c.remOnly || 0) + w.remaining;
+            c.remOnlyCount = (c.remOnlyCount || 0) + 1;
+            if (w.estimated) c.estimated++;
+          } else if (w.limit != null) {
+            c.unknownNums = (c.unknownNums || 0) + 1;
+            c.unknownLimit = (c.unknownLimit || 0) + w.limit;
+          }
           else if (w.pct != null) c.pcts.push(w.pct);
           const reset = Number(w.resetsAtMs) || 0;
           if (reset > Date.now() && (!c.earliestReset || reset < c.earliestReset)) {
@@ -788,7 +852,11 @@
   }
 
   function windowLabel(kind, name, unit) {
-    if (name && !NAME_CODES.has(name) && name !== kind) return name;
+    if (name === 'free models') return 'Free requests today';
+    if (name === 'key limit') return 'Key limit';
+    if (name && !NAME_CODES.has(name) && name !== kind) {
+      return name.charAt(0).toUpperCase() + name.slice(1);
+    }
     const base = KIND_LABEL[kind] || kind;
     const pace = kind === 'per minute' || kind === 'per second';
     return unit && !pace && kind !== 'rolling' ? base + ' ' + unit : base;
@@ -807,20 +875,29 @@
     </div>`;
   }
 
+  const isMoneyUnit = (unit, name) => ['usd', 'credits', 'credit']
+    .includes(String(unit || '').toLowerCase())
+    || (/^[a-z]{3}$/i.test(String(unit || '')) && name === 'key limit');
+  const fmtUnit = (v, unit, name) => isMoneyUnit(unit, name)
+    ? fmtMoney(v, unit) : fmtNum(v);
+
   function combinedLine(c, g) {
     const numeric = c.numeric > 0;
-    const pct = numeric
+    const remOnly = c.remOnlyCount > 0;
+    const pct = numeric && !remOnly
       ? (c.limit ? c.remaining / c.limit * 100 : null)
-      : (c.pcts.length ? Math.min(...c.pcts) : null); // lowest, never an average that hides an empty account
+      : (!numeric && c.pcts.length ? Math.min(...c.pcts) : null); // lowest, never an average that hides an empty account
     const est = c.estimated > 0;
     const reset = resetText(c.earliestReset);
     const pace = c.kind === 'per minute' || c.kind === 'per second';
+    const summed = c.numeric + (c.remOnlyCount || 0);
     const sub = [est ? '≈ estimate' : null, sourcePlain(c.source),
       pace && c.unit ? c.unit : null,
-      c.numeric > 1 ? 'sum of ' + c.numeric : null,
+      summed > 1 ? 'sum of ' + summed : null,
       c.sharedAccounts > 1 ? 'shared credential' : null]
       .filter(Boolean).join(' · ');
-    let noReading = c.accounts - c.numeric - c.pcts.length;
+    let noReading = c.accounts - Math.max(0, (c.sharedAccounts || 1) - 1)
+      - summed - c.pcts.length - (c.unknownNums || 0);
     // Upstream readings name only reporting accounts; the rest of the
     // provider is no-reading, not zero (Cloudflare: 6 of 30 reporting).
     if (g && c.source === 'upstream reading') {
@@ -835,16 +912,23 @@
       reset ? (c.accounts > 1 ? 'earliest ' : '') + reset : null,
     ].filter(Boolean).join(' · ');
     let left = null; let tail;
-    if (numeric) {
-      left = fmtNum(c.remaining);
-      tail = '/ ' + fmtNum(c.limit) + (c.unit ? ' ' + c.unit : '') + ' left'
+    const unitTail = isMoneyUnit(c.unit, c.name) ? '' : c.unit ? ' ' + c.unit : '';
+    if (numeric || remOnly) {
+      left = fmtUnit(c.remaining + (c.remOnly || 0), c.unit, c.name);
+      tail = (numeric && !remOnly
+        ? '/ ' + fmtUnit(c.limit, c.unit, c.name) + unitTail + ' left'
+        : numeric
+          ? (unitTail.trim() ? unitTail.trim() + ' ' : '')
+            + 'left · capped total ' + fmtUnit(c.limit, c.unit, c.name) + unitTail
+          : unitTail.trim() ? unitTail.trim() + ' left · no total reported'
+          : 'left · no total reported')
         + (notes ? ' · ' + notes : '');
     } else if (c.pcts.length) {
       tail = 'percent only' + (c.pcts.length > 1 ? ' · lowest of ' + c.pcts.length + ' accounts' : '')
         + (notes ? ' · ' + notes : '');
     } else {
-      tail = (c.limit != null && c.unknownNums
-        ? 'usage unknown · limit ' + fmtNum(c.limit) + (c.unit ? ' ' + c.unit : '')
+      tail = (c.unknownNums
+        ? 'usage unknown · limit ' + fmtUnit(c.unknownLimit || 0, c.unit, c.name) + unitTail
         : 'no reading') + (notes ? ' · ' + notes : '');
     }
     return { label: windowLabel(c.kind, c.name, c.unit), sub, left, tail, pct,
@@ -854,8 +938,17 @@
 
   const fmtMoney = (v, currency) => {
     const cur = String(currency || '').toUpperCase();
-    return cur === 'USD' || !cur ? '$' + fmtNum(v) : fmtNum(v) + ' ' + cur;
+    const amt = (Number(v) || 0).toLocaleString('en-US',
+      { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    return cur === 'USD' || !cur ? '$' + amt : amt + ' ' + cur;
   };
+
+  // A money cap window already shows the balance beside it (balance
+  // is the cap's remaining): showing both doubles the same money.
+  const rowCapCovers = (r, cur) => r.windows.some((w) => isMoneyUnit(w.unit, w.name)
+    && (String(w.unit).toUpperCase() === cur
+      || (['CREDITS', 'CREDIT'].includes(String(w.unit).toUpperCase())
+        && cur === 'USD')));
 
   // Every limit line for a provider card / drawer sum, slow first.
   // Balances are their own lines and never merge with free windows.
@@ -880,7 +973,8 @@
     let balanceRows = 0;
     for (const r of g.rows) {
       if (r.balance == null || !Number.isFinite(Number(r.balance))) continue;
-      const cur = String(r.currency || '').toUpperCase();
+      const cur = String(r.currency || 'USD').toUpperCase();
+      if (rowCapCovers(r, cur)) continue;
       balances.set(cur, (balances.get(cur) || 0) + Number(r.balance));
       balanceRows++;
     }
@@ -894,15 +988,20 @@
     const manualRow = g.rows.find((r) => (r.manualBalance != null ? r.manualBalance : r.overrideBalance) != null);
     const manualVal = manualRow
       ? Number(manualRow.manualBalance != null ? manualRow.manualBalance : manualRow.overrideBalance) : null;
-    const upstreamTotal = [...balances.values()].reduce((a, b) => a + b, 0);
+    const upstreamTotal = [...balances.values()].reduce((a, b) => a + b, 0)
+      + g.combined.filter((c) => isMoneyUnit(c.unit, c.name))
+        .reduce((a, c) => a + c.remaining + (c.remOnly || 0), 0);
+    const hasUpstreamMoney = balances.size > 0
+      || g.combined.some((c) => isMoneyUnit(c.unit, c.name));
     if (manualVal != null && Number.isFinite(manualVal)
-        && (!balances.size || manualVal !== upstreamTotal)) {
+        && (!hasUpstreamMoney || manualVal !== upstreamTotal)) {
       lines.push({ label: 'Manual balance', sub: 'set by you · no total',
         left: fmtMoney(manualVal, manualRow.currency), tail: 'left',
         pct: null, order: 36, bucket: tier === 'free' ? 'free' : 'paid', balance: true });
     }
     if (balances.size) {
-      const unknownBal = g.rows.filter((r) => r.balance == null && !r.windows.length && !r.synthetic).length;
+      const unknownBal = g.rows.filter((r) => r.balance == null
+        && r.sharedBalance == null && !r.windows.length && !r.synthetic).length;
       if (unknownBal) {
         lines.push({ label: 'Balance unknown', sub: 'no reading',
           left: null, tail: unknownBal + ' account' + (unknownBal === 1 ? '' : 's') + ', not $0',
@@ -949,15 +1048,20 @@
     const sub = [w.estimated ? '≈ estimate' : null, sourcePlain(w.source),
       pace && w.unit ? w.unit : null, w.status || null].filter(Boolean).join(' · ');
     let left = null; let tail;
+    const unitTail = isMoneyUnit(w.unit, w.name) ? '' : w.unit ? ' ' + w.unit : '';
     if (w.limit != null && w.remaining != null) {
-      left = fmtNum(w.remaining);
-      tail = '/ ' + fmtNum(w.limit) + (w.unit ? ' ' + w.unit : '') + ' left'
-        + (w.used != null ? ' · ' + fmtNum(w.used) + ' used' : '')
+      left = fmtUnit(w.remaining, w.unit, w.name);
+      tail = '/ ' + fmtUnit(w.limit, w.unit, w.name) + unitTail + ' left'
+        + (w.used != null ? ' · ' + fmtUnit(w.used, w.unit, w.name) + ' used' : '')
         + (reset ? ' · ' + reset : '');
+    } else if (w.remaining != null) {
+      left = fmtUnit(w.remaining, w.unit, w.name);
+      tail = (unitTail.trim() ? unitTail.trim() + ' ' : '')
+        + 'left · no total reported' + (reset ? ' · ' + reset : '');
     } else if (w.pct != null) {
       tail = 'percent only' + (reset ? ' · ' + reset : '');
     } else if (w.limit != null) {
-      tail = 'usage unknown · limit ' + fmtNum(w.limit) + (w.unit ? ' ' + w.unit : '');
+      tail = 'usage unknown · limit ' + fmtUnit(w.limit, w.unit, w.name) + unitTail;
     } else {
       tail = 'no reading';
     }
@@ -966,6 +1070,7 @@
   }
 
   const acctReporting = (r) => r.windows.length > 0 || r.balance != null
+    || r.sharedBalance != null
     || r.manualBalance != null || r.overrideBalance != null;
 
   function acctRowHtml(r) {
@@ -982,12 +1087,18 @@
       r.enabled === false ? 'disabled' : null,
       r.note || null].filter(Boolean).join(' · ');
     const lines = r.windows.map(acctLine);
-    if (r.balance != null && Number.isFinite(Number(r.balance))) {
-      lines.push({ label: 'Balance', sub: 'reporting · no total',
-        left: fmtMoney(r.balance, r.currency), tail: 'left', pct: null, order: 35, bucket: '' });
+    const balShown = r.balance != null ? r.balance : r.sharedBalance;
+    if (balShown != null && Number.isFinite(Number(balShown))
+        && !rowCapCovers(r, String(r.currency || 'USD').toUpperCase())) {
+      lines.push({ label: 'Balance',
+        sub: r.balance != null ? 'reporting · no total' : 'shared credential · no total',
+        left: fmtMoney(balShown, r.currency), tail: 'left', pct: null, order: 35, bucket: '' });
     }
     const manualVal = r.manualBalance != null ? r.manualBalance : r.overrideBalance;
-    if (manualVal != null && manualVal !== r.balance) {
+    const capRem = r.windows.find((w) => isMoneyUnit(w.unit, w.name)
+      && w.remaining != null);
+    if (manualVal != null && manualVal !== balShown
+        && (!capRem || Number(manualVal) !== capRem.remaining)) {
       lines.push({ label: 'Manual balance', sub: 'set by you',
         left: fmtMoney(manualVal, r.currency), tail: 'left', pct: null, order: 36, bucket: '' });
     }

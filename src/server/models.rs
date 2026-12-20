@@ -912,6 +912,84 @@ pub async fn account_quotas(State(state): State<Arc<AppState>>, headers: HeaderM
         .into_response()
 }
 
+/// Next 00:00 UTC strictly after `now_ms` — when OpenRouter's
+/// account-scoped free-model daily counter resets.
+fn next_utc_midnight_ms(now_ms: u128) -> u128 {
+    const DAY_MS: u128 = 86_400_000;
+    (now_ms / DAY_MS + 1) * DAY_MS
+}
+
+/// The `windows[]` for one credential row.
+///
+/// Windowed subscriptions report their rolling/weekly/monthly windows
+/// as-is. A cap/counter reading (OpenRouter `/key`) has no such windows,
+/// so they are synthesized from what it does report, in the same shape
+/// plus `unit`/`name`/`used`/`limit`/`remaining`:
+///
+///  * the free-model daily request counter, resetting at 00:00 UTC;
+///  * the per-key USD cap, when one is set, under its reset cadence
+///    (`daily`/`weekly`/`monthly`, or `total` when it never resets).
+///    Its reset instant is not reported upstream, so `resetsAtMs` is
+///    null rather than invented.
+fn account_quota_windows(reading: Option<&crate::opencode_quota::Usage>, now_ms: u128) -> Vec<Value> {
+    let Some(u) = reading else {
+        return Vec::new();
+    };
+    let mut windows: Vec<Value> =
+        [("rolling", u.rolling.as_ref()), ("weekly", u.weekly.as_ref()), ("monthly", u.monthly.as_ref())]
+            .into_iter()
+            .filter_map(|(kind, w)| {
+                let w = w?;
+                Some(json!({
+                    "kind": kind,
+                    "status": w.status,
+                    "usedPercent": w.used_percent,
+                    "remainingPercent": w.remaining_percent(),
+                    "resetsAtMs": w.resets_at_ms,
+                }))
+            })
+            .collect();
+    if let Some(free) = u.free_requests {
+        let remaining_percent = if free.limit > 0 {
+            (free.remaining as f64 / free.limit as f64 * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        windows.push(json!({
+            "kind": "daily",
+            "unit": "requests",
+            "name": "free models",
+            "status": if free.remaining == 0 { "rate-limited" } else { "ok" },
+            "used": free.used,
+            "limit": free.limit,
+            "remaining": free.remaining,
+            "usedPercent": (100.0 - remaining_percent).clamp(0.0, 100.0),
+            "remainingPercent": remaining_percent,
+            "resetsAtMs": next_utc_midnight_ms(now_ms),
+        }));
+    }
+    if let (Some(limit), Some(remaining)) = (u.limit, u.limit_remaining) {
+        let remaining_percent = if limit > 0.0 {
+            (remaining / limit * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        windows.push(json!({
+            "kind": u.limit_reset.as_deref().unwrap_or("total"),
+            "unit": "usd",
+            "name": "key limit",
+            "status": if remaining <= 0.0 { "rate-limited" } else { "ok" },
+            "used": (limit - remaining).max(0.0),
+            "limit": limit,
+            "remaining": remaining,
+            "usedPercent": (100.0 - remaining_percent).clamp(0.0, 100.0),
+            "remainingPercent": remaining_percent,
+            "resetsAtMs": Value::Null,
+        }));
+    }
+    windows
+}
+
 /// Build the grouped view shared by both endpoints.
 fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
     let readings = crate::opencode_quota::snapshot_all();
@@ -950,22 +1028,7 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
     let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
     for (credential, probe_id, accounts) in by_credential {
         let reading = readings.get(&credential);
-        let windows: Vec<Value> = match reading {
-            Some(u) => [("rolling", u.rolling.as_ref()), ("weekly", u.weekly.as_ref()), ("monthly", u.monthly.as_ref())]
-                .into_iter()
-                .filter_map(|(kind, w)| {
-                    let w = w?;
-                    Some(json!({
-                        "kind": kind,
-                        "status": w.status,
-                        "usedPercent": w.used_percent,
-                        "remainingPercent": w.remaining_percent(),
-                        "resetsAtMs": w.resets_at_ms,
-                    }))
-                })
-                .collect(),
-            None => Vec::new(),
-        };
+        let windows = account_quota_windows(reading.map(|u| u.as_ref()), now_ms());
         let error = reading.as_ref().map(|u| u.error.clone()).unwrap_or_default();
         let probe_shape = accounts
             .iter()
@@ -1000,6 +1063,22 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
             "shape": probe_shape,
             "balance": reading.as_ref().and_then(|u| u.balance),
             "currency": reading.as_ref().and_then(|u| u.currency.clone()),
+            // Per-key cap + free-tier counter (OpenRouter /key): nulls
+            // when the provider does not report them, and `balance`
+            // stays null for a capless/free key rather than a fake $0.
+            "limit": reading.as_ref().and_then(|u| u.limit),
+            "limitRemaining": reading.as_ref().and_then(|u| u.limit_remaining),
+            "limitReset": reading.as_ref().and_then(|u| u.limit_reset.clone()),
+            "isFreeTier": reading.as_ref().and_then(|u| u.is_free_tier),
+            "freeRequests": reading.as_ref().and_then(|u| u.free_requests).map(|f| json!({
+                "used": f.used,
+                "limit": f.limit,
+                "remaining": f.remaining,
+            })),
+            "usage": reading.as_ref().and_then(|u| u.usage_amount),
+            "usageDaily": reading.as_ref().and_then(|u| u.usage_daily),
+            "usageWeekly": reading.as_ref().and_then(|u| u.usage_weekly),
+            "usageMonthly": reading.as_ref().and_then(|u| u.usage_monthly),
             "fetchedAtMs": reading.as_ref().map(|u| u.fetched_at_ms).unwrap_or(0),
             // Manual overrides belong to the provider, not the credential; expose
             // them so a provider without a usage endpoint still shows something.
@@ -1673,7 +1752,10 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 
 #[cfg(test)]
 mod tests {
-    use super::{budget_credential_label, context_length_for, CompressionUpdate};
+    use super::{
+        account_quota_windows, budget_credential_label, context_length_for,
+        next_utc_midnight_ms, CompressionUpdate,
+    };
 
     #[test]
     fn lrc_overrides_distinguish_absent_null_and_value() {
@@ -1771,6 +1853,115 @@ mod tests {
             ),
             ("env/config credential".to_string(), false)
         );
+    }
+
+    /// A free OpenRouter key synthesizes exactly the daily free-model
+    /// request window, resetting at the next 00:00 UTC — no USD window,
+    /// because there is no cap to draw one from.
+    #[test]
+    fn free_key_windows_are_the_daily_free_request_counter() {
+        // 2026-12-20T12:00:00Z
+        let now = 1_797_768_000_000u128;
+        assert_eq!(next_utc_midnight_ms(now), now + 12 * 3_600_000);
+        assert_eq!(
+            next_utc_midnight_ms(now + 12 * 3_600_000),
+            now + 36 * 3_600_000,
+            "exactly midnight means the new day just started"
+        );
+        let usage = crate::opencode_quota::Usage {
+            provider: "openrouter".into(),
+            is_free_tier: Some(true),
+            free_requests: Some(crate::opencode_quota::FreeRequests {
+                used: 12,
+                limit: 50,
+                remaining: 38,
+            }),
+            ..Default::default()
+        };
+        let windows = account_quota_windows(Some(&usage), now);
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        let w = &windows[0];
+        assert_eq!(w["kind"], "daily");
+        assert_eq!(w["unit"], "requests");
+        assert_eq!(w["name"], "free models");
+        assert_eq!(w["used"], 12);
+        assert_eq!(w["limit"], 50);
+        assert_eq!(w["remaining"], 38);
+        assert_eq!(w["remainingPercent"], 76.0);
+        assert_eq!(w["resetsAtMs"].as_u64(), Some((now + 12 * 3_600_000) as u64));
+        assert_eq!(w["status"], "ok");
+    }
+
+    /// A capped key synthesizes the USD cap window under its reset
+    /// cadence (or `total` when it never resets), alongside the free
+    /// counter when both are reported. A capless key gets no USD window.
+    #[test]
+    fn capped_key_windows_include_the_usd_key_limit() {
+        let now = 1_797_768_000_000u128;
+        let usage = crate::opencode_quota::Usage {
+            provider: "openrouter".into(),
+            balance: Some(7.5),
+            currency: Some("USD".into()),
+            limit: Some(10.0),
+            limit_remaining: Some(7.5),
+            limit_reset: Some("monthly".into()),
+            free_requests: Some(crate::opencode_quota::FreeRequests {
+                used: 1000,
+                limit: 1000,
+                remaining: 0,
+            }),
+            ..Default::default()
+        };
+        let windows = account_quota_windows(Some(&usage), now);
+        assert_eq!(windows.len(), 2, "{windows:?}");
+        assert_eq!(windows[0]["status"], "rate-limited", "spent free counter");
+        let cap = &windows[1];
+        assert_eq!(cap["kind"], "monthly");
+        assert_eq!(cap["unit"], "usd");
+        assert_eq!(cap["name"], "key limit");
+        assert_eq!(cap["used"], 2.5);
+        assert_eq!(cap["limit"], 10.0);
+        assert_eq!(cap["remaining"], 7.5);
+        assert_eq!(cap["remainingPercent"], 75.0);
+        assert!(cap["resetsAtMs"].is_null(), "reset instant is not reported upstream");
+
+        let never_resets = crate::opencode_quota::Usage {
+            limit: Some(10.0),
+            limit_remaining: Some(10.0),
+            ..Default::default()
+        };
+        let windows = account_quota_windows(Some(&never_resets), now);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["kind"], "total");
+
+        // No cap, no counter, no reading: no invented windows.
+        let capless = crate::opencode_quota::Usage {
+            usage_amount: Some(41.25),
+            ..Default::default()
+        };
+        assert!(account_quota_windows(Some(&capless), now).is_empty());
+        assert!(account_quota_windows(None, now).is_empty());
+    }
+
+    /// Windowed subscriptions keep their exact existing window shape.
+    #[test]
+    fn windowed_readings_keep_their_existing_windows() {
+        let usage = crate::opencode_quota::Usage {
+            provider: "opencode-go".into(),
+            rolling: Some(crate::opencode_quota::Window {
+                status: "ok".into(),
+                used_percent: 12.5,
+                resets_at_ms: Some(1_797_724_800_000),
+            }),
+            ..Default::default()
+        };
+        let windows = account_quota_windows(Some(&usage), 1_797_768_000_000);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(windows[0]["kind"], "rolling");
+        assert_eq!(windows[0]["usedPercent"], 12.5);
+        assert_eq!(windows[0]["remainingPercent"], 87.5);
+        assert_eq!(windows[0]["resetsAtMs"].as_u64(), Some(1_797_724_800_000));
+        assert!(windows[0].get("unit").is_none(), "existing shape unchanged");
     }
 
     #[test]

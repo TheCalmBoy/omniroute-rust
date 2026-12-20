@@ -1661,13 +1661,40 @@
           const byKey = new Map();
           const add = (raw, source) => { if (!raw || typeof raw !== 'object') return;
             const w = qNorm(raw, source);
-            if (w.limit == null && w.pct == null) return;
+            // An explicit remaining (zero included) is a reading even
+            // with no limit/percent — dropping it showed an exhausted
+            // allowance as missing instead of 0.
+            if (w.limit == null && w.pct == null && w.remaining == null) return;
             const key = [source, w.name, w.kind, w.unit].join('\u0000');
             const score = (w.limit != null ? 2 : 0);
             const old = byKey.get(key);
             if (!old || score > old.score) byKey.set(key, { ...w, score }); };
           arr(d.usage[c.id] && d.usage[c.id].windows).forEach((w) => add(w, 'local'));
-          arr(d.acct[c.id] && d.acct[c.id].windows).forEach((w) => add(w, 'upstream'));
+          const acctRow = d.acct[c.id] || {};
+          arr(acctRow.windows).forEach((w) => add(w, 'upstream'));
+          // Key-info style rows also carry the same readings as flat
+          // fields (freeRequests, limit/limitRemaining). Synthesize the
+          // window only when windows[] did not already report that
+          // budget, so a row with flat fields alone still shows its
+          // free allowance / USD cap instead of no quota at all.
+          const hasWin = (pred) => [...byKey.values()]
+            .some((w) => w.source === 'upstream' && pred(w));
+          const fr = acctRow.freeRequests;
+          if (fr && typeof fr === 'object'
+              && !hasWin((w) => w.unit === 'requests'
+                && (w.kind === 'daily' || /free/.test(w.name)))) {
+            add({ kind:'daily', unit:'requests', name:'free models',
+              used:fr.used, limit:fr.limit, remaining:fr.remaining }, 'upstream'); }
+          if ((acctRow.limit != null || acctRow.limitRemaining != null)
+              && !hasWin((w) => ['usd', 'credits', 'credit']
+                .includes(String(w.unit).toLowerCase()))) {
+            const capLim = qFinite(acctRow.limit);
+            const capRem = qFinite(acctRow.limitRemaining);
+            add({ kind:String(acctRow.limitReset || 'cap'),
+              unit:String(acctRow.currency || 'usd').toLowerCase(),
+              name:'key limit', limit:capLim, remaining:capRem,
+              used:capLim != null && capRem != null
+                ? Math.max(0, capLim - capRem) : null }, 'upstream'); }
           // Upstream readings (e.g. Cloudflare neurons) live in neither
           // account-quotas nor local usage — without this the compact
           // per-account quota and the summed header stay empty for
@@ -1705,7 +1732,11 @@
           return qTrim(n, a % 1 ? 1 : 0); };
         const qMoney = (v, cur) => { const n = Number(v) || 0;
           const amt = Math.abs(n).toFixed(2);
-          return (n < 0 ? '-' : '') + (!cur || cur === 'USD' ? '$' + amt : cur + ' ' + amt); };
+          const c = String(cur || '').toUpperCase();
+          return (n < 0 ? '-' : '') + (!c || c === 'USD' ? '$' + amt : c + ' ' + amt); };
+        const qIsMoney = (w) => ['usd', 'credits', 'credit']
+          .includes(String(w.unit || '').toLowerCase())
+          || /^[a-z]{3}$/i.test(String(w.unit || '')) && w.name === 'key limit';
         const qUnitLabel = (u) => ({ requests:'Requests', tokens:'Tokens', neurons:'Neurons',
           images:'Images', searches:'Searches', credits:'Credits', usd:'USD',
           concurrent:'Concurrent', units:'Units' }[String(u || '').toLowerCase()]
@@ -1713,8 +1744,8 @@
         const qIsPace = (w) => ['per second', 'per minute', 'second', 'minute'].includes(w.kind)
           || ['rps', 'tps', 'rpm', 'tpm', 'concurrent'].includes(w.name)
           || w.unit === 'concurrent';
-        const qIsPaid = (w) => !!w.balance || ['usd', 'credits', 'credit'].includes(String(w.unit).toLowerCase())
-          || /paid|credit|balance/.test(String(w.name).toLowerCase());
+        const qIsPaid = (w) => !!w.balance || qIsMoney(w)
+          || /paid|credit|balance|key limit/.test(String(w.name).toLowerCase());
         const qBaseLabel = (w) => { if (w.balance) return 'Paid credits';
           const name = String(w.name || '').toLowerCase(), unit = qUnitLabel(w.unit);
           const tok = w.unit === 'neurons' ? 'Neurons' : w.unit === 'usd' ? 'USD' : 'Tok';
@@ -1745,9 +1776,18 @@
         const qSchema = (() => { const byKey = new Map();
           g.conns.forEach((c) => { quotaWindows(c).forEach((w) => {
               const key = qKey(w);
-              if (!byKey.has(key)) byKey.set(key, { ...w, key }); });
-            const a = d.acct[c.id];
-            if (a && a.balance != null) { const cur = a.currency || 'USD';
+              if (!byKey.has(key)) byKey.set(key, { ...w, key }); }); });
+          // A money cap window and the balance beside it are the same
+          // money (balance = cap remaining): one slot, not two. The
+          // balance slot only exists when no same-currency cap window
+          // covers it (balance-only providers keep theirs).
+          const capSlot = [...byKey.values()].find((s) => s.source === 'upstream'
+            && qIsMoney(s));
+          g.conns.forEach((c) => { const a = d.acct[c.id];
+            if (a && a.balance != null) { const cur = String(a.currency || 'USD').toUpperCase();
+              if (capSlot && (String(capSlot.unit).toUpperCase() === cur
+                || (['CREDITS', 'CREDIT'].includes(String(capSlot.unit).toUpperCase())
+                  && cur === 'USD'))) return;
               const key = 'balance\u0000' + cur;
               if (!byKey.has(key)) byKey.set(key, { key, kind:'balance', name:'balance',
                 unit:cur, currency:cur, source:'upstream', balance:true }); } });
@@ -1771,8 +1811,10 @@
           allow.sort((a, b2) => (a.paid - b2.paid) || a.label.localeCompare(b2.label));
           const allowKeys = new Set(allow.map((s) => s.key));
           slots.forEach((s) => { s.strip = s.pace ? 'pace' : allowKeys.has(s.key) ? 'allow' : 'long'; });
-          allow.forEach((s) => { if (!s.paid && p.freeTier && s.kind === 'daily'
-              && s.unit === 'requests') s.label = 'Free requests today'; });
+          allow.forEach((s) => { if (!s.paid && s.kind === 'daily'
+              && s.unit === 'requests'
+              && (p.freeTier || /free/.test(String(s.name).toLowerCase())))
+              s.label = 'Free requests today'; });
           const kindRank = (w) => ({ daily:0, weekly:1, monthly:2, rolling:3, 'per hour':4 }[w.kind] ?? 5);
           const long = slots.filter((s) => s.strip === 'long')
             .sort((a, b2) => qUnitRank(a) - qUnitRank(b2) || kindRank(a) - kindRank(b2)
@@ -1783,14 +1825,29 @@
             : w.name === 'rps' ? 5 : w.name === 'tps' ? 6 : 7;
           const pace = slots.filter((s) => s.strip === 'pace')
             .sort((a, b2) => paceRank(a) - paceRank(b2) || a.label.localeCompare(b2.label));
-          return { slots, allow, long, pace, total:slots.length }; })();
+          return { slots, allow, long, pace, total:slots.length,
+            capKey:capSlot ? capSlot.key : null,
+            capUnit:capSlot ? String(capSlot.unit).toUpperCase() : null }; })();
         const qValues = (c) => { const map = new Map();
           quotaWindows(c).forEach((w) => map.set(qKey(w), w));
           const a = d.acct[c.id];
-          if (a && a.balance != null) { const cur = a.currency || 'USD';
-            map.set('balance\u0000' + cur, { kind:'balance', name:'balance', unit:cur,
+          if (a && a.balance != null) { const cur = String(a.currency || 'USD').toUpperCase();
+            const balVal = { kind:'balance', name:'balance', unit:cur,
               currency:cur, source:'upstream', balance:true, used:null, limit:null,
-              remaining:Number(a.balance) || 0, pct:null, estimated:false, resetsAtMs:null }); }
+              remaining:qFinite(a.balance) ?? 0, pct:null, estimated:false, resetsAtMs:null };
+            const capMatches = qSchema.capKey && (qSchema.capUnit === cur
+              || (['CREDITS', 'CREDIT'].includes(qSchema.capUnit) && cur === 'USD'));
+            if (capMatches && map.has(qSchema.capKey)) {
+              // Cap window already present: balance is its remaining,
+              // already shown — adding it again would double the money.
+            } else if (capMatches) {
+              // Balance-only account under a capped provider: its money
+              // lands in the cap slot (no limit), never a second slot.
+              map.set(qSchema.capKey, { ...balVal, balance:false,
+                unit:qSchema.capUnit.toLowerCase() });
+            } else {
+              map.set('balance\u0000' + cur, balVal); }
+          }
           return map; };
         const qEvidence = (c, vals) => { const a = d.acct[c.id];
           const uq = uqReadings.find((r) => r.connectionId === c.id
@@ -1816,11 +1873,14 @@
         const qTrack = (v) => v.pct == null ? null : html`<span class="track" aria-hidden="true">
           <span class=${'fill' + (qTone(v.pct) ? ' ' + qTone(v.pct) : '') + (v.estimated ? ' est' : '')}
             style=${'width:' + Math.max(0, Math.min(100, v.pct)) + '%'}></span></span>`;
+        const qNum = (v, n) => n == null ? '—'
+          : qIsMoney(v) ? qMoney(n, v.currency || v.unit) : qFmt(n, v.unit);
         const qValue = (v) => v.balance ? qMoney(v.remaining, v.currency) + ' credits left'
-          : v.limit != null ? qFmt(v.remaining, v.unit) + ' / ' + qFmt(v.limit, v.unit)
-              + (v.unit ? ' ' + v.unit : '') + ' left'
+          : v.limit != null ? qNum(v, v.remaining) + ' / ' + qNum(v, v.limit)
+              + (qIsMoney(v) ? '' : v.unit ? ' ' + v.unit : '') + ' left'
               + (v.pct != null ? ' · ' + Math.round(v.pct) + '%' : '')
-          : v.pct != null ? Math.round(v.pct) + '% left' : qFmt(v.remaining, v.unit) + ' left';
+          : v.pct != null && v.remaining == null ? Math.round(v.pct) + '% left'
+          : qNum(v, v.remaining) + (qIsMoney(v) ? '' : v.unit ? ' ' + v.unit : '') + ' left';
         const qTitle = (slot, st) => slot.label + ' · ' + (st.kind === 'value'
             ? qValue(st.v) + (st.v.estimated ? ' · estimated' : '')
               + ' · ' + (slot.source === 'local' ? 'local cap' : 'upstream')
@@ -1837,10 +1897,10 @@
           </div>`;
           const v = st.v;
           const big = v.balance ? qMoney(v.remaining, v.currency)
-            : v.limit != null ? qFmt(v.remaining, v.unit)
-            : v.pct != null ? Math.round(v.pct) + '%' : qFmt(v.remaining, v.unit);
+            : v.remaining != null ? qNum(v, v.remaining)
+            : v.pct != null ? Math.round(v.pct) + '%' : '—';
           const small = (v.balance ? 'credits left'
-            : v.limit != null ? '/ ' + qFmt(v.limit, v.unit) + ' left'
+            : v.limit != null ? '/ ' + qNum(v, v.limit) + ' left'
                 + (v.pct != null ? ' · ' + Math.round(v.pct) + '%' : '')
             : 'left') + (v.estimated ? ' · est.' : '');
           return html`<div class="pv2-qslot" key=${slot.key} title=${qTitle(slot, st)}>
@@ -1855,8 +1915,8 @@
           </div>`;
           const v = st.v;
           const main = slot.strip === 'pace' && v.pct != null ? Math.round(v.pct) + '%'
-            : v.limit != null ? qFmt(v.remaining, v.unit)
-            : v.pct != null ? Math.round(v.pct) + '%' : qFmt(v.remaining, v.unit);
+            : v.remaining != null ? qNum(v, v.remaining)
+            : v.pct != null ? Math.round(v.pct) + '%' : '—';
           const pctSmall = slot.strip !== 'pace' && v.limit != null && v.pct != null
             ? ' ' + Math.round(v.pct) + '%' : '';
           return html`<div class="pv2-qcell" key=${slot.key} title=${qTitle(slot, st)}>
@@ -1945,44 +2005,57 @@
           const failed = uqReadings.filter((r) => !uqTrusted(r));
           if (!qSchema.total && !uqReadings.length && !uqFetcher) return null;
           const sums = new Map(qSchema.slots.map((s) => [s.key,
-            { slot:s, rem:0, lim:0, numeric:0, pcts:[], reporting:0, unknown:0, na:0, est:false }]));
-          const seenCred = new Set(); let reportingAccounts = 0, paused = 0;
+            { slot:s, rem:0, lim:0, numeric:0, noLim:0, unknownNum:0, pcts:[],
+              reporting:0, unknown:0, na:0, est:false }]));
+          const seenCred = new Set(); const seenRows = new Set();
+          let reportingAccounts = 0, paused = 0;
           g.conns.filter((c) => c.enabled).forEach((c) => { const vals = qValues(c);
             const ev = qEvidence(c, vals);
             if (vals.size) reportingAccounts++;
             if (qSchema.pace.some((s) => { const v = vals.get(s.key);
               return v && v.pct != null && v.pct <= 0; })) paused++;
             const cred = (ev.a && ev.a.credential) || (ev.uq && ev.uq.credential);
-            const dupCred = cred && seenCred.has(cred);
+            // Same credential twice is one quota — by credential id,
+            // or by the shared account-quotas row itself when several
+            // connections map to it and no id was reported.
+            const dupCred = (cred && seenCred.has(cred))
+              || (ev.a && seenRows.has(ev.a));
             if (cred) seenCred.add(cred);
+            if (ev.a) seenRows.add(ev.a);
             qSchema.slots.forEach((slot) => { const t = sums.get(slot.key);
               const st = qState(slot, vals, ev);
               if (st.kind === 'value') { if (dupCred && slot.source !== 'local') return;
                 t.reporting++; const v = st.v;
                 if (v.estimated) t.est = true;
                 if (slot.balance) { t.numeric++; t.rem += v.remaining || 0; }
-                else if (v.limit != null) { t.numeric++; t.rem += v.remaining || 0; t.lim += v.limit; }
+                else if (v.remaining != null) { t.numeric++; t.rem += v.remaining;
+                  if (v.limit != null) t.lim += v.limit; else t.noLim++; }
+                else if (v.limit != null) t.unknownNum++;
                 else if (v.pct != null) t.pcts.push(v.pct); }
               else if (st.kind === 'unknown') t.unknown++;
               else t.na++; }); });
           const resetMs = trusted.map((r) => num(r.resetsAtMs)).filter(Boolean)
             .sort((a, b2) => a - b2)[0];
           const sumCell = (slot) => { const t = sums.get(slot.key);
-            const pct = t.lim ? t.rem / t.lim * 100
-              : t.pcts.length ? t.pcts.reduce((x, y) => x + y, 0) / t.pcts.length : null;
+            const pct = t.lim && !t.noLim ? t.rem / t.lim * 100
+              : t.pcts.length && !t.numeric
+                ? t.pcts.reduce((x, y) => x + y, 0) / t.pcts.length : null;
             const big = !t.reporting ? '—'
               : slot.balance ? qMoney(t.rem, slot.currency)
-              : t.numeric ? qFmt(t.rem, slot.unit)
+              : t.numeric ? qNum(slot, t.rem)
               : pct != null ? Math.round(pct) + '%' : '—';
             const small = !t.reporting ? 'unknown'
               : slot.balance ? 'credits left'
-              : t.numeric && t.lim ? '/ ' + qFmt(t.lim, slot.unit) + ' left'
+              : t.numeric && t.lim && !t.noLim ? '/ ' + qNum(slot, t.lim) + ' left'
                   + (pct != null ? ' · ' + Math.round(pct) + '%' : '')
+              : t.numeric && t.lim ? 'left · capped total ' + qNum(slot, t.lim)
               : t.numeric ? 'left'
-              : 'left avg';
+              : pct != null ? 'left avg' : 'unknown';
             const sub = (slot.balance
                 ? t.reporting + ' paid account' + (t.reporting === 1 ? '' : 's')
                 : t.reporting + ' reporting')
+              + (t.noLim && t.lim ? ' · ' + t.noLim + ' uncapped' : '')
+              + (t.unknownNum ? ' · ' + t.unknownNum + ' usage unknown' : '')
               + (t.unknown ? ' · ' + t.unknown + ' unknown' : '')
               + (t.est ? ' · est.' : '');
             return html`<div class="pv2-sumcell" key=${slot.key}

@@ -53,6 +53,17 @@ impl Window {
     }
 }
 
+/// Account-scoped free-model request counter (OpenRouter
+/// `free_model_daily_requests`): requests used today out of the daily
+/// allowance, resetting at 00:00 UTC. It belongs to the account, so keys
+/// on one account report the same counter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct FreeRequests {
+    pub used: u64,
+    pub limit: u64,
+    pub remaining: u64,
+}
+
 /// Last known usage, plus where it came from.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct Usage {
@@ -72,6 +83,36 @@ pub struct Usage {
     pub weekly: Option<Window>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monthly: Option<Window>,
+    /// Per-key spending cap in USD (OpenRouter `limit`); `None` = no cap
+    /// set on the key, which is not the same as a cap of zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<f64>,
+    /// USD left under [`Self::limit`] in the current reset window
+    /// (OpenRouter `limit_remaining`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_remaining: Option<f64>,
+    /// How often the cap resets: `daily`, `weekly` or `monthly`
+    /// (OpenRouter `limit_reset`); `None` = the cap never resets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_reset: Option<String>,
+    /// Whether the account is on the provider's free tier
+    /// (OpenRouter `is_free_tier`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_free_tier: Option<bool>,
+    /// Free-model daily request counter, when the provider reports one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_requests: Option<FreeRequests>,
+    /// USD spent by this key, all time (OpenRouter `usage`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_amount: Option<f64>,
+    /// USD spent by this key today / this week / this month
+    /// (OpenRouter `usage_daily` / `usage_weekly` / `usage_monthly`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_daily: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_weekly: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage_monthly: Option<f64>,
 }
 
 impl Usage {
@@ -235,12 +276,26 @@ pub fn parse_usage(provider: &str, url: &str, body: &Value) -> Option<Usage> {
         url: url.to_string(),
         fetched_at_ms: now_ms(),
         error: String::new(),
-        balance: None,
-        currency: None,
         rolling,
         weekly,
         monthly,
+        ..Default::default()
     })
+}
+
+/// A JSON number, or a numeric string (vendors send both).
+fn json_num(value: Option<&Value>) -> Option<f64> {
+    match value? {
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        Value::String(text) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
+/// A non-negative request count, as a number or numeric string.
+fn json_count(value: Option<&Value>) -> Option<u64> {
+    let n = json_num(value)?;
+    (n >= 0.0).then_some(n as u64)
 }
 
 /// Parse a balance-style payload into a [`Usage`].
@@ -248,38 +303,35 @@ pub fn parse_usage(provider: &str, url: &str, body: &Value) -> Option<Usage> {
 /// Vendors disagree on both the shape and the field names, so this accepts the
 /// documented spellings rather than one exact path:
 ///
-///  * OpenRouter `{"data":{"total_credits":10,"total_usage":9.57}}` → difference
 ///  * DeepSeek  `{"balance_infos":[{"total_balance":"12.34","currency":"CNY"}]}`
 ///  * Moonshot  `{"data":{"available_balance":12.34}}`
 ///  * SiliconFlow `{"data":{"balance":"12.34"}}`
+///  * grant minus spend `{"data":{"total_credits":10,"total_usage":9.57}}`
+///
+/// OpenRouter does not use this parser: its `/key` payload is a per-key cap
+/// plus a free-request counter, not an account balance (see
+/// [`parse_openrouter_key`]).
 ///
 /// A payload that yields no number returns `None`, so an unexpected vendor page
 /// (an HTML error, a schema change) surfaces as "not fetched" instead of `0`.
 pub fn parse_balance(provider: &str, url: &str, body: &Value) -> Option<Usage> {
-    let num = |v: Option<&Value>| -> Option<f64> {
-        match v? {
-            Value::Number(n) => n.as_f64(),
-            Value::String(s) => s.trim().parse::<f64>().ok(),
-            _ => None,
-        }
-    };
     let data = body.get("data").unwrap_or(body);
 
     // Money left: try explicit balances first.
-    let direct = num(data.get("balance"))
-        .or_else(|| num(data.get("available_balance")))
-        .or_else(|| num(data.get("total_balance")))
-        .or_else(|| num(body.get("balance")))
+    let direct = json_num(data.get("balance"))
+        .or_else(|| json_num(data.get("available_balance")))
+        .or_else(|| json_num(data.get("total_balance")))
+        .or_else(|| json_num(body.get("balance")))
         .or_else(|| {
             // DeepSeek keeps balances in an array of currency entries.
             body.get("balance_infos")
                 .and_then(|b| b.as_array())
-                .and_then(|a| a.iter().find_map(|e| num(e.get("total_balance"))))
+                .and_then(|a| a.iter().find_map(|e| json_num(e.get("total_balance"))))
         });
 
-    // Grant minus spend (OpenRouter).
-    let granted = num(data.get("total_credits"));
-    let spent = num(data.get("total_usage"));
+    // Grant minus spend.
+    let granted = json_num(data.get("total_credits"));
+    let spent = json_num(data.get("total_usage"));
     let from_grant = match (granted, spent) {
         (Some(g), Some(s)) => Some(g - s),
         _ => None,
@@ -295,7 +347,7 @@ pub fn parse_balance(provider: &str, url: &str, body: &Value) -> Option<Usage> {
         .map(str::to_string)
         .or_else(|| data.get("currency").and_then(|c| c.as_str()).map(str::to_string))
         .or_else(|| {
-            // OpenRouter credits are USD by definition.
+            // Grant/spend credits are USD by definition.
             (granted.is_some() || spent.is_some()).then(|| "USD".to_string())
         });
 
@@ -306,36 +358,166 @@ pub fn parse_balance(provider: &str, url: &str, body: &Value) -> Option<Usage> {
         error: String::new(),
         balance: Some(balance),
         currency,
-        rolling: None,
-        weekly: None,
-        monthly: None,
+        ..Default::default()
     })
 }
 
-/// Fetch usage for an arbitrary probe target (windowed or balance).
+/// Parse OpenRouter's `GET /api/v1/key` payload (legacy alias `/auth/key`).
 ///
-/// The OpenCode path keeps its byte-identical request (the lane is
-/// fingerprint-sensitive); everything else goes through this generic form.
-pub async fn fetch_probe(
-    client: &reqwest::Client,
-    probe: &dyn crate::usage_probe::UsageProbe,
-    provider: &str,
-    base: &str,
-    key: &str,
-) -> Result<Usage, String> {
-    if !crate::config::is_usable_api_key(key) {
-        return Err("no credential for the usage endpoint".to_string());
+/// ```text
+/// {"data":{"limit":10.0,"limit_remaining":7.5,"limit_reset":"monthly",
+///          "usage":2.5,"usage_daily":0.1,"usage_weekly":1.0,
+///          "usage_monthly":2.5,"is_free_tier":false,
+///          "free_model_daily_requests":{"used":3,"limit":1000,"remaining":997}}}
+/// ```
+///
+/// `limit` is a per-key USD spending cap and is `null` when no cap is set —
+/// the common case, and always the case for free-tier keys. The old probe
+/// read `/api/v1/credits`, which regular keys cannot use (403) and which
+/// reports a free account as a misleading $0 balance. So `balance` here is
+/// `limit_remaining` **only when a cap exists**; a capless or free key has
+/// no balance to report, and its reading is the free-request counter
+/// (20 RPM; 50 free-model requests/day, 1000/day once the account has
+/// bought credits) plus the usage amounts. A payload carrying only the
+/// free counter is still a valid reading.
+pub fn parse_openrouter_key(provider: &str, url: &str, body: &Value) -> Option<Usage> {
+    let data = body.get("data").unwrap_or(body);
+    if !data.is_object() {
+        return None;
     }
-    let url = probe.usage_url(base);
-    let response = client
-        .get(&url)
-        .header("authorization", format!("Bearer {}", key.trim()))
+    let limit = json_num(data.get("limit"));
+    let limit_remaining = json_num(data.get("limit_remaining"));
+    let limit_reset = data
+        .get("limit_reset")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reset| matches!(*reset, "daily" | "weekly" | "monthly"))
+        .map(str::to_string);
+    let is_free_tier = data.get("is_free_tier").and_then(Value::as_bool);
+    let usage_amount = json_num(data.get("usage"));
+    let usage_daily = json_num(data.get("usage_daily"));
+    let usage_weekly = json_num(data.get("usage_weekly"));
+    let usage_monthly = json_num(data.get("usage_monthly"));
+
+    let free_requests = data.get("free_model_daily_requests").and_then(|counter| {
+        let used = json_count(counter.get("used"));
+        let limit = json_count(counter.get("limit"));
+        let remaining = json_count(counter.get("remaining"));
+        // Any two of the three determine the third; one alone would force
+        // inventing the others, so it does not count as a counter.
+        match (used, limit, remaining) {
+            (Some(used), Some(limit), Some(remaining)) => {
+                Some(FreeRequests { used, limit, remaining })
+            }
+            (Some(used), Some(limit), None) => Some(FreeRequests {
+                used,
+                limit,
+                remaining: limit.saturating_sub(used),
+            }),
+            (Some(used), None, Some(remaining)) => Some(FreeRequests {
+                used,
+                limit: used.saturating_add(remaining),
+                remaining,
+            }),
+            (None, Some(limit), Some(remaining)) => Some(FreeRequests {
+                used: limit.saturating_sub(remaining),
+                limit,
+                remaining,
+            }),
+            _ => None,
+        }
+    });
+
+    let has_money = limit.is_some()
+        || limit_remaining.is_some()
+        || usage_amount.is_some()
+        || usage_daily.is_some()
+        || usage_weekly.is_some()
+        || usage_monthly.is_some();
+    if !has_money && free_requests.is_none() && is_free_tier.is_none() {
+        return None;
+    }
+
+    Some(Usage {
+        provider: provider.to_string(),
+        url: url.to_string(),
+        fetched_at_ms: now_ms(),
+        error: String::new(),
+        // Money left under the cap, and only under a cap: with no cap
+        // there is no balance, and reporting $0 would read as exhausted.
+        balance: limit.and(limit_remaining),
+        currency: has_money.then(|| "USD".to_string()),
+        limit,
+        limit_remaining,
+        limit_reset,
+        is_free_tier,
+        free_requests,
+        usage_amount,
+        usage_daily,
+        usage_weekly,
+        usage_monthly,
+        ..Default::default()
+    })
+}
+
+/// One quota GET through the connection's egress, exactly as
+/// `upstream_quota::call` does it: `exit_for_egress` resolves the account
+/// pin / provider assignment / relay / pool, an unresolvable pin errors
+/// instead of dialing direct with the credential (fail-closed), and relay
+/// headers ride along. Only the transport exit changes — the request
+/// itself (authorization, accept, the caller's user-agent) is byte-for-byte
+/// what the direct dial sent, and egress headers may not replace those
+/// three, so the OpenCode lane's fingerprint survives a pinned exit.
+///
+/// `Err` is an egress/transport/read failure; an HTTP error status is
+/// returned as `(status, body)` so callers can try a fallback URL.
+async fn egress_get(
+    state: &crate::state::AppState,
+    target: &CredentialTarget,
+    url: &str,
+    user_agent: &str,
+) -> Result<(u16, String), String> {
+    let (exit, headers) = state
+        .exit_for_egress(
+            &target.provider,
+            &target.connection_id,
+            target.proxy_url.as_deref(),
+            url,
+            None,
+            Vec::new(),
+        )
+        .map_err(|e| format!("egress unavailable: {}", e.message))?;
+    let (client, final_url) = match exit {
+        crate::upstream::executor::Exit::Direct => (
+            reqwest::Client::builder()
+                .redirect(crate::upstream::executor::same_origin_redirect_policy())
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|e| format!("http client: {e}"))?,
+            url.to_string(),
+        ),
+        crate::upstream::executor::Exit::Pinned { client, url_override, .. } => {
+            (client, url_override.unwrap_or_else(|| url.to_string()))
+        }
+    };
+    let mut req = client
+        .get(&final_url)
+        .header("authorization", format!("Bearer {}", target.key.trim()))
         .header("accept", "application/json")
-        .header("user-agent", "omniroute-rust")
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
+        .header("user-agent", user_agent)
+        .timeout(std::time::Duration::from_secs(20));
+    for (name, value) in headers {
+        // Relay/custom egress headers ride along, but never over the
+        // lane's own authorization/accept/user-agent.
+        if ["authorization", "accept", "user-agent"]
+            .iter()
+            .any(|own| name.eq_ignore_ascii_case(own))
+        {
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    let response = req.send().await.map_err(|e| format!("request failed: {e}"))?;
     let status = response.status().as_u16();
     // Bounded read; a read error is reported, never an empty body.
     let text = if (200..300).contains(&status) {
@@ -353,21 +535,65 @@ pub async fn fetch_probe(
         .await
         .map_err(|e| format!("usage endpoint body read failed: {e}"))?
     };
-    if !(200..300).contains(&status) {
-        return Err(format!(
-            "usage endpoint returned HTTP {status}: {}",
-            text.chars().take(200).collect::<String>()
-        ));
+    Ok((status, text))
+}
+
+/// Fetch usage for an arbitrary probe target (windowed or balance).
+///
+/// The OpenCode lane does not come through here (it keeps its own request
+/// shape in [`fetch`]); everything else goes through this generic form,
+/// trying the probe's fallback URLs in order when the primary answers an
+/// HTTP error or an unparseable payload. An egress/transport failure does
+/// not fall back: the same exit would fail again, and a pinned credential
+/// must never be retried direct.
+pub async fn fetch_probe(
+    state: &crate::state::AppState,
+    target: &CredentialTarget,
+) -> Result<Usage, String> {
+    let probe = target
+        .probe
+        .ok_or_else(|| "no probe for the usage endpoint".to_string())?;
+    if !crate::config::is_usable_api_key(&target.key) {
+        return Err("no credential for the usage endpoint".to_string());
     }
-    let body: Value = serde_json::from_str(&text).map_err(|e| format!("invalid JSON: {e}"))?;
-    match probe.shape() {
-        crate::usage_probe::UsageShape::Windowed => {
-            parse_usage(provider, &url, &body).ok_or_else(|| "usage payload carried no window".to_string())
+    let mut last_error = String::new();
+    for url in probe.usage_urls(&target.base) {
+        let (status, text) = egress_get(state, target, &url, "omniroute-rust").await?;
+        if !(200..300).contains(&status) {
+            last_error = format!(
+                "usage endpoint returned HTTP {status}: {}",
+                text.chars().take(200).collect::<String>()
+            );
+            continue;
         }
-        crate::usage_probe::UsageShape::Balance => {
-            parse_balance(provider, &url, &body).ok_or_else(|| "payload carried no balance".to_string())
+        let body: Value = match serde_json::from_str(&text) {
+            Ok(body) => body,
+            Err(error) => {
+                last_error = format!("invalid JSON: {error}");
+                continue;
+            }
+        };
+        let parsed = match probe.shape() {
+            crate::usage_probe::UsageShape::Windowed => parse_usage(&target.provider, &url, &body),
+            crate::usage_probe::UsageShape::Balance => {
+                probe.parse_balance(&target.provider, &url, &body)
+            }
+        };
+        match parsed {
+            Some(usage) => return Ok(usage),
+            None => {
+                last_error = match probe.shape() {
+                    crate::usage_probe::UsageShape::Windowed => {
+                        "usage payload carried no window".to_string()
+                    }
+                    crate::usage_probe::UsageShape::Balance => {
+                        "payload carried no balance".to_string()
+                    }
+                };
+            }
         }
     }
+    Err(last_error)
 }
 
 /// Minimal RFC 3339 → epoch ms (the upstream always sends `...Z`).
@@ -398,69 +624,38 @@ pub fn parse_iso_ms(value: &str) -> Option<u128> {
     Some((seconds.max(0) as u128) * 1000)
 }
 
-/// GET the usage endpoint with a bearer key.
-pub async fn fetch(client: &reqwest::Client, provider: &str, base: &str, key: &str) -> Result<Usage, String> {
-    if !crate::config::is_usable_api_key(key) {
+/// GET the OpenCode usage endpoint with a bearer key.
+///
+/// The request shape is unchanged (the lane is fingerprint-sensitive:
+/// same headers, same user-agent); only the transport exit now follows
+/// the connection's egress pin like every other quota fetch.
+pub async fn fetch(state: &crate::state::AppState, target: &CredentialTarget) -> Result<Usage, String> {
+    if !crate::config::is_usable_api_key(&target.key) {
         return Err("no credential for the usage endpoint".to_string());
     }
-    let url = usage_url(base);
-    let response = client
-        .get(&url)
-        .header("authorization", format!("Bearer {}", key.trim()))
-        .header("accept", "application/json")
-        .header("user-agent", "opencode/latest/2.0.29/cli")
-        .timeout(std::time::Duration::from_secs(20))
-        .send()
-        .await
-        .map_err(|e| format!("request failed: {e}"))?;
-    let status = response.status().as_u16();
-    // Bounded read; a read error is reported, never an empty body.
-    let text = if (200..300).contains(&status) {
-        crate::upstream::executor::read_response_text_capped(
-            response,
-            crate::upstream::executor::MAX_CONTROL_BODY_BYTES,
-        )
-        .await
-        .map_err(|e| format!("usage endpoint body read failed: {e}"))?
-    } else {
-        crate::upstream::executor::read_response_error_text(
-            response,
-            crate::upstream::executor::MAX_ERROR_BODY_BYTES,
-        )
-        .await
-        .map_err(|e| format!("usage endpoint body read failed: {e}"))?
-    };
+    let url = usage_url(&target.base);
+    let (status, text) = egress_get(state, target, &url, "opencode/latest/2.0.29/cli").await?;
     if !(200..300).contains(&status) {
         // 401/403 mean "no subscription for this key" — a neutral state, not a
         // gateway error (parity with `dsh-cost-meter`'s soft handling).
         return Err(format!("usage endpoint returned HTTP {status}: {}", text.chars().take(200).collect::<String>()));
     }
     let body: Value = serde_json::from_str(&text).map_err(|e| format!("invalid JSON: {e}"))?;
-    parse_usage(provider, &url, &body).ok_or_else(|| "usage payload carried no window".to_string())
+    parse_usage(&target.provider, &url, &body).ok_or_else(|| "usage payload carried no window".to_string())
 }
 
-/// One refresh round for `opencode-go`; records the reading or the error.
-pub async fn refresh(client: &reqwest::Client, provider: &str, base: &str, key: Option<String>) -> Result<Usage, String> {
-    let Some(key) = key.filter(|k| !k.trim().is_empty()) else {
-        let error = "no credential for the subscription tier".to_string();
-        install(Usage {
-            provider: provider.to_string(),
-            url: usage_url(base),
-            fetched_at_ms: now_ms(),
-            error: error.clone(),
-            ..Default::default()
-        });
-        return Err(error);
-    };
-    match fetch(client, provider, base, &key).await {
+/// One refresh round for one OpenCode credential; records the reading or
+/// the error in the single-value slot the routing gate reads.
+pub async fn refresh(state: &crate::state::AppState, target: &CredentialTarget) -> Result<Usage, String> {
+    match fetch(state, target).await {
         Ok(usage) => {
             install(usage.clone());
             Ok(usage)
         }
         Err(error) => {
             install(Usage {
-                provider: provider.to_string(),
-                url: usage_url(base),
+                provider: target.provider.clone(),
+                url: usage_url(&target.base),
                 fetched_at_ms: now_ms(),
                 error: error.clone(),
                 ..Default::default()
@@ -536,6 +731,14 @@ pub struct CredentialTarget {
     pub credential: String,
     /// A provider id this credential is registered under (used for base URL).
     pub provider: String,
+    /// The connection this credential was read from; its egress pin and
+    /// custom headers govern the quota fetch. Empty for the env-key
+    /// fallback, which has no connection.
+    pub connection_id: String,
+    /// The connection's own proxy pin, when it has one. Passed to
+    /// `exit_for_egress` as the required proxy, so an unresolvable pin
+    /// fails closed instead of dialing direct with the credential.
+    pub proxy_url: Option<String>,
     pub key: String,
     pub base: String,
     /// `None` for the OpenCode lane (which keeps its own request shape);
@@ -549,6 +752,7 @@ impl std::fmt::Debug for CredentialTarget {
         f.debug_struct("CredentialTarget")
             .field("credential", &self.credential)
             .field("provider", &self.provider)
+            .field("connection_id", &self.connection_id)
             .field("base", &self.base)
             .field("probe", &self.probe.map(|p| p.id()))
             .finish()
@@ -591,6 +795,8 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
         out.push(CredentialTarget {
             credential,
             provider: conn.provider.clone(),
+            connection_id: conn.id.clone(),
+            proxy_url: conn.proxy_url.clone(),
             key,
             base,
             probe,
@@ -610,6 +816,8 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
             out.push(CredentialTarget {
                 credential: crate::usage_probe::credential_id(&key),
                 provider: "opencode-go".to_string(),
+                connection_id: String::new(),
+                proxy_url: None,
                 key,
                 base,
                 probe: None,
@@ -623,7 +831,11 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
 /// single-value slot the routing gate reads.
 pub async fn refresh_all_credentials(
     state: &crate::state::AppState,
-    client: &reqwest::Client,
+    // Retained for call-site compatibility: egress resolution owns the
+    // client choice now (pinned client, or a same-origin-redirect direct
+    // client), so an ambient client must not be dialed with a credential
+    // whose connection is pinned elsewhere.
+    _client: &reqwest::Client,
 ) -> usize {
     let targets = credential_targets(state);
     let mut updated = 0usize;
@@ -635,10 +847,8 @@ pub async fn refresh_all_credentials(
         let outcome = match target.probe {
             // The OpenCode lane keeps its byte-identical request; the lane is
             // fingerprint-sensitive and must not gain a different user-agent.
-            None => fetch(client, &target.provider, &target.base, &target.key).await,
-            Some(probe) => {
-                fetch_probe(client, probe, &target.provider, &target.base, &target.key).await
-            }
+            None => fetch(state, target).await,
+            Some(_probe) => fetch_probe(state, target).await,
         };
         let usage = match outcome {
             Ok(usage) => usage,
@@ -769,8 +979,6 @@ mod tests {
             url: String::new(),
             fetched_at_ms: now_ms(),
             error: String::new(),
-            balance: None,
-            currency: None,
             rolling: Some(Window {
                 status: status.to_string(),
                 used_percent: percent,
@@ -778,6 +986,7 @@ mod tests {
             }),
             weekly: None,
             monthly: None,
+            ..Default::default()
         })
     }
 
@@ -995,6 +1204,16 @@ mod tests {
         let creds: std::collections::HashSet<&String> =
             targets.iter().map(|t| &t.credential).collect();
         assert_eq!(creds.len(), 2);
+        // Each target carries the connection it was read from, so the
+        // quota fetch can follow that connection's egress pin.
+        let conn_ids: std::collections::HashSet<&str> =
+            targets.iter().map(|t| t.connection_id.as_str()).collect();
+        assert!(conn_ids.contains("c3"), "second key keeps its connection: {conn_ids:?}");
+        assert!(
+            conn_ids.contains("c1") || conn_ids.contains("c2"),
+            "shared key keeps one of its connections: {conn_ids:?}"
+        );
+        assert!(targets.iter().all(|t| t.proxy_url.is_none()));
     }
 
     /// A provider with no usage endpoint must not be asked, and must not appear.
@@ -1081,7 +1300,8 @@ mod tests {
     /// must land on the same number.
     #[test]
     fn balance_payloads_from_every_supported_vendor_parse() {
-        // OpenRouter: grant minus spend (live-checked 2026-10-27).
+        // Grant minus spend (the generic shape; OpenRouter itself now
+        // reads /key through parse_openrouter_key).
         let u = parse_balance(
             "openrouter",
             "u",
@@ -1146,5 +1366,158 @@ mod tests {
         assert!(parse_balance("opencode-go", "u", &windowed).is_none());
         let balance = serde_json::json!({"data": {"total_credits": 1, "total_usage": 0}});
         assert!(parse_usage("openrouter", "u", &balance).is_none());
+    }
+
+    /// A free-tier key has no cap and no balance: the reading is the
+    /// free-model daily counter. Reporting the old `/credits` $0 here
+    /// read as an exhausted account, which is why quota never showed.
+    #[test]
+    fn openrouter_free_key_reports_the_free_counter_not_a_zero_balance() {
+        let u = parse_openrouter_key(
+            "openrouter",
+            "https://openrouter.ai/api/v1/key",
+            &serde_json::json!({"data": {
+                "label": "sk-or-v1-...",
+                "limit": null,
+                "limit_remaining": null,
+                "limit_reset": null,
+                "usage": 0,
+                "usage_daily": 0,
+                "usage_weekly": 0,
+                "usage_monthly": 0,
+                "is_free_tier": true,
+                "free_model_daily_requests": {"used": 12, "limit": 50, "remaining": 38}
+            }}),
+        )
+        .expect("free key payload");
+        assert_eq!(u.balance, None, "no cap means no balance, never a fake $0");
+        assert_eq!(u.limit, None);
+        assert_eq!(u.limit_remaining, None);
+        assert_eq!(u.limit_reset, None);
+        assert_eq!(u.is_free_tier, Some(true));
+        assert_eq!(
+            u.free_requests,
+            Some(FreeRequests { used: 12, limit: 50, remaining: 38 })
+        );
+        assert_eq!(u.usage_amount, Some(0.0));
+    }
+
+    /// A paid key with no cap set: usage amounts are the reading, and
+    /// there is still no balance to invent.
+    #[test]
+    fn openrouter_paid_key_without_a_cap_has_no_balance() {
+        let u = parse_openrouter_key(
+            "openrouter",
+            "u",
+            &serde_json::json!({"data": {
+                "limit": null,
+                "limit_remaining": null,
+                "limit_reset": null,
+                "usage": 41.25,
+                "usage_daily": 1.5,
+                "usage_weekly": 9.0,
+                "usage_monthly": 20.0,
+                "is_free_tier": false,
+                "free_model_daily_requests": {"used": 0, "limit": 1000, "remaining": 1000}
+            }}),
+        )
+        .expect("paid no-cap payload");
+        assert_eq!(u.balance, None);
+        assert_eq!(u.currency.as_deref(), Some("USD"));
+        assert_eq!(u.is_free_tier, Some(false));
+        assert_eq!(u.usage_amount, Some(41.25));
+        assert_eq!(u.usage_daily, Some(1.5));
+        assert_eq!(u.usage_weekly, Some(9.0));
+        assert_eq!(u.usage_monthly, Some(20.0));
+        assert_eq!(u.free_requests.map(|f| f.limit), Some(1000));
+    }
+
+    /// With a cap, `limit_remaining` is the balance and the reset
+    /// cadence rides along for the window synthesis.
+    #[test]
+    fn openrouter_capped_key_balance_is_the_limit_remaining() {
+        let u = parse_openrouter_key(
+            "openrouter",
+            "u",
+            &serde_json::json!({"data": {
+                "limit": 10.0,
+                "limit_remaining": 7.5,
+                "limit_reset": "monthly",
+                "usage": 32.5,
+                "is_free_tier": false
+            }}),
+        )
+        .expect("capped payload");
+        assert_eq!(u.balance, Some(7.5));
+        assert_eq!(u.currency.as_deref(), Some("USD"));
+        assert_eq!(u.limit, Some(10.0));
+        assert_eq!(u.limit_remaining, Some(7.5));
+        assert_eq!(u.limit_reset.as_deref(), Some("monthly"));
+        assert_eq!(u.free_requests, None);
+
+        // A cap whose remaining is not reported has no balance either:
+        // limit minus all-time usage would be wrong under a reset.
+        let u = parse_openrouter_key(
+            "openrouter",
+            "u",
+            &serde_json::json!({"data": {"limit": 10.0, "limit_remaining": null, "usage": 3.0}}),
+        )
+        .expect("cap without remaining");
+        assert_eq!(u.balance, None);
+        assert_eq!(u.limit, Some(10.0));
+    }
+
+    /// The free counter alone is a valid reading, and any two of
+    /// used/limit/remaining determine the third.
+    #[test]
+    fn openrouter_free_counter_alone_is_a_reading() {
+        let u = parse_openrouter_key(
+            "openrouter",
+            "u",
+            &serde_json::json!({"data": {
+                "free_model_daily_requests": {"used": 50, "limit": 50, "remaining": 0}
+            }}),
+        )
+        .expect("counter-only payload");
+        assert_eq!(u.balance, None);
+        assert_eq!(u.currency, None, "no money in the payload, no currency");
+        assert_eq!(
+            u.free_requests,
+            Some(FreeRequests { used: 50, limit: 50, remaining: 0 })
+        );
+
+        let u = parse_openrouter_key(
+            "openrouter",
+            "u",
+            &serde_json::json!({"data": {
+                "free_model_daily_requests": {"used": 5, "limit": 50}
+            }}),
+        )
+        .expect("counter without remaining");
+        assert_eq!(u.free_requests.map(|f| f.remaining), Some(45));
+    }
+
+    /// An unrecognised payload is "no reading", never a zero quota; an
+    /// unknown reset cadence is dropped rather than rendered as a window.
+    #[test]
+    fn openrouter_unrecognised_payload_is_not_a_reading() {
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"data": {"label": "sk-or-v1-..."}}),
+            serde_json::json!({"error": {"message": "unauthorized"}}),
+            serde_json::json!({"data": {"free_model_daily_requests": {"used": 1}}}),
+        ] {
+            assert!(
+                parse_openrouter_key("openrouter", "u", &body).is_none(),
+                "must not invent a reading from {body}"
+            );
+        }
+        let u = parse_openrouter_key(
+            "openrouter",
+            "u",
+            &serde_json::json!({"data": {"limit": 5, "limit_remaining": 5, "limit_reset": "hourly"}}),
+        )
+        .expect("capped payload");
+        assert_eq!(u.limit_reset, None);
     }
 }
