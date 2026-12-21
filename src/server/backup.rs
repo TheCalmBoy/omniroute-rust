@@ -1253,11 +1253,15 @@ fn strip_imported_cors_origins(
 ) -> Result<String, String> {
     let mut doc: serde_json::Value = serde_json::from_str(imported)
         .map_err(|e| format!("invalid settings document: {e}"))?;
+    let default_security =
+        serde_json::json!({"cors_allowed_origins": [], "show_full_api_keys": false});
     let local_security = local
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
         .and_then(|doc| doc.get("security").cloned())
-        .unwrap_or_else(|| serde_json::json!({"cors_allowed_origins": [], "show_full_api_keys": false}));
-    if doc.get("security") == Some(&local_security) {
+        .unwrap_or_else(|| default_security.clone());
+    // An absent security group means the defaults; materialising it
+    // would rewrite an otherwise byte-identical document.
+    if doc.get("security").unwrap_or(&default_security) == &local_security {
         return Ok(imported.to_string());
     }
     if let Some(object) = doc.as_object_mut() {
@@ -2181,7 +2185,12 @@ mod backup_tests {
         let report = restore(target.path(), &backup, false).unwrap();
 
         assert!(report.written.is_empty());
-        assert_eq!(report.skipped_absent.len(), TRACKED.len());
+        // A complete export records every document absent; restoring it
+        // over an equally empty directory deletes nothing and skips
+        // nothing — every document is already in the recorded state.
+        assert!(report.skipped_absent.is_empty(), "{report:?}");
+        assert!(report.deleted_absent.is_empty(), "{report:?}");
+        assert_eq!(report.unchanged.len(), TRACKED.len());
         // Nothing was created that the backup did not carry.
         assert!(!target.path().join("settings.json").exists());
     }
@@ -2206,15 +2215,17 @@ mod backup_tests {
         let err = restore(dir.path(), &backup, false).unwrap_err();
         assert!(err.contains("redacted"), "unexpected error: {err}");
 
-        // With the flag the same backup applies (structure survives, secrets
-        // are placeholders) — that is exactly the documented caveat.
+        // With the flag the same backup applies, but placeholder
+        // secrets are neutralised (cleared + connection disabled)
+        // rather than installed as live credentials.
         let report = restore(dir.path(), &backup, true).unwrap();
         assert!(report
             .written
             .contains(&"provider-connections.json".to_string()));
         let restored =
             std::fs::read_to_string(dir.path().join("provider-connections.json")).unwrap();
-        assert!(restored.contains("sk****"));
+        assert!(!restored.contains("sk****"), "{restored}");
+        assert!(restored.contains("\"enabled\": false"), "{restored}");
         assert!(!restored.contains("sk-live-abcdefghijklmnop"));
     }
 

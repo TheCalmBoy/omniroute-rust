@@ -213,7 +213,9 @@ impl SettingsStore {
         let mut payload = serde_json::to_value(&stamped)
             .map_err(|e| format!("serialize settings failed: {e}"))?;
         if let Some(existing) = existing {
-            preserve_unknown_fields(&existing, &mut payload);
+            let template = serde_json::to_value(Settings::default())
+                .unwrap_or(serde_json::Value::Null);
+            preserve_unknown_fields(&existing, &mut payload, &template);
         }
         let payload = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("serialize settings failed: {e}"))?;
@@ -245,16 +247,40 @@ impl SettingsStore {
     }
 }
 
-fn preserve_unknown_fields(existing: &serde_json::Value, next: &mut serde_json::Value) {
+/// Carry fields this build does not know (written by a newer build)
+/// through a save, without resurrecting known state the save deleted.
+/// `template` is the default document: a key present in the template
+/// is known schema, so its absence from `next` is a deliberate
+/// deletion (e.g. a cleared provider selection override inside the
+/// `provider_modes` map) and must stick. A key absent from the
+/// template is unknown and is preserved verbatim. Dynamic maps
+/// (empty-object template) keep their entries exactly as `next`
+/// has them; only unknown fields inside surviving entries carry over.
+fn preserve_unknown_fields(
+    existing: &serde_json::Value,
+    next: &mut serde_json::Value,
+    template: &serde_json::Value,
+) {
     let (Some(existing), Some(next)) = (existing.as_object(), next.as_object_mut()) else {
         return;
     };
+    let template = template.as_object();
+    let dynamic_map = template.is_some_and(|t| t.is_empty());
     for (key, value) in existing {
+        let known = template.is_some_and(|t| t.contains_key(key));
         match next.get_mut(key) {
             None => {
-                next.insert(key.clone(), value.clone());
+                if !known && !dynamic_map {
+                    next.insert(key.clone(), value.clone());
+                }
             }
-            Some(next_value) => preserve_unknown_fields(value, next_value),
+            Some(next_value) => {
+                let child_template = template
+                    .and_then(|t| t.get(key))
+                    .cloned()
+                    .unwrap_or_else(|| next_value.clone());
+                preserve_unknown_fields(value, next_value, &child_template);
+            }
         }
     }
 }

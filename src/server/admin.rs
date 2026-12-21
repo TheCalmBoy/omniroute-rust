@@ -5524,12 +5524,19 @@ mod tests {
         apply_connection(&state, &mut blank).expect("blank base is normalized, not rejected");
         assert!(blank.base_url.is_none());
 
-        // A legitimate local base still registers with is_local = true.
+        // A legitimate local base still registers with is_local = true,
+        // but only with the per-connection allow_internal opt-in:
+        // without it a loopback base is refused at save time.
         let local = "http://127.0.0.1:19201/v1";
         let mut good_local = blank.clone();
         good_local.id = "c-local".into();
         good_local.provider = "openai-compatible-local".into();
         good_local.base_url = Some(local.into());
+        assert!(
+            apply_connection(&state, &mut good_local.clone()).is_err(),
+            "loopback base without allow_internal must be refused"
+        );
+        good_local.allow_internal = Some(true);
         apply_connection(&state, &mut good_local).expect("a valid local base is accepted");
         let entry = state
             .registry

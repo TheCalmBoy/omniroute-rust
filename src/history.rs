@@ -3126,7 +3126,7 @@ pub fn import_history_rows_progress(
     let mut inserted = 0usize;
     {
         // Multi-row VALUES batches through one prepared statement per
-        // batch size: 27 columns x 200 rows = 5400 params, well under
+        // batch size: 28 columns x 200 rows = 5600 params, well under
         // SQLite's limit, and ~1400 statements for 283k rows instead
         // of 283k prepare/execute round trips.
         const BATCH: usize = 200;
@@ -3135,7 +3135,8 @@ pub fn import_history_rows_progress(
             .next()
             .expect("insert template has VALUES")
             .trim_end();
-        let one_row = format!("({})", vec!["?"; 27].join(","));
+        let placeholders = INSERT_HISTORY.matches('?').count();
+        let one_row = format!("({})", vec!["?"; placeholders].join(","));
         let mut done = 0usize;
         for chunk in records.chunks(BATCH) {
             let sql = format!(
@@ -3203,6 +3204,7 @@ pub fn import_history_rows_progress(
                             rusqlite::types::Value::Null,
                             rusqlite::types::Value::Text,
                         ),
+                        rusqlite::types::Value::Text(r.request_id.clone()),
                     ]
                 })
                 .collect();

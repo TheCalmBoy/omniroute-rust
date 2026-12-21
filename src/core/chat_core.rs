@@ -941,12 +941,13 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                     let ok = name.as_str().is_some_and(|n| {
                         !n.is_empty()
                             && n.chars().count() <= 128
-                            && !n.chars().any(|c| c.is_control())
+                            && n.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
                     });
                     if !ok {
                         return Err(bad(
                             "messages",
-                            format!("messages[{i}].name must be 1..=128 non-control characters"),
+                            format!("messages[{i}].name must be 1..=128 characters of [A-Za-z0-9_-]"),
                         ));
                     }
                 }
@@ -956,9 +957,20 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                     .is_some_and(|t| !t.is_empty())
                     || msg.contains_key("function_call");
                 match msg.get("content") {
-                    Some(Value::String(_)) => {
-                        // Empty content is a valid client spelling;
-                        // translators normalize/drop empty blocks.
+                    Some(Value::String(text)) => {
+                        // Empty assistant/tool content is a valid
+                        // client spelling (translators normalize it);
+                        // an empty user/system/developer turn carries
+                        // no instruction and 400s naming the field
+                        // instead of silently vanishing upstream.
+                        if text.is_empty()
+                            && matches!(role, "user" | "system" | "developer")
+                        {
+                            return Err(bad(
+                                "messages",
+                                format!("messages[{i}].content must not be empty"),
+                            ));
+                        }
                     }
                     Some(Value::Array(parts)) => {
                         if parts.len() > 1024 {

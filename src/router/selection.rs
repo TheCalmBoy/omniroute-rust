@@ -957,7 +957,13 @@ impl SelectionStore {
                     let confidence = stats.samples as f64 / (stats.samples as f64 + 3.0);
                     score -= ((latency.max(1.0) / 200.0).log2() * 0.25).clamp(0.0, 1.0)
                         * confidence;
-                    score -= (stats.ewma_error_rate * decay).clamp(0.0, 1.0) * 1.5 * confidence;
+                    // A failure is stronger evidence than a latency
+                    // sample: scale it by sqrt(confidence) so one
+                    // first-sample failure still loses to a proven
+                    // sibling, without exiling the account.
+                    score -= (stats.ewma_error_rate * decay).clamp(0.0, 1.0)
+                        * 1.5
+                        * confidence.sqrt();
                     // Exploration floor: an account with few samples keeps a
                     // small bonus so one bad first sample cannot starve it
                     // of the second sample that would rehabilitate it.
@@ -1009,7 +1015,9 @@ impl SelectionStore {
             accounts
                 .iter()
                 .enumerate()
-                .filter(|(_, a)| a.headroom >= config.break_headroom_threshold)
+                .filter(|(i, a)| {
+                    *i != greedy && a.headroom >= config.break_headroom_threshold
+                })
                 .min_by_key(|(_, a)| {
                     (
                         account_stats

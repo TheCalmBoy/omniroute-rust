@@ -277,7 +277,7 @@ pub fn cleanup_artifacts(text: &str) -> String {
 pub fn recapitalize_sentences(text: &str) -> String {
     // Not after abbreviations: "e.g. the" must not become "e.g. The".
     static RE: Lazy<Regex> = Lazy::new(|| {
-        Regex::new(r"(^|(?<![a-zA-Z]\.[a-zA-Z])[.!?][ \t]|\n[ \t]*)([a-z])").unwrap()
+        Regex::new(r"(^(?![a-z]\.)|(?<![a-zA-Z]\.[a-zA-Z])[.!?][ \t]|\n[ \t]*)([a-z])").unwrap()
     });
     RE.replace_all(text, |caps: &fancy_regex::Captures| {
         let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");

@@ -3206,9 +3206,10 @@ mod tests {
             "{:?}",
             ordered[0].decision_reason
         );
-        // Without features (preview) the declared order stands.
+        // Without features, decision fails open to smart ordering:
+        // idle + cheapest first, so the free model heads the chain.
         let preview = resolve_candidates(&state, "decide");
-        assert_eq!(preview[0].model, "deepseek-chat");
+        assert_eq!(preview[0].model, "qwen3-coder-free", "{preview:?}");
     }
 
     #[test]
@@ -4228,11 +4229,17 @@ mod tests {
         st.config
             .credentials
             .insert("openai".into(), Default::default());
+        // A bare model claim only serves that model: the combo's
+        // gpt-4o sibling must not answer a claude-sonnet-4-5 request.
         let cands = resolve_candidates(&st, "claude-sonnet-4-5");
-        assert_eq!(cands.len(), 2);
+        assert_eq!(cands.len(), 1, "{cands:?}");
+        assert_eq!(cands[0].provider, "anthropic");
+        assert_eq!(cands[0].combo.as_deref(), Some("code"));
+        // Naming the combo keeps the full declared chain, in order.
+        let cands = resolve_candidates(&st, "combo/code");
+        assert_eq!(cands.len(), 2, "{cands:?}");
         assert_eq!(cands[0].provider, "anthropic");
         assert_eq!(cands[1].provider, "openai");
-        assert_eq!(cands[0].combo.as_deref(), Some("code"));
     }
 
     #[test]
