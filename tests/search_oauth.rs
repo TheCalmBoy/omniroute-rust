@@ -202,7 +202,7 @@ async fn search_translation_failover_allowlist_and_back_compat() {
         ("exa", format!("{mock}/exa"), "k-exa"),
         ("brave", format!("{mock}/brave"), "k-brave"),
         ("serper", format!("{mock}/serper"), "k-serper"),
-        ("openai-compatible-mock", format!("{mock}/compat"), "k-compat"),
+        ("mocksearch", format!("{mock}/compat"), "k-compat"),
     ] {
         let r = mgmt(client.post(format!("{gw}/v1/provider-connections")))
             .json(&json!({"provider": provider, "baseUrl": base, "apiKey": key, "allowInternal": true}))
@@ -282,13 +282,15 @@ async fn search_translation_failover_allowlist_and_back_compat() {
     // including provider-native fields the normalized shape does not
     // know (validating them here 400'd working legacy clients).
     let r = mgmt(client.post(format!("{gw}/v1/search")))
-        .json(&json!({"model": "openai-compatible-mock/whatever", "query": "x",
+        .json(&json!({"model": "mocksearch/whatever", "query": "x",
                       "native_filter": {"depth": 3}, "freshness": "hour"}))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
-    let v: Value = r.json().await.unwrap();
+    let status = r.status();
+    let text = r.text().await.unwrap();
+    assert_eq!(status, 200, "legacy passthrough: {text}");
+    let v: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(v["native"], true);
     let compat = hits(&seen, "/compat/search");
     assert_eq!(compat[0].body["native_filter"]["depth"], 3);
