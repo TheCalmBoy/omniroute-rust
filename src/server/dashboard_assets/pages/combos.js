@@ -27,8 +27,9 @@
     ['smart', 'Smart', 'Scores cache affinity, quota headroom, load and latency.'],
     ['decision', 'Decision', 'Picks steps that fit each request; falls back to Smart.'],
   ];
-  // Backend aliases (src/router/combo.rs STRATEGY_ALIASES): shown and saved
-  // as their canonical strategy, never offered as separate choices.
+  // Backend aliases (src/router/combo.rs STRATEGY_ALIASES): never offered
+  // as separate choices for a new combo, but an existing combo's saved
+  // spelling is preserved on edit — saving must not silently rewrite it.
   const STRATEGY_ALIASES = {
     failover: 'priority', 'fill-first': 'priority', auto: 'priority',
     roundrobin: 'round-robin', rr: 'round-robin', usage: 'least-used',
@@ -41,8 +42,16 @@
     const key = String(id || 'priority').trim().toLowerCase();
     return STRATEGIES.some(([x]) => x === key) ? key : (STRATEGY_ALIASES[key] || key);
   };
-  const stratLabel = (id) => { const f = STRATEGIES.find((x) => x[0] === canonicalStrategy(id));
-    return f ? f[1] : (id || 'priority'); };
+  // Backend-supported spellings the editor does not offer for new combos
+  // (router::combo::STRATEGIES carries fill-first/auto; aliases above).
+  const KNOWN_STRATEGIES = new Set([...STRATEGIES.map(([x]) => x),
+    'fill-first', 'auto', ...Object.keys(STRATEGY_ALIASES)]);
+  const isKnownStrategy = (id) => KNOWN_STRATEGIES.has(String(id || '').trim().toLowerCase());
+  // The exact saved spelling, normalised only for case/whitespace.
+  const savedStrategy = (id) => String(id || 'priority').trim().toLowerCase() || 'priority';
+  const stratLabel = (id) => { const key = savedStrategy(id);
+    const f = STRATEGIES.find((x) => x[0] === key);
+    return f ? f[1] : key; };
   const stratDesc = (id) => { const f = STRATEGIES.find((x) => x[0] === canonicalStrategy(id)); return f ? f[2] : ''; };
 
   const ICON = (name, style) => `<span class="material-symbols-outlined" aria-hidden="true"${style ? ` style="${style}"` : ''}>${name}</span>`;
@@ -851,7 +860,7 @@
     const initial = {
       id: isNew ? '' : existing.id,
       name: existing ? existing.name : '',
-      strategy: canonicalStrategy(existing && existing.strategy),
+      strategy: savedStrategy(existing && existing.strategy),
       enabled: existing ? existing.enabled !== false : true,
       // Raw text while editing; split into tags only on save, so typing a
       // comma (or a trailing space) is not eaten by a re-render.
@@ -950,7 +959,7 @@
         }
         return '';
       };
-      const unsupported = !STRATEGIES.some(([id]) => id === st.strategy);
+      const unsupported = !isKnownStrategy(st.strategy);
       const weightTotal = st.targets.reduce((a, t) => a + (Number(t.weight) || 0), 0);
       const enabledCount = st.targets.filter((t) => t.enabled !== false).length;
       const activeNow = st.targets.filter((t) => t.enabled !== false && scheduleActiveNow(t.schedule)).length;
@@ -1062,7 +1071,7 @@
           });
           try {
             await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ id: parent.id, name: parent.name, strategy: canonicalStrategy(parent.strategy),
+              body: JSON.stringify({ id: parent.id, name: parent.name, strategy: savedStrategy(parent.strategy),
                 enabled: parent.enabled !== false,
                 ...(Array.isArray(parent.tags) ? { tags: parent.tags.map(String).filter(Boolean) } : {}),
                 ...(parent.description ? { description: parent.description } : {}),
@@ -1402,7 +1411,11 @@
             <div class="ui-field cb-strategy-field">
               <span id="cb-f-strategy-label">Strategy</span>
               <div class="cb-strategies" role="radiogroup" aria-labelledby="cb-f-strategy-label">
-                ${STRATEGIES.map(([id, label, desc]) => html`
+                ${(isKnownStrategy(initial.strategy) && !STRATEGIES.some(([id]) => id === initial.strategy)
+                  ? [[initial.strategy, initial.strategy + ' (existing)',
+                      'Kept exactly as saved; behaves as ' + stratLabel(canonicalStrategy(initial.strategy))
+                      + '. Pick another strategy only if you want to change it.'], ...STRATEGIES]
+                  : STRATEGIES).map(([id, label, desc]) => html`
                 <label class=${'cb-strategy' + (st.strategy === id ? ' is-on' : '')} key=${id}>
                   <input type="radio" name="cb-strategy" value=${id} checked=${st.strategy === id}
                     onChange=${() => patch({ strategy: id })} />
