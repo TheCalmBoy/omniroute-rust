@@ -100,7 +100,7 @@ html[data-theme="light"] {
 }
 
 .ui-num { font-variant-numeric: tabular-nums; }
-.ui-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-2); }
+.ui-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-2); overflow-wrap: break-word; word-break: normal; }
 
 .ui-muted { color: var(--color-text-muted); }
 .ui-small { font-size: var(--fs-2); }
@@ -945,7 +945,7 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
 .ui-quota-meta { font-size: var(--fs-2); color: var(--color-text-muted); }
 .ui-quota-windows { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(86px,100%),1fr)); gap: var(--sp-2); }
 .ui-quota-window { min-width: 0; }
-.ui-quota-kind { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); }
+.ui-quota-kind { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); }
 .ui-quota-left { font-size: var(--fs-6); font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
 .ui-quota-left small { font-size: var(--fs-2); font-weight: 500; color: var(--color-text-muted); }
 .ui-quota-left.warn { color: var(--ui-warn); }

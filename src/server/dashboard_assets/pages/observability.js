@@ -45,7 +45,7 @@
 .lg-card > .lg-table-wrap, .lg-card > .lg-state { border-radius: 0 0 var(--r-2) var(--r-2); }
 .lg-quick { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--sp-3); padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }
 .lg-qgroup { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
-.lg-qlabel { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); font-weight: 650; margin-right: 2px; }
+.lg-qlabel { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); font-weight: 650; margin-right: 2px; }
 .lg-qchip { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 2px 9px; border: 1px solid var(--color-border); border-radius: 999px; background: var(--color-bg-alt); color: var(--color-text-muted); font: inherit; font-size: var(--fs-2); cursor: pointer; max-width: 190px; }
 .lg-qchip .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lg-qchip .n { font-size: var(--fs-1); font-variant-numeric: tabular-nums; opacity: .75; }
@@ -68,14 +68,23 @@
 .lg-filter-wrap .ui-popover { left: auto; right: 0; }
 .lg-filter-wrap { position: relative; }
 .lg-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }
-.lg-chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 4px 0 8px; border: 1px solid var(--color-border); border-radius: 999px; background: var(--color-bg-alt); font-size: var(--fs-2); }
+.lg-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; max-width: 100%; padding: 2px 4px 2px 8px; border: 1px solid var(--color-border); border-radius: 999px; background: var(--color-bg-alt); font-size: var(--fs-2); }
+.lg-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lg-chip button { flex: 0 0 auto; }
 .lg-chip button { display: inline-flex; background: none; border: 0; cursor: pointer; color: var(--color-text-muted); padding: 2px; border-radius: 999px; }
 .lg-chip button:hover { color: var(--color-text-main); }
 .lg-chip .material-symbols-outlined { font-size: 14px; }
 .lg-new { align-self: center; margin: var(--sp-2) auto 0; }
 .lg-live-paused { font-size: var(--fs-1); color: var(--color-text-muted); white-space: nowrap; }
 .lg-facet-note { font-size: var(--fs-1); color: var(--color-text-muted); padding: 2px 4px; }
-.lg-table-wrap { overflow: auto; max-height: calc(100vh - 330px); min-height: 320px; }
+.lg-table-wrap { overflow: auto; max-height: calc(100vh - 330px); min-height: 320px;
+  background:
+    linear-gradient(to right, var(--color-surface) 30%, transparent),
+    linear-gradient(to left, var(--color-surface) 30%, transparent) 100% 0,
+    radial-gradient(farthest-side at 0 50%, rgba(0,0,0,.35), transparent),
+    radial-gradient(farthest-side at 100% 50%, rgba(0,0,0,.35), transparent) 100% 0;
+  background-repeat: no-repeat; background-size: 40px 100%, 40px 100%, 14px 100%, 14px 100%;
+  background-attachment: local, local, scroll, scroll; }
 .lg-tbl { width: 100%; }
 .lg-tbl thead th { position: sticky; top: 0; z-index: 2; background: var(--table-header-bg); }
 .lg-tbl tbody tr { cursor: pointer; height: 36px; }
@@ -116,14 +125,14 @@
 .lg-filters .ui-search { min-width: 0; width: 100%; }
 .lg-facet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3) var(--sp-4); }
 .lg-facet-search { width: 100%; min-height: 28px; padding: 2px 8px; font-size: var(--fs-2); margin-bottom: var(--sp-2); }
-.lg-facet h3 { margin: 0 0 var(--sp-2); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); font-weight: 650; }
+.lg-facet h3 { margin: 0 0 var(--sp-2); font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); font-weight: 650; }
 .lg-facet-list { display: flex; flex-direction: column; gap: 1px; max-height: 168px; overflow: auto; }
 .lg-check { display: flex; align-items: center; gap: 7px; padding: 3px 4px; border-radius: 4px; font-size: var(--fs-2); cursor: pointer; min-height: 24px; }
 .lg-check:hover { background: var(--table-row-hover); }
 .lg-check .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lg-check .n { margin-left: auto; color: var(--color-text-muted); font-variant-numeric: tabular-nums; font-size: var(--fs-1); }
 .lg-filters-foot { display: flex; align-items: center; gap: var(--sp-2); border-top: 1px solid var(--table-cell-border); padding-top: var(--sp-3); }
-.obs-sec-h { display: flex; align-items: center; gap: 6px; font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-text-muted); margin-top: var(--sp-4); }
+.obs-sec-h { display: flex; align-items: center; gap: 6px; font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-text-muted); margin-top: var(--sp-4); }
 .obs-sec-h .ui-iconbtn { margin-left: auto; }
 .obs-kv { display: grid; grid-template-columns: minmax(96px, max-content) minmax(0, 1fr); gap: 4px var(--sp-3); font-size: var(--fs-2); }
 .obs-kv > span { color: var(--color-text-muted); }
@@ -171,7 +180,7 @@
 /* ── usage: KPI + chart + table ─────────────────────────────────────────── */
 .ua-kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--sp-2); }
 .ua-kpi { padding: var(--sp-3); display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.ua-kpi-lbl { font-size: 10px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-text-muted); white-space: nowrap; }
+.ua-kpi-lbl { font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--color-text-muted); white-space: nowrap; }
 .ua-kpi-val { font-size: var(--fs-6); font-weight: 650; letter-spacing: -.01em; line-height: 1.25; font-variant-numeric: tabular-nums; }
 .ua-kpi-sub { font-size: var(--fs-1); color: var(--color-text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 14px; }
 .ua-spark { width: 100%; height: 26px; margin-top: var(--sp-2); display: block; }
@@ -1040,7 +1049,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${kv('Provider', providerOf(r))}
             ${kv('Account', r.account || '—')}
             ${kv('Combo', r.combo || '—')}
-            ${kv('API key', r.requester || '—')}
+            ${kv('API key', r.requester || 'no key recorded for this request')}
             ${r.id != null ? kv('Request id', String(r.id)) : null}
             ${r.api_key_id != null ? kv('API key id', String(r.api_key_id)) : null}
             ${r.selection_reason ? kv('Why this account', String(r.selection_reason)) : null}
@@ -1168,8 +1177,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${chips.length ? html`
               <div class="lg-chips" aria-label="Active filters">
                 ${chips.map(([group, value]) => html`
-                  <span class="lg-chip" key=${group + ':' + value}>
-                    ${group === 'requester' ? 'api key' : group}: ${value}
+                  <span class="lg-chip" key=${group + ':' + value} title=${`${group === 'requester' ? 'api key' : group}: ${value}`}>
+                    <span>${group === 'requester' ? 'api key' : group}: ${value}</span>
                     <button type="button" aria-label=${`Remove ${group === 'requester' ? 'api key' : group} filter ${value}`}
                       onClick=${() => group === 'streamOnly'
                         ? (resetPage(), setFilters((f) => ({ ...f, streamOnly: false })))
@@ -1246,7 +1255,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                                   </td>
                                   <td class="prov" title=${providerOf(r)}><span class="lg-pill"><span class="lg-prov-dot" style=${'background:hsl(' + provHue(providerOf(r)) + ' 55% 62%)'}></span>${providerOf(r)}</span></td>
                                   <td class="lg-combo c-combo" title=${comboOf(r)}>${r.combo ? html`<span class="lg-pill saved">${r.combo}</span>` : '—'}</td>
-                                  <td class="lg-key c-key" title=${requesterOf(r)}>${r.requester ? html`<span class="lg-pill">${r.requester}</span>` : '—'}</td>
+                                  <td class="lg-key c-key" title=${r.requester ? requesterOf(r) : 'No API key was recorded for this request — it may predate key attribution, or no key was presented'}>${r.requester ? html`<span class="lg-pill">${r.requester}</span>` : html`<span class="ui-muted">no key recorded</span>`}</td>
                                   <td class="lg-acct c-acct" title=${accountOf(r)}>${r.account || '—'}</td>
                                   <td class="lg-endpoint c-endpoint" title=${endpointOf(r)}>${r.endpoint || '—'}</td>
                                   <td class="num c-in" title=${'input ' + fmtExact(tin)}>
@@ -1269,6 +1278,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                       </div>`}
             <div class="lg-foot">
               <span>${total ? fmtExact(paged.from) + '–' + fmtExact(paged.to) + ' of ' + fmtExact(total) + ' matching' : '0 matching'}</span>
+              <span>· table scrolls sideways for more columns</span>
               ${server && meta.durableAvailable === false
                 ? html`<span>· durable history unavailable — ring only</span>` : null}
               ${server && meta.scanTruncated
@@ -1789,7 +1799,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       <tbody>${shown.map((r) => `<tr><td><b>${esc(r.name)}</b></td>
         <td class="num" title="${fmtTitle(r.requests)}">${fmtN(r.requests)}</td>
         <td class="num">${r.cost > 0 ? '$' + r.cost.toFixed(2) : '—'}</td>
-        <td>${r.lastUsed ? esc(String(r.lastUsed).slice(0, 10)) : '<span class="ui-muted">never</span>'}</td></tr>`).join('')}</tbody></table>`;
+        <td>${r.lastUsed ? esc(String(r.lastUsed).slice(0, 10)) : '<span class="ui-muted">' + (r.requests > 0 ? 'not recorded' : 'never') + '</span>'}</td></tr>`).join('')}</tbody></table>`;
     return tblWrap(html, 'Usage by API key, scrollable') + capNote('key', shown.length, rows.length);
   }
 

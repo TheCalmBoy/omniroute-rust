@@ -1275,7 +1275,7 @@ label.keys-opt {
       <td class="keys-created ui-muted ui-small"><span class="keys-cell-lbl">${esc(cw('created', 'created'))}</span> <span class="ui-num">${esc(fmtDate(k.created_at_ms))}</span></td>
       <td class="keys-expires ui-small"><span class="keys-cell-lbl">${esc(aw('expires', 'expires'))}</span> ${expiryCell(k)}</td>
       <td class="keys-used">
-        <span class="ui-num"><span class="keys-cell-lbl">${esc(aw('lastUsed', 'last used'))}</span> ${esc(fmtAgo(k.last_used_at_ms))}</span>
+        <span class="ui-num"><span class="keys-cell-lbl">${esc(aw('lastUsed', 'last used'))}</span> ${esc(!k.last_used_at_ms && Number(k.total_requests) > 0 ? 'not recorded' : fmtAgo(k.last_used_at_ms))}</span>
         <small class="ui-num"> · ${fmtInt(k.total_requests)} ${esc(aw('reqShort', 'req'))}</small>
       </td>
       <td class="keys-a">

@@ -41,7 +41,7 @@
 .pv2-tile h3{margin:0;font-size:16px;font-weight:700;letter-spacing:-.01em;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-metrics{display:grid;grid-template-columns:repeat(4,1fr);margin:0;padding:2px 0}
 .pv2-metrics>div{padding:0 10px;border-left:1px solid var(--table-cell-border)} .pv2-metrics>div:first-child{padding-left:0;border-left:0}
-.pv2-metrics dt{font-size:9.5px;text-transform:uppercase;letter-spacing:.09em;color:var(--color-text-muted)}
+.pv2-metrics dt{font-size:11px;text-transform:uppercase;letter-spacing:.09em;color:var(--color-text-muted)}
 .pv2-metrics dd{margin:1px 0 0;font-size:16px;line-height:1.25;font-weight:700;font-variant-numeric:tabular-nums} .pv2-metrics dd.zero{color:var(--color-text-muted);font-weight:550}
 .pv2-chips{display:flex;flex-wrap:wrap;gap:4px;min-height:22px;align-content:flex-start}
 .pv2-err{color:var(--ui-err);font-size:var(--fs-2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -199,7 +199,7 @@
 .pv2-quota{font-size:var(--fs-2);color:var(--color-text-main);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-quota span{color:var(--color-text-muted)}
 .pv2-chiprow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:var(--sp-2)}
-.pv2-chiprow .pv2-chip-label{font-size:10px;text-transform:uppercase;letter-spacing:.08em;color:var(--color-text-muted);font-weight:650;margin-right:2px}
+.pv2-chiprow .pv2-chip-label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--color-text-muted);font-weight:650;margin-right:2px}
 .pv2-fchip{border:1px solid var(--color-border);background:transparent;color:var(--color-text-muted);border-radius:999px;padding:4px 10px;font:inherit;font-size:var(--fs-2);font-weight:600;cursor:pointer;min-height:28px}
 .pv2-fchip:hover{color:var(--color-text-main);border-color:var(--color-primary)}
 .pv2-fchip[aria-pressed="true"]{color:var(--color-primary);border-color:var(--color-primary);background:var(--ci-color-accent-surface-subtle)}
@@ -212,7 +212,7 @@
 .pv2-modal-models{max-height:220px;overflow:auto;display:grid;gap:4px;font-size:var(--fs-2)}
 .pv2-known summary{cursor:pointer;list-style:none}
 .pv2-known summary::-webkit-details-marker{display:none}
-.pv2-tiletitle{background:none;border:0;padding:0;margin:0;color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0}
+.pv2-tiletitle{display:block;max-width:100%;background:none;border:0;padding:0;margin:0;color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-tiletitle:hover{color:var(--color-primary)} .pv2-tiletitle:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
 .pv2-masked{-webkit-text-security:disc}
 @media(max-width:700px){.pv2-facts{grid-template-columns:minmax(84px,110px) minmax(0,1fr)}.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics>div{padding:0 7px}.pv2-metrics dd{font-size:14px}.pv2-xrow{grid-template-columns:1fr}}
@@ -702,6 +702,15 @@
         data.conns.forEach((c) => { if (!by.has(c.provider)) by.set(c.provider, []); by.get(c.provider).push(c); });
         const out = [];
         by.forEach((conns, pid) => { const p = { ...meta(pid), ...(data.live.get(pid) || {}) };
+          // compatibleNodes carry one node per account named after that
+          // account; the provider's own title is its slug, never whichever
+          // account happens to be first. Models likewise union across the
+          // provider's nodes instead of the first account's list alone.
+          const nodes = data.compat.filter((n) => n.id === pid);
+          if (nodes.length) {
+            p.name = pid.replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '');
+            p.models = [...new Set(nodes.flatMap((n) => arr(n.models)).map(String).filter(Boolean))];
+          }
           const st = { ok:0, err:0, off:0 };
           conns.forEach((c) => { const k = rowStatus(c, p).k;
             if (k === 'ok') st.ok++; else if (k === 'off') st.off++; else st.err++; });
@@ -884,7 +893,7 @@
         try { history.pushState(null, '', '/dashboard/providers'); } catch (e) {} };
       const nokey = data.conns.filter((c) => rowStatus(c, meta(c.provider)).k === 'nokey').length;
       const sub = data.loading && !data.conns.length ? 'Loading accounts…' : data.error ? 'Accounts unavailable'
-        : [groups.length + ' providers', data.conns.length + ' accounts',
+        : [groups.length + ' configured providers', data.conns.length + ' accounts',
            data.modelCount ? data.modelCount + ' models routable' : '',
            nokey ? nokey + ' without a credential' : ''].filter(Boolean).join(' · ');
       const clearF = () => { setFilt({ cat:'', media:'', model:'', free:false }); };
@@ -1131,7 +1140,7 @@
           </article>`; };
         return html`<section class="pv2-sec" aria-label="Free provider catalog">
           <div class="pv2-sechead"><h2>Free provider catalog</h2>
-            <span class="ui-muted">${cat.total} providers</span></div>
+            <span class="ui-muted">${cat.total} in free catalog</span></div>
           <div class="pv2-cat-tools">
             <div class="pv2-search"><${Search} label="Search the free catalog"
               placeholder="Search catalog providers, models…" value=${catF.q}
@@ -1510,9 +1519,9 @@
             <div class="pv2-grid">${tiles}</div></section>` : null;
         return html`<div>
           <div class="pv2-legend" aria-label="Provider summary">
-            <span class="pv2-leg"><b>${gs.length} / ${total}</b>Providers shown / known</span>
+            <span class="pv2-leg"><b>${gs.length} / ${total}</b>Configured shown / all known</span>
             <span class="pv2-leg"><b>${data.conns.length}</b>Accounts (all providers)</span>
-            <span class="pv2-leg"><b>${models.size}</b>Catalogue models (shown providers)</span>
+            <span class="pv2-leg"><b>${models.size}</b>Models listed on shown providers</span>
             <span class=${'pv2-leg' + (bad ? ' bad' : '')}><b>${bad}</b>Accounts with errors</span>
             ${data.stats && data.stats.allDisabled ? html`<span class="pv2-leg"><b>${data.stats.allDisabled}</b>All disabled</span>` : null}
           </div>
