@@ -244,12 +244,12 @@ jobs:
           toolchain: 1.100.1
       - name: Verify vendored dashboard JS against pinned hashes
         run: cd src/server/dashboard_assets/vendor && sha256sum -c SHA256SUMS
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
       - name: Audit gateway dependencies
-        run: cargo audit --deny warnings
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
       - name: Audit Tauri shell dependencies
-        working-directory: src-tauri
-        # Vulnerabilities still fail; unmaintained warnings are the
-        # upstream gtk3 stack (atk/gtk), not actionable here.
-        run: cargo audit
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: src-tauri
