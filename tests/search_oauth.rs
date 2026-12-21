@@ -378,6 +378,7 @@ async fn generic_oauth_refresh_rotation_single_flight_and_recovery() {
             "provider": "openai-compatible-oauth",
             "baseUrl": format!("{mock}/compat"),
             "allowInternal": true,
+            "allowInternalTokenUrl": true,
             "models": ["mock-model"],
             "oauth": {
                 "access_token": "old-access",
