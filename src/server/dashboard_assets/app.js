@@ -13,12 +13,21 @@ const storeRemove = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
 // purge that copy on boot and never write it again.
 storeRemove('omniroute_session');
 // Boot fetches (locale packs, auth check) must not hang the first paint:
-// abort after `ms` and let the caller's fallback run.
+// abort after `ms` and let the caller's fallback run. The deadline covers
+// the body read too — the timer is deliberately not cleared when headers
+// arrive, or a server that stalls mid-body hangs the caller forever. A
+// caller-supplied signal is combined with the deadline, never a reason to
+// drop it. Aborting after the body is fully read is a no-op.
 const fetchTimed = (url, opts = {}, ms = 4000) => {
-  if (typeof AbortController === 'undefined' || opts.signal) return fetch(url, opts);
+  if (typeof AbortController === 'undefined') return fetch(url, opts);
   const ctl = new AbortController();
-  const timer = setTimeout(() => ctl.abort(), ms);
-  return fetch(url, { ...opts, signal: ctl.signal }).finally(() => clearTimeout(timer));
+  const caller = opts.signal;
+  if (caller) {
+    if (caller.aborted) ctl.abort(caller.reason);
+    else caller.addEventListener('abort', () => ctl.abort(caller.reason), { once: true });
+  }
+  if (ms > 0) setTimeout(() => ctl.abort(), ms);
+  return fetch(url, { ...opts, signal: ctl.signal });
 };
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 // Payload guards: API responses are not trusted to match the documented
@@ -101,6 +110,22 @@ const errorDetailFrom = (j, status) => {
   const named = field && !clean.includes(String(field)) ? ` [field: ${field}]` : '';
   return clean ? `${clean}${named} (HTTP ${status})` : field ? `Invalid field: ${field} (HTTP ${status})` : `HTTP ${status}`;
 };
+window.errorDetailFrom = errorDetailFrom;
+// Some endpoints answer 200 with an error envelope ({error:{message}} or
+// {error:"…"}) instead of a failure status. Treating that as data turned it
+// into an empty list ("No proxies yet") with the reason discarded. Only a
+// bare envelope counts: a payload carrying real data beside an `error`
+// field (a key-test verdict {ok:false, valid:false, error}) is data the
+// caller renders, not an envelope to throw.
+const errorEnvelope = (j) => {
+  const o = obj(j);
+  const err = o.error;
+  const has = (typeof err === 'string' && err.trim()) || (err && typeof err === 'object' && err.message);
+  if (!has) return false;
+  const meta = new Set(['error', 'detail', 'message', 'code', 'type', 'field', 'param', 'status', 'ok']);
+  return Object.keys(o).every((k) => meta.has(k));
+};
+window.errorEnvelope = errorEnvelope;
 // Like api(), but preserves the server's error detail. api() throws only
 // "path: HTTP n", which discards exactly the reason an operator needs.
 async function apiDetailed(path, opts = {}) {
@@ -109,13 +134,20 @@ async function apiDetailed(path, opts = {}) {
   // appeared to snap back off because its PUT went through here).
   if (opts.method && opts.method !== 'GET' && window.__apiCache) window.__apiCache.clear();
   const headers = Object.assign({}, opts.headers || {});
+  const timedOut = () => new Error('Request timed out — outcome unknown, check before retrying.');
   const r = await fetchTimed(path, { ...opts, headers }, 30000)
-    .catch((e) => { throw new Error(e && e.name === 'AbortError' ? 'Request timed out — outcome unknown, check before retrying.' : (e && e.message) || 'Network error'); });
+    .catch((e) => { throw e && e.name === 'AbortError' && !(opts.signal && opts.signal.aborted)
+      ? timedOut() : new Error((e && e.message) || 'Network error'); });
   if (opts.method && opts.method !== 'GET' && window.__apiCache) window.__apiCache.clear();
-  const text = await r.text().catch(() => '');
+  // The fetchTimed deadline still runs during the body read; an abort here
+  // is a timeout (or the caller's own abort), not an empty body.
+  const text = await r.text().catch((e) => {
+    if (e && e.name === 'AbortError' && !(opts.signal && opts.signal.aborted)) throw timedOut();
+    throw e;
+  });
   let j = null;
   try { j = text ? JSON.parse(text) : null; } catch { /* plain-text body */ }
-  if (!r.ok) {
+  if (!r.ok || errorEnvelope(j)) {
     if (r.status === 401) showLogin(true);
     throw new Error(j ? errorDetailFrom(j, r.status) : scrubDetail(text).trim().slice(0, 300) || ('HTTP ' + r.status));
   }
@@ -180,14 +212,17 @@ const subLabel = (k, fallback, keyOverride) =>
 async function readLogs({ limit = 200, days = 1, qs = '', cache } = {}) {
   const extra = qs ? '&' + qs : '';
   const opts = cache === false ? { cache: false } : {};
+  let historyError = null;
   try {
     const h = await api('/v1/history?limit=' + limit + '&days=' + days + extra, opts);
     const rows = arr(obj(h).entries);
     if (rows.length) return { logs: rows, source: 'durable', total: h.total ?? rows.length };
-  } catch { /* fall through to the ring */ }
+  } catch (e) { historyError = (e && e.message) || 'history unavailable'; }
   const r = await api('/v1/logs?limit=' + limit + extra, opts);
   const rows = arr(obj(r).logs);
-  return { logs: rows, source: 'ring', total: rows.length };
+  // Ring data after a history failure must not pose as the durable answer:
+  // carry the failure so callers can label the source honestly.
+  return { logs: rows, source: 'ring', total: rows.length, historyError };
 }
 
 // Shared GET cache (also used by ui/kit.js useApi): in-flight dedupe plus
@@ -213,76 +248,114 @@ function pruneApiCache() {
 async function api(path, opts = {}) {
   const isGet = !opts.method || opts.method === 'GET';
   if (!isGet) window.__apiCache.clear();
-  if (isGet && opts.cache !== false) {
-    const hit = window.__apiCache.get(path);
+  if (!isGet) return apiUncached(path, opts);
+  // The shared GET promise must not bake in one caller's signal or
+  // headers: aborting caller #1 used to kill caller #2's identical GET,
+  // and a header variant could be served another variant's payload. The
+  // underlying fetch runs detached (its own timeout still applies);
+  // each caller gets a view that honours only its own signal. Headers
+  // are part of the cache key for the same reason.
+  const headerKey = opts.headers && Object.keys(opts.headers).length
+    ? '\n' + JSON.stringify(Object.entries(opts.headers).sort(([a], [b]) => a < b ? -1 : 1))
+    : '';
+  const key = path + headerKey;
+  const view = (promise) => {
+    if (!opts.signal) return promise;
+    if (opts.signal.aborted) return Promise.reject(opts.signal.reason || new DOMException('aborted', 'AbortError'));
+    return Promise.race([promise, new Promise((_, rej) => {
+      opts.signal.addEventListener('abort',
+        () => rej(opts.signal.reason || new DOMException('aborted', 'AbortError')), { once: true });
+    })]);
+  };
+  if (opts.signal && opts.signal.aborted) return view(Promise.resolve());
+  if (opts.cache !== false) {
+    const hit = window.__apiCache.get(key);
     if (hit && Date.now() - hit.at < API_CACHE_TTL_MS) {
-      window.__apiCache.delete(path);
-      window.__apiCache.set(path, hit);
-      return hit.promise;
+      window.__apiCache.delete(key);
+      window.__apiCache.set(key, hit);
+      return view(hit.promise);
     }
-    if (hit) window.__apiCache.delete(path);
+    if (hit) window.__apiCache.delete(key);
   }
-  const promise = apiUncached(path, opts);
-  if (isGet && opts.cache !== false) {
-    window.__apiCache.set(path, { at: Date.now(), promise });
-    promise.catch(() => {
-      const cur = window.__apiCache.get(path);
-      if (cur && cur.promise === promise) window.__apiCache.delete(path);
-    });
-    pruneApiCache();
-  }
-  return promise;
+  const { signal, ...detached } = opts;
+  const promise = apiUncached(path, detached);
+  // A cache:false caller bypasses the read but its fresh result still
+  // replaces the entry, so the next caller is not served pre-refresh data.
+  window.__apiCache.set(key, { at: Date.now(), promise });
+  promise.catch(() => {
+    const cur = window.__apiCache.get(key);
+    if (cur && cur.promise === promise) window.__apiCache.delete(key);
+  });
+  pruneApiCache();
+  return view(promise);
 }
 
 async function apiUncached(path, opts = {}) {
   const headers = Object.assign({}, opts.headers || {});
-  const { timeoutMs, cache, ...rest } = opts;
+  const { timeoutMs, cache, signal: callerSignal, ...rest } = opts;
   if (typeof cache === 'string') rest.cache = cache;
   const isGet = !rest.method || rest.method === 'GET' || rest.method === 'HEAD';
   // Reads 20s, writes 30s by default: a hung endpoint must surface as an
-  // error, not an eternal busy Save. timeoutMs 0 disables; caller
-  // signals still win.
+  // error, not an eternal busy Save. timeoutMs 0 disables the deadline;
+  // a caller signal is combined with it, never a reason to drop it. The
+  // deadline covers the body read, not just the headers.
   const limit = timeoutMs !== undefined ? timeoutMs : (isGet ? 20000 : 30000);
-  const doFetch = async () => {
-    let signal = rest.signal;
+  const attempt = async () => {
+    let timedOut = false;
+    let signal = callerSignal;
     let timer = null;
-    if (limit > 0 && !signal && typeof AbortController !== 'undefined') {
+    if (typeof AbortController !== 'undefined' && (limit > 0 || callerSignal)) {
       const ctl = new AbortController();
       signal = ctl.signal;
-      timer = setTimeout(() => ctl.abort(), limit);
+      if (callerSignal) {
+        if (callerSignal.aborted) ctl.abort(callerSignal.reason);
+        else callerSignal.addEventListener('abort', () => ctl.abort(callerSignal.reason), { once: true });
+      }
+      if (limit > 0) timer = setTimeout(() => { timedOut = true; ctl.abort(); }, limit);
     }
-    try { return await fetch(path, { ...rest, headers, signal }); }
-    catch (e) {
+    try {
+      const r = await fetch(path, { ...rest, headers, signal });
+      const text = await r.text();
+      let j = null;
+      try { j = text ? JSON.parse(text) : null; } catch { /* plain-text body */ }
+      return { r, text, j };
+    } catch (e) {
       if (e && e.name === 'AbortError') {
-        throw new Error(isGet
-          ? path + ': timed out after ' + Math.round(limit / 1000) + 's'
-          : 'Request timed out — outcome unknown, check before retrying.');
+        if (timedOut) {
+          throw new Error(isGet
+            ? path + ': timed out after ' + (limit >= 1000 ? Math.round(limit / 1000) + 's' : limit + 'ms')
+            : 'Request timed out — outcome unknown, check before retrying.');
+        }
+        // The caller's own abort keeps its name/reason so callers can
+        // tell "I cancelled" from "the gateway hung".
+        throw e;
       }
       throw e;
     } finally { if (timer) clearTimeout(timer); }
   };
-  const parse = async (r) => {
-    const text = await r.text().catch(() => '');
-    let j = null;
-    try { j = text ? JSON.parse(text) : null; } catch { /* plain-text body */ }
-    if (!r.ok) {
+  const settle = ({ r, text, j }) => {
+    if (!r.ok || errorEnvelope(j)) {
       throw new Error(j ? errorDetailFrom(j, r.status)
         : scrubDetail(text).trim().slice(0, 300) || (path + ': HTTP ' + r.status));
     }
     return j;
   };
-  const r = await doFetch();
-  if (r.status === 401) {
+  const first = await attempt();
+  if (first.r.status === 401) {
     // Never replay a write: the first attempt may have landed, and a
     // blind replay duplicates creates. Reads retry once (cookie-only
-    // auth means no stale Bearer can suppress the cookie anymore).
+    // auth means no stale Bearer <redacted> suppress the cookie anymore).
+    // Either way the server's reason is kept, not replaced by a bare 401.
+    const detail = first.j ? errorDetailFrom(first.j, 401) : '';
     let me = null;
     try { me = await fetchTimed('/v1/auth/me').then((x) => x.json()); } catch { /* logged out */ }
-    if (!me || !me.authenticated) { showLogin(true); throw new Error(path + ': 401'); }
-    if (!isGet) throw new Error(path + ': 401 — not retried, check before resending.');
-    return parse(await doFetch());
+    if (!me || !me.authenticated) { showLogin(true); throw new Error(detail || path + ': 401'); }
+    if (!isGet) {
+      throw new Error((detail || path + ': 401') + ' — not retried, check before resending.');
+    }
+    return settle(await attempt());
   }
-  const out = await parse(r);
+  const out = settle(first);
   // Clear again after a write resolves: clearing only before let a
   // concurrent GET re-cache pre-write state for the TTL window.
   if (!isGet) window.__apiCache.clear();
@@ -638,6 +711,10 @@ function buildSidebar(filter) {
           a.setAttribute('aria-current', 'page');
         }
         a.addEventListener('click', (e) => {
+          // Ctrl/Cmd/Shift/Alt/middle click means "open in a new tab or
+          // window": let the browser follow the real href instead of
+          // hijacking it into an in-page navigation.
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
           e.preventDefault();
           nav.querySelectorAll('a').forEach((x) => { x.classList.remove('active'); x.removeAttribute('aria-current'); });
           a.classList.add('active');
@@ -791,13 +868,12 @@ function itemFromPath(pathname) {
       if (ITEM_PATH[it.id] === clean) return it;
     }
   }
-  // Fall back to segment matching so extra trailing segments still resolve.
-  for (const sec of NAV) {
-    for (const it of sec.items) {
-      if (it.href) continue;
-      const p = ITEM_PATH[it.id];
-      if (p && clean.startsWith(p + '/')) return it;
-    }
+  // Exact paths only: a prefix fallback silently landed typo'd subpaths
+  // (/dashboard/logs/anything, /dashboard/settings/general/typo) on the
+  // parent page and rewrote the URL, hiding the mistake. The one real
+  // sub-route is a provider detail, /dashboard/providers/<id>.
+  if (/^\/dashboard\/providers\/[^/]+$/.test(clean)) {
+    for (const sec of NAV) for (const it of sec.items) if (it.id === 'providers') return it;
   }
   return null;
 }
@@ -849,6 +925,17 @@ function navItemFor(pageId, preferId) {
 //
 // NOTE: `setPage` takes the page id, not the item id. The URL is derived from
 // the item the user clicked, then the path is parsed back on refresh/deep link.
+// A ?tab= value is only honoured when the page actually has that tab.
+// Storing garbage rendered the default tab while syncPath wrote
+// ?tab=garbage back into the URL forever. HOST_TABS is defined below;
+// this is only called after the script has fully loaded.
+function validTabFor(pageId, tab) {
+  if (!tab || typeof tab !== 'string') return null;
+  if (pageId === 'quota') return ['overview', 'limits', 'share'].includes(tab) ? tab : null;
+  if (pageId === 'logs') return ['requests', 'export'].includes(tab) ? tab : null;
+  const tabs = HOST_TABS[pageId];
+  return tabs && tabs.some(([tid]) => tid === tab) ? tab : null;
+}
 function pageFromPath() {
   if (location.pathname === '/home' || location.pathname === '/dashboard' || location.pathname === '/dashboard/') return 'home';
   const section = ANALYTICS_SECTION_BY_PATH[location.pathname.replace(/\/+$/, '')];
@@ -868,10 +955,10 @@ function pageFromPath() {
   if (HOST_BY_PATH[cleanPath]) { const [host, tab] = HOST_BY_PATH[cleanPath];
     window.__hostTab = { ...(window.__hostTab || {}), [host]: tab }; return host; }
   if (tabParam) {
-    if (cleanPath === '/dashboard/quota') window.__quotaTab = tabParam;
-    else if (cleanPath === '/dashboard/logs') window.__logsTab = tabParam;
+    if (cleanPath === '/dashboard/quota') window.__quotaTab = validTabFor('quota', tabParam) || 'overview';
+    else if (cleanPath === '/dashboard/logs') window.__logsTab = validTabFor('logs', tabParam) || 'requests';
     else { const it0 = itemFromPath(location.pathname);
-      if (it0) window.__hostTab = { ...(window.__hostTab || {}), [it0.p]: tabParam }; }
+      if (it0) window.__hostTab = { ...(window.__hostTab || {}), [it0.p]: validTabFor(it0.p, tabParam) }; }
   } else {
     // Back to the bare path means the default tab — clear stale tab state
     // or the page re-canonicalises the URL back to the tab we left.
@@ -898,9 +985,12 @@ function syncPath(id, itemId, { push = false, search = null } = {}) {
   }
   let want = (id === 'usage' && window.__analyticsSection && ANALYTICS_SECTION_PATH[window.__analyticsSection])
     || (id === 'combostudio' ? '/dashboard/combos/live' : itemPath(target));
-  const tabQ = id === 'quota' && window.__quotaTab && window.__quotaTab !== 'overview' ? window.__quotaTab
-    : id === 'logs' && window.__logsTab && window.__logsTab !== 'requests' ? window.__logsTab
+  const rawTab = id === 'quota' ? window.__quotaTab
+    : id === 'logs' ? window.__logsTab
     : (window.__hostTab && window.__hostTab[id]) || null;
+  const validTab = validTabFor(id, rawTab);
+  const tabQ = validTab && validTab !== 'overview' && validTab !== 'requests' && validTab !== 'main'
+    ? validTab : null;
   if (tabQ) want += '?tab=' + encodeURIComponent(tabQ);
   // A provider detail is a sub-route of Providers: re-rendering the page
   // (language switch, refresh) must not rewrite its URL back to the list.
@@ -909,7 +999,12 @@ function syncPath(id, itemId, { push = false, search = null } = {}) {
   if (!push && id === 'providers' && /^\/dashboard\/providers\/[^/]+\/?$/.test(location.pathname)
       && !location.pathname.endsWith('/services')) want = location.pathname;
   const current = itemFromPath(location.pathname);
-  if ((location.pathname + location.search) !== want && !(current && current.id === target && !tabQ && id !== 'combostudio')) {
+  // An alias path for the same entry (/dashboard/usage) is left as typed,
+  // unless the URL carries a ?tab= this page does not have — that stale
+  // param is canonicalised away instead of preserved forever.
+  const staleTab = new URLSearchParams(location.search).has('tab') && !tabQ;
+  if ((location.pathname + location.search) !== want
+      && (staleTab || !(current && current.id === target && !tabQ && id !== 'combostudio'))) {
     if (push) history.pushState(null, '', want);
     else history.replaceState(history.state, '', want);
   }
@@ -993,10 +1088,34 @@ window.__pageGen = 0;
 function runPageCleanups() {
   const list = window.__pageCleanups.splice(0);
   for (const fn of list) { try { fn(); } catch { /* teardown must not block nav */ } }
+  // Body-appended overlays (boot dialogs, select lists, the legacy modal)
+  // are not inside #page, so wiping #page alone left them floating over
+  // the next page with Escape no longer reaching them.
+  if (window.uiCloseDialogs) { try { window.uiCloseDialogs(); } catch { /* noop */ } }
+  if (window.uiCloseSelects) { try { window.uiCloseSelects(); } catch { /* noop */ } }
+  const legacy = document.getElementById('modal');
+  if (legacy) legacy.style.display = 'none';
+}
+// Error boundary surface: replaces the page (never appends under a
+// skeleton or the previous page) and offers in-place retry before the
+// nuclear full Reload.
+function renderPageError(crumb, id, itemId, e) {
+  const host = $('page');
+  if (!host) return;
+  host.innerHTML = crumb
+    + '<div class="ui-card"><div class="ui-card-body">'
+    + '<div class="ui-error" role="alert">This page failed to load: '
+    + esc(plainErrorText(e && e.message) || 'unknown error') + '</div>'
+    + '<p style="margin:var(--sp-3) 0 0;display:flex;gap:var(--sp-2);flex-wrap:wrap">'
+    + '<button type="button" class="ui-btn primary" data-page-retry>Retry</button>'
+    + '<button type="button" class="ui-btn ghost" data-page-reload>Reload</button>'
+    + '</p></div></div>';
+  const retry = host.querySelector('[data-page-retry]');
+  if (retry) retry.addEventListener('click', () => setPage(id, { itemId }));
+  const reload = host.querySelector('[data-page-reload]');
+  if (reload) reload.addEventListener('click', () => location.reload());
 }
 function setPage(id, { sync = true, itemId = null, push = false, search = null } = {}) {
-  runPageCleanups();
-  const gen = ++window.__pageGen;
   if (ANALYTICS_SECTION_BY_PAGE[id]) {
     window.__analyticsSection = ANALYTICS_SECTION_BY_PAGE[id];
     id = 'usage'; itemId = 'analytics';
@@ -1019,6 +1138,11 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
   wrapHostTabs(id);
   const p = PAGES[id];
   if (!p) return;
+  // Only a call that actually navigates may consume the current page's
+  // teardown. Running cleanups before the BOOT_READY/page-exists checks
+  // unmounted a page that stayed on screen (boot setLang, unknown ids).
+  runPageCleanups();
+  const gen = ++window.__pageGen;
   if (itemId) CURRENT_ITEM = itemId;
   else if (!itemId && CURRENT_ITEM) {
     // Clicking a different page should drop the old item highlight; a page
@@ -1053,21 +1177,26 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
     <span>${esc((sectionOf && sectionOf.title) ? label(sectionOf.k, sectionOf.title) : '')}</span>
     <span class="material-symbols-outlined" style="font-size:14px">chevron_right</span>
     <b>${esc(it ? label(it.k, it.label) : p.title)}</b></div>`;
-  $('page').innerHTML = crumb + p.body();
-  $('page').querySelectorAll('[data-goto]').forEach((el) => {
-    el.addEventListener('click', () => setPage(el.dataset.goto, { push: true }));
-  });
-  if (p.after) {
-    // Error boundary: a throwing/rejecting after() must not leave a
-    // permanent skeleton under the new title.
-    Promise.resolve().then(() => p.after()).catch((e) => {
-      if (gen !== window.__pageGen) return;
-      const host = $('page');
-      if (host) host.insertAdjacentHTML('beforeend',
-        '<div class="ui-error" role="alert">This page failed to load: '
-        + esc(plainErrorText(e && e.message) || 'unknown error')
-        + ' <button type="button" class="ui-btn ui-btn-sm" onclick="location.reload()">Reload</button></div>');
+  // Error boundary around body() too: a throwing body used to leave the
+  // previous page sitting under the new title. Host-tab bodies call the
+  // sub-page body() inside this same expression, so they are covered.
+  let bodyFailed = false;
+  try {
+    $('page').innerHTML = crumb + p.body();
+  } catch (e) {
+    bodyFailed = true;
+    renderPageError(crumb, id, (it && it.id) || itemId, e);
+  }
+  if (!bodyFailed) {
+    $('page').querySelectorAll('[data-goto]').forEach((el) => {
+      el.addEventListener('click', () => setPage(el.dataset.goto, { push: true }));
     });
+    if (p.after) {
+      Promise.resolve().then(() => p.after()).catch((e) => {
+        if (gen !== window.__pageGen) return;
+        renderPageError(crumb, id, (it && it.id) || itemId, e);
+      });
+    }
   }
   // Write the URL from the entry we actually resolved (`it`), not the raw
   // argument — on a deep link like /dashboard/logs/activity the caller passes
@@ -1084,10 +1213,32 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
 function statusBadge(s) { return `<span class="${s < 400 ? 's-ok' : 's-err'}">${s}</span>`; }
 function fmtUptime(s) { return s < 60 ? s + 's' : s < 3600 ? Math.floor(s / 60) + 'm' : Math.floor(s / 3600) + 'h'; }
 function fmtKb(kb) { return kb >= 1048576 ? (kb / 1048576).toFixed(1) + ' GB' : Math.round(kb / 1024) + ' MB'; }
+// Single toast owner. boot.js uiToast delegates here; two implementations
+// sharing #toast with separate timers let either hide the other's message
+// early, and error persistence depended on which dialect a page spoke.
+// #toast itself is visual only: flipping role alert<->status on the same
+// node after setting text made screen-reader announcement unreliable, so
+// announcements go through two persistent live regions (the same ids
+// boot.js announce() uses).
+function toastLiveRegion(kind) {
+  const id = 'ui-live-' + kind;
+  let el = document.getElementById(id);
+  if (!el) {
+    el = document.createElement('div');
+    el.id = id;
+    el.className = 'sr-only';
+    el.setAttribute('role', kind === 'assertive' ? 'alert' : 'status');
+    el.setAttribute('aria-live', kind);
+    document.body.appendChild(el);
+  }
+  return el;
+}
 function toast(msg, ok = true, actionLabel, onAction) {
   const t = $('toast');
-  const raw = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved ✓' : 'error'));
-  t.textContent = ok ? raw : (plainErrorText(raw) || 'Something went wrong.');
+  const raw = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved \u2713' : 'error'));
+  const text = ok ? raw : (plainErrorText(raw) || 'Something went wrong.');
+  t.removeAttribute('role');
+  t.textContent = text;
   t.style.background = ok ? 'var(--ok)' : 'var(--bad)';
   t.style.pointerEvents = actionLabel ? 'auto' : 'none';
   if (actionLabel && onAction) {
@@ -1098,7 +1249,9 @@ function toast(msg, ok = true, actionLabel, onAction) {
     b.addEventListener('click', () => { t.style.opacity = 0; t.style.pointerEvents = 'none'; onAction(); });
     t.appendChild(b);
   }
-  t.setAttribute('role', ok ? 'status' : 'alert');
+  const live = toastLiveRegion(ok ? 'polite' : 'assertive');
+  live.textContent = '';
+  requestAnimationFrame(() => { live.textContent = actionLabel ? text + ' ' + actionLabel : text; });
   t.style.opacity = 1;
   clearTimeout(t.__hide);
   t.__hide = setTimeout(() => { t.style.opacity = 0; t.style.pointerEvents = 'none'; },
@@ -1190,7 +1343,10 @@ PAGES.home = {
       drawHomeLogs(logs, cw);
     };
     await refresh();
-    if (CURRENT_PAGE === 'home') HOME_TIMER = setInterval(() => refresh(true), 3000);
+    if (CURRENT_PAGE === 'home') {
+      HOME_TIMER = setInterval(() => refresh(true), 3000);
+      window.__pageCleanups.push(stopHomePolling);
+    }
   },
 };
 
@@ -1858,8 +2014,12 @@ PAGES.compression = {
       if (el.id === 'cp-lrc-profile') scalarDraft.lrcProfile = el.value;
       try { refreshPresetState(); } catch (_) {}
     };
-    document.addEventListener('input', onFormEdit);
-    document.addEventListener('change', onFormEdit);
+    // Registered teardown: these document listeners used to accumulate
+    // one pair per visit, kept alive by their closures forever.
+    const formEditAbort = new AbortController();
+    document.addEventListener('input', onFormEdit, { signal: formEditAbort.signal });
+    document.addEventListener('change', onFormEdit, { signal: formEditAbort.signal });
+    window.__pageCleanups.push(() => formEditAbort.abort());
 
     const summary = () => {
       if (!c) return;
@@ -3665,6 +3825,9 @@ PAGES.storage = {
             + (p.dry_run ? ' · preview, nothing written yet' : '');
         } catch { /* progress is best-effort; the request itself is truth */ }
       }, 700);
+      // Leaving the page stops the progress poll; the upload itself is
+      // the gateway's business and its result is read on return.
+      window.__pageCleanups.push(() => clearInterval(poll));
       const { status, j } = await new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/v1/backup/restore' + q);
@@ -4828,23 +4991,51 @@ async function bootAuth() {
   // login handlers
   let loginLockUntil = 0;
   let loginLockTimer = null;
+  let loginBusy = false;
+  const fmtWait = (sec) => sec >= 3600
+    ? Math.floor(sec / 3600) + 'h ' + Math.ceil((sec % 3600) / 60) + 'm'
+    : sec >= 120 ? Math.ceil(sec / 60) + 'm' : sec + 's';
+  // Single writer of the login controls' disabled state: the countdown
+  // interval and the submit handler's finally used to race each other.
   const paintLoginLock = () => {
     const left = Math.max(0, Math.ceil((loginLockUntil - Date.now()) / 1000));
-    $('login-btn').disabled = left > 0;
+    $('login-btn').disabled = loginBusy || left > 0;
     $('login-password').disabled = left > 0;
     if (left > 0) {
-      $('login-error').textContent = 'Too many failed attempts — try again in ' + left + 's.';
+      $('login-error').textContent = 'Too many failed attempts \u2014 try again in ' + fmtWait(left) + '.';
       if (!loginLockTimer) loginLockTimer = setInterval(paintLoginLock, 500);
     } else if (loginLockTimer) {
       clearInterval(loginLockTimer); loginLockTimer = null;
       $('login-error').textContent = '';
     }
   };
+  // Retry-After is seconds (or an HTTP date) by spec, and the gateway
+  // sends exactly that. Body fields are only trusted with explicit units:
+  // *Seconds is seconds, *Ms is milliseconds, a bare retry_after is
+  // seconds. Never guess the unit from magnitude \u2014 a legitimate
+  // 10800s lockout rendered as 11s and re-enabled into another 429.
+  const loginWaitSeconds = async (r) => {
+    const header = r.headers.get('retry-after');
+    if (header) {
+      const secs = Number(header);
+      if (Number.isFinite(secs) && secs > 0) return Math.ceil(secs);
+      const when = Date.parse(header);
+      if (Number.isFinite(when) && when > Date.now()) return Math.ceil((when - Date.now()) / 1000);
+    }
+    const v = await r.json().catch(() => null);
+    const o = obj(v);
+    const secField = Number(o.retryAfterSeconds ?? o.retry_after_seconds ?? o.retryAfter ?? o.retry_after);
+    if (Number.isFinite(secField) && secField > 0) return Math.ceil(secField);
+    const msField = Number(o.retryAfterMs ?? o.retry_after_ms);
+    if (Number.isFinite(msField) && msField > 0) return Math.ceil(msField / 1000);
+    return 60;
+  };
   $('login-btn').addEventListener('click', async () => {
-    if (Date.now() < loginLockUntil || $('login-btn').disabled) return;
-    $('login-btn').disabled = true;
+    if (loginBusy || Date.now() < loginLockUntil) return;
+    loginBusy = true;
+    paintLoginLock();
     try {
-      const r = await fetch('/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: $('login-password').value }) });
+      const r = await fetchTimed('/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: $('login-password').value }) }, 30000);
       if (r.ok) {
         const v = await r.json();
         // Cookie-only: ignore v.token, never store it in localStorage.
@@ -4859,18 +5050,14 @@ async function bootAuth() {
         }
         setPage(pageFromPath() || 'home', { sync: false });
       } else if (r.status === 429) {
-        let wait = Number(r.headers.get('retry-after'));
-        if (!Number.isFinite(wait) || wait <= 0) {
-          const v = await r.json().catch(() => null);
-          wait = Number(v && (v.retryAfterSeconds ?? v.retry_after_seconds ?? v.retryAfter ?? v.retry_after));
-          if (wait > 10000) wait = Math.ceil(wait / 1000); // ms-shaped value
-        }
-        if (!Number.isFinite(wait) || wait <= 0) wait = 60;
-        loginLockUntil = Date.now() + wait * 1000;
-        paintLoginLock();
-      } else $('login-error').textContent = r.status === 401 ? 'invalid password' : 'HTTP ' + r.status;
-    } catch (e) { $('login-error').textContent = String(e); }
-    finally { if (Date.now() >= loginLockUntil) $('login-btn').disabled = false; }
+        loginLockUntil = Date.now() + (await loginWaitSeconds(r)) * 1000;
+      } else {
+        const v = await r.json().catch(() => null);
+        $('login-error').textContent = r.status === 401 ? 'invalid password'
+          : (v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status);
+      }
+    } catch (e) { $('login-error').textContent = plainErrorText(e && e.message) || String(e); }
+    finally { loginBusy = false; paintLoginLock(); }
   });
   $('login-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('login-btn').click(); });
   $('logout').classList.add('hidden');
@@ -4892,13 +5079,22 @@ async function bootAuth() {
     // form must send what was actually typed. Hardcoding 'CHANGEME' here made
     // the button untestable by design: it could only ever fail with 401.
     const cur = ($('cur-pw') && $('cur-pw').value) || '';
-    const r = await fetch('/v1/auth/change-password', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ current_password: cur, new_password: np }),
-    });
-    if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; }
-    else { $('pw-msg').innerHTML = '<span class="s-err">change failed (HTTP ' + r.status + ')</span>'; }
+    try {
+      const r = await fetchTimed('/v1/auth/change-password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ current_password: cur, new_password: np }),
+      }, 30000);
+      if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; }
+      else {
+        const v = await r.json().catch(() => null);
+        $('pw-msg').innerHTML = '<span class="s-err">change failed: '
+          + esc(v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status) + '</span>';
+      }
+    } catch (e) {
+      $('pw-msg').innerHTML = '<span class="s-err">change failed: '
+        + esc(plainErrorText(e && e.message) || 'network error') + '</span>';
+    }
   });
   // language selector (flag + native name picks, LanguageSelector parity)
   const RTL = ['ar', 'fa', 'he', 'ur'];
@@ -5029,12 +5225,13 @@ async function bootAuth() {
     const which = action === 'restart' ? (T('sidebar.restart') || 'Restart service') : (T('sidebar.shutdown') || 'Stop service');
     if (!window.uiArmConfirm(btn, 'Confirm ' + (action === 'restart' ? 'restart' : 'stop'))) return;
     try {
-      const r = await fetch('/v1/admin/service/' + action, {
-        method: 'POST',
-        
-      });
-      toast(r.ok ? which + ' …' : 'HTTP ' + r.status, r.ok);
-    } catch (e) { toast(String(e), false); }
+      const r = await fetchTimed('/v1/admin/service/' + action, { method: 'POST' }, 30000);
+      if (r.ok) toast(which + ' \u2026', true);
+      else {
+        const v = await r.json().catch(() => null);
+        toast(v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status, false);
+      }
+    } catch (e) { toast((e && e.message) || String(e), false); }
   };
   $('svc-restart').addEventListener('click', (e) => serviceAction('restart', e.currentTarget));
   $('svc-stop').addEventListener('click', (e) => serviceAction('stop', e.currentTarget));

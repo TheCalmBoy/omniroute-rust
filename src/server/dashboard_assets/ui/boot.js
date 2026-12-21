@@ -169,21 +169,23 @@
     requestAnimationFrame(() => { el.textContent = String(msg == null ? '' : msg); });
   }
 
-  // Toast on the existing #toast element, but announced and with a single
-  // timer (the legacy toast() stacked timeouts, so a second message could
-  // be hidden early by the first one's timer).
-  let toastTimer = null;
+  // One toast owner: app.js toast() owns #toast, its timer, and the live
+  // regions. This used to be a second implementation with its own timer
+  // (2.4s even for errors), so either dialect could hide the other's
+  // message early. Delegate; the fallback only runs if app.js failed.
   function uiToast(msg, ok = true) {
-    const raw = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved ✓' : 'error'));
+    if (typeof window.toast === 'function') { window.toast(msg, ok); return; }
+    const raw = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved \u2713' : 'error'));
     const text = ok ? raw
       : ((typeof plainErrorText === 'function' ? plainErrorText(raw) : raw) || 'Something went wrong.');
     const t = document.getElementById('toast');
     if (t) {
+      t.removeAttribute('role');
       t.textContent = text;
       t.style.background = ok ? 'var(--ok)' : 'var(--bad)';
       t.style.opacity = 1;
-      if (toastTimer) clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => { t.style.opacity = 0; }, 2400);
+      clearTimeout(t.__hide);
+      t.__hide = setTimeout(() => { t.style.opacity = 0; }, ok ? 2400 : 8000);
     }
     announce(text, !ok);
   }
@@ -591,6 +593,9 @@
     }
   }
   window.uiSyncBootGuards = syncBootGuards;
+  // SPA navigation (app.js setPage) closes body-appended dialogs so they
+  // cannot float orphaned over the next page.
+  window.uiCloseDialogs = () => { while (dialogStack.length) closeDialog(); };
   ['login-screen', 'app', 'boot-error'].forEach((id) => {
     const el = document.getElementById(id);
     if (el) new MutationObserver(syncBootGuards)
@@ -610,6 +615,18 @@
   // styled button + listbox drives it. Works for classic and Preact pages.
   let cselectSeq = 0;
   const cselectClosers = new Set();
+  const cselectTracked = new Set();
+  // Page navigation replaces #page wholesale; sweep selects that are no
+  // longer connected, disconnecting their observers and closing any list
+  // they left open on <body>.
+  function pruneCselects() {
+    for (const entry of [...cselectTracked]) {
+      if (entry.sel.isConnected) continue;
+      entry.observer.disconnect();
+      try { entry.close(); } catch (e) { /* already gone */ }
+      cselectTracked.delete(entry);
+    }
+  }
   // Dialog close / login / popstate purge any open select list: it lives on
   // <body>, so removing its dialog would otherwise orphan it on screen.
   window.uiCloseSelects = () => { [...cselectClosers].forEach((fn) => fn()); };
@@ -722,8 +739,13 @@
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); open(); }
     });
     sel.addEventListener('change', sync);
-    new MutationObserver(sync).observe(sel, { childList: true, attributes: true,
+    // Tracked so the observer can be disconnected when the select leaves
+    // the DOM; an untracked observer retained every select (and its
+    // closure) from every page visit forever.
+    const observer = new MutationObserver(sync);
+    observer.observe(sel, { childList: true, attributes: true,
       attributeFilter: ['disabled'] });
+    cselectTracked.add({ sel, observer, close });
     sync();
   }
   function enhanceSelects(root) {
@@ -736,6 +758,7 @@
       if (n.tagName === 'SELECT') enhanceSelect(n);
       else if (n.querySelectorAll) enhanceSelects(n);
     }
+    pruneCselects();
   }).observe(document.documentElement, { childList: true, subtree: true });
   if (document.readyState === 'loading')
     document.addEventListener('DOMContentLoaded', () => enhanceSelects());

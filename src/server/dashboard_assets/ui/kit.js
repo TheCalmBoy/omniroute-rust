@@ -513,8 +513,24 @@ export function useApi(path, deps = []) {
             if (r.status === 401 && typeof window.showLogin === 'function') {
               window.showLogin(true);
             }
-            if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-            return await r.json();
+            // Same error contract as app.js api(): keep the server's
+            // reason (errorDetailFrom), treat a 200 error envelope as a
+            // failure, and let the deadline cover the body read. A bare
+            // "400 Bad Request" discarded exactly what the operator
+            // needs; r.json() on a plain-text body threw SyntaxError.
+            const text = await r.text();
+            let j = null;
+            try { j = text ? JSON.parse(text) : null; } catch { /* plain-text body */ }
+            const envelope = typeof window.errorEnvelope === 'function' && window.errorEnvelope(j);
+            if (!r.ok || envelope) {
+              throw new Error(j && typeof window.errorDetailFrom === 'function'
+                ? window.errorDetailFrom(j, r.status)
+                : ((typeof window.plainErrorText === 'function' ? window.plainErrorText(text) : text.trim().slice(0, 300)) || `${r.status} ${r.statusText}`));
+            }
+            return j;
+          } catch (e) {
+            if (e && e.name === 'AbortError') throw new Error(path + ': timed out after 20s');
+            throw e;
           } finally { clearTimeout(timer); }
         })();
     if (!fresh) {
