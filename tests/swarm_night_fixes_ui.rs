@@ -1,6 +1,6 @@
 // Night swarm UI fixes: combo editor overlap (B2), deep links (B3),
 // backup export verify (D-02), save error detail (D-03),
-// change-password double POST (D-05), logout auth header (D-06).
+// change-password double POST (D-05), cookie-only logout (D-06).
 const APP_JS: &str = include_str!("../src/server/dashboard_assets/app.js");
 const COMBOS_JS: &str = include_str!("../src/server/dashboard_assets/pages/combos.js");
 const SETTINGS_JS: &str = include_str!("../src/server/dashboard_assets/pages/settings.js");
@@ -48,11 +48,15 @@ fn settings_and_compression_saves_keep_backend_detail() {
 }
 
 #[test]
-fn change_password_posts_once_and_logout_sends_the_token() {
+fn change_password_posts_once_and_logout_is_cookie_only() {
     // api() retries a 401 while the session is valid: wrong current
     // password must go through direct fetch like vault/CORS.
     assert!(!SETTINGS_JS.contains("await api('/v1/auth/change-password'"));
     assert!(SETTINGS_JS.contains("await fetch('/v1/auth/change-password'"));
-    assert!(APP_JS.contains("await fetch('/v1/auth/logout', { method: 'POST',"));
-    assert!(APP_JS.contains("headers: tok ? { authorization: 'Bearer ' + tok } : {}"));
+    // Cookie-only auth: logout sends no Bearer token (the HttpOnly
+    // session cookie rides the same-origin fetch) and purges the
+    // service-worker cache so shell state does not outlive the session.
+    assert!(APP_JS.contains("await fetch('/v1/auth/logout', { method: 'POST' })"));
+    assert!(!APP_JS.contains("headers: tok ? { authorization: 'Bearer ' + tok } : {}"));
+    assert!(APP_JS.contains("k.startsWith('omniroute-dashboard-')"));
 }

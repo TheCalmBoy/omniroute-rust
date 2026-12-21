@@ -1,6 +1,6 @@
 # OmniRoute GUI (Tauri)
 
-Desktop shell replacing `electron/`: window + tray + gateway supervisor +
+Desktop shell: window + tray + gateway supervisor +
 autostart, using the OS webview (WebKitGTK on Linux). The gateway stays a
 separate process — the shell spawns `omniroute serve --no-open`, waits for
 `/healthz`, and loads the embedded dashboard from `127.0.0.1:20129`. A

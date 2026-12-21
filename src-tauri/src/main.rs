@@ -72,8 +72,12 @@ fn should_spawn(has_child: bool, capped: bool, stopped_cleanly: bool) -> bool {
 fn port() -> u16 {
     for key in ["OMNIROUTE_PORT", "PORT"] {
         if let Ok(v) = std::env::var(key) {
-            if let Ok(p) = v.trim().parse() {
-                return p;
+            if let Ok(p) = v.trim().parse::<u16>() {
+                // Port 0 binds an undiscoverable ephemeral port; the
+                // shell would probe the wrong place forever.
+                if p != 0 {
+                    return p;
+                }
             }
         }
     }
@@ -180,6 +184,10 @@ struct Inner {
     /// Latched by a clean exit 0; cleared by tray Restart or by a
     /// gateway answering on the port again.
     stopped_cleanly: bool,
+    /// True while the answering gateway is one we adopted, not spawned.
+    /// If it disappears (operator Shutdown), latch stopped instead of
+    /// resurrecting a replacement over the intentional stop.
+    adopted_external: bool,
     restarts: Vec<Instant>,
     status: String,
 }
@@ -200,6 +208,7 @@ impl Supervisor {
                 navigated: false,
                 restart_requested: false,
                 stopped_cleanly: false,
+                adopted_external: false,
                 restarts: Vec::new(),
                 status: "starting".into(),
             }),
@@ -256,8 +265,12 @@ impl Supervisor {
     fn spawn_gateway(&self) -> bool {
         let bin = gateway_binary();
         let mut cmd = Command::new(&bin);
-        cmd.args(["serve", "--port", &self.port.to_string(), "--no-open"])
-            .env("PORT", self.port.to_string());
+        // Force loopback: a stray HOST=0.0.0.0 in the desktop session
+        // or .env must not LAN-expose the GUI-spawned gateway. An
+        // adopted external gateway keeps its operator-chosen bind.
+        cmd.args(["serve", "--host", "127.0.0.1", "--port", &self.port.to_string(), "--no-open"])
+            .env("PORT", self.port.to_string())
+            .env("HOST", "127.0.0.1");
         // Pin the data dir like the systemd unit does. Inheriting the
         // desktop session unchecked let a generic DATA_DIR exported for
         // the TypeScript gateway redirect this gateway into the TS
@@ -372,6 +385,7 @@ fn supervise(app: tauri::AppHandle, sup: Arc<Supervisor>, status_item: MenuItem<
                 inner.stopped_cleanly = false;
                 if !has_child {
                     inner.owned = false; // external / systemd gateway
+                    inner.adopted_external = true;
                 }
                 // Re-adopt deliberately when the instance changed
                 // (restart or replacement): reload the dashboard.
@@ -411,6 +425,18 @@ fn supervise(app: tauri::AppHandle, sup: Arc<Supervisor>, status_item: MenuItem<
                 }
             }
         } else if !has_child {
+            {
+                let mut inner = sup.inner.lock().unwrap();
+                if inner.adopted_external && inner.instance_id.is_some() {
+                    // Adopted gateway stopped answering: intentional
+                    // stop until tray Restart, not a spawn trigger.
+                    inner.adopted_external = false;
+                    inner.instance_id = None;
+                    inner.navigated = false;
+                    inner.stopped_cleanly = true;
+                    inner.status = "stopped — Restart server to start".into();
+                }
+            }
             // Nothing healthy and nothing spawned: start our own, unless
             // the restart cap or a latched clean stop says stay down.
             let spawn = {
@@ -467,14 +493,19 @@ fn main() {
                 .min_inner_size(900.0, 600.0)
                 .background_color(tauri::window::Color(20, 18, 16, 255))
                 .visible(!hidden)
-                .on_navigation(|url| {
+                .on_navigation(move |url| {
                     // Dashboard + splash stay in-window; everything else
                     // goes to the system browser.
                     let host = url.host_str().unwrap_or("");
-                    if host == "127.0.0.1" || host == "localhost" || url.scheme() == "tauri" {
+                    if (url.scheme() == "http" && (host == "127.0.0.1" || host == "localhost")
+                        && url.port() == Some(port))
+                        || url.scheme() == "tauri"
+                    {
                         true
-                    } else {
+                    } else if url.scheme() == "https" || url.scheme() == "http" {
                         let _ = Command::new("xdg-open").arg(url.as_str()).spawn();
+                        false
+                    } else {
                         false
                     }
                 })

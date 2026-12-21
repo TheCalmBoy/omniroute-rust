@@ -84,7 +84,7 @@
 .pv2-mcard-top{display:flex;justify-content:space-between;gap:var(--sp-2);align-items:flex-start}
 .pv2-mname{overflow-wrap:anywhere;font-size:var(--fs-2);font-weight:650}
 .pv2-mtestslot{min-height:22px;display:flex;flex-wrap:wrap;align-items:flex-start;min-width:0} .pv2-mtestslot .ui-badge{max-width:100%;white-space:normal;overflow-wrap:anywhere;height:auto;line-height:1.35;text-align:left;border-radius:8px;padding:4px 8px}
-.pv2-qerr{color:#f2b04e;font-size:11.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0} .pv2-summary .warn{max-width:min(520px,100%);min-width:0;overflow:hidden;text-overflow:ellipsis}
+.pv2-qerr{color:var(--ui-warn);font-size:11.5px;line-height:1.35;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0} .pv2-summary .warn{max-width:min(520px,100%);min-width:0;overflow:hidden;text-overflow:ellipsis}
 .pv2-models li{border:1px solid var(--color-border);border-radius:var(--r-1);padding:6px 8px;font-size:var(--fs-2);overflow-wrap:anywhere}
 .pv2-stack{display:grid;gap:var(--sp-3)}
 .pv2-route-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:var(--sp-3)}
@@ -110,11 +110,11 @@
 .pv2-acct-name{font-size:14.5px;font-weight:700;letter-spacing:-.01em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .pv2-acct-meta{font-family:ui-monospace,monospace;font-size:11px;flex:none;color:var(--color-text-muted);white-space:nowrap}
 .pv2-dot{width:7px;height:7px;border-radius:50%;flex:none;background:#2fbf71}
-.pv2-acct-status{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:650;white-space:nowrap;color:#57d992}.pv2-acct-status.warn{color:#f2b04e}.pv2-acct-status.err{color:#ff7a72}.pv2-acct-status.off{color:var(--color-text-muted)}
+.pv2-acct-status{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:12px;font-weight:650;white-space:nowrap;color:var(--ui-ok)}.pv2-acct-status.warn{color:var(--ui-warn)}.pv2-acct-status.err{color:var(--ui-err)}.pv2-acct-status.off{color:var(--color-text-muted)}
 .pv2-dot.err{background:#f0564f;box-shadow:0 0 0 4px rgba(240,86,79,.13)} .pv2-dot.warn{background:#f2b04e;box-shadow:0 0 0 4px rgba(242,176,78,.13)} .pv2-dot.off{background:var(--color-text-muted);box-shadow:none}
 .pv2-acct-sub{display:flex;align-items:center;gap:6px;font-family:ui-monospace,monospace;font-size:11.5px;color:var(--color-text-muted);min-width:0}
 .pv2-acct-subtext{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
-.pv2-planchip{font-family:inherit;font-size:10.5px;padding:1px 7px;border-radius:999px;color:var(--color-primary);background:rgba(229,172,130,.14);white-space:nowrap;flex:none}.pv2-planchip.paid{color:#9ecbff;background:rgba(80,140,220,.16)}
+.pv2-planchip{font-family:inherit;font-size:10.5px;padding:1px 7px;border-radius:999px;color:var(--color-primary);background:rgba(229,172,130,.14);white-space:nowrap;flex:none}.pv2-planchip.paid{color:var(--ui-info);background:rgba(80,140,220,.16)}
 .pv2-acct-sub button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer} .pv2-acct-sub button:hover{color:var(--color-primary)}
 .pv2-acct .pv2-chips{flex-wrap:wrap;overflow:hidden;min-height:22px;gap:6px}
 .pv2-acct .ui-badge{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 0 auto}
@@ -163,7 +163,7 @@
 .pv2-qcell .cl{font-size:9.5px;color:var(--color-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 2px}
 .pv2-qcell .cv{font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 2px}
 .pv2-qcell .cv small{color:var(--color-text-muted);font-weight:500;font-size:10.5px}
-.pv2-qcell .cv.warn{color:#f2b04e}.pv2-qcell .cv.err{color:#ff7a72}.pv2-qcell .cv.unk{color:var(--color-text-muted)}
+.pv2-qcell .cv.warn{color:var(--ui-warn)}.pv2-qcell .cv.err{color:var(--ui-err)}.pv2-qcell .cv.unk{color:var(--color-text-muted)}
 .pv2-qcell .track{height:3px;margin:3px 4px 1px}
 .pv2-qnote{display:flex;align-items:center;gap:8px;min-height:20px}
 .pv2-qnote .note{color:var(--color-text-muted);font-size:11.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;min-width:0}
@@ -175,7 +175,7 @@
 .pv2-summary{border:1px solid var(--color-border);border-radius:11px;padding:9px 12px;background:var(--color-surface);font-variant-numeric:tabular-nums}
 .pv2-summary .sumhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px}
 .pv2-summary h3{margin:0;font-size:13px} .pv2-summary .sub{color:var(--color-text-muted);font-size:12px}
-.pv2-summary .warn{color:#f2b04e;font-size:12px;white-space:nowrap} .pv2-summary .sp{flex:1}
+.pv2-summary .warn{color:var(--ui-warn);font-size:12px;white-space:nowrap} .pv2-summary .sp{flex:1}
 .pv2-sumcells{display:grid;grid-template-columns:repeat(auto-fit,minmax(132px,1fr))}
 .pv2-sumcell{min-width:0;padding:0 10px;border-left:1px solid var(--color-border)}
 .pv2-sumcell:first-child{border-left:0;padding-left:0}
@@ -308,14 +308,14 @@
     if (!ignoreStale && c.last_error && /\b429\b|rate.?limit/i.test(c.last_error)) return { k:'cooldown', label:'Rate limited', tone:'warn' };
     if (!ignoreStale && c.last_error) return { k:'err', label:'Error', tone:'err' };
     const oa = oauthOf(c);
-    if (oa && oa.hasAccessToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
-    if (oa && oa.hasRefreshToken) return { k:'ok', label:'Connected (OAuth)', tone:'ok' };
+    if (oa && oa.hasAccessToken) return { k:'ok', label:'Configured (OAuth)', tone:'off' };
+    if (oa && oa.hasRefreshToken) return { k:'ok', label:'Configured (OAuth)', tone:'off' };
     if ((oa || isOauthProv(p)) && !cKey(c))
       return { k:'auth', label:'Not signed in', tone:'err' };
     if (isCookieProv(p) && !cKey(c) && !cBase(c))
       return { k:'auth', label:'No session cookie', tone:'err' };
     if (!cKey(c) && !cBase(c) && secOf(p || {}) !== 'no-auth') return { k:'nokey', label:'No key', tone:'err' };
-    return { k:'ok', label:'Connected', tone:'ok' };
+    return { k:'ok', label:'Configured', tone:'off' };
   }
 
   let seq = 0;
@@ -2285,6 +2285,7 @@
                 ${hasVerdict(c) ? testBadge(c)
                   : html`<${Badge} tone=${st.tone} dot>${st.label}<//>${testBadge(c)}`}
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
+                ${(c.freeLaneAccount || c.free_lane_account) && html`<${Badge}>free-lane account<//>`}
                 ${cProxy(c) ? html`<${Badge} title="Proxy for this account (masked; full value in Edit)">proxy: ${maskProxy(cProxy(c))}<//>`
                   : proxySel && proxySel.value ? html`<${Badge} title="No proxy on this account — the provider assignment applies">proxy: provider assignment<//>`
                   : html`<${Badge} title="No proxy on this account or provider — the global chain applies if it is on">proxy: none on account<//>`}
@@ -2332,6 +2333,7 @@
             : st.tone === 'err' ? 'err' : st.tone === 'warn' ? 'warn' : '';
           const dotCls = statusTone;
           const badges = [testBadge(c), pinBadge(c),
+            (c.freeLaneAccount || c.free_lane_account) ? html`<${Badge}>free-lane account<//>` : null,
             c.last_error && st.k === 'ok' && !hasVerdict(c)
               ? html`<${Badge} tone="err" title=${c.last_error}>last error<//>` : null];
           const sub = [maskKey(c) || (oauthOf(c) ? 'OAuth' : 'no key'),
@@ -2721,7 +2723,7 @@
               <dt>Capabilities</dt><dd>${tagsOf(p).map((k) => KIND[k] || k).join(' · ') || '—'}</dd>
               <dt>Base URL</dt><dd>${(needsBaseOf(p) ? g.conns.map(cBase).find(Boolean) : (p.baseUrl || g.conns.map(cBase).find(Boolean)))
                 ? html`<span class="ui-mono">${needsBaseOf(p) ? g.conns.map(cBase).find(Boolean) : (p.baseUrl || g.conns.map(cBase).find(Boolean))}</span>${needsBaseOf(p) || !p.baseUrl ? html` <span class="ui-small ui-muted">(from an account)</span>` : ''}`
-                : needsBaseOf(p) ? html`<span class="ui-small" style="color:var(--color-warning,#f2b04e)">Not set — this local gateway needs its base URL (e.g. http://127.0.0.1:20128/v1). Add it on the account below.</span>`
+                : needsBaseOf(p) ? html`<span class="ui-small" style="color:var(--ui-warn)">Not set — this local gateway needs its base URL (e.g. http://127.0.0.1:20128/v1). Add it on the account below.</span>`
                 : html`<span class="ui-small ui-muted">Not in catalog. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
               <dt>Models</dt><dd>${modelNames.size} known (${models.length} catalogue)</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
@@ -3499,7 +3501,9 @@
           slug: isEdit && initKind !== 'catalog' ? String(c.provider).replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '') : '',
           name: c ? (c.name || '') : '',
           key:'', base: c ? cBase(c) : '', apitype: c ? (c.apiType || c.api_type || '') : '',
-          models: c ? cModels(c).join(', ') : '', proxy:'', proxyClear:false });
+          models: c ? cModels(c).join(', ') : '', proxy:'', proxyClear:false,
+          allowInternal: !!(c && (c.allowInternal || c.allow_internal)),
+          freeLaneAccount: !!(c && (c.freeLaneAccount || c.free_lane_account)) });
         const set = (k, v) => setF((s) => ({ ...s, [k]:v }));
         const providerOptions = (() => {
           const opts = data.catalog.slice();
@@ -3536,6 +3540,8 @@
             if (f.apitype.trim() !== (c.apiType || c.api_type || '')) body.api_type = f.apitype.trim();
             if (models.join('\n') !== cModels(c).join('\n')) body.models = models;
             if (f.proxyClear) body.proxy_url = null; else if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
+            if (f.allowInternal !== !!(c.allowInternal || c.allow_internal)) body.allowInternal = f.allowInternal;
+            if (f.freeLaneAccount !== !!(c.freeLaneAccount || c.free_lane_account)) body.freeLaneAccount = f.freeLaneAccount;
             if (!Object.keys(body).length) { say('Nothing changed'); setDrawer(null); return; }
             await patchConn(c.id, body); say('Account saved');
           } else {
@@ -3569,6 +3575,8 @@
             if (meta(provider).customKind) body.custom_kind = meta(provider).customKind;
             if (f.apitype.trim()) body.api_type = f.apitype.trim();
             if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
+            if (f.allowInternal) body.allowInternal = true;
+            if (f.freeLaneAccount) body.freeLaneAccount = true;
             await api('/v1/provider-connections', { method:'POST',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
             say('Account saved');
@@ -3621,6 +3629,12 @@
                 <input class="ui-input" id="pv2-key" type="password" autocomplete="off" spellcheck="false"
                   placeholder=${isEdit ? 'unchanged — leave blank to keep' : 'sk-…'} value=${f.key}
                   onInput=${(e) => set('key', e.currentTarget.value)} /><//>
+              <label class="pv2-check"><input type="checkbox" checked=${f.allowInternal}
+                onChange=${(e) => set('allowInternal', e.currentTarget.checked)} />
+                Allow internal address — this account's base URL is on your own network (e.g. a local gateway). Leave off for public providers.</label>
+              <label class="pv2-check"><input type="checkbox" checked=${f.freeLaneAccount}
+                onChange=${(e) => set('freeLaneAccount', e.currentTarget.checked)} />
+                Free-lane account — only tick this for a free account. Free-lane client behaviour then applies to this account; leave it off for paid keys.</label>
             </div></fieldset>
             <details class="pv2-adv"><summary>Advanced account overrides — base URL, API type, models</summary>
               <div class="pv2-stack" style="margin-top:var(--sp-3)">
@@ -4236,6 +4250,7 @@
       }
     }
     render(html`<${App} />`, host);
+    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   }
 
   PAGES.providers = {

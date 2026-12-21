@@ -900,7 +900,7 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
 
 /* Armed confirm grows in flow (auto width, own padding) so the label
    never spills over neighbouring row actions. */
-.ui-armed { background: var(--ui-err) !important; color: #fff !important; border-color: var(--ui-err) !important; font-weight: 650; white-space: nowrap; width: auto !important; min-width: max-content; padding: 0 10px !important; font-size: 12.5px; flex: none; position: relative; z-index: 2; }
+.ui-armed { background: #b91c1c !important; color: #fff !important; border-color: #b91c1c !important; font-weight: 650; white-space: nowrap; width: auto !important; min-width: max-content; padding: 0 10px !important; font-size: 12.5px; flex: none; position: relative; z-index: 2; }
 
 /* custom select dropdowns: styled button + listbox over native select */
 .ui-cselect { position:relative; display:inline-flex; min-width:0; max-width:100%; }
@@ -1044,3 +1044,13 @@ html[data-theme="light"][data-accent="red"] .ui-select {
 /* Toasts must paint above the overlay stack (80+): a "Copied" confirmation
    from inside a secret dialog was hidden behind its own scrim at z-70. */
 #toast { z-index: 300; }
+
+/* Coarse pointers: mouse-sized targets become touch-sized; desktop
+   density unchanged. */
+@media (pointer: coarse) {
+  .ui-btn, .ui-btn-sm, .ui-iconbtn { min-height: 40px; min-width: 40px; }
+  .ui-seg button { min-height: 38px; }
+  .ui-switch { width: 48px; height: 28px; }
+  .ui-row-actions { opacity: 1; gap: 6px; }
+  input, select, textarea { font-size: 16px; }
+}

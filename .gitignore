@@ -41,8 +41,6 @@ docs/scratch/
 
 # Node / Electron
 node_modules/
-electron/dist/
-electron/release/
 npm-debug.log*
 yarn-error.log*
 

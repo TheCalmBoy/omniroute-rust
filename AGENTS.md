@@ -4,7 +4,7 @@
 
 - Single-crate Rust gateway: package `omniroute-rust`, binary `omniroute`, library crate `omniroute_rust` (edition 2021). OpenAI/Claude/Gemini-compatible endpoints run on axum + tokio.
 - Request flow: `src/server/mod.rs` (routes) -> `src/core/chat_core.rs` (resolve, route, compress, execute, translate, stream) -> `src/upstream/executor.rs` (URL/header synthesis) -> `src/translate/` (wire formats). Providers: `src/registry.rs`; config: `src/config.rs`; shared state: `src/state.rs`; combos/rate/circuit: `src/router/`.
-- Dashboard assets in `src/server/dashboard_assets/` are embedded with `include_str!` / `include_bytes!`; edit them there and rebuild. There is no separate dashboard build step. `electron/` is an optional wrapper around `target/release/omniroute`.
+- Dashboard assets in `src/server/dashboard_assets/` are embedded with `include_str!` / `include_bytes!`; edit them there and rebuild. There is no separate dashboard build step. The desktop shell is Tauri (`src-tauri/`).
 - The OpenCode Zen free lane (`src/opencode_free.rs`) is fingerprint-sensitive: session-id shape, header set, forced streaming, gate tools, and the default `public` credential are load-bearing. Do not swap in UUIDs or "simplify" headers. Read `tests/integration.rs::opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials` before changing this lane.
 - A free-lane `429 FreeUsageLimitError` is quota exhaustion, not a fingerprint failure; `403 FreeTierError` is the request-shape rejection. Do not "fix" the fingerprint for a quota 429.
 

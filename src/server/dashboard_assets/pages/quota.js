@@ -1541,9 +1541,11 @@
       if (!window.uiArmConfirm(el, 'Confirm reset')) return;
       if (el.disabled) return; el.disabled = true;
       try {
-        await api('/v1/quota/reset', { method: 'POST', headers: { 'content-type': 'application/json' },
+        const r = await api('/v1/quota/reset', { method: 'POST', headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ pool_id: el.dataset.pool }) });
-        say('Pool usage reset');
+        const n = r && (r.reset ?? r.cleared ?? r.count ?? r.resetCount);
+        say(n == null ? 'Pool usage reset (gateway returned no count)'
+          : 'Pool usage reset (' + n + ' counter' + (n === 1 ? '' : 's') + ')');
       } catch (e) { say((e && e.message) || 'Reset failed', false); }
       await loadDetail();
     },
