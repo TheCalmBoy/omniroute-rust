@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 pub async fn messages(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
     bytes: ApiBytes,
 ) -> axum::response::Response {
     // Every error on this funnel renders in Anthropic's envelope: an
@@ -58,10 +58,7 @@ pub async fn messages(
         model_str: model,
         stream,
         endpoint: "/v1/messages".into(),
-        client_ip: crate::core::chat_core::client_ip_from_headers(
-            &headers,
-            remote.map(|c| c.0).unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0))),
-        ),
+        client_ip: crate::core::chat_core::client_ip_from_headers(&headers, remote),
         reasoning_effort: None,
         requester: crate::server::auth::inference_requester(&state, &headers),
         api_key_id: None,

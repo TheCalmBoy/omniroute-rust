@@ -215,15 +215,13 @@ fn rewrite_json_model(
 pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
     bytes: ApiBytes,
 ) -> axum::response::Response {
     run(
         state,
         headers,
-        remote.map(|c| c.0).unwrap_or_else(|| {
-            SocketAddr::from(([127, 0, 0, 1], 0))
-        }),
+        remote,
         bytes.0,
         Format::OpenAI,
         "/v1/chat/completions",
@@ -235,15 +233,13 @@ pub async fn chat_completions(
 pub async fn completions(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
     bytes: ApiBytes,
 ) -> axum::response::Response {
     run(
         state,
         headers,
-        remote.map(|c| c.0).unwrap_or_else(|| {
-            SocketAddr::from(([127, 0, 0, 1], 0))
-        }),
+        remote,
         bytes.0,
         Format::Completions,
         "/v1/completions",
@@ -255,15 +251,13 @@ pub async fn completions(
 pub async fn responses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    remote: Option<ConnectInfo<SocketAddr>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
     bytes: ApiBytes,
 ) -> axum::response::Response {
     run(
         state,
         headers,
-        remote.map(|c| c.0).unwrap_or_else(|| {
-            SocketAddr::from(([127, 0, 0, 1], 0))
-        }),
+        remote,
         bytes.0,
         Format::OpenAIResponses,
         "/v1/responses",
