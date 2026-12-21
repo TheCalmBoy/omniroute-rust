@@ -1170,7 +1170,10 @@ mod tests {
         assert_eq!(map_gemini_finish("STOP"), "stop");
         assert_eq!(map_gemini_finish("MAX_TOKENS"), "length");
         assert_eq!(map_gemini_finish("SAFETY"), "content_filter");
-        assert_eq!(map_gemini_finish("WEIRD"), "stop");
+        assert_eq!(map_gemini_finish("MALFORMED_FUNCTION_CALL"), "content_filter");
+        assert_eq!(map_gemini_finish("OTHER"), "content_filter");
+        // An unrecognised finish reason must not claim a clean stop.
+        assert_eq!(map_gemini_finish("WEIRD"), "content_filter");
     }
 }
 

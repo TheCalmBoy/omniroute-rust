@@ -47,13 +47,18 @@ use Ctx::{All, Assistant, User};
 pub static RULES: &[Rule] = &[
     // ── Category 1: Filler removal ────────────────────────────────────────
     rule_plain("pleasantries",
-        r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|no problem|you'?re welcome|absolutely|certainly|of course|sure)\b[,.!?\s]*",
+        // "no problem" is deliberately absent: it is a negation, and
+        // dropping it from "there is no problem with X" inverts the
+        // sentence. Keeping the standalone pleasantry costs two tokens.
+        r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|you'?re welcome|absolutely|certainly|of course|sure)\b[,.!?\s]*",
         Action::Remove, All),
     rule_plain("polite_framing",
         r"\b(please|kindly|could you please|would you please|can you please|i would like you to|i want you to|i need you to)\b\s*",
         Action::Remove, All),
     rule_plain("hedging",
-        r"\b(it seems like|it appears that|i think that|i believe that|probably|possibly|maybe it)\b\s*",
+        // probably/possibly are modal hedges, not filler: removing
+        // them turns "it will probably work" into a certainty claim.
+        r"\b(it seems like|it appears that|i think that|i believe that|maybe it)\b\s*",
         Action::Remove, All),
     rule_all_map("verbose_instructions",
         r"\b(provide a detailed explanation of|give me a comprehensive explanation of|write an in-depth explanation of|create a thorough explanation of|provide a detailed|give me a comprehensive|write an in-depth|create a thorough|explain in detail)\b",
@@ -167,9 +172,9 @@ static COMPILED: Lazy<Vec<Option<Regex>>> = Lazy::new(|| {
 fn rule_keywords(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "redundant_phrasing" => &["make sure", "be sure", "due to the fact", "the reason is", "it is important", "you should", "remember to"],
-        "pleasantries" => &["sure", "certainly", "of course", "happy to", "thanks", "thank you", "glad to help", "glad to", "no problem", "welcome", "absolutely"],
+        "pleasantries" => &["sure", "certainly", "of course", "happy to", "thanks", "thank you", "glad to help", "glad to", "welcome", "absolutely"],
         "polite_framing" => &["please", "kindly", "could you please", "would you please", "can you please", "i would like you", "i want you", "i need you"],
-        "hedging" => &["it seems like", "it appears that", "i think that", "i believe that", "probably", "possibly", "maybe it"],
+        "hedging" => &["it seems like", "it appears that", "i think that", "i believe that", "maybe it"],
         "verbose_instructions" => &["provide a detailed", "give me a comprehensive", "write an in-depth", "create a thorough", "explain in detail"],
         "filler_adverbs" => &["basically", "essentially", "actually", "literally", "simply", "currently"],
         "redundant_openers" => &["hi there", "hello", "good morning", "hey"],

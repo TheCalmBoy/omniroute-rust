@@ -3507,7 +3507,17 @@ mod tests {
                 assert!(resolve_provider_alias(alias).is_some(), "{alias}");
             }
             if e.base_url.contains('{') {
-                assert!(e.requires_base_url, "{} templated base", e.id);
+                // cloudflare-ai's template is filled from the
+                // connection's account_id (cloudflare_ai_base refuses
+                // without one), not an operator-supplied base URL, so
+                // requires_base_url must stay false for it: setting it
+                // would reject account-id connections at write time.
+                if e.id == "cloudflare-ai" {
+                    assert!(!e.requires_base_url, "cloudflare-ai takes account_id, not a base URL");
+                    assert_eq!(cloudflare_ai_base(Some(&e.base_url), None), None);
+                } else {
+                    assert!(e.requires_base_url, "{} templated base", e.id);
+                }
             }
         }
     }

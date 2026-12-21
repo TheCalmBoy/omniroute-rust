@@ -636,8 +636,15 @@ pub fn build_request(
             // fetch surface, and it bills by extracted tokens.
             headers.push(("x-respond-with".into(), "no-content".into()));
             let mut q = req.query.clone();
-            for d in &req.include_domains {
-                q.push_str(&format!(" site:{d}"));
+            // A single include domain rides the native `site` field
+            // below; also appending `site:` would double-apply it.
+            // (Multiple includes / excludes are unsupported_for Jina
+            // and 400 before dispatch; the operators here only keep a
+            // direct build_request call honouring them.)
+            if req.include_domains.len() != 1 {
+                for d in &req.include_domains {
+                    q.push_str(&format!(" site:{d}"));
+                }
             }
             for d in &req.exclude_domains {
                 q.push_str(&format!(" -site:{d}"));
@@ -1017,7 +1024,9 @@ mod tests {
         let up = build_request(SearchKind::Serper, "https://google.serper.dev/search", Some("k4"), &req());
         assert_eq!(up.url, "https://google.serper.dev/search", "no doubled path");
         let body: Value = serde_json::from_slice(&up.body.unwrap()).unwrap();
-        assert_eq!(body["q"], "rust gateway");
+        // Serper has no include-domains field; the Google `site:`
+        // operator in q is how the filter is honoured, not dropped.
+        assert_eq!(body["q"], "rust gateway site:example.com");
         assert_eq!(body["num"], 50);
         assert_eq!(body["gl"], "de");
         assert_eq!(body["hl"], "de");

@@ -2896,7 +2896,7 @@ mod tests {
     fn learned_denial_removes_and_restores_a_model() {
         let _guard = serial();
         write_state(reset);
-        let model = "unit-test-free-model";
+        let model = "unit-test-model-free";
         install_live(vec![model.to_string(), "keep-me-free".to_string()]);
         assert!(models().contains(&model.to_string()));
 
