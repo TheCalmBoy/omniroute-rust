@@ -134,7 +134,7 @@ main#page:has(#st-page) { overflow-x: visible; }
       fields: [
         { key: 'log_page_size', label: 'Log page size', type: 'select', numeric: true, options: ['25', '50', '100', '200'] },
         { key: 'show_token_breakdown', label: 'Show token breakdown', type: 'bool', help: 'Input, output and cached counts in log tables.' },
-        { key: 'default_combo', label: 'Default combo', type: 'text', nullable: true, placeholder: 'combo id', help: 'Opens first in the playground.' },
+        { key: 'default_combo', label: 'Default combo', type: 'text', nullable: true, placeholder: 'combo name', help: 'Opens first in the playground.' },
       ],
     },
   ];
@@ -521,7 +521,10 @@ main#page:has(#st-page) { overflow-x: visible; }
       const r = await api('/v1/combos/managed');
       const list = r && Array.isArray(r.combos) ? r.combos : null;
       if (!list) throw new Error('unexpected combo list');
-      state.comboIds = list.map((c) => String((c && (c.id || c.name)) || '')).filter(Boolean);
+      // Combo names are the model ids the playground matches
+      // default_combo against; managed ids (config:<name> for
+      // config combos) never match there.
+      state.comboIds = list.map((c) => String((c && (c.name || c.id)) || '')).filter(Boolean);
       state.comboError = null;
     } catch (e) {
       state.comboIds = null;
