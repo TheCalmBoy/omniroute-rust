@@ -787,6 +787,50 @@ fn apply_custom_system_prompt(body: &mut Value, format: Format, prompt: &str) {
     }
 }
 
+/// Estimated maximum USD cost of one request across the candidate chain:
+/// the priciest candidate at prompt + output-estimate tokens. `None` when
+/// any candidate is unpriced (local/free candidates are explicit zero).
+fn spend_estimate_usd(
+    state: &AppState,
+    candidates: &[combo::Candidate],
+    prompt_tokens: u64,
+    output_tokens: u64,
+) -> Option<f64> {
+    let mut worst = 0.0f64;
+    for candidate in candidates {
+        let cost = if matches!(
+            candidate.provider.as_str(),
+            "ollama" | "lmstudio" | "vllm" | "ollama-local"
+        ) || combo::is_free_model(state, &candidate.provider, &candidate.model)
+        {
+            Some(0.0)
+        } else {
+            crate::model_catalog::lookup(&candidate.provider, &candidate.model)
+                .and_then(|entry| entry.cost)
+                .and_then(|cost| cost.cost_usd(prompt_tokens, output_tokens, 0, 0))
+        };
+        worst = worst.max(cost?);
+    }
+    Some(worst)
+}
+
+/// Upstream Retry-After carried on an error, as a duration.
+fn error_retry_after(err: &ApiError) -> Option<Duration> {
+    err.rate_limit
+        .as_ref()
+        .and_then(|signal| signal.retry_after_ms)
+        .map(Duration::from_millis)
+}
+
+/// Combo retry delay honouring Retry-After: never retry sooner than the
+/// upstream asked, clamped to the same ceiling as cooldowns.
+fn effective_retry_delay_ms(configured_ms: u64, err: &ApiError) -> u64 {
+    let retry_after_ms = error_retry_after(err)
+        .map(|d| crate::router::circuit::clamp_retry_after(d).as_millis() as u64)
+        .unwrap_or(0);
+    configured_ms.max(retry_after_ms)
+}
+
 /// Handle a chat-family request end-to-end and produce the downstream reply.
 pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::response::Response {
     req.reasoning_effort = req
@@ -1084,6 +1128,47 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         return e.into_response_for(req.inbound_format);
     }
 
+    // Spend reservation: a capped key reserves the estimated maximum cost
+    // across the candidate chain at admission (streams included), so a
+    // concurrent burst cannot all pass a cap none has been charged for.
+    // An unpriced candidate under a positive cap refuses: unknown price
+    // must not read as free. The guard lives for the whole request and is
+    // cloned into the stream pump, settling via record_spend at log time.
+    let spend_reservation: Option<
+        std::sync::Arc<crate::server::security::SpendReservation>,
+    > = match &req.api_key_id {
+        Some(key_id) => {
+            let output_estimate = if requested_output > 0 {
+                requested_output as u64
+            } else {
+                4096
+            };
+            let estimate = spend_estimate_usd(
+                &state,
+                &candidates,
+                prompt_context.max(0) as u64,
+                output_estimate,
+            );
+            match state.api_keys.try_reserve_spend(key_id, estimate) {
+                Ok(reservation) => reservation.map(std::sync::Arc::new),
+                Err(window) => {
+                    let message = if window == "unpriced" {
+                        format!(
+                            "API key has a spend limit but model '{}' has no published price; refusing rather than spending unpriced",
+                            req.model_str
+                        )
+                    } else {
+                        format!(
+                            "API key has reached its {window} spend limit (including in-flight reservations)"
+                        )
+                    };
+                    return ApiError::new(429, message)
+                        .into_response_for(req.inbound_format);
+                }
+            }
+        }
+        None => None,
+    };
     let started = Instant::now();
     let deadline =
         started + Duration::from_millis(crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS);
@@ -1185,10 +1270,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 if probed_providers.iter().any(|p| p == &cand.provider) {
                     continue;
                 }
+                // Atomic single-flight: one probe per provider across all
+                // concurrent requests, not one per request. Without the
+                // claim every request probed through the cooldown and the
+                // breaker/limiters never actually gated anything.
+                if !state.circuits.try_claim_probe(&cand.provider) {
+                    skipped.push(format!(
+                        "{}/{} (half-open probe already in flight)",
+                        cand.provider, cand.model
+                    ));
+                    continue;
+                }
                 probed_providers.push(cand.provider.clone());
             } else {
-                if !is_retry && !state.circuits.is_available(&cand.provider) {
-                    let wait = state.circuits.cooldown_remaining_ms(&cand.provider);
+                if !is_retry && !state.circuits.is_provider_available(&cand.provider) {
+                    let wait = state.circuits.provider_blocked_remaining_ms(&cand.provider);
                     tracing::debug!(provider = %cand.provider, wait_ms = wait, "candidate skipped: circuit open / cooldown / concurrency");
                     skipped.push(format!(
                         "{}/{} (unavailable, retry in {}ms)",
@@ -1386,10 +1482,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // none of them has been charged for; settlement reconciles to
             // actual usage. A streamed request instead holds its permit in
             // the pump and settles the final usage there.
-            let reserved_tokens = if req.stream {
-                0
-            } else {
-                (req_body_tokens(&req) as i64 + request_output_tokens(&req.body)).max(0) as u64
+            // Streams reserve exactly like non-streams: reserving 0 let 20
+            // parallel streams settle at 10x the TPM cap. No declared
+            // output cap reserves a default output estimate, reconciled
+            // to actual usage at settlement.
+            let reserved_tokens = {
+                let output = request_output_tokens(&req.body);
+                let output = if output > 0 { output } else { 4096 };
+                (req_body_tokens(&req) as i64 + output).max(0) as u64
             };
             // The last upstream result, kept so a "no sibling left to draw"
             // exit reports it instead of pretending nothing was dispatched.
@@ -1400,7 +1500,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     Some(&cand.model),
                     cand.pinned_connection_id.as_deref(),
                     &cand.allowed_connection_ids,
-                    is_retry,
+                    is_retry || probe,
                     &mut tried_keys,
                     queue_wait_ms,
                     reserved_tokens,
@@ -1430,8 +1530,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 if account.is_some() {
                     tried_keys.push(circuit_key.clone());
                 }
+                let Some(_in_flight) =
+                    state.circuits.try_begin_request_guard(&circuit_key)
+                else {
+                    // At the concurrency cap: try the next sibling instead
+                    // of piling past the limit.
+                    accounts_left = accounts_left.saturating_sub(1);
+                    if accounts_left == 0 {
+                        break AttemptOutcome::Undispatchable;
+                    }
+                    continue;
+                };
                 let result = {
-                    let _in_flight = state.circuits.begin_request_guard(&circuit_key);
                     let out = try_candidate(
                         &state,
                         &req,
@@ -1451,17 +1561,24 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                                 cand.decision_reason.as_deref(),
                                 selection_reason.as_str(),
                             )),
+                            deadline,
+                            spend_reservation: spend_reservation.clone(),
                         },
                     )
                     .await;
-                    state.selection.record_outcome(
-                        &account
-                            .as_ref()
-                            .map(|a| a.quota_key(&cand.provider))
-                            .unwrap_or_else(|| cand.provider.clone()),
-                        started.elapsed().as_millis() as u64,
-                        matches!(out, TryResult::Responded(..)),
-                    );
+                    // A live stream (usage == None) has not succeeded yet:
+                    // its outcome is recorded by the pump at stream end,
+                    // not at headers.
+                    if !matches!(out, TryResult::Responded(_, None, _)) {
+                        state.selection.record_outcome(
+                            &account
+                                .as_ref()
+                                .map(|a| a.quota_key(&cand.provider))
+                                .unwrap_or_else(|| cand.provider.clone()),
+                            started.elapsed().as_millis() as u64,
+                            matches!(out, TryResult::Responded(..)),
+                        );
+                    }
                     // Settle the quota permit with what this attempt measured.
                     // A live stream (`usage == None`) is the exception: its
                     // pump owns a clone of the permit and settles the final
@@ -1513,7 +1630,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         && FailureKind::from_status_and_message(err.status, &err.message)
                             == FailureKind::RateLimit;
                     let quota_retry = err.status == 429 || nonstandard_400_rate_limit;
-                    let auth_retry = subscription && matches!(err.status, 401 | 403);
+                    // Account-scoped failures rotate to a sibling key: a
+                    // rejected/exhausted credential (401/402/403), a model
+                    // this account cannot see (404), and transient upstream
+                    // failures (408/409/5xx) say nothing about the sibling.
+                    // Request-scoped 400/413/422 do not rotate.
+                    let _ = subscription;
+                    let auth_retry = matches!(
+                        err.status,
+                        401 | 402 | 403 | 404 | 408 | 409 | 500 | 502 | 503 | 504
+                    );
                     if !quota_retry && !auth_retry {
                         break AttemptOutcome::Dispatched(
                             account,
@@ -1531,13 +1657,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                                 reserved_tokens.max(1),
                             );
                         }
-                        state.circuits.record_account_model_failure(
+                        state.circuits.record_account_model_failure_with_retry_after(
                             &cand.provider, &cand.model, &circuit_key,
                             FailureKind::RateLimit, entry.is_local,
+                            error_retry_after(err),
                         );
                     } else {
-                        state.circuits.record_failure(&circuit_key,
-                            FailureKind::from_status(err.status), entry.is_local, entry.auth_type);
+                        state.circuits.record_failure_with_retry_after(&circuit_key,
+                            FailureKind::from_status(err.status), entry.is_local, entry.auth_type,
+                            error_retry_after(err));
                     }
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
@@ -1635,7 +1763,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             let account_label = account.as_ref().map(|a| a.label());
             match result {
                 TryResult::Responded(resp, usage, post) => {
-                    state.circuits.record_success(&circuit_key);
+                    // Live stream: success is recorded by the pump when
+                    // output actually arrives/completes, not at headers —
+                    // headers-then-silence must not clear the breaker.
+                    if usage.is_some() {
+                        state
+                            .circuits
+                            .record_success_since(&circuit_key, Some(started));
+                    }
                     // Smart 429 learning: observed window usage raises the
                     // proven lower bounds pooled across keys. A live stream
                     // reports usage at pump end; estimate it here so the
@@ -1740,7 +1875,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         && combo_runtime.should_retry(status, retries_done[cand_idx])
                         && !attempt_budget.exhausted()
                         && Instant::now()
-                            + Duration::from_millis(combo_runtime.retry_delay_ms)
+                            + Duration::from_millis(
+                                last_err
+                                    .as_ref()
+                                    .map(|e| {
+                                        effective_retry_delay_ms(
+                                            combo_runtime.retry_delay_ms,
+                                            e,
+                                        )
+                                    })
+                                    .unwrap_or(combo_runtime.retry_delay_ms),
+                            )
                             < deadline
                     {
                         retries_done[cand_idx] += 1;
@@ -1750,11 +1895,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             max_retries = combo_runtime.max_retries,
                             "combo retry: dispatching the same candidate again"
                         );
-                        if combo_runtime.retry_delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(
-                                combo_runtime.retry_delay_ms,
-                            ))
-                            .await;
+                        let retry_delay_ms = last_err
+                            .as_ref()
+                            .map(|e| {
+                                effective_retry_delay_ms(combo_runtime.retry_delay_ms, e)
+                            })
+                            .unwrap_or(combo_runtime.retry_delay_ms);
+                        if retry_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(retry_delay_ms))
+                                .await;
                         }
                         queue.push_front((cand_idx, true));
                         continue;
@@ -1871,31 +2020,34 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // Cool the *model*, never the provider: the siblings of
                         // this id may still have quota, and freezing the whole
                         // family is what made a healthy tier look exhausted.
-                        state.circuits.record_model_failure(
+                        state.circuits.record_model_failure_with_retry_after(
                             &cand.provider,
                             &cand.model,
                             kind,
                             entry.is_local,
+                            error_retry_after(&err),
                         );
                         // Also scope it to the account that actually saw the
                         // rejection, so its siblings are not parked with it.
-                        state.circuits.record_account_model_failure(
+                        state.circuits.record_account_model_failure_with_retry_after(
                             &cand.provider,
                             &cand.model,
                             &circuit_key,
                             kind,
                             entry.is_local,
+                            error_retry_after(&err),
                         );
                         tracing::warn!(
                             provider = %cand.provider, model = %cand.model, status = err.status,
                             "candidate rejected the model (model-scoped cooldown only); falling back"
                         );
                     } else {
-                        state.circuits.record_failure(
+                        state.circuits.record_failure_with_retry_after(
                             &circuit_key,
                             kind,
                             entry.is_local,
                             entry.auth_type,
+                            error_retry_after(&err),
                         );
                         tracing::warn!(
                             provider = %cand.provider,
@@ -1913,7 +2065,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         && combo_runtime.should_retry(status, retries_done[cand_idx])
                         && !attempt_budget.exhausted()
                         && Instant::now()
-                            + Duration::from_millis(combo_runtime.retry_delay_ms)
+                            + Duration::from_millis(
+                                last_err
+                                    .as_ref()
+                                    .map(|e| {
+                                        effective_retry_delay_ms(
+                                            combo_runtime.retry_delay_ms,
+                                            e,
+                                        )
+                                    })
+                                    .unwrap_or(combo_runtime.retry_delay_ms),
+                            )
                             < deadline
                     {
                         retries_done[cand_idx] += 1;
@@ -1923,11 +2085,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             max_retries = combo_runtime.max_retries,
                             "combo retry: dispatching the same candidate again"
                         );
-                        if combo_runtime.retry_delay_ms > 0 {
-                            tokio::time::sleep(Duration::from_millis(
-                                combo_runtime.retry_delay_ms,
-                            ))
-                            .await;
+                        let retry_delay_ms = last_err
+                            .as_ref()
+                            .map(|e| {
+                                effective_retry_delay_ms(combo_runtime.retry_delay_ms, e)
+                            })
+                            .unwrap_or(combo_runtime.retry_delay_ms);
+                        if retry_delay_ms > 0 {
+                            tokio::time::sleep(Duration::from_millis(retry_delay_ms))
+                                .await;
                         }
                         queue.push_front((cand_idx, true));
                         continue;
@@ -2009,7 +2175,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         ));
     }
     let retry_after_ms = if dispatched_any {
-        0
+        // Terminal 429 (or any failure carrying Retry-After) must forward
+        // it: dropping it made clients retry blindly into the cooldown.
+        lanes
+            .iter()
+            .filter_map(|(_, e)| error_retry_after(e))
+            .map(|d| crate::router::circuit::clamp_retry_after(d).as_millis() as i64)
+            .min()
+            .unwrap_or(0)
     } else if quota_gated {
         // Earliest reset across the budgets that refused this request; the
         // response rounds it up to whole seconds below. The gate reports u64,
@@ -2018,7 +2191,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     } else {
         let cooldown = candidates
             .iter()
-            .map(|c| state.circuits.cooldown_remaining_ms(&c.provider))
+            .map(|c| state.circuits.provider_blocked_remaining_ms(&c.provider))
             .max()
             .unwrap_or(0);
         // A model-level cooldown never cools the provider, so the provider
@@ -2968,6 +3141,15 @@ async fn admit_account(
         }
         loop {
             let now = crate::router::quota::now_ms();
+            // Circuit cooldown/breaker gate (the half-open probe claim is
+            // the only bypass, via bypass_cooldown).
+            if !bypass_cooldown {
+                let blocked = state.circuits.blocked_remaining_ms(&key);
+                if blocked > 0 {
+                    denial.note_exhausted(blocked as u64, "circuit-cooldown");
+                    return Admit::Denied(denial);
+                }
+            }
             // Smart 429 gate: authoritative/adaptive cooldown or pacing.
             let cooling = state
                 .ratelimit
@@ -3061,7 +3243,7 @@ async fn admit_account(
                 if tried.contains(&key) || exhausted.contains(&key) || busy_here.contains(&key) {
                     continue;
                 }
-                if !bypass_cooldown && state.circuits.cooldown_remaining_ms(&key) > 0 {
+                if !bypass_cooldown && state.circuits.blocked_remaining_ms(&key) > 0 {
                     continue;
                 }
                 if let Some(m) = model {
@@ -3307,6 +3489,11 @@ async fn try_free_lane_candidate(
                         quota_permit: None,
                         attempt_budget: attempt_budget.clone(),
                         selection_reason: None,
+                        deadline: started
+                            + Duration::from_millis(
+                                crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS,
+                            ),
+                        spend_reservation: None,
                     },
                 )
                 .await;
@@ -3671,6 +3858,9 @@ async fn free_warm_retry(
             quota_permit: None,
             attempt_budget: attempt_budget.clone(),
             selection_reason: None,
+            deadline: started
+                + Duration::from_millis(crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS),
+            spend_reservation: None,
         },
     )
     .await;
@@ -3719,6 +3909,13 @@ struct AttemptContext {
     attempt_budget: AttemptBudget,
     /// Smart-selection reason code for the account drawn for this attempt.
     selection_reason: Option<String>,
+    /// Request-wide deadline: an attempt may not run past it. The combo
+    /// deadline was admission-only, so an attempt starting at t=599s ran
+    /// to ~1199s.
+    deadline: std::time::Instant,
+    /// Spend reservation held for this request, cloned into the stream
+    /// pump so it is released only when the stream settles.
+    spend_reservation: Option<std::sync::Arc<crate::server::security::SpendReservation>>,
 }
 
 /// Fields an OpenAI Chat message may carry to OpenCode Go.
@@ -5076,6 +5273,39 @@ async fn try_candidate(
             if !ctx.attempt_budget.try_take() {
                 return TryResult::Next(attempt_budget_error());
             }
+            // Clip the attempt to the request deadline, and cap
+            // time-to-headers for a streaming request at the readiness
+            // ceiling: hang-before-headers previously waited the full
+            // 600s request timeout with no fallback.
+            let remaining_ms = ctx
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+            if remaining_ms == 0 {
+                return TryResult::Next(ApiError::new(
+                    504,
+                    "combo deadline exceeded before dispatch",
+                ));
+            }
+            let ttfb_cap_ms = if want_stream {
+                let readiness_max =
+                    state.effective_runtime_limits().stream_readiness_max_timeout_ms;
+                if readiness_max > 0 {
+                    readiness_max
+                } else {
+                    state.effective_runtime_limits().stream_readiness_timeout_ms
+                }
+            } else {
+                0
+            };
+            let timeout_ms = state
+                .request_timeout_for(&conn_id)
+                .min(remaining_ms)
+                .min(if ttfb_cap_ms > 0 {
+                    ttfb_cap_ms
+                } else {
+                    u64::MAX
+                });
             let result = state
                 .upstream
                 .execute_via(
@@ -5084,7 +5314,7 @@ async fn try_candidate(
                     reqwest::Method::POST,
                     wire_headers,
                     Some(body_bytes.clone()),
-                    state.request_timeout_for(&conn_id),
+                    timeout_ms,
                 )
                 .await;
             let rejected = matches!(&result, Ok(resp) if resp.status().as_u16() == 401);
@@ -5386,6 +5616,17 @@ async fn try_candidate(
                     req.api_key_id.clone(),
                     ctx.quota_permit.clone(),
                     ctx.selection_reason.clone(),
+                    ctx.account
+                        .as_ref()
+                        .map(|a| a.circuit_key(&cand.provider))
+                        .unwrap_or_else(|| cand.provider.clone()),
+                    ctx.account
+                        .as_ref()
+                        .map(|a| a.quota_key(&cand.provider))
+                        .unwrap_or_else(|| cand.provider.clone()),
+                    entry.is_local,
+                    entry.auth_type,
+                    ctx.spend_reservation.clone(),
                 ),
                 None,
                 post_tx.clone(),
@@ -6306,6 +6547,15 @@ fn stream_response_pump(
     // If the task is aborted, dropping the last clone settles it instead.
     quota_permit: Option<Arc<Permit>>,
     selection_reason: Option<String>,
+    circuit_key: String,
+    account_key: String,
+    is_local: bool,
+    auth_type: crate::registry::AuthType,
+    // Held until the pump exits so the spend reservation covers the
+    // whole stream, not just admission.
+    _spend_reservation: Option<
+        std::sync::Arc<crate::server::security::SpendReservation>,
+    >,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
     let timeouts = state.effective_timeouts();
@@ -6317,6 +6567,28 @@ fn stream_response_pump(
 
     let state_for_log = state.clone();
     tokio::spawn(async move {
+        // Stream outcome bookkeeping lives here, not at headers: a
+        // headers-then-silence provider must cool down and its EWMA must
+        // learn, instead of being re-picked forever as a "success".
+        let record_stream_outcome = |success: bool| {
+            if success {
+                state_for_log
+                    .circuits
+                    .record_success_since(&circuit_key, Some(started));
+            } else {
+                state_for_log.circuits.record_failure(
+                    &circuit_key,
+                    crate::errors::FailureKind::Server,
+                    is_local,
+                    auth_type,
+                );
+            }
+            state_for_log.selection.record_outcome(
+                &account_key,
+                started.elapsed().as_millis() as u64,
+                success,
+            );
+        };
         let mut byte_stream = upstream.bytes_stream();
         let mut parser = SseParser::default();
         let mut up = UpstreamSource::new(upstream_format, model.clone());
@@ -6346,6 +6618,8 @@ fn stream_response_pump(
         // A reply may carry only a tool call; that is output too, so the
         // emptiness check below must not call it a failed turn.
         let mut sent_tool_call = false;
+        let mut progress_reply_len = 0usize;
+        let mut progress_tool_call = false;
         // 200 until something proves otherwise. A mid-stream transport error
         // used to leave this at 200, so a stream that died halfway was logged
         // as a success and the combo-health page counted it as one.
@@ -6515,18 +6789,26 @@ fn stream_response_pump(
                     // Real output retires the readiness budget into the
                     // idle window. Bytes without output only restart the
                     // readiness window, capped by the readiness ceiling
-                    // from stream start.
-                    let budget = if saw_output {
-                        idle
+                    // from stream start. After output, only *progress*
+                    // (new reply text / tool call) re-arms the idle
+                    // timer: a keepalive-comment drip must not hold the
+                    // stream and its permit forever.
+                    if saw_output {
+                        if reply_text.len() > progress_reply_len
+                            || (sent_tool_call && !progress_tool_call)
+                        {
+                            progress_reply_len = reply_text.len();
+                            progress_tool_call = sent_tool_call;
+                            gap_deadline = Box::pin(tokio::time::sleep(idle));
+                        }
                     } else {
-                        readiness_remaining(
+                        gap_deadline = Box::pin(tokio::time::sleep(readiness_remaining(
                             stream_started,
                             std::time::Instant::now(),
                             readiness,
                             readiness_max,
-                        )
-                    };
-                    gap_deadline = Box::pin(tokio::time::sleep(budget));
+                        )));
+                    }
                 }
                 Some(Err(e)) => {
                     if disconnect_grace.is_zero() {
@@ -6560,6 +6842,7 @@ fn stream_response_pump(
             if let Some(permit) = &quota_permit {
                 permit.release(usage.prompt, usage.completion);
             }
+            record_stream_outcome(false);
             state_for_log.log_request(crate::state::RequestLogEntry {
                 id: String::new(),
                 ts_ms: std::time::SystemTime::now()
@@ -6618,6 +6901,7 @@ fn stream_response_pump(
             if let Some(permit) = &quota_permit {
                 permit.release(usage.prompt, usage.completion);
             }
+            record_stream_outcome(false);
             state_for_log.log_request(crate::state::RequestLogEntry {
                 id: String::new(),
                 ts_ms: std::time::SystemTime::now()
@@ -6680,6 +6964,7 @@ fn stream_response_pump(
             if let Some(permit) = &quota_permit {
                 permit.release(usage.prompt, 0);
             }
+            record_stream_outcome(false);
             state_for_log.log_request(crate::state::RequestLogEntry {
                 id: String::new(),
                 ts_ms: std::time::SystemTime::now()
@@ -6762,6 +7047,7 @@ fn stream_response_pump(
         if let Some(permit) = &quota_permit {
             permit.release(usage.prompt, usage.completion);
         }
+        record_stream_outcome(upstream_status == 200 && saw_output);
 
         // Streams report usage only on their final chunk, so the entry is written
         // here — after completion — instead of in the dispatcher.

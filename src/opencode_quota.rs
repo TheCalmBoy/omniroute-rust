@@ -295,7 +295,13 @@ fn json_num(value: Option<&Value>) -> Option<f64> {
 /// A non-negative request count, as a number or numeric string.
 fn json_count(value: Option<&Value>) -> Option<u64> {
     let n = json_num(value)?;
-    (n >= 0.0).then_some(n as u64)
+    (0.0..=1e12).contains(&n).then_some(n as u64)
+}
+
+/// A plausible money amount: finite, non-negative, not absurd. An
+/// implausible figure is a parser/schema mismatch, not a healthy balance.
+fn plausible_money(value: Option<f64>) -> Option<f64> {
+    value.filter(|v| v.is_finite() && (0.0..=1e9).contains(v))
 }
 
 /// Parse a balance-style payload into a [`Usage`].
@@ -337,11 +343,15 @@ pub fn parse_balance(provider: &str, url: &str, body: &Value) -> Option<Usage> {
         _ => None,
     };
 
-    let balance = direct.or(from_grant)?;
+    let balance = plausible_money(direct.or(from_grant))?;
     let currency = body
         .get("balance_infos")
         .and_then(|b| b.as_array())
-        .and_then(|a| a.first())
+        .and_then(|a| {
+            a.iter()
+                .find(|e| json_num(e.get("total_balance")).is_some())
+                .or_else(|| a.first())
+        })
         .and_then(|e| e.get("currency"))
         .and_then(|c| c.as_str())
         .map(str::to_string)

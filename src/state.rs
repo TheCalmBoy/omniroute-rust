@@ -235,11 +235,45 @@ impl TokenUsage {
 /// The cache counters ride along with the totals: a provider that reports
 /// caching puts them in a nested object, and dropping them here is what kept
 /// the dashboard from showing a cache column.
+fn sanitize_usage(mut u: TokenUsage) -> TokenUsage {
+    // Sub-counters cannot exceed their totals; neurons are finite and
+    // non-negative. A fabricated/partial usage must not poison sums.
+    u.cache_read = u.cache_read.min(u.prompt);
+    u.cache_write = u.cache_write.min(u.prompt);
+    u.reasoning = u.reasoning.min(u.completion);
+    if !u.neurons.is_finite() || u.neurons < 0.0 {
+        u.neurons = 0.0;
+    }
+    u.neurons = u.neurons.min(1e12);
+    u
+}
+
 pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
-    let num = |x: &serde_json::Value| {
-        x.as_u64()
+    sanitize_usage(usage_from_value_raw(v))
+}
+
+fn usage_from_value_raw(v: &serde_json::Value) -> TokenUsage {
+    // Coerce float/string usage some providers emit, clamp negatives and
+    // absurd magnitudes: discarding a float usage under-billed ~59x, and
+    // a verbatim u64::MAX poisoned every aggregate it touched.
+    let num = |x: &serde_json::Value| -> u64 {
+        const MAX_USAGE_TOKENS: u64 = 100_000_000;
+        let value = x
+            .as_u64()
             .or_else(|| x.as_i64().map(|i| i.max(0) as u64))
-            .unwrap_or(0)
+            .or_else(|| {
+                x.as_f64()
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| f as u64)
+            })
+            .or_else(|| {
+                x.as_str()
+                    .and_then(|text| text.trim().parse::<f64>().ok())
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| f as u64)
+            })
+            .unwrap_or(0);
+        value.min(MAX_USAGE_TOKENS)
     };
     let get = |obj: &serde_json::Value, key: &str| num(obj.get(key).unwrap_or(&serde_json::Value::Null));
     // openai / openai-compatible
@@ -262,15 +296,33 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
                 neurons: u.get("neurons").and_then(|n| n.as_f64()).unwrap_or(0.0),
             };
         }
-        // anthropic naming
+        // anthropic naming: input_tokens is the *fresh* leg only; cache
+        // reads/writes are additional prompt tokens. Prompt must carry
+        // all three or quota under-counts and cost_usd (which subtracts
+        // cache_read from prompt) under-bills the fresh leg too.
         let input = get(u, "input_tokens");
         let output = get(u, "output_tokens");
         if input > 0 || output > 0 {
+            let cache_read = get(u, "cache_read_input_tokens");
+            let cache_write = get(u, "cache_creation_input_tokens");
             return TokenUsage {
-                prompt: input,
+                prompt: input.saturating_add(cache_read).saturating_add(cache_write),
                 completion: output,
-                cache_read: get(u, "cache_read_input_tokens"),
-                cache_write: get(u, "cache_creation_input_tokens"),
+                cache_read,
+                cache_write,
+                reasoning: 0,
+                neurons: 0.0,
+            };
+        }
+        // total-only usage: attribute it all to prompt rather than
+        // discarding a real charge.
+        let total = get(u, "total_tokens");
+        if total > 0 {
+            return TokenUsage {
+                prompt: total,
+                completion: 0,
+                cache_read: 0,
+                cache_write: 0,
                 reasoning: 0,
                 neurons: 0.0,
             };
@@ -281,12 +333,15 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
         let prompt = get(u, "promptTokenCount");
         let completion = get(u, "candidatesTokenCount");
         if prompt > 0 || completion > 0 {
+            // Thinking tokens are billed output Gemini reports outside
+            // candidatesTokenCount; completion must include them.
+            let thoughts = get(u, "thoughtsTokenCount");
             return TokenUsage {
                 prompt,
-                completion,
+                completion: completion.saturating_add(thoughts),
                 cache_read: get(u, "cachedContentTokenCount"),
                 cache_write: 0,
-                reasoning: get(u, "thoughtsTokenCount"),
+                reasoning: thoughts,
                 neurons: 0.0,
             };
         }
@@ -1056,24 +1111,29 @@ impl AppState {
         if let Some(key_id) = entry.api_key_id.as_deref() {
             if let Some(key) = self.api_keys.by_id(key_id) {
                 no_log = key.no_log;
-                if entry.status < 400
+                // Settle spend for routed attempts even when the stream
+                // failed mid-flight: quota is charged there, and the
+                // operator may still be billed upstream. Unrouted
+                // rejections (routed_model None) never dispatched.
+                if entry.routed_model.is_some()
                     && (entry.prompt_tokens > 0 || entry.completion_tokens > 0)
                 {
                     let routed = entry.routed_model.as_deref().unwrap_or(&entry.model);
                     let model = routed.rsplit('/').next().unwrap_or(routed);
-                    let cost = entry
-                        .provider
-                        .as_deref()
-                        .and_then(|provider| crate::model_catalog::lookup(provider, model))
-                        .and_then(|catalog| catalog.cost)
-                        .and_then(|cost| {
-                            cost.cost_usd(
-                                entry.prompt_tokens,
-                                entry.completion_tokens,
-                                entry.cache_read_tokens,
-                                entry.cache_write_tokens,
-                            )
-                        });
+                    let cost = match entry.provider.as_deref() {
+                        Some("ollama" | "lmstudio" | "vllm" | "ollama-local") => Some(0.0),
+                        Some(provider) => crate::model_catalog::lookup(provider, model)
+                            .and_then(|catalog| catalog.cost)
+                            .and_then(|cost| {
+                                cost.cost_usd(
+                                    entry.prompt_tokens,
+                                    entry.completion_tokens,
+                                    entry.cache_read_tokens,
+                                    entry.cache_write_tokens,
+                                )
+                            }),
+                        None => None,
+                    };
                     self.api_keys.record_spend(key_id, cost);
                 }
             }
@@ -3225,5 +3285,32 @@ mod tests {
             state.selection_config.read().unwrap().affinity_ttl_seconds,
             900
         );
+    }
+
+    #[test]
+    fn usage_parsing_coerces_and_counts_cache_and_thinking() {
+        let anthropic = usage_from_value(&serde_json::json!({
+            "usage": {"input_tokens": 100, "output_tokens": 10,
+                      "cache_read_input_tokens": 900,
+                      "cache_creation_input_tokens": 50}
+        }));
+        assert_eq!(anthropic.prompt, 1050);
+        assert_eq!(anthropic.cache_read, 900);
+        let gemini = usage_from_value(&serde_json::json!({
+            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10,
+                              "thoughtsTokenCount": 40, "cachedContentTokenCount": 5}
+        }));
+        assert_eq!(gemini.completion, 50);
+        assert_eq!(gemini.reasoning, 40);
+        let floaty = usage_from_value(&serde_json::json!({
+            "usage": {"prompt_tokens": 1234.0, "completion_tokens": "56"}
+        }));
+        assert_eq!(floaty.prompt, 1234);
+        assert_eq!(floaty.completion, 56);
+        let absurd = usage_from_value(&serde_json::json!({
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": -5}
+        }));
+        assert!(absurd.prompt <= 100_000_000);
+        assert_eq!(absurd.completion, 0);
     }
 }

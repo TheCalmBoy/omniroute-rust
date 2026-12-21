@@ -2540,13 +2540,34 @@ fn query_audit_page(
 /// back incrementally. History follows the configured window; audit keeps
 /// its fixed one. Returns total rows deleted.
 fn prune_db(conn: &Connection, retention_days: u64) -> rusqlite::Result<u64> {
+    // Clock-jump guard: anchor the cutoff to the newest row when wall
+    // time is implausibly ahead of it, so a forward clock jump cannot
+    // prune the entire history/audit in one pass. Retention then runs
+    // from last activity until real time catches up.
+    let anchored_cutoff = |table: &str, days: u64| -> i64 {
+        let cutoff = window_cutoff_ms(days);
+        let newest: Option<i64> = conn
+            .query_row(&format!("SELECT MAX(ts_ms) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .ok()
+            .flatten();
+        match newest {
+            Some(newest) if cutoff > newest => {
+                // Everything would be pruned: keep the newest retention
+                // window relative to the newest row instead.
+                newest - (days.max(1) as i64) * 86_400_000
+            }
+            _ => cutoff,
+        }
+    };
     let history = conn.execute(
         "DELETE FROM history WHERE ts_ms < ?1 AND source_key IS NULL",
-        [window_cutoff_ms(retention_days)],
+        [anchored_cutoff("history", retention_days)],
     )?;
     let audit = conn.execute(
         "DELETE FROM audit WHERE ts_ms < ?1",
-        [window_cutoff_ms(AUDIT_RETENTION_DAYS)],
+        [anchored_cutoff("audit", AUDIT_RETENTION_DAYS)],
     )?;
     if history + audit > 0 {
         let _ = conn.execute_batch("PRAGMA incremental_vacuum;");

@@ -34,6 +34,9 @@ pub fn is_usable_base_url(value: &str) -> bool {
         && !value.contains("placeholder")
         && !value.contains("change-me")
         && !value.contains("changeme")
+        && !value.contains('{')
+        && !value.contains('}')
+        && !value.contains("adb-0000000000000000")
 }
 
 // Rate limit defaults (parity: DEFAULT_API_LIMITS in `open-sse/config/constants.ts`
@@ -1406,13 +1409,17 @@ impl Config {
         out
     }
 
-    /// Resolve API key for a provider: credentials file/env, else tuning.
+    /// Resolve API key for a provider. One precedence for key, base URL
+    /// and enabled (see `base_url_for`): the credentials layer wins as a
+    /// unit over tuning, and a disabled credentials entry disables the
+    /// provider instead of letting tuning resurrect it with another pair.
     pub fn api_key_for(&self, provider: &str) -> Option<String> {
         if let Some(c) = self.credentials.get(provider) {
-            if c.enabled != Some(false) {
-                if let Some(k) = c.api_key.clone().filter(|k| is_usable_api_key(k)) {
-                    return Some(k);
-                }
+            if c.enabled == Some(false) {
+                return None;
+            }
+            if let Some(k) = c.api_key.clone().filter(|k| is_usable_api_key(k)) {
+                return Some(k);
             }
         }
         if let Some(t) = self.tuning.get(provider) {
@@ -1430,21 +1437,28 @@ impl Config {
     }
 
     pub fn base_url_for(&self, reg: &Registry, provider: &str) -> Option<String> {
-        // A stored base still pinned to the retired OpenCode Zen inference
-        // surface is superseded by the registry default (see
-        // `opencode_free::normalize_base`); any other configured base wins.
+        // Same precedence as `api_key_for`: credentials, then tuning,
+        // then the registry default. A disabled credentials entry
+        // disables the provider (no base to dial).
         let normalized = |b: &str| crate::opencode_free::normalize_base(provider, b);
-        if let Some(t) = self.tuning.get(provider) {
-            if let Some(b) = t.base_url.as_ref().filter(|b| is_usable_base_url(b)) {
-                return Some(normalized(b).unwrap_or_else(|| b.clone()));
-            }
-        }
         if let Some(c) = self.credentials.get(provider) {
+            if c.enabled == Some(false) {
+                return None;
+            }
             if let Some(b) = c.base_url.as_ref().filter(|b| is_usable_base_url(b)) {
                 return Some(normalized(b).unwrap_or_else(|| b.clone()));
             }
         }
-        reg.get(provider).map(|e| e.base_url.clone())
+        if let Some(t) = self.tuning.get(provider) {
+            if t.enabled != Some(false) {
+                if let Some(b) = t.base_url.as_ref().filter(|b| is_usable_base_url(b)) {
+                    return Some(normalized(b).unwrap_or_else(|| b.clone()));
+                }
+            }
+        }
+        reg.get(provider)
+            .map(|e| e.base_url.clone())
+            .filter(|b| is_usable_base_url(b))
     }
 
     pub fn auth_type_for(&self, reg: &Registry, provider: &str) -> AuthType {

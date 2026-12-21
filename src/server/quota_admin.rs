@@ -995,7 +995,12 @@ pub async fn reset_post(
         state.audit("quota.reset", format!("pool={pool_id}"), true);
         return (
             StatusCode::OK,
-            Json(json!({ "reset": usize::from(cleared), "pool_id": pool_id })),
+            Json(json!({
+                "reset": usize::from(cleared),
+                "pool_id": pool_id,
+                "systems_reset": ["quota_counters"],
+                "systems_not_reset": ["upstream_anchors", "api_key_spend", "provider_cutoffs_config"],
+            })),
         )
             .into_response();
     }
@@ -1016,6 +1021,18 @@ pub async fn reset_post(
         },
         (None, provider) => provider.clone(),
     };
+    if let Some(provider) = &provider {
+        let known = state.registry.get(provider).is_some()
+            || index.values().any(|(p, _)| p == provider)
+            || state.quota.limits().provider_defaults.contains_key(provider);
+        if !known {
+            return crate::errors::ApiError::new(
+                404,
+                format!("provider '{provider}' not found"),
+            )
+            .into();
+        }
+    }
     let cleared = state
         .quota
         .reset(provider.as_deref(), connection_id.as_deref());
@@ -1039,6 +1056,8 @@ pub async fn reset_post(
             "reset": cleared,
             "provider": provider,
             "connection_id": connection_id,
+            "systems_reset": ["quota_counters", "learned_rate_limits"],
+            "systems_not_reset": ["upstream_anchors", "api_key_spend", "provider_cutoffs_config", "circuit_cooldowns"],
         })),
     )
         .into_response()

@@ -216,7 +216,16 @@ impl ApiError {
     /// anything past a bounded length) is stripped here, once, for every
     /// network/read error site.
     pub fn network_error(detail: impl fmt::Display) -> Self {
-        Self::new(502, format!("network error: {}", sanitize_transport_detail(&detail.to_string())))
+        let detail = detail.to_string();
+        // A transport timeout is a gateway timeout, not a bad gateway:
+        // clients retry 504 and surface 502 differently.
+        let lower = detail.to_ascii_lowercase();
+        let status = if lower.contains("timed out") || lower.contains("timeout") {
+            504
+        } else {
+            502
+        };
+        Self::new(status, format!("network error: {}", sanitize_transport_detail(&detail)))
     }
 
     /// Upstream body read failure; same URL-stripping as `network_error`.

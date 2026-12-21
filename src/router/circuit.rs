@@ -150,6 +150,8 @@ struct ConnHealth {
     breaker_open_until: Option<Instant>,
     in_flight: i64,
     last_success: Option<Instant>,
+    verdict_at: Option<Instant>,
+    probe_claim_until: Option<Instant>,
     /// escalation step for a model-level ban (BACKOFF_STEPS_MS index)
     ban_step: Option<i64>,
     /// when the ban was issued (for diagnostics)
@@ -189,6 +191,33 @@ pub struct CircuitStore {
 impl Default for CircuitStore {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Clamp an upstream Retry-After into the honoured range: a 0/past value
+/// must not mean "no cooldown" and a 30-day body value must not park an
+/// account for a month. Direction from the bug report: 1s..15min.
+pub fn clamp_retry_after(retry_after: Duration) -> Duration {
+    retry_after.clamp(Duration::from_secs(1), Duration::from_secs(15 * 60))
+}
+
+/// Backoff with full jitter in [base/2, base]: concurrent victims of
+/// one outage must not all retry on the same instant.
+pub fn jittered_backoff(level: i64) -> Duration {
+    let base = calculate_backoff(level).as_millis() as u64;
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let spread = base / 2;
+    Duration::from_millis(base - spread + if spread == 0 { 0 } else { seed % (spread + 1) })
+}
+
+fn extend_cooldown(slot: &mut Option<Instant>, until: Instant) {
+    // A cooldown only ever extends: a late, shorter verdict (a queued
+    // request's 500 landing after a 401) must not truncate the longer one.
+    if slot.is_none_or(|existing| until > existing) {
+        *slot = Some(until);
     }
 }
 
@@ -298,15 +327,32 @@ impl CircuitStore {
         kind: FailureKind,
         is_local: bool,
     ) {
+        self.record_account_model_failure_with_retry_after(
+            provider, model, circuit_key, kind, is_local, None,
+        );
+    }
+
+    pub fn record_account_model_failure_with_retry_after(
+        &self,
+        provider: &str,
+        model: &str,
+        circuit_key: &str,
+        kind: FailureKind,
+        is_local: bool,
+        retry_after: Option<Duration>,
+    ) {
         let key = Self::account_model_cooldown_key(provider, model, circuit_key);
         let mut h = self.entry(&key);
         let now = Instant::now();
-        let cooldown = match kind {
+        let mut cooldown = match kind {
             FailureKind::RateLimit => cooldown_for(FailureKind::RateLimit, is_local),
             FailureKind::Auth | FailureKind::Payment => cooldown_for(kind, is_local),
             _ => Duration::from_secs(30),
         };
-        h.cooldown_until = Some(now + cooldown);
+        if let Some(retry_after) = retry_after {
+            cooldown = cooldown.max(clamp_retry_after(retry_after));
+        }
+        extend_cooldown(&mut h.cooldown_until, now + cooldown);
     }
 
     /// Is this model cooling on one specific account?
@@ -353,18 +399,32 @@ impl CircuitStore {
     /// and never turns into a ban: after the cooldown the id is eligible
     /// again.
     pub fn record_model_failure(&self, provider: &str, model: &str, kind: FailureKind, is_local: bool) {
+        self.record_model_failure_with_retry_after(provider, model, kind, is_local, None);
+    }
+
+    pub fn record_model_failure_with_retry_after(
+        &self,
+        provider: &str,
+        model: &str,
+        kind: FailureKind,
+        is_local: bool,
+        retry_after: Option<Duration>,
+    ) {
         let key = Self::model_cooldown_key(provider, model);
         let mut h = self.entry(&key);
         let now = Instant::now();
         // A model-level verdict is a property of the id, not of the link:
         // a short cooldown is enough to stop the retry storm, and the id
         // stays eligible afterwards.
-        let cooldown = match kind {
+        let mut cooldown = match kind {
             FailureKind::RateLimit => cooldown_for(FailureKind::RateLimit, is_local),
             FailureKind::Auth | FailureKind::Payment => cooldown_for(kind, is_local),
             _ => Duration::from_secs(30),
         };
-        h.cooldown_until = Some(now + cooldown);
+        if let Some(retry_after) = retry_after {
+            cooldown = cooldown.max(clamp_retry_after(retry_after));
+        }
+        extend_cooldown(&mut h.cooldown_until, now + cooldown);
         h.failures.push_back(now);
         while let Some(front) = h.failures.front() {
             if now.duration_since(*front).as_millis() as u64 > 5 * 60_000 {
@@ -397,65 +457,229 @@ impl CircuitStore {
 
     /// Record a failure, applying cooldown + backoff + provider-breaker logic.
     pub fn record_failure(&self, provider: &str, kind: FailureKind, is_local: bool, auth: AuthType) {
-        let mut h = self.entry(provider);
-        // Terminal account verdicts stick until a success clears them: a
-        // later 429/5xx does not resurrect a rejected key or refill credit.
-        match kind {
-            FailureKind::Auth => h.verdict = Some(AccountVerdict::AuthRejected),
-            FailureKind::Payment => h.verdict = Some(AccountVerdict::CreditsExhausted),
-            _ => {}
-        }
+        self.record_failure_with_retry_after(provider, kind, is_local, auth, None);
+    }
+
+    pub fn record_failure_with_retry_after(
+        &self,
+        provider: &str,
+        kind: FailureKind,
+        is_local: bool,
+        auth: AuthType,
+        retry_after: Option<Duration>,
+    ) {
         let now = Instant::now();
-        let profile = BreakerProfile::effective(auth);
-
-        let cooldown = match kind {
-            FailureKind::Server | FailureKind::Network => {
-                h.backoff_level = (h.backoff_level + 1).min(BACKOFF_MAX_LEVEL);
-                let backoff = calculate_backoff(h.backoff_level);
-                Duration::from_millis(backoff.as_millis() as u64)
+        {
+            let mut h = self.entry(provider);
+            // Terminal account verdicts stick until a success clears them: a
+            // later 429/5xx does not resurrect a rejected key or refill credit.
+            match kind {
+                FailureKind::Auth => {
+                    h.verdict = Some(AccountVerdict::AuthRejected);
+                    h.verdict_at = Some(now);
+                }
+                FailureKind::Payment => {
+                    h.verdict = Some(AccountVerdict::CreditsExhausted);
+                    h.verdict_at = Some(now);
+                }
+                _ => {}
             }
-            FailureKind::RateLimit => {
-                let c = if profile.rate_limit_cooldown_ms > 0 {
-                    profile.rate_limit_cooldown_ms
+            let profile = BreakerProfile::effective(auth);
+            // Backoff escalates per failure *episode*, not per queued victim:
+            // concurrent requests that were already in flight when the first
+            // failure cooled the account must not each raise the level.
+            let already_cooling = h.cooldown_until.is_some_and(|u| now < u);
+            let mut cooldown = match kind {
+                FailureKind::Server | FailureKind::Network => {
+                    if !already_cooling {
+                        h.backoff_level = (h.backoff_level + 1).min(BACKOFF_MAX_LEVEL);
+                    }
+                    jittered_backoff(h.backoff_level)
+                }
+                FailureKind::RateLimit => {
+                    let c = if profile.rate_limit_cooldown_ms > 0 {
+                        profile.rate_limit_cooldown_ms
+                    } else {
+                        cooldown_for(kind, is_local).as_millis() as u64
+                    };
+                    Duration::from_millis(c)
+                }
+                _ => cooldown_for(kind, is_local),
+            };
+            if let Some(retry_after) = retry_after {
+                cooldown = cooldown.max(clamp_retry_after(retry_after));
+            }
+            extend_cooldown(&mut h.cooldown_until, now + cooldown);
+            h.probe_claim_until = None;
+            h.failures.push_back(now);
+            while let Some(front) = h.failures.front() {
+                if now.duration_since(*front).as_millis() as u64 > profile.breaker_failure_window_ms {
+                    h.failures.pop_front();
                 } else {
-                    cooldown_for(kind, is_local).as_millis() as u64
-                };
-                Duration::from_millis(c)
+                    break;
+                }
             }
-            _ => cooldown_for(kind, is_local),
-        };
-        h.cooldown_until = Some(now + cooldown);
-
-        h.failures.push_back(now);
-        while let Some(front) = h.failures.front() {
-            if now.duration_since(*front).as_millis() as u64 > profile.breaker_failure_window_ms {
-                h.failures.pop_front();
-            } else {
-                break;
+            if h.failures.len() as i64 >= profile.breaker_failure_threshold {
+                extend_cooldown(
+                    &mut h.breaker_open_until,
+                    now + Duration::from_millis(profile.breaker_cooldown_ms),
+                );
+                h.failures.clear();
             }
         }
-        if h.failures.len() as i64 >= profile.breaker_failure_threshold {
-            h.breaker_open_until = Some(now + Duration::from_millis(profile.breaker_cooldown_ms));
-            h.failures.clear();
-        }
+        self.release_probe(provider);
     }
 
     /// Record a success: clears cooldown/backoff, closes an open breaker, and
     /// marks last-known-good.
-    ///
-    /// The breaker must be closed on success as well as on expiry: once a
-    /// request gets through, the upstream is demonstrably healthy again, and
-    /// waiting out `breaker_cooldown_ms` (10 minutes on the API-key profile)
-    /// would reject a recovered provider for the whole window.
     pub fn record_success(&self, provider: &str) {
+        self.record_success_since(provider, None);
+    }
+
+    /// Success from an attempt that started at `since`: a late success from
+    /// a request dispatched *before* a terminal verdict (401/402) landed
+    /// must not erase that verdict or its cooldown.
+    pub fn record_success_since(&self, provider: &str, since: Option<Instant>) {
+        {
+            let mut h = self.entry(provider);
+            let stale = match (since, h.verdict_at) {
+                (Some(started), Some(verdict_at)) => started < verdict_at,
+                _ => false,
+            };
+            if !stale {
+                h.cooldown_until = None;
+                h.backoff_level = 0;
+                h.breaker_open_until = None;
+                h.failures.clear();
+                h.verdict = None;
+                h.verdict_at = None;
+                h.last_probe = None;
+            }
+            h.probe_claim_until = None;
+            h.last_success = Some(Instant::now());
+        }
+        // A success also clears model-level cooldowns it proves stale:
+        // the provider-wide `cool:` entries for this provider and the
+        // account-scoped `mcool-acc:` entries for this circuit key.
+        let bare = provider.split('#').next().unwrap_or(provider);
+        let cool_prefix = format!("cool:{bare}|");
+        let mcool_suffix = format!("|{provider}");
+        for mut entry in self.map.iter_mut() {
+            let key = entry.key().clone();
+            if key.starts_with(&cool_prefix)
+                || (key.starts_with("mcool-acc:") && key.ends_with(&mcool_suffix))
+            {
+                entry.cooldown_until = None;
+            }
+        }
+        self.release_probe(provider);
+    }
+
+    /// Atomically claim the single half-open probe slot for a provider.
+    /// One probe per cooldown episode across *all* concurrent requests;
+    /// the claim expires so a probe that never reports cannot wedge it.
+    pub fn try_claim_probe(&self, provider: &str) -> bool {
+        let now = Instant::now();
         let mut h = self.entry(provider);
-        h.cooldown_until = None;
-        h.backoff_level = 0;
-        h.breaker_open_until = None;
-        h.failures.clear();
-        h.verdict = None;
-        h.last_probe = None;
-        h.last_success = Some(Instant::now());
+        if h.probe_claim_until.is_some_and(|u| now < u) {
+            return false;
+        }
+        h.probe_claim_until = Some(now + Duration::from_secs(60));
+        true
+    }
+
+    pub fn release_probe(&self, key: &str) {
+        let bare = key.split('#').next().unwrap_or(key);
+        if bare != key {
+            if let Some(mut h) = self.map.get_mut(bare) {
+                h.probe_claim_until = None;
+            }
+        }
+    }
+
+    /// Remaining cooldown-or-breaker block for one exact circuit key.
+    pub fn blocked_remaining_ms(&self, key: &str) -> i64 {
+        let now = Instant::now();
+        self.map
+            .get(key)
+            .map(|h| {
+                let cooldown = h
+                    .cooldown_until
+                    .map(|u| u.saturating_duration_since(now).as_millis() as i64)
+                    .unwrap_or(0);
+                let breaker = h
+                    .breaker_open_until
+                    .map(|u| u.saturating_duration_since(now).as_millis() as i64)
+                    .unwrap_or(0);
+                cooldown.max(breaker)
+            })
+            .unwrap_or(0)
+    }
+
+    fn provider_entries<'a>(&'a self, provider: &'a str) -> Vec<(String, i64, i64, Option<Instant>)> {
+        // (key, inflight, blocked_ms, last_success) for the bare key and
+        // every managed `provider#connection` key. Dispatch writes the
+        // account key; provider-level readers must aggregate both or they
+        // read a key nobody writes.
+        let now = Instant::now();
+        let prefix = format!("{provider}#");
+        self.map
+            .iter()
+            .filter(|e| {
+                let k = e.key();
+                k == provider || k.starts_with(&prefix)
+            })
+            .map(|e| {
+                let blocked = e
+                    .cooldown_until
+                    .map(|u| u.saturating_duration_since(now).as_millis() as i64)
+                    .unwrap_or(0)
+                    .max(
+                        e.breaker_open_until
+                            .map(|u| u.saturating_duration_since(now).as_millis() as i64)
+                            .unwrap_or(0),
+                    );
+                (e.key().clone(), e.in_flight, blocked, e.last_success)
+            })
+            .collect()
+    }
+
+    /// Total in-flight across the bare key and all managed accounts.
+    pub fn inflight_for_provider(&self, provider: &str) -> i64 {
+        self.provider_entries(provider).iter().map(|(_, n, _, _)| *n).sum()
+    }
+
+    pub fn last_success_for_provider(&self, provider: &str) -> Option<Instant> {
+        self.provider_entries(provider)
+            .into_iter()
+            .filter_map(|(_, _, _, t)| t)
+            .max()
+    }
+
+    /// Provider-level availability: usable when the bare key is usable or
+    /// any managed account is unblocked and below its concurrency cap.
+    pub fn is_provider_available(&self, provider: &str) -> bool {
+        let entries = self.provider_entries(provider);
+        if entries.is_empty() {
+            return true;
+        }
+        let limit = self.concurrency_limit();
+        entries
+            .iter()
+            .any(|(_, inflight, blocked, _)| *blocked <= 0 && *inflight < limit)
+    }
+
+    /// Soonest provider-level unblock (0 when any account is usable).
+    pub fn provider_blocked_remaining_ms(&self, provider: &str) -> i64 {
+        if self.is_provider_available(provider) {
+            return 0;
+        }
+        self.provider_entries(provider)
+            .iter()
+            .map(|(_, _, blocked, _)| *blocked)
+            .filter(|b| *b > 0)
+            .min()
+            .unwrap_or(0)
     }
 
     /// The account's standing terminal verdict, if any (see
@@ -507,6 +731,21 @@ impl CircuitStore {
         InFlightGuard { store: self, provider: provider.to_string() }
     }
 
+    /// Atomic concurrency-cap claim: `None` when the account is already at
+    /// its in-flight limit, so concurrent dispatches cannot all pass a
+    /// check none of them has been charged for.
+    pub fn try_begin_request_guard(&self, provider: &str) -> Option<InFlightGuard<'_>> {
+        let limit = self.concurrency_limit();
+        {
+            let mut h = self.entry(provider);
+            if limit > 0 && h.in_flight >= limit {
+                return None;
+            }
+            h.in_flight += 1;
+        }
+        Some(InFlightGuard { store: self, provider: provider.to_string() })
+    }
+
     pub fn end_request(&self, provider: &str) {
         if let Some(mut h) = self.map.get_mut(provider) {
             h.in_flight = (h.in_flight - 1).max(0);
@@ -551,7 +790,7 @@ impl CircuitStore {
         let until = now + model_ban_duration(step);
         let mut h = self.entry(&key);
         h.ban_step = Some(step as i64);
-        h.cooldown_until = Some(until);
+        extend_cooldown(&mut h.cooldown_until, until);
         h.banned_at = Some(now);
     }
 
@@ -1155,5 +1394,74 @@ mod breaker_recovery_tests {
             store.account_model_cooldown_remaining_ms("p", "m", "p#conn-a"),
             0
         );
+    }
+
+    #[test]
+    fn provider_aggregate_reads_account_keys() {
+        let store = CircuitStore::new();
+        store.begin_request("alpha#conn-1");
+        store.begin_request("alpha#conn-2");
+        assert_eq!(store.inflight_for_provider("alpha"), 2);
+        store.record_failure("alpha#conn-1", FailureKind::Auth, false, AuthType::ApiKey);
+        // One account cooling, sibling live: provider still available.
+        assert!(store.is_provider_available("alpha"));
+        store.record_failure("alpha#conn-2", FailureKind::Auth, false, AuthType::ApiKey);
+        assert!(!store.is_provider_available("alpha"));
+        assert!(store.provider_blocked_remaining_ms("alpha") > 0);
+        assert!(store.blocked_remaining_ms("alpha#conn-1") > 0);
+    }
+
+    #[test]
+    fn retry_after_is_clamped_and_cooldown_only_extends() {
+        assert_eq!(clamp_retry_after(Duration::ZERO), Duration::from_secs(1));
+        assert_eq!(
+            clamp_retry_after(Duration::from_secs(30 * 86_400)),
+            Duration::from_secs(900)
+        );
+        let store = CircuitStore::new();
+        store.record_failure_with_retry_after(
+            "p#conn-1",
+            FailureKind::RateLimit,
+            false,
+            AuthType::ApiKey,
+            Some(Duration::from_secs(600)),
+        );
+        let long = store.blocked_remaining_ms("p#conn-1");
+        assert!(long > 500_000, "retry-after honoured: {long}");
+        // A late shorter verdict must not truncate it.
+        store.record_failure("p#conn-1", FailureKind::Server, false, AuthType::ApiKey);
+        assert!(store.blocked_remaining_ms("p#conn-1") > 500_000);
+    }
+
+    #[test]
+    fn half_open_probe_is_single_flight() {
+        let store = CircuitStore::new();
+        assert!(store.try_claim_probe("alpha"));
+        assert!(!store.try_claim_probe("alpha"), "second probe must be refused");
+        store.record_success("alpha#conn-1");
+        assert!(store.try_claim_probe("alpha"), "outcome releases the claim");
+    }
+
+    #[test]
+    fn late_success_does_not_erase_auth_verdict() {
+        let store = CircuitStore::new();
+        let started = Instant::now();
+        store.record_failure("p#conn-1", FailureKind::Auth, false, AuthType::ApiKey);
+        store.record_success_since("p#conn-1", Some(started));
+        assert_eq!(
+            store.account_verdict("p#conn-1"),
+            Some(AccountVerdict::AuthRejected)
+        );
+        assert!(store.blocked_remaining_ms("p#conn-1") > 0);
+    }
+
+    #[test]
+    fn concurrency_cap_claim_is_atomic() {
+        let store = CircuitStore::with_limits(1);
+        let first = store.try_begin_request_guard("p#conn-1");
+        assert!(first.is_some());
+        assert!(store.try_begin_request_guard("p#conn-1").is_none());
+        drop(first);
+        assert!(store.try_begin_request_guard("p#conn-1").is_some());
     }
 }

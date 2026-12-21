@@ -126,6 +126,42 @@ fn reasoning_compat(state: &AppState, provider: &str, model: &str, reasoning: bo
 /// ids are `provider/model`. Managed dashboard connections contribute their
 /// manual + synced models (minus per-connection hidden models), so a provider
 /// added purely through the UI is routable by model id.
+/// Serialized `/v1/models` bodies live in `state.dashboard_cache`
+/// under `models:<scope>` keys (per-state, so tests/other gateways in
+/// the same process never see each other's catalog). Rebuilding cost
+/// ~10ms CPU per request (registry scans, capability resolution,
+/// combo expansion per combo) and saturated a core at ~30 rps; a 2s
+/// TTL bounds staleness while hammering clients and model pickers hit
+/// the cache, and the ETag lets them revalidate with a 304 after it.
+const MODELS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn models_etag(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
+}
+
+fn models_response(headers: &HeaderMap, body: Vec<u8>, etag: &str) -> axum::response::Response {
+    let mut resp = axum::response::Response::new(axum::body::Body::from(body));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(axum::http::header::ETAG, value);
+    }
+    if headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|candidate| candidate == etag || candidate == "*")
+    {
+        *resp.status_mut() = axum::http::StatusCode::NOT_MODIFIED;
+        *resp.body_mut() = axum::body::Body::empty();
+    }
+    resp
+}
+
 pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     // `/v1/models` is part of the client-facing OpenAI contract. Dashboard
     // sessions may read it too, but ordinary client API keys (including SDKs,
@@ -140,6 +176,25 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     // A restricted key sees only its allow lists — the same verdict the request
     // path applies, so what a picker shows matches what it can actually call.
     let access = crate::server::auth::model_access_entry(&state, &headers);
+    let cache_key = match &access {
+        Some(entry) => format!(
+            "models:{}|{:?}|{:?}",
+            entry.id, entry.allowed_models, entry.allowed_combos
+        ),
+        None => "models:all".to_string(),
+    };
+    if let Some((at, body)) = state
+        .dashboard_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned()
+    {
+        if at.elapsed() < MODELS_CACHE_TTL {
+            let etag = models_etag(&body);
+            return models_response(&headers, body.to_vec(), &etag);
+        }
+    }
     let model_filter = |m: &str| -> bool {
         access
             .as_ref()
@@ -204,14 +259,14 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "contextWindow": caps.context_known.then_some(caps.context_window),
                 "maxOutputTokens": caps.output_known.then_some(caps.max_output_tokens),
                 "maxTokens": caps.output_known.then_some(caps.max_output_tokens),
-                "supportsReasoning": caps.supports_reasoning,
-                "reasoning": caps.supports_reasoning,
-                "supportsThinking": caps.supports_reasoning,
+                "supportsReasoning": caps.reasoning_known.then_some(caps.supports_reasoning),
+                "reasoning": caps.reasoning_known.then_some(caps.supports_reasoning),
+                "supportsThinking": caps.reasoning_known.then_some(caps.supports_reasoning),
                 "reasoningEfforts": efforts_json(&caps.reasoning_efforts),
                 "thinkingLevels": caps.reasoning_efforts,
                 "compat": reasoning_compat(&state, id, &m, caps.supports_reasoning),
-                "supportsVision": caps.supports_vision,
-                "supportsPdf": caps.supports_pdf,
+                "supportsVision": caps.vision_known.then_some(caps.supports_vision),
+                "supportsPdf": caps.pdf_known.then_some(caps.supports_pdf),
                 "modalities": caps.input.clone(),
                 "input": caps.input,
                 "output": output_json(&caps.output),
@@ -343,16 +398,21 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 .map(|c| state.capabilities_for_model(&c.provider, &c.model))
                 .collect();
             let context_length = caps.iter().filter(|c| c.context_known).map(|c| c.context_window).max();
-            let combo_vision = caps.iter().any(|c| c.supports_vision);
-            let combo_pdf = caps.iter().any(|c| c.supports_pdf);
-            let combo_reasoning = caps.iter().any(|c| c.supports_reasoning);
+            let combo_vision = combo_tri_state(&caps, |c| {
+                c.vision_known.then_some(c.supports_vision)
+            });
+            let combo_pdf =
+                combo_tri_state(&caps, |c| c.pdf_known.then_some(c.supports_pdf));
+            let combo_reasoning = combo_tri_state(&caps, |c| {
+                c.reasoning_known.then_some(c.supports_reasoning)
+            });
             let mut efforts: Vec<String> = Vec::new();
             for level in caps.iter().flat_map(|c| c.reasoning_efforts.iter().cloned()) {
                 if !efforts.contains(&level) { efforts.push(level); }
             }
             let mut input = vec!["text".to_string()];
-            if combo_vision { input.push("image".into()); }
-            if combo_pdf { input.push("pdf".into()); }
+            if combo_vision == Some(true) { input.push("image".into()); }
+            if combo_pdf == Some(true) { input.push("pdf".into()); }
             let max_tokens = caps.iter().filter(|c| c.output_known).map(|c| c.max_output_tokens).max();
             data.push(json!({
                 "id": name,
@@ -381,7 +441,25 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
         }
     }
     let body = json!({"object": "list", "data": data});
-    (axum::http::StatusCode::OK, axum::Json(body)).into_response()
+    let bytes = serde_json::to_vec(&body).unwrap_or_default();
+    let etag = models_etag(&bytes);
+    {
+        let mut cache = state
+            .dashboard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.keys().filter(|k| k.starts_with("models:")).count() > 64 {
+            cache.retain(|k, _| !k.starts_with("models:"));
+        }
+        cache.insert(
+            cache_key,
+            (
+                std::time::Instant::now(),
+                bytes::Bytes::copy_from_slice(&bytes),
+            ),
+        );
+    }
+    models_response(&headers, bytes, &etag)
 }
 
 /// `GET /v1/model-catalog/choices` — every model and combo an operator may put

@@ -49,9 +49,17 @@ pub fn validate_alias(alias: &str, target: &str) -> Result<(), String> {
         if value.chars().any(|c| c.is_control()) {
             return Err(format!("{label} must not contain control characters"));
         }
+        if value.chars().any(|c| c.is_whitespace()) {
+            return Err(format!("{label} must not contain whitespace"));
+        }
     }
     if alias == target {
         return Err("alias and target are identical".to_string());
+    }
+    // Wildcards are not implemented; accepting `gpt-*` stored a rule that
+    // silently never matched.
+    if alias.contains('*') {
+        return Err("wildcard aliases are not supported".to_string());
     }
     let head = alias.split('/').next().unwrap_or("");
     if matches!(head, "auto" | "combo" | "search") {
@@ -269,4 +277,12 @@ mod tests {
             .apply(&[("same".into(), Some("same".into()))])
             .is_err());
     }
+
+    #[test]
+    fn wildcard_alias_is_rejected() {
+        assert!(validate_alias("gpt-*", "openai/gpt-4o").is_err());
+        assert!(validate_alias("fast", "my-combo").is_ok());
+        assert!(validate_alias("fast", "auto/best-free").is_ok());
+    }
+
 }

@@ -1428,6 +1428,54 @@ pub fn apply_connection(
             conn.custom_kind = Some(kind.as_str().to_string());
         }
     }
+    // Routability gate: a connection for a provider the registry does
+    // not know must not save as a dead end that later 404s as unknown
+    // provider. Catalogue providers with a stated base URL auto-register
+    // as OpenAI-compatible; anything else needs an explicit customKind
+    // (and base URL) or is refused here, at write time. Existing
+    // siblings are grandfathered so edits are never blocked.
+    if conn.effective_custom_kind().is_none() && state.registry.get(&conn.provider).is_none() {
+        let existing = state
+            .provider_connections
+            .with_connections(|conns| conns.iter().any(|other| other.provider == conn.provider && other.id != conn.id));
+        if !existing {
+            let catalog = crate::free_catalog::merged_from_data_dir(&state.config.data_dir);
+            let entry = catalog.providers.iter().find(|p| p.id == conn.provider);
+            let base = conn
+                .base_url
+                .clone()
+                .or_else(|| entry.and_then(|e| e.base_url.clone()))
+                .filter(|b| crate::config::is_usable_base_url(b));
+            match base {
+                Some(base) => {
+                    conn.base_url = Some(base.clone());
+                    let mut models = conn.model_list.clone();
+                    if models.is_empty() {
+                        if let Some(entry) = entry {
+                            models = entry.models.iter().map(|m| m.id.clone()).collect();
+                        }
+                    }
+                    state.registry.register_dynamic_with(
+                        &conn.provider,
+                        Some(base),
+                        conn.api_type.clone(),
+                        conn.chat_path.clone(),
+                        models,
+                        crate::registry::DynamicFlags {
+                            requires_plain_string_content: conn.requires_plain_string_content,
+                            custom_kind: Some(crate::registry::CustomProviderKind::OpenAi),
+                        },
+                    );
+                }
+                None => {
+                    return Err(format!(
+                        "unknown provider '{}': not in the registry or catalogue with a usable base URL; set a baseUrl and customKind, or pick a known provider",
+                        conn.provider
+                    ));
+                }
+            }
+        }
+    }
     let custom_kind = conn.effective_custom_kind();
     if custom_kind.is_some() {
         // Any stored connection under this provider id: a sibling
@@ -2747,7 +2795,9 @@ pub(crate) fn record_probe_verdict(
     let circuit_key = format!("{}#{}", conn.provider, conn.id);
     state.circuits.record_probe(&circuit_key, ok, detail);
     if ok {
-        state.circuits.clear_account_verdict(&circuit_key);
+        // A passing manual test restores the account: cooldown,
+        // breaker, backoff and verdict all clear, not just the verdict.
+        state.circuits.record_success(&circuit_key);
         // clear_account_verdict also drops the probe record; restore
         // the passing outcome so status can show tested-ok.
         state.circuits.record_probe(&circuit_key, true, detail);

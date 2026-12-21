@@ -507,7 +507,10 @@ pub enum PlanSource {
 /// serializes the complete body before applying its chars/4 heuristic, so this
 /// includes system prompts, tools, input fields, and JSON structure.
 pub fn estimate_body_tokens(body: &Value) -> i64 {
-    estimate::estimate_value_tokens(body)
+    // One estimator everywhere (official ascii/wide ratios): the old
+    // utf16/4 undercounted CJK ~2-3x, so quota reservation and context
+    // fit disagreed with billing estimates for the same body.
+    estimate::estimate_value_tokens_official(body)
 }
 
 /// Estimate only message text for routing context checks. Compression stats
@@ -520,11 +523,11 @@ pub fn estimate_message_tokens(body: &Value) -> i64 {
         .map(|m| {
             let c = m.get("content");
             match c {
-                Some(Value::String(s)) => estimate::estimate_tokens(s),
+                Some(Value::String(s)) => estimate::estimate_tokens_official(s),
                 Some(Value::Array(parts)) => parts
                     .iter()
                     .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
-                    .map(estimate::estimate_tokens)
+                    .map(estimate::estimate_tokens_official)
                     .sum(),
                 _ => 0,
             }

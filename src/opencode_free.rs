@@ -1591,7 +1591,9 @@ pub struct Decision {
 
 /// `isFreeModel` (reference `catalog.ts`): the name-level fallback.
 pub fn is_free_name(model: &str) -> bool {
-    model.to_ascii_lowercase().contains("free")
+    // One shared name rule with combo routing: `freedom`/`carefree` are
+    // not free offers.
+    crate::router::combo::is_free_name(model)
 }
 
 /// The models.dev verdict for a single id, independent of the cache:
@@ -1766,7 +1768,17 @@ fn prune_stale_ages(state: &mut State) {
 
 /// `GET {base}/v1/models` with the anonymous credential; returns the ids.
 pub async fn fetch_live_models(client: &reqwest::Client, base: &str) -> Result<Vec<String>, String> {
-    fetch_models_at(client, &format!("{}/v1/models", base.trim_end_matches('/'))).await
+    // Honour an env-provided base that already ends in /v1 (or /models):
+    // appending blindly produced /v1/v1/models and a dead refresh.
+    let base = base.trim_end_matches('/');
+    let url = if base.ends_with("/v1/models") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    };
+    fetch_models_at(client, &url).await
 }
 
 fn models_request_headers(url: &str) -> Vec<(String, String)> {

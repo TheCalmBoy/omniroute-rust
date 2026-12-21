@@ -100,7 +100,11 @@ fn cached_json(body: bytes::Bytes) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "private, max-age=5"),
+            (header::HeaderName::from_static("x-omniroute-cache-ttl-seconds"), "5"),
+        ],
         body,
     )
         .into_response()
@@ -571,6 +575,10 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
             "failures": state.request_log_failures.load(std::sync::atomic::Ordering::Relaxed),
             "providers_with_keys": providers.len(),
             "models": models,
+            "models_scope": "routable models on providers with keys",
+            "catalog_models": crate::model_catalog::model_count(),
+            "catalog_models_scope": "distinct model ids in the models.dev catalog index",
+            "counters_scope": "since process start (restart resets requests/failures)",
             "memory_kb": read_self_rss_kb(),
             "latency": latency_summary(sample.iter().map(|e| e.latency_ms).collect()),
             "routes": route_latency(&sample),

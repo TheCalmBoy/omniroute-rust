@@ -114,6 +114,17 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
     if is_reserved_combo_name(name) {
         return Err(format!("'{name}' is reserved by the built-in auto router"));
     }
+    // A combo named `provider/model` hijacks explicit provider requests
+    // for that id; combo names are bare names (the `combo/` spelling is
+    // how callers name one explicitly).
+    if name.contains('/') {
+        return Err(format!(
+            "combo name '{name}' must not contain '/' (it would shadow a provider/model id)"
+        ));
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("combo name must not contain whitespace or control characters".to_string());
+    }
     // Write-time strategy check: an unknown name used to be stored and then
     // silently ordered as `priority`. Reject it here (the upsert handler
     // turns this into a 400); combos already on disk keep booting through
@@ -163,6 +174,24 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
         }
         if !target.weight.is_finite() || !(0.0..=100.0).contains(&target.weight) {
             return Err(format!("step {step} weight must be between 0 and 100"));
+        }
+        // The `=weight` suffix in the spec string is validated too: `=inf`
+        // or `=-5` used to store and then break weighted ordering.
+        if let Some((_, suffix)) = spec.rsplit_once('=') {
+            if let Ok(weight) = suffix.parse::<f64>() {
+                if !weight.is_finite() || !(0.0..=100.0).contains(&weight) {
+                    return Err(format!("step {step} weight must be between 0 and 100"));
+                }
+            }
+        }
+        let bare_step = spec
+            .rsplit_once('=')
+            .map(|(head, _)| head)
+            .unwrap_or(spec)
+            .strip_prefix("combo/")
+            .unwrap_or(spec);
+        if bare_step == name {
+            return Err(format!("step {step} references the combo itself"));
         }
         if let Some(label) = &target.label {
             if label.chars().count() > 120 {

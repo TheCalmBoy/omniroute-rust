@@ -166,7 +166,13 @@ impl RateLimitSignal {
 }
 
 fn parse_u64(value: &str) -> Option<u64> {
-    value.trim().parse::<f64>().ok().filter(|v| *v >= 0.0).map(|v| v as u64)
+    // `inf` parsed to u64::MAX and pinned a learned limit forever.
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1e12)
+        .map(|v| v as u64)
 }
 
 /// Parse a duration spelling: bare seconds, `1m30s`, `6m0s`, `1.5s`, `500ms`.
@@ -462,7 +468,7 @@ fn parse_body_signal(body: Option<&Value>, body_text: &str, signal: &mut RateLim
                                     if signal.retry_after_ms.is_none() {
                                         if secs.is_finite() && secs >= 0.0 {
                                             signal.retry_after_ms =
-                                                Some(((secs * 1000.0) as u64).min(31 * 86_400_000));
+                                                Some(((secs * 1000.0) as u64).min(900_000));
                                         }
                                     }
                                 }
@@ -937,11 +943,19 @@ impl SmartRateLimiter {
         }
         if let Some(signal) = signal {
             if let (Some(dim), Some(limit)) = (signal.dimension, signal.limit) {
+                // Corroboration: a header limit below usage already proven
+                // in this window is a lying/broken header, not a cap —
+                // pinning it bricked the model permanently across restart.
+                let observed = usage[&dim];
                 let interval = estimate.dims.entry(dim).or_default();
-                interval.lower = limit;
-                interval.upper = Some(limit);
-                interval.samples += 1;
-                interval.updated_at_ms = now_ms;
+                if limit == 0 || limit < observed {
+                    interval.contradictions += 1;
+                } else {
+                    interval.lower = limit;
+                    interval.upper = Some(limit);
+                    interval.samples += 1;
+                    interval.updated_at_ms = now_ms;
+                }
             }
         }
         if let Some(cooldown) = inner.cooldowns.get_mut(&key) {
@@ -1026,7 +1040,7 @@ impl SmartRateLimiter {
             let observed = usage[&dim];
             let interval = estimate.dims.entry(dim).or_default();
             Self::widen_if_stale(interval, now_ms);
-            if let Some(limit) = signal.limit {
+            if let Some(limit) = signal.limit.filter(|limit| *limit > 0) {
                 interval.lower = limit;
                 interval.upper = Some(limit);
             } else {

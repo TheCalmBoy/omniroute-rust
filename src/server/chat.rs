@@ -43,6 +43,7 @@ fn stream_flag(body: &Value) -> bool {
 /// request log/history/stats record and what the quota tracker charges.
 /// Passthrough used to bypass all three, so embeddings/search traffic was
 /// invisible and unmetered while chat on the same account was not.
+#[derive(Clone)]
 struct PassthroughCtx {
     /// Model string the client asked for (or `provider/<surface>`).
     model: String,
@@ -1767,6 +1768,8 @@ struct PassthroughGuard {
     state: Arc<AppState>,
     ctx: PassthroughCtx,
     provider: String,
+    circuit_key: String,
+    retry_after: Option<std::time::Duration>,
     account: Option<String>,
     status: u16,
     permit: std::sync::Arc<crate::router::quota::Permit>,
@@ -1789,6 +1792,19 @@ impl PassthroughGuard {
             return;
         }
         self.finished = true;
+        // Passthrough verdicts feed the same circuit store as chat:
+        // a 429 cools this account, a success clears it.
+        if self.status < 400 {
+            self.state.circuits.record_success(&self.circuit_key);
+        } else if matches!(self.status, 401 | 402 | 403 | 408 | 409 | 429 | 500..=599) {
+            self.state.circuits.record_failure_with_retry_after(
+                &self.circuit_key,
+                crate::errors::FailureKind::from_status(self.status),
+                false,
+                crate::registry::AuthType::ApiKey,
+                self.retry_after,
+            );
+        }
         let usage = if self.truncated {
             crate::state::TokenUsage::default()
         } else {
@@ -1852,6 +1868,20 @@ async fn forward_single_provider_owned(
     method: reqwest::Method,
     ctx: PassthroughCtx,
 ) -> axum::response::Response {
+    forward_passthrough_attempt(state, provider, sub, bytes, content_type, method, ctx, Vec::new())
+        .await
+}
+
+async fn forward_passthrough_attempt(
+    state: Arc<AppState>,
+    provider: String,
+    sub: String,
+    bytes: Bytes,
+    content_type: Option<String>,
+    method: reqwest::Method,
+    ctx: PassthroughCtx,
+    exclude: Vec<String>,
+) -> axum::response::Response {
     let Some(entry) = state.registry.get(&provider) else {
         ctx.log(&state, Some(&provider), None, 404, Default::default());
         return ApiError::unknown_provider(404, &provider).into_response();
@@ -1873,12 +1903,27 @@ async fn forward_single_provider_owned(
         .into_iter()
         .filter(|c| c.enabled && c.provider == provider)
         .collect();
-    let credential_conn = conns.iter().find(|c| {
-        c.api_key
-            .as_deref()
-            .is_some_and(crate::config::is_usable_api_key)
-            || crate::oauth::has_oauth_credential(c)
-    });
+    let credential_conns: Vec<_> = conns
+        .iter()
+        .filter(|c| !exclude.contains(&c.id))
+        .filter(|c| {
+            c.api_key
+                .as_deref()
+                .is_some_and(crate::config::is_usable_api_key)
+                || crate::oauth::has_oauth_credential(c)
+        })
+        .collect();
+    let credential_conn = credential_conns
+        .iter()
+        .find(|c| {
+            state
+                .circuits
+                .cooldown_remaining_ms(&format!("{}#{}", provider, c.id))
+                <= 0
+        })
+        .copied()
+        .or_else(|| credential_conns.first().copied());
+    let sibling_exists = credential_conns.len() > 1;
     let config_key = state.config.api_key_for(&provider);
     let (passthrough_conn, api_key, base) = if let Some(conn) = credential_conn {
         let base = conn
@@ -1927,9 +1972,9 @@ async fn forward_single_provider_owned(
     let mut headers_v = auth_headers_for(&entry, api_key.as_deref());
     // Preserve the client's content-type when it is not plain JSON
     // (multipart audio/files).
-    if let Some(ct) = content_type {
+    if let Some(ct) = &content_type {
         headers_v.retain(|(k, _)| k != "content-type");
-        headers_v.push(("content-type".into(), ct));
+        headers_v.push(("content-type".into(), ct.clone()));
     }
     let body = if bytes.is_empty() { None } else { Some(bytes) };
 
@@ -2030,15 +2075,51 @@ async fn forward_single_provider_owned(
         .execute_via(
             exit,
             &url,
-            method,
+            method.clone(),
             headers_v,
-            body,
+            body.clone(),
             state.request_timeout_for(&conn_id),
         )
         .await
     {
         Ok(r) => {
             let status = r.status();
+            let retry_after = r
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(std::time::Duration::from_secs);
+            let circuit_key = if conn_id.is_empty() {
+                provider.clone()
+            } else {
+                format!("{provider}#{conn_id}")
+            };
+            if sibling_exists
+                && matches!(status.as_u16(), 401 | 402 | 403 | 408 | 409 | 429 | 500..=599)
+            {
+                state.circuits.record_failure_with_retry_after(
+                    &circuit_key,
+                    crate::errors::FailureKind::from_status(status.as_u16()),
+                    false,
+                    crate::registry::AuthType::ApiKey,
+                    retry_after,
+                );
+                permit.release(0, 0);
+                let mut exclude = exclude;
+                exclude.push(conn_id.clone());
+                return Box::pin(forward_passthrough_attempt(
+                    state,
+                    provider,
+                    sub,
+                    body.clone().unwrap_or_default(),
+                    content_type,
+                    method,
+                    ctx,
+                    exclude,
+                ))
+                .await;
+            }
             let ct = r
                 .headers()
                 .get(reqwest::header::CONTENT_TYPE)
@@ -2049,6 +2130,8 @@ async fn forward_single_provider_owned(
                 state: state.clone(),
                 ctx,
                 provider: provider.clone(),
+                circuit_key,
+                retry_after,
                 account: account_label,
                 status: status.as_u16(),
                 permit,
@@ -2085,6 +2168,32 @@ async fn forward_single_provider_owned(
         }
         Err(e) => {
             permit.release(0, 0);
+            let circuit_key = if conn_id.is_empty() {
+                provider.clone()
+            } else {
+                format!("{provider}#{conn_id}")
+            };
+            state.circuits.record_failure(
+                &circuit_key,
+                crate::errors::FailureKind::Network,
+                false,
+                crate::registry::AuthType::ApiKey,
+            );
+            if sibling_exists {
+                let mut exclude = exclude;
+                exclude.push(conn_id.clone());
+                return Box::pin(forward_passthrough_attempt(
+                    state,
+                    provider,
+                    sub,
+                    body.clone().unwrap_or_default(),
+                    content_type,
+                    method,
+                    ctx,
+                    exclude,
+                ))
+                .await;
+            }
             ctx.log(&state, Some(&provider), account_label, 502, Default::default());
             ApiError::network_error(&e).into_response()
         }

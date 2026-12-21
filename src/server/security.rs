@@ -116,11 +116,13 @@ impl ApiKeyEntry {
         let day = (now_ms / 86_400_000) as i64;
         // Monday-start UTC weeks (epoch day 0 was a Thursday).
         let week = (day + 3) / 7;
-        if self.spend_day != day {
+        // Windows only roll forward: a clock rollback must not reset the
+        // ledger and let the same budget be spent twice.
+        if day > self.spend_day {
             self.spend_day = day;
             self.daily_spent_usd = 0.0;
         }
-        if self.spend_week != week {
+        if week > self.spend_week {
             self.spend_week = week;
             self.weekly_spent_usd = 0.0;
         }
@@ -591,6 +593,35 @@ pub struct ApiKeyStore {
     generation: std::sync::atomic::AtomicU64,
     last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64,
     last_spend_persist_attempt_ms: std::sync::atomic::AtomicU64,
+    /// In-flight spend reservations per key id (USD). Admission reserves
+    /// the estimated maximum so a concurrent burst cannot all pass a cap
+    /// none of them has been charged for yet.
+    spend_reservations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f64>>>,
+}
+
+/// RAII spend reservation: dropping releases the held amount. Settlement
+/// is the ordinary `record_spend` at log time; the reservation only
+/// bridges admission -> settlement.
+#[derive(Debug)]
+pub struct SpendReservation {
+    reservations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f64>>>,
+    key_id: String,
+    amount_usd: f64,
+}
+
+impl Drop for SpendReservation {
+    fn drop(&mut self) {
+        let mut reservations = self
+            .reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(held) = reservations.get_mut(&self.key_id) {
+            *held = (*held - self.amount_usd).max(0.0);
+            if *held == 0.0 {
+                reservations.remove(&self.key_id);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -674,6 +705,7 @@ impl ApiKeyStore {
             generation: std::sync::atomic::AtomicU64::new(0),
             last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
             last_spend_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
+            spend_reservations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
@@ -990,6 +1022,56 @@ impl ApiKeyStore {
             .iter()
             .find(|x| x.id == id)
             .cloned()
+    }
+
+    /// Reserve `estimate_usd` against the key's spend caps atomically.
+    /// `Err(window)` when spent + reserved + estimate would cross a cap,
+    /// or when the estimate is unknown (`None`) under a positive cap —
+    /// an unpriced model must not spend freely under a cap. Uncapped keys
+    /// reserve nothing and always pass.
+    pub fn try_reserve_spend(
+        &self,
+        id: &str,
+        estimate_usd: Option<f64>,
+    ) -> Result<Option<SpendReservation>, &'static str> {
+        let now = now_ms();
+        let entry = {
+            let keys = self.keys.read().unwrap_or_else(|e| e.into_inner());
+            keys.iter().find(|x| x.id == id).cloned()
+        };
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let capped = entry.daily_usage_limit_usd.is_some()
+            || entry.weekly_usage_limit_usd.is_some();
+        if !capped {
+            return Ok(None);
+        }
+        let Some(estimate) = estimate_usd.filter(|e| e.is_finite() && *e >= 0.0) else {
+            return Err("unpriced");
+        };
+        let (daily, weekly) = entry.spend_view(now);
+        let mut reservations = self
+            .spend_reservations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let held = reservations.get(id).copied().unwrap_or(0.0);
+        if let Some(limit) = entry.daily_usage_limit_usd {
+            if daily + held + estimate > limit {
+                return Err("daily");
+            }
+        }
+        if let Some(limit) = entry.weekly_usage_limit_usd {
+            if weekly + held + estimate > limit {
+                return Err("weekly");
+            }
+        }
+        *reservations.entry(id.to_string()).or_insert(0.0) += estimate;
+        Ok(Some(SpendReservation {
+            reservations: self.spend_reservations.clone(),
+            key_id: id.to_string(),
+            amount_usd: estimate,
+        }))
     }
 
     /// Attribute one response's cost to a key.
@@ -1670,4 +1752,44 @@ mod auth_tests {
             "flush persists the ledger"
         );
     }
+
+    #[test]
+    fn spend_reservation_blocks_concurrent_burst_and_unpriced() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store.create(
+            "capped", "default", Some("all"), vec![], vec![],
+            false, false, false, Some(1.0), None, false, None,
+        );
+        let first = store.try_reserve_spend(&created.id, Some(0.6)).unwrap();
+        assert!(first.is_some());
+        // Second concurrent reservation would cross the cap.
+        assert_eq!(
+            store.try_reserve_spend(&created.id, Some(0.6)).unwrap_err(),
+            "daily"
+        );
+        // Unpriced under a positive cap refuses.
+        assert_eq!(
+            store.try_reserve_spend(&created.id, None).unwrap_err(),
+            "unpriced"
+        );
+        drop(first);
+        assert!(store.try_reserve_spend(&created.id, Some(0.6)).unwrap().is_some());
+    }
+
+    #[test]
+    fn spend_window_does_not_roll_backward() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store.create(
+            "capped", "default", Some("all"), vec![], vec![],
+            false, false, false, Some(1.0), None, false, None,
+        );
+        store.record_spend(&created.id, Some(0.9));
+        let entry = store.by_id(&created.id).unwrap();
+        // Yesterday's view must not reset today's ledger.
+        let (daily, _) = entry.spend_view(now_ms().saturating_sub(86_400_000));
+        assert!((daily - 0.9).abs() < 1e-9, "{daily}");
+    }
+
 }
