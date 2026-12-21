@@ -620,6 +620,8 @@ async fn zen_accounts_chat(
 
 /// A gateway state whose `opencode-zen` pool holds `accounts`
 /// (`(connection id, api key)`) and whose mock base is the keyed free-lane route.
+/// The pool accounts are designated free-lane accounts: undesignated (possibly
+/// paid) keys are fenced out of the lane and would never be dispatched.
 fn free_lane_pool_state(
     dir: &std::path::Path,
     mock_base: &str,
@@ -649,7 +651,7 @@ fn free_lane_pool_state(
     let pool: Vec<omniroute_rust::state::AccountCredential> = accounts
         .iter()
         .map(|(id, key)| omniroute_rust::state::AccountCredential {
-            free_lane_account: false,
+            free_lane_account: true,
             connection_id: (*id).to_string(),
             name: format!("account {id}"),
             api_key: Some((*key).to_string()),
@@ -1458,7 +1460,9 @@ fn free_lane_candidates_fall_back_in_the_documented_order() {
     state.refresh_account_pool(
         "opencode-zen",
         vec![omniroute_rust::state::AccountCredential {
-            free_lane_account: false,
+            // Designated free account: an undesignated key is fenced out and
+            // only the anonymous candidates would remain.
+            free_lane_account: true,
             connection_id: "conn-acct".into(),
             name: "acct".into(),
             api_key: Some("sk-test-account".into()),
@@ -1610,13 +1614,30 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
         "a configured key must not be sent to the anonymous lane"
     );
 
-    // ...and the opt-in knob does switch to the key when an operator asks for it.
+    // ...and Key mode does switch to a key when the operator designated a
+    // free-lane account. The env/config key alone can never be designated
+    // (it may be a paid key), so it stays fenced out even in Key mode; only
+    // the designated account's key is sent.
     let mut opted_in = zen_state(&mock_base);
     opted_in.config.opencode_free_credential_mode =
         omniroute_rust::opencode_free_budget::CredentialMode::Key;
     if let Some(connection) = opted_in.config.credentials.get_mut("opencode-zen") {
-        connection.api_key = Some("sk-opted-in".into());
+        connection.api_key = Some("sk-config-undesignated".into());
     }
+    opted_in.refresh_account_pool(
+        "opencode-zen",
+        vec![omniroute_rust::state::AccountCredential {
+            free_lane_account: true,
+            connection_id: "conn-opted-in".into(),
+            name: "opted-in free account".into(),
+            api_key: Some("sk-opted-in".into()),
+            base_url: None,
+            api_type: None,
+            proxy_url: None,
+            force_responses_upstream: None,
+            chat_path: None,
+        }],
+    );
     let opted_gw = spawn_gateway(Arc::new(opted_in)).await;
     let opted = post_json(
         &format!("{opted_gw}/v1/chat/completions"),
@@ -1631,7 +1652,7 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
     assert_eq!(
         opted.status(),
         400,
-        "with the opt-in the key is used, and the mock (like the upstream) rejects it"
+        "with a designated free account its key is used, and the mock (like the upstream) rejects it"
     );
     let opted_seen = ZEN_HEADERS.lock().unwrap().clone().unwrap();
     assert_eq!(opted_seen["authorization"], "Bearer sk-opted-in");
@@ -1732,6 +1753,7 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
             "name": "zen probe",
             "api_key": "sk-configured",
             "base_url": format!("{mock_base}/zen/v1"),
+            "allowInternal": true,
             "models": ["zen-test-free"],
             "enabled": true
         }))
