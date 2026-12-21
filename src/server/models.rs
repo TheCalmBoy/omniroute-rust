@@ -126,6 +126,42 @@ fn reasoning_compat(state: &AppState, provider: &str, model: &str, reasoning: bo
 /// ids are `provider/model`. Managed dashboard connections contribute their
 /// manual + synced models (minus per-connection hidden models), so a provider
 /// added purely through the UI is routable by model id.
+/// Serialized `/v1/models` bodies live in `state.dashboard_cache`
+/// under `models:<scope>` keys (per-state, so tests/other gateways in
+/// the same process never see each other's catalog). Rebuilding cost
+/// ~10ms CPU per request (registry scans, capability resolution,
+/// combo expansion per combo) and saturated a core at ~30 rps; a 2s
+/// TTL bounds staleness while hammering clients and model pickers hit
+/// the cache, and the ETag lets them revalidate with a 304 after it.
+const MODELS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn models_etag(bytes: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    format!("\"{:016x}\"", hasher.finish())
+}
+
+fn models_response(headers: &HeaderMap, body: Vec<u8>, etag: &str) -> axum::response::Response {
+    let mut resp = axum::response::Response::new(axum::body::Body::from(body));
+    resp.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json"),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(etag) {
+        resp.headers_mut().insert(axum::http::header::ETAG, value);
+    }
+    if headers
+        .get(axum::http::header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|candidate| candidate == etag || candidate == "*")
+    {
+        *resp.status_mut() = axum::http::StatusCode::NOT_MODIFIED;
+        *resp.body_mut() = axum::body::Body::empty();
+    }
+    resp
+}
+
 pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     // `/v1/models` is part of the client-facing OpenAI contract. Dashboard
     // sessions may read it too, but ordinary client API keys (including SDKs,
@@ -140,6 +176,25 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     // A restricted key sees only its allow lists — the same verdict the request
     // path applies, so what a picker shows matches what it can actually call.
     let access = crate::server::auth::model_access_entry(&state, &headers);
+    let cache_key = match &access {
+        Some(entry) => format!(
+            "models:{}|{:?}|{:?}",
+            entry.id, entry.allowed_models, entry.allowed_combos
+        ),
+        None => "models:all".to_string(),
+    };
+    if let Some((at, body)) = state
+        .dashboard_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned()
+    {
+        if at.elapsed() < MODELS_CACHE_TTL {
+            let etag = models_etag(&body);
+            return models_response(&headers, body.to_vec(), &etag);
+        }
+    }
     let model_filter = |m: &str| -> bool {
         access
             .as_ref()
@@ -195,6 +250,9 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             };
             data.push(json!({
                 "id": full,
+                "object": "model",
+                "created": 0,
+                "owned_by": id,
                 "gatewayId": gateway_id,
                 "prefix": prefix,
                 "name": m,
@@ -204,14 +262,14 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "contextWindow": caps.context_known.then_some(caps.context_window),
                 "maxOutputTokens": caps.output_known.then_some(caps.max_output_tokens),
                 "maxTokens": caps.output_known.then_some(caps.max_output_tokens),
-                "supportsReasoning": caps.supports_reasoning,
-                "reasoning": caps.supports_reasoning,
-                "supportsThinking": caps.supports_reasoning,
+                "supportsReasoning": caps.reasoning_known.then_some(caps.supports_reasoning),
+                "reasoning": caps.reasoning_known.then_some(caps.supports_reasoning),
+                "supportsThinking": caps.reasoning_known.then_some(caps.supports_reasoning),
                 "reasoningEfforts": efforts_json(&caps.reasoning_efforts),
                 "thinkingLevels": caps.reasoning_efforts,
                 "compat": reasoning_compat(&state, id, &m, caps.supports_reasoning),
-                "supportsVision": caps.supports_vision,
-                "supportsPdf": caps.supports_pdf,
+                "supportsVision": caps.vision_known.then_some(caps.supports_vision),
+                "supportsPdf": caps.pdf_known.then_some(caps.supports_pdf),
                 "modalities": caps.input.clone(),
                 "input": caps.input,
                 "output": output_json(&caps.output),
@@ -343,19 +401,27 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 .map(|c| state.capabilities_for_model(&c.provider, &c.model))
                 .collect();
             let context_length = caps.iter().filter(|c| c.context_known).map(|c| c.context_window).max();
-            let combo_vision = caps.iter().any(|c| c.supports_vision);
-            let combo_pdf = caps.iter().any(|c| c.supports_pdf);
-            let combo_reasoning = caps.iter().any(|c| c.supports_reasoning);
+            let combo_vision = combo_tri_state(&caps, |c| {
+                c.vision_known.then_some(c.supports_vision)
+            });
+            let combo_pdf =
+                combo_tri_state(&caps, |c| c.pdf_known.then_some(c.supports_pdf));
+            let combo_reasoning = combo_tri_state(&caps, |c| {
+                c.reasoning_known.then_some(c.supports_reasoning)
+            });
             let mut efforts: Vec<String> = Vec::new();
             for level in caps.iter().flat_map(|c| c.reasoning_efforts.iter().cloned()) {
                 if !efforts.contains(&level) { efforts.push(level); }
             }
             let mut input = vec!["text".to_string()];
-            if combo_vision { input.push("image".into()); }
-            if combo_pdf { input.push("pdf".into()); }
+            if combo_vision == Some(true) { input.push("image".into()); }
+            if combo_pdf == Some(true) { input.push("pdf".into()); }
             let max_tokens = caps.iter().filter(|c| c.output_known).map(|c| c.max_output_tokens).max();
             data.push(json!({
                 "id": name,
+                "object": "model",
+                "created": 0,
+                "owned_by": "combo",
                 "name": name,
                 "provider": "combo",
                 "contextLength": context_length,
@@ -381,7 +447,73 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
         }
     }
     let body = json!({"object": "list", "data": data});
-    (axum::http::StatusCode::OK, axum::Json(body)).into_response()
+    let bytes = serde_json::to_vec(&body).unwrap_or_default();
+    let etag = models_etag(&bytes);
+    {
+        let mut cache = state
+            .dashboard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.keys().filter(|k| k.starts_with("models:")).count() > 64 {
+            cache.retain(|k, _| !k.starts_with("models:"));
+        }
+        cache.insert(
+            cache_key,
+            (
+                std::time::Instant::now(),
+                bytes::Bytes::copy_from_slice(&bytes),
+            ),
+        );
+    }
+    models_response(&headers, bytes, &etag)
+}
+
+/// `GET /v1/models/{id}` — one model object from the same listing the
+/// caller may see (allow-list filtered), or a documented 404.
+pub async fn get_one(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let resp = list(State(state), headers).await.into_response();
+    if resp.status() != axum::http::StatusCode::OK {
+        return resp;
+    }
+    let bytes = match axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return crate::errors::ApiError::new(500, "model listing unavailable")
+                .into_response()
+        }
+    };
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+    let found = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter().find(|row| {
+                row.get("id").and_then(Value::as_str) == Some(id.as_str())
+                    || row.get("gatewayId").and_then(Value::as_str) == Some(id.as_str())
+            })
+        })
+        .cloned();
+    match found {
+        Some(row) => (axum::http::StatusCode::OK, axum::Json(row)).into_response(),
+        None => {
+            let mut e = crate::errors::ApiError::new(
+                404,
+                format!(
+                    "model '{}' was not found",
+                    id.chars()
+                        .filter(|c| !c.is_control())
+                        .take(128)
+                        .collect::<String>()
+                ),
+            );
+            e.param = Some("model".into());
+            e.into_response()
+        }
+    }
 }
 
 /// `GET /v1/model-catalog/choices` — every model and combo an operator may put
@@ -550,6 +682,13 @@ pub async fn model_catalog_refresh(State(state): State<Arc<AppState>>, headers: 
     let client = crate::model_catalog::client_for(&state.config.model_catalog_url);
     match crate::model_catalog::refresh(&client, &state.config.model_catalog_url, &state.config.data_dir).await {
         Ok((rows, fetched_at)) => {
+            // Capabilities just changed; the 2s /v1/models body cache
+            // must not keep serving pre-refresh limits/modalities.
+            state
+                .dashboard_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|key, _| !key.starts_with("models:"));
             state.audit("model_catalog.refresh", format!("rows={rows}"), true);
             (
                 axum::http::StatusCode::OK,
@@ -815,7 +954,7 @@ pub async fn opencode_free_refresh(State(state): State<Arc<AppState>>, headers: 
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let client = reqwest::Client::new();
+    let client = crate::upstream::executor::explicit_egress_client();
     let base = state
         .base_url_for(&state.registry, "opencode")
         .unwrap_or_else(|| state.config.opencode_free_url.clone());
@@ -874,7 +1013,7 @@ pub async fn opencode_usage_refresh(State(state): State<Arc<AppState>>, headers:
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let client = reqwest::Client::new();
+    let client = crate::upstream::executor::explicit_egress_client();
     let updated = crate::opencode_quota::refresh_all_credentials(&state, &client).await;
     state.audit(
         "opencode_usage.refresh",
@@ -1378,12 +1517,18 @@ pub struct CompressionUpdate {
 pub async fn compression_config_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: axum::Json<CompressionUpdate>,
+    bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Auth before parse: no schema leak to unauthenticated callers.
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let b = body.0;
+    let b: CompressionUpdate = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(_) => {
+            return crate::errors::ApiError::new(400, "invalid JSON body").into();
+        }
+    };
     let mut errors: Vec<String> = Vec::new();
     if let Some(m) = &b.default_mode {
         if crate::compression::CompressionMode::parse(m).is_none() {
@@ -1702,7 +1847,7 @@ pub async fn compression_config_update(
         axum::Json(serde_json::json!({
             "ok": true,
             "persisted": true,
-            "persisted_path": persisted_path.display().to_string(),
+            "persisted_path": persisted_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             "enabled": applied.enabled,
             "default_mode": applied.default_mode.as_str(),
             "pipeline": applied.pipeline,
@@ -1717,7 +1862,7 @@ pub async fn compression_config_update(
             "lrc_dedupe_results": applied.lrc_dedupe_results,
             "lrc_trim_assistant_text": applied.lrc_trim_assistant_text,
             "lrc_dump": applied.lrc_dump,
-            "lrc_dump_dir": applied.lrc_dump_dir.as_ref().map(|p| p.display().to_string()),
+            "lrc_dump_dir": applied.lrc_dump_dir.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
         })),
     )
         .into_response()

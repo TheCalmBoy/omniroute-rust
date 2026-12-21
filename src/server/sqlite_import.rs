@@ -57,11 +57,10 @@ use crate::server::proxies_admin::{Proxy, ProxyKind, StoreFile as ProxyStoreFile
 use crate::server::security::ApiKeyEntry;
 use crate::server::settings::Settings;
 
-/// No upload cap: TS backups legitimately reach gigabytes and the upload
-/// streams to a temp file, reading only config tables. Disk space is the
-/// only limit (checked before streaming when the size is known).
-/// 0 in reports means unlimited.
-pub const MAX_SQLITE_BYTES: usize = 0;
+/// Upload cap: TS backups legitimately reach gigabytes and the upload
+/// streams to a temp file; the streaming limit is free disk minus a
+/// reserve, with this 16 GiB hard ceiling, enforced mid-stream.
+pub const MAX_SQLITE_BYTES: usize = 16 * 1024 * 1024 * 1024;
 
 /// Row cap per imported table. Connections/combos/keys are operator-scale;
 /// a table past this is not a config database we should try to map.
@@ -776,7 +775,7 @@ fn table_rows(conn: &rusqlite::Connection, table: &str) -> Result<Option<Vec<Row
     let mut stmt = conn
         .prepare(&format!("SELECT * FROM \"{table}\" LIMIT {}", MAX_ROWS + 1))
         .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?;
-    let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut rows = Vec::new();
     let mut query = stmt
         .query([])
@@ -802,7 +801,13 @@ fn table_rows(conn: &rusqlite::Connection, table: &str) -> Result<Option<Vec<Row
                     Value::String(String::from_utf8_lossy(t).into_owned())
                 }
                 Ok(rusqlite::types::ValueRef::Blob(b)) => {
-                    Value::String(String::from_utf8_lossy(b).into_owned())
+                    // Never materialise a giant blob (a 40MB call-log
+                    // body) as a lossy string: config values are small.
+                    if b.len() > 1_048_576 {
+                        Value::Null
+                    } else {
+                        Value::String(String::from_utf8_lossy(b).into_owned())
+                    }
                 }
                 Err(_) => Value::Null,
             };
@@ -1215,9 +1220,22 @@ fn map_connections(
             .map(str::to_string)
             .or_else(|| psd_get(&["baseUrl", "base_url"]))
             .or_else(|| node.and_then(|n| n.base_url.clone()));
+        // Imported operator data: an internal base URL is kept only as
+        // an explicit per-connection opt-in, recorded + warned, never
+        // as a blanket AllowInternal default for future edits.
+        let mut imported_allow_internal = false;
         if let Some(url) = base_url.take() {
             match validate_base_url(&url, SsrfPolicy::AllowInternal) {
-                Ok(valid) => base_url = Some(valid),
+                Ok(valid) => {
+                    imported_allow_internal =
+                        crate::server::providers_admin::url_host_is_internal(&valid);
+                    if imported_allow_internal {
+                        mapped.warnings.push(format!(
+                            "connection {id}: imported internal base_url kept with allow_internal opt-in; review it"
+                        ));
+                    }
+                    base_url = Some(valid);
+                }
                 Err(e) => mapped.warnings.push(format!(
                     "connection {id}: dropped invalid base_url ({e}); credential kept"
                 )),
@@ -1321,6 +1339,7 @@ fn map_connections(
         if let Some(v) = base_url {
             conn.insert("base_url".into(), json!(v));
         }
+        conn.insert("allow_internal".into(), json!(imported_allow_internal));
         let api_type = row_str(row, &["api_type", "apiType"])
             .map(str::to_string)
             .or_else(|| psd_get(&["apiType", "api_type"]))
@@ -2269,7 +2288,13 @@ fn map_usage(
                     Value::String(String::from_utf8_lossy(t).into_owned())
                 }
                 Ok(rusqlite::types::ValueRef::Blob(b)) => {
-                    Value::String(String::from_utf8_lossy(b).into_owned())
+                    // Never materialise a giant blob (a 40MB call-log
+                    // body) as a lossy string: config values are small.
+                    if b.len() > 1_048_576 {
+                        Value::Null
+                    } else {
+                        Value::String(String::from_utf8_lossy(b).into_owned())
+                    }
                 }
                 Err(_) => Value::Null,
             };
@@ -3537,6 +3562,41 @@ fn import_from_conn(
         );
     }
 
+    // Unknown tables are reported, never silently ignored: a newer TS
+    // schema may carry state this importer does not map.
+    {
+        const KNOWN: &[&str] = &[
+            "provider_connections", "provider_nodes", "combos", "api_keys",
+            "key_value", "proxy_registry", "proxy_assignments",
+            "usage_history", "call_logs", "sqlite_sequence",
+        ];
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name LIMIT 200",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                let unknown: Vec<String> = rows
+                    .filter_map(Result::ok)
+                    .filter(|n| !KNOWN.contains(&n.as_str()))
+                    .map(|n| crate::sanitize_log_field(&n))
+                    .collect();
+                if !unknown.is_empty() {
+                    mapped.warnings.push(format!(
+                        "tables not imported (unknown to this importer): {}",
+                        unknown.join(", ")
+                    ));
+                }
+            }
+        }
+        let user_version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap_or(0);
+        if user_version != 0 {
+            mapped.warnings.push(format!(
+                "database user_version={user_version}; column mapping is by name, verify the preview counts"
+            ));
+        }
+    }
+
     decryptor.current_kind = "provider_nodes";
     let node_map = match &nodes {
         Some(rows) => map_nodes(&mut decryptor, rows, &mut mapped),
@@ -3965,8 +4025,37 @@ fn import_from_conn(
         } else {
             read_doc(data_dir, "provider-connections.json")?.unwrap_or_default()
         };
-        for connection in mapped.connections {
+        for mut connection in mapped.connections {
             if let Some(existing) = merged.iter_mut().find(|c| c.id == connection.id) {
+                // Field-level credential merge: an import without
+                // credentials (explicit allow-without, or a TS row that
+                // never carried one) must not wipe the working secret
+                // already stored here.
+                let blank = |v: &Option<String>| {
+                    v.as_deref().map(str::trim).unwrap_or_default().is_empty()
+                };
+                if blank(&connection.api_key) {
+                    connection.api_key = existing.api_key.clone();
+                }
+                if blank(&connection.oauth.access_token) {
+                    connection.oauth.access_token = existing.oauth.access_token.clone();
+                }
+                if blank(&connection.oauth.refresh_token) {
+                    connection.oauth.refresh_token = existing.oauth.refresh_token.clone();
+                }
+                if blank(&connection.oauth.id_token) {
+                    connection.oauth.id_token = existing.oauth.id_token.clone();
+                }
+                if connection.oauth.provider_specific_data.is_none() {
+                    connection.oauth.provider_specific_data =
+                        existing.oauth.provider_specific_data.clone();
+                }
+                if blank(&connection.proxy_url) {
+                    connection.proxy_url = existing.proxy_url.clone();
+                }
+                if connection.priority.is_none() {
+                    connection.priority = existing.priority;
+                }
                 *existing = connection;
             } else {
                 merged.push(connection);
@@ -4056,7 +4145,15 @@ fn import_from_conn(
         } else {
             read_doc(data_dir, "provider-connection-extras.json")?.unwrap_or_default()
         };
-        for (id, extra) in mapped.extras {
+        for (id, mut extra) in mapped.extras {
+            if extra.headers.is_empty() {
+                if let Some(existing) = extras.get(&id) {
+                    extra.headers = existing.headers.clone();
+                    if extra.timeout_ms.is_none() {
+                        extra.timeout_ms = existing.timeout_ms;
+                    }
+                }
+            }
             extras.insert(id, extra);
         }
         // Drop extras for connections that no longer exist (replace mode,
@@ -4116,11 +4213,21 @@ fn import_from_conn(
             ImportMode::Merge => read_doc(data_dir, "api-keys.json")?.unwrap_or_default(),
             ImportMode::Replace => Vec::new(),
         };
-        for entry in mapped.api_keys {
+        for mut entry in mapped.api_keys {
             if let Some(existing) = merged
                 .iter_mut()
                 .find(|k| k.id == entry.id || k.key == entry.key)
             {
+                // Re-import must not reset spend: counters only move
+                // forward, and the local id/creation stamp survive.
+                entry.id = existing.id.clone();
+                entry.cost_usd = entry.cost_usd.max(existing.cost_usd);
+                entry.daily_spent_usd = entry.daily_spent_usd.max(existing.daily_spent_usd);
+                entry.weekly_spent_usd = entry.weekly_spent_usd.max(existing.weekly_spent_usd);
+                entry.total_requests = entry.total_requests.max(existing.total_requests);
+                if entry.created_at_ms == 0 {
+                    entry.created_at_ms = existing.created_at_ms;
+                }
                 *existing = entry;
             } else {
                 merged.push(entry);

@@ -312,7 +312,7 @@ impl OAuthRuntime {
             })
             .and_then(Value::as_u64)
             .unwrap_or(60_000)
-            .min(600_000);
+            .clamp(5_000, 600_000);
         let expired = oauth.expires_at.is_some_and(|expiry| expiry <= now_ms().saturating_add(skew_ms));
         if token.is_some() && !expired && !rejected { return Ok(oauth); }
         // Client configuration is only demanded when a refresh is
@@ -562,6 +562,7 @@ mod tests {
 
     fn conn(provider: &str, oauth: OAuthCredentials) -> ProviderConnection {
         ProviderConnection {
+            free_lane_account: false,
             id: "c1".into(),
             provider: provider.into(),
             enabled: true,

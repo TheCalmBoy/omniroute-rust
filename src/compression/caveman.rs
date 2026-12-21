@@ -13,27 +13,6 @@ use fancy_regex::Regex;
 use once_cell::sync::Lazy;
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Intensity {
-    /// Only lite survives the 2026-12-18 audit: full/ultra removed
-    /// hedging/contrast and flipped meaning (89.5%/84.2% canary on the
-    /// rich corpus vs 100% for lite). Legacy names parse to Lite.
-    Lite,
-}
-
-impl Intensity {
-    pub fn parse(s: &str) -> Self {
-        match s {
-            _ => Intensity::Lite,
-        }
-    }
-    pub fn rank(self) -> i32 {
-        match self {
-            Intensity::Lite => 0,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ctx {
     All,
@@ -59,117 +38,120 @@ pub struct Rule {
     pub anchored_line: bool,
     pub action: Action,
     pub context: Ctx,
-    pub min_intensity: Intensity,
 }
 
 use Ctx::{All, Assistant, User};
-use Intensity::Lite as ILite;
 
 /// The full rule table (parity: `CAVEMAN_RULES`, 34 rules). Patterns mirror the
 /// original regex sources; maps mirror the original lookup functions.
 pub static RULES: &[Rule] = &[
     // ── Category 1: Filler removal ────────────────────────────────────────
     rule_plain("pleasantries",
-        r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|no problem|you'?re welcome|absolutely|certainly|of course|sure)\b[,.!?\s]*",
-        Action::Remove, All, ILite),
+        // "no problem" is deliberately absent: it is a negation, and
+        // dropping it from "there is no problem with X" inverts the
+        // sentence. Keeping the standalone pleasantry costs two tokens.
+        r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|you'?re welcome|absolutely|certainly|of course|sure)\b[,.!?\s]*",
+        Action::Remove, All),
     rule_plain("polite_framing",
         r"\b(please|kindly|could you please|would you please|can you please|i would like you to|i want you to|i need you to)\b\s*",
-        Action::Remove, All, ILite),
+        Action::Remove, All),
     rule_plain("hedging",
-        r"\b(it seems like|it appears that|i think that|i believe that|probably|possibly|maybe it)\b\s*",
-        Action::Remove, All, ILite),
+        // probably/possibly are modal hedges, not filler: removing
+        // them turns "it will probably work" into a certainty claim.
+        r"\b(it seems like|it appears that|i think that|i believe that|maybe it)\b\s*",
+        Action::Remove, All),
     rule_all_map("verbose_instructions",
         r"\b(provide a detailed explanation of|give me a comprehensive explanation of|write an in-depth explanation of|create a thorough explanation of|provide a detailed|give me a comprehensive|write an in-depth|create a thorough|explain in detail)\b",
         &[("provide a detailed explanation of", "explain "), ("give me a comprehensive explanation of", "explain "), ("write an in-depth explanation of", "explain "), ("create a thorough explanation of", "explain "), ("provide a detailed", "provide "), ("give me a comprehensive", "give "), ("write an in-depth", "write "), ("create a thorough", "create "), ("explain in detail", "explain ")],
-        All, ILite),
+        All),
     rule_plain("filler_adverbs",
         r"(?<![a-z])\b(basically|essentially|actually|literally|simply|currently)\b\s*",
-        Action::Remove, All, ILite),
+        Action::Remove, All),
     rule_anchored("filler_phrases",
         r"^(i want to|i need to|i'?d like to|i'?m looking for)\b\s*",
-        Action::Remove, User, ILite),
+        Action::Remove, User),
     rule_anchored("redundant_openers",
         r"^(hi there|hello|good morning|hey)\s*[,.!?\s]?\s*",
-        Action::Remove, User, ILite),
+        Action::Remove, User),
     rule_plain("verbose_requests",
         r"\b(i was wondering if you could|would it be possible to)\b\s*",
-        Action::Remove, User, ILite),
+        Action::Remove, User),
     rule_anchored("self_reference",
         r"^(i am trying to|i am working on|i have been)\b\s*",
-        Action::Remove, User, ILite),
+        Action::Remove, User),
     rule_plain("excessive_gratitude",
         r"\b(thank you so much|thanks in advance|i really appreciate)\b[,.!?\s]*",
-        Action::Remove, All, ILite),
+        Action::Remove, All),
     rule_plain("qualifier_removal",
         r"\b(a bit|a little|somewhat|kind of|sort of)\b\s*",
-        Action::Remove, All, ILite),
+        Action::Remove, All),
     // ── Category 2: Context condensation ──────────────────────────────────
     rule_all_map("explanatory_prefix",
         r"\b(the function appears to be handling|the code seems to|the class is|this module is)\b",
         &[("the function appears to be handling", "Function:"), ("the code seems to", "Code:"), ("the class is", "Class:"), ("this module is", "Module:")],
-        All, ILite),
+        All),
     rule_plain("question_to_directive",
         r"\b(can you explain why|could you show me how|would you tell me|can you tell me)\b\s*",
         Action::Map(&[("can you explain why", "Explain why "), ("could you show me how", "Show how "), ("would you tell me", "Tell me "), ("can you tell me", "Tell me ")]),
-        User, ILite),
+        User),
     rule_static("context_setup",
         r"\b(i have the following code|here is my code|below is the code)\b\s*[:.]?\s*",
-        "Code:", User, ILite),
+        "Code:", User),
     rule_static("intent_clarification",
         r"\b(what i'?m trying to do is|my objective is to|what i need is|i'?m aiming to)\b\s*",
-        "Goal:", User, ILite),
+        "Goal:", User),
     rule_plain("background_removal",
         r"\b(as you may know,?\s*|as we discussed earlier,?\s*)",
-        Action::Remove, All, ILite),
+        Action::Remove, All),
     rule_anchored("meta_commentary",
         r"^(note that|keep in mind that|remember that)\b\s*",
-        Action::Remove, All, ILite),
+        Action::Remove, All),
     rule_all_map("purpose_statement",
         r"\b(for the purpose of|with the goal of|in an effort to|for every)\b",
         &[("for the purpose of", "for"), ("with the goal of", "to"), ("in an effort to", "to"), ("for every", "per")],
-        All, ILite),
+        All),
     // ── Category 3: Structural compression ────────────────────────────────
     rule_static("purpose_phrases",
         r"\b(in order to|so as to)\b\s*",
-        "to ", All, ILite),
+        "to ", All),
     rule_static("verbose_connectors",
         r"\b(furthermore|additionally|moreover|in addition)\b\s*",
-        "also ", All, ILite),
+        "also ", All),
     rule_anchored("transition_removal",
         r"^(on the other hand,?\s*|in contrast,?\s*|however,?\s*)",
-        Action::Remove, All, ILite),
+        Action::Remove, All),
     rule_plain("emphasis_removal",
         r"\b(very|really|extremely|highly|quite)\s+(?=[a-z])",
-        Action::Remove, All, ILite),
+        Action::Remove, All),
     // ── Category 4: Multi-turn dedup ───────────────────────────────────────
     rule_static("repeated_context",
         r"\b(as we discussed earlier|as mentioned before|as previously stated|as i said before)\b[,.]?\s*",
-        "See above. ", All, ILite),
+        "See above. ", All),
     rule_static("repeated_question",
         r"\b(same question as before|i asked this earlier|this is the same question)\b[,.]?\s*",
-        "[same question] ", User, ILite),
+        "[same question] ", User),
     rule_static("reestablished_context",
         r"\b(going back to the code above|referring back to|returning to)\b\s*",
-        "Re: ", All, ILite),
+        "Re: ", All),
     rule_static("summary_replacement",
         r"\b(to summarize what we'?ve discussed|in summary of our conversation|to recap)\b[,.]?\s*",
-        "Summary: ", Assistant, ILite),
+        "Summary: ", Assistant),
 ];
 
-const fn rule_plain(name: &'static str, pattern: &'static str, action: Action, context: Ctx, min_intensity: Intensity) -> Rule {
-    Rule { name, pattern, anchored_line: false, action, context, min_intensity }
+const fn rule_plain(name: &'static str, pattern: &'static str, action: Action, context: Ctx) -> Rule {
+    Rule { name, pattern, anchored_line: false, action, context }
 }
 
-const fn rule_anchored(name: &'static str, pattern: &'static str, action: Action, context: Ctx, min_intensity: Intensity) -> Rule {
-    Rule { name, pattern, anchored_line: true, action, context, min_intensity }
+const fn rule_anchored(name: &'static str, pattern: &'static str, action: Action, context: Ctx) -> Rule {
+    Rule { name, pattern, anchored_line: true, action, context }
 }
 
-const fn rule_static(name: &'static str, pattern: &'static str, replacement: &'static str, context: Ctx, min_intensity: Intensity) -> Rule {
-    Rule { name, pattern, anchored_line: false, action: Action::Static(replacement), context, min_intensity }
+const fn rule_static(name: &'static str, pattern: &'static str, replacement: &'static str, context: Ctx) -> Rule {
+    Rule { name, pattern, anchored_line: false, action: Action::Static(replacement), context }
 }
 
-const fn rule_all_map(name: &'static str, pattern: &'static str, pairs: &'static [(&'static str, &'static str)], context: Ctx, min_intensity: Intensity) -> Rule {
-    Rule { name, pattern, anchored_line: false, action: Action::Map(pairs), context, min_intensity }
+const fn rule_all_map(name: &'static str, pattern: &'static str, pairs: &'static [(&'static str, &'static str)], context: Ctx) -> Rule {
+    Rule { name, pattern, anchored_line: false, action: Action::Map(pairs), context }
 }
 
 /// Compiled rules, index-aligned with [`RULES`] (`None` = pattern failed to
@@ -190,9 +172,9 @@ static COMPILED: Lazy<Vec<Option<Regex>>> = Lazy::new(|| {
 fn rule_keywords(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "redundant_phrasing" => &["make sure", "be sure", "due to the fact", "the reason is", "it is important", "you should", "remember to"],
-        "pleasantries" => &["sure", "certainly", "of course", "happy to", "thanks", "thank you", "glad to help", "glad to", "no problem", "welcome", "absolutely"],
+        "pleasantries" => &["sure", "certainly", "of course", "happy to", "thanks", "thank you", "glad to help", "glad to", "welcome", "absolutely"],
         "polite_framing" => &["please", "kindly", "could you please", "would you please", "can you please", "i would like you", "i want you", "i need you"],
-        "hedging" => &["it seems like", "it appears that", "i think that", "i believe that", "probably", "possibly", "maybe it"],
+        "hedging" => &["it seems like", "it appears that", "i think that", "i believe that", "maybe it"],
         "verbose_instructions" => &["provide a detailed", "give me a comprehensive", "write an in-depth", "create a thorough", "explain in detail"],
         "filler_adverbs" => &["basically", "essentially", "actually", "literally", "simply", "currently"],
         "redundant_openers" => &["hi there", "hello", "good morning", "hey"],
@@ -296,9 +278,11 @@ pub fn cleanup_artifacts(text: &str) -> String {
     }
     // Compiled once: fancy-regex compilation per message was the single
     // largest caveman cost (five patterns x every message).
-    static RE_SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+    static RE_SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?<=\S)[ \t]{2,}").unwrap());
     static RE_BEFORE_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]+([,.;:!?])").unwrap());
-    static RE_REPEAT_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"([.!?]){2,}").unwrap());
+    // Never collapse "..": ranges (1..100), ellipses and decimal-ish
+    // spellings are semantic. Only shouty !/? runs collapse.
+    static RE_REPEAT_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"([!?]){2,}").unwrap());
     let out = RE_SPACES.replace_all(text, " ");
     let out = RE_BEFORE_PUNCT.replace_all(&out, "$1");
     let out = RE_REPEAT_PUNCT.replace_all(&out, "$1");
@@ -400,7 +384,6 @@ impl CompressionStats {
 /// Caveman config (parity: `DEFAULT_CAVEMAN_CONFIG`).
 #[derive(Debug, Clone)]
 pub struct CavemanConfig {
-    pub intensity: Intensity,
     pub compress_roles: Vec<String>,
     pub skip_rules: Vec<String>,
     pub min_message_length: usize,
@@ -409,7 +392,6 @@ pub struct CavemanConfig {
 impl Default for CavemanConfig {
     fn default() -> Self {
         Self {
-            intensity: Intensity::Lite,
             compress_roles: vec!["user".to_string()],
             skip_rules: Vec::new(),
             min_message_length: 50,
@@ -424,6 +406,31 @@ fn role_selected(config: &CavemanConfig, role: &str) -> bool {
 fn compress_text_for_role(text: &str, role: &str, config: &CavemanConfig, applied: &mut Vec<String>) -> String {
     if text.len() < config.min_message_length {
         return text.to_string();
+    }
+    // Structured payloads are not prose: unfenced JSON/YAML values and
+    // keys were rewritten by phrase rules. Leave them verbatim.
+    let trimmed = text.trim_start();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+    {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() >= 3 {
+        let yaml_like = lines
+            .iter()
+            .filter(|l| {
+                let t = l.trim_start();
+                t.split_once(':')
+                    .is_some_and(|(k, _)| {
+                        !k.is_empty()
+                            && k.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+                    })
+            })
+            .count();
+        if yaml_like * 2 >= lines.len() {
+            return text.to_string();
+        }
     }
     let should_preserve = has_protected_structure(text);
     let (working, blocks) = if should_preserve {
@@ -454,9 +461,6 @@ fn compress_text_for_role(text: &str, role: &str, config: &CavemanConfig, applie
                 || (role == "user" && r.context == Ctx::User)
                 || (role == "assistant" && r.context == Ctx::Assistant);
             if !ctx_ok {
-                continue;
-            }
-            if config.intensity.rank() < r.min_intensity.rank() {
                 continue;
             }
             if !should_attempt_rule(r.name, &padded_lower) {
@@ -635,7 +639,7 @@ mod tests {
     #[test]
     fn code_blocks_preserved() {
         let msgs = json!([{"role": "user", "content": "thanks a lot, please review this snippet:\n```rust\nfn main() { let a = 1; }\n```\nand also the module the function the request implements the thing for the purpose of the test, it is important to note that this is very long filler text around the code block for the caveman rules to trigger properly and the article removal at full intensity would apply here."}]);
-        let cfg = CavemanConfig { intensity: Intensity::Lite, compress_roles: vec!["user".into()], ..Default::default() };
+        let cfg = CavemanConfig { compress_roles: vec!["user".into()], ..Default::default() };
         let (out, _) = caveman_compress(&msgs, &cfg);
         let text = out[0]["content"].as_str().unwrap();
         assert!(text.contains("```rust\nfn main() { let a = 1; }\n```"), "fence intact: {text}");
@@ -724,6 +728,7 @@ mod last_user_protection_tests {
             role_selected(&cfg, "user"),
             "the default config must compress user, or this test proves nothing"
         );
+        let cfg = CavemanConfig { compress_roles: vec!["user".into()], ..Default::default() };
         let (out, _stats) = caveman_compress(&msgs, &cfg);
         let arr = out.as_array().unwrap();
         assert_eq!(
@@ -757,7 +762,7 @@ mod historical_diff_tests {
             {"role": "user", "content": history},
             {"role": "user", "content": "now the live instruction that must stay"}
         ]);
-        let cfg = CavemanConfig { intensity: Intensity::Lite, compress_roles: vec!["user".into()], ..Default::default() };
+        let cfg = CavemanConfig { compress_roles: vec!["user".into()], ..Default::default() };
         let (out, _stats) = caveman_compress(&msgs, &cfg);
         let got = out[0]["content"].as_str().unwrap();
         assert!(
@@ -765,4 +770,30 @@ mod historical_diff_tests {
             "the patch was altered:\n--- got ---\n{got}\n--- want ---\n{DIFF}"
         );
     }
+
+    #[test]
+    fn roxy1_caveman_keeps_negation_hedges_quotes_and_ranges() {
+        let original = "thanks, please note there is no problem with the range 1..100 and it will probably work; the label \"no problem at all\" must stay exactly as written for the migration review meeting tomorrow morning";
+        let msgs = json!([
+            {"role": "user", "content": original},
+            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+        ]);
+        let (out, _) = caveman_compress(&msgs, &CavemanConfig::default());
+        let text = out[0]["content"].as_str().unwrap();
+        assert!(text.contains("no problem with the range 1..100"), "{text}");
+        assert!(text.contains("probably"), "{text}");
+        assert!(text.contains("\"no problem at all\""), "{text}");
+    }
+
+    #[test]
+    fn roxy1_caveman_leaves_json_payload_verbatim() {
+        let original = "{\"note\": \"thanks, please keep this value exactly\", \"count\": 3, \"range\": \"1..100\"}";
+        let msgs = json!([
+            {"role": "user", "content": original},
+            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+        ]);
+        let (out, _) = caveman_compress(&msgs, &CavemanConfig::default());
+        assert_eq!(out[0]["content"].as_str().unwrap(), original);
+    }
+
 }

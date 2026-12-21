@@ -156,22 +156,8 @@ fn main() {
                 black_box(&mut clean), true, false, "openai", "gpt-x")
         });
     }
-    bench("coerce_tool_schemas alone", 2_000, || {
-        schema_guard::coerce_tool_schemas(black_box(&small["tools"]))
-    });
-    bench("sanitize_tool_descriptions alone", 2_000, || {
-        schema_guard::sanitize_tool_descriptions(black_box(&small["tools"]))
-    });
-    bench("inject string omission alone", 2_000, || {
-        schema_guard::inject_optional_string_omission_for_tools(black_box(&small["tools"]))
-    });
-    bench("inject enum omission alone", 2_000, || {
-        schema_guard::inject_optional_enum_omission_for_tools(black_box(&small["tools"]))
-    });
-    bench("reasoning inject alone", 2_000, || {
-        schema_guard::inject_empty_reasoning_content_for_tool_calls(
-            black_box(&small["messages"]), "openai", "gpt-x")
-    });
+    // The copying schema_guard twins were deleted (dead weight); the
+    // wire passes above are the only production entry points left to bench.
     // Tools-only clone reference (what the old wire pass paid twice).
     bench("clone tools array (reference)", 2_000, || black_box(&small["tools"]).clone());
 

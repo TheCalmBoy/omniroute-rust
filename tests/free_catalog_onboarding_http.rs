@@ -18,7 +18,12 @@ async fn spawn_gateway(state: Arc<AppState>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     format!("http://{addr}")
 }
@@ -647,6 +652,7 @@ async fn wrong_typed_flags_are_400_and_hint_connections_are_never_overwritten() 
     state
         .provider_connections
         .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+            free_lane_account: false,
             id: "unrelated".into(),
             provider: "evil-mockfree".into(),
             name: "Unrelated".into(),
@@ -724,6 +730,7 @@ async fn keyless_add_never_adopts_a_hint_connection() {
     state
         .provider_connections
         .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+            free_lane_account: false,
             id: "unrelated".into(),
             provider: "evil-keylessfree".into(),
             name: "Unrelated".into(),

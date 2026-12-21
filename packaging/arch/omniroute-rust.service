@@ -2,14 +2,50 @@
 Description=OmniRoute-Rust AI Gateway (OpenAI-compatible multi-provider router)
 Wants=network-online.target
 After=network-online.target
+# A bad config must not crash-loop forever.
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 ExecStart=/usr/bin/omniroute serve
 Environment=OMNIROUTE_DATA_DIR=%h/.omniroute-rust
+# Host defaults to 127.0.0.1. For LAN access use a drop-in with
+# Environment=HOST=0.0.0.0 only after setting a real dashboard password
+# and OMNIROUTE_API_KEY. Put secrets in a 0600 EnvironmentFile drop-in,
+# never in Environment= lines (visible via `systemctl show`).
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=30
+# Hardening (user unit: no root-only directives). The gateway only needs
+# its data dir writable and outbound network; everything else is denied.
+# WorkingDirectory pins cwd to the data dir so a stray ./.env in the
+# launch directory cannot inject config (e.g. HOST=0.0.0.0).
+WorkingDirectory=%h/.omniroute-rust
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=%h/.omniroute-rust
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectClock=true
+ProtectProc=invisible
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RemoveIPC=true
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=default.target

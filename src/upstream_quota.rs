@@ -659,6 +659,44 @@ impl Anchor {
     }
 }
 
+
+/// Hard cap on credential-keyed quota state. Rotated/revoked keys
+/// otherwise accumulate anchors and readings forever (and in the
+/// persisted anchor file). Eviction drops the stalest entry; a live
+/// credential re-seeds on its next refresh.
+const MAX_QUOTA_CREDENTIALS: usize = 1024;
+
+fn cap_anchors(guard: &mut BTreeMap<String, Anchor>) {
+    while guard.len() > MAX_QUOTA_CREDENTIALS {
+        let Some(stalest) = guard
+            .iter()
+            .min_by_key(|(_, a)| {
+                a.anchor_fetched_at_ms
+                    .max(a.last_local_usage_at_ms)
+                    .max(a.local_since_ms)
+                    .max(a.last_refresh_error_at_ms)
+            })
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&stalest);
+    }
+}
+
+fn cap_cache(guard: &mut BTreeMap<String, Arc<QuotaReading>>) {
+    while guard.len() > MAX_QUOTA_CREDENTIALS {
+        let Some(stalest) = guard
+            .iter()
+            .min_by_key(|(_, r)| r.fetched_at_ms)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&stalest);
+    }
+}
+
 fn anchors() -> &'static RwLock<BTreeMap<String, Anchor>> {
     static ANCHORS: OnceLock<RwLock<BTreeMap<String, Anchor>>> = OnceLock::new();
     ANCHORS.get_or_init(|| RwLock::new(BTreeMap::new()))
@@ -702,6 +740,7 @@ pub fn init(data_dir: &std::path::Path) {
             anchor
         });
     }
+    cap_anchors(&mut guard);
 }
 
 /// Load persisted anchors. Missing file = first run. A corrupt file is
@@ -997,6 +1036,7 @@ fn reconcile(reading: &QuotaReading) -> Anchor {
         last_refresh_error_at_ms: 0,
     };
     guard.insert(anchor.credential.clone(), anchor.clone());
+    cap_anchors(&mut guard);
     drop(guard);
     save_anchors(true);
     anchor
@@ -1112,10 +1152,9 @@ pub fn install(mut reading: QuotaReading) {
         reading.account_id_masked = anchor.account_id_masked.clone();
     }
     apply_anchor(&mut reading, &anchor);
-    cache()
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(reading.credential.clone(), Arc::new(reading));
+    let mut guard = cache().write().unwrap_or_else(|e| e.into_inner());
+    guard.insert(reading.credential.clone(), Arc::new(reading));
+    cap_cache(&mut guard);
 }
 
 /// Overlay the live anchor delta onto a cached reading at read time,
@@ -1255,10 +1294,9 @@ pub fn install_refresh_error(
         if let Some(anchor) = &anchored_anchor {
             apply_anchor(&mut reading, anchor);
         }
-        cache()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(credential.to_string(), Arc::new(reading));
+        let mut guard = cache().write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(credential.to_string(), Arc::new(reading));
+        cap_cache(&mut guard);
         return;
     }
 
@@ -1301,14 +1339,15 @@ pub fn install_refresh_error(
         update_anchor_prices(anchor, prices);
         anchor.last_error = error.clone();
         anchor.last_refresh_error_at_ms = now;
-        anchor.clone()
+        let anchor = anchor.clone();
+        cap_anchors(&mut guard);
+        anchor
     };
     save_anchors(true);
     let reading = local_fallback_reading(&anchor, error, now);
-    cache()
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(credential.to_string(), Arc::new(reading));
+    let mut guard = cache().write().unwrap_or_else(|e| e.into_inner());
+    guard.insert(credential.to_string(), Arc::new(reading));
+    cap_cache(&mut guard);
 }
 
 // --- Fetching (egress-pinned) ---
@@ -1374,11 +1413,7 @@ async fn call(
         .map_err(|e| format!("egress unavailable: {}", e.message))?;
     let (client, final_url) = match exit {
         crate::upstream::executor::Exit::Direct => (
-            reqwest::Client::builder()
-                .redirect(crate::upstream::executor::same_origin_redirect_policy())
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .build()
-                .map_err(|e| format!("http client: {e}"))?,
+            state.upstream.direct_client(),
             url.to_string(),
         ),
         crate::upstream::executor::Exit::Pinned { client, url_override, .. } => {
@@ -1697,7 +1732,7 @@ pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
         let ttl = ttl_seconds.max(300);
         loop {
             refresh_all(&state).await;
-            tokio::time::sleep(std::time::Duration::from_secs(ttl)).await;
+            crate::sleep_wall(std::time::Duration::from_secs(ttl)).await;
         }
     });
 }

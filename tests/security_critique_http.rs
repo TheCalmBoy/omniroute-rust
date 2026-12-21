@@ -39,7 +39,7 @@ async fn spawn(allowed_hosts: Vec<String>) -> Gateway {
 }
 
 #[tokio::test]
-async fn host_allowlist_blocks_rebinding_names_but_not_bearer_clients() {
+async fn host_allowlist_blocks_rebinding_names_even_with_bearer_header() {
     let gw = spawn(vec!["gw.example.com".into()]).await;
     let client = reqwest::Client::new();
 
@@ -62,8 +62,9 @@ async fn host_allowlist_blocks_rebinding_names_but_not_bearer_clients() {
         .unwrap();
     assert_eq!(resp.status(), 200, "allowlisted Host passes");
 
-    // Bearer clients skip the guard (cross-origin pages cannot attach
-    // the header without a passing preflight).
+    // A syntactic Bearer header does not skip the guard: a rebinding
+    // page can attach one, then log in with the default password.
+    // API clients on arbitrary hostnames use the allowlist.
     let resp = client
         .get(format!("{}/v1/models", gw.base))
         .header("host", "api.somewhere.example")
@@ -71,23 +72,38 @@ async fn host_allowlist_blocks_rebinding_names_but_not_bearer_clients() {
         .send()
         .await
         .unwrap();
-    assert_ne!(resp.status(), 403, "bearer request is not Host-guarded");
+    assert_eq!(resp.status(), 403, "bearer header must not skip Host guard");
+    let resp = client
+        .get(format!("{}/v1/models", gw.base))
+        .header("host", "gw.example.com")
+        .bearer_auth("master-test-key")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 403, "allowlisted Host passes for bearer clients");
 }
 
 #[tokio::test]
 async fn cross_origin_mutation_is_refused_same_origin_passes() {
     let gw = spawn(vec![]).await;
     let client = reqwest::Client::new();
-    let login: Value = client
+    let login_resp = client
         .post(format!("{}/v1/auth/login", gw.base))
         .json(&json!({ "password": "CHANGEME" }))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    let session = login["token"].as_str().unwrap().to_string();
+    let session = login_resp.headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("login sets the session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("omniroute_session=")
+        .expect("session cookie carries the token")
+        .to_string();
 
     // Cross-site page riding the cookie (no Bearer, foreign Origin).
     let resp = client
@@ -124,6 +140,13 @@ async fn session_cookie_is_strict_and_secure_behind_https_proxy() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "login response must not be cached"
+    );
     let cookie = resp
         .headers()
         .get(reqwest::header::SET_COOKIE)
@@ -134,4 +157,37 @@ async fn session_cookie_is_strict_and_secure_behind_https_proxy() {
     assert!(cookie.contains("HttpOnly"), "{cookie}");
     assert!(cookie.contains("SameSite=Strict"), "{cookie}");
     assert!(cookie.contains("Secure"), "{cookie}");
+    // Cookie-only: the token must not also ride the JSON body.
+    let body: Value = resp.json().await.unwrap();
+    assert!(body.get("token").is_none(), "login body carried a token: {body}");
+    assert_eq!(body["ok"], true, "{body}");
+
+    // Logout behind the same HTTPS proxy clears with matching attributes:
+    // a non-Secure clearing cookie cannot delete the Secure session cookie.
+    let resp = client
+        .post(format!("{}/v1/auth/logout", gw.base))
+        .header("x-forwarded-proto", "https")
+        .header("cookie", cookie.split(';').next().unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "logout response must not be cached"
+    );
+    let cleared = resp
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(cleared.contains("Max-Age=0"), "{cleared}");
+    assert!(cleared.contains("HttpOnly"), "{cleared}");
+    assert!(cleared.contains("SameSite=Strict"), "{cleared}");
+    assert!(cleared.contains("Secure"), "{cleared}");
 }

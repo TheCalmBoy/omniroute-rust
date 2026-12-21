@@ -99,6 +99,19 @@ impl SettingsStore {
                 settings.proxy_defaults.sticky_session_window_seconds;
             settings.proxy_defaults.sticky_session_window_seconds = 0;
         }
+        if settings.schema_version > 1 {
+            tracing::warn!(
+                schema_version = settings.schema_version,
+                "settings.json schema is newer than this build understands; unknown fields may be dropped on save"
+            );
+        }
+        settings.schema_version = 1;
+        // Hand-edited invalid values: surface them at load instead of
+        // applying raw and then failing every later save.
+        let errors = Settings::validate(&settings);
+        if !errors.is_empty() {
+            tracing::warn!(errors = %errors.join("; "), "stored settings fail validation; fix settings.json or save from the dashboard");
+        }
         // A stored unknown strategy must not break boot (or poison every
         // later PATCH through validation): warn and fall back in memory.
         // The file is left untouched; the next successful write repairs it.
@@ -116,6 +129,11 @@ impl SettingsStore {
     /// destroy it. Best effort: if the rename fails the file stays put and
     /// the failure is logged, rather than failing every settings read.
     fn quarantine_corrupt(&self, parse_error: &serde_json::Error) {
+        if crate::read_only_mode() {
+            tracing::error!(path = %self.path.display(), error = %parse_error,
+                "settings file is corrupt; read-only mode left it untouched");
+            return;
+        }
         let stamp = crate::server::security::now_ms();
         for attempt in 0..100 {
             let suffix = if attempt == 0 {
@@ -157,6 +175,9 @@ impl SettingsStore {
 
     /// Atomically persist `settings`. Returns the path written.
     pub fn save(&self, settings: &Settings) -> Result<PathBuf, String> {
+        let mut stamped = settings.clone();
+        stamped.schema_version = 1;
+        let settings = &stamped;
         let errors = Settings::validate(settings);
         if !errors.is_empty() {
             return Err(errors.join("; "));

@@ -7,14 +7,87 @@
 //! `src/translate/mod.rs`.
 
 use super::schema_guard::{
-    coerce_schema_numeric_fields, coerce_tool_schemas,
-    inject_empty_reasoning_content_for_tool_calls, inject_optional_enum_omission_for_tools,
-    inject_optional_enum_omission_sentinel, inject_optional_string_omission_for_tools,
-    inject_optional_string_omission_sentinel, normalize_claude_request_tool_schemas_in_place,
-    normalize_claude_tool_input_schema, normalize_request_for_wire_in_place,
-    normalize_request_tool_schemas, sanitize_tool_description, sanitize_tool_id,
+    coerce_schema_numeric_fields_in_place, coerce_tool_schemas_in_place,
+    inject_empty_reasoning_content_in_place, inject_omission_sentinel_in_place,
+    inject_optional_enum_omission_for_tools_in_place,
+    inject_optional_string_omission_for_tools_in_place,
+    normalize_claude_request_tool_schemas_in_place, normalize_claude_tool_input_schema,
+    normalize_request_for_wire_in_place, normalize_request_tool_schemas_in_place,
+    sanitize_tool_description_in_place, sanitize_tool_id, should_inject_null_omission,
+    should_inject_string_null_omission, widen_property_for_null_omission,
+    widen_string_property_for_null_omission,
 };
 use serde_json::{json, Value};
+
+// The production API is in-place only (the copying twins were deleted as
+// dead weight); these test-local wrappers clone the fixture and run the
+// in-place pass so the upstream fixtures keep their original shape.
+fn coerce_schema_numeric_fields(schema: &Value) -> Value {
+    let mut out = schema.clone();
+    coerce_schema_numeric_fields_in_place(&mut out);
+    out
+}
+fn coerce_tool_schemas(tools: &Value) -> Value {
+    let mut out = tools.clone();
+    coerce_tool_schemas_in_place(&mut out);
+    out
+}
+fn sanitize_tool_description(tool: &Value) -> Value {
+    let mut out = tool.clone();
+    sanitize_tool_description_in_place(&mut out);
+    out
+}
+fn sanitize_tool_descriptions(tools: &Value) -> Value {
+    let mut out = tools.clone();
+    if let Some(entries) = out.as_array_mut() {
+        for entry in entries {
+            sanitize_tool_description_in_place(entry);
+        }
+    }
+    out
+}
+fn normalize_request_tool_schemas(body: &Value) -> Value {
+    let mut out = body.clone();
+    normalize_request_tool_schemas_in_place(&mut out);
+    out
+}
+fn inject_optional_enum_omission_sentinel(schema: &Value) -> Value {
+    let mut out = schema.clone();
+    inject_omission_sentinel_in_place(
+        &mut out,
+        should_inject_null_omission,
+        widen_property_for_null_omission,
+    );
+    out
+}
+fn inject_optional_string_omission_sentinel(schema: &Value) -> Value {
+    let mut out = schema.clone();
+    inject_omission_sentinel_in_place(
+        &mut out,
+        should_inject_string_null_omission,
+        widen_string_property_for_null_omission,
+    );
+    out
+}
+fn inject_optional_enum_omission_for_tools(tools: &Value) -> Value {
+    let mut out = tools.clone();
+    inject_optional_enum_omission_for_tools_in_place(&mut out);
+    out
+}
+fn inject_optional_string_omission_for_tools(tools: &Value) -> Value {
+    let mut out = tools.clone();
+    inject_optional_string_omission_for_tools_in_place(&mut out);
+    out
+}
+fn inject_empty_reasoning_content_for_tool_calls(
+    messages: &Value,
+    provider: &str,
+    model: &str,
+) -> Value {
+    let mut out = messages.clone();
+    inject_empty_reasoning_content_in_place(&mut out, provider, model);
+    out
+}
 
 /// `coerceSchemaNumericFields converts string numbers to actual numbers`.
 #[test]
@@ -683,13 +756,13 @@ fn wire_pass_gates_sentinels_and_reasoning_to_their_formats() {
     assert_eq!(claude, body);
 }
 
-/// The in-place wire pass must produce exactly what composing the copying
-/// passes produced, on a catalogue that exercises every pass: string
+/// The in-place wire pass must produce exactly what composing the
+/// individual in-place passes in the old order produces, on a catalogue that exercises every pass: string
 /// numerics, `default`, lookaround patterns, opaque objects, non-string
 /// descriptions, optional enum/string properties, nested + flat + Gemini
 /// tool shapes, and a reasoning-replay message history.
 #[test]
-fn wire_pass_in_place_matches_copying_passes() {
+fn wire_pass_in_place_matches_individual_passes() {
     let body = json!({
         "tools": [
             {"type": "function", "function": {
@@ -730,14 +803,14 @@ fn wire_pass_in_place_matches_copying_passes() {
         (false, true, "deepseek", "deepseek-v4.1-flash-free"),
         (false, false, "anthropic", "claude-sonnet-4-5"),
     ] {
-        // Reference: the old copying composition, in the same order.
+        // Reference: the individual passes composed in the same order.
         let mut expected = body.clone();
         let mut tools = expected["tools"].clone();
         if responses {
             tools = inject_optional_string_omission_for_tools(&tools);
         }
         tools = coerce_tool_schemas(&tools);
-        tools = super::schema_guard::sanitize_tool_descriptions(&tools);
+        tools = sanitize_tool_descriptions(&tools);
         if responses {
             tools = inject_optional_enum_omission_for_tools(&tools);
         }

@@ -62,14 +62,24 @@ impl Gateway {
         (status, value)
     }
 
-    async fn login(&self, password: &str) -> (u16, Value) {
-        self.call(
-            reqwest::Method::POST,
-            "/v1/auth/login",
-            None,
-            Some(json!({ "password": password })),
-        )
-        .await
+    /// Cookie-only login: returns the status and the session token taken
+    /// from the HttpOnly `Set-Cookie` header (the body carries no token).
+    async fn login(&self, password: &str) -> (u16, Option<String>) {
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/auth/login", self.base))
+            .json(&json!({ "password": password }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let session = resp
+            .headers()
+            .get(reqwest::header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|c| c.split(';').next())
+            .and_then(|c| c.strip_prefix("omniroute_session="))
+            .map(str::to_string);
+        (status, session)
     }
 }
 
@@ -108,7 +118,7 @@ async fn password_change_requires_an_operator_session() {
     let gw = spawn().await;
     let (status, body) = gw.login("CHANGEME").await;
     assert_eq!(status, 200);
-    let session = body["token"].as_str().unwrap().to_string();
+    let session = body.expect("session cookie");
 
     // Mint an admin API key through the session.
     let (status, body) = gw
@@ -146,8 +156,8 @@ async fn password_change_revokes_other_sessions() {
     let gw = spawn().await;
     let (_, first) = gw.login("CHANGEME").await;
     let (_, second) = gw.login("CHANGEME").await;
-    let keeper = first["token"].as_str().unwrap().to_string();
-    let other = second["token"].as_str().unwrap().to_string();
+    let keeper = first.expect("session cookie");
+    let other = second.expect("session cookie");
 
     let (status, _) = gw
         .call(
@@ -324,7 +334,7 @@ const SECRET: &str = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789";
 async fn secret_redaction_masks_upstream_and_restores_answer() {
     let (gw, seen, _seen_raw) = spawn_with_mock().await;
     let (_, body) = gw.login("CHANGEME").await;
-    let session = body["token"].as_str().unwrap().to_string();
+    let session = body.expect("session cookie");
 
     // Default: off. The secret goes upstream verbatim.
     let (status, _) = gw
@@ -397,7 +407,7 @@ async fn secret_redaction_masks_upstream_and_restores_answer() {
 async fn secret_redaction_streaming_restores_split_labels() {
     let (gw, seen, _seen_raw) = spawn_with_mock().await;
     let (_, body) = gw.login("CHANGEME").await;
-    let session = body["token"].as_str().unwrap().to_string();
+    let session = body.expect("session cookie");
     let (status, _) = gw
         .call(
             reqwest::Method::PUT,
@@ -444,7 +454,7 @@ async fn secret_redaction_streaming_restores_split_labels() {
 async fn secret_redaction_block_and_placeholder_modes() {
     let (gw, seen, _seen_raw) = spawn_with_mock().await;
     let (_, body) = gw.login("CHANGEME").await;
-    let session = body["token"].as_str().unwrap().to_string();
+    let session = body.expect("session cookie");
 
     let (status, _) = gw
         .call(
@@ -505,7 +515,7 @@ async fn secret_redaction_config_is_management_gated_and_validated() {
         .await;
     assert_eq!(status, 401);
     let (_, body) = gw.login("CHANGEME").await;
-    let session = body["token"].as_str().unwrap().to_string();
+    let session = body.expect("session cookie");
     // Encrypted storage is refused honestly, not silently downgraded.
     let (status, body) = gw
         .call(
@@ -531,7 +541,7 @@ async fn secret_redaction_config_is_management_gated_and_validated() {
 async fn secret_redaction_wrong_typed_put_is_400_and_keeps_config() {
     let gw = spawn().await;
     let (_, body) = gw.login("CHANGEME").await;
-    let session = body["token"].as_str().unwrap().to_string();
+    let session = body.expect("session cookie");
     let (status, _) = gw
         .call(
             reqwest::Method::PUT,
@@ -573,7 +583,7 @@ async fn secret_redaction_wrong_typed_put_is_400_and_keeps_config() {
 async fn passthrough_forwards_verbatim_until_masking_changes_body() {
     let (gw, _seen, seen_raw) = spawn_with_mock().await;
     let (_, body) = gw.login("CHANGEME").await;
-    let session = body["token"].as_str().unwrap().to_string();
+    let session = body.expect("session cookie");
     // Duplicate keys + a >2^53 integer: reserialization would collapse
     // the first and round the second.
     // Native model id + provider header: neither masking (off / no

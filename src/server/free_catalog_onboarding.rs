@@ -1187,7 +1187,7 @@ async fn run(
             warnings.push(format!("{source} base URL is a placeholder and was ignored"));
             continue;
         }
-        match validate_base_url(&candidate, policy) {
+        match crate::server::providers_admin::validate_base_url_resolved(&candidate, policy).await {
             Ok(valid) => {
                 base_url = Some(valid.trim_end_matches('/').to_string());
                 base_url_source = Some(source);
@@ -1746,6 +1746,7 @@ async fn run(
     conn.name = name.clone();
     conn.api_key = effective_key.clone();
     conn.base_url = base_url.clone();
+    conn.allow_internal = Some(req.allow_internal);
     conn.proxy_url = proxy_url.clone();
     conn.enabled = enabled;
     if conn.created_at_ms == 0 {

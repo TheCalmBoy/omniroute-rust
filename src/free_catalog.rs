@@ -1895,14 +1895,19 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn cloudflare_allocation_free_except_paid_only_and_discontinued() {
-        assert!(allocation_free_model("cloudflare-ai", "@cf/meta/llama-guard-3-8b"));
-        assert!(allocation_free_model("cf", "@cf/qwen/qwen3-30b-a3b-fp8"));
+        // Only a catalogued active row proves the allocation covers a
+        // model, so the positive examples are baseline rows; a real but
+        // uncatalogued @cf id (llama-guard, qwen3-30b) is not proven free.
+        assert!(allocation_free_model("cloudflare-ai", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"));
+        assert!(allocation_free_model("cf", "@cf/qwen/qwen2.5-coder-32b-instruct"));
+        assert!(!allocation_free_model("cloudflare-ai", "@cf/meta/llama-guard-3-8b"), "uncatalogued is not proven free");
+        assert!(!allocation_free_model("cloudflare-ai", "@cf/qwen/qwq-32b"), "discontinued row is not free");
         assert!(!allocation_free_model("cloudflare-ai", "@cf/deepseek-ai/deepseek-v4.1-flash-1214"));
         assert!(!allocation_free_model("cloudflare-ai", "@cf/zai-org/glm-5.3"));
         assert!(!allocation_free_model("cloudflare-ai", "not-a-cf-model"));
-        assert!(!allocation_free_model("openrouter", "@cf/meta/llama-guard-3-8b"));
+        assert!(!allocation_free_model("openrouter", "@cf/meta/llama-3.3-70b-instruct-fp8-fast"));
+        assert!(!allocation_free_model("cloudflare-ai", "@cf/unlisted/model-xyz"), "unlisted is not proven free");
     }
 
     #[test]
@@ -2178,7 +2183,9 @@ pub fn allocation_free_model(provider: &str, model: &str) -> bool {
     if CF_PAID_ONLY.contains(&model) {
         return false;
     }
-    // A baseline row that exists but is not free (discontinued) binds.
+    // Only a catalogued row can prove the allocation covers this model:
+    // an unlisted @cf/* id may be paid-only (the paid-only list above is
+    // necessarily incomplete), so unknown is not free.
     for entry in &baseline().providers {
         if entry.id == "cloudflare-ai" {
             if let Some(row) = entry.models.iter().find(|m| m.id == model) {
@@ -2186,5 +2193,5 @@ pub fn allocation_free_model(provider: &str, model: &str) -> bool {
             }
         }
     }
-    true
+    false
 }

@@ -436,6 +436,23 @@ struct AccountStats {
     ewma_latency_ms: f64,
     ewma_error_rate: f64,
     samples: u64,
+    #[serde(default)]
+    last_outcome_ms: u64,
+}
+
+/// Prior a fresh account's EWMA starts from. The first sample is evidence,
+/// not a verdict: with alpha 1.0 one failure (or one slow success) exiled
+/// the account behind its sibling forever, since it was never picked again
+/// to earn a second sample.
+const EWMA_PRIOR_LATENCY_MS: f64 = 500.0;
+const EWMA_ALPHA: f64 = 0.2;
+/// EWMA evidence half-life: a verdict from an hour ago must not outweigh
+/// the account's current health, and decay is what lets an exiled account
+/// be retried without a restart.
+const EWMA_HALF_LIFE_MS: f64 = 600_000.0;
+
+fn ewma_decay(age_ms: u64) -> f64 {
+    0.5_f64.powf(age_ms as f64 / EWMA_HALF_LIFE_MS)
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -465,12 +482,15 @@ struct Inner {
     stats: SelectionStats,
     dirty: bool,
     last_save_ms: u64,
+    save_seq: u64,
 }
 
 /// Affinity pins + per-account EWMA + selection stats, persisted bounded.
 pub struct SelectionStore {
     inner: Mutex<Inner>,
     path: Option<PathBuf>,
+    /// Highest snapshot sequence durably written (see `finish_save`).
+    written_seq: Mutex<u64>,
 }
 
 impl Default for SelectionStore {
@@ -502,39 +522,71 @@ impl SelectionStore {
                 }
             }
         }
-        Self { inner: Mutex::new(inner), path }
+        Self { inner: Mutex::new(inner), path, written_seq: Mutex::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn maybe_save(&self, inner: &mut Inner, now_ms: u64, force: bool) {
+    /// Snapshot for persistence, taken under the inner lock; the
+    /// caller drops the lock and hands the snapshot to `finish_save`
+    /// so the fsync never runs under the state mutex.
+    fn maybe_save(
+        &self,
+        inner: &mut Inner,
+        now_ms: u64,
+        force: bool,
+    ) -> Option<(u64, PathBuf, String)> {
         if !inner.dirty {
-            return;
+            return None;
         }
         if !force && now_ms.saturating_sub(inner.last_save_ms) < SAVE_THROTTLE_MS {
-            return;
+            return None;
         }
         let Some(path) = &self.path else {
             inner.dirty = false;
-            return;
+            return None;
         };
         let persisted = Persisted {
             pins: inner.pins.clone(),
             stats: inner.stats.clone(),
         };
-        let Ok(text) = serde_json::to_string(&persisted) else { return };
-        if crate::write_secret_file(path, &text).is_ok() {
-            inner.dirty = false;
-            inner.last_save_ms = now_ms;
+        let text = serde_json::to_string(&persisted).ok()?;
+        inner.dirty = false;
+        inner.last_save_ms = now_ms;
+        inner.save_seq += 1;
+        Some((inner.save_seq, path.clone(), text))
+    }
+
+    /// Write a snapshot taken by `maybe_save`, outside the inner lock:
+    /// fsync under the state mutex stalled every concurrent selection /
+    /// pacing decision behind disk latency. Writes are sequenced so an
+    /// older snapshot can never land after a newer one; a failed write
+    /// re-marks the state dirty for the next save.
+    fn finish_save(&self, pending: Option<(u64, PathBuf, String)>) {
+        let Some((seq, path, text)) = pending else { return };
+        let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= *written {
+            return;
+        }
+        if crate::write_secret_file(&path, &text).is_ok() {
+            *written = seq;
+        } else {
+            drop(written);
+            self.lock().dirty = true;
         }
     }
+
 
     pub fn flush(&self, now_ms: u64) {
         let mut inner = self.lock();
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, true);
+        let pending = self.maybe_save(&mut inner, now_ms, true);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     fn pin_key(provider: &str, model: &str, key: &AffinityKey) -> String {
@@ -651,11 +703,30 @@ impl SelectionStore {
             }
         }
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, false);
+        let pending = self.maybe_save(&mut inner, now_ms, false);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     /// EWMA latency/error per account, fed from dispatch outcomes.
     pub fn record_outcome(&self, account_key: &str, latency_ms: u64, success: bool) {
+        self.record_outcome_at(
+            account_key,
+            latency_ms,
+            success,
+            crate::router::quota::now_ms(),
+        );
+    }
+
+    pub fn record_outcome_at(
+        &self,
+        account_key: &str,
+        latency_ms: u64,
+        success: bool,
+        now_ms: u64,
+    ) {
         let mut inner = self.lock();
         if inner.account_stats.len() >= MAX_ACCOUNT_STATS
             && !inner.account_stats.contains_key(account_key)
@@ -670,11 +741,23 @@ impl SelectionStore {
             }
         }
         let stats = inner.account_stats.entry(account_key.to_string()).or_default();
-        let alpha = if stats.samples == 0 { 1.0 } else { 0.2 };
-        stats.ewma_latency_ms += alpha * (latency_ms as f64 - stats.ewma_latency_ms);
+        if stats.samples == 0 {
+            stats.ewma_latency_ms = EWMA_PRIOR_LATENCY_MS;
+            stats.ewma_error_rate = 0.0;
+        } else if stats.last_outcome_ms > 0 {
+            // Decay stale evidence toward the prior before folding the new
+            // sample in, so recovery after a long exile is not diluted by
+            // ancient history.
+            let decay = ewma_decay(now_ms.saturating_sub(stats.last_outcome_ms));
+            stats.ewma_error_rate *= decay;
+            stats.ewma_latency_ms =
+                EWMA_PRIOR_LATENCY_MS + (stats.ewma_latency_ms - EWMA_PRIOR_LATENCY_MS) * decay;
+        }
+        stats.ewma_latency_ms += EWMA_ALPHA * (latency_ms as f64 - stats.ewma_latency_ms);
         let error = if success { 0.0 } else { 1.0 };
-        stats.ewma_error_rate += alpha * (error - stats.ewma_error_rate);
+        stats.ewma_error_rate += EWMA_ALPHA * (error - stats.ewma_error_rate);
         stats.samples += 1;
+        stats.last_outcome_ms = now_ms;
     }
 
     /// Pick one account from the eligible pool. Hard filters already ran;
@@ -756,7 +839,11 @@ impl SelectionStore {
             _ => {}
         }
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, false);
+        let pending = self.maybe_save(&mut inner, now_ms, false);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -807,13 +894,24 @@ impl SelectionStore {
         let score = |account: &AccountSignals| -> f64 {
             let mut score = account.headroom.clamp(0.0, 1.0) * 3.0;
             score -= (account.inflight.max(0) as f64) * 0.35;
-            if let Some(stats) = account_stats.get(&account.account_key) {
-                if stats.samples > 0 {
+            match account_stats.get(&account.account_key) {
+                Some(stats) if stats.samples > 0 => {
+                    let decay = if stats.last_outcome_ms > 0 {
+                        ewma_decay(now_ms.saturating_sub(stats.last_outcome_ms))
+                    } else {
+                        1.0
+                    };
+                    let latency = EWMA_PRIOR_LATENCY_MS
+                        + (stats.ewma_latency_ms - EWMA_PRIOR_LATENCY_MS) * decay;
                     // 0 at <=200ms, -1 at ~3.2s, capped.
-                    score -= ((stats.ewma_latency_ms.max(1.0) / 200.0).log2() * 0.25)
-                        .clamp(0.0, 1.0);
-                    score -= stats.ewma_error_rate.clamp(0.0, 1.0) * 1.5;
+                    score -= ((latency.max(1.0) / 200.0).log2() * 0.25).clamp(0.0, 1.0);
+                    score -= (stats.ewma_error_rate * decay).clamp(0.0, 1.0) * 1.5;
+                    // Exploration floor: an account with few samples keeps a
+                    // small bonus so one bad first sample cannot starve it
+                    // of the second sample that would rehabilitate it.
+                    score += 0.25 / (stats.samples as f64 + 1.0);
                 }
+                _ => score += 0.25,
             }
             score -= account.cost as f64 * 0.05;
             score += priority_bonus(account.priority);
@@ -1319,4 +1417,30 @@ mod tests {
             "smart should keep most turns warm: {smart_hits}/600 repeat turns"
         );
     }
+
+    #[test]
+    fn first_failure_does_not_exile_account_forever() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        // One failure as the first sample, sibling proven healthy.
+        store.record_outcome_at("conn-0", 4_000, false, 1_000);
+        for _ in 0..20 {
+            store.record_outcome_at("conn-1", 300, true, 1_000);
+        }
+        let pool = accounts(2, 0.9);
+        // Immediately after, the healthy sibling wins...
+        let (index, _) = store.select(&config, "p", "m", &key("c1"), 0, &pool, 0, 2_000);
+        assert_eq!(pool[index].account_key, "conn-1");
+        // ...but after decay the failed account is competitive again
+        // (exploration + half-life), not exiled until restart.
+        let later = 1_000 + 3_600_000;
+        let mut picks = std::collections::HashSet::new();
+        for conv in 0..20 {
+            let (index, _) =
+                store.select(&config, "p", "m", &key(&format!("later-{conv}")), 0, &pool, 0, later);
+            picks.insert(pool[index].account_key.clone());
+        }
+        assert!(picks.contains("conn-0"), "decayed account never retried: {picks:?}");
+    }
+
 }

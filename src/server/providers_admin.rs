@@ -47,6 +47,13 @@ pub struct ProviderConnection {
     pub api_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "baseUrl")]
     pub base_url: Option<String>,
+    /// Per-connection SSRF opt-in: may `base_url` point at an
+    /// internal/loopback/LAN host (local Ollama/vLLM)? Default false for
+    /// new connections (PublicOnly). `None` = legacy record predating the
+    /// field: an already-stored internal base is grandfathered, a public
+    /// one is not silently upgraded.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "allowInternal")]
+    pub allow_internal: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiType")]
     pub api_type: Option<String>,
     /// `_omnirouteForceResponsesUpstream` parity (`providerSpecificData`).
@@ -129,6 +136,38 @@ pub struct ProviderConnection {
     pub priority: Option<u32>,
     #[serde(default)]
     pub created_at_ms: u128,
+    /// Operator designation: this account is a *free* account that may
+    /// be used on the OpenCode free lane (client-shaped requests).
+    /// Default false — a paid key must never be sent through the free
+    /// lane's impersonation shape, and the gateway cannot tell a free
+    /// Zen account from a paid one by looking at the key, so the
+    /// operator marks the free ones. Only honoured for the free-lane
+    /// providers (`opencode` / `opencode-zen`).
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "freeLaneAccount"
+    )]
+    pub free_lane_account: bool,
+}
+
+impl ProviderConnection {
+    pub fn allow_internal_effective(&self) -> bool {
+        match self.allow_internal {
+            Some(v) => v,
+            None => self
+                .base_url
+                .as_deref()
+                .is_some_and(|b| url_host_is_internal(b)),
+        }
+    }
+    pub fn ssrf_policy(&self) -> SsrfPolicy {
+        if self.allow_internal_effective() {
+            SsrfPolicy::AllowInternal
+        } else {
+            SsrfPolicy::PublicOnly
+        }
+    }
 }
 
 impl std::fmt::Debug for ProviderConnection {
@@ -234,6 +273,9 @@ pub fn sanitize_header_value(value: &str) -> Result<String, String> {
 /// Returns the normalized list (trimmed names) or the first error, so a caller
 /// can refuse a request before it reaches the store.
 pub fn sanitize_headers(headers: &[ConnectionHeader]) -> Result<Vec<ConnectionHeader>, String> {
+    if headers.len() > 64 {
+        return Err("too many custom headers (max 64)".into());
+    }
     let mut out: Vec<ConnectionHeader> = Vec::with_capacity(headers.len());
     for h in headers {
         let name = sanitize_header_name(&h.name)?;
@@ -421,16 +463,23 @@ fn is_publicly_routable_ipv4(octets: [u8; 4]) -> bool {
 }
 
 /// `true` = the host is allowed under a public-only policy.
-fn classify_host(host: &str) -> bool {
+pub(crate) fn classify_host(host: &str) -> bool {
     let h = host
         .trim_matches(|c| c == '[' || c == ']')
         .trim_end_matches('.');
     let lower = h.to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || lower == "localhost.localdomain"
-        || lower.ends_with(".local")
-        || lower.ends_with(".home.arpa")
+    // Internal name classes: single-label names resolve through search
+    // domains / mDNS / hosts files, never public DNS; the suffix list is
+    // the LAN/corporate/metadata spellings resolvers treat as internal.
+    if !lower.contains('.')
+        || lower == "metadata.google"
+        || lower == "metadata.google.internal"
+        || [
+            ".localhost", ".local", ".localdomain", ".home.arpa", ".lan",
+            ".home", ".corp", ".internal", ".intranet", ".private",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
     {
         return false;
     }
@@ -452,7 +501,30 @@ fn classify_host(host: &str) -> bool {
         if (segs[0] & 0xfe00) == 0xfc00 {
             return false; // unique-local fc00::/7
         }
-        return true;
+        if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+            return false; // documentation 2001:db8::/32
+        }
+        // Transition embeddings carry an IPv4 address inside: judge it.
+        // NAT64 64:ff9b::/96 and 64:ff9b:1::/48, 6to4 2002::/16,
+        // Teredo 2001::/32 (server v4 in bits 32..64), IPv4-translated
+        // ::ffff:0:0/96.
+        let embedded: Option<[u8; 4]> = if segs[0] == 0x0064 && segs[1] == 0xff9b {
+            Some([(segs[6] >> 8) as u8, segs[6] as u8, (segs[7] >> 8) as u8, segs[7] as u8])
+        } else if segs[0] == 0x2002 {
+            Some([(segs[1] >> 8) as u8, segs[1] as u8, (segs[2] >> 8) as u8, segs[2] as u8])
+        } else if segs[0] == 0x2001 && segs[1] == 0x0000 {
+            Some([(segs[2] >> 8) as u8, segs[2] as u8, (segs[3] >> 8) as u8, segs[3] as u8])
+        } else if segs[..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+            Some([(segs[6] >> 8) as u8, segs[6] as u8, (segs[7] >> 8) as u8, segs[7] as u8])
+        } else {
+            None
+        };
+        if let Some(v4) = embedded {
+            return is_publicly_routable_ipv4(v4);
+        }
+        // Only global unicast 2000::/3 is public; everything else
+        // (site-local fec0::/10, benchmarking, discard, ...) is not.
+        return (segs[0] & 0xe000) == 0x2000;
     }
     // Numeric host spellings are classic SSRF bypasses: a bare integer
     // ("2130706433" == 127.0.0.1), hex ("0x7f000001", "0x7f.1"), and
@@ -477,7 +549,7 @@ fn classify_host(host: &str) -> bool {
     if !labels.is_empty() && labels.iter().all(|label| numeric_label(label)) {
         return false;
     }
-    !lower.ends_with(".internal")
+    true
 }
 
 /// Validate a `base_url` before it is stored or used for egress.
@@ -542,6 +614,51 @@ pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String
         ));
     }
     Ok(trimmed.to_string())
+}
+
+pub fn url_host_is_internal(url: &str) -> bool {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| !classify_host(h)))
+        .unwrap_or(false)
+}
+
+/// [`validate_base_url`] plus DNS resolution: a public name resolving to
+/// a private/loopback address is refused under PublicOnly (the classic
+/// rebinding spelling). Resolution failure does not block storing the
+/// connection (offline operator), but a resolved private address does.
+pub async fn validate_base_url_resolved(
+    url: &str,
+    policy: SsrfPolicy,
+) -> Result<String, String> {
+    let valid = validate_base_url(url, policy)?;
+    if policy == SsrfPolicy::AllowInternal {
+        return Ok(valid);
+    }
+    let parsed = reqwest::Url::parse(&valid).map_err(|e| e.to_string())?;
+    let Some(host) = parsed.host_str() else {
+        return Ok(valid);
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(valid); // classify_host already judged the literal
+    }
+    let port = parsed.port().unwrap_or(if parsed.scheme() == "http" { 80 } else { 443 });
+    let lookup = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await;
+    if let Ok(Ok(addrs)) = lookup {
+        for addr in addrs {
+            if !classify_host(&addr.ip().to_string()) {
+                return Err(format!(
+                    "base_url host '{host}' resolves to internal address {}; set allowInternal to reach it deliberately",
+                    addr.ip()
+                ));
+            }
+        }
+    }
+    Ok(valid)
 }
 
 /// Redirect policy for credential-free catalog fetches: at most three hops,
@@ -759,6 +876,8 @@ pub struct ProviderConnectionStore {
     /// key on it, so a connection edit is visible immediately
     /// instead of after the cache TTL.
     generation: std::sync::atomic::AtomicU64,
+    load_error: Option<String>,
+    write_blocked: bool,
 }
 
 impl ProviderConnectionStore {
@@ -804,33 +923,61 @@ impl ProviderConnectionStore {
 
     pub fn new(data_dir: &std::path::Path) -> Self {
         let path = data_dir.join("provider-connections.json");
-        let mut connections = match std::fs::read_to_string(&path) {
-            Ok(t) => match serde_json::from_str::<Vec<ProviderConnection>>(&t) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e,
-                        "provider-connections.json is corrupt; starting with no connections (file left untouched)");
-                    Vec::new()
-                }
-            },
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(path = %path.display(), error = %e,
-                    "provider-connections.json cannot be read; starting with no connections");
-                Vec::new()
-            }
-            Err(_) => Vec::new(),
-        };
-        // Cleanup migration: a stray inert "EW" demo row
-        // (openai-compatible-ew → api.fortytwo.network) turned up on a
-        // fresh install whose operator never added it. Nothing in this
-        // gateway seeds connections — a fresh data dir starts with
-        // zero — so the row arrived via a shared/imported data dir.
-        // Remove exactly that fingerprint, and only while it is inert
-        // (no key, no OAuth, no models): a configured EW account is
-        // operator data and is left alone.
+        // Per-entry salvage + quarantine: corrupt must never read as
+        // "no connections" and then be overwritten by the first upsert,
+        // destroying every stored credential.
+        let (mut connections, mut load_error, mut write_blocked) =
+            match std::fs::read_to_string(&path) {
+                Ok(t) => match serde_json::from_str::<serde_json::Value>(&t) {
+                    Ok(serde_json::Value::Array(rows)) => {
+                        let mut kept = Vec::new();
+                        let mut dropped = 0usize;
+                        let mut seen = std::collections::HashSet::new();
+                        for row in rows {
+                            match serde_json::from_value::<ProviderConnection>(row) {
+                                Ok(conn)
+                                    if !conn.provider.trim().is_empty()
+                                        && (conn.id.is_empty()
+                                            || seen.insert(conn.id.clone())) =>
+                                {
+                                    kept.push(conn)
+                                }
+                                _ => dropped += 1,
+                            }
+                        }
+                        if dropped > 0 {
+                            let blocked = if crate::read_only_mode() {
+                                true
+                            } else {
+                                crate::quarantine_corrupt_file(&path).is_err()
+                            };
+                            (
+                                kept,
+                                Some(format!(
+                                    "provider-connections.json had {dropped} invalid/duplicate record(s); salvaged the rest, original quarantined"
+                                )),
+                                blocked,
+                            )
+                        } else {
+                            (kept, None, false)
+                        }
+                    }
+                    _ => {
+                        let (value, error, blocked) =
+                            crate::load_json_or_quarantine::<Vec<ProviderConnection>>(&path);
+                        (value.unwrap_or_default(), error, blocked)
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None, false),
+                Err(e) => (
+                    Vec::new(),
+                    Some(format!("provider-connections.json cannot be read ({e}); writes blocked")),
+                    true,
+                ),
+            };
         let before = connections.len();
         connections.retain(|c| !is_stray_demo_connection(c));
-        if connections.len() != before {
+        if connections.len() != before && !crate::read_only_mode() && !write_blocked {
             tracing::warn!(
                 removed = before - connections.len(),
                 "removed stray inert demo connection(s) from provider-connections.json"
@@ -843,19 +990,46 @@ impl ProviderConnectionStore {
             }
         }
         let extras_path = data_dir.join("provider-connection-extras.json");
-        let extras = std::fs::read_to_string(&extras_path)
-            .ok()
-            .and_then(|t| {
-                serde_json::from_str::<std::collections::HashMap<String, ConnectionExtras>>(&t).ok()
-            })
-            .unwrap_or_default();
+        let (extras, extras_error, extras_blocked) =
+            crate::load_json_or_quarantine::<
+                std::collections::HashMap<String, ConnectionExtras>,
+            >(&extras_path);
+        if load_error.is_none() {
+            load_error = extras_error;
+        }
+        write_blocked = write_blocked || extras_blocked;
         Self {
             mutate: std::sync::Mutex::new(()),
             connections: std::sync::RwLock::new(connections),
-            extras: std::sync::RwLock::new(extras),
+            extras: std::sync::RwLock::new(extras.unwrap_or_default()),
             path,
             extras_path,
             generation: std::sync::atomic::AtomicU64::new(0),
+            load_error,
+            write_blocked,
+        }
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    pub fn reload(&self) {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if let Ok(connections) = serde_json::from_str::<Vec<ProviderConnection>>(&text) {
+                *self.connections.write().unwrap_or_else(|e| e.into_inner()) = connections;
+                self.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        if let Ok(text) = std::fs::read_to_string(&self.extras_path) {
+            if let Ok(extras) = serde_json::from_str::<
+                std::collections::HashMap<String, ConnectionExtras>,
+            >(&text)
+            {
+                *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+            }
         }
     }
 
@@ -864,6 +1038,12 @@ impl ProviderConnectionStore {
     }
 
     fn persist(&self, connections: &[ProviderConnection]) -> Result<(), String> {
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(format!(
+                "persist blocked: {}",
+                self.load_error.clone().unwrap_or_else(|| "provider connection store is read-only".to_string())
+                ));
+        }
         // Bump even if the write then fails: the in-memory roster
         // already changed, and caches must not serve the old one.
         self.generation
@@ -880,6 +1060,12 @@ impl ProviderConnectionStore {
         &self,
         extras: &std::collections::HashMap<String, ConnectionExtras>,
     ) -> Result<(), String> {
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(format!(
+                "persist blocked: {}",
+                self.load_error.clone().unwrap_or_else(|| "provider connection store is read-only".to_string())
+                ));
+        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // An empty extras row carries no information: drop it so the sidecar
@@ -1291,7 +1477,7 @@ pub async fn test_connection(
     // the same base (a local vLLM/Ollama account). A public-only probe
     // reported those accounts unreachable while they served traffic, and
     // its error named an `allow_internal` switch that does not exist.
-    if let Err(e) = validate_base_url(&base, SsrfPolicy::AllowInternal) {
+    if let Err(e) = validate_base_url_resolved(&base, conn.ssrf_policy()).await {
         return ConnectionTestVerdict::unreachable(0, format!("base URL rejected: {e}"));
     }
 
@@ -1691,6 +1877,7 @@ mod header_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ProviderConnectionStore::new(dir.path());
         store.upsert(ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "conn-1".into(),
@@ -1713,6 +1900,7 @@ mod header_guard_tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         }).unwrap();
         store.set_extras(
             "conn-1",
@@ -1981,6 +2169,18 @@ mod base_url_validation_tests {
             "http://2130706433/v1", // 127.0.0.1 as a bare integer
             "http://gw.internal/v1",
             "http://metadata.google.internal/",
+            "http://metadata.google/",
+            "http://ollama/v1",
+            "http://nas.lan/v1",
+            "http://box.home/v1",
+            "http://gw.corp/v1",
+            "http://host.localdomain/v1",
+            "http://[64:ff9b::7f00:1]/v1",
+            "http://[64:ff9b::a9fe:a9fe]/v1",
+            "http://[2002:7f00:1::]/v1",
+            "http://[2001:0:7f00:1::]/v1",
+            "http://[2001:db8::1]/v1",
+            "http://[fec0::1]/v1",
         ] {
             let r = validate_base_url(bad, SsrfPolicy::PublicOnly);
             assert!(
@@ -2085,6 +2285,7 @@ mod base_url_validation_tests {
         // A validated proxy lands on the connection and resolves to the matching
         // tunnel (one proxy per account), without leaking its password.
         let mut conn = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "p".into(),
@@ -2107,6 +2308,7 @@ mod base_url_validation_tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         assert!(egress_for(&conn).is_direct());
         conn.proxy_url = validate_proxy_url_of(Some("socks5h://user:pass@127.0.0.1:1080")).unwrap();
@@ -2130,6 +2332,7 @@ mod secret_file_permission_tests {
 
         let store = super::ProviderConnectionStore::new(&dir);
         store.upsert(super::ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "c".into(),
@@ -2152,6 +2355,7 @@ mod secret_file_permission_tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         })
         .unwrap();
 
@@ -2174,6 +2378,7 @@ mod connection_serialization_tests {
 
     fn sample(proxy_url: Option<String>) -> ProviderConnection {
         ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "conn-1".into(),
@@ -2196,6 +2401,7 @@ mod connection_serialization_tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         }
     }
 
@@ -2334,6 +2540,7 @@ mod batch_visibility_tests {
 
     fn conn(id: &str, provider: &str, hidden: &[&str]) -> ProviderConnection {
         ProviderConnection {
+            free_lane_account: false,
             id: id.to_string(),
             provider: provider.to_string(),
             hidden_models: hidden.iter().map(|m| m.to_string()).collect(),

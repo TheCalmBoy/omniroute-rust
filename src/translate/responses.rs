@@ -63,11 +63,22 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
             out["tools"] = Value::Array(flat);
         }
     }
-    // tool_choice carries the same nested shape for a forced function.
-    if let Some(choice) = chat.get("tool_choice").and_then(|c| c.get("function")) {
-        if let Some(name) = choice.get("name") {
+    // tool_choice: nested {function:{name}}, flat {name}, and
+    // allowed_tools all name the forced tool(s) in different places.
+    if let Some(tc) = chat.get("tool_choice") {
+        let name = tc
+            .pointer("/function/name")
+            .or_else(|| tc.get("name"))
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty());
+        if let Some(name) = name {
             out["tool_choice"] = json!({"type": "function", "name": name});
+        } else if tc.get("type").and_then(Value::as_str) == Some("allowed_tools") {
+            out["tool_choice"] = tc.clone();
         }
+    }
+    if let Some(v) = chat.get("top_logprobs") {
+        out["top_logprobs"] = v.clone();
     }
     if let Some(reasoning) = chat.get("reasoning") {
         out["reasoning"] = reasoning.clone();
@@ -142,10 +153,30 @@ pub fn chat_request_to_responses(chat: &Value) -> Value {
                                     let t = p.get("type").and_then(|x| x.as_str())?;
                                     match t {
                                         "text" => Some(json!({"type": "input_text", "text": p.get("text").cloned().unwrap_or(json!(""))})),
-                                        "image_url" => Some(json!({
-                                            "type": "input_image",
-                                            "image_url": p.pointer("/image_url/url").cloned().unwrap_or(json!("")),
-                                        })),
+                                        "image_url" | "input_image" => {
+                                            let mut part = json!({
+                                                "type": "input_image",
+                                                "image_url": p.pointer("/image_url/url").or_else(|| p.get("image_url")).cloned().unwrap_or(json!("")),
+                                            });
+                                            if let Some(detail) = p.pointer("/image_url/detail").or_else(|| p.get("detail")) {
+                                                part["detail"] = detail.clone();
+                                            }
+                                            if let Some(file_id) = p.get("file_id").or_else(|| p.pointer("/image_url/file_id")) {
+                                                part["file_id"] = file_id.clone();
+                                            }
+                                            Some(part)
+                                        }
+                                        "file" | "input_file" => {
+                                            let file = p.get("file").unwrap_or(p);
+                                            let mut part = json!({"type": "input_file"});
+                                            for key in ["filename", "file_data", "file_url", "file_id"] {
+                                                if let Some(v) = file.get(key).or_else(|| p.get(key)) {
+                                                    part[key] = v.clone();
+                                                }
+                                            }
+                                            Some(part)
+                                        }
+                                        "input_audio" | "audio" => Some(p.clone()),
                                         _ => None,
                                     }
                                 })
@@ -199,8 +230,8 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
         "stream",
         "tools",
         "metadata",
-        "tool_choice",
         "parallel_tool_calls",
+        "top_logprobs",
     ] {
         if let Some(v) = body.get(key) {
             if !v.is_null() {
@@ -215,6 +246,34 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
         .or_else(|| body.get("max_tokens"))
     {
         out["max_tokens"] = mot.clone();
+    }
+    // Responses tool_choice is flat {type:function,name}; Chat wants
+    // nested {type:function,function:{name}}. Forwarding flat verbatim
+    // was rejected / ignored by chat upstreams.
+    if let Some(tc) = body.get("tool_choice") {
+        out["tool_choice"] = match tc {
+            Value::String(_) => tc.clone(),
+            Value::Object(_) => {
+                let name = tc
+                    .get("name")
+                    .or_else(|| tc.pointer("/function/name"))
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty());
+                match (tc.get("type").and_then(Value::as_str), name) {
+                    (Some("allowed_tools"), _) => tc.clone(),
+                    (_, Some(name)) => {
+                        json!({"type": "function", "function": {"name": name}})
+                    }
+                    (Some("required"), _) => json!("required"),
+                    (Some("none"), _) => json!("none"),
+                    _ => json!("auto"),
+                }
+            }
+            _ => tc.clone(),
+        };
+    }
+    if body.get("top_logprobs").is_some() {
+        out["logprobs"] = json!(true);
     }
     if let Some(reasoning) = body.get("reasoning") {
         out["reasoning"] = reasoning.clone();
@@ -255,6 +314,9 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
                     if let Some(p) = t.get("parameters") {
                         f["parameters"] = p.clone();
                     }
+                    if let Some(strict) = t.get("strict") {
+                        f["strict"] = strict.clone();
+                    }
                     json!({"type": "function", "function": f})
                 } else {
                     t.clone()
@@ -294,18 +356,26 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
                                             "input_text" | "output_text" | "text" => Some(
                                                 json!({"type": "text", "text": p.get("text").cloned().unwrap_or(json!(""))}),
                                             ),
-                                            "input_image" => Some(json!({
-                                                "type": "image_url",
-                                                "image_url": {"url": p.pointer("/image_url").cloned().unwrap_or(json!(""))}
-                                            })),
+                                            "input_image" => {
+                                                let mut image_url = json!({"url": p.pointer("/image_url").cloned().unwrap_or(json!(""))});
+                                                if let Some(detail) = p.get("detail") {
+                                                    image_url["detail"] = detail.clone();
+                                                }
+                                                if let Some(file_id) = p.get("file_id") {
+                                                    image_url["file_id"] = file_id.clone();
+                                                }
+                                                Some(json!({"type": "image_url", "image_url": image_url}))
+                                            }
                                             "input_file" => Some(json!({
                                                 "type": "file",
                                                 "file": {
                                                     "filename": p.get("filename").cloned().unwrap_or(json!("document.pdf")),
                                                     "file_data": p.get("file_data").or_else(|| p.get("file_data_url")).cloned().unwrap_or(Value::Null),
                                                     "file_url": p.get("file_url").cloned().unwrap_or(Value::Null),
+                                                    "file_id": p.get("file_id").cloned().unwrap_or(Value::Null),
                                                 }
                                             })),
+                                            "input_audio" | "audio" => Some(p.clone()),
                                             _ => None,
                                         }
                                     })
@@ -362,6 +432,7 @@ pub fn responses_request_to_chat_for(body: &Value, plain_string_content: bool) -
 /// empty assistant message.
 pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
     let mut text = String::new();
+    let mut refusal = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<Value> = Vec::new();
     if let Some(output) = body.get("output").and_then(|v| v.as_array()) {
@@ -370,6 +441,11 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
                 "message" => {
                     if let Some(content) = item.get("content").and_then(|v| v.as_array()) {
                         for part in content {
+                            if part.get("type").and_then(|v| v.as_str()) == Some("refusal") {
+                                if let Some(value) = part.get("refusal").and_then(|v| v.as_str()) {
+                                    refusal.push_str(value);
+                                }
+                            }
                             if part.get("type").and_then(|v| v.as_str()) == Some("output_text") {
                                 if let Some(value) = part.get("text").and_then(|v| v.as_str()) {
                                     text.push_str(value);
@@ -410,6 +486,12 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
     if !text.is_empty() {
         message["content"] = json!(text);
     }
+    if !refusal.is_empty() {
+        message["refusal"] = json!(refusal);
+        if message.get("content").is_none() {
+            message["content"] = Value::Null;
+        }
+    }
     if !reasoning.is_empty() {
         message["reasoning_content"] = json!(reasoning);
     }
@@ -442,7 +524,7 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
     json!({
         "id": format!("chatcmpl-{}", id.trim_start_matches("resp_")),
         "object": "chat.completion",
-        "created": body.get("created_at").cloned().unwrap_or(json!(0)),
+        "created": body.get("created_at").cloned().unwrap_or_else(|| json!(now_unix())),
         "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         "usage": {
@@ -466,6 +548,30 @@ pub fn response_skeleton(response_id: &str, model: &str, created: i64) -> Value 
         "incomplete_details": Value::Null,
         "usage": Value::Null,
     })
+}
+
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// A Responses id must be unique per response and `resp_`-shaped; the
+/// model name (or a constant) made every response identical and broke
+/// client-side correlation / previous_response_id chaining.
+pub fn new_response_id() -> String {
+    format!("resp_{}", uuid::Uuid::new_v4().simple())
+}
+
+fn response_id_for(chat: &Value) -> String {
+    match chat.get("id").and_then(Value::as_str) {
+        Some(id) if id.starts_with("resp_") => id.to_string(),
+        Some(id) if !id.is_empty() => {
+            format!("resp_{}", id.trim_start_matches("chatcmpl-").trim_start_matches("msg_"))
+        }
+        _ => new_response_id(),
+    }
 }
 
 /// Convert a Chat Completions response into an OpenAI Responses object.
@@ -513,12 +619,25 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
             "content": [{"type": "output_text", "text": text, "annotations": []}]
         }));
     }
+    if let Some(refusal) = message
+        .get("refusal")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+    {
+        output.push(json!({
+            "type": "message",
+            "id": "msg_refusal",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "refusal", "refusal": refusal}]
+        }));
+    }
     if let Some(tcs) = message.get("tool_calls").and_then(|t| t.as_array()) {
-        for tc in tcs {
+        for (i, tc) in tcs.iter().enumerate() {
             let f = tc.get("function").cloned().unwrap_or(json!({}));
             output.push(json!({
                 "type": "function_call",
-                "id": "fc_0",
+                "id": format!("fc_{i}"),
                 "call_id": tc.get("id").cloned().unwrap_or(json!("call_0")),
                 "name": f.get("name").cloned().unwrap_or(json!("")),
                 "arguments": f.get("arguments").cloned().unwrap_or(json!("{}")),
@@ -527,9 +646,9 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
         }
     }
     json!({
-        "id": chat.get("id").and_then(|i| i.as_str()).unwrap_or("resp_omniroute"),
+        "id": response_id_for(chat),
         "object": "response",
-        "created_at": chat.get("created").cloned().unwrap_or(json!(0)),
+        "created_at": chat.get("created").and_then(Value::as_i64).filter(|c| *c > 0).unwrap_or_else(now_unix),
         "status": if incomplete_reason.is_some() { "incomplete" } else { "completed" },
         "model": model,
         "output": output,
@@ -738,6 +857,7 @@ pub struct ResponsesStreamState {
     pub started: bool,
     pub text: String,
     pub seq: i64,
+    created: i64,
     model: String,
     /// The thinking stream. Chat chunks carry it as `delta.reasoning_content`;
     /// the Responses dialect exposes it as a reasoning output item whose
@@ -775,9 +895,12 @@ impl ResponsesStreamState {
         response_id: &str,
     ) -> Vec<Value> {
         let mut out = Vec::new();
+        // sequence_number starts at 0 and increments per event; the
+        // response object itself carries no sequence_number field.
         let mut seq = || {
+            let current = self.seq;
             self.seq += 1;
-            self.seq
+            current
         };
         let model = chunk
             .get("model")
@@ -791,16 +914,22 @@ impl ResponsesStreamState {
             self.usage = Some(usage.clone());
         }
 
+        if self.created == 0 {
+            self.created = chunk
+                .get("created")
+                .and_then(|c| c.as_i64())
+                .filter(|c| *c > 0)
+                .unwrap_or_else(now_unix);
+        }
         if !self.started && !end_stream {
             self.started = true;
-            let mut resp = response_skeleton(
-                response_id,
-                &model,
-                chunk.get("created").and_then(|c| c.as_i64()).unwrap_or(0),
-            );
-            resp["sequence_number"] = json!(seq());
+            let resp = response_skeleton(response_id, &model, self.created);
             out.push(
                 json!({"type": "response.created", "sequence_number": seq(), "response": resp}),
+            );
+            let resp = response_skeleton(response_id, &model, self.created);
+            out.push(
+                json!({"type": "response.in_progress", "sequence_number": seq(), "response": resp}),
             );
         }
 
@@ -852,7 +981,12 @@ impl ResponsesStreamState {
                     "delta": reason
                 }));
             }
-            if let Some(text) = choice.pointer("/delta/content").and_then(|c| c.as_str()) {
+            if let Some(text) = choice
+                .pointer("/delta/content")
+                .and_then(|c| c.as_str())
+                .filter(|t| !t.is_empty())
+                .or_else(|| choice.pointer("/delta/refusal").and_then(|c| c.as_str()))
+            {
                 if !text.is_empty() {
                     let output_index = if let Some(index) = self.message_output_index {
                         index
@@ -1041,7 +1175,7 @@ impl ResponsesStreamState {
                 } else {
                     &self.model
                 },
-                0,
+                if self.created > 0 { self.created } else { now_unix() },
             );
             resp["status"] = json!(if incomplete_reason.is_some() {
                 "incomplete"
@@ -1324,10 +1458,11 @@ mod tests {
         });
         let evs = st.translate_chunk(&chunk1, false, "resp_1");
         assert_eq!(evs[0]["type"], "response.created");
-        assert_eq!(evs[1]["type"], "response.output_item.added");
-        assert_eq!(evs[2]["type"], "response.content_part.added");
-        assert_eq!(evs[3]["type"], "response.output_text.delta");
-        assert_eq!(evs[3]["delta"], "he");
+        assert_eq!(evs[1]["type"], "response.in_progress");
+        assert_eq!(evs[2]["type"], "response.output_item.added");
+        assert_eq!(evs[3]["type"], "response.content_part.added");
+        assert_eq!(evs[4]["type"], "response.output_text.delta");
+        assert_eq!(evs[4]["delta"], "he");
 
         let chunk2 = json!({
             "id": "c1", "created": 5, "model": "m",
@@ -1564,4 +1699,47 @@ mod api_compat_edge_tests {
         }));
         assert_eq!(chat["response_format"], json!({"type": "json_object"}));
     }
+
+    #[test]
+    fn roxy1_responses_identity_sequence_created() {
+        let chat = json!({"id": "chatcmpl-abc", "model": "m",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}});
+        let a = chat_response_to_responses(&chat, "m");
+        let b = chat_response_to_responses(&json!({"model": "m",
+            "choices": [{"message": {"content": "x"}}]}), "m");
+        assert!(a["id"].as_str().unwrap().starts_with("resp_"));
+        assert_ne!(a["id"], b["id"]);
+        assert!(a["created_at"].as_i64().unwrap() > 0);
+
+        let mut st = ResponsesStreamState::default();
+        let chunk = json!({"model": "m", "created": 1700000000,
+            "choices": [{"index": 0, "delta": {"content": "hi"}, "finish_reason": null}]});
+        let events = st.translate_chunk(&chunk, false, "resp_test");
+        assert_eq!(events[0]["type"], "response.created");
+        assert_eq!(events[0]["sequence_number"], 0);
+        assert_eq!(events[1]["sequence_number"], 1);
+        assert_eq!(events[0]["response"]["created_at"], 1700000000);
+        assert!(events[0]["response"].get("sequence_number").is_none());
+        let done = st.translate_chunk(
+            &json!({"model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+            true, "resp_test");
+        let last = done.last().unwrap();
+        assert_eq!(last["response"]["created_at"], 1700000000);
+    }
+
+    #[test]
+    fn roxy1_flat_tool_choice_both_ways() {
+        let chat = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "a", "parameters": {}}}],
+            "tool_choice": {"type": "function", "name": "a"}});
+        let resp = chat_request_to_responses(&chat);
+        assert_eq!(resp["tool_choice"]["name"], "a");
+        let back = responses_request_to_chat(&json!({"model": "m", "input": "hi",
+            "tools": [{"type": "function", "name": "a", "parameters": {}}],
+            "tool_choice": {"type": "function", "name": "a"}}));
+        assert_eq!(back["tool_choice"]["function"]["name"], "a");
+    }
+
 }

@@ -31,9 +31,12 @@ use std::sync::Arc;
 /// The whole editable settings document. Every field is `serde(default)` so a
 /// file written by an older build — or one missing a group entirely — loads
 /// cleanly and migrates in place on the next write.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Document schema stamp; written on every save.
+    #[serde(default = "default_settings_schema_version")]
+    pub schema_version: u32,
     pub compression_defaults: CompressionDefaults,
     pub prompt_cache: PromptCache,
     pub proxy_defaults: ProxyDefaults,
@@ -70,6 +73,29 @@ pub const LIVE_GROUPS: [&str; 6] = [
     "log_retention",
     "runtime_limits",
 ];
+
+fn default_settings_schema_version() -> u32 {
+    1
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema_version: default_settings_schema_version(),
+            compression_defaults: CompressionDefaults::default(),
+            prompt_cache: PromptCache::default(),
+            proxy_defaults: ProxyDefaults::default(),
+            provider_defaults: ProviderDefaults::default(),
+            ui: UiPreferences::default(),
+            log_retention: LogRetention::default(),
+            runtime_limits: RuntimeLimits::default(),
+            security: SecuritySettings::default(),
+            selection: crate::router::selection::SelectionConfig::default(),
+            updated_at_ms: 0,
+            live_groups: Vec::new(),
+        }
+    }
+}
 
 impl Settings {
     pub fn group_live(&self, group: &str) -> bool {
@@ -502,11 +528,10 @@ pub fn validate(settings: &Settings) -> Vec<String> {
         errors.push("proxy_defaults.sticky_session_window_seconds: must be at most 86400".into());
     }
     if let Some(url) = &p.egress_proxy_url {
-        let ok = ["http://", "https://", "socks5://", "socks5h://"]
-            .iter()
-            .any(|scheme| url.starts_with(scheme));
-        if !ok {
-            errors.push("proxy_defaults.egress_proxy_url: must start with http://, https://, socks5:// or socks5h://".into());
+        // Full proxy-URL validation, not prefix-only: "http://" alone
+        // or a hostless/masked value must not save.
+        if let Err(e) = crate::server::providers_admin::validate_proxy_url_of(Some(url)) {
+            errors.push(format!("proxy_defaults.egress_proxy_url: {e}"));
         }
     }
 
@@ -617,7 +642,7 @@ where
 /// `PATCH` body: every field optional; only the present ones are applied. A
 /// `null` clears an optional field (`default_combo`, `egress_proxy_url`).
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SettingsPatch {
     pub compression_defaults: Option<CompressionDefaultsPatch>,
     pub prompt_cache: Option<PromptCachePatch>,
@@ -631,17 +656,20 @@ pub struct SettingsPatch {
     /// Password re-confirmation for sensitive changes (currently: changing
     /// `security.cors_allowed_origins`). Never persisted.
     pub current_password: Option<String>,
+    /// Groups to un-freeze: remove from live_groups so env/toml/runtime
+    /// wins again for that group.
+    pub unfreeze_groups: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SecurityPatch {
     pub cors_allowed_origins: Option<Vec<String>>,
     pub show_full_api_keys: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RuntimeLimitsPatch {
     pub rate_rpm: Option<u64>,
     pub rate_min_interval_ms: Option<u64>,
@@ -656,17 +684,18 @@ pub struct RuntimeLimitsPatch {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SelectionPatch {
     pub mode: Option<String>,
     pub affinity_ttl_seconds: Option<u64>,
     pub break_headroom_threshold: Option<f64>,
     pub hysteresis: Option<f64>,
     pub cache_groups: Option<std::collections::HashMap<String, String>>,
+    pub provider_modes: Option<std::collections::HashMap<String, String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CompressionDefaultsPatch {
     pub enabled: Option<bool>,
     pub default_mode: Option<String>,
@@ -677,7 +706,7 @@ pub struct CompressionDefaultsPatch {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PromptCachePatch {
     pub strip_historical_reasoning: Option<bool>,
     pub preserve_system_prompt: Option<bool>,
@@ -686,7 +715,7 @@ pub struct PromptCachePatch {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProxyDefaultsPatch {
     pub default_strategy: Option<String>,
     pub sticky_session_window_seconds: Option<u64>,
@@ -695,7 +724,7 @@ pub struct ProxyDefaultsPatch {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ProviderDefaultsPatch {
     pub request_timeout_ms: Option<u64>,
     pub connect_timeout_ms: Option<u64>,
@@ -704,7 +733,7 @@ pub struct ProviderDefaultsPatch {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct UiPreferencesPatch {
     pub theme: Option<String>,
     pub locale: Option<String>,
@@ -718,7 +747,7 @@ pub struct UiPreferencesPatch {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LogRetentionPatch {
     pub max_age_days: Option<u32>,
     pub max_entries: Option<u32>,
@@ -859,6 +888,38 @@ pub async fn patch_settings(
             return bad_request(e);
         }
     }
+    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        const KNOWN_GROUPS: &[&str] = &[
+            "compression_defaults", "prompt_cache", "proxy_defaults",
+            "provider_defaults", "ui", "log_retention", "selection",
+            "runtime_limits", "security", "current_password", "unfreeze_groups",
+        ];
+        match raw.as_object() {
+            Some(object) if !object.is_empty() => {
+                for key in object.keys() {
+                    if !KNOWN_GROUPS.contains(&key.as_str()) {
+                        return bad_request(format!("unknown settings group '{key}'"));
+                    }
+                }
+            }
+            _ => return bad_request("settings patch must be a non-empty JSON object".into()),
+        }
+    }
+    // Empty group objects are a no-op, not an edit: they must not mark
+    // the group live (freezing env) or erase stored secrets.
+    let bytes = {
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        if let Some(object) = raw.as_object_mut() {
+            object.retain(|_, v| !v.as_object().is_some_and(|o| o.is_empty()));
+            if object.is_empty() {
+                let mut doc = store(&state).load();
+                seed_inert_groups(&state, &mut doc);
+                return (StatusCode::OK, axum::Json(view(&doc))).into_response();
+            }
+        }
+        serde_json::to_vec(&raw).unwrap_or_else(|_| bytes.to_vec())
+    };
     let patch: SettingsPatch = match serde_json::from_slice(&bytes) {
         Ok(p) => p,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
@@ -924,6 +985,15 @@ pub async fn patch_settings(
         state.audit("settings.show_full_api_keys", "enabled", true);
     }
     mark_patched_groups(&mut next, &patch);
+    if let Some(groups) = &patch.unfreeze_groups {
+        for group in groups {
+            if !LIVE_GROUPS.contains(&group.as_str()) {
+                return bad_request(format!("unknown settings group '{group}' to unfreeze"));
+            }
+            next.live_groups.retain(|g| g != group);
+        }
+    }
+    next.schema_version = 1;
     next.updated_at_ms = crate::server::security::now_ms();
 
     // Validate the seeded+patched document (what activation would put
@@ -975,6 +1045,27 @@ pub async fn replace_settings(
         .get("current_password")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    match body.as_object() {
+        Some(object) if !object.is_empty() => {
+            const KNOWN: &[&str] = &[
+                "schema_version", "compression_defaults", "prompt_cache",
+                "proxy_defaults", "provider_defaults", "ui", "log_retention",
+                "selection", "runtime_limits", "security", "updated_at_ms",
+                "live_groups", "current_password", "timeouts_ms",
+            ];
+            for key in object.keys() {
+                if !KNOWN.contains(&key.as_str()) {
+                    return bad_request(format!("unknown settings field '{key}'"));
+                }
+            }
+            if !object.keys().any(|k| KNOWN[1..10].contains(&k.as_str())) {
+                return bad_request(
+                    "settings replace must carry at least one settings group".into(),
+                );
+            }
+        }
+        _ => return bad_request("settings replace must be a non-empty JSON object".into()),
+    }
     let mut incoming: Settings = match serde_json::from_value(body) {
         Ok(s) => s,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
@@ -985,6 +1076,7 @@ pub async fn replace_settings(
     }
     // A full-document replace is an explicit statement of every group,
     // so all of them go live with the supplied values.
+    incoming.schema_version = 1;
     incoming.mark_all_groups_live();
 
     let _guard = super::settings_store::write_lock().await;
@@ -1158,6 +1250,22 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
         if let Some(v) = p.break_headroom_threshold { c.break_headroom_threshold = v; }
         if let Some(v) = p.hysteresis { c.hysteresis = v; }
         if let Some(ref v) = p.cache_groups { c.cache_groups = v.clone(); }
+        if let Some(ref v) = p.provider_modes {
+            let mut modes = std::collections::HashMap::new();
+            for (provider, mode) in v {
+                match crate::router::selection::SelectionMode::parse(mode) {
+                    Some(m) => {
+                        modes.insert(provider.clone(), m);
+                    }
+                    None => {
+                        return Err(format!(
+                            "selection.provider_modes[{provider}]: unknown mode \"{mode}\""
+                        ))
+                    }
+                }
+            }
+            c.provider_modes = modes;
+        }
     }
     Ok(())
 }

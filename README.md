@@ -8,8 +8,8 @@ dashboard. No Node.js runtime is needed to run it.
 
 It is **not** a port of the whole original product. The original is ~14,400
 files including hundreds of web-reverse executors, agent fleets, gamification
-and cost accounting; those are out of scope here, and the dashboard says so on
-the corresponding pages instead of faking data. See
+and cost accounting; those are out of scope here, and the dashboard
+simply has no pages for them instead of faking data. See
 [Parity, honestly](#parity-honestly) and [docs/PARITY.md](docs/PARITY.md) for
 the item-by-item comparison.
 
@@ -42,13 +42,20 @@ free lane described below.
 ### Build and run
 
 ```bash
-git clone https://github.com/TheCalmBoy/omniroute-rust.git
+git clone -b catchup/main https://github.com/TheCalmBoy/omniroute-rust.git
 cd omniroute-rust
 cargo build --release
 
 export OPENAI_API_KEY=sk-...        # or add keys later in the dashboard
 ./target/release/omniroute serve    # http://127.0.0.1:20129
 ```
+
+`serve` runs in the foreground and holds that terminal; run the `curl`
+examples below from a second terminal (or background it with `&` and stop
+it later with `./target/release/omniroute stop`). `<PROVIDER>_API_KEY`
+environment variables (above: `OPENAI_API_KEY`) are read at boot, so set a
+real key before starting — or add the connection in the dashboard instead.
+State lives in `~/.omniroute-rust` by default.
 
 Then open <http://127.0.0.1:20129/dashboard>. **The first-login dashboard
 password is `CHANGEME`** (inherited from the original); change it immediately,
@@ -142,7 +149,7 @@ Implemented (gateway core):
 - Read-only MCP server, token compression, free-provider catalog with
   one-click onboarding.
 
-Not implemented (deliberate gaps, stubbed honestly in the UI):
+Not implemented (deliberate gaps; the dashboard has no pages for these):
 
 - Web-reverse / cookie / IDE-keychain executors (chatgpt-web, grok-web,
   cursor, …) — the gateway executes API-key, compatible-endpoint, local and
@@ -222,16 +229,25 @@ See [docs/PARITY.md §6](docs/PARITY.md) and [docs/LRC.md](docs/LRC.md).
 ## Dashboard and desktop
 
 The dashboard is an embedded single-page app at `/dashboard` (Preact, no
-build step, installable as a PWA). Its sidebar mirrors the original's
-navigation (10 sections, 94 items) and registers **76 pages: 34 data-backed
-and 42 honest stubs** for upstream-only modules that state the gap instead
-of showing mock data. It ships **2 locale packs** (English and Simplified Chinese) with
-browser-language detection and English fallback.
+build step, installable as a PWA). Its sidebar is a reduced gateway-focused
+navigation — **24 entries (23 visible; Radar is registered but hidden as
+not-yet-implemented, and 3 entries are external links)** — over **38
+registered pages**, all of them data-backed or functional; there are no
+stub pages. Upstream modules that were not ported (agent fleets,
+gamification, webhooks, plugin runtime, …) simply have no page, and their
+routes answer not-found instead of showing mock data. See
+[docs/PAGES.md](docs/PAGES.md) for the page-by-page audit.
+
+Two locale packs are served: **English (`en`) and Simplified Chinese
+(`zh-CN`)**, with browser-language detection and English fallback. The
+other 64 packs inherited from the original were never served and were
+deleted in 2026-12; zh-CN still has 94 keys rendering in English (16
+missing + 78 marked untranslated). There is no RTL layout.
 
 The desktop shell is **Tauri** (`src-tauri/`, OS webview — WebKitGTK on
 Linux): window + tray + gateway supervisor + autostart; it reuses an
-already-running gateway instead of killing it. See
-[src-tauri/README.md](src-tauri/README.md).
+already-running gateway instead of killing it. The legacy Electron shell
+was deleted in 2026-12. See [src-tauri/README.md](src-tauri/README.md).
 
 ## MCP and CLI
 
@@ -257,8 +273,12 @@ omniroute reset-password [--password X | --password-stdin]
 ## Configuration
 
 Data dir defaults to `~/.omniroute-rust` (`OMNIROUTE_DATA_DIR`/`DATA_DIR`
-override). Layering is first-wins per key: `$DATA_DIR/.env` →
-`~/.omniroute-rust/.env` → `cwd/.env` → process environment.
+override). Environment layering is first-wins per key, in this order:
+**process environment → `$DATA_DIR/.env` → `~/.omniroute-rust/.env` →
+`cwd/.env`**. A variable exported in your shell (or set by systemd)
+therefore beats every `.env` file. Two variables are process-env only and
+are ignored in `.env` files: `OMNIROUTE_ADMIN_PASSWORD` and
+`OMNIROUTE_HISTORY_RETENTION_DAYS`.
 Provider credentials live in `$DATA_DIR/provider-credentials.json`
 (original-compatible schema) or `<PROVIDER>_API_KEY` environment variables;
 `$DATA_DIR/omniroute.toml` holds server settings, provider tuning and
@@ -309,15 +329,15 @@ under load, ~97 MB settled after load. The embedded Material Symbols icon
 font is subset to the 381 ligatures the dashboard uses (3.98 MB → 45.6 KB,
 binary ~3.97 MB smaller, RSS ~5–8 MB lower after dashboard use). The
 gateway's own idle budget is ≤150 MB; check your instance's actual RSS
-via `GET /v1/stats` rather than trusting the table. Reproduce with the
-bundled tooling:
+via `GET /v1/stats` rather than trusting the table.
 
-```bash
-cargo build --release --example mock_upstream --example loadgen
-./target/release/examples/mock_upstream 9900 &
-./target/release/examples/loadgen --url http://127.0.0.1:20129/v1/chat/completions \
-  --mode json --concurrency 64 --duration 6 --model "openai-compatible-bench/mock-model"
-```
+Reproducing the *shape* of the measurement (not the historical numbers)
+needs a bench-only gateway instance — never the live port or data dir —
+with a mock provider seeded, background auto-updaters off, and the load
+generator authenticated. The full recipe is in
+[docs/BENCHMARK.md §5](docs/BENCHMARK.md#5-how-to-reproduce); the load
+generator is closed-loop (fixed workers, bodies drained and validated,
+rps over actual elapsed time, warmup excluded).
 
 ## Environment variables
 
@@ -357,7 +377,8 @@ variables the code actually reads are listed.
 | `OMNIROUTE_STRIP_HISTORICAL_REASONING` | true | Drop historical `reasoning_content` before dispatch (signed thinking blocks are kept) |
 | `OMNIROUTE_THINKING_MODE` | passthrough | Reasoning policy: passthrough, auto, adaptive, custom |
 | `OMNIROUTE_THINKING_BUDGET` | unset | Fixed reasoning budget used by custom mode |
-| `OMNIROUTE_MODEL_CATALOG_AUTOUPDATE` | true | Background refresh of the model-capability catalog |
+| `OMNIROUTE_MODEL_CATALOG_AUTOUPDATE` | false | Background refresh of the model-capability catalog (opt-in: unsigned third-party metadata) |
+| `OMNIROUTE_EXTRA_CA_CERT` | unset | PEM bundle of extra root CA(s) for providers behind a private CA (added to the bundled roots on dispatch clients) |
 | `OMNIROUTE_MODEL_CATALOG_TTL_HOURS` | 24 | Refresh the catalog when older than this |
 | `OMNIROUTE_MODEL_CATALOG_URL` | https://models.dev/api.json | Upstream capability catalog |
 | `OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY` | unset | Opt-in Artificial Analysis quality term for the `decision` strategy (operator's own key; unset = off, see `docs/aa-quality.md`) |

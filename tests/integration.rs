@@ -620,6 +620,8 @@ async fn zen_accounts_chat(
 
 /// A gateway state whose `opencode-zen` pool holds `accounts`
 /// (`(connection id, api key)`) and whose mock base is the keyed free-lane route.
+/// The pool accounts are designated free-lane accounts: undesignated (possibly
+/// paid) keys are fenced out of the lane and would never be dispatched.
 fn free_lane_pool_state(
     dir: &std::path::Path,
     mock_base: &str,
@@ -649,6 +651,7 @@ fn free_lane_pool_state(
     let pool: Vec<omniroute_rust::state::AccountCredential> = accounts
         .iter()
         .map(|(id, key)| omniroute_rust::state::AccountCredential {
+            free_lane_account: true,
             connection_id: (*id).to_string(),
             name: format!("account {id}"),
             api_key: Some((*key).to_string()),
@@ -663,19 +666,30 @@ fn free_lane_pool_state(
     state
 }
 
+/// Cookie-only login: the session token rides the HttpOnly cookie,
+/// never the JSON body.
+fn session_token_from_cookie(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("login sets the session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("omniroute_session=")
+        .expect("session cookie carries the token")
+        .to_string()
+}
+
 async fn management_token(gateway: &str) -> String {
-    reqwest::Client::new()
+    let resp = reqwest::Client::new()
         .post(format!("{gateway}/v1/auth/login"))
         .json(&json!({"password": "CHANGEME"}))
         .send()
         .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string()
+        .unwrap();
+    session_token_from_cookie(&resp)
 }
 
 async fn free_lane_status(gateway: &str, token: &str) -> Value {
@@ -1035,6 +1049,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
         "opencode-go",
         vec![
             omniroute_rust::state::AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-spent".into(),
                 name: "go-spent".into(),
                 api_key: Some("sk-spent".into()),
@@ -1045,6 +1060,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
                 chat_path: None,
             },
             omniroute_rust::state::AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-live".into(),
                 name: "go-live".into(),
                 api_key: Some("sk-live".into()),
@@ -1120,6 +1136,7 @@ async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
         state
             .provider_connections
             .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
                 oauth: Default::default(),
                 id: id.into(),
                 provider: "opencode-go".into(),
@@ -1194,6 +1211,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
         "opencode-go",
         vec![
             omniroute_rust::state::AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-spent".into(),
                 name: "go-spent".into(),
                 api_key: Some("sk-spent".into()),
@@ -1204,6 +1222,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
                 chat_path: None,
             },
             omniroute_rust::state::AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-live".into(),
                 name: "go-live".into(),
                 api_key: Some("sk-live".into()),
@@ -1310,18 +1329,14 @@ async fn managed_combo_can_use_an_auto_virtual_combo_as_a_step() {
     ]);
     let gw = spawn_gateway(Arc::new(zen_state(&mock_base))).await;
     let client = reqwest::Client::new();
-    let token = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send()
+            .await
+            .unwrap(),
+    );
 
     // `coding-free → auto/free` as the only step.
     let created: Value = client
@@ -1445,6 +1460,9 @@ fn free_lane_candidates_fall_back_in_the_documented_order() {
     state.refresh_account_pool(
         "opencode-zen",
         vec![omniroute_rust::state::AccountCredential {
+            // Designated free account: an undesignated key is fenced out and
+            // only the anonymous candidates would remain.
+            free_lane_account: true,
             connection_id: "conn-acct".into(),
             name: "acct".into(),
             api_key: Some("sk-test-account".into()),
@@ -1596,13 +1614,30 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
         "a configured key must not be sent to the anonymous lane"
     );
 
-    // ...and the opt-in knob does switch to the key when an operator asks for it.
+    // ...and Key mode does switch to a key when the operator designated a
+    // free-lane account. The env/config key alone can never be designated
+    // (it may be a paid key), so it stays fenced out even in Key mode; only
+    // the designated account's key is sent.
     let mut opted_in = zen_state(&mock_base);
     opted_in.config.opencode_free_credential_mode =
         omniroute_rust::opencode_free_budget::CredentialMode::Key;
     if let Some(connection) = opted_in.config.credentials.get_mut("opencode-zen") {
-        connection.api_key = Some("sk-opted-in".into());
+        connection.api_key = Some("sk-config-undesignated".into());
     }
+    opted_in.refresh_account_pool(
+        "opencode-zen",
+        vec![omniroute_rust::state::AccountCredential {
+            free_lane_account: true,
+            connection_id: "conn-opted-in".into(),
+            name: "opted-in free account".into(),
+            api_key: Some("sk-opted-in".into()),
+            base_url: None,
+            api_type: None,
+            proxy_url: None,
+            force_responses_upstream: None,
+            chat_path: None,
+        }],
+    );
     let opted_gw = spawn_gateway(Arc::new(opted_in)).await;
     let opted = post_json(
         &format!("{opted_gw}/v1/chat/completions"),
@@ -1617,7 +1652,7 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
     assert_eq!(
         opted.status(),
         400,
-        "with the opt-in the key is used, and the mock (like the upstream) rejects it"
+        "with a designated free account its key is used, and the mock (like the upstream) rejects it"
     );
     let opted_seen = ZEN_HEADERS.lock().unwrap().clone().unwrap();
     assert_eq!(opted_seen["authorization"], "Bearer sk-opted-in");
@@ -1655,18 +1690,14 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
     assert_eq!(blocked.status(), 403);
 
     // Management session for the observability endpoint.
-    let token = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap()["token"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send()
+            .await
+            .unwrap(),
+    );
     let status_body: Value = client
         .get(format!("{gw}/v1/opencode-free"))
         .bearer_auth(&token)
@@ -1722,6 +1753,7 @@ async fn opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials()
             "name": "zen probe",
             "api_key": "sk-configured",
             "base_url": format!("{mock_base}/zen/v1"),
+            "allowInternal": true,
             "models": ["zen-test-free"],
             "enabled": true
         }))
@@ -1963,11 +1995,8 @@ async fn opencode_free_lane_learns_the_egress_scope_and_stops_probing() {
         "the same candidate is retried on the sibling account first"
     );
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("attempts: 2"),
-        "terminal count includes the sibling retry, not just the candidate: {body}"
+        !body["error"]["message"].as_str().unwrap_or("").contains("attempts:"),
+        "combo internals must not leak to clients: {body}"
     );
     assert_eq!(body["error"]["type"], "rate_limit_error", "{body}");
 
@@ -2311,6 +2340,7 @@ async fn opencode_free_probes_share_one_session_per_provider() {
             "name": "zen probe",
             "api_key": "sk-probe",
             "base_url": format!("{mock_base}/zen-accounts/v1"),
+            "allowInternal": true,
             "models": ["zen-test-free", "big-pickle"],
             "enabled": true
         }))
@@ -2379,6 +2409,7 @@ async fn opencode_free_probe_falls_back_to_a_warm_session() {
             "name": "zen probe",
             "api_key": "sk-probe",
             "base_url": format!("{mock_base}/zen-accounts/v1"),
+            "allowInternal": true,
             "models": ["zen-test-free"],
             "enabled": true
         }))
@@ -2493,6 +2524,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         history_retention_days: None,
         cors_allowed_origins: Vec::new(),
     allowed_hosts: Vec::new(),
+    trusted_proxies: Vec::new(),
     };
     cfg.credentials.insert(
         "openai-compatible-alpha".into(),
@@ -2624,18 +2656,37 @@ fn last_mock_path(seen: &Seen) -> String {
 /// Models.dev-shaped payload served by a local mock, so the catalog refresh
 /// path is exercised without network access.
 async fn spawn_catalog_upstream() -> String {
+    // The refresh sanity gate keeps the last good catalog when a feed
+    // collapses below half its rows (floor 50), so the mock feed must
+    // carry a plausible row count, priced like the real one.
+    let mut filler = serde_json::Map::new();
+    for i in 0..200 {
+        filler.insert(
+            format!("filler-model-{i}"),
+            json!({
+                "limit": {"context": 128000, "input": 128000, "output": 4096},
+                "modalities": {"input": ["text"]},
+                "reasoning": false,
+                "cost": {"input": 1.0, "output": 2.0}
+            }),
+        );
+    }
+    let payload = json!({
+        "openai-compatible-alpha": {"models": {
+            "catalog-model": {
+                "limit": {"context": 999000, "input": 999000, "output": 4096},
+                "modalities": {"input": ["text", "image"]},
+                "reasoning": true,
+                "cost": {"input": 1.0, "output": 2.0}
+            }
+        }},
+        "catalog-filler": {"models": filler}
+    });
     let app = axum::Router::new().route(
         "/api.json",
-        axum::routing::get(|| async {
-            axum::Json(json!({
-                "openai-compatible-alpha": {"models": {
-                    "catalog-model": {
-                        "limit": {"context": 999000, "input": 999000, "output": 4096},
-                        "modalities": {"input": ["text", "image"]},
-                        "reasoning": true
-                    }
-                }}
-            }))
+        axum::routing::get(move || {
+            let payload = payload.clone();
+            async move { axum::Json(payload) }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2660,16 +2711,14 @@ async fn model_catalog_refresh_endpoint_updates_model_capabilities() {
     let client = reqwest::Client::new();
 
     // management session (the endpoint is operator-only)
-    let v = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    let token = v["token"].as_str().unwrap().to_string();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send()
+            .await
+            .unwrap(),
+    );
 
     // before the refresh the model is unknown to the catalog (open access:
     // this state configures no gateway key)
@@ -3084,12 +3133,14 @@ async fn scoping_patch_is_atomic_and_cannot_escalate_the_role() {
     );
     let gw = spawn_gateway(state.clone()).await;
     let client = reqwest::Client::new();
-    let login = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send().await.unwrap()
-        .json::<Value>().await.unwrap();
-    let token = login["token"].as_str().unwrap().to_string();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send()
+            .await
+            .unwrap(),
+    );
     let patch = |body: Value| {
         let client = client.clone();
         let token = token.clone();
@@ -3175,12 +3226,14 @@ async fn expired_api_keys_are_refused_everywhere() {
     let state = Arc::new(AppState::build(test_config_for(dir.path(), &mock_base)));
     let gw = spawn_gateway(state.clone()).await;
     let client = reqwest::Client::new();
-    let login = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send().await.unwrap()
-        .json::<Value>().await.unwrap();
-    let token = login["token"].as_str().unwrap().to_string();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send()
+            .await
+            .unwrap(),
+    );
     let past_ms = 1_000u64; // 1970: expired under any clock
 
     // POST honours expiresAtMs, and the born-expired key cannot infer.
@@ -3293,12 +3346,14 @@ async fn api_key_reveal_returns_the_full_secret_to_management_only() {
     let client = reqwest::Client::new();
 
     // The list stays masked.
-    let login = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send().await.unwrap()
-        .json::<Value>().await.unwrap();
-    let token = login["token"].as_str().unwrap().to_string();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send()
+            .await
+            .unwrap(),
+    );
     let listed: Value = client
         .get(format!("{gw}/v1/api-keys"))
         .header("authorization", format!("Bearer {token}"))
@@ -3360,12 +3415,14 @@ async fn model_catalog_choices_lists_the_whole_catalogue_for_the_editor() {
     );
     let gw = spawn_gateway(state).await;
     let client = reqwest::Client::new();
-    let login = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send().await.unwrap()
-        .json::<Value>().await.unwrap();
-    let token = login["token"].as_str().unwrap().to_string();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send()
+            .await
+            .unwrap(),
+    );
 
     // Its own view is one model...
     let own: Value = client
@@ -3591,6 +3648,7 @@ async fn nonstandard_400_rate_limit_text_cools_only_managed_connection() {
     state.refresh_account_pool(
         provider,
         vec![omniroute_rust::state::AccountCredential {
+            free_lane_account: false,
             connection_id: "conn-rate-limit-400".into(),
             name: "rate limit test account".into(),
             api_key: Some("k-rate-limit-test".into()),
@@ -3656,7 +3714,7 @@ async fn cooled_provider_is_probed_instead_of_reporting_zero_attempts() {
     .await;
     assert!(first.status().is_server_error(), "expected upstream failure, got {}", first.status());
     let first_body = first.text().await.unwrap();
-    assert!(first_body.contains("attempts: 1"), "first failure body: {first_body}");
+    assert!(!first_body.contains("attempts:"), "first failure body: {first_body}");
 
     // Second request while the cooldown is still active: the provider must be
     // probed again (attempts: 1), never skipped wholesale (attempts: 0).
@@ -3668,10 +3726,9 @@ async fn cooled_provider_is_probed_instead_of_reporting_zero_attempts() {
     .await;
     let second_body = second.text().await.unwrap();
     assert!(
-        !second_body.contains("attempts: 0"),
-        "cooled provider was skipped without a probe: {second_body}"
+        !second_body.contains("attempts:"),
+        "combo internals leaked: {second_body}"
     );
-    assert!(second_body.contains("attempts: 1"), "second failure body: {second_body}");
     assert!(
         ALPHA_HITS.load(Ordering::SeqCst) > before + 1,
         "alpha was not re-probed while cooling down"
@@ -3808,7 +3865,7 @@ async fn unknown_model_404() {
     let r = post_json(
         &format!("{gw}/v1/chat/completions"),
         Some("test-key"),
-        json!({"model": "no-such-provider/xyz", "messages": []}),
+        json!({"model": "no-such-provider/xyz", "messages": [{"role": "user", "content": "hi"}]}),
     )
     .await;
     // unknown prefix → treated as bare model; nobody advertises → 404 model_not_found
@@ -3871,7 +3928,11 @@ async fn compression_via_request_header() {
             "model": "openai-compatible-beta/mock-model",
             "messages": [
                 {"role": "user", "content": "check the build output"},
-                {"role": "tool", "content": tool_output}
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call-build", "type": "function",
+                     "function": {"name": "build", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call-build", "content": tool_output}
             ]
         }))
         .send()
@@ -3885,7 +3946,7 @@ async fn compression_via_request_header() {
 
     // upstream saw the compressed tool result
     let last = seen.lock().unwrap().clone().unwrap();
-    let tool_content = last["messages"][1]["content"].as_str().unwrap();
+    let tool_content = last["messages"][2]["content"].as_str().unwrap();
     assert!(tool_content.contains("elided"), "tool result capped: {}", tool_content.len());
     assert!(!tool_content.contains("build output line 300"));
 }
@@ -3978,14 +4039,24 @@ async fn compression_modes_report_real_body_savings() {
         ),
         (
             "rtk",
-            json!({"messages": [{"role": "tool", "content": long_log}]}),
+            json!({"messages": [
+                {"role": "user", "content": "check the build output"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call-build", "type": "function",
+                     "function": {"name": "build", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call-build", "content": long_log}
+            ]}),
         ),
         (
             "lrc",
             json!({"messages": [
                 {"role": "user", "content": "inspect the tool output"},
-                {"role": "assistant", "content": "running it now"},
-                {"role": "tool", "content": long_log},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call-build", "type": "function",
+                     "function": {"name": "build", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call-build", "content": long_log},
                 {"role": "assistant", "content": "first pass done"},
                 {"role": "user", "content": "continue"},
                 {"role": "assistant", "content": "second pass"},
@@ -4354,9 +4425,11 @@ async fn multimodal_passthrough_endpoints() {
     let v = r.json::<Value>().await.unwrap();
     assert_eq!(v["text"], "MOCK-TRANSCRIBED");
 
-    // 2b) multipart provider extracted from the form field
+    // 2b) multipart provider extracted from the form field, and the
+    // routing id rewritten to the native model id (transcriptions
+    // previously forwarded the routing id verbatim).
     let last = seen.lock().unwrap().clone().unwrap();
-    assert_eq!(last["_multipart_model"], "openai-compatible-beta/whisper-1");
+    assert_eq!(last["_multipart_model"], "whisper-1");
     assert!(last["_content_type"].as_str().unwrap().starts_with("multipart/form-data"));
 
     // 3) batches: create + get (provider via header)
@@ -4425,7 +4498,13 @@ async fn multimodal_image_input_via_chat() {
 async fn dashboard_auth_and_api_keys_and_providers() {
     let (mock_base, seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
-    let state = AppState::build(test_config_for(dir.path(), &mock_base));
+    let mut config = test_config_for(dir.path(), &mock_base);
+    // The endpoints-overview check below reads the public base URL back
+    // under a public Host; the DNS-rebinding guard refuses non-allowlisted
+    // hostnames even with a Bearer token, so allowlist it like an operator
+    // serving the dashboard under that name would.
+    config.allowed_hosts = vec!["public.example".into()];
+    let state = AppState::build(config);
     let gw = spawn_gateway(Arc::new(state)).await;
     let client = reqwest::Client::new();
 
@@ -4440,8 +4519,16 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         .json(&json!({"password": password}))
         .send().await.unwrap();
     assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store"),
+        "login response must not be cached"
+    );
+    let token = session_token_from_cookie(&r);
     let v = r.json::<Value>().await.unwrap();
-    let token = v["token"].as_str().unwrap().to_string();
+    assert!(v.get("token").is_none(), "login body must not carry the token: {v}");
     assert!(token.starts_with("sess_"));
 
     // management without session → 401 (OMNIROUTE_API_KEY unset in this state,
@@ -4474,8 +4561,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         .json(&json!({"password": "new-super-secret"}))
         .send().await.unwrap();
     assert_eq!(r.status(), 200);
-    let v = r.json::<Value>().await.unwrap();
-    let _token = v["token"].as_str().unwrap().to_string();
+    let _token = session_token_from_cookie(&r);
 
     // reset via the offline helper (parity: bin/reset-password.mjs)
     omniroute_rust::server::security::reset_password(dir.path(), "reset-by-cli-123").unwrap();
@@ -4489,7 +4575,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         .json(&json!({"password": "reset-by-cli-123"}))
         .send().await.unwrap();
     assert_eq!(r.status(), 200, "reset password accepted");
-    let token = r.json::<Value>().await.unwrap()["token"].as_str().unwrap().to_string();
+    let token = session_token_from_cookie(&r);
 
     // change-password must prove the current password once it is no longer the default
     let r = client
@@ -4637,8 +4723,10 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert!(model_ids.contains(&"my-chain") && model_ids.contains(&"coding-free"));
     assert!(model_ids.contains(&"auto/best-coding"));
     let my_chain = models["data"].as_array().unwrap().iter().find(|m| m["id"] == "my-chain").unwrap();
-    assert_eq!(my_chain["supportsVision"], true, "compatible combo advertises image input");
-    assert!(my_chain["modalities"].as_array().unwrap().iter().any(|m| m == "image"));
+    // mock-model has no catalog/discovery/override source, so vision is
+    // honestly unknown (null), never guessed from the provider family.
+    assert_eq!(my_chain["supportsVision"], Value::Null, "unknown vision renders null");
+    assert_eq!(my_chain["modalities"], json!(["text"]));
     let _ = client
         .delete(format!("{gw}/v1/api-keys/{probe_key_id}"))
         .header("authorization", format!("Bearer {token}"))
@@ -5088,6 +5176,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "primary",
             "api_key": "k-first",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "models": ["m-one", "m-two"],
             "hidden_models": ["m-two"],
             "enabled": true
@@ -5104,6 +5193,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "backup",
             "api_key": "k-second",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "models": ["m-one", "m-two"],
             "enabled": true
         }))
@@ -5127,6 +5217,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "third",
             "api_key": "k-third",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "models": ["m-one", "m-two"],
             "hidden_models": [],
             "enabled": true
@@ -5156,6 +5247,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "live relay",
             "api_key": "k-live",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "enabled": true
         }))
         .send().await.unwrap();
@@ -5218,6 +5310,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
                 "name": "authcheck",
                 "api_key": key,
                 "base_url": format!("{mock_base}/authcheck/v1"),
+                "allowInternal": true,
                 "enabled": true
             }))
             .send().await.unwrap();
@@ -5247,6 +5340,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "sync",
             "api_key": "k",
             "base_url": format!("{mock_base}/sync/v1"),
+            "allowInternal": true,
             "enabled": true
         }))
         .send().await.unwrap();
@@ -5278,6 +5372,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "empty sync",
             "api_key": "k",
             "base_url": format!("{mock_base}/emptysync/v1"),
+            "allowInternal": true,
             "enabled": true
         }))
         .send().await.unwrap();
@@ -5303,6 +5398,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "manual",
             "api_key": "k",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "models": ["manual-delete-me", "manual/delete-me", "manual-keep-me"],
             "enabled": true
         }))
@@ -5396,6 +5492,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
     let state = Arc::new(AppState::build(cfg));
 
     let mut conn = omniroute_rust::server::providers_admin::ProviderConnection {
+        free_lane_account: false,
         oauth: Default::default(),
         id: "bg-sync".into(),
         provider: "openai-compatible-bgsync".into(),
@@ -5418,6 +5515,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
         priority: None,
         created_at_ms: 0,
         requires_plain_string_content: false,
+        allow_internal: Some(true),
     };
     omniroute_rust::server::admin::apply_connection(&state, &mut conn)
         .expect("a mock local base is a usable baseUrl");
@@ -5465,16 +5563,14 @@ async fn creating_a_connection_syncs_models_without_waiting_for_the_ttl() {
     let gw = format!("http://127.0.0.1:{port}");
     let client = reqwest::Client::new();
 
-    let v = client
-        .post(format!("{gw}/v1/auth/login"))
-        .json(&json!({"password": "CHANGEME"}))
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap();
-    let token = v["token"].as_str().unwrap().to_string();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send()
+            .await
+            .unwrap(),
+    );
 
     let created = client
         .post(format!("{gw}/v1/provider-connections"))
@@ -5485,6 +5581,7 @@ async fn creating_a_connection_syncs_models_without_waiting_for_the_ttl() {
             "name": "immediate sync",
             "api_key": "k-immediate",
             "base_url": format!("{mock_base}/sync/v1"),
+            "allowInternal": true,
             "enabled": true
         }))
         .send()
@@ -6156,6 +6253,7 @@ async fn compatible_custom_chat_path_override() {
             "name": "custom path",
             "api_key": "k",
             "base_url": format!("{mock_base}/custom-chat-path/v1"),
+            "allowInternal": true,
             "chat_path": "/endpoint",
             "models": ["m"],
             "enabled": true
@@ -6191,6 +6289,7 @@ async fn compatible_custom_chat_path_override() {
             "name": "bad path",
             "api_key": "k",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "chat_path": "endpoint",
             "models": ["m"],
             "enabled": true

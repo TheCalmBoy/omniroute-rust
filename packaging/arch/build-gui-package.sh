@@ -7,13 +7,27 @@
 set -euo pipefail
 
 workspace="$(pwd)"
+
+# Host-danger guard: these scripts run pacman -Syu, useradd and
+# pacman -U. They are written for a disposable archlinux container;
+# refuse to run them on a real host unless explicitly overridden.
+if [[ ! -e /.dockerenv && ! -e /run/.containerenv && "${OMNIROUTE_ALLOW_HOST_PACKAGE_BUILD:-}" != "1" ]]; then
+  echo "refusing to run package build outside a container (set OMNIROUTE_ALLOW_HOST_PACKAGE_BUILD=1 to override)" >&2
+  exit 1
+fi
+pkgrel="${OMNIROUTE_PKGREL:-1}"
+[[ "$pkgrel" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "invalid OMNIROUTE_PKGREL: $pkgrel" >&2; exit 1; }
 pkgver="${OMNIROUTE_PKGVER:?OMNIROUTE_PKGVER is required}"
 gui_dir="$workspace/dist/arch-gui"
 
 pacman -Syu --noconfirm --needed \
   namcap rust cargo webkit2gtk-4.1 gtk3 libayatana-appindicator
 mkdir -p "$gui_dir"
+# Fresh artifacts only: a stale package from a previous run must
+# never be collected as this run's output.
+rm -f "$gui_dir"/*.pkg.tar.zst
 sed -e "s/^pkgver=.*/pkgver=$pkgver/" \
+    -e "s/^pkgrel=.*/pkgrel=$pkgrel/" \
     "$workspace/packaging/arch/gui/PKGBUILD" > "$gui_dir/PKGBUILD"
 
 if ! id builder >/dev/null 2>&1; then
@@ -28,7 +42,13 @@ runuser -u builder -- bash -c \
 
 pkgfile="$(find "$gui_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
-namcap "$gui_dir/PKGBUILD" "$pkgfile"
+# namcap exits 0 even when it reports errors; gate on its output.
+namcap_out="$(namcap "$gui_dir/PKGBUILD" "$pkgfile" || true)"
+printf '%s\n' "$namcap_out"
+if grep -q ' E: ' <<<"$namcap_out"; then
+  echo "namcap reported errors" >&2
+  exit 1
+fi
 runuser -u builder -- bash -c 'cd "$1" && makepkg --printsrcinfo > .SRCINFO' _ "$gui_dir"
 # Install smoke test: -dd because omniroute-rust-bin is not in the
 # official repos; the release attaches both packages together.

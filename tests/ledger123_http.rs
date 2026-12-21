@@ -63,16 +63,24 @@ impl Gateway {
     }
 
     async fn login(&self) -> String {
-        let (status, body) = self
-            .call(
-                reqwest::Method::POST,
-                "/v1/auth/login",
-                None,
-                Some(json!({ "password": "CHANGEME" })),
-            )
-            .await;
-        assert_eq!(status, 200, "{body}");
-        body["token"].as_str().unwrap().to_string()
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/auth/login", self.base))
+            .json(&json!({ "password": "CHANGEME" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.headers()
+            .get(reqwest::header::SET_COOKIE)
+            .expect("login sets the session cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("omniroute_session=")
+            .expect("session cookie carries the token")
+            .to_string()
     }
 
     async fn make_proxy(&self, token: &str, id: &str, url: &str) {
@@ -100,6 +108,7 @@ impl Gateway {
                     "name": id,
                     "api_key": "sk-test",
                     "baseUrl": "http://127.0.0.1:9/v1",
+                    "allowInternal": true,
                     "enabled": enabled,
                 })),
             )
@@ -300,7 +309,7 @@ async fn backup_filter_is_server_side_and_typo_fails_closed() {
     let (status, body) = gw
         .call(
             reqwest::Method::GET,
-            &format!("/v1/backup/{id}?documents=settings.json"),
+            &format!("/v1/backup/{id}?full=1&documents=settings.json"),
             Some(&token),
             None,
         )

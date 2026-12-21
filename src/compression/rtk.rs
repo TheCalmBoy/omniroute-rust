@@ -39,19 +39,44 @@ fn is_document_like_read(text: &str) -> bool {
 
 
 fn has_generic_error_markers(text: &str) -> bool {
-    text.contains("Error:") || text.contains("Exception:") || text.contains("Traceback (most recent call last):")
+    // Line-anchored: a document merely mentioning "Error:" mid-sentence
+    // is still a document read, not command output.
+    text.lines().any(|l| {
+        let t = l.trim_start();
+        t.starts_with("Error:")
+            || t.starts_with("error:")
+            || t.starts_with("Exception:")
+            || t.starts_with("Traceback (most recent call last):")
+    })
 }
 
 
 
 fn has_command_signature(text: &str) -> bool {
-    ["npm ", "cargo ", "make ", "docker ", "go build", "pnpm "]
-        .iter()
-        .any(|c| text.contains(c))
+    text.lines().take(5).any(|l| {
+        let t = l.trim_start().trim_start_matches("$ ").trim_start_matches("> ");
+        ["npm ", "cargo ", "make ", "docker ", "go build", "pnpm "]
+            .iter()
+            .any(|c| t.starts_with(c))
+    })
 }
 
 fn has_command_marker(text: &str) -> bool {
-    text.contains("$ ") || text.contains("> ")
+    text.lines().take(5).any(|l| {
+        let t = l.trim_start();
+        t.starts_with("$ ") || t.starts_with("> ")
+    })
+}
+
+fn is_protected_log_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("fatal")
+        || lower.contains("panic")
+        || lower.contains("exception")
+        || lower.contains("failed")
+        || lower.contains("warning")
+        || line.contains("error[")
 }
 
 /// Head+tail cap with an elided marker (parity: smartTruncate/maxLines).
@@ -70,32 +95,76 @@ fn cap_lines(text: &str, max_lines: usize) -> (String, bool) {
         // re-application would rewrite the elided count.
         return (format!("... [{} lines elided] ...", lines.len()), true);
     }
-    let kept = max_lines - 1;
+    // Protected (error/fatal/warning) lines from the elided middle are
+    // kept, budgeted against head/tail: the middle error is usually
+    // the one line the reader needs.
+    let middle = &lines[..];
+    let protected: Vec<&str> = middle
+        .iter()
+        .copied()
+        .filter(|l| is_protected_log_line(l))
+        .collect();
+    let budget = max_lines - 1;
+    let protected_kept = protected.len().min(budget / 3);
+    let kept = budget - protected_kept;
     let head = kept * 2 / 3;
     let tail = kept - head;
-    let elided = lines.len() - head - tail;
-    let out = format!(
-        "{}\n... [{} lines elided] ...\n{}",
-        lines[..head].join("\n"),
-        elided,
-        lines[lines.len() - tail..].join("\n")
-    );
+    let head_lines = &lines[..head];
+    let tail_lines = &lines[lines.len() - tail..];
+    let mut extra: Vec<&str> = Vec::new();
+    for line in protected {
+        if extra.len() >= protected_kept {
+            break;
+        }
+        if head_lines.contains(&line) || tail_lines.contains(&line) || extra.contains(&line) {
+            continue;
+        }
+        extra.push(line);
+    }
+    let shown = head + tail + extra.len();
+    let elided = lines.len().saturating_sub(shown);
+    let mut out = head_lines.join("\n");
+    if !extra.is_empty() {
+        out.push('\n');
+        out.push_str(&extra.join("\n"));
+    }
+    out.push_str(&format!("\n... [{elided} lines elided] ...\n"));
+    out.push_str(&tail_lines.join("\n"));
     (out, true)
 }
 
 fn dedupe_consecutive_lines(text: &str) -> (String, bool) {
-    let mut out: Vec<&str> = Vec::new();
+    // Collapse runs but keep the count: repetition itself is signal.
+    let mut out: Vec<String> = Vec::new();
+    let mut run: Option<(&str, usize)> = None;
     let mut changed = false;
     for line in text.split('\n') {
         let structural = {
             let t = line.trim();
             t.is_empty() || t.chars().all(|c| !c.is_alphanumeric())
         };
-        if !structural && out.last() == Some(&line) {
-            changed = true;
-            continue;
+        match run {
+            Some((prev, n)) if prev == line && !structural => {
+                run = Some((prev, n + 1));
+                changed = true;
+            }
+            Some((prev, n)) => {
+                out.push(if n > 1 {
+                    format!("{prev} [x{n}]")
+                } else {
+                    prev.to_string()
+                });
+                run = Some((line, 1));
+            }
+            None => run = Some((line, 1)),
         }
-        out.push(line);
+    }
+    if let Some((prev, n)) = run {
+        out.push(if n > 1 {
+            format!("{prev} [x{n}]")
+        } else {
+            prev.to_string()
+        });
     }
     (out.join("\n"), changed)
 }
@@ -269,4 +338,14 @@ mod tests {
         assert!(!out.contains('\x1b'));
         assert!(techniques.iter().any(|t| t == "rtk-ansi-strip"));
     }
+
+    #[test]
+    fn roxy1_rtk_keeps_middle_error_line() {
+        let mut lines: Vec<String> = (0..200).map(|i| format!("building module {i} ok")).collect();
+        lines[100] = "ERROR: linker failed with code 1".into();
+        let text = lines.join("\n");
+        let (out, _) = rtk_compress_tool_text(&text, &RtkConfig::default());
+        assert!(out.contains("ERROR: linker failed"), "{out}");
+    }
+
 }

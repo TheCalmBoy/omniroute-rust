@@ -1,7 +1,14 @@
 # 内存与并发性能对比评估：omniroute-rust vs 原版（TypeScript）
 
 > 评估对象：原版 [diegosouzapw/OmniRoute](https://github.com/diegosouzapw/OmniRoute) v3.8.50（npm 发布包，Next.js standalone 生产构建）与本仓库 Rust 重写版 **v1.1.7**（release 构建）。
-> 详细原始数据见本文末尾"原始数据"。英文版：[docs/BENCHMARK.md](../BENCHMARK.md)；结论摘要见 [README_zh.md](../../README_zh.md#性能摘要vs-原版生产栈同机同-mock-upstream)。
+> 英文版：[docs/BENCHMARK.md](../BENCHMARK.md)。
+>
+> **历史数据，非当前结论。** 下表为 2026-10-29 对 v1.1.7 的测量，未对
+> 当前版本重跑。聊天吞吐行是与原版 64 rps 内存限流上限对比，不是其
+> 引擎吞吐；当时使用的 loadgen 是波次屏障、只测响应头，现已重写为
+> 闭环（固定 worker、响应体完整读取校验、预热不计入、rps 按实际
+> 耗时），新跑结果与下表不可直接比较。真实部署的常驻内存远高于
+> 全新启动的 14 MB。
 
 ## 1. 测试方法
 
@@ -10,7 +17,7 @@
 | 机器 | 同一台机器（22 逻辑核 / 16 GB，WSL2，Linux 6.18.54，Ubuntu 20.04 glibc 2.31），两网关串行运行、互不干扰 |
 | 上游 | 两者共同指向**同一个**高性能 mock upstream（本仓库 `examples/mock_upstream.rs`，axum，瞬时返回 / SSE 6 chunk），排除上游差异 |
 | 被测端点 | ① `GET /healthz`（纯网关开销，无上游）② `POST /v1/chat/completions` JSON 非流式 ③ 同端点 SSE 流式 |
-| 压力工具 | 本仓库 `examples/loadgen.rs`（tokio+reqwest），并发 16 / 64，每场景 5–6 秒 |
+| 压力工具 | 本仓库 `examples/loadgen.rs`（tokio+reqwest），并发 16 / 64，每场景 5–6 秒。当时版本为波次屏障、只测响应头、按名义时长算 rps；现版本为闭环 + 预热 + 响应体校验 + 按实际耗时算 rps |
 | 内存口径 | 进程树 RSS 之和（CLI launcher + 子进程），每场景压测中途采样 + 空闲 3 次取均值 |
 | 限流 | 两侧速率限制**同步调高**（原版经 `/api/resilience` 设 100000 RPM/0ms/128 并发；Rust 版同值经环境变量），避免测的是限流队列而非引擎 |
 | 公平性 | 双方使用同一 mock upstream、同一逻辑模型（`mock-model`，provider 前缀按实现不同）、同一压测客户端 |
@@ -78,7 +85,7 @@
 在**同一上游、同一压测工具、同机串行**条件下，Rust 重写版相对原版生产栈：
 
 - 内存：空闲 **约低 57×**（14 MB vs 794 MB），满负载 **约低 37–71×**（14–33 MB vs 987 MB–1.22 GB）
-- 吞吐：JSON 代理 **约 155–223×**，纯网关路径 **约 23–36×**，SSE 流式 **约 6.0–20×**
+- 吞吐：JSON 代理 **约 155–223×**、SSE 流式 **约 6.0–20×**（均相对原版 64 rps 限流上限），纯网关路径（`/healthz`）**约 23–36×**
 - 延迟：JSON 代理 p50 为 1–3ms（原版为 231–835ms）；64 并发下 p99 为 4ms（原版 1,070ms），SSE 为 51ms（原版 1,176ms）
 
 ## 5. 复现方式
@@ -93,52 +100,61 @@ cargo build --release
 
 # 3) Rust 网关使用「仅基准」端口（切勿占用线上 20129），把基准 provider 指向 mock，
 #    并与原版使用同一个 API key 与同一组限流参数
-mkdir -p /tmp/omni-bench-rs6 && cat > /tmp/omni-bench-rs6/provider-credentials.json <<'JSON'
+mkdir -p /tmp/omni-bench-rs && cat > /tmp/omni-bench-rs/provider-credentials.json <<'JSON'
 {"providers":{"openai-compatible-bench":{"apiKey":"bench-upstream",
   "baseUrl":"http://127.0.0.1:9900/v1","models":["mock-model"]}}}
 JSON
-OMNIROUTE_DATA_DIR=/tmp/omni-bench-rs6 \
+OMNIROUTE_DATA_DIR=/tmp/omni-bench-rs \
 OMNIROUTE_API_KEY=bench-master \
 OMNIROUTE_REQUESTS_PER_MINUTE=100000 OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS=0 \
 OMNIROUTE_CONCURRENT_REQUESTS=128 OMNIROUTE_MODEL_CATALOG_AUTOUPDATE=false \
-./target/release/omniroute serve --port 20129 &
+OMNIROUTE_OPENCODE_FREE_AUTOUPDATE=false \
+OMNIROUTE_OPENCODE_QUOTA_AUTOUPDATE=false \
+OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE=false \
+OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE=false \
+./target/release/omniroute serve --port 20139 &
+RS_PID=$!
 
-# 4) 原版（npm 3.8.50）用独立 DATA_DIR 起在 :20130（默认 ~/.omniroute），
+# 4) 原版（npm 3.8.50）用独立 DATA_DIR 起在 :20140（默认 ~/.omniroute），
 #    必须先提高限流，否则请求队列会主导结果；再把 mock 注册为 provider node +
 #    connection 并签发 API key。首个仪表盘密码为 CHANGEME。
-DATA_DIR=/tmp/omni-bench-ts2/data omniroute serve --port 20130 --no-open --no-tray &
-curl -s -c /tmp/cj.txt -X POST http://127.0.0.1:20130/api/auth/login \
+DATA_DIR=/tmp/omni-bench-ts/data omniroute serve --port 20140 --no-open --no-tray &
+curl -s -c /tmp/cj.txt -X POST http://127.0.0.1:20140/api/auth/login \
   -H 'content-type: application/json' -d '{"password":"CHANGEME"}'
-curl -X PATCH http://127.0.0.1:20130/api/resilience -b /tmp/cj.txt \
+curl -X PATCH http://127.0.0.1:20140/api/resilience -b /tmp/cj.txt \
   -H 'content-type: application/json' \
   -d '{"requestQueue":{"requestsPerMinute":100000,"minTimeBetweenRequestsMs":0,"concurrentRequests":128}}'
 #    -> {"node":{"id":"openai-compatible-chat-<uuid>",...}}
-curl -X POST http://127.0.0.1:20130/api/provider-nodes -b /tmp/cj.txt \
+curl -X POST http://127.0.0.1:20140/api/provider-nodes -b /tmp/cj.txt \
   -H 'content-type: application/json' \
   -d '{"name":"Mock Bench","prefix":"openai-compatible-bench",
        "baseUrl":"http://127.0.0.1:9900/v1","apiType":"chat"}'
-curl -X POST http://127.0.0.1:20130/api/providers -b /tmp/cj.txt \
+curl -X POST http://127.0.0.1:20140/api/providers -b /tmp/cj.txt \
   -H 'content-type: application/json' \
   -d '{"provider":"openai-compatible-chat-<uuid>","name":"Mock Bench","apiKey":"bench-upstream"}'
-curl -X POST http://127.0.0.1:20130/api/keys -b /tmp/cj.txt \
+curl -X POST http://127.0.0.1:20140/api/keys -b /tmp/cj.txt \
   -H 'content-type: application/json' -d '{"name":"bench-master"}'   # -> sk-...
 
-# 5) 压测
-./target/release/examples/loadgen --url http://127.0.0.1:20129/v1/chat/completions \
-  --mode json --concurrency 64 --duration 6 \
+# 5) 压测（闭环；2 秒预热不计入，响应体完整读取校验）
+./target/release/examples/loadgen --url http://127.0.0.1:20139/v1/chat/completions \
+  --mode json --concurrency 64 --duration 6 --warmup 2 \
   --model "openai-compatible-bench/mock-model" --api-key bench-master
 
-# 6) 内存：压测中合计进程树 RSS（原版是 supervisor + Next server + 子进程）
-ps -eo pid,ppid,rss --no-headers | awk '{s+=$3} END {print s" KB"}'
+# 6) 内存：Rust 网关是单进程；原版是 supervisor + Next server + 子进程，
+#    需合计其整棵进程树（不要把全机进程都算进去）
+ps -o rss= -p "$RS_PID"                 # Rust 网关 RSS（KB）
+pstree -p <原版-supervisor-pid>          # 再对这些 pid 合计 rss=
 ```
 
-上述数字使用同一套 `examples/loadgen.rs`：先校验基准端口空闲，在 20129 压 Rust、
-在 20130 用同一 key/同一限流压原版，并在压测中采样进程树 RSS（每次 6 秒运行内
-自 1.5–5.5 秒取 4 个样本；空闲取全新启动实例的 3 次均值）。所有结果为单次运行；
-Rust 侧多次运行间波动约 2% 以内，原版 56–64 rps 的恒定天花板每轮均复现。
+历史数字使用旧版波次屏障 loadgen 采集：Rust 在 20129、原版在 20130，
+压测中采样进程树 RSS（每次 6 秒运行内自 1.5–5.5 秒取 4 个样本；空闲取
+全新启动实例的 3 次均值）。所有结果为单次运行；Rust 侧多次运行间波动
+约 2% 以内，原版 56–64 rps 的恒定天花板每轮均复现。用当前闭环 loadgen
+对当前版本重跑后应取代上表；在此之前上表只是历史记录，不是当前结论。
 
 ## 6. 局限性说明
 
 - 原版是完整生产栈（含仪表盘、DB、遥测），对比为**端到端网关行为**对比，而非剥离框架后的翻译引擎单测。
-- 压测模型为极短请求（mock 即时返回），放大了框架开销差异；真实长生成流（分钟级）下两端差异主要体现在**并发连接数的内存成本**（Rust 每连接 ~KB 级 vs 原版每请求历史行写入）。
+- 压测模型为极短请求（mock 即时返回），放大了框架开销差异；真实长生成流（分钟级）下两端差异主要体现在**并发连接数的内存成本**。当前版本同样把请求历史/审计写入 SQLite，旧版"零磁盘写入"说法已不成立。
+- 单机 WSL2 单次运行，无重复统计；倍数只作数量级参考。
 - WSL2 环境、单机回环测试；网络 RTT 为零，结果不反映跨机房延迟。

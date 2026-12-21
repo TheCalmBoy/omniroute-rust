@@ -1016,10 +1016,8 @@ impl Candidate {
 pub fn persist(data_dir: &std::path::Path, candidates: &[Candidate]) -> std::io::Result<()> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(DISCOVERED_FILE);
-    let tmp = path.with_extension("tmp");
     let body = serde_json::to_string_pretty(candidates).unwrap_or_else(|_| "[]".to_string());
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &path)
+    crate::write_secret_file(&path, &body)
 }
 
 /// Load previously persisted candidates, if any.
@@ -1037,6 +1035,7 @@ pub fn load(data_dir: &std::path::Path) -> Vec<Candidate> {
 /// whether a stale candidate file is acceptable (it usually is).
 pub async fn refresh(data_dir: &std::path::Path) -> Result<Vec<Candidate>, String> {
     let client = reqwest::Client::builder()
+            .no_proxy()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(crate::server::providers_admin::public_redirect_policy())
         .build()

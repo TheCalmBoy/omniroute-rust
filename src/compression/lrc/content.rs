@@ -413,11 +413,24 @@ pub fn diff_collapse_context(text: &str, keep_context: usize) -> Option<String> 
 /// for the common five are decoded; whitespace is collapsed.
 pub fn html_to_text(text: &str) -> Option<String> {
     let lower = text.to_ascii_lowercase();
-    if !(lower.contains("<html") || lower.contains("<body") || lower.contains("<div") || lower.contains("<main")) {
+    // Only clearly-HTML documents: a bare <div> is just as likely JSX
+    // source, whose classNames/handlers/structure are the content.
+    if !(lower.contains("<html") || lower.contains("<!doctype html") || lower.contains("<body")) {
+        return None;
+    }
+    if text.contains("className=")
+        || text.contains("onClick=")
+        || text.contains("onChange=")
+        || lower.contains("import react")
+        || text.contains("export default function")
+        || text.contains("=> {")
+    {
         return None;
     }
     let mut s = text.to_string();
-    for tag in ["script", "style", "nav", "header", "footer", "aside", "noscript", "svg"] {
+    // header/footer/nav/aside text is content the reader may need;
+    // only non-textual blocks are stripped.
+    for tag in ["script", "style", "noscript", "svg"] {
         loop {
             let l = s.to_ascii_lowercase();
             let Some(start) = l.find(&format!("<{tag}")) else { break };
@@ -425,6 +438,44 @@ pub fn html_to_text(text: &str) -> Option<String> {
             let end = start + end_rel + tag.len() + 3;
             s.replace_range(start..end, " ");
         }
+    }
+    // Preserve link targets: hrefs were deleted with the tags.
+    {
+        let mut rewritten = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        loop {
+            let lower_rest = rest.to_ascii_lowercase();
+            let Some(start) = lower_rest.find("<a ") else {
+                rewritten.push_str(rest);
+                break;
+            };
+            let Some(tag_end_rel) = rest[start..].find('>') else {
+                rewritten.push_str(rest);
+                break;
+            };
+            let tag = &rest[start..start + tag_end_rel];
+            let href = ["href=\"", "href='"].iter().find_map(|needle| {
+                let at = tag.to_ascii_lowercase().find(needle)? + needle.len();
+                let quote = needle.chars().last().unwrap();
+                let end = tag[at..].find(quote)? + at;
+                Some(tag[at..end].to_string())
+            });
+            rewritten.push_str(&rest[..start]);
+            rewritten.push_str(&rest[start..start + tag_end_rel + 1]);
+            rest = &rest[start + tag_end_rel + 1..];
+            if let Some(href) = href {
+                if !href.is_empty() && !href.starts_with('#') {
+                    // Append after the link text: find </a>.
+                    let lower2 = rest.to_ascii_lowercase();
+                    if let Some(close) = lower2.find("</a>") {
+                        rewritten.push_str(&rest[..close]);
+                        rewritten.push_str(&format!(" ({href})"));
+                        rest = &rest[close..];
+                    }
+                }
+            }
+        }
+        s = rewritten;
     }
     // Block-level tags become newlines, other tags vanish.
     let mut out = String::with_capacity(s.len());
@@ -671,8 +722,11 @@ mod tests {
         let html = "<html><body><nav><a href='/a'>A</a><a href='/b'>B</a></nav><main><h1>Retry policy</h1><p>the retry cap is 9 attempts, not 10</p></main><footer>copyright</footer><script>var x=1;</script></body></html>";
         let out = html_to_text(html).unwrap();
         assert!(out.contains("the retry cap is 9 attempts, not 10"));
-        assert!(!out.contains("copyright"));
+        // Footer/header text is content, not boilerplate to delete
+        // silently (Roxy row 34); script bodies still go.
+        assert!(out.contains("copyright"));
         assert!(!out.contains("var x"));
+        assert!(out.contains("(/a)"), "link hrefs preserved: {out}");
     }
 
     #[test]

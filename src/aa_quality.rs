@@ -535,12 +535,7 @@ fn utc_day(now_ms: u128) -> i64 {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    crate::write_atomic_private(path, bytes)
 }
 
 pub fn save_snapshot(data_dir: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
@@ -687,6 +682,7 @@ pub fn bootstrap(data_dir: &Path) -> usize {
 /// returns the reason; the API key never appears in errors or logs.
 pub async fn refresh(api_key: &str, data_dir: &Path) -> Result<usize, String> {
     let client = reqwest::Client::builder()
+            .no_proxy()
         // The key must only ever reach artificialanalysis.ai: refuse
         // redirects rather than following one with the header attached.
         .redirect(reqwest::redirect::Policy::none())
@@ -805,7 +801,7 @@ pub fn spawn_background(data_dir: PathBuf, api_key: String) {
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            crate::sleep_wall(std::time::Duration::from_secs(3600)).await;
         }
     });
 }

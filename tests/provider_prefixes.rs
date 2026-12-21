@@ -13,7 +13,12 @@ async fn spawn(state: Arc<AppState>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     format!("http://{addr}")
 }
@@ -152,7 +157,7 @@ async fn short_custom_provider_ids_and_legacy_migration_aliases() {
         .json(&json!({
             "id": "conn-ew", "provider": "ew", "custom_kind": "openai",
             "name": "ew account", "api_key": "sk-test",
-            "base_url": "http://127.0.0.1:9/v1", "models": ["m1"],
+            "base_url": "http://127.0.0.1:9/v1", "allowInternal": true, "models": ["m1"],
             "enabled": true
         }))
         .send()
@@ -176,7 +181,7 @@ async fn short_custom_provider_ids_and_legacy_migration_aliases() {
     let r = mgmt(client.post(format!("{gw}/v1/provider-connections")))
         .json(&json!({
             "id": "conn-bad", "provider": "openai", "custom_kind": "openai",
-            "name": "bad", "base_url": "http://127.0.0.1:9/v1",
+            "name": "bad", "base_url": "http://127.0.0.1:9/v1", "allowInternal": true,
             "enabled": true
         }))
         .send()
@@ -190,7 +195,7 @@ async fn short_custom_provider_ids_and_legacy_migration_aliases() {
         .json(&json!({
             "id": "conn-legacy", "provider": "openai-compatible-legacy",
             "name": "legacy account", "api_key": "sk-test",
-            "base_url": "http://127.0.0.1:9/v1", "models": ["m2"],
+            "base_url": "http://127.0.0.1:9/v1", "allowInternal": true, "models": ["m2"],
             "enabled": true
         }))
         .send()
@@ -271,7 +276,7 @@ async fn batch_import_inherits_custom_endpoint_and_mints_ids() {
         .json(&json!({
             "id": "conn-ew", "provider": "ew", "custom_kind": "openai",
             "name": "ew account", "api_key": "sk-first",
-            "base_url": "http://127.0.0.1:9/v1", "models": ["m1"],
+            "base_url": "http://127.0.0.1:9/v1", "allowInternal": true, "models": ["m1"],
             "hidden_models": ["m-hidden"], "enabled": true
         }))
         .send()
@@ -326,7 +331,7 @@ async fn batch_import_inherits_custom_endpoint_and_mints_ids() {
     let r = mgmt(client.post(format!("{gw}/v1/provider-connections/import")))
         .json(&json!({"connections": [{
             "provider": "ew", "name": "acct explicit", "api_key": "sk-batch-3",
-            "customKind": "anthropic", "baseUrl": "http://127.0.0.1:10/v1"
+            "customKind": "anthropic", "baseUrl": "http://127.0.0.1:10/v1", "allowInternal": true
         }]}))
         .send()
         .await

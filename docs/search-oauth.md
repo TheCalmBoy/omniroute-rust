@@ -3,7 +3,7 @@
 ## Search (`POST /v1/search`)
 
 One normalized request shape, translated per provider (Tavily, Exa,
-Brave, Serper), one normalized response:
+Brave, Serper, Firecrawl, Jina, TinyFish), one normalized response:
 
 ```json
 // request
@@ -24,6 +24,10 @@ Brave, Serper), one normalized response:
 Provider-specific extras go in `provider_options` and are merged into
 the upstream request last. Scores are provider-native and not
 comparable across providers; Brave/Serper return no score.
+Filters a provider cannot honour (for example `language` on Tavily)
+exclude it from failover; if no configured provider can honour them,
+the request is a 400 naming the filter. Unknown fields likewise 400.
+There is no fetch/extract endpoint: `/v1/search` returns snippets only.
 
 ### Routing
 
@@ -31,7 +35,7 @@ comparable across providers; Brave/Serper return no score.
 |---|---|
 | `search/auto` (or header `x-omniroute-provider: search`) | Failover across every configured search-capable connection, then env/config-keyed search providers, in configuration order. Cooling (circuit-open) candidates are skipped while a healthy one exists. |
 | `<combo name>` | Failover across the combo's search-capable targets, in combo order. |
-| `tavily/search`, `exa/search`, `brave/search`, `serper/search` (or any connection tagged `searchProvider`) | That provider's accounts in order. |
+| `tavily/search`, `exa/search`, `brave/search`, `serper/search`, `firecrawl/search`, `jina/search`, `tinyfish/search` (or any connection tagged `searchProvider`) | That provider's accounts in order. |
 | anything else, or a body with no `query` | Legacy generic passthrough, unchanged. |
 
 Auth and the per-key model allow-list apply exactly as on chat: a
@@ -44,17 +48,18 @@ Search traffic leaves through the same egress dispatch as chat
 
 Any one of these makes a provider search-capable:
 
-1. A provider connection whose provider is `tavily`, `exa`, `brave` or
-   `serper`, with its API key (dashboard or
+1. A provider connection whose provider is `tavily`, `exa`, `brave`, `serper`,
+   `firecrawl`, `jina` or `tinyfish`, with its API key (dashboard or
    `POST /v1/provider-connections`).
 2. An env/config key with no connection: `TAVILY_API_KEY`,
    `EXA_API_KEY`, `BRAVE_API_KEY`, `SERPER_API_KEY`.
 3. Any other connection (custom id/base URL) tagged
-   `"searchProvider": "tavily" | "exa" | "brave" | "serper"` — the tag
+   `"searchProvider": "tavily" | "exa" | "brave" | "serper" | "firecrawl" | "jina" | "tinyfish"` — the tag
    selects the wire format; the connection's `baseUrl`/`apiKey` are
    used as-is. A connection pointed at a known search API host
    (`api.tavily.com`, `api.exa.ai`, `api.search.brave.com`,
-   `google.serper.dev`) is also recognized without a tag.
+   `google.serper.dev`, `api.firecrawl.dev`, `s.jina.ai`,
+   `api.search.tinyfish.ai`) is also recognized without a tag.
 
 Order connections in failover order: `search/auto` tries them in the
 order they were added. Free tiers at time of writing: Tavily and Exa

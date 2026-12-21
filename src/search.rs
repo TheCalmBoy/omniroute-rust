@@ -220,6 +220,137 @@ impl SearchRequest {
     }
 }
 
+impl SearchRequest {
+    /// Validate the normalized body: unknown fields and wrong-typed
+    /// filters are a 400 naming the parameter, never a silent drop.
+    /// Returns the offending parameter name.
+    pub fn validate(body: &Value) -> Result<(), String> {
+        const KNOWN: &[&str] = &[
+            "model", "query", "q", "input", "max_results", "maxResults", "count",
+            "num", "numResults", "country", "gl", "language", "search_lang",
+            "hl", "lang", "freshness", "time_range", "tbs", "include_domains",
+            "includeDomains", "exclude_domains", "excludeDomains", "topic",
+            "depth", "search_depth", "searchDepth", "include_answer",
+            "includeAnswer", "provider_options", "providerOptions",
+        ];
+        let Some(obj) = body.as_object() else {
+            return Err("body".to_string());
+        };
+        for key in obj.keys() {
+            if !KNOWN.contains(&key.as_str()) {
+                // Name the offending parameter, like every other
+                // gateway 400; a generic bucket left clients guessing.
+                return Err(key.clone());
+            }
+        }
+        for key in ["max_results", "maxResults", "count", "num", "numResults"] {
+            if let Some(v) = obj.get(key) {
+                if !v.as_u64().is_some_and(|n| (1..=100).contains(&n)) {
+                    return Err("max_results".to_string());
+                }
+            }
+        }
+        for key in ["country", "gl", "language", "search_lang", "hl", "lang", "topic", "depth", "search_depth", "searchDepth"] {
+            if let Some(v) = obj.get(key) {
+                if !v.is_null() && !v.as_str().is_some_and(|t| !t.trim().is_empty() && t.len() <= 64) {
+                    return Err(match key {
+                        "country" | "gl" => "country",
+                        "topic" => "topic",
+                        "depth" | "search_depth" | "searchDepth" => "depth",
+                        _ => "language",
+                    }
+                    .to_string());
+                }
+            }
+        }
+        if let Some(v) = obj.get("freshness").or_else(|| obj.get("time_range")).or_else(|| obj.get("tbs")) {
+            if !v.as_str().is_some_and(|f| normalize_freshness(f).is_some()) {
+                return Err("freshness".to_string());
+            }
+        }
+        for key in ["include_domains", "includeDomains", "exclude_domains", "excludeDomains"] {
+            if let Some(v) = obj.get(key) {
+                let ok = v.as_array().is_some_and(|a| {
+                    a.len() <= 100
+                        && a.iter().all(|d| {
+                            d.as_str().is_some_and(|d| {
+                                !d.is_empty()
+                                    && d.len() <= 253
+                                    && d.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+                            })
+                        })
+                });
+                if !ok {
+                    return Err(if key.starts_with("include") {
+                        "include_domains".to_string()
+                    } else {
+                        "exclude_domains".to_string()
+                    });
+                }
+            }
+        }
+        if let Some(v) = obj.get("include_answer").or_else(|| obj.get("includeAnswer")) {
+            if !v.is_boolean() {
+                return Err("include_answer".to_string());
+            }
+        }
+        if let Some(v) = obj.get("provider_options").or_else(|| obj.get("providerOptions")) {
+            if !v.is_object() {
+                return Err("provider_options".to_string());
+            }
+        }
+        Ok(())
+    }
+
+    /// First requested filter this provider cannot honour, if any.
+    pub fn unsupported_for(&self, kind: SearchKind) -> Option<&'static str> {
+        match kind {
+            SearchKind::Tavily => {
+                if self.language.is_some() { return Some("language"); }
+            }
+            SearchKind::Exa => {
+                if self.language.is_some() { return Some("language"); }
+                if self.freshness.is_some() { return Some("freshness"); }
+                if self.depth.is_some() { return Some("depth"); }
+                if self.include_answer { return Some("include_answer"); }
+            }
+            SearchKind::Brave | SearchKind::Serper => {
+                if self.topic.is_some() { return Some("topic"); }
+                if self.depth.is_some() { return Some("depth"); }
+                if self.include_answer { return Some("include_answer"); }
+            }
+            SearchKind::Firecrawl => {
+                if self.language.is_some() { return Some("language"); }
+                if self.topic.is_some() { return Some("topic"); }
+                if self.depth.is_some() { return Some("depth"); }
+                if self.include_answer { return Some("include_answer"); }
+            }
+            SearchKind::Jina => {
+                if self.include_domains.len() > 1 || !self.exclude_domains.is_empty() {
+                    return Some("include_domains");
+                }
+                if self.freshness.is_some() { return Some("freshness"); }
+                if self.topic.is_some() { return Some("topic"); }
+                if self.depth.is_some() { return Some("depth"); }
+                if self.include_answer { return Some("include_answer"); }
+            }
+            SearchKind::TinyFish => {
+                if self.topic.is_some() { return Some("topic"); }
+                if self.depth.is_some() { return Some("depth"); }
+                if self.include_answer { return Some("include_answer"); }
+                if self.max_results > 10 { return Some("max_results"); }
+            }
+        }
+        // GET providers can only carry scalar provider_options.
+        if matches!(kind, SearchKind::Brave | SearchKind::TinyFish)
+            && self.provider_options.values().any(|v| !(v.is_string() || v.is_number() || v.is_boolean()))
+        {
+            return Some("provider_options");
+        }
+        None
+    }
+}
+
 /// One upstream call, ready for the shared egress dispatch.
 pub struct UpstreamSearch {
     pub method: reqwest::Method,
@@ -334,6 +465,9 @@ pub fn build_request(
             if req.include_answer {
                 body["include_answer"] = json!(true);
             }
+            if let Some(country) = &req.country {
+                body["country"] = json!(country.to_ascii_lowercase());
+            }
             merge_options(&mut body, &req.provider_options);
             UpstreamSearch {
                 method: reqwest::Method::POST,
@@ -363,6 +497,9 @@ pub fn build_request(
             if let Some(topic) = &req.topic {
                 body["category"] = json!(topic);
             }
+            if let Some(country) = &req.country {
+                body["userLocation"] = json!(country.to_ascii_uppercase());
+            }
             merge_options(&mut body, &req.provider_options);
             UpstreamSearch {
                 method: reqwest::Method::POST,
@@ -375,8 +512,15 @@ pub fn build_request(
             if let Some(key) = key {
                 headers.push(("x-subscription-token".into(), key.to_string()));
             }
+            let mut q = req.query.clone();
+            for d in &req.include_domains {
+                q.push_str(&format!(" site:{d}"));
+            }
+            for d in &req.exclude_domains {
+                q.push_str(&format!(" -site:{d}"));
+            }
             let mut params = vec![
-                ("q".to_string(), req.query.clone()),
+                ("q".to_string(), q),
                 ("count".to_string(), count.to_string()),
                 // Snippets come back as plain text, no <strong> markup.
                 ("text_decorations".to_string(), "false".to_string()),
@@ -410,8 +554,15 @@ pub fn build_request(
                 headers.push(("x-api-key".into(), key.to_string()));
             }
             headers.push(("content-type".into(), "application/json".into()));
+            let mut q = req.query.clone();
+            for d in &req.include_domains {
+                q.push_str(&format!(" site:{d}"));
+            }
+            for d in &req.exclude_domains {
+                q.push_str(&format!(" -site:{d}"));
+            }
             let mut body = json!({
-                "q": req.query,
+                "q": q,
                 "num": count,
             });
             if let Some(country) = &req.country {
@@ -484,8 +635,22 @@ pub fn build_request(
             // Descriptions only: full page content per result is the
             // fetch surface, and it bills by extracted tokens.
             headers.push(("x-respond-with".into(), "no-content".into()));
+            let mut q = req.query.clone();
+            // A single include domain rides the native `site` field
+            // below; also appending `site:` would double-apply it.
+            // (Multiple includes / excludes are unsupported_for Jina
+            // and 400 before dispatch; the operators here only keep a
+            // direct build_request call honouring them.)
+            if req.include_domains.len() != 1 {
+                for d in &req.include_domains {
+                    q.push_str(&format!(" site:{d}"));
+                }
+            }
+            for d in &req.exclude_domains {
+                q.push_str(&format!(" -site:{d}"));
+            }
             let mut body = json!({
-                "q": req.query,
+                "q": q,
                 "num": count,
             });
             if let Some(country) = &req.country {
@@ -859,7 +1024,9 @@ mod tests {
         let up = build_request(SearchKind::Serper, "https://google.serper.dev/search", Some("k4"), &req());
         assert_eq!(up.url, "https://google.serper.dev/search", "no doubled path");
         let body: Value = serde_json::from_slice(&up.body.unwrap()).unwrap();
-        assert_eq!(body["q"], "rust gateway");
+        // Serper has no include-domains field; the Google `site:`
+        // operator in q is how the filter is honoured, not dropped.
+        assert_eq!(body["q"], "rust gateway site:example.com");
         assert_eq!(body["num"], 50);
         assert_eq!(body["gl"], "de");
         assert_eq!(body["hl"], "de");
@@ -1048,5 +1215,17 @@ mod tests {
         let r = SearchRequest::parse(&json!({"q": "x", "count": 3, "tbs": "qdr:m"})).unwrap();
         assert_eq!(r.max_results, 3);
         assert_eq!(r.freshness.as_deref(), Some("month"));
+    }
+
+    #[test]
+    fn roxy1_search_validation_and_unsupported_filters() {
+        assert_eq!(SearchRequest::validate(&json!({"query":"x","bogus":1})), Err("bogus".to_string()));
+        assert_eq!(SearchRequest::validate(&json!({"query":"x","freshness":"hour"})), Err("freshness".to_string()));
+        assert_eq!(SearchRequest::validate(&json!({"query":"x","max_results":0})), Err("max_results".to_string()));
+        let r = SearchRequest::parse(&json!({"query":"x","language":"de","include_domains":["example.com"]})).unwrap();
+        assert_eq!(r.unsupported_for(SearchKind::Tavily), Some("language"));
+        assert_eq!(r.unsupported_for(SearchKind::Brave), None);
+        let up = build_request(SearchKind::Brave, "https://api.search.brave.com/res/v1", Some("k"), &r);
+        assert!(up.url.contains("site%3Aexample.com"), "{}", up.url);
     }
 }

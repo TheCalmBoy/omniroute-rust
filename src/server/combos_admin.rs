@@ -114,6 +114,17 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
     if is_reserved_combo_name(name) {
         return Err(format!("'{name}' is reserved by the built-in auto router"));
     }
+    // A combo named `provider/model` hijacks explicit provider requests
+    // for that id; combo names are bare names (the `combo/` spelling is
+    // how callers name one explicitly).
+    if name.contains('/') {
+        return Err(format!(
+            "combo name '{name}' must not contain '/' (it would shadow a provider/model id)"
+        ));
+    }
+    if name.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("combo name must not contain whitespace or control characters".to_string());
+    }
     // Write-time strategy check: an unknown name used to be stored and then
     // silently ordered as `priority`. Reject it here (the upsert handler
     // turns this into a 400); combos already on disk keep booting through
@@ -163,6 +174,24 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
         }
         if !target.weight.is_finite() || !(0.0..=100.0).contains(&target.weight) {
             return Err(format!("step {step} weight must be between 0 and 100"));
+        }
+        // The `=weight` suffix in the spec string is validated too: `=inf`
+        // or `=-5` used to store and then break weighted ordering.
+        if let Some((_, suffix)) = spec.rsplit_once('=') {
+            if let Ok(weight) = suffix.parse::<f64>() {
+                if !weight.is_finite() || !(0.0..=100.0).contains(&weight) {
+                    return Err(format!("step {step} weight must be between 0 and 100"));
+                }
+            }
+        }
+        let bare_step = spec
+            .rsplit_once('=')
+            .map(|(head, _)| head)
+            .unwrap_or(spec)
+            .strip_prefix("combo/")
+            .unwrap_or(spec);
+        if bare_step == name {
+            return Err(format!("step {step} references the combo itself"));
         }
         if let Some(label) = &target.label {
             if label.chars().count() > 120 {
@@ -591,6 +620,8 @@ impl From<String> for ComboUpsertError {
 pub struct ComboStore {
     combos: RwLock<Vec<ManagedCombo>>,
     path: PathBuf,
+    load_error: Option<String>,
+    write_blocked: bool,
     /// Bumped on every mutation (in `persist`): dashboard caches
     /// key on it so combo edits show immediately, not after TTL.
     generation: std::sync::atomic::AtomicU64,
@@ -599,10 +630,9 @@ pub struct ComboStore {
 impl ComboStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("combos.json");
-        let combos = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<ManagedCombo>>(&t).ok())
-            .unwrap_or_default();
+        let (combos, load_error, write_blocked) =
+            crate::load_json_or_quarantine::<Vec<ManagedCombo>>(&path);
+        let combos = combos.unwrap_or_default();
         // Stored combos predate write-time strategy validation (or were
         // hand-edited): warn and keep booting — ordering falls back to
         // `priority` for the unknown name, the stored value stays visible
@@ -621,6 +651,8 @@ impl ComboStore {
         Self {
             combos: RwLock::new(combos),
             path,
+            load_error,
+            write_blocked,
             generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -629,7 +661,23 @@ impl ComboStore {
         self.generation.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn reload(&self) {
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if let Ok(combos) = serde_json::from_str::<Vec<ManagedCombo>>(&text) {
+                *self.combos.write().unwrap_or_else(|e| e.into_inner()) = combos;
+                self.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     fn persist(&self, list: &[ManagedCombo]) -> Result<(), String> {
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(format!(
+                "persist blocked: {}",
+                self.load_error.clone().unwrap_or_else(|| "combo store is read-only".to_string())
+                ));
+        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Atomic replace (unique tmp + fsync + rename), never a truncating
@@ -801,19 +849,30 @@ pub struct QuotaOverride {
 pub struct QuotaStore {
     overrides: RwLock<Vec<QuotaOverride>>,
     path: PathBuf,
+    load_error: Option<String>,
+    write_blocked: bool,
 }
 
 impl QuotaStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("quotas.json");
-        let overrides = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<QuotaOverride>>(&t).ok())
-            .unwrap_or_default();
-        Self { overrides: RwLock::new(overrides), path }
+        let (overrides, load_error, write_blocked) =
+            crate::load_json_or_quarantine::<Vec<QuotaOverride>>(&path);
+        Self {
+            overrides: RwLock::new(overrides.unwrap_or_default()),
+            path,
+            load_error,
+            write_blocked,
+        }
     }
 
     fn persist(&self, list: &[QuotaOverride]) -> Result<(), String> {
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(format!(
+                "persist blocked: {}",
+                self.load_error.clone().unwrap_or_else(|| "quota store is read-only".to_string())
+                ));
+        }
         // Atomic replace, same reasoning as ComboStore::persist: a torn
         // quotas.json parses as "no overrides" on the next boot.
         let text = serde_json::to_string_pretty(list)

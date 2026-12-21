@@ -115,7 +115,7 @@ impl Gateway {
 
     /// Log in with the bootstrap password and return the session token.
     async fn login(&self) -> String {
-        let (s, _, b) = self
+        let (s, headers, b) = self
             .call(
                 reqwest::Method::POST,
                 "/v1/auth/login",
@@ -124,12 +124,19 @@ impl Gateway {
             )
             .await;
         assert_eq!(s, 200, "login with the bootstrap password failed: {b}");
+        // Cookie-only login: token is in the HttpOnly cookie, not the body.
         let v: Value = serde_json::from_str(&b).expect("login json");
-        v["token"]
-            .as_str()
-            .or_else(|| v["session_token"].as_str())
-            .or_else(|| v["session"].as_str())
-            .unwrap_or_else(|| panic!("login response carried no token: {v}"))
+        assert!(v.get("token").is_none(), "login body must not carry the token: {v}");
+        headers
+            .get(reqwest::header::SET_COOKIE)
+            .expect("login sets the session cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("omniroute_session=")
+            .expect("session cookie carries the token")
             .to_string()
     }
 }
@@ -803,7 +810,7 @@ async fn export_filter_and_no_store_headers() {
         .unwrap()
         .to_string();
     let (s, hdr, _) = gw
-        .call(reqwest::Method::GET, &format!("/v1/backup/{id}"), Some(&token), None)
+        .call(reqwest::Method::GET, &format!("/v1/backup/{id}?full=1"), Some(&token), None)
         .await;
     assert_eq!(s, 200);
     assert_eq!(
@@ -892,6 +899,7 @@ async fn selective_restore_only_writes_ticked_documents() {
     let gw = spawn().await;
     let token = gw.login().await;
     std::fs::write(gw._dir.path().join("settings.json"), r#"{"a":1}"#).unwrap();
+    std::fs::write(gw._dir.path().join("combos.json"), r#"[{"name":"old"}]"#).unwrap();
     std::fs::write(gw._dir.path().join("custom-system-prompt.txt"), "old").unwrap();
 
     let payload = serde_json::json!({
@@ -901,44 +909,55 @@ async fn selective_restore_only_writes_ticked_documents() {
         "app_version": "test",
         "files": [
             {"name": "settings.json", "present": true, "json": "{\"b\":2}"},
-            {"name": "custom-system-prompt.txt", "present": true, "json": "new prompt"}
+            {"name": "combos.json", "present": true, "json": "[]"},
+            {"name": "custom-system-prompt.txt", "present": true, "json": "[redacted]"}
         ]
     })
     .to_string();
 
-    // Only the prompt ticked: redacted mode must not block it, and
-    // settings.json stays byte-identical.
+    // Only the non-secret document ticked: redacted mode must not
+    // block it, and the unticked documents stay byte-identical.
     let (s, _, b) = gw
         .call(
             reqwest::Method::POST,
-            "/v1/backup/restore?documents=custom-system-prompt.txt",
+            "/v1/backup/restore?documents=combos.json",
             Some(&token),
             Some(payload.clone()),
         )
         .await;
     assert_eq!(s, 200, "selective non-secret restore: {b}");
     assert_eq!(
-        std::fs::read_to_string(gw._dir.path().join("custom-system-prompt.txt")).unwrap(),
-        "new prompt"
+        std::fs::read_to_string(gw._dir.path().join("combos.json")).unwrap(),
+        "[]"
     );
     assert_eq!(
         std::fs::read_to_string(gw._dir.path().join("settings.json")).unwrap(),
         r#"{"a":1}"#,
         "unticked document must stay untouched"
     );
+    assert_eq!(
+        std::fs::read_to_string(gw._dir.path().join("custom-system-prompt.txt")).unwrap(),
+        "old",
+        "unticked document must stay untouched"
+    );
 
-    // Ticking the secret-bearing document from the same redacted
-    // backup still needs the opt-in.
-    let (s, _, b) = gw
-        .call(
-            reqwest::Method::POST,
-            "/v1/backup/restore?documents=settings.json",
-            Some(&token),
-            Some(payload.clone()),
-        )
-        .await;
-    assert_eq!(s, 400, "redacted secret document must be refused: {b}");
-    assert!(b.contains("settings.json"), "refusal names the document: {b}");
+    // Ticking a secret-bearing document from the same redacted
+    // backup still needs the opt-in. That includes the custom system
+    // prompt: a redacted export replaces it wholesale with
+    // "[redacted]" (it may embed credentials), so restoring it
+    // without the flag would silently destroy the live prompt.
+    for name in ["settings.json", "custom-system-prompt.txt"] {
+        let (s, _, b) = gw
+            .call(
+                reqwest::Method::POST,
+                &format!("/v1/backup/restore?documents={name}"),
+                Some(&token),
+                Some(payload.clone()),
+            )
+            .await;
+        assert_eq!(s, 400, "redacted secret document {name} must be refused: {b}");
+        assert!(b.contains(name), "refusal names the document: {b}");
+    }
 
     for path in [
         "/v1/backup/restore?documents=mystery.json",

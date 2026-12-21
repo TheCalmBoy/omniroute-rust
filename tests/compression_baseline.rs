@@ -243,7 +243,6 @@ fn standard_mode_is_caveman_and_not_a_second_pass() {
         roles.retain(|r| r != "system");
     }
     let caveman_cfg = omniroute_rust::compression::caveman::CavemanConfig {
-        intensity: omniroute_rust::compression::caveman::Intensity::parse(&cfg.caveman_intensity),
         compress_roles: roles,
         skip_rules: cfg.skip_rules.clone(),
         min_message_length: cfg.min_message_length,

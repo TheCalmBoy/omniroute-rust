@@ -4,7 +4,7 @@
 
 - Single-crate Rust gateway: package `omniroute-rust`, binary `omniroute`, library crate `omniroute_rust` (edition 2021). OpenAI/Claude/Gemini-compatible endpoints run on axum + tokio.
 - Request flow: `src/server/mod.rs` (routes) -> `src/core/chat_core.rs` (resolve, route, compress, execute, translate, stream) -> `src/upstream/executor.rs` (URL/header synthesis) -> `src/translate/` (wire formats). Providers: `src/registry.rs`; config: `src/config.rs`; shared state: `src/state.rs`; combos/rate/circuit: `src/router/`.
-- Dashboard assets in `src/server/dashboard_assets/` are embedded with `include_str!` / `include_bytes!`; edit them there and rebuild. There is no separate dashboard build step. The desktop shell is Tauri (`src-tauri/`).
+- Dashboard assets in `src/server/dashboard_assets/` are embedded with `include_str!` / `include_bytes!`; edit them there and rebuild. There is no separate dashboard build step. Desktop shell is Tauri in `src-tauri/` (standalone crate, own `Cargo.lock`; build with `--locked`). Only `en`/`zh-CN` locale packs exist.
 - The OpenCode Zen free lane (`src/opencode_free.rs`) is fingerprint-sensitive: session-id shape, header set, forced streaming, gate tools, and the default `public` credential are load-bearing. Do not swap in UUIDs or "simplify" headers. Read `tests/integration.rs::opencode_free_lane_enforces_the_anonymous_contract_and_learns_denials` before changing this lane.
 - A free-lane `429 FreeUsageLimitError` is quota exhaustion, not a fingerprint failure; `403 FreeTierError` is the request-shape rejection. Do not "fix" the fingerprint for a quota 429.
 
@@ -23,7 +23,7 @@
 - Safe local run: `OMNIROUTE_DATA_DIR=$(mktemp -d) ./target/release/omniroute serve --port 20130`.
 - Defaults: `127.0.0.1:20129`, data dir `~/.omniroute-rust`. Data dir override: `OMNIROUTE_DATA_DIR`, then `DATA_DIR` (first wins) — except a `DATA_DIR` pointing at the TypeScript gateway's dir (`~/.omniroute` or any dir with `storage.sqlite`) is ignored with a warning, so a TS-exported `DATA_DIR` cannot import TS providers into a fresh Rust install. Nothing seeds provider connections: a fresh data dir starts with zero. Never point a local or benchmark run at the live data dir.
 - `omniroute stop` reads `$DATA_DIR/omniroute.pid`; set the same data dir as the process you intend to stop.
-- Config layering (first wins): `$DATA_DIR/provider-credentials.json`, `$DATA_DIR/omniroute.toml`, `.env` in `$DATA_DIR` -> `~/.omniroute-rust` -> cwd, then process environment. Do not create `.env` in the repo.
+- Config layering (first wins): process environment, then `.env` in `$DATA_DIR` -> `~/.omniroute-rust` -> cwd (`OMNIROUTE_ADMIN_PASSWORD`/`OMNIROUTE_HISTORY_RETENTION_DAYS` are process-env only); credentials in `$DATA_DIR/provider-credentials.json`, tuning in `$DATA_DIR/omniroute.toml`. Do not create `.env` in the repo.
 - `/v1/*` requires a Bearer key when `OMNIROUTE_API_KEY` or a dashboard-issued key is configured; management endpoints use a dashboard `sess_*` session or an admin key. The first dashboard password is `CHANGEME` until changed (`OMNIROUTE_ADMIN_PASSWORD` can pin it); it only logs in from loopback, real passwords persist as PBKDF2-HMAC-SHA256, and startup warns when inference is open (no API key). Non-Bearer requests pass a Host allowlist (`OMNIROUTE_ALLOWED_HOSTS` for extra names) plus a cross-origin CSRF guard. Change it; never commit or echo it.
 
 ## Deploy

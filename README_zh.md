@@ -1,10 +1,14 @@
 # OmniRoute-Rust
 
-**OmniRoute AI 网关的 Rust 完全重写**（参考 [diegosouzapw/OmniRoute](https://github.com/diegosouzapw/OmniRoute) v3.8.x，原项目为 TypeScript/Next.js）。一个端点、多 provider 路由、配额感知自动回退、SSE 流式格式转换。
+**OmniRoute AI 网关核心的 Rust 重写**（不是整个产品的移植）（参考 [diegosouzapw/OmniRoute](https://github.com/diegosouzapw/OmniRoute) v3.8.x，原项目为 TypeScript/Next.js）。一个端点、多 provider 路由、配额感知自动回退、SSE 流式格式转换。
 
 > 📖 English docs: [README.md](README.md) ｜ 性能对比：[docs/zh/BENCHMARK.md](docs/zh/BENCHMARK.md) ｜ 与原版逐项对照：[docs/zh/PARITY.md](docs/zh/PARITY.md) ｜ 页面审计：[docs/zh/PAGES.md](docs/zh/PAGES.md) ｜ 压缩方案：[docs/LRC.md](docs/LRC.md)
 
-## 性能摘要（vs 原版生产栈，同机同 mock upstream）
+## 性能摘要（历史数据：v1.1.7 vs 原版生产栈，同机同 mock upstream）
+
+> 下表为 2026-10-29 对 v1.1.7 的历史测量，未对当前版本重跑；聊天吞吐行
+> 是与原版 64 rps 内存限流上限对比，不是其引擎吞吐。当前真实部署的
+> 空闲/常驻内存远高于全新启动的 14 MB（见英文 README 的实测数字）。
 
 | 指标 | omniroute-rust | 原版 (TS) | 提升 |
 |---|---|---|---|
@@ -19,7 +23,20 @@
 （commit `f9502e0`）对原版 npm v3.8.50，两侧限流参数完全一致
 （100,000 RPM / 0 ms / 128 并发）并使用同一 master key，两侧均全新启动；基准实例绝不占用线上端口。
 
-方法与完整数据见 [docs/zh/BENCHMARK.md](docs/zh/BENCHMARK.md)。
+方法、局限与完整数据见 [docs/zh/BENCHMARK.md](docs/zh/BENCHMARK.md)。
+
+## 安全默认值——暴露到网络前必读
+
+这是个人单机网关，默认假设只在自己机器上、只有自己能访问：
+
+- **默认绑定 `127.0.0.1:20129`**。把 `HOST`/`--host` 改成 `0.0.0.0` 会暴露到局域网；只应在下述保护齐备时这样做。
+- **未配置密钥时推理接口开放**：既没设 `OMNIROUTE_API_KEY`、仪表盘里也没有任何 API key 时，能连上端口的人都能消耗你的 provider 额度（启动时会大声警告）。绑定回环之外前，先设 `OMNIROUTE_API_KEY` 或在仪表盘签发密钥。
+- **仪表盘初始密码是 `CHANGEME`**，改掉前横幅会持续提醒，且默认密码只能从回环地址登录（远程默认密码登录会被拒绝）。真实密码以 PBKDF2-HMAC-SHA256（60 万次迭代）存盘，旧记录登录时自动升级。管理端点需要仪表盘会话、`admin` 角色 API key 或静态主密钥。
+- **DNS rebinding / CSRF 防护**：非 Bearer 请求必须带白名单内的 `Host`（回环/私有 IP、绑定地址、CORS 来源主机，或 `OMNIROUTE_ALLOWED_HOSTS`）；跨源状态变更请求除非 CORS 白名单否则拒绝。
+- **不做 TLS 终止**：网关只讲明文 HTTP。回环之外请放在 TLS 反向代理（Caddy、nginx、Tailscale 等）后面，网关本身保持回环绑定，否则会话 cookie 与 API key 明文过网。
+- **CORS 默认严格**：同源 + 回环开发源；其他浏览器源必须显式白名单（`OMNIROUTE_CORS_ALLOWED_ORIGINS` 或仪表盘设置），没有全放行模式。
+- Provider 凭据存放在数据目录（默认 `~/.omniroute-rust`），请保持该目录私有（含密钥文件 `0600`，`omniroute.toml`/`.env` 含代理口令时同样）。
+- **订阅适配器（Codex/Antigravity）**会冒充厂商客户端、用个人订阅当 API 容量，很可能违反 OpenAI/Google 条款并导致账号受限。默认关闭，需自行配置授权的 OAuth 客户端凭据才启用；仓库不内置任何凭据。见 [docs/subscription-providers.md](docs/subscription-providers.md)。
 
 ## 功能
 
@@ -27,15 +44,15 @@
 - **多模态**：chat 内图片输入三种上游格式均支持（openai 系原样透传 `image_url`；claude 系互转 base64/url source；gemini 转 `inlineData`/`fileData`）；生成类端点单 provider 透传——`/v1/images/{generations,edits,upscale}`、`/v1/audio/{transcriptions,translations,speech}`（multipart 原样转发）、`/v1/videos`、`/v1/ocr`、`/v1/files`、`/v1/batches`（provider 经 `provider/model` 前缀、multipart `model` 字段或 `x-omniroute-provider` 头指定）
 - **Anthropic 原生 API**：`/v1/messages`、`/v1/messages/count_tokens`（claude 格式入/出，自动翻译到目标 provider）
 - **健康检查**：`/healthz`、`/readyz`、`/livez`、`/api/health(/ping)`；未知路径返回 OpenAI 形状 JSON 404（绝不返回 HTML）
-- **MCP（只读）**：`POST /mcp`（JSON-RPC，管理权限门控）+ `omniroute mcp` stdio；工具 list_models/list_combos/usage_summary/health/selection_stats/quota_learned。另有归一化搜索 `POST /v1/search`（Tavily/Exa/Brave/Serper）、免费 provider 目录与一键接入（`GET /v1/free-catalog`、onboarding preview/add，见 docs/free-provider-catalog.md）、配额池/单位与上游配额（`/v1/quota/pools`、`/v1/quota/upstream`，见 docs/upstream-quota.md）、provider 前缀映射（`GET|PUT /v1/provider-prefixes`）
-- **多 provider**：默认静态注册 151 个（25 手写 + 122 从原版 registry 批量提取的纯 HTTP API-key 条目 + codex/antigravity 订阅 OAuth + tavily/exa/brave/serper 四个搜索 provider；ollama/lmstudio 本地线默认关闭，`OMNIROUTE_ENABLE_LOCAL_AI=1` 时共 153 个），另支持动态 `openai-compatible-*` / `anthropic-compatible-*` / `anthropic-compatible-cc-*` 兼容族（详见 [docs/zh/PARITY.md §2](docs/zh/PARITY.md)）
+- **MCP（只读）**：`POST /mcp`（JSON-RPC，管理权限门控）+ `omniroute mcp` stdio；工具 list_models/list_combos/usage_summary/health/selection_stats/quota_learned。另有归一化搜索 `POST /v1/search`（7 个 provider：Tavily/Exa/Brave/Serper/Firecrawl/Jina/TinyFish）、免费 provider 目录与一键接入（`GET /v1/free-catalog`、onboarding preview/add，见 docs/free-provider-catalog.md）、配额池/单位与上游配额（`/v1/quota/pools`、`/v1/quota/upstream`，见 docs/upstream-quota.md）、provider 前缀映射（`GET|PUT /v1/provider-prefixes`）
+- **多 provider**：静态注册 169 个（122 个批量提取的纯 HTTP API-key 条目 + 手写条目 + ollama/lmstudio 本地线 + 12 个需自备 base URL 的本地网关 + codex/antigravity 订阅 OAuth + 7 个搜索 provider；无 `OMNIROUTE_ENABLE_LOCAL_AI` 开关）。注册了不等于能用——需先给凭据；仪表盘 352 条目录只是可连接清单，不是 352 个现成集成。另支持动态 `openai-compatible-*` / `anthropic-compatible-*` 兼容族（详见 [docs/zh/PARITY.md §2](docs/zh/PARITY.md)）
 - **Combo 路由策略**：priority(failover)/round-robin/fill-first/weighted/random/least-used/p2c/cost-optimized/context-optimized/lkgp/auto/smart/decision（13 种；smart 为缓存感知账号选择，decision 为确定性打分、可选 Artificial Analysis 质量项 `OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY`，未设即关）；`MAX_GLOBAL_ATTEMPTS=30`、`MAX_COMBO_DEPTH=3`、combo 循环安全超时 10 分钟。组合的**步骤**可为 `provider`、`provider/model`（均可加 `=weight`）、**另一组合名**，或 **`auto/*` 虚拟组合**（例：`coding-free → auto/free`）：嵌套步骤在请求时就地展开，受 `MAX_COMBO_DEPTH` 限深并有环检测；`POST /v1/combos/managed` 回显展开结果 `resolved`，仪表盘组合编辑器的步骤选择器亦列出自动虚拟组合与已有组合
 - **熔断/冷却**：错误分级冷却（401/402/404→2min，5xx→2s，网络→5s）、指数退避（1s 起、2min 封顶、15 级）、provider 级断路器（oauth/apikey/local 三 profile）；错误限流采用**排队等待**（`RATE_LIMIT_MAX_WAIT_MS=30000`，与原版请求队列语义一致）
 - **SSE 流式**：openai↔claude↔gemini 逐 chunk 有状态翻译；`forceStream` provider（kimi）非流式请求上游强制 SSE 时自动折叠回 JSON；心跳 keepalive（15s）
-- **Web 仪表盘 + PWA（对齐原版 UI）**：网关内嵌 `/dashboard` 单页应用，侧边栏与原版 **1:1**（`sections.ts`：10 个 section、8 个分组、94 个条目，顺序/图标/i18nKey/labelFallback 与 subtitleFallback 全部对齐，逐项确定性图标配色），共渲染 **76 个页面**：34 个真实数据页面（首页含快速入门/提供者拓扑/最近请求、Endpoints、API Manager、Providers、Combos、Provider Quota、Compression 及全部上下文引擎、Playground、Combos Studio、Translator、Batch、Traffic inspector、Usage、Combo Health、Utilization、Cache Health、Route tracing、Compression analytics、Provider Stats、Free tiers、Activity、Logs、Log export、Audit log、Health、Runtime、Resilience、Settings·General/Appearance/Sidebar/Resilience/Security）+ 42 个原版专属模块的诚实占位页（agent 舰队、gamification、MCP/A2A/插件运行时、成本核算等——明示差异、零假数据）；所有页面内容区与原版一致占满全宽（无 1120px 限宽）；自托管 Material Symbols 字体、原版深/浅色令牌、方格纸背景、可折叠分组、Ctrl+K 快速导航、66 套原版语言包（默认语言自动跟随浏览器，可顶栏手动切换、持久化，回退 en）；可安装为 PWA（页面审计见 [docs/zh/PAGES.md](docs/zh/PAGES.md)）
-- **账号与多密钥管理**：首装默认密码 `CHANGEME`（与原版一致），加盐 SHA-256 存于 `$DATA_DIR/dashboard-auth.json`（权限 600、每次校验重读），`POST /v1/auth/login|logout|change-password`、`GET /v1/auth/me`、强制改密横幅，以及 `omniroute reset-password [--password X | --password-stdin]` 找回；客户端密钥 `GET/POST /v1/api-keys`、`PATCH/DELETE /v1/api-keys/{id}`（角色 default/admin、`sk-or-*`、仅创建时显示）；provider 连接 `GET/POST /v1/provider-connections`、`PATCH/DELETE /{id}`、`POST /{id}/test`（运行时注册进注册表）
+- **Web 仪表盘 + PWA**：网关内嵌 `/dashboard` 单页应用，精简的网关侧边栏（24 个条目，23 个可见——Radar 已注册但标记未实现而隐藏，3 个为外链），共 **38 个已注册页面**，全部为真实数据/功能页，无占位页；未移植的原版模块（agent 舰队、gamification、webhooks、插件运行时等）没有页面，路由直接 not-found，不造假数据。自托管 Material Symbols 子集字体、深/浅主题、Ctrl+K 快速导航；语言包只提供 **en 与 zh-CN 两套**（其余 64 套从未被服务，已于 2026-12 删除；zh-CN 仍有 94 个键显示英文，无 RTL 布局）；可安装为 PWA（页面审计见 [docs/zh/PAGES.md](docs/zh/PAGES.md)）
+- **账号与多密钥管理**：首装默认密码 `CHANGEME`（仅回环可登录），PBKDF2-HMAC-SHA256（60 万次迭代）存于 `$DATA_DIR/dashboard-auth.json`（权限 600、每次校验重读），`POST /v1/auth/login|logout|change-password`、`GET /v1/auth/me`、强制改密横幅，以及 `omniroute reset-password [--password X | --password-stdin]` 找回；客户端密钥 `GET/POST /v1/api-keys`、`PATCH/DELETE /v1/api-keys/{id}`（角色 default/admin、`sk-or-*`、仅创建时显示）；provider 连接 `GET/POST /v1/provider-connections`、`PATCH/DELETE /{id}`、`POST /{id}/test`（运行时注册进注册表）
 - **运维面**：`GET /v1/stats/providers`（逐 provider 请求/错误/成功率/延迟/token + 实时冷却）、`GET /v1/combo-health`、带过滤的 `GET /v1/logs`、`GET /v1/logs/export?format=csv\|json`、`GET /v1/audit`（管理动作审计环）、`POST /v1/admin/service/restart\|stop`（适配 systemd）
-- **Electron 桌面壳**（`electron/`）：启动网关、等待 `/healthz` 就绪后加载仪表盘；系统托盘（打开/重启/退出）、崩溃自动重启、关闭隐藏到托盘
+- **Tauri 桌面壳**（`src-tauri/`）：窗口 + 托盘 + 网关 supervisor + 自启动，复用已运行的网关而不杀掉它；旧 Electron 壳已于 2026-12 删除
 - **Token 压缩**（核心 RTK / Caveman 模式，可选开启）：`off | standard | rtk | lrc` 四种模式（旧名 lite/aggressive/ultra 映射到 rtk/lrc:aggressive/lrc:extreme，引擎已于 2026-12-18 移除；支持 `rtk+lrc:balanced` 叠加流水线），经 `x-omniroute-compression` 请求头或 `[compression]` toml / `OMNIROUTE_COMPRESSION` 环境变量选择；`GET /v1/compression` 查看生效配置；响应头 `x-omniroute-compression: <mode>; source=<src>; tokens=<orig>-><comp>` 返回压缩统计，并在适用时附带有界规则计数（详见 [docs/zh/PARITY.md §6](docs/zh/PARITY.md)；原版高级计划层仍未实现）
 - **LRC 分层可逆压缩**（`lrc`，可选开启）：按桶分流、fail-open 的流水线（保护层 → 无损层 → 有损可逆层 → 门禁层 → 账本层），专攻文本级引擎碰不到的那几块——历史 reasoning、`tool_calls[].function.arguments`、工具结果与 `tools` JSON schema；保护片段还原率 100%、`tool_call`↔`tool_result` 配对不变；档位 `conservative | balanced | aggressive | extreme`；设计见 [docs/LRC.md](docs/LRC.md)，实测见 [docs/reports/lrc-benchmark-2026-10-22.md](docs/reports/lrc-benchmark-2026-10-22.md)
 - **推理策略**：兼容 OpenAI 格式的 `reasoning_effort`、`reasoning`、`max_completion_tokens`，以及 Claude thinking、Gemini thinking budget；可通过 `[thinking]` 或 `OMNIROUTE_THINKING_MODE` 使用 `passthrough`（默认）、`auto`/`adaptive`（移除客户端推理字段，交给 provider 默认值）和 `custom` 固定预算。上下文较小时建议 `auto` 搭配 `OMNIROUTE_COMPRESSION=rtk`，并用 `OMNIROUTE_THINKING_BUDGET` 设置预算。
@@ -70,6 +87,10 @@ models:
 ## 快速开始
 
 ```bash
+# 拉源码（默认分支 main 已弃用，必须指定 catchup/main）
+git clone -b catchup/main https://github.com/TheCalmBoy/omniroute-rust.git
+cd omniroute-rust
+
 # 构建
 cargo build --release
 
@@ -77,18 +98,21 @@ cargo build --release
 export OPENAI_API_KEY=sk-...
 export ANTHROPIC_API_KEY=sk-ant-...
 
-# 启动（默认端口 20129）
+# 启动（默认端口 20129；前台运行占用该终端，下面的 curl 请另开终端，
+# 或加 & 后台运行、之后用 ./target/release/omniroute stop 停止）
 ./target/release/omniroute serve
 
 # 或自定义端口
 ./target/release/omniroute serve --port 3000
 
-# 使用（OpenAI 客户端）
+# 使用（OpenAI 客户端；另开一个终端执行）
 curl http://127.0.0.1:20129/v1/chat/completions \
+  -H 'content-type: application/json' \
   -d '{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}'
 
 # Anthropic 客户端
 curl http://127.0.0.1:20129/v1/messages \
+  -H 'content-type: application/json' \
   -d '{"model":"anthropic/claude-sonnet-4-5","max_tokens":100,"messages":[{"role":"user","content":"hi"}]}'
 ```
 
@@ -96,13 +120,13 @@ curl http://127.0.0.1:20129/v1/messages \
 
 ## 配置
 
-配置目录默认 `~/.omniroute-rust`（可用 `$OMNIROUTE_DATA_DIR`/`$DATA_DIR` 覆盖），分层规则与原版 `loadEnvFile` 一致（先到先得）：
+配置目录默认 `~/.omniroute-rust`（可用 `$OMNIROUTE_DATA_DIR`/`$DATA_DIR` 覆盖）。环境分层先到先得，顺序为：**进程环境 → `$DATA_DIR/.env` → `~/.omniroute-rust/.env` → `cwd/.env`**（与原版 `loadEnvFile` 相反：shell/systemd 里导出的变量压过所有 `.env` 文件）。`OMNIROUTE_ADMIN_PASSWORD` 与 `OMNIROUTE_HISTORY_RETENTION_DAYS` 只认进程环境，写进 `.env` 无效。
 
 | 来源 | 内容 |
 |---|---|
 | `$DATA_DIR/provider-credentials.json` | provider 凭据（`{"providers": {"openai": {"apiKey": "...", "baseUrl": "..."}}}` 或扁平 `{"openai": {"api_key": "..."}}`），兼容原版 camelCase 字段 |
 | `$DATA_DIR/omniroute.toml` | 端口/host、`[providers.*]` 调优、`[[combos]]` |
-| `.env` 文件 | `$DATA_DIR/.env` → `~/.omniroute-rust/.env` → `cwd/.env`，`<ID>_API_KEY` 自动映射（如 `ZAI_API_KEY` → provider `zai`） |
+| `.env` 文件 | 优先级低于进程环境：`$DATA_DIR/.env` → `~/.omniroute-rust/.env` → `cwd/.env`，`<ID>_API_KEY` 自动映射（如 `ZAI_API_KEY` → provider `zai`） |
 | 进程环境 | `OMNIROUTE_API_KEY`（网关鉴权 key）、`PORT`、超时/熔断/限流覆盖 |
 
 `omniroute.toml` 示例（完整示例见 [examples/omniroute.toml](examples/omniroute.toml)）：
@@ -148,8 +172,11 @@ omniroute reset-password [--password X | --password-stdin]  # 重置仪表盘管
 ```bash
 cargo build --release --example mock_upstream --example loadgen
 ./target/release/examples/mock_upstream 9900 &            # 高性能 mock upstream
-./target/release/examples/loadgen --url http://127.0.0.1:20129/v1/chat/completions \
-  --mode json|sse|get --concurrency 64 --duration 6 --model "openai-compatible-bench/mock-model"
+# 闭环压测：固定 worker、响应体完整读取校验、预热不计入、rps 按实际耗时。
+# 必须指向 bench 专用实例（独立端口/数据目录），不要压线上 20129。
+./target/release/examples/loadgen --url http://127.0.0.1:20139/v1/chat/completions \
+  --mode json|sse|get --concurrency 64 --duration 6 --warmup 2 \
+  --model "openai-compatible-bench/mock-model" --api-key bench-master
 # 输出：requests / rps / p50 / p95 / p99 / errors
 ```
 
@@ -165,7 +192,11 @@ cargo clippy --all-targets   # 退出码 0，仍有既有警告
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `PORT` | 20129 | 主端口（`--port` 可覆盖） |
+| `PORT` | 20129 | 主端口（`--port` > `PORT` > toml `[server] port` > 20129） |
+| `HOST` | 127.0.0.1 | 绑定地址（`--host` > `HOST` > toml `[server] host`） |
+| `OMNIROUTE_ADMIN_PASSWORD` | 未设 | 每次启动固定仪表盘管理员密码（仅进程环境，`.env` 中无效；未设时首装默认 `CHANGEME`，且默认密码仅回环可登录） |
+| `OMNIROUTE_ALLOWED_HOSTS` | 未设 | DNS-rebinding 防护额外允许的 `Host` 名（逗号分隔，`*.example.com` 表示子域） |
+| `OMNIROUTE_CORS_ALLOWED_ORIGINS` | 未设 | CORS 额外允许的浏览器源，逗号分隔（无全放行模式） |
 | `OMNIROUTE_API_KEY` | 无 | 设置后 /v1/* 需要 Bearer 鉴权 |
 | `REQUEST_TIMEOUT_MS` | 600000 | 上游总超时 |
 | `FETCH_CONNECT_TIMEOUT_MS` | 30000 | 连接超时 |

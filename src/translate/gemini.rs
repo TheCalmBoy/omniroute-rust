@@ -18,7 +18,24 @@ pub fn openai_image_to_gemini_part(p: &Value) -> Option<Value> {
         return Some(json!({"inlineData": {"mimeType": media, "data": data}}));
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        return Some(json!({"fileData": {"fileUri": url, "mimeType": "image/png"}}));
+        let path = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+        let mime = if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+            "image/jpeg"
+        } else if path.ends_with(".png") {
+            "image/png"
+        } else if path.ends_with(".webp") {
+            "image/webp"
+        } else if path.ends_with(".gif") {
+            "image/gif"
+        } else if path.ends_with(".heic") {
+            "image/heic"
+        } else if path.ends_with(".heif") {
+            "image/heif"
+        } else {
+            // Unknown extension: guessing png mislabels the payload.
+            return None;
+        };
+        return Some(json!({"fileData": {"fileUri": url, "mimeType": mime}}));
     }
     None
 }
@@ -38,11 +55,38 @@ pub fn openai_file_to_gemini_part(p: &Value) -> Option<Value> {
             }}));
         }
     }
+    if file.get("file_id").is_some() {
+        return None;
+    }
     let url = file
         .get("file_url")
         .or_else(|| file.get("url"))
         .and_then(Value::as_str)?;
-    Some(json!({"fileData": {"fileUri": url, "mimeType": "application/pdf"}}))
+    let lower = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
+    let mime = if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".txt") {
+        "text/plain"
+    } else if lower.ends_with(".md") {
+        "text/markdown"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else {
+        return None;
+    };
+    Some(json!({"fileData": {"fileUri": url, "mimeType": mime}}))
 }
 
 /// Map an OpenAI `tool_choice` onto Gemini's `functionCallingConfig`.
@@ -60,10 +104,42 @@ fn gemini_tool_mode(body: &Value) -> Value {
             _ => json!({"mode": "AUTO"}),
         },
         Some(tc @ Value::Object(_)) => {
-            // Forced tool: name the one the model must call.
-            match tc.pointer("/function/name").and_then(|n| n.as_str()) {
-                Some(n) => json!({"mode": "ANY", "allowedFunctionNames": [n]}),
-                None => json!({"mode": "ANY"}),
+            match tc.get("type").and_then(Value::as_str) {
+                Some("none") => json!({"mode": "NONE"}),
+                Some("auto") => json!({"mode": "AUTO"}),
+                Some("allowed_tools") => {
+                    let names: Vec<Value> = tc
+                        .get("tools")
+                        .and_then(Value::as_array)
+                        .map(|tools| {
+                            tools
+                                .iter()
+                                .filter_map(|t| {
+                                    t.get("name")
+                                        .or_else(|| t.pointer("/function/name"))
+                                        .cloned()
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if names.is_empty() {
+                        json!({"mode": "ANY"})
+                    } else {
+                        json!({"mode": "ANY", "allowedFunctionNames": names})
+                    }
+                }
+                _ => {
+                    // Forced tool, nested or flat spelling.
+                    match tc
+                        .pointer("/function/name")
+                        .or_else(|| tc.get("name"))
+                        .and_then(|n| n.as_str())
+                        .filter(|n| !n.is_empty())
+                    {
+                        Some(n) => json!({"mode": "ANY", "allowedFunctionNames": [n]}),
+                        None => json!({"mode": "ANY"}),
+                    }
+                }
             }
         }
         _ => json!({"mode": "AUTO"}),
@@ -92,7 +168,9 @@ pub fn sanitize_tool_schema(schema: &Value) -> Value {
                     }
                 }
                 "type" | "description" | "title" | "enum" | "nullable" |
-                "minimum" | "maximum" | "pattern" | "required" | "propertyOrdering" => {
+                "minimum" | "maximum" | "pattern" | "required" | "propertyOrdering" |
+                "format" | "minLength" | "maxLength" | "minItems" | "maxItems" |
+                "minProperties" | "maxProperties" | "default" | "example" => {
                     out.insert(key.clone(), value.clone());
                 }
                 "properties" => {
@@ -167,11 +245,31 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
                         &msg["content"],
                     );
                     if !text.is_empty() {
-                        system_text.push(text);
+                        let both = arr.iter().any(|m| {
+                            m.get("role").and_then(Value::as_str) == Some("system")
+                        }) && arr.iter().any(|m| {
+                            m.get("role").and_then(Value::as_str) == Some("developer")
+                        });
+                        if both && role == "developer" {
+                            system_text.push(format!("[developer]\n{text}"));
+                        } else {
+                            system_text.push(text);
+                        }
                     }
                 }
                 "assistant" => {
                     let mut parts: Vec<Value> = Vec::new();
+                    if let Some(reasoning) = msg
+                        .get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                    {
+                        parts.push(json!({"text": reasoning, "thought": true}));
+                    }
+                    if let Some(name) = msg.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                        parts.push(json!({"text": format!("[{name}]")}));
+                    }
                     match msg.get("content") {
                         Some(Value::String(s)) if !s.is_empty() => parts.push(json!({"text": s})),
                         Some(Value::Array(pieces)) => {
@@ -214,7 +312,13 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
                 }
                 _ => {
                     match msg.get("content") {
-                        Some(Value::String(s)) => contents.push(json!({"role": "user", "parts": [{"text": s}]})),
+                        Some(Value::String(s)) => {
+                            let text = match msg.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                                Some(name) => format!("[{name}] {s}"),
+                                None => s.clone(),
+                            };
+                            contents.push(json!({"role": "user", "parts": [{"text": text}]}))
+                        }
                         Some(Value::Array(pieces)) => {
                             let mut parts: Vec<Value> = Vec::new();
                             for p in pieces {
@@ -350,6 +454,17 @@ pub fn openai_request_to_gemini(body: &Value) -> Value {
     }
     if let Some(seed) = body.get("seed").and_then(Value::as_i64) {
         cfg["seed"] = json!(seed);
+    }
+    if let Some(n) = body.get("n").and_then(Value::as_i64).filter(|n| *n > 1) {
+        cfg["candidateCount"] = json!(n);
+    }
+    if body.get("logprobs").and_then(Value::as_bool) == Some(true)
+        || body.get("top_logprobs").is_some()
+    {
+        cfg["responseLogprobs"] = json!(true);
+        if let Some(k) = body.get("top_logprobs").and_then(Value::as_i64) {
+            cfg["logprobs"] = json!(k.clamp(0, 20));
+        }
     }
     // Gemini generationConfig carries both penalties natively; they were
     // dropped, so a client tuning repetition got default behaviour.
@@ -513,101 +628,107 @@ fn gemini_usage_to_openai(u: &Value) -> Value {
 // ---------- response: gemini (JSON) → openai (JSON) ----------
 
 pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
-    let cand = g
-        .get("candidates")
-        .and_then(|c| c.as_array())
-        .and_then(|c| c.first())
-        .cloned()
-        .unwrap_or(json!({}));
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let mut tool_calls: Vec<Value> = Vec::new();
-    let mut media_parts: Vec<Value> = Vec::new();
-    let mut tc_idx = 0usize;
-    if let Some(parts) = cand.pointer("/content/parts").and_then(|p| p.as_array()) {
-        for p in parts {
-            if let Some(t) = p.get("text").and_then(|t| t.as_str()) {
-                // Thought-summary parts are reasoning, not the answer;
-                // mixing them into content leaks chain-of-thought into
-                // the reply the user reads (and replays as history).
-                if p.get("thought").and_then(Value::as_bool) == Some(true) {
-                    reasoning.push_str(t);
-                } else {
-                    text.push_str(t);
-                }
-            }
-            // inlineData/fileData were dropped on the way back; media that the
-            // model emitted must survive the response lane too.
-            if let Some(media) = crate::translate::helpers::gemini_media_to_open_ai(p) {
-                media_parts.push(media);
-            }
-            if let Some(fc) = p.get("functionCall") {
-                tc_idx += 1;
-                tool_calls.push(json!({
-                    "id": format!("call_{}", tc_idx),
-                    "type": "function",
-                    "function": {
-                        "name": fc.get("name").cloned().unwrap_or(json!("")),
-                        "arguments": fc.get("args").cloned().unwrap_or(json!({})).to_string(),
-                    }
-                }));
-            }
-        }
-    }
-    let has_tool_calls = !tool_calls.is_empty();
-    let mut message = json!({"role": "assistant"});
-    if media_parts.is_empty() {
-        // No media: keep the legacy plain-string content exactly as before.
-        if !text.is_empty() {
-            message["content"] = Value::String(text);
-        } else if has_tool_calls {
-            message["content"] = Value::Null;
-        }
-    } else {
-        // Mixed/media-only content must become an OpenAI content array;
-        // text before the media blocks preserves the source ordering.
-        let mut blocks: Vec<Value> = Vec::new();
-        if !text.is_empty() {
-            blocks.push(json!({"type": "text", "text": text}));
-        }
-        blocks.extend(media_parts);
-        message["content"] = Value::Array(blocks);
-    }
-    if has_tool_calls {
-        message["tool_calls"] = Value::Array(tool_calls);
-    }
-    if !reasoning.is_empty() {
-        message["reasoning_content"] = json!(reasoning);
-    }
-    // Gemini reports STOP even when the turn ends in function calls;
-    // OpenAI clients dispatch tools on finish_reason "tool_calls".
-    // A blocked prompt arrives with no candidates at all and only
-    // `promptFeedback.blockReason` — that is a content filter, not an
-    // empty successful reply.
     let blocked = g
         .pointer("/promptFeedback/blockReason")
         .and_then(Value::as_str)
         .is_some_and(|r| !r.is_empty() && r != "BLOCK_REASON_UNSPECIFIED");
-    let finish = if blocked && cand.get("finishReason").is_none() {
-        "content_filter"
-    } else if has_tool_calls
-        && cand.get("finishReason").and_then(Value::as_str) == Some("STOP")
-    {
-        "tool_calls"
-    } else {
-        map_gemini_finish(
-            cand.get("finishReason")
-                .and_then(|f| f.as_str())
-                .unwrap_or("STOP"),
-        )
-    };
+    let candidates = g
+        .get("candidates")
+        .and_then(|c| c.as_array())
+        .cloned()
+        .unwrap_or_default();
+    // Every candidate becomes a choice: n>1 (candidateCount) used to
+    // return only candidate 0 with a 200, silently dropping the rest.
+    let mut choices: Vec<Value> = Vec::new();
+    for (index, cand) in candidates.iter().enumerate() {
+        let mut text = String::new();
+        let mut reasoning = String::new();
+        let mut tool_calls: Vec<Value> = Vec::new();
+        let mut media_parts: Vec<Value> = Vec::new();
+        if let Some(parts) = cand.pointer("/content/parts").and_then(|p| p.as_array()) {
+            for part in parts {
+                if let Some(t) = part.get("text").and_then(|t| t.as_str()) {
+                    if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                        reasoning.push_str(t);
+                    } else {
+                        text.push_str(t);
+                    }
+                }
+                if let Some(media) = crate::translate::helpers::gemini_media_to_open_ai(part) {
+                    media_parts.push(media);
+                }
+                if let Some(fc) = part.get("functionCall") {
+                    tool_calls.push(json!({
+                        "id": fc.get("id").cloned().filter(|v| v.as_str().is_some_and(|x| !x.is_empty()))
+                            .unwrap_or_else(|| json!(format!("call_{}", uuid::Uuid::new_v4().simple()))),
+                        "type": "function",
+                        "function": {
+                            "name": fc.get("name").cloned().unwrap_or(json!("")),
+                            "arguments": fc.get("args").cloned().unwrap_or(json!({})).to_string(),
+                        }
+                    }));
+                }
+            }
+        }
+        let has_tool_calls = !tool_calls.is_empty();
+        let mut message = json!({"role": "assistant"});
+        if media_parts.is_empty() {
+            if !text.is_empty() {
+                message["content"] = Value::String(text);
+            } else if has_tool_calls {
+                message["content"] = Value::Null;
+            }
+        } else {
+            let mut blocks: Vec<Value> = Vec::new();
+            if !text.is_empty() {
+                blocks.push(json!({"type": "text", "text": text}));
+            }
+            blocks.extend(media_parts);
+            message["content"] = Value::Array(blocks);
+        }
+        if has_tool_calls {
+            message["tool_calls"] = Value::Array(tool_calls);
+        }
+        if !reasoning.is_empty() {
+            message["reasoning_content"] = json!(reasoning);
+        }
+        let finish = if has_tool_calls
+            && cand.get("finishReason").and_then(Value::as_str) == Some("STOP")
+        {
+            "tool_calls"
+        } else {
+            map_gemini_finish(
+                cand.get("finishReason")
+                    .and_then(|f| f.as_str())
+                    .unwrap_or("STOP"),
+            )
+        };
+        if let Some(grounding) = cand.get("groundingMetadata") {
+            message["annotations"] = json!([{"type": "grounding", "grounding": grounding}]);
+        }
+        if let Some(citations) = cand.get("citationMetadata") {
+            message["citations"] = citations.clone();
+        }
+        let mut choice = json!({"index": index, "message": message, "finish_reason": finish});
+        if let Some(lp) = cand.get("avgLogprobs") {
+            choice["logprobs"] = json!({"content": [], "avg_logprobs": lp});
+        }
+        choices.push(choice);
+    }
+    if choices.is_empty() {
+        choices.push(json!({
+            "index": 0,
+            "message": {"role": "assistant", "content": ""},
+            "finish_reason": if blocked { "content_filter" } else { "stop" }
+        }));
+    }
     let usage = g.get("usageMetadata").cloned().unwrap_or(json!({}));
     json!({
         "id": format!("chatcmpl-gemini-{}", g.get("responseId").and_then(|r| r.as_str()).unwrap_or("0")),
         "object": "chat.completion",
-        "created": 0,
+        "created": crate::translate::responses::now_unix(),
         "model": model,
-        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "choices": choices,
         "usage": gemini_usage_to_openai(&usage)
     })
 }
@@ -620,7 +741,9 @@ pub fn map_gemini_finish(fr: &str) -> &'static str {
         | "IMAGE_SAFETY" | "IMAGE_PROHIBITED_CONTENT" | "IMAGE_RECITATION" => {
             "content_filter"
         }
-        _ => "stop",
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => "content_filter",
+        "IMAGE_OTHER" | "OTHER" | "FINISH_REASON_UNSPECIFIED" => "content_filter",
+        _ => "content_filter",
     }
 }
 
@@ -673,7 +796,7 @@ pub fn gemini_stream_to_openai_chunks(
         chunks.push(chunk);
         return chunks;
     }
-    for cand in &cands {
+    for (cand_index, cand) in cands.iter().enumerate() {
         // A candidate can carry finishReason with no content at all
         // (SAFETY/MAX_TOKENS before any part); skipping it lost the finish.
         let parts = cand
@@ -694,13 +817,22 @@ pub fn gemini_stream_to_openai_chunks(
                 } else {
                     delta["content"] = json!(text);
                 }
-                chunks.push(openai_chunk(chunk_id, created, model, delta, None));
+                chunks.push(openai_chunk_indexed(chunk_id, created, model, cand_index, delta, None));
+            }
+            if let Some(media) = crate::translate::helpers::gemini_media_to_open_ai(part) {
+                let mut delta = json!({"content": [media]});
+                if !state.role_sent {
+                    delta["role"] = json!("assistant");
+                    state.role_sent = true;
+                }
+                chunks.push(openai_chunk_indexed(chunk_id, created, model, cand_index, delta, None));
             }
             if let Some(fc) = part.get("functionCall") {
                 let mut delta = json!({});
                 delta["tool_calls"] = json!([{
                     "index": state.tool_count,
-                    "id": format!("call_{}", state.tool_count + 1),
+                    "id": fc.get("id").cloned().filter(|v| v.as_str().is_some_and(|x| !x.is_empty()))
+                        .unwrap_or_else(|| json!(format!("call_{}", uuid::Uuid::new_v4().simple()))),
                     "type": "function",
                     "function": {
                         "name": fc.get("name").cloned().unwrap_or(json!("")),
@@ -708,7 +840,7 @@ pub fn gemini_stream_to_openai_chunks(
                     }
                 }]);
                 state.tool_count += 1;
-                chunks.push(openai_chunk(chunk_id, created, model, delta, None));
+                chunks.push(openai_chunk_indexed(chunk_id, created, model, cand_index, delta, None));
             }
         }
         if let Some(fr) = cand.get("finishReason").and_then(|f| f.as_str()) {
@@ -722,15 +854,20 @@ pub fn gemini_stream_to_openai_chunks(
             // The finish (and usage) used to be recorded in state and then
             // never emitted: OpenAI clients saw [DONE] with no
             // finish_reason chunk and no usage at all on this lane.
-            let mut chunk = openai_chunk(
+            let mut chunk = openai_chunk_indexed(
                 chunk_id,
                 created,
                 model,
+                cand_index,
                 json!({}),
                 Some(finish.to_string()),
             );
             if let Some(u) = &state.usage {
                 chunk["usage"] = u.clone();
+            }
+            if let Some(grounding) = cand.get("groundingMetadata") {
+                chunk["choices"][0]["delta"]["annotations"] =
+                    json!([{"type": "grounding", "grounding": grounding}]);
             }
             chunks.push(chunk);
         }
@@ -745,12 +882,23 @@ pub fn openai_chunk(
     delta: Value,
     finish: Option<String>,
 ) -> Value {
+    openai_chunk_indexed(chunk_id, created, model, 0, delta, finish)
+}
+
+pub fn openai_chunk_indexed(
+    chunk_id: &str,
+    created: i64,
+    model: &str,
+    index: usize,
+    delta: Value,
+    finish: Option<String>,
+) -> Value {
     json!({
         "id": chunk_id,
         "object": "chat.completion.chunk",
         "created": created,
         "model": model,
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish.map(Value::from).unwrap_or(Value::Null)}]
+        "choices": [{"index": index, "delta": delta, "finish_reason": finish.map(Value::from).unwrap_or(Value::Null)}]
     })
 }
 
@@ -1022,7 +1170,10 @@ mod tests {
         assert_eq!(map_gemini_finish("STOP"), "stop");
         assert_eq!(map_gemini_finish("MAX_TOKENS"), "length");
         assert_eq!(map_gemini_finish("SAFETY"), "content_filter");
-        assert_eq!(map_gemini_finish("WEIRD"), "stop");
+        assert_eq!(map_gemini_finish("MALFORMED_FUNCTION_CALL"), "content_filter");
+        assert_eq!(map_gemini_finish("OTHER"), "content_filter");
+        // An unrecognised finish reason must not claim a clean stop.
+        assert_eq!(map_gemini_finish("WEIRD"), "content_filter");
     }
 }
 
@@ -1222,4 +1373,27 @@ mod api_compat_edge_tests {
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0]["choices"][0]["finish_reason"], "content_filter");
     }
+
+    #[test]
+    fn roxy1_gemini_n_seed_penalties_logprobs_and_multi_candidate() {
+        let g = openai_request_to_gemini(&json!({
+            "model": "m", "n": 3, "seed": 42, "logprobs": true, "top_logprobs": 5,
+            "frequency_penalty": 0.5, "presence_penalty": -0.5,
+            "messages": [{"role": "user", "content": "hi"}]
+        }));
+        let cfg = &g["generationConfig"];
+        assert_eq!(cfg["candidateCount"], 3);
+        assert_eq!(cfg["seed"], 42);
+        assert_eq!(cfg["responseLogprobs"], true);
+        assert_eq!(cfg["frequencyPenalty"], 0.5);
+
+        let oai = gemini_response_to_openai(&json!({"candidates": [
+            {"content": {"parts": [{"text": "one"}]}, "finishReason": "STOP"},
+            {"content": {"parts": [{"text": "two"}]}, "finishReason": "STOP"}
+        ]}), "m");
+        assert_eq!(oai["choices"].as_array().unwrap().len(), 2);
+        assert_eq!(oai["choices"][1]["index"], 1);
+        assert!(oai["created"].as_i64().unwrap() > 0);
+    }
+
 }

@@ -10,8 +10,29 @@
 use crate::errors::ApiError;
 use axum::body::Bytes;
 use axum::extract::{FromRequest, Request};
-use axum::http::{header::CONTENT_LENGTH, StatusCode};
+use axum::http::{
+    header::{CONTENT_ENCODING, CONTENT_LENGTH},
+    StatusCode,
+};
 use axum::response::{IntoResponse, Response};
+
+/// Parse a JSON request body: a UTF-8 BOM is tolerated (several
+/// Windows-era clients emit one), everything else malformed — lone
+/// surrogates included — is a graceful 400 naming `body`, never a
+/// forwarded-upstream 502.
+pub fn parse_json_body(bytes: &[u8]) -> Result<serde_json::Value, ApiError> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    serde_json::from_slice(bytes).map_err(|e| {
+        ApiError::invalid_param(
+            "body",
+            format!(
+                "invalid JSON body at line {} column {}",
+                e.line(),
+                e.column()
+            ),
+        )
+    })
+}
 
 /// Request body cap, mirrored into request extensions by the router so the
 /// rejection path can report the configured limit.
@@ -20,6 +41,17 @@ pub struct MaxBodyBytes(pub usize);
 
 /// `Bytes` with an OpenAI-shaped over-limit rejection.
 pub struct ApiBytes(pub Bytes);
+
+fn decode_gzip(bytes: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+    let mut out = Vec::new();
+    decoder
+        .by_ref()
+        .take(cap as u64 + 1)
+        .read_to_end(&mut out)?;
+    Ok(out)
+}
 
 impl<S> FromRequest<S> for ApiBytes
 where
@@ -37,13 +69,63 @@ where
         // The rejection renders before any handler runs, so the inbound
         // shape comes from the path: Anthropic clients get Anthropic's
         // envelope even for an over-limit body.
-        let format = crate::format::detect_format_from_endpoint(req.uri().path());
+        let path = req.uri().path().to_string();
+        let format = crate::format::detect_format_from_endpoint(&path);
+        let context_bound = matches!(
+            path.as_str(),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/messages"
+                | "/v1/messages/count_tokens" | "/v1/responses"
+        );
+        let encoding = req
+            .headers()
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.trim().to_ascii_lowercase());
         match Bytes::from_request(req, state).await {
-            Ok(bytes) => Ok(Self(bytes)),
+            Ok(bytes) => match encoding.as_deref() {
+                None | Some("") | Some("identity") => Ok(Self(bytes)),
+                Some("gzip") | Some("x-gzip") => {
+                    // Decompressed size is capped at the same body
+                    // limit: a zip bomb must not expand past the cap
+                    // the compressed form was admitted under. Large
+                    // bodies decode on a blocking thread, not a
+                    // tokio worker.
+                    let cap = limit.unwrap_or(crate::config::DEFAULT_MAX_BODY_BYTES);
+                    let decoded = if bytes.len() > 64 * 1024 {
+                        let owned = bytes.clone();
+                        tokio::task::spawn_blocking(move || decode_gzip(&owned, cap))
+                            .await
+                            .unwrap_or_else(|e| {
+                                Err(std::io::Error::other(e.to_string()))
+                            })
+                    } else {
+                        decode_gzip(&bytes, cap)
+                    };
+                    match decoded {
+                        Ok(out) if out.len() > cap => Err(
+                            ApiError::request_too_large(cap, Some(out.len()))
+                                .into_response_for(format),
+                        ),
+                        Ok(out) => Ok(Self(Bytes::from(out))),
+                        Err(e) => Err(ApiError::new(
+                            400,
+                            format!("invalid gzip request body: {e}"),
+                        )
+                        .into_response_for(format)),
+                    }
+                }
+                Some(other) => Err(ApiError::new(
+                    415,
+                    format!(
+                        "unsupported content-encoding '{other}'; send identity or gzip"
+                    ),
+                )
+                .into_response_for(format)),
+            },
             Err(rejection) => {
                 if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     let limit = limit.unwrap_or(crate::config::DEFAULT_MAX_BODY_BYTES);
-                    return Err(ApiError::request_too_large(limit, declared).into_response_for(format));
+                    return Err(ApiError::request_too_large_for(limit, declared, context_bound).into_response_for(format));
                 }
                 Err((rejection.status(), rejection.body_text()).into_response())
             }

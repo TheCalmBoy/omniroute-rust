@@ -13,7 +13,12 @@ async fn spawn(state: Arc<AppState>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     format!("http://{addr}")
 }
@@ -77,6 +82,7 @@ async fn concurrent_pool_and_connection_writes_all_survive() {
                     "name": format!("acct-{i}"),
                     "api_key": format!("sk-swarm-{i}"),
                     "base_url": "http://127.0.0.1:9/v1",
+                    "allowInternal": true,
                     "models": ["model-a"],
                     "enabled": true,
                 }))

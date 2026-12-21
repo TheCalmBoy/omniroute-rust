@@ -80,6 +80,8 @@ pub struct SnapshotList {
 pub struct FullQuery {
     #[serde(default)]
     pub full: String,
+    #[serde(default)]
+    pub redacted: String,
     /// Server-side document filter: `documents=settings.json,combos.json`.
     /// Only the named documents are read, so an unselected secret-bearing
     /// document is never transferred to the browser to be dropped there.
@@ -94,6 +96,10 @@ pub struct FullQuery {
 impl FullQuery {
     pub fn full(&self) -> Result<bool, ApiError> {
         bool_flag(&self.full)
+    }
+
+    pub fn redacted(&self) -> Result<bool, ApiError> {
+        bool_flag(&self.redacted)
     }
 
     /// The selected document names, or `None` for "every tracked document".
@@ -137,41 +143,19 @@ fn parse_documents(
 
 /// The app-level helpers used by the query-string parsing below.
 #[derive(Deserialize, Default)]
-pub struct Flags {
+#[serde(deny_unknown_fields)]
+pub struct RestoreQuery {
     #[serde(default)]
     pub allow_redacted: String,
     #[serde(default)]
     pub dry_run: String,
-}
-
-#[derive(Deserialize, Default)]
-pub struct RestoreQuery {
-    /// Accept a redacted backup, writing masked placeholders over live secrets.
-    #[serde(flatten)]
-    pub flags: Flags,
-    /// Kept so `restore?dry_run=1` is accepted as `dry_run=1` on any parser
-    /// that hands back raw strings rather than typed bools.
-    #[serde(default)]
-    pub dry_run_raw: String,
-    #[serde(default)]
-    pub allow_redacted_raw: String,
     /// Sqlite restore only: merge|replace (ignored for JSON backups).
     #[serde(default)]
     pub mode: String,
     #[serde(default)]
     pub allow_without_credentials: String,
-    /// Sqlite restore only: comma-separated import categories
-    /// (accounts,combos,api_keys,usage,proxies,settings,aliases,models,
-    /// compression). Absent = import everything the database carries.
     #[serde(default)]
     pub categories: String,
-    /// JSON restore only: comma-separated document names to restore
-    /// (`documents=combos.json,settings.json`, `history.db` selects the
-    /// history snapshot). Absent = every document the backup carries.
-    /// Unselected documents are dropped before validation, so a broken
-    /// or redacted document the operator unticked cannot block or
-    /// overwrite the selected ones. Ignored for sqlite uploads, which
-    /// select by `categories=`.
     #[serde(default)]
     pub documents: Option<String>,
     #[serde(default)]
@@ -180,12 +164,11 @@ pub struct RestoreQuery {
 
 impl RestoreQuery {
     pub fn allow_redacted(&self) -> Result<bool, ApiError> {
-        Ok(bool_flag(&self.flags.allow_redacted)?
-            || bool_flag(&self.allow_redacted_raw)?)
+        bool_flag(&self.allow_redacted)
     }
 
     pub fn dry_run(&self) -> Result<bool, ApiError> {
-        Ok(bool_flag(&self.flags.dry_run)? || bool_flag(&self.dry_run_raw)?)
+        bool_flag(&self.dry_run)
     }
 
     pub fn documents(&self) -> Result<Option<Vec<String>>, ApiError> {
@@ -440,7 +423,7 @@ pub async fn list(
     let snapshots = list_snapshots(&state.config.data_dir);
     let total_bytes: u64 = snapshots.iter().map(|s| s.bytes).sum();
     Ok(Json(SnapshotList {
-        data_dir: state.config.data_dir.display().to_string(),
+        data_dir: state.config.data_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         format_version: FORMAT_VERSION,
         snapshots,
         total_bytes,
@@ -580,8 +563,14 @@ async fn stream_upload(
         .await
         .map_err(|e| internal(format_args!("create upload temp file: {e}")))?;
     let mut upload = UploadTemp { path, head: Vec::new(), bytes: 0 };
-    // No arbitrary cap (backups reach gigabytes); only refuse when the
-    // declared size plainly exceeds free disk, with headroom to spare.
+    // Streaming cap: backups reach gigabytes, so the bound is free
+    // disk minus a reserve (16 GiB hard ceiling when free space is
+    // unknown) — enforced during streaming, so a chunked body with no
+    // declared length cannot fill the disk.
+    let upload_limit = available_disk_bytes(data_dir)
+        .map(|avail| avail.saturating_sub(256 * 1024 * 1024))
+        .unwrap_or(16 * 1024 * 1024 * 1024)
+        .min(16 * 1024 * 1024 * 1024);
     if let Some(declared) = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
@@ -604,6 +593,14 @@ async fn stream_upload(
             ApiError::new(400, format!("upload interrupted after {} bytes: {e}", upload.bytes))
         })?;
         upload.bytes += chunk.len() as u64;
+        if upload.bytes > upload_limit {
+            return Err(ApiError::new(
+                507,
+                format!(
+                    "upload exceeds the {upload_limit}-byte streaming limit (free disk minus reserve); refusing to fill the disk"
+                ),
+            ));
+        }
         if upload.head.len() < 100 {
             let take = (100 - upload.head.len()).min(chunk.len());
             upload.head.extend_from_slice(&chunk[..take]);
@@ -775,6 +772,21 @@ pub async fn inspect(
     Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
 }
 
+/// Reload in-memory stores after a restore so restored keys/connections/
+/// combos/settings are live immediately and the next mutation cannot
+/// overwrite the restore with stale state. History still needs restart.
+fn reload_after_restore(state: &Arc<AppState>) {
+    state.api_keys.reload();
+    state.provider_connections.reload();
+    state.combos.reload();
+    let settings =
+        crate::server::settings_store::SettingsStore::new(&state.config.data_dir).load();
+    state.refresh_settings(&settings);
+    // Auth record is re-read on next session check, evicting sessions
+    // minted under the pre-restore password.
+    let _ = state.auth.is_default_password();
+}
+
 fn report_json(r: &RestoreReport) -> serde_json::Value {
     serde_json::to_value(r).unwrap_or(serde_json::json!({}))
 }
@@ -840,6 +852,7 @@ pub async fn restore_upload(
     }
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
         .map_err(bad_request)?;
+    reload_after_restore(&state);
     state.audit(
         "backup.restore",
         format!("format=json mode={}", backup.mode),
@@ -881,7 +894,8 @@ pub async fn restore_saved(
     }
     let _guard = ApplyGuard::acquire(&state.backup_apply)?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
-    .map_err(bad_request)?;
+        .map_err(bad_request)?;
+    reload_after_restore(&state);
     state.audit(
         "backup.restore",
         format!("format=snapshot id={id} mode={}", backup.mode),
@@ -920,6 +934,18 @@ pub async fn get_snapshot(
             "this snapshot was stored redacted; full=1 cannot unmask it",
         ));
     }
+    // A full snapshot is every credential in one click: require the
+    // explicit full=1 confirmation, or serve the redacted rendering.
+    let backup = if q.redacted()? {
+        backup.redacted_copy().map_err(bad_request)?
+    } else if !backup.is_redacted() && !q.full()? {
+        return Err(ApiError::new(
+            400,
+            "this snapshot contains full secrets; pass full=1 to confirm, or redacted=1 for a masked copy",
+        ));
+    } else {
+        backup
+    };
     let backup = match q.documents()? {
         Some(documents) => backup.filtered(&documents).map_err(bad_request)?,
         None => backup,
@@ -1001,23 +1027,6 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/v1/backup/import-progress", get(import_progress))
         .route("/v1/backup/{id}/restore", post(restore_saved))
         .route("/v1/backup/{id}", get(get_snapshot).delete(delete_snapshot))
-}
-
-/// Compile-time check that the routes match what the dashboard expects: both
-/// `/v1/backup/{id}` (GET download, DELETE) and its `/restore` sub-route are
-/// registered. Ids are filenames and never contain `/`, and axum resolves the
-/// longer match first, so the two cannot collide.
-#[allow(dead_code)]
-fn _route_names_are_stable() {
-    let _ = [
-        "/v1/backup",
-        "/v1/backup/export",
-        "/v1/backup/inspect",
-        "/v1/backup/restore",
-        "/v1/backup/import-sqlite",
-        "/v1/backup/{id}",
-        "/v1/backup/{id}/restore",
-    ];
 }
 
 #[cfg(test)]

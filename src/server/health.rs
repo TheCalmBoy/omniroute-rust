@@ -110,7 +110,19 @@ fn readiness(backend: &str, dropped: u64) -> (bool, bool) {
 /// a dependency the gateway needs is down (history writer disabled).
 pub async fn readyz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let writer = state.history_stats();
-    let (ready, degraded) = readiness(writer.backend, writer.dropped);
+    let (mut ready, mut degraded) = readiness(writer.backend, writer.dropped);
+    // A deleted/read-only data dir or a corrupt auth/key store is not
+    // "ready": writes would vanish or fail while probes stay green.
+    let data_dir_ok = std::fs::metadata(&state.config.data_dir)
+        .is_ok_and(|m| m.is_dir() && !m.permissions().readonly());
+    let store_error = state.auth.load_error().is_some() || state.api_keys.load_error().is_some();
+    if !data_dir_ok {
+        ready = false;
+        degraded = true;
+    }
+    if store_error {
+        degraded = true;
+    }
     let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     if wants_json(&headers) {
         let mut body = identity_json(if ready { "ready" } else { "not_ready" });
@@ -126,6 +138,8 @@ pub async fn readyz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
                 "degraded": degraded,
             },
             "providers_with_keys": state.providers_with_keys().len(),
+            "data_dir": { "present_writable": data_dir_ok },
+            "stores": { "load_error": store_error },
         });
         (status, identity_headers(), axum::Json(body)).into_response()
     } else if ready {

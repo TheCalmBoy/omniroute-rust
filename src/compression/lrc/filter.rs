@@ -301,9 +301,28 @@ fn truncate_long_lines(text: &str, max_chars: usize) -> (String, bool) {
     for line in text.lines() {
         let n = line.chars().count();
         if n > max_chars {
-            let mut cut: String = line.chars().take(max_chars).collect();
-            cut.push_str(&format!("…[+{} chars]", n - max_chars));
-            out.push(cut);
+            // A protected marker near the end (trailing ERROR/FATAL)
+            // must survive: keep head + tail around the elision.
+            let lower = line.to_ascii_lowercase();
+            let protected = ["error", "fatal", "panic", "exception", "failed"]
+                .iter()
+                .any(|m| lower.rfind(m).is_some_and(|at| at > max_chars / 2));
+            if protected && max_chars >= 40 {
+                let head: String = line.chars().take(max_chars / 2).collect();
+                let tail: String = line
+                    .chars()
+                    .rev()
+                    .take(max_chars / 2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                out.push(format!("{head}…[+{} chars]…{tail}", n - max_chars));
+            } else {
+                let mut cut: String = line.chars().take(max_chars).collect();
+                cut.push_str(&format!("…[+{} chars]", n - max_chars));
+                out.push(cut);
+            }
         } else {
             out.push(line.to_string());
         }
@@ -531,11 +550,35 @@ fn compress_json_payload(
     // sequence is a *log*, so its ends carry the same signal as a log's.
     let head = cfg.head_lines.min(lines.len());
     let tail = cfg.tail_lines.min(lines.len().saturating_sub(head));
-    let dropped = lines.len().saturating_sub(head + tail);
+    // Protected records (error/fatal level) in the dropped middle are
+    // kept in document order; a FATAL record must never be elided
+    // silently. If there are too many to keep, stay verbatim.
+    let middle = &lines[head..lines.len().saturating_sub(tail)];
+    let is_protected = |line: &str| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("\"level\":\"error\"")
+            || lower.contains("\"level\": \"error\"")
+            || lower.contains("\"level\":\"fatal\"")
+            || lower.contains("\"level\": \"fatal\"")
+            || lower.contains("\"level\":50")
+            || lower.contains("\"level\": 50")
+            || lower.contains("\"level\":60")
+            || lower.contains("\"level\": 60")
+            || lower.contains("fatal")
+            || lower.contains("\"severity\":\"error\"")
+    };
+    let protected: Vec<&str> = middle.iter().copied().filter(|l| is_protected(l)).collect();
+    if protected.len() > 50 {
+        return None;
+    }
+    let dropped = lines
+        .len()
+        .saturating_sub(head + tail + protected.len());
     if dropped == 0 {
         return None;
     }
     let mut kept: Vec<&str> = lines[..head].to_vec();
+    kept.extend_from_slice(&protected);
     kept.extend_from_slice(&lines[lines.len() - tail..]);
     // The marker is emitted *after* the sequence, and it is itself a JSON
     // *value* (a string). A JSON sequence must stay a pure sequence of

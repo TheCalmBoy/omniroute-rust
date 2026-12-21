@@ -13,7 +13,12 @@ async fn spawn(state: Arc<AppState>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .unwrap();
     });
     format!("http://{addr}")
 }
@@ -200,7 +205,7 @@ async fn mcp_tool_calls_return_structured_content_and_audit() {
     assert!(result["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("\"models\""));
+        .contains("untrusted"));
 
     let body = call_tool(
         &client,

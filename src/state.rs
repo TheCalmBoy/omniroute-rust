@@ -38,6 +38,10 @@ pub struct AccountCredential {
     /// exit's upstream quota bucket. `None` keeps the direct dial this gateway
     /// has always used.
     pub proxy_url: Option<String>,
+    /// Operator-designated free account (see
+    /// `ProviderConnection::free_lane_account`): the only managed
+    /// credentials the OpenCode free lane may impersonate with.
+    pub free_lane_account: bool,
 }
 
 impl std::fmt::Debug for AccountCredential {
@@ -235,11 +239,45 @@ impl TokenUsage {
 /// The cache counters ride along with the totals: a provider that reports
 /// caching puts them in a nested object, and dropping them here is what kept
 /// the dashboard from showing a cache column.
+fn sanitize_usage(mut u: TokenUsage) -> TokenUsage {
+    // Sub-counters cannot exceed their totals; neurons are finite and
+    // non-negative. A fabricated/partial usage must not poison sums.
+    u.cache_read = u.cache_read.min(u.prompt);
+    u.cache_write = u.cache_write.min(u.prompt);
+    u.reasoning = u.reasoning.min(u.completion);
+    if !u.neurons.is_finite() || u.neurons < 0.0 {
+        u.neurons = 0.0;
+    }
+    u.neurons = u.neurons.min(1e12);
+    u
+}
+
 pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
-    let num = |x: &serde_json::Value| {
-        x.as_u64()
+    sanitize_usage(usage_from_value_raw(v))
+}
+
+fn usage_from_value_raw(v: &serde_json::Value) -> TokenUsage {
+    // Coerce float/string usage some providers emit, clamp negatives and
+    // absurd magnitudes: discarding a float usage under-billed ~59x, and
+    // a verbatim u64::MAX poisoned every aggregate it touched.
+    let num = |x: &serde_json::Value| -> u64 {
+        const MAX_USAGE_TOKENS: u64 = 100_000_000;
+        let value = x
+            .as_u64()
             .or_else(|| x.as_i64().map(|i| i.max(0) as u64))
-            .unwrap_or(0)
+            .or_else(|| {
+                x.as_f64()
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| f as u64)
+            })
+            .or_else(|| {
+                x.as_str()
+                    .and_then(|text| text.trim().parse::<f64>().ok())
+                    .filter(|f| f.is_finite() && *f > 0.0)
+                    .map(|f| f as u64)
+            })
+            .unwrap_or(0);
+        value.min(MAX_USAGE_TOKENS)
     };
     let get = |obj: &serde_json::Value, key: &str| num(obj.get(key).unwrap_or(&serde_json::Value::Null));
     // openai / openai-compatible
@@ -262,15 +300,33 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
                 neurons: u.get("neurons").and_then(|n| n.as_f64()).unwrap_or(0.0),
             };
         }
-        // anthropic naming
+        // anthropic naming: input_tokens is the *fresh* leg only; cache
+        // reads/writes are additional prompt tokens. Prompt must carry
+        // all three or quota under-counts and cost_usd (which subtracts
+        // cache_read from prompt) under-bills the fresh leg too.
         let input = get(u, "input_tokens");
         let output = get(u, "output_tokens");
         if input > 0 || output > 0 {
+            let cache_read = get(u, "cache_read_input_tokens");
+            let cache_write = get(u, "cache_creation_input_tokens");
             return TokenUsage {
-                prompt: input,
+                prompt: input.saturating_add(cache_read).saturating_add(cache_write),
                 completion: output,
-                cache_read: get(u, "cache_read_input_tokens"),
-                cache_write: get(u, "cache_creation_input_tokens"),
+                cache_read,
+                cache_write,
+                reasoning: 0,
+                neurons: 0.0,
+            };
+        }
+        // total-only usage: attribute it all to prompt rather than
+        // discarding a real charge.
+        let total = get(u, "total_tokens");
+        if total > 0 {
+            return TokenUsage {
+                prompt: total,
+                completion: 0,
+                cache_read: 0,
+                cache_write: 0,
                 reasoning: 0,
                 neurons: 0.0,
             };
@@ -281,12 +337,15 @@ pub fn usage_from_value(v: &serde_json::Value) -> TokenUsage {
         let prompt = get(u, "promptTokenCount");
         let completion = get(u, "candidatesTokenCount");
         if prompt > 0 || completion > 0 {
+            // Thinking tokens are billed output Gemini reports outside
+            // candidatesTokenCount; completion must include them.
+            let thoughts = get(u, "thoughtsTokenCount");
             return TokenUsage {
                 prompt,
-                completion,
+                completion: completion.saturating_add(thoughts),
                 cache_read: get(u, "cachedContentTokenCount"),
                 cache_write: 0,
-                reasoning: get(u, "thoughtsTokenCount"),
+                reasoning: thoughts,
                 neurons: 0.0,
             };
         }
@@ -307,6 +366,24 @@ pub struct AuditEntry {
     pub action: String,
     pub detail: String,
     pub ok: bool,
+    /// Credential class that performed the action (`operator-session`,
+    /// `master-key`, `admin-key:<name>`, `api-key:<name>`, `anonymous`,
+    /// `system` for non-request callers). Empty on rows written before
+    /// actor tracking existed.
+    #[serde(default)]
+    pub actor: String,
+    /// Peer IP of the request that performed the action (the TCP peer,
+    /// never a forwarded-for header a caller can forge). Empty when
+    /// unknown / pre-tracking rows.
+    #[serde(default)]
+    pub ip: String,
+}
+
+tokio::task_local! {
+    /// `(actor, ip)` of the request currently being served, set by the
+    /// router middleware so every `audit()` call inside a handler is
+    /// attributed without threading headers through each call site.
+    pub static AUDIT_ACTOR: (String, String);
 }
 
 /// Live runtime view of one provider connection.
@@ -503,17 +580,21 @@ fn load_model_aggregates(
     }
     let mut map: std::collections::HashMap<(String, String), ModelAggregate> =
         std::collections::HashMap::new();
-    for record in history.recent(AUDIT_RETENTION_DAYS) {
+    // Streamed, not materialized: a first boot over an imported
+    // 30-day history must not build a Vec of every record just to
+    // fold it into aggregates.
+    history.for_each_recent(AUDIT_RETENTION_DAYS, &mut |record| {
         if record.combo_known {
-            if let (Some(combo), Some(model)) = (record.combo, record.routed_model) {
-                if map.len() < MAX_AGGREGATES || map.contains_key(&(combo.clone(), model.clone())) {
-                    map.entry((combo, model))
+            if let (Some(combo), Some(model)) = (&record.combo, &record.routed_model) {
+                let key = (combo.clone(), model.clone());
+                if map.len() < MAX_AGGREGATES || map.contains_key(&key) {
+                    map.entry(key)
                         .or_default()
                         .record(record.status, record.latency_ms);
                 }
             }
         }
-    }
+    });
     map
 }
 
@@ -603,6 +684,7 @@ impl AppState {
                     force_responses_upstream: c.force_responses_upstream,
                     chat_path: c.chat_path.clone(),
                     proxy_url: c.proxy_url.clone(),
+                    free_lane_account: c.free_lane_account,
                 });
             let cred = crate::config::ProviderCredentials {
                 api_key: c.api_key.clone(),
@@ -632,11 +714,20 @@ impl AppState {
         // start writing elided tool content to disk on upgrade.
         // The directory is defaulted only when the operator
         // explicitly enables dump via POST /v1/compression.
-        let auth_store = crate::server::security::AuthStore::new(
-            &config.data_dir,
-            config.admin_password.clone(),
-        );
-        let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
+        let (auth_store, api_key_store) = if crate::read_only_mode() {
+            (
+                crate::server::security::AuthStore::new_read_only(&config.data_dir),
+                crate::server::security::ApiKeyStore::new_read_only(&config.data_dir),
+            )
+        } else {
+            (
+                crate::server::security::AuthStore::new(
+                    &config.data_dir,
+                    config.admin_password.clone(),
+                ),
+                crate::server::security::ApiKeyStore::new(&config.data_dir),
+            )
+        };
         let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
             .load();
         if settings_doc.group_live("runtime_limits") {
@@ -657,10 +748,17 @@ impl AppState {
                 .history_retention_days
                 .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS)
         };
-        let history = crate::history::HistoryWriter::start(
-            config.data_dir.clone(),
-            history_retention_days,
-        );
+        let history = if crate::read_only_mode() {
+            crate::history::HistoryWriter::start_read_only(
+                config.data_dir.clone(),
+                history_retention_days,
+            )
+        } else {
+            crate::history::HistoryWriter::start(
+                config.data_dir.clone(),
+                history_retention_days,
+            )
+        };
         let data_dir_for_stores = config.data_dir.clone();
         // Quota limits are read once at boot; the file is the only source, so an
         // installation without one keeps the tracker inert (every check returns
@@ -867,6 +965,7 @@ impl AppState {
             log_level: "info".into(),
             cors_allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
+            trusted_proxies: Vec::new(),
             admin_password: None,
             history_retention_days: None,
         };
@@ -1056,24 +1155,29 @@ impl AppState {
         if let Some(key_id) = entry.api_key_id.as_deref() {
             if let Some(key) = self.api_keys.by_id(key_id) {
                 no_log = key.no_log;
-                if entry.status < 400
+                // Settle spend for routed attempts even when the stream
+                // failed mid-flight: quota is charged there, and the
+                // operator may still be billed upstream. Unrouted
+                // rejections (routed_model None) never dispatched.
+                if entry.routed_model.is_some()
                     && (entry.prompt_tokens > 0 || entry.completion_tokens > 0)
                 {
                     let routed = entry.routed_model.as_deref().unwrap_or(&entry.model);
                     let model = routed.rsplit('/').next().unwrap_or(routed);
-                    let cost = entry
-                        .provider
-                        .as_deref()
-                        .and_then(|provider| crate::model_catalog::lookup(provider, model))
-                        .and_then(|catalog| catalog.cost)
-                        .and_then(|cost| {
-                            cost.cost_usd(
-                                entry.prompt_tokens,
-                                entry.completion_tokens,
-                                entry.cache_read_tokens,
-                                entry.cache_write_tokens,
-                            )
-                        });
+                    let cost = match entry.provider.as_deref() {
+                        Some("ollama" | "lmstudio" | "vllm" | "ollama-local") => Some(0.0),
+                        Some(provider) => crate::model_catalog::lookup(provider, model)
+                            .and_then(|catalog| catalog.cost)
+                            .and_then(|cost| {
+                                cost.cost_usd(
+                                    entry.prompt_tokens,
+                                    entry.completion_tokens,
+                                    entry.cache_read_tokens,
+                                    entry.cache_write_tokens,
+                                )
+                            }),
+                        None => None,
+                    };
                     self.api_keys.record_spend(key_id, cost);
                 }
             }
@@ -1122,9 +1226,16 @@ impl AppState {
                         combo.to_string(),
                         entry.routed_model.clone().unwrap_or_default(),
                     );
-                    map.entry(key)
-                        .or_default()
-                        .record(entry.status, entry.latency_ms);
+                    // Bounded live map: combo/model strings are
+                    // caller-influenced, so a flood of distinct names
+                    // must not grow this without limit. Existing keys
+                    // keep counting; new keys past the cap are dropped
+                    // (the durable history still has every row).
+                    if map.len() < MAX_AGGREGATES || map.contains_key(&key) {
+                        map.entry(key)
+                            .or_default()
+                            .record(entry.status, entry.latency_ms);
+                    }
                 }
             }
         }
@@ -1277,6 +1388,9 @@ impl AppState {
     pub fn audit(&self, action: &str, detail: impl Into<String>, ok: bool) {
         // Bounded fields: the audit trail is durable now, so a caller
         // passing an unbounded string must not grow it without limit.
+        let (actor, ip) = AUDIT_ACTOR
+            .try_with(|ctx| ctx.clone())
+            .unwrap_or_else(|_| ("system".to_string(), String::new()));
         let entry = AuditEntry {
             ts_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1285,6 +1399,8 @@ impl AppState {
             action: action.chars().take(128).collect(),
             detail: detail.into().chars().take(512).collect(),
             ok,
+            actor: actor.chars().take(128).collect(),
+            ip: ip.chars().take(64).collect(),
         };
         // Durable copy first, synchronously (SQLite insert, or legacy
         // JSONL append in fallback): management actions are rare and an
@@ -1300,6 +1416,9 @@ impl AppState {
 
     /// Debounced atomic snapshot of cumulative aggregates.
     fn maybe_save_aggregates(&self, force: bool) {
+        if crate::read_only_mode() {
+            return;
+        }
         let now = crate::router::quota::now_ms();
         {
             let mut save = self
@@ -1317,14 +1436,25 @@ impl AppState {
             .model_aggregates
             .lock()
             .map(|map| {
-                map.iter()
-                    .take(MAX_AGGREGATES)
+                // Deterministic: busiest aggregates survive the cap,
+                // not whichever HashMap iteration order picks.
+                let mut rows: Vec<PersistedAggregate> = map
+                    .iter()
                     .map(|((combo, model), aggregate)| PersistedAggregate {
                         combo: combo.clone(),
                         model: model.clone(),
                         aggregate: *aggregate,
                     })
-                    .collect()
+                    .collect();
+                rows.sort_by(|a, b| {
+                    b.aggregate
+                        .requests
+                        .cmp(&a.aggregate.requests)
+                        .then_with(|| a.combo.cmp(&b.combo))
+                        .then_with(|| a.model.cmp(&b.model))
+                });
+                rows.truncate(MAX_AGGREGATES);
+                rows
             })
             .unwrap_or_default();
         if rows.is_empty() {
@@ -1334,13 +1464,7 @@ impl AppState {
         if let Some(parent) = self.aggregates_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = self.aggregates_file.with_extension("json.tmp");
-        use std::io::Write;
-        let written = std::fs::File::create(&tmp).and_then(|mut f| {
-            f.write_all(text.as_bytes())?;
-            f.sync_all()
-        });
-        let renamed = written.and_then(|()| std::fs::rename(&tmp, &self.aggregates_file));
+        let renamed = crate::write_secret_file(&self.aggregates_file, &text);
         if let Err(e) = renamed {
             tracing::warn!(path = %self.aggregates_file.display(), error = %e,
                 "failed to persist model aggregates; will retry");
@@ -1353,6 +1477,12 @@ impl AppState {
 
     /// Force-persist aggregates + quota/ratelimit usage (shutdown hook).
     pub fn flush_persisted_state(&self) {
+        // Key counters/spend are dirty in memory between touches;
+        // shutdown/periodic flush must include them or a crash rolls
+        // spend back.
+        if let Err(e) = self.api_keys.flush() {
+            tracing::warn!(error = %e, "failed to flush api key counters");
+        }
         self.history.flush();
         self.maybe_save_aggregates(true);
         self.quota.flush_usage();
@@ -1485,15 +1615,23 @@ impl AppState {
                 }
             }
         }
-        let mut pools = self
-            .account_pools
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if accounts.is_empty() {
-            pools.remove(provider);
-        } else {
-            pools.insert(provider.to_string(), accounts);
+        {
+            let mut pools = self
+                .account_pools
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if accounts.is_empty() {
+                pools.remove(provider);
+            } else {
+                pools.insert(provider.to_string(), accounts);
+            }
         }
+        // The pool roster feeds /v1/models; its 2s serialized-body cache
+        // must not keep listing a deleted provider (or hide a new one).
+        self.dashboard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| !key.starts_with("models:"));
     }
 
     /// All accounts of a provider, in stable order (empty when the provider is
@@ -1807,6 +1945,7 @@ impl AppState {
             // compression_defaults being live made a lone Prompt-cache
             // edit a silent no-op.
             let applied = if let Ok(mut c) = self.compression_config.write() {
+                let before = serde_json::to_string(&*c).unwrap_or_default();
                 if settings.group_live("compression_defaults") {
                     let d = &settings.compression_defaults;
                     c.enabled = d.enabled;
@@ -1827,7 +1966,11 @@ impl AppState {
                     c.preserve_system_prompt =
                         settings.prompt_cache.preserve_system_prompt;
                 }
-                Some(c.clone())
+                // Change-gated persist: an unrelated settings PATCH
+                // republishes the whole document and must not
+                // rewrite omniroute.toml every time.
+                (serde_json::to_string(&*c).unwrap_or_default() != before)
+                    .then(|| c.clone())
             } else {
                 None
             };
@@ -2197,31 +2340,26 @@ impl AppState {
     }
 
     /// Persist the gateway-wide system prompt (empty/None clears it).
-    pub fn set_custom_system_prompt(&self, value: Option<String>) {
+    pub fn set_custom_system_prompt(&self, value: Option<String>) -> Result<(), String> {
+        let path = custom_prompt_path(&self.config.data_dir);
+        // Persist first: a failed write is a failed save, not a
+        // success that reverts on restart.
+        match &value {
+            Some(v) => crate::write_secret_file(&path, v)
+                .map_err(|e| format!("failed to persist custom system prompt: {e}"))?,
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("failed to delete custom system prompt file: {e}"))
+                }
+            },
+        }
         *self
             .system_prompt
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = value.clone();
-        let path = custom_prompt_path(&self.config.data_dir);
-        match value {
-            Some(v) => {
-                if let Err(e) = std::fs::write(&path, v) {
-                    tracing::warn!(path = %path.display(), error = %e,
-                        "failed to persist custom system prompt; it will revert on restart");
-                } else if let Err(e) = crate::set_file_mode_600(&path) {
-                    tracing::warn!(path = %path.display(), error = %e,
-                        "failed to restrict custom system prompt file permissions");
-                }
-            }
-            None => {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(path = %path.display(), error = %e,
-                            "failed to delete custom system prompt file; it will return on restart");
-                    }
-                }
-            }
-        }
+            .unwrap_or_else(|e| e.into_inner()) = value;
+        Ok(())
     }
 }
 
@@ -2812,6 +2950,7 @@ mod tests {
         state.refresh_account_pool(
             "opencode-go",
             vec![AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-a".into(),
                 name: "primary".into(),
                 api_key: Some("key-a".into()),
@@ -3225,5 +3364,32 @@ mod tests {
             state.selection_config.read().unwrap().affinity_ttl_seconds,
             900
         );
+    }
+
+    #[test]
+    fn usage_parsing_coerces_and_counts_cache_and_thinking() {
+        let anthropic = usage_from_value(&serde_json::json!({
+            "usage": {"input_tokens": 100, "output_tokens": 10,
+                      "cache_read_input_tokens": 900,
+                      "cache_creation_input_tokens": 50}
+        }));
+        assert_eq!(anthropic.prompt, 1050);
+        assert_eq!(anthropic.cache_read, 900);
+        let gemini = usage_from_value(&serde_json::json!({
+            "usageMetadata": {"promptTokenCount": 100, "candidatesTokenCount": 10,
+                              "thoughtsTokenCount": 40, "cachedContentTokenCount": 5}
+        }));
+        assert_eq!(gemini.completion, 50);
+        assert_eq!(gemini.reasoning, 40);
+        let floaty = usage_from_value(&serde_json::json!({
+            "usage": {"prompt_tokens": 1234.0, "completion_tokens": "56"}
+        }));
+        assert_eq!(floaty.prompt, 1234);
+        assert_eq!(floaty.completion, 56);
+        let absurd = usage_from_value(&serde_json::json!({
+            "usage": {"prompt_tokens": u64::MAX, "completion_tokens": -5}
+        }));
+        assert!(absurd.prompt <= 100_000_000);
+        assert_eq!(absurd.completion, 0);
     }
 }

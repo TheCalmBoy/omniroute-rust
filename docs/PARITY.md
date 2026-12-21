@@ -3,8 +3,8 @@
 Reference: `diegosouzapw/OmniRoute` v3.8.x (shallow-clone analysis of the
 `open-sse/` gateway engine + `src/server` HTTP layer + `bin/cli`). The original
 project is ~14,400 files (Next.js desktop/PWA/UI, 352+ provider-specific web
-executors, MCP/A2A, etc.). This repository is a **full Rust rewrite of the
-gateway core**. Item-by-item comparison below; 中文版见 [docs/zh/PARITY.md](zh/PARITY.md)。
+executors, MCP/A2A, etc.). This repository is a **Rust rewrite of the
+gateway core only** — not the whole product. Item-by-item comparison below; 中文版见 [docs/zh/PARITY.md](zh/PARITY.md)。
 
 ## 1. Endpoints
 
@@ -19,13 +19,13 @@ gateway core**. Item-by-item comparison below; 中文版见 [docs/zh/PARITY.md](
 | `POST /v1/images/{generations,edits,upscale}` | ✅ | ✅ | single-provider passthrough (`provider/model` prefix or `x-omniroute-provider` header); no IMAGE_PROVIDERS registry |
 | `POST /v1/audio/{transcriptions,translations,speech}`, `/v1/speech-to-text`, `/v1/text-to-speech` | ✅ | ✅ | **raw passthrough**: client body + content-type forwarded verbatim (multipart supported; provider from the `model` form field or header) |
 | `POST /v1/videos`, `/v1/videos/generations`, `/v1/music/generations`, `/v1/ocr`, `/v1/files` | ✅ | ✅ | passthrough (ocr/files accept multipart) |
-| `POST /v1/search` | ✅ | ✅ | normalized search (Tavily/Exa/Brave/Serper, `search/auto` failover); see [search-oauth.md](search-oauth.md) |
+| `POST /v1/search` | ✅ | ✅ | normalized search (7 providers: Tavily/Exa/Brave/Serper/Firecrawl/Jina/TinyFish, `search/auto` failover); see [search-oauth.md](search-oauth.md) |
 | `POST /mcp`, `omniroute mcp` | ✅ | ✅ | read-only MCP (JSON-RPC over HTTP + stdio, management-gated HTTP); tools list_models/list_combos/usage_summary/health/selection_stats/quota_learned |
 | `POST /v1/batches`, `GET /v1/batches`, `GET /v1/batches/{id}` | ✅ | ✅ | batches have no model field → provider via `x-omniroute-provider` header |
 | `GET /healthz /readyz /livez /api/health(/ping)` | ✅ | ✅ | same shapes (`ok\n` / JSON) |
 | Unknown paths | JSON 404 `unknown_route` | ✅ identical | never HTML |
 | `/v1/combos(/test)`, `/v1/providers`, `/v1/quotas` | ✅ | ✅ | combos read-only + dry-run test; providers/quotas aggregated from in-memory circuit state |
-| Management plane (dashboard session, CRUD, analytics) | ✅ | ✅ | Rust: session login + API keys + provider connections + analytics/audit/log-export (no database — JSON files + in-memory rings). See §11 |
+| Management plane (dashboard session, CRUD, analytics) | ✅ | ✅ | Rust: session login + API keys + provider connections + analytics/audit/log-export (JSON config/state files + SQLite request history/audit). See §11 |
 | Error shape | `{error:{message,type,code}}` | ✅ identical | matches `errorConfig.ts#ERROR_TYPES` |
 
 ### Multimodal image input (chat)
@@ -80,7 +80,7 @@ provider `sync-models` metadata → catalog snapshot → name heuristics.
 
 | Env var | Default | Meaning |
 |---|---|---|
-| `OMNIROUTE_MODEL_CATALOG_AUTOUPDATE` | true | Automatic background refresh |
+| `OMNIROUTE_MODEL_CATALOG_AUTOUPDATE` | false | Automatic background refresh |
 | `OMNIROUTE_MODEL_CATALOG_TTL_HOURS` | 24 | Refresh when older than this |
 | `OMNIROUTE_MODEL_CATALOG_URL` | `https://models.dev/api.json` | Upstream catalog |
 
@@ -91,16 +91,18 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 
 - Original `providerRegistry.ts` ≈ 240 providers (OAuth / web-reverse executors:
   antigravity, grok-web, deepseek-web, cursor, bedrock, vertex, ...).
-- The Rust version statically registers **151 providers by default**: 25
-  hand-written high-value entries plus 122 bulk-extracted plain-HTTP API-key
-  entries, the `codex`/`antigravity` subscription OAuth executors, and the
-  four search providers (`tavily`/`exa`/`brave`/`serper`). The `ollama` /
-  `lmstudio` local lanes are default-off and register only with
-  `OMNIROUTE_ENABLE_LOCAL_AI=1` (153 total). Bulk-extracted entries use
-  (format openai/openai-responses/claude/gemini, default executor, representable
-  key header, base URL verbatim from the original — including per-entry aliases,
-  claude `anthropic-version` headers and `chatPath` overrides), with URLs / auth
-  headers / URL suffixes (`?beta=true`) matching the original registry:
+- The Rust version statically registers **169 providers**: 122
+  bulk-extracted plain-HTTP API-key entries (OpenAI/OpenAI-Responses/
+  Claude/Gemini wire formats) plus hand-written entries, the
+  `ollama`/`lmstudio` local lanes and 12 operator-supplied local gateways
+  (`9router`, `vllm`, `llama-cpp`, …; base URL required upfront — there is
+  no `OMNIROUTE_ENABLE_LOCAL_AI` gate), the `codex`/`antigravity`
+  subscription OAuth executors, and 7 search providers (`tavily`, `exa`,
+  `brave`, `serper`, `firecrawl`, `jina`, `tinyfish`). A registered
+  provider does nothing until given a credential; the dashboard's
+  352-entry catalog is a directory of what could be connected, not 352
+  working integrations. Bulk-extracted entries use the original registry's
+  base URLs, auth headers and URL suffixes (`?beta=true`) verbatim:
   - anthropic: `https://api.anthropic.com/v1/messages?beta=true` + `x-api-key` + `anthropic-version: 2023-06-01`
   - gemini: `{base}/models/{m}:streamGenerateContent?alt=sse` + `x-goog-api-key`
   - kimi: `forceStream` (upstream always streams; the gateway folds back to JSON)
@@ -229,31 +231,36 @@ such as opencode-go select the wire format per known model.
   original's mitm subsystem port).
 - Credentials file is the original's `provider-credentials.json` (camelCase
   `apiKey`/`baseUrl` compatible; flat schema also accepted).
-- `.env` three-layer first-wins loading is the same.
-- CLI: the original ships ~88 subcommands (Electron tray, MCP stdio, dashboard
+- `.env` layering differs from the original: first-wins per key in the
+  order **process environment → `$DATA_DIR/.env` →
+  `~/.omniroute-rust/.env` → `cwd/.env`** (the original's `loadEnvFile`
+  puts files first). `OMNIROUTE_ADMIN_PASSWORD` and
+  `OMNIROUTE_HISTORY_RETENTION_DAYS` are process-env only.
+- CLI: the original ships ~88 subcommands (desktop tray, MCP stdio, dashboard
   management, backup/update, ...); the Rust version implements the core
   **9**: serve (default, `--port/--host/--no-open`)/status/stop/models/
   providers/combos/mcp/doctor/reset-password, with global
   `--output json|table/--api-key/--base-url` flags (`--port` is
   per-subcommand, not global). pidfile start/stop logic mirrors the original `processSupervisor`.
 
-## 9. Web dashboard / PWA / Tauri desktop shell
+## 9. Web dashboard / PWA / desktop shell
 
 The original's dashboard is a Next.js app (`src/app/(dashboard)`) wrapped by
-an Electron shell (`electron/main.js`: spawn server → wait `/healthz` →
-BrowserWindow + system tray + auto-updater). The Rust version replaces the
-Next.js runtime with an **embedded web dashboard served by the gateway
-itself** (no Node needed), plus a Tauri desktop shell:
+an Electron shell. The Rust version replaces the Next.js runtime with an
+**embedded web dashboard served by the gateway itself** (no Node needed)
+and the Electron shell with a **Tauri** shell (`src-tauri/`); the legacy
+Electron wrapper was deleted 2026-12.
 
 | Surface | Original | Rust |
 |---|---|---|
-| Dashboard UI | Next.js React app (dashboard settings/analytics/logs pages) | ✅ embedded single-page app at `/dashboard` (Preact, no build step): sidebar mirrors `sections.ts` 1:1 (10 sections, 8 groups, 94 items in original order), 76 pages (34 data-backed + 42 honest stubs, see §9), every page full content width; `/` redirects to `/dashboard` |
+| Dashboard UI | Next.js React app (~93 nav entries, 10 sections) | ✅ embedded single-page app at `/dashboard` (Preact, no build step): reduced gateway-focused sidebar, **24 nav entries (23 visible; Radar hidden as pending, 3 external links)** over **38 registered pages**, no stub pages; `/` redirects to `/dashboard`. See [PAGES.md](PAGES.md) |
+| Locales | 66 message packs | ⚠️ 2 served (`en`, `zh-CN`); the other 64 inherited packs were never served and were deleted 2026-12. zh-CN has 94 keys still rendering in English; no RTL layout |
 | PWA | installable dashboard | ✅ `manifest.webmanifest` (standalone) + service worker (`/dashboard/sw.js`, network-first, never caches `/v1/*` API) |
-| Desktop shell | Electron `electron/main.js` + tray + auto-updater + login/remote mode | ✅ Tauri `src-tauri/` (spawn gateway on loopback → `/healthz` readiness → window; tray open/restart/quit; close-hides-to-tray; crash restart; single-instance lock). Divergence: no auto-updater / remote login / credential inspection |
-| Request history | SQLite request-history DB | ✅ in-memory bounded ring buffer (last 500 requests) + `GET /v1/logs` |
+| Desktop shell | Electron `electron/main.js` + tray + auto-updater + login/remote mode | ✅ Tauri (`src-tauri/`): spawn gateway on loopback → `/healthz` readiness → window; tray open/restart/quit; close-hides-to-tray; crash restart; single-instance lock; reuses an already-running gateway. Divergence: no auto-updater / remote login / credential inspection |
+| Request history | SQLite request-history DB | ✅ SQLite history/audit store + in-memory ring for the live log view (`GET /v1/logs`) |
 | Runtime stats | dashboard analytics | ✅ `GET /v1/stats` (uptime, request/failure counters, process RSS via /proc) |
 | Compression management UI | compression settings pages | ✅ runtime-editable compression config: `GET/POST /v1/compression` (validated) + dashboard editor; boot values still come from toml/env |
-| Dashboard auth | dashboard JWT/session | ✅ account login: first deployment default admin password **CHANGEME** (parity); `POST /v1/auth/login|logout|change-password`, sessions 7-day + cookie; `OMNIROUTE_ADMIN_PASSWORD` env override; "default password active" banner until changed |
+| Dashboard auth | dashboard JWT/session | ✅ account login: first deployment default admin password **CHANGEME** (default-password login is loopback-only); `POST /v1/auth/login|logout|change-password`, sessions 7-day + cookie; `OMNIROUTE_ADMIN_PASSWORD` process-env override; "default password active" banner until changed |
 
 ## 10. Explicitly out of scope (beyond the gateway core)
 
@@ -262,8 +269,11 @@ itself** (no Node needed), plus a Tauri desktop shell:
 - A2A protocol server and the WebSocket routing event stream (a read-only MCP server is implemented: `POST /mcp` + `omniroute mcp` stdio)
 - Semantic/idempotency caches, server-owned tool-loop, streamRecovery,
   throughput watchdog (compression itself is implemented — see §6)
-- SQLite storage + `STORAGE_ENCRYPTION_KEY` encrypted columns (the Rust
-  configuration comes from files + environment variables)
+- Webhook delivery, plugin runtime, agent fleets/cloud agents,
+  gamification, cost-accounting pages (no dashboard pages for these —
+  see [PAGES.md](PAGES.md))
+- `STORAGE_ENCRYPTION_KEY` encrypted columns (Rust state is JSON files +
+  SQLite history/audit in the data dir)
 
 ## Verification
 
@@ -274,17 +284,16 @@ itself** (no Node needed), plus a Tauri desktop shell:
 
 ## 11. Dashboard & management plane (Rust implementation)
 
-The Rust dashboard mirrors the upstream sidebar information architecture
-(`src/shared/constants/sidebarVisibility/sections.ts`) and the upstream
-`DashboardLayout` / `Sidebar` / `LanguageSelector` components, without running
-Next.js: the gateway serves an embedded SPA at `/dashboard`.
+The Rust dashboard is a reduced, gateway-focused SPA served by the
+gateway at `/dashboard` (no Next.js). It does not mirror the upstream
+sidebar information architecture.
 
 ### Auth
 | Item | Rust |
 |---|---|
 | First-install password | **`CHANGEME`** (parity with the original's first-deployment default) |
-| Storage | `$DATA_DIR/dashboard-auth.json` — salted SHA-256, mode 600, re-read per check so a reset applies without a restart |
-| Env override | `OMNIROUTE_ADMIN_PASSWORD` (wins on every boot) |
+| Storage | `$DATA_DIR/dashboard-auth.json` — PBKDF2-HMAC-SHA256, 600k iterations (legacy salted-SHA-256 records upgrade on login), mode 600, re-read per check so a reset applies without a restart |
+| Env override | `OMNIROUTE_ADMIN_PASSWORD` (process env only; wins on every boot) |
 | Endpoints | `POST /v1/auth/login` (7-day session + HttpOnly cookie), `/logout`, `GET /auth/me`, `POST /auth/change-password` |
 | Recovery | `omniroute reset-password [--password X \| --password-stdin \| piped stdin]` (parity: `bin/reset-password.mjs`) |
 | Default-password UX | `using_default_password` in `/auth/me` + forced-change banner |
@@ -304,45 +313,33 @@ Next.js: the gateway serves an embedded SPA at `/dashboard`.
 | `POST /v1/admin/service/restart\|stop` | sidebar service actions (systemd-friendly: restart aborts, stop exits 0) |
 
 ### Sidebar coverage
-The sidebar mirrors the upstream `sections.ts` **1:1**: 10 sections (Home ·
-OmniProxy · Analytics · Costs · Monitoring · Dev Tools · Agentic Features ·
-Other Features · Configuration · Help), 8 item groups (Compression Context ·
-Tools · Integrations · Logs · Audit · System · Gamification · Batch), 94 items
-in original order with matching ids/icons/i18nKeys and label/subtitle
-fallbacks.
 
-76 pages total (34 data-backed + 42 stubs; full audit: [PAGES.md](PAGES.md)).
-Data-backed: Home (quick start, provider topology, recent requests) ·
-Endpoints · API Manager · Providers · Combos · Combos Studio · Provider Quota ·
-Quota share · Compression (settings + Caveman/RTK/LRC; removed lite/aggressive/ultra sidebar entries alias the same page) · Playground · Translator · Batch · Traffic inspector (log row-detail) ·
-Usage · Combo Health · Utilization · Cache Health · Route tracing ·
-Compression analytics · Provider Stats · Free tiers · Activity · Logs · Log
-export · Audit log · Health · Runtime · Resilience · Settings
-(General/Appearance/Sidebar/Resilience/Security) · CLI code (upstream CLI
-directory, static) · Changelog (static).
-Stubs: 42 upstream-only modules (agent fleets, gamification, MCP/A2A/plugin
-runtimes, costs accounting, extra settings tabs, …) rendered by one
-`upstreamPlaceholder` factory — original layout, honest "not ported to the
-Rust gateway yet" copy, zero mocked data. Every page fills the content width
-(inline styles ported from the original, no 1120px cap).
+The sidebar has **24 entries** (Home · Gateway · Quota & cost · Observe ·
+System · Tools · Settings · Help; 23 visible — Radar is registered but
+hidden as pending, and Docs/Issues/Changelog are external links) over
+**38 registered pages**, all data-backed or functional. There are no
+stub pages and no `upstreamPlaceholder` factory; unported upstream
+modules have no page and answer not-found. Full inventory:
+[PAGES.md](PAGES.md).
 
-UI parity details: 66 upstream locale packs (`src/i18n/messages/*`) with the
-`LanguageSelector` picker, Material Symbols Outlined self-hosted font,
-upstream dark **and light** colour tokens (`globals.css`), graph-paper
-wallpaper, collapsible sidebar sections persisted in
-`sidebar-expanded-sections`, deterministic per-item icon accents
-(`getDeterministicIconAccent` port), 220px sidebar, Ctrl+K quick navigation,
-`--fd-sidebar-width`/`#10141e` tokens.
+UI details: 2 served locale packs (`en`, `zh-CN`; zh-CN has 94 keys
+still rendering in English, no RTL layout), Material Symbols Outlined
+self-hosted subset font, dark/light themes, collapsible sidebar
+sections, Ctrl+K quick navigation.
 
 ### Deliberate gaps (no Rust equivalent)
-The dashboard sidebar lists every upstream module (1:1 parity), but the
-following remain **backend** gaps surfaced through honest stub pages:
+
 Web-reverse executors (grok-web, cursor, ...) · A2A · cloud
 agents/conductor · gamification/tokens/leaderboard · media-provider
-pipelines · webhooks editor · feature-flag and cache admin pages ·
-`costs/*` cost accounting · `analytics/evals`, `analytics/search`.
-(Read-only MCP, the proxy registry, pricing retention/cost routing, and the
-Electron shell do exist — see §9 and the README.)
+pipelines · webhook delivery/editor · plugin/skill runtimes ·
+feature-flag and cache admin pages · `costs/*` cost accounting ·
+`analytics/evals`, `analytics/search`. (Read-only MCP exists as an API
+with 6 tools — `list_models`, `list_combos`, `usage_summary`, `health`,
+`selection_stats`, `quota_learned` — over HTTP and stdio, with no
+dashboard page and no SSE transport; the upstream MCP surface of ~110
+tools / 3 transports is not ported. The proxy registry, pricing
+retention/cost routing, and the Tauri shell do exist — see §9 and the
+README.)
 
 ### Providers page parity notes
 The Providers page mirrors the original's structure: first-provider hint,

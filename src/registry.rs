@@ -388,20 +388,29 @@ pub fn sanitize_path(raw: &str) -> Option<String> {
 
 /// `isLocalProvider()` parity: localhost / 127.x / private nets / docker host.
 pub fn is_local_hostname(url: &str) -> bool {
+    // Parse the host properly: a prefix match classified `127.evil.com`
+    // and `192.168.evil.com` as local (rate-limit exempt, local lane).
     let host = url
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', ':', '?', '#'])
         .next()
-        .unwrap_or("");
-    let host = host.split(':').next().unwrap_or("");
-    matches!(
-        host,
-        "localhost" | "host.docker.internal" | "172.17.0.1" | "172.17.0.2"
-    ) || host.starts_with("127.")
-        || host.starts_with("192.168.")
-        || host.starts_with("10.")
-        || host == "localhost"
+        .unwrap_or("")
+        .trim_matches(['[', ']'])
+        .to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host == "host.docker.internal" {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_unspecified()
+        }
+        Err(_) => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +426,11 @@ pub struct ModelCapabilities {
     pub supports_vision: bool,
     pub supports_pdf: bool,
     pub supports_reasoning: bool,
+    /// False when vision/pdf/reasoning came from name heuristics rather
+    /// than a catalog/discovery/override source: APIs render null.
+    pub vision_known: bool,
+    pub pdf_known: bool,
+    pub reasoning_known: bool,
     pub reasoning_efforts: Vec<String>,
     /// Output modalities the model creates (`text`, `image`, `audio`,
     /// …) from catalog/discovery/override data. Empty = unknown; the
@@ -527,12 +541,15 @@ impl ModelCapabilities {
         }
         if let Some(v) = metadata.supports_vision {
             self.supports_vision = v;
+            self.vision_known = true;
         }
         if let Some(v) = metadata.supports_pdf {
             self.supports_pdf = v;
+            self.pdf_known = true;
         }
         if let Some(v) = metadata.supports_reasoning {
             self.supports_reasoning = v;
+            self.reasoning_known = true;
         }
         if let Some(v) = &metadata.reasoning_efforts {
             self.reasoning_efforts = v.clone();
@@ -866,6 +883,9 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
         supports_vision: vision,
         supports_pdf: pdf,
         supports_reasoning: model_supports_reasoning(provider, model),
+        vision_known: false,
+        pdf_known: false,
+        reasoning_known: false,
         reasoning_efforts: model_reasoning_efforts(provider, model),
         // No name heuristics for these: catalog, discovery or an
         // operator override must speak, else they stay unknown.
@@ -889,12 +909,18 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
             caps.input = entry.modalities.clone();
             caps.supports_vision = entry.modalities.iter().any(|m| m == "image");
             caps.supports_pdf = entry.modalities.iter().any(|m| m == "pdf");
+            caps.vision_known = true;
+            caps.pdf_known = true;
         }
-        if entry.reasoning {
-            caps.supports_reasoning = true;
-            if caps.reasoning_efforts.is_empty() {
-                caps.reasoning_efforts = provider_reasoning_efforts(provider, model);
-            }
+        // The catalog speaks for reasoning either way: a published
+        // `reasoning: false` overrides the name heuristic, not just true.
+        caps.supports_reasoning = entry.reasoning;
+        caps.reasoning_known = true;
+        if entry.reasoning && caps.reasoning_efforts.is_empty() {
+            caps.reasoning_efforts = provider_reasoning_efforts(provider, model);
+        }
+        if !entry.reasoning {
+            caps.reasoning_efforts.clear();
         }
         if !entry.output_modalities.is_empty() {
             caps.output = entry.output_modalities.clone();
@@ -940,20 +966,6 @@ pub fn static_registry() -> &'static [std::sync::Arc<RegistryEntry>] {
 
 fn build_static_registry() -> Vec<RegistryEntry> {
     let mut v = Vec::new();
-    let mut e = entry(
-        "anthropic",
-        Format::Claude,
-        "https://api.anthropic.com/v1",
-        AuthHeader::XApiKey,
-        &[
-            "claude-sonnet-4-5-20250929",
-            "claude-opus-4-1-20250529",
-            "claude-haiku-4-5-20251001",
-            "claude-3-5-haiku-20241022",
-        ],
-    );
-
-
     let mut e = entry("codex", Format::OpenAIResponses,
         "https://chatgpt.com/backend-api/codex", AuthHeader::Bearer,
         &["gpt-5.4", "gpt-5.3-codex", "gpt-5.3-codex-spark", "gpt-5.2-codex"]);
@@ -1590,13 +1602,15 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         AuthHeader::Bearer,
         &["MiniMaxAI/MiniMax-M2.7", "moonshotai/Kimi-K2.6"],
     ));
-    v.push(entry(
+    let mut e = entry(
         "databricks",
         Format::OpenAI,
         "https://adb-0000000000000000.0.azuredatabricks.net/serving-endpoints",
         AuthHeader::Bearer,
         &[],
-    ));
+    );
+    e.requires_base_url = true;
+    v.push(e);
     v.push(entry(
         "deepinfra",
         Format::OpenAI,
@@ -2279,13 +2293,15 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         AuthHeader::Bearer,
         &["sensenova-6.7-flash-lite", "deepseek-v4-flash", "glm-5.2"],
     ));
-    v.push(entry(
+    let mut e = entry(
         "snowflake",
         Format::OpenAI,
         "https://{account}.snowflakecomputing.com/api/v2",
         AuthHeader::Bearer,
         &[],
-    ));
+    );
+    e.requires_base_url = true;
+    v.push(e);
     v.push(entry(
         "sparkdesk",
         Format::OpenAI,
@@ -2975,8 +2991,34 @@ pub fn provider_aliases() -> &'static HashMap<&'static str, &'static str> {
 }
 
 /// Resolve a provider token (id or alias) to canonical id.
+/// Canonical ids win over the alias table (an alias must never shadow a
+/// real provider id), then the hand table, then each entry's own aliases,
+/// so every canonical id and declared alias routes even when the hand
+/// table forgot it (perplexity-agent, uc-direct, ollama-local, ...).
 pub fn resolve_provider_alias(token: &str) -> Option<&'static str> {
-    provider_aliases().get(token).copied()
+    static RESOLVED: std::sync::OnceLock<HashMap<&'static str, &'static str>> =
+        std::sync::OnceLock::new();
+    let map = RESOLVED.get_or_init(|| {
+        let mut m: HashMap<&'static str, &'static str> = HashMap::new();
+        // Entry aliases first (weakest), hand table over them, canonical
+        // ids last so they can never be shadowed.
+        for e in static_registry() {
+            let id: &'static str = Box::leak(e.id.clone().into_boxed_str());
+            for alias in &e.aliases {
+                let alias: &'static str = Box::leak(alias.clone().into_boxed_str());
+                m.entry(alias).or_insert(id);
+            }
+        }
+        for (alias, canon) in provider_aliases() {
+            m.insert(alias, canon);
+        }
+        for e in static_registry() {
+            let id: &'static str = Box::leak(e.id.clone().into_boxed_str());
+            m.insert(id, id);
+        }
+        m
+    });
+    map.get(token).copied()
 }
 
 /// Per-connection flags a dynamic compatible entry has to remember.
@@ -3451,6 +3493,33 @@ mod tests {
         assert_eq!(resolve_provider_alias("moonshot"), Some("kimi"));
         assert_eq!(resolve_provider_alias("qwen"), Some("dashscope"));
         assert_eq!(resolve_provider_alias("nonexistent"), None);
+        // Canonical ids route even when the hand table forgot them, and
+        // a canonical id is never shadowed by another entry's alias.
+        for id in ["perplexity-agent", "uc-direct", "volcengine"] {
+            assert_eq!(resolve_provider_alias(id), Some(id), "{id}");
+        }
+        assert_eq!(resolve_provider_alias("ollama-local"), Some("ollama"));
+        assert_eq!(resolve_provider_alias("lm-studio"), Some("lmstudio"));
+        // Every canonical id and declared alias resolves.
+        for e in static_registry() {
+            assert_eq!(resolve_provider_alias(&e.id), Some(e.id.as_str()), "{}", e.id);
+            for alias in &e.aliases {
+                assert!(resolve_provider_alias(alias).is_some(), "{alias}");
+            }
+            if e.base_url.contains('{') {
+                // cloudflare-ai's template is filled from the
+                // connection's account_id (cloudflare_ai_base refuses
+                // without one), not an operator-supplied base URL, so
+                // requires_base_url must stay false for it: setting it
+                // would reject account-id connections at write time.
+                if e.id == "cloudflare-ai" {
+                    assert!(!e.requires_base_url, "cloudflare-ai takes account_id, not a base URL");
+                    assert_eq!(cloudflare_ai_base(Some(&e.base_url), None), None);
+                } else {
+                    assert!(e.requires_base_url, "{} templated base", e.id);
+                }
+            }
+        }
     }
 
     #[test]
