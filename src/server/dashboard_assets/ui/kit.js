@@ -491,7 +491,9 @@ export function useApi(path, deps = []) {
   useEffect(() => {
     let alive = true;
     setState((s) => ({ ...s, loading: true, error: null }));
-    const headers = {};
+    let token = null;
+    token = null; // cookie-only auth
+    const headers = token ? { authorization: 'Bearer ' + token } : {};
     // Shared GET cache with app.js api(): in-flight dedupe + 10s TTL.
     // reload() (nonce > 0) bypasses the read so Refresh really refreshes.
     const cache = (window.__apiCache = window.__apiCache || new Map());

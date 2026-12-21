@@ -16,7 +16,7 @@ struct Cli {
     #[arg(long, global = true, value_parser = ["table", "json"], default_value = "table")]
     output: String,
 
-    #[arg(long, global = true, value_name = "KEY", env = "OMNIROUTE_API_KEY")]
+    #[arg(long, global = true, value_name = "KEY", env = "OMNIROUTE_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
     /// base URL of a running gateway (defaults to http://127.0.0.1:<port>)
@@ -134,7 +134,7 @@ async fn async_main() {
     }
 
     let result = match &cli.command {
-        Some(Command::Serve { port, host, .. }) => omniroute_rust::cli::serve(*port, host.clone()).await,
+        Some(Command::Serve { port, host, .. }) => omniroute_rust::cli::serve(*port, host.clone(), cli.api_key.clone()).await,
         Some(Command::Status { port }) => match omniroute_rust::cli::status(*port).await {
             // Scripts/supervisors key off the exit code: not running or
             // unhealthy is a failure, not a successful status print.
@@ -155,12 +155,16 @@ async fn async_main() {
         }
         None => {
             // default subcommand = serve
-            omniroute_rust::cli::serve(None, None).await
+            omniroute_rust::cli::serve(None, None, cli.api_key.clone()).await
         }
     };
 
     if let Err(e) = result {
-        eprintln!("error: {e:#}");
+        if omniroute_rust::is_json_output() {
+            eprintln!("{}", serde_json::json!({"error": format!("{e:#}")}));
+        } else {
+            eprintln!("error: {e:#}");
+        }
         std::process::exit(1);
     }
 }

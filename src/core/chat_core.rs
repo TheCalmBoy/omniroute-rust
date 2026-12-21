@@ -1154,6 +1154,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         let mut queue: std::collections::VecDeque<(usize, bool)> =
             (0..candidates.len()).map(|index| (index, false)).collect();
         while let Some((cand_idx, is_retry)) = queue.pop_front() {
+            // Re-authorize per dispatch: a key revoked/disabled/expired
+            // mid-request must not keep dispatching fallback attempts.
+            if let Some(key_id) = req.api_key_id.as_deref() {
+                let still_active = state
+                    .api_keys
+                    .by_id(key_id)
+                    .is_some_and(|e| e.is_active_at(crate::server::security::now_ms()));
+                if !still_active {
+                    return crate::errors::ApiError::new(
+                        401,
+                        "API key was revoked or disabled during this request",
+                    )
+                    .into_response_for(req.inbound_format);
+                }
+            }
             let cand = &candidates[cand_idx];
             if attempt_budget.exhausted() || Instant::now() >= deadline {
                 break 'passes;
@@ -1189,7 +1204,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             } else {
                 if !is_retry && !state.circuits.is_available(&cand.provider) {
                     let wait = state.circuits.cooldown_remaining_ms(&cand.provider);
-                    tracing::debug!(provider = %cand.provider, wait_ms = wait, "candidate skipped: circuit open / cooldown / concurrency");
+                    tracing::debug!(provider = %crate::sanitize_log_field(&cand.provider), wait_ms = wait, "candidate skipped: circuit open / cooldown / concurrency");
                     skipped.push(format!(
                         "{}/{} (unavailable, retry in {}ms)",
                         cand.provider, cand.model, wait
@@ -1198,7 +1213,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     continue;
                 }
                 if state.circuits.is_model_banned(&cand.provider, &cand.model) {
-                    tracing::debug!(provider = %cand.provider, model = %cand.model, "candidate skipped: model banned");
+                    tracing::debug!(provider = %crate::sanitize_log_field(&cand.provider), model = %cand.model, "candidate skipped: model banned");
                     skipped.push(format!("{}/{} (model banned)", cand.provider, cand.model));
                     continue;
                 }
@@ -1305,7 +1320,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         )
                         .await;
                     if !granted {
-                        tracing::debug!(provider = %cand.provider, "candidate skipped: rate queue wait exceeded");
+                        tracing::debug!(provider = %crate::sanitize_log_field(&cand.provider), "candidate skipped: rate queue wait exceeded");
                         skipped.push(format!(
                             "{}/{} (rate queue wait exceeded)",
                             cand.provider, cand.model
@@ -1316,7 +1331,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 }
             }
             if probe {
-                tracing::warn!(provider = %cand.provider, model = %cand.model, "half-open probe of soft-skipped candidate");
+                tracing::warn!(provider = %crate::sanitize_log_field(&cand.provider), model = %crate::sanitize_log_field(&cand.model), "half-open probe of soft-skipped candidate");
             }
             // Draw the account that serves this attempt. The circuit key is
             // the account's own, so one exhausted key cannot park its
@@ -10035,6 +10050,7 @@ mod quota_dispatch_tests {
             log_level: "warn".into(),
             cors_allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
+            trusted_proxies: Vec::new(),
             opencode_free_credential_mode: Default::default(),
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: 0,

@@ -119,7 +119,7 @@
   const state = { loading: true, error: null, doc: null, draft: null, saving: false, catalog: null, catalogError: null, catalogBusy: false };
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const icon = (name) => `<span class="material-symbols-outlined" aria-hidden="true">${name}</span>`;
+  const icon = (name) => `<span class="material-symbols-outlined">${name}</span>`;
   const at = (obj, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
 
   function fmtMs(ms) {
@@ -748,10 +748,8 @@
       const reset = async (scope, label, btn) => {
         if (!window.uiArmConfirm(btn, 'Confirm reset')) return;
         setBusy(label);
-        try { const r = obj(await post('/v1/resilience/reset', scope));
-          const n = r.cleared ?? r.reset ?? r.count ?? r.resetCount;
-          toast(n == null ? 'Cooldown reset completed for ' + label + ' (gateway returned no count)'
-            : 'Cooldowns cleared for ' + label + ' (' + fmtExact(n) + ' entries)');
+        try { const r = await post('/v1/resilience/reset', scope);
+          toast('Cooldowns cleared for ' + label + ' (' + fmtExact(obj(r).cleared) + ' entries)');
           load.reload();
         } catch (e) { toast((e && e.message) || 'Reset failed', false); }
         setBusy('');
@@ -805,7 +803,7 @@
           <div class="sys-grid">
             <${Card} title="Account cooldowns"
               actions=${html`<${Button} variant="ghost" sm disabled=${!!busy}
-                onClick=${(e) => reset({ all: true }, 'everything', e.currentTarget)}>Reset all<//>`}>
+                onClick=${(e) => reset({}, 'everything', e.currentTarget)}>Reset all<//>`}>
               <${DataTable} caption="Account cooldowns" wrapLabel="Account cooldowns, scrollable"
                 cols=${[{ key: 'provider', label: 'Provider' }, { key: 'left', label: 'Cooldown', align: 'right' },
                   { key: 'breaker', label: 'Breaker', align: 'right' }, { key: 'backoff', label: 'Backoff', align: 'right' },
@@ -938,7 +936,9 @@
       // double-counting a wrong password against the throttle). A wrong
       // vault password is a 401 that must stay inline here.
       async function vaultPost(path, body) {
+        const token = null; // cookie-only auth
         const headers = { 'content-type': 'application/json' };
+        if (token) headers.authorization = 'Bearer ' + token;
         const r = await fetch(path, { method: 'POST', headers,
           body: JSON.stringify(body || {}) });
         let j = null;
@@ -955,7 +955,9 @@
         if (st === 401) {
           // Wrong password and an expired session are both 401; only the
           // second should send the operator back to login.
-          const me = await fetch('/v1/auth/me')
+          const token = null; // cookie-only auth
+          const me = await fetch('/v1/auth/me',
+            token ? { headers: { authorization: 'Bearer ' + token } } : {})
             .then((x) => x.json()).catch(() => null);
           if (!me || !me.authenticated) return 'Your session has expired — log in again, then retry.';
           return 'Wrong password — the vault is still locked. Try again.';
@@ -1056,7 +1058,9 @@
         try {
           // Direct fetch: a wrong password is a 401 here, not a dead
           // session, so it must not trigger the login overlay.
+          const token = null; // cookie-only auth
           const headers = { 'content-type': 'application/json' };
+          if (token) headers.authorization = 'Bearer ' + token;
           const r = await fetch('/v1/settings', { method: 'PATCH', headers,
             body: JSON.stringify({ security: { cors_allowed_origins: corsOrigins },
               current_password: pass }) });
@@ -1083,7 +1087,9 @@
           // Direct fetch, not api(): a wrong current password is a 401
           // while the session is still valid, and api()'s 401-retry
           // POSTed the change twice for one click (vault/CORS pattern).
+          const token = null; // cookie-only auth
           const headers = { 'content-type': 'application/json' };
+          if (token) headers.authorization = 'Bearer ' + token;
           const r = await fetch('/v1/auth/change-password', { method: 'POST', headers,
             body: JSON.stringify({ current_password: cur, new_password: next }) });
           if (window.__apiCache) window.__apiCache.clear();
@@ -1357,7 +1363,6 @@
 
     const App = { health: Health, runtime: Runtime, resilience: Resilience, security: Security }[kind];
     render(html`<${App} />`, host);
-    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   }
 
   const page = (kind, title) => ({
@@ -1471,8 +1476,8 @@
         from: total ? page * PAGE + 1 : 0,
         to: Math.min(total, page * PAGE + rows.length), total };
       const download = () => {
-        const csv = 'time,action,actor,ip,detail,ok\n' + rows.map((a) =>
-          [new Date(N(a.ts_ms)).toISOString(), a.action, a.actor, a.ip, a.detail, a.ok]
+        const csv = 'time,action,detail,ok\n' + rows.map((a) =>
+          [new Date(N(a.ts_ms)).toISOString(), a.action, a.detail, a.ok]
             .map((v) => { const t = String(v ?? ''); return '"' + (/^[=+\-@\t\r]/.test(t) ? "'" + t : t).replace(/"/g, '""') + '"'; }).join(',')).join('\n');
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
@@ -1521,7 +1526,6 @@
           <${Card} title="Management actions" sub="Newest first, as returned by /v1/audit">
             <${DataTable} caption="Audit log" wrapLabel="Audit log, scrollable"
               cols=${[{ key: 'ts', label: 'Time' }, { key: 'action', label: 'Action' },
-                { key: 'actor', label: 'Actor' }, { key: 'ip', label: 'IP' },
                 { key: 'detail', label: 'Detail' }, { key: 'ok', label: 'Result' }]}
               rows=${rows} rowKey=${(r, i) => (r.ts_ms || '') + '-' + (r.action || '') + '-' + i}
               empty=${html`<${Empty} icon="policy" title="Nothing matches"
@@ -1529,14 +1533,12 @@
                   ? 'No entries match these filters.' : 'No management actions recorded yet.'} />`}
               render=${(r, c) => c.key === 'ts' ? when(r.ts_ms)
                 : c.key === 'action' ? html`<b>${r.action || '—'}</b>`
-                : c.key === 'actor' ? (r.actor || '—')
-                : c.key === 'ip' ? html`<span class="lb-mono">${r.ip || '—'}</span>`
                 : c.key === 'detail' ? html`<span class="lb-detail">${r.detail || '—'}</span>`
                 : html`<${Badge} status=${r.ok ? 'ok' : 'error'} dot>${r.ok ? 'ok' : 'denied'}<//>`} />
             <${Pager} paged=${paged} label="Audit log pages" />
           <//>
           <p class="lb-note">${server
-            ? 'Action list grows from pages you have viewed — the gateway returns no action facet.'
+            ? 'Action list grows from pages you have viewed — the gateway returns no action facet. Actor/IP are not recorded in audit entries.'
             : 'Older gateway: filters and paging need the newer /v1/audit; showing one sample page.'}</p>`}
       <//>`;
     }
@@ -1555,7 +1557,7 @@
         setBusy(true);
         try {
           const url = '/v1/logs/export?limit=1000&format=' + format + (qs() ? '&' + qs() : '') + '&durable=1';
-          const r = await fetch(url, {});
+          const r = await fetch(url, { headers: { /* cookie auth */ } });
           if (!r.ok) { toast('Export failed: HTTP ' + r.status, false); return; }
           const a = document.createElement('a');
           a.href = URL.createObjectURL(await r.blob());
@@ -1623,7 +1625,8 @@
         const t0 = performance.now();
         try {
           const r = await fetch('/v1/messages', { method: 'POST',
-            headers: { 'content-type': 'application/json', },
+            headers: { 'content-type': 'application/json',
+              /* cookie auth */ },
             body: JSON.stringify({ model, max_tokens: Math.max(1, N(maxTokens) || 16),
               messages: [{ role: 'user', content: prompt || 'ping' }] }) });
           const text = await r.text();
@@ -1846,7 +1849,6 @@
     const App = { audit: Audit, logexport: LogExport, translator: Translator,
       batch: Batch, batchfiles: BatchFiles }[kind];
     render(html`<${App} />`, host);
-    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   }
 
   const page = (kind, title) => ({
@@ -2947,7 +2949,6 @@
     const App = { appearance: Appearance, embeddedservices: Embedded,
       freetiers: FreeTiers, quotashare: QuotaShare, routingtrace: RoutingTrace }[kind];
     render(html`<${App} />`, host);
-    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   }
 
   const page = (kind, title) => ({

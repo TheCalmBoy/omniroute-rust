@@ -225,11 +225,23 @@ impl SecretRedactionStore {
 
     fn with_key_material(data_dir: &std::path::Path, material: Option<KeyMaterial>) -> Self {
         let path = data_dir.join(FILE_NAME);
-        let mut config = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<SecretRedactionConfig>(&t).ok())
-            .filter(|c| validate(c).is_ok())
-            .unwrap_or_default();
+        let (loaded, load_error, _blocked) =
+            crate::load_json_or_quarantine::<SecretRedactionConfig>(&path);
+        let mut config = match loaded.filter(|c| validate(c).is_ok()) {
+            Some(c) => c,
+            None if load_error.is_some() => {
+                // Corrupt redaction config must not silently turn masking
+                // off: block secret-bearing requests until repaired.
+                tracing::error!(error = ?load_error,
+                    "secret-redaction config corrupt; failing closed (block mode)");
+                SecretRedactionConfig {
+                    enabled: true,
+                    mode: "block".into(),
+                    ..SecretRedactionConfig::default()
+                }
+            }
+            None => SecretRedactionConfig::default(),
+        };
         let migrate = !config.restore_tool_args_migrated;
         if migrate {
             config.restore_tool_args = true;
@@ -240,7 +252,7 @@ impl SecretRedactionStore {
             path,
             vault: std::sync::Mutex::new(PersistentVault::open(data_dir, material)),
         };
-        if migrate {
+        if migrate && !crate::read_only_mode() {
             // Best effort at boot: a read-only data dir must not stop
             // the gateway; the next explicit save surfaces the error.
             if let Err(e) = store.persist(&store.get()) {
@@ -322,6 +334,22 @@ impl SecretRedactionStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .unlock_with_passphrase(passphrase)
+    }
+
+    /// Rotate the vault passphrase (rekey): verify current, re-seal
+    /// under a fresh salt/key derived from the new passphrase.
+    pub fn rekey_vault(&self, current: String, new: String) -> Result<(), ApiError> {
+        self.vault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rekey(current, new)
+    }
+
+    /// Force-lock on dashboard password change, whatever unlocked it:
+    /// rotating the admin password is the recovery move for a leaked
+    /// session, and an unlocked vault must not ride through it.
+    pub fn lock_vault_forced(&self) {
+        self.vault.lock().unwrap_or_else(|e| e.into_inner()).lock_forced();
     }
 
     /// Lock a settings-unlocked vault, wiping the in-memory key.
@@ -856,6 +884,68 @@ impl PersistentVault {
             }
             _ => Ok(()),
         }
+    }
+
+    fn lock_forced(&mut self) {
+        if let VaultState::Unlocked { key, .. } = &mut self.state {
+            key.fill(0);
+            self.state = VaultState::Locked;
+            self.key_source = None;
+            self.error = Some(
+                "vault locked by a dashboard password change; unlock it again in settings (environment-key vaults need a restart)".into(),
+            );
+        }
+    }
+
+    fn rekey(&mut self, mut current: String, mut new: String) -> Result<(), ApiError> {
+        let result = self.rekey_inner(&current, &new);
+        unsafe {
+            current.as_bytes_mut().fill(0);
+            new.as_bytes_mut().fill(0);
+        }
+        result
+    }
+
+    fn rekey_inner(&mut self, current: &str, new: &str) -> Result<(), ApiError> {
+        if new.chars().count() < 8 || new.len() > 1024 {
+            return Err(ApiError::new(400, "new vault passphrase must be 8 to 1024 characters"));
+        }
+        let (old_key, old_kdf) = match &self.state {
+            VaultState::Unlocked { key, kdf: Some(kdf), .. } => (*key, kdf.clone()),
+            VaultState::Unlocked { .. } => {
+                return Err(ApiError::new(
+                    422,
+                    "this vault uses a raw environment key; rotate it by changing the environment key and restarting",
+                ))
+            }
+            _ => return Err(ApiError::new(409, "unlock the vault before rotating its passphrase")),
+        };
+        // Verify the current passphrase actually derives the live key.
+        let derived = derive_key(current, &old_kdf.0, old_kdf.1);
+        if !crate::constant_time_eq(
+            &derived.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            &old_key.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+        ) {
+            return Err(ApiError::new(401, "current vault passphrase is wrong"));
+        }
+        let salt = random_bytes::<16>().to_vec();
+        let new_key = derive_key(new, &salt, VAULT_PBKDF2_ITERATIONS);
+        if let VaultState::Unlocked { key, kdf, .. } = &mut self.state {
+            *key = new_key;
+            *kdf = Some((salt, VAULT_PBKDF2_ITERATIONS));
+        }
+        self.key_source = Some("settings");
+        if let Err(e) = self.persist() {
+            // Roll back to the old key so the on-disk vault (still
+            // sealed under it) stays openable.
+            if let VaultState::Unlocked { key, kdf, .. } = &mut self.state {
+                *key = old_key;
+                *kdf = Some(old_kdf);
+            }
+            return Err(ApiError::new(500, format!("could not persist rekeyed vault: {e}")));
+        }
+        self.error = None;
+        Ok(())
     }
 
     fn is_unlocked(&self) -> bool {
@@ -2231,6 +2321,47 @@ pub async fn lock_vault(State(state): State<Arc<AppState>>, headers: HeaderMap) 
                 .into_response()
         }
         Err(e) => e.into(),
+    }
+}
+
+/// `POST /v1/security/secret-redaction/vault/rekey` — rotate passphrase.
+pub async fn rekey_vault(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
+) -> Response {
+    if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
+        return e.into();
+    }
+    #[derive(Deserialize)]
+    struct RekeyBody {
+        current_passphrase: String,
+        new_passphrase: String,
+    }
+    let body: RekeyBody = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(_) => {
+            return ApiError::new(
+                400,
+                "body must be {\"current_passphrase\": \"…\", \"new_passphrase\": \"…\"}",
+            )
+            .into();
+        }
+    };
+    match state.secret_redaction.rekey_vault(body.current_passphrase, body.new_passphrase) {
+        Ok(()) => {
+            state.audit("security.secret_redaction_vault_rekey", "passphrase rotated", true);
+            (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document()))
+                .into_response()
+        }
+        Err(e) => {
+            state.audit(
+                "security.secret_redaction_vault_rekey",
+                format!("refused status={}", e.status),
+                false,
+            );
+            e.into()
+        }
     }
 }
 

@@ -194,6 +194,13 @@ fn random_hex(n: usize) -> String {
     (0..n).map(|_| format!("{:x}", rand::random::<u8>() % 16)).collect()
 }
 
+/// Sessions are stored by SHA-256 hash, never plaintext: a memory dump
+/// or debug print of the session map must not yield live tokens.
+fn session_key(token: &str) -> String {
+    use sha2::Digest;
+    hex(&sha2::Sha256::digest(token.as_bytes()))
+}
+
 fn pbkdf2_hex(password: &str, salt: &str, iterations: u32) -> String {
     let mut key = [0u8; 32];
     ring::pbkdf2::derive(
@@ -233,6 +240,9 @@ fn hashed(password: &str) -> DashboardAuth {
 
 impl DashboardAuth {
     fn verify_password(&self, password: &str) -> bool {
+        if self.validate().is_err() {
+            return false;
+        }
         let candidate = match self.kdf.as_deref() {
             Some(PASSWORD_KDF) => pbkdf2_hex(
                 password,
@@ -240,9 +250,52 @@ impl DashboardAuth {
                 self.kdf_iterations.unwrap_or(PASSWORD_PBKDF2_ITERATIONS),
             ),
             // Legacy record (or the CHANGEME default): single salted sha256.
-            _ => hash_with_salt(password, &self.salt),
+            None => hash_with_salt(password, &self.salt),
+            // Unknown KDF: never fall through to the weak legacy hash.
+            Some(_) => return false,
         };
         crate::constant_time_eq(&self.password_sha256, &candidate)
+    }
+
+    /// Semantic validation of a loaded/restored record. A crafted record
+    /// must not hang login (200M iterations), weaken it (1 iteration or an
+    /// unknown KDF read as legacy SHA-256), or lock everyone out silently
+    /// with an empty salt/hash.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.salt.trim().is_empty() || self.salt.len() > 256 {
+            return Err("dashboard auth salt is empty or oversized".into());
+        }
+        if self.password_sha256.len() != 64
+            || !self.password_sha256.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err("dashboard auth password hash is not a sha256 hex digest".into());
+        }
+        match self.kdf.as_deref() {
+            None => {
+                if self.kdf_iterations.is_some() {
+                    return Err("dashboard auth has iterations but no kdf".into());
+                }
+            }
+            Some(PASSWORD_KDF) => {
+                let iters = self.kdf_iterations.unwrap_or(PASSWORD_PBKDF2_ITERATIONS);
+                if !(100_000..=2_000_000).contains(&iters) {
+                    return Err(format!(
+                        "dashboard auth kdf_iterations {iters} outside 100000..=2000000"
+                    ));
+                }
+            }
+            Some(other) => return Err(format!("dashboard auth has unknown kdf '{other}'")),
+        }
+        Ok(())
+    }
+
+    /// Recompute the default-password flag from the hash itself: a crafted
+    /// `default_password:false` on a CHANGEME hash must not lift the
+    /// loopback-only rule, and `true` on a real password must not skip
+    /// current-password verification. PBKDF2-of-CHANGEME is detected too.
+    fn normalized(mut self) -> Self {
+        self.default_password = self.verify_password(CHANGEME);
+        self
     }
 
     fn is_default(&self) -> bool {
@@ -276,7 +329,7 @@ pub fn reset_password(data_dir: &std::path::Path, new_password: &str) -> std::io
 
 pub struct AuthStore {
     pub record: RwLock<DashboardAuth>,
-    /// session token → expiry ms
+    /// SHA-256(session token) → expiry ms
     pub sessions: dashmap::DashMap<String, u128>,
     /// true when dashboard login is required (always, post-bootstrap)
     pub login_enabled: bool,
@@ -288,6 +341,20 @@ pub struct AuthStore {
     /// requires a live session, so the guesser is a hijacked session, and
     /// locking the gate briefly costs the operator one wait.
     reconfirm_failures: std::sync::Mutex<(u32, u128)>,
+    /// Corrupt/unreadable auth record at boot: login is locked (random
+    /// unknown password), the corrupt bytes were quarantined, and only
+    /// `reset-password` / env password recovers. Never CHANGEME.
+    load_error: Option<String>,
+    write_blocked: bool,
+    read_only: bool,
+    /// Global failed-login bucket: per-IP alone lets a botnet (or one
+    /// proxy) guess unbounded and locks the operator behind that proxy.
+    global_login_failures: std::sync::Mutex<(u32, u128)>,
+    /// Concurrent PBKDF2 verifications admitted; excess gets 429 instead
+    /// of saturating every async worker.
+    verify_in_flight: std::sync::atomic::AtomicUsize,
+    normalized_cache: std::sync::Mutex<Option<(String, String, bool)>>,
+    record_stamp: std::sync::Mutex<Option<(u128, u64)>>,
 }
 
 impl AuthStore {
@@ -295,60 +362,101 @@ impl AuthStore {
     /// password is "CHANGEME" until changed. The hash persists to
     /// `$DATA_DIR/dashboard-auth.json`.
     pub fn new(data_dir: &std::path::Path, admin_password_env: Option<String>) -> Self {
+        Self::new_inner(data_dir, admin_password_env, false)
+    }
+
+    /// Read-only bootstrap (MCP stdio): never creates/quarantines/rewrites
+    /// the auth record. Missing record reads as the CHANGEME default in
+    /// memory only; corrupt reads as locked.
+    pub fn new_read_only(data_dir: &std::path::Path) -> Self {
+        Self::new_inner(data_dir, None, true)
+    }
+
+    fn new_inner(
+        data_dir: &std::path::Path,
+        admin_password_env: Option<String>,
+        read_only: bool,
+    ) -> Self {
         let path = data_dir.join("dashboard-auth.json");
-        let _ = std::fs::create_dir_all(data_dir);
+        if !read_only {
+            let _ = crate::ensure_private_dir(data_dir);
+        }
+        let mut load_error: Option<String> = None;
+        let mut write_blocked = false;
+        let mut corrupt = false;
         let existing = match std::fs::read_to_string(&path) {
-            Ok(t) => match serde_json::from_str::<DashboardAuth>(&t) {
-                Ok(rec) => Some(rec),
+            Ok(t) => match serde_json::from_str::<DashboardAuth>(&t)
+                .map_err(|e| e.to_string())
+                .and_then(|rec| rec.validate().map(|()| rec))
+            {
+                Ok(rec) => Some(rec.normalized()),
                 Err(e) => {
-                    // Falling through to CHANGEME on a corrupt record is a
-                    // silent credential reset; say so loudly.
-                    tracing::warn!(path = %path.display(), error = %e,
-                        "dashboard-auth.json is corrupt; falling back to the CHANGEME default (loopback only) until the password is reset");
-                    eprintln!("[DASHBOARD] WARNING: {} is corrupt ({e}); default password restored until reset", path.display());
+                    corrupt = true;
+                    load_error = Some(format!(
+                        "dashboard-auth.json is corrupt ({e}); dashboard login is locked until `omniroute reset-password`"
+                    ));
                     None
                 }
             },
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(path = %path.display(), error = %e,
-                    "dashboard-auth.json cannot be read; falling back to the CHANGEME default (loopback only)");
+                corrupt = true;
+                load_error = Some(format!(
+                    "dashboard-auth.json cannot be read ({e}); dashboard login is locked until it is repaired or reset"
+                ));
                 None
             }
             Err(_) => None,
         };
-
+        if corrupt && !read_only {
+            match crate::quarantine_corrupt_file(&path) {
+                Ok(q) => {
+                    tracing::error!(path = %path.display(), quarantined = %q.display(),
+                        "dashboard-auth.json corrupt; quarantined, login locked (no CHANGEME resurrection)");
+                    eprintln!("[DASHBOARD] ERROR: {} is corrupt; quarantined to {}; login locked until `omniroute reset-password`", path.display(), q.display());
+                }
+                Err(e) => {
+                    // Could not move it: never overwrite the corrupt bytes.
+                    write_blocked = true;
+                    tracing::error!(path = %path.display(), error = %e,
+                        "dashboard-auth.json corrupt and quarantine failed; writes blocked");
+                }
+            }
+        }
+        let env_password = admin_password_env.filter(|p| !p.is_empty());
         let mut using_default = false;
-        let record = match admin_password_env.filter(|p| !p.is_empty()) {
-            Some(pw) => Some(hashed(&pw)),
+        let record = match env_password {
+            // Env pin unchanged: keep the stored record instead of a
+            // fresh PBKDF2 hash + rewrite on every boot.
+            Some(pw) => match existing {
+                Some(rec) if rec.verify_password(&pw) && !rec.needs_kdf_upgrade() => Some(rec),
+                _ => Some(hashed(&pw)),
+            },
             None => existing,
         };
         let record = match record {
             Some(r) => r,
+            None if corrupt => {
+                // Fail closed: an unguessable random password, persisted
+                // (when quarantine freed the path) so the next boot does
+                // not fall through to CHANGEME on a missing file.
+                hashed(&random_hex(64))
+            }
             None => {
-                // First deployment: the documented default "CHANGEME".
-                //
-                // A random password was tried here and reverted: it was
-                // printed once to stderr, so an operator who missed the log
-                // line was locked out permanently with no way to recover. The
-                // default is guessable, but it is *recoverable* — the
-                // dashboard prompts for a change, `OMNIROUTE_ADMIN_PASSWORD`
-                // overrides it at boot, and the login rate limiter bounds
-                // guessing.
                 using_default = true;
                 hashed(CHANGEME)
             }
         };
-        // The record holds the admin password hash — same rule as the other
-        // credential stores: never world-readable, not even briefly.
-        if let Err(e) = crate::write_secret_file(
-            &path,
-            &serde_json::to_string_pretty(&record).unwrap_or_default(),
-        ) {
-            tracing::warn!(path = %path.display(), error = %e,
-                "failed to persist dashboard auth record; password will not survive restart");
-            eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
+        if !read_only && !write_blocked {
+            if let Err(e) = crate::write_secret_file(
+                &path,
+                &serde_json::to_string_pretty(&record).unwrap_or_default(),
+            ) {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "failed to persist dashboard auth record; password will not survive restart");
+                eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
+            }
         }
-        if using_default {
+        if using_default && !read_only {
             eprintln!(
                 "[DASHBOARD] default admin password is \"CHANGEME\" — change it at /dashboard (Settings) or via OMNIROUTE_ADMIN_PASSWORD + restart"
             );
@@ -360,15 +468,98 @@ impl AuthStore {
             record_data_dir: Some(data_dir.to_path_buf()),
             login_attempts: std::sync::Mutex::new(std::collections::HashMap::new()),
             reconfirm_failures: std::sync::Mutex::new((0, 0)),
+            load_error,
+            write_blocked,
+            read_only,
+            global_login_failures: std::sync::Mutex::new((0, 0)),
+            verify_in_flight: std::sync::atomic::AtomicUsize::new(0),
+            normalized_cache: std::sync::Mutex::new(None),
+            record_stamp: std::sync::Mutex::new(None),
         }
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    /// Admit one password verification, bounding concurrent PBKDF2 work.
+    /// Returns false when saturated; the caller answers 429.
+    pub fn try_begin_verify(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut cur = self.verify_in_flight.load(Ordering::SeqCst);
+        loop {
+            if cur >= 4 {
+                return false;
+            }
+            match self.verify_in_flight.compare_exchange(
+                cur,
+                cur + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub fn end_verify(&self) {
+        self.verify_in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Fresh record: prefer what is on disk (so `omniroute reset-password`, or a
     /// manual edit, takes effect without restarting), fall back to the cache.
     fn current_record(&self) -> DashboardAuth {
         if let Some(dir) = &self.record_data_dir {
-            if let Ok(t) = std::fs::read_to_string(dir.join("dashboard-auth.json")) {
-                if let Ok(rec) = serde_json::from_str::<DashboardAuth>(&t) {
+            let path = dir.join("dashboard-auth.json");
+            // Stamp check first: session_valid calls this per request, and
+            // re-reading+parsing the file each time is disk IO on the hot
+            // path. mtime+len change on any external reset/restore.
+            let stamp = std::fs::metadata(&path).ok().map(|m| {
+                (
+                    m.modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0),
+                    m.len(),
+                )
+            });
+            if stamp.is_some()
+                && *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) == stamp
+            {
+                return self.record.read().unwrap_or_else(|e| e.into_inner()).clone();
+            }
+            if let Ok(t) = std::fs::read_to_string(&path) {
+                if let Some(rec) = serde_json::from_str::<DashboardAuth>(&t)
+                    .ok()
+                    .filter(|rec| rec.validate().is_ok())
+                {
+                    let rec = {
+                        let mut cache = self
+                            .normalized_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match &*cache {
+                            Some((salt, hash, is_default))
+                                if *salt == rec.salt && *hash == rec.password_sha256 =>
+                            {
+                                let mut rec = rec;
+                                rec.default_password = *is_default;
+                                rec
+                            }
+                            _ => {
+                                let rec = rec.normalized();
+                                *cache = Some((
+                                    rec.salt.clone(),
+                                    rec.password_sha256.clone(),
+                                    rec.default_password,
+                                ));
+                                rec
+                            }
+                        }
+                    };
                     let cached = self.record.read().unwrap_or_else(|e| e.into_inner());
                     if cached.salt != rec.salt
                         || cached.password_sha256 != rec.password_sha256
@@ -384,6 +575,7 @@ impl AuthStore {
                         // hijacked session.
                         self.sessions.clear();
                     }
+                    *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
                     return rec;
                 }
             }
@@ -434,28 +626,30 @@ impl AuthStore {
     /// change) is revoked: rotating the password is the recovery move for a
     /// leaked session, so the leaked token must die with the old password
     /// instead of living out its 7-day TTL.
-    pub fn change_password(&self, new_password: &str, keep_session: Option<&str>) {
+    pub fn change_password(&self, new_password: &str, keep_session: Option<&str>) -> Result<(), String> {
         let rec = hashed(new_password);
         // Same lock discipline as the KDF upgrade: disk and cache move
         // together so current_record() cannot mistake this for an
         // external reset and clear the keeper session too.
         let mut cache = self.record.write().unwrap_or_else(|e| e.into_inner());
+        // Persist first, publish second: a failed write must be a
+        // failed change (old password still works), never a false
+        // success that a restart silently reverts.
+        if self.write_blocked || self.read_only {
+            return Err("auth store is write-blocked/read-only; password not changed".into());
+        }
         if let Some(dir) = &self.record_data_dir {
-            if let Err(e) = crate::write_secret_file(
+            crate::write_secret_file(
                 &dir.join("dashboard-auth.json"),
                 &serde_json::to_string_pretty(&rec).unwrap_or_default(),
-            ) {
-                // In-memory password changed but disk did not: a restart
-                // silently reverts it. Never swallow that.
-                tracing::warn!(error = %e,
-                    "failed to persist changed dashboard password; it will revert on restart");
-                eprintln!("[DASHBOARD] WARNING: password change not persisted ({e}); it will revert on restart");
-            }
+            )
+            .map_err(|e| format!("failed to persist changed dashboard password: {e}"))?;
         }
         *cache = rec;
         drop(cache);
         self.sessions
-            .retain(|token, _| Some(token.as_str()) == keep_session);
+            .retain(|token, _| keep_session.is_some_and(|k| session_key(k) == *token));
+        Ok(())
     }
 
     /// Login → session token valid for 7 days.
@@ -463,6 +657,27 @@ impl AuthStore {
     /// minutes locks the IP out for 15 minutes. A successful login resets
     /// the counter, so a legitimate user who fat-fingers the password a few
     /// times is not locked out.
+    /// Seconds until login may be retried, or None when allowed now.
+    pub fn login_retry_after(&self, ip: std::net::IpAddr, now_ms: u128) -> Option<u64> {
+        const WINDOW_MS: u128 = 15 * 60 * 1000;
+        {
+            let global = self
+                .global_login_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if global.0 >= 50 && now_ms.saturating_sub(global.1) < WINDOW_MS {
+                return Some(((WINDOW_MS - now_ms.saturating_sub(global.1)) / 1000).max(1) as u64);
+            }
+        }
+        let map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(&ip)?;
+        if entry.0 >= 5 && now_ms.saturating_sub(entry.1) < WINDOW_MS {
+            Some(((WINDOW_MS - now_ms.saturating_sub(entry.1)) / 1000).max(1) as u64)
+        } else {
+            None
+        }
+    }
+
     pub fn login_allowed(&self, ip: std::net::IpAddr, now_ms: u128) -> bool {
         const WINDOW_MS: u128 = 15 * 60 * 1000;
         const MAX_FAILS: u32 = 5;
@@ -531,6 +746,19 @@ impl AuthStore {
     /// Record a failed login attempt for `ip`.
     pub fn record_failed_login(&self, ip: std::net::IpAddr, now_ms: u128) {
         const WINDOW_MS: u128 = 15 * 60 * 1000;
+        {
+            let mut global = self
+                .global_login_failures
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if now_ms.saturating_sub(global.1) > WINDOW_MS {
+                *global = (0, now_ms);
+            }
+            global.0 = global.0.saturating_add(1);
+            if global.0 == 1 || global.0 == 50 {
+                global.1 = now_ms;
+            }
+        }
         const MAX_FAILS: u32 = 5;
         let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
         // Bound the map: an attacker rotating source addresses must not grow
@@ -562,21 +790,39 @@ impl AuthStore {
     }
 
     pub fn new_session(&self) -> String {
+        let now = now_ms();
+        self.sessions.retain(|_, exp| *exp > now);
+        while self.sessions.len() >= 64 {
+            // Bounded: a login loop must not grow sessions without limit.
+            let Some(oldest) = self
+                .sessions
+                .iter()
+                .min_by_key(|e| *e.value())
+                .map(|e| e.key().clone())
+            else {
+                break;
+            };
+            self.sessions.remove(&oldest);
+        }
         let token = format!("sess_{}", random_hex(32));
         let expiry = now_ms() + 7 * 24 * 3600 * 1000;
-        self.sessions.insert(token.clone(), expiry);
+        self.sessions.insert(session_key(&token), expiry);
         token
     }
 
     pub fn logout(&self, token: &str) {
-        self.sessions.remove(token);
+        self.sessions.remove(&session_key(token));
     }
 
     /// Session valid? (purges expired entries opportunistically)
     pub fn session_valid(&self, token: &str) -> bool {
+        // Freshness: an external reset/restore must evict live sessions
+        // immediately, not whenever some other endpoint happens to call
+        // current_record(). current_record clears sessions on change.
+        let _ = self.current_record();
         let now = now_ms();
         self.sessions.retain(|_, exp| *exp > now);
-        self.sessions.get(token).map(|exp| *exp > now).unwrap_or(false)
+        self.sessions.get(&session_key(token)).map(|exp| *exp > now).unwrap_or(false)
     }
 }
 
@@ -591,6 +837,14 @@ pub struct ApiKeyStore {
     generation: std::sync::atomic::AtomicU64,
     last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64,
     last_spend_persist_attempt_ms: std::sync::atomic::AtomicU64,
+    /// Keys were ever configured (file existed, entries loaded, or a key
+    /// was created this run). Inference is open only when never
+    /// configured: disabling/revoking every key must not reopen it, and
+    /// a corrupt file counts as configured (fail closed).
+    ever_configured: std::sync::atomic::AtomicBool,
+    load_error: Option<String>,
+    write_blocked: bool,
+    read_only: bool,
 }
 
 #[derive(Default)]
@@ -618,53 +872,130 @@ fn canonical_lane(model: &str) -> String {
 
 impl ApiKeyStore {
     pub fn new(data_dir: &std::path::Path) -> Self {
+        Self::new_inner(data_dir, false)
+    }
+
+    pub fn new_read_only(data_dir: &std::path::Path) -> Self {
+        Self::new_inner(data_dir, true)
+    }
+
+    fn new_inner(data_dir: &std::path::Path, read_only: bool) -> Self {
         let path = data_dir.join("api-keys.json");
-        let mut keys = match std::fs::read_to_string(&path) {
-            Ok(t) => match serde_json::from_str::<Vec<ApiKeyEntry>>(&t) {
-                Ok(keys) => keys,
-                Err(e) => {
-                    // Empty here can reopen inference (no keys configured
-                    // = open access); that must never be silent.
-                    tracing::warn!(path = %path.display(), error = %e,
-                        "api-keys.json is corrupt; starting with no API keys (inference may be open)");
-                    eprintln!("[SECURITY] WARNING: {} is corrupt ({e}); no API keys loaded", path.display());
-                    Vec::new()
+        let mut load_error: Option<String> = None;
+        let mut write_blocked = false;
+        let mut ever_configured = false;
+        let mut keys: Vec<ApiKeyEntry> = match std::fs::read_to_string(&path) {
+            Ok(t) => {
+                ever_configured = true;
+                // Per-entry salvage: one malformed record must not nuke
+                // every key (and must never read as "no keys = open").
+                match serde_json::from_str::<serde_json::Value>(&t) {
+                    Ok(serde_json::Value::Array(rows)) => {
+                        let mut kept = Vec::new();
+                        let mut dropped = 0usize;
+                        let mut seen_ids = std::collections::HashSet::new();
+                        let mut seen_keys = std::collections::HashSet::new();
+                        for row in rows {
+                            match serde_json::from_value::<ApiKeyEntry>(row) {
+                                Ok(entry)
+                                    if !entry.id.trim().is_empty()
+                                        && !entry.key.trim().is_empty()
+                                        && seen_ids.insert(entry.id.clone())
+                                        && seen_keys.insert(entry.key.clone()) =>
+                                {
+                                    kept.push(entry)
+                                }
+                                _ => dropped += 1,
+                            }
+                        }
+                        if dropped > 0 {
+                            load_error = Some(format!(
+                                "api-keys.json had {dropped} invalid/duplicate record(s); salvaged {} key(s), original quarantined",
+                                kept.len()
+                            ));
+                            if !read_only {
+                                if let Err(e) = crate::quarantine_corrupt_file(&path) {
+                                    write_blocked = true;
+                                    tracing::error!(error = %e, "api-keys quarantine failed; writes blocked");
+                                }
+                            } else {
+                                write_blocked = true;
+                            }
+                        }
+                        kept
+                    }
+                    Ok(_) => {
+                        load_error = Some(
+                            "api-keys.json is not a JSON array; inference is closed until keys are recreated or the file is repaired"
+                                .to_string(),
+                        );
+                        if !read_only {
+                            if let Err(e) = crate::quarantine_corrupt_file(&path) {
+                                write_blocked = true;
+                                tracing::error!(error = %e, "api-keys quarantine failed; writes blocked");
+                            }
+                        } else {
+                            write_blocked = true;
+                        }
+                        Vec::new()
+                    }
+                    Err(e) => {
+                        load_error = Some(format!(
+                            "api-keys.json is corrupt ({e}); inference is closed until keys are recreated or the file is repaired"
+                        ));
+                        if !read_only {
+                            match crate::quarantine_corrupt_file(&path) {
+                                Ok(q) => eprintln!(
+                                    "[SECURITY] ERROR: {} is corrupt ({e}); quarantined to {}; inference closed",
+                                    path.display(),
+                                    q.display()
+                                ),
+                                Err(qe) => {
+                                    write_blocked = true;
+                                    tracing::error!(error = %qe, "api-keys quarantine failed; writes blocked");
+                                }
+                            }
+                        } else {
+                            write_blocked = true;
+                        }
+                        Vec::new()
+                    }
                 }
-            },
+            }
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(path = %path.display(), error = %e,
-                    "api-keys.json cannot be read; starting with no API keys");
+                ever_configured = true;
+                write_blocked = true;
+                load_error = Some(format!(
+                    "api-keys.json cannot be read ({e}); inference is closed and key writes are blocked"
+                ));
                 Vec::new()
             }
             Err(_) => Vec::new(),
         };
-        // Older keys predate model scoping: a missing or empty mode means "all"
-        // (the historical behaviour), not "restrict to nothing". Only an
-        // unusable mode is corrected; a stale allow list next to `all` is
-        // reported and left alone rather than silently deleted from disk.
+        if !keys.is_empty() {
+            ever_configured = true;
+        }
         let mut normalized = false;
         for entry in keys.iter_mut() {
-            if entry.model_access_mode != "all" && entry.model_access_mode != "restricted" {
+            if entry.model_access_mode.is_empty() {
+                // Pre-scoping legacy record: missing mode means "all".
+                entry.model_access_mode = "all".to_string();
+                normalized = true;
+            } else if entry.model_access_mode != "all" && entry.model_access_mode != "restricted" {
+                // Unknown mode must fail closed, not normalize to "all":
+                // restrict to nothing until the operator fixes the scope.
                 tracing::warn!(
                     key_id = %entry.id,
                     mode = %entry.model_access_mode,
-                    "api key had an unknown model_access_mode; normalizing to \"all\""
+                    "api key had an unknown model_access_mode; restricting it"
                 );
-                entry.model_access_mode = "all".to_string();
+                entry.model_access_mode = "restricted".to_string();
+                entry.allowed_models.clear();
+                entry.allowed_combos.clear();
                 normalized = true;
             }
-            if entry.model_access_mode == "all"
-                && (!entry.allowed_models.is_empty() || !entry.allowed_combos.is_empty())
-            {
-                tracing::warn!(
-                    key_id = %entry.id,
-                    models = entry.allowed_models.len(),
-                    combos = entry.allowed_combos.len(),
-                    "api key is unrestricted but carries allow lists; keeping them (inactive)"
-                );
-            }
         }
-        if normalized {
+        if normalized && !read_only && !write_blocked {
             Self::write_normalized(&path, &keys);
         }
         Self {
@@ -674,6 +1005,35 @@ impl ApiKeyStore {
             generation: std::sync::atomic::AtomicU64::new(0),
             last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
             last_spend_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
+            ever_configured: std::sync::atomic::AtomicBool::new(ever_configured),
+            load_error,
+            write_blocked,
+            read_only,
+        }
+    }
+
+    pub fn ever_configured(&self) -> bool {
+        self.ever_configured
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || !self.list().is_empty()
+    }
+
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
+    }
+
+    /// Reload from disk after a backup restore, so restored keys are
+    /// active immediately and a later mutation cannot overwrite the
+    /// restore with stale in-memory state.
+    pub fn reload(&self) {
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if let Ok(keys) = serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
+                if !keys.is_empty() {
+                    self.ever_configured
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
+            }
         }
     }
 
@@ -712,6 +1072,14 @@ impl ApiKeyStore {
         &self,
         apply: impl FnOnce(&mut Vec<ApiKeyEntry>) -> Option<T>,
     ) -> Result<Option<T>, String> {
+        if self.write_blocked || self.read_only {
+            return Err(format!(
+                "persist blocked: {}",
+                self.load_error
+                    .clone()
+                    .unwrap_or_else(|| "api key store is read-only".to_string())
+            ));
+        }
         let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
         let backup = keys.clone();
         let Some(out) = apply(&mut keys) else {
@@ -725,11 +1093,18 @@ impl ApiKeyStore {
             *keys = backup;
             return Err(e);
         }
+        if !keys.is_empty() {
+            self.ever_configured
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(Some(out))
     }
 
     /// Persist pending `touch` counters now (shutdown / tests).
     pub fn flush(&self) -> Result<(), String> {
+        if self.write_blocked || self.read_only {
+            return Ok(());
+        }
         let keys = self.list();
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         self.persist_snapshot(&keys, generation)
@@ -804,8 +1179,8 @@ impl ApiKeyStore {
         chaos_mode_enabled: bool,
         expires_at_ms: Option<u128>,
     ) -> Result<ApiKeyEntry, String> {
-        let entry = ApiKeyEntry {
-            id: format!("key_{}", random_hex(8)),
+        let mut entry = ApiKeyEntry {
+            id: format!("key_{}", random_hex(16)),
             name: if name.is_empty() { "default".into() } else { name.to_string() },
             key: format!("sk-or-{}", random_hex(32)),
             model_access_mode: model_access_mode.unwrap_or("all").into(),
@@ -839,6 +1214,12 @@ impl ApiKeyStore {
         };
         let entry = self
             .mutate(|keys| {
+                // Collision-checked id/key: regenerate until unique
+                // rather than aliasing an existing key's identity.
+                while keys.iter().any(|k| k.id == entry.id || k.key == entry.key) {
+                    entry.id = format!("key_{}", random_hex(16));
+                    entry.key = format!("sk-or-{}", random_hex(32));
+                }
                 keys.push(entry.clone());
                 Some(entry)
             })?
@@ -907,6 +1288,9 @@ impl ApiKeyStore {
     ) -> Result<Option<ApiKeyEntry>, String> {
         self.mutate(|keys| {
         let entry = keys.iter_mut().find(|x| x.id == id)?;
+        if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
+            entry.enabled = enabled;
+        }
         if let Some(n) = patch.get("name").and_then(|v| v.as_str()) {
             if !n.trim().is_empty() {
                 entry.name = n.to_string();
@@ -923,7 +1307,7 @@ impl ApiKeyStore {
                 entry.role = "default".into();
             }
         }
-        if let Some(e) = patch.get("expiresAtMs") {
+        if let Some(e) = patch.get("expiresAtMs").or_else(|| patch.get("expires_at_ms")) {
             // null (or 0) clears the expiry; the HTTP layer rejects any
             // other non-integer shape before this runs, so a malformed
             // value can never silently un-expire a key.
@@ -964,14 +1348,18 @@ impl ApiKeyStore {
         }
         // Privacy / spend fields (camelCase parity with create). A null
         // limit clears it; usageLimitEnabled is derived, never stored raw.
-        if let Some(v) = patch.get("noLog").and_then(|v| v.as_bool()) {
+        if let Some(v) = patch
+            .get("noLog")
+            .or_else(|| patch.get("no_log"))
+            .and_then(|v| v.as_bool())
+        {
             entry.no_log = v;
         }
-        for (field, slot) in [
-            ("dailyUsageLimitUsd", &mut entry.daily_usage_limit_usd),
-            ("weeklyUsageLimitUsd", &mut entry.weekly_usage_limit_usd),
+        for (field, snake, slot) in [
+            ("dailyUsageLimitUsd", "daily_usage_limit_usd", &mut entry.daily_usage_limit_usd),
+            ("weeklyUsageLimitUsd", "weekly_usage_limit_usd", &mut entry.weekly_usage_limit_usd),
         ] {
-            if let Some(v) = patch.get(field) {
+            if let Some(v) = patch.get(field).or_else(|| patch.get(snake)) {
                 *slot = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0);
             }
         }
@@ -1062,7 +1450,7 @@ impl ApiKeyStore {
         let now = now_ms() as u64;
         let snapshot = {
             let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = keys.iter_mut().find(|x| x.key == key) else {
+            let Some(entry) = keys.iter_mut().find(|x| crate::constant_time_eq(&x.key, key)) else {
                 return;
             };
             entry.last_used_at_ms = Some(now as u128);
@@ -1092,7 +1480,7 @@ impl ApiKeyStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|x| x.is_active_at(now) && x.key == key)
+            .any(|x| x.is_active_at(now) && crate::constant_time_eq(&x.key, key))
     }
 
     /// Does this key admit a request for `model` (a bare id or
@@ -1130,7 +1518,11 @@ impl ApiKeyStore {
             .iter()
             .any(|allowed| {
                 let allowed = canonical_lane(&allowed.to_ascii_lowercase());
-                allowed == requested
+                allowed == "*"
+                    || allowed.strip_suffix("/*").is_some_and(|p| {
+                        requested.starts_with(&format!("{p}/"))
+                    })
+                    || allowed == requested
                     || requested
                         .strip_suffix(&format!("/{allowed}"))
                         .map(|provider| !provider.is_empty())
@@ -1151,10 +1543,17 @@ impl ApiKeyStore {
         if entry.model_access_mode != "restricted" {
             return false;
         }
-        entry
-            .allowed_models
-            .iter()
-            .any(|allowed| allowed.split('/').next() == Some(provider))
+        // Provider-wide access requires an explicit wildcard entry.
+        // Naming one model of a provider (`openai/gpt-x`) must not grant
+        // every other model/surface of that provider (images, audio,
+        // files, batches) — those check the exact model when known and
+        // fall back to this wildcard verdict only when none is named.
+        entry.allowed_models.iter().any(|allowed| {
+            let allowed = allowed.trim().to_ascii_lowercase();
+            allowed == format!("{provider}/*")
+                || allowed == format!("{provider}/")
+                || allowed == "*"
+        })
     }
 
     pub fn by_key(&self, key: &str) -> Option<ApiKeyEntry> {
@@ -1162,7 +1561,7 @@ impl ApiKeyStore {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find(|x| x.key == key)
+            .find(|x| crate::constant_time_eq(&x.key, key))
             .cloned()
     }
 }
@@ -1503,7 +1902,7 @@ mod auth_tests {
         let auth = AuthStore::new(dir.path(), Some("first-password".into()));
         let keeper = auth.login("first-password").unwrap();
         let other = auth.login("first-password").unwrap();
-        auth.change_password("second-password", Some(&keeper));
+        auth.change_password("second-password", Some(&keeper)).unwrap();
         assert!(auth.session_valid(&keeper), "the changing session survives");
         assert!(!auth.session_valid(&other), "other sessions die with the old password");
         assert!(auth.login("first-password").is_none());
@@ -1669,5 +2068,87 @@ mod auth_tests {
             (reloaded.by_id(&created.id).unwrap().cost_usd - 0.5).abs() < 1e-9,
             "flush persists the ledger"
         );
+    }
+
+    #[test]
+    fn roxy_corrupt_api_keys_fail_closed_and_quarantine() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("api-keys.json"), "{not json").unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        assert!(store.ever_configured(), "corrupt keys count as configured");
+        assert!(store.load_error().is_some());
+        assert!(!dir.path().join("api-keys.json").exists(), "corrupt file quarantined");
+        let quarantined = std::fs::read_dir(dir.path()).unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(quarantined);
+        // Creating a key must not destroy the quarantined bytes and works.
+        let created = store.create("k", "default", Some("all"), vec![], vec![],
+            false, false, false, None, None, false, None);
+        assert!(store.by_key(&created.key).is_some());
+    }
+
+    #[test]
+    fn roxy_disabling_all_keys_does_not_reopen() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        assert!(!store.ever_configured());
+        let created = store.create("k", "default", Some("all"), vec![], vec![],
+            false, false, false, None, None, false, None);
+        store.update_fields(&created.id, &serde_json::json!({"enabled": false})).unwrap();
+        assert!(store.ever_configured());
+        assert!(!store.matches_enabled(&created.key), "disabled key must not authenticate");
+        let reloaded = ApiKeyStore::new(dir.path());
+        assert!(reloaded.ever_configured(), "disabled-only store stays configured after restart");
+    }
+
+    #[test]
+    fn roxy_corrupt_dashboard_auth_never_resurrects_changeme() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("dashboard-auth.json"), "garbage").unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        assert!(auth.load_error().is_some());
+        assert!(!auth.verify("CHANGEME"));
+        assert!(!auth.is_default_password());
+        // Next boot: persisted locked record, still no CHANGEME.
+        let auth2 = AuthStore::new(dir.path(), None);
+        assert!(!auth2.verify("CHANGEME"));
+    }
+
+    #[test]
+    fn roxy_crafted_auth_record_rejected() {
+        let mut rec = DashboardAuth {
+            salt: "s".into(),
+            password_sha256: "0".repeat(64),
+            created_at_ms: 0,
+            default_password: false,
+            kdf: Some("argon2".into()),
+            kdf_iterations: Some(1),
+        };
+        assert!(rec.validate().is_err(), "unknown kdf fails closed");
+        rec.kdf = Some(PASSWORD_KDF.into());
+        rec.kdf_iterations = Some(50_000_000);
+        assert!(rec.validate().is_err(), "iteration clamp");
+        rec.kdf_iterations = Some(600_000);
+        assert!(rec.validate().is_ok());
+    }
+
+    #[test]
+    fn roxy_model_scope_wildcards() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store.create("k", "default", Some("restricted"),
+            vec!["openai/gpt-x".into()], vec![],
+            false, false, false, None, None, false, None);
+        let entry = store.by_id(&created.id).unwrap();
+        assert!(store.admits_model(&entry, "openai/gpt-x", false));
+        assert!(!store.admits_model(&entry, "openai/gpt-y", false));
+        assert!(!store.admits_provider(&entry, "openai"), "one model is not provider-wide");
+        let created2 = store.create("k2", "default", Some("restricted"),
+            vec!["openai/*".into()], vec![],
+            false, false, false, None, None, false, None);
+        let entry2 = store.by_id(&created2.id).unwrap();
+        assert!(store.admits_provider(&entry2, "openai"));
+        assert!(store.admits_model(&entry2, "openai/anything", false));
     }
 }

@@ -100,7 +100,10 @@ pub async fn model_cooldowns_get(
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResetRequest {
+    #[serde(default)]
+    all: Option<bool>,
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
@@ -121,7 +124,11 @@ pub async fn reset_post(
         return response;
     }
     let request: ResetRequest = if body.is_empty() {
-        ResetRequest::default()
+        return crate::errors::ApiError::new(
+            400,
+            "resilience reset needs provider, model, connection_id, or {\"all\":true}",
+        )
+        .into();
     } else {
         match serde_json::from_slice(&body) {
             Ok(r) => r,
@@ -131,6 +138,17 @@ pub async fn reset_post(
             }
         }
     };
+    if request.all != Some(true)
+        && request.provider.is_none()
+        && request.model.is_none()
+        && request.connection_id.is_none()
+    {
+        return crate::errors::ApiError::new(
+            400,
+            "resilience reset needs provider, model, connection_id, or {\"all\":true} to clear everything",
+        )
+        .into();
+    }
     let provider = request
         .provider
         .as_deref()

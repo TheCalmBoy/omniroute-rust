@@ -12,7 +12,128 @@ pub fn pid_file() -> PathBuf {
 }
 
 fn read_pid() -> Option<i32> {
-    std::fs::read_to_string(pid_file()).ok()?.trim().parse().ok()
+    read_pid_record().map(|r| r.pid)
+}
+
+struct PidRecord {
+    pid: i32,
+    start_ticks: Option<u64>,
+    exe: Option<String>,
+}
+
+fn read_pid_record() -> Option<PidRecord> {
+    let text = std::fs::read_to_string(pid_file()).ok()?;
+    let mut parts = text.split_whitespace();
+    let pid: i32 = parts.next()?.parse().ok()?;
+    Some(PidRecord {
+        pid,
+        start_ticks: parts.next().and_then(|v| v.parse().ok()),
+        exe: parts.next().map(str::to_string),
+    })
+}
+
+fn proc_start_ticks(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm may contain spaces/parens; fields after the last ')' start at 3.
+    let rest = stat.rsplit_once(')')?.1;
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+fn proc_cmdline(pid: i32) -> Option<String> {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(
+        raw.split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+/// Identity check before signalling: pid must be >1, alive, start-time
+/// must match the pidfile record (pid reuse), and the cmdline must look
+/// like this gateway. A planted pidfile naming an innocent process is
+/// refused, never SIGTERMed.
+fn verify_pid_identity(record: &PidRecord) -> Result<(), String> {
+    if record.pid <= 1 {
+        return Err(format!(
+            "refusing to signal pid {} from pidfile (invalid pid)",
+            record.pid
+        ));
+    }
+    if !pid_alive(record.pid) {
+        return Err(format!("process {} not running", record.pid));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(expected) = record.start_ticks {
+            match proc_start_ticks(record.pid) {
+                Some(actual) if actual == expected => {}
+                _ => {
+                    return Err(format!(
+                        "pid {} start time does not match pidfile (pid reused?); refusing to signal",
+                        record.pid
+                    ))
+                }
+            }
+        }
+        let cmdline = proc_cmdline(record.pid).unwrap_or_default();
+        let exe_ok = record
+            .exe
+            .as_deref()
+            .is_some_and(|exe| cmdline.contains(exe));
+        if !exe_ok && !cmdline.contains("omniroute") {
+            return Err(format!(
+                "pid {} does not look like the gateway ({cmdline}); refusing to signal",
+                record.pid
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_pid_file() {
+    let pid = std::process::id();
+    let start = proc_start_ticks(pid as i32).unwrap_or(0);
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    let _ = crate::write_secret_file(&pid_file(), &format!("{pid} {start} {exe}\n"));
+}
+
+/// Exclusive data-dir lock held for the serve lifetime: a second
+/// instance on the same data dir refuses instead of clobbering the
+/// pidfile and silently losing updates.
+struct DataDirLock {
+    _file: std::fs::File,
+}
+
+fn acquire_data_dir_lock(data_dir: &std::path::Path) -> anyhow::Result<DataDirLock> {
+    crate::ensure_private_dir(data_dir)
+        .with_context(|| format!("creating data dir {}", data_dir.display()))?;
+    let path = data_dir.join(".omniroute.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("opening data-dir lock {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return Err(anyhow!(
+                "another omniroute instance is already using data dir {}; refusing to start a second one",
+                data_dir.display()
+            ));
+        }
+    }
+    Ok(DataDirLock { _file: file })
 }
 
 #[cfg(windows)]
@@ -27,6 +148,9 @@ fn pid_alive(pid: i32) -> bool {
 
 #[cfg(not(windows))]
 fn pid_alive(pid: i32) -> bool {
+    if pid <= 1 {
+        return false;
+    }
     // signal 0 checks existence without side effects
     std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -67,11 +191,31 @@ pub fn startup_security_warnings(
 }
 
 /// `serve` — start the gateway in the foreground (records a pidfile).
-pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()> {
+pub async fn serve(
+    port: Option<u16>,
+    host: Option<String>,
+    api_key: Option<String>,
+) -> anyhow::Result<()> {
     let mut config = Config::load(port).context("loading config")?;
     if let Some(h) = host {
         config.host = h;
     }
+    if let Some(key) = api_key.filter(|k| crate::config::is_usable_api_key(k)) {
+        // `serve --api-key` must actually close inference (it was parsed
+        // globally and ignored, leaving inference open). argv is visible
+        // in `ps`; OMNIROUTE_API_KEY is the preferred channel.
+        eprintln!("[SECURITY] WARNING: --api-key on the command line is visible in process listings; prefer OMNIROUTE_API_KEY");
+        config.api_key = Some(key);
+    }
+    // Data-dir lock + bind BEFORE any state side effects (auth rewrite,
+    // history restore, background jobs): a second instance or a port
+    // conflict must fail without touching the running gateway's state.
+    let _data_dir_lock = acquire_data_dir_lock(&config.data_dir)?;
+    let addr = format!("{}:{}", config.host, config.port);
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .context(format!("bind {addr}"))?;
+    write_pid_file();
     // Validate before background tasks or binding a port. API-key-only users
     // do not need subscription OAuth clients; enabled subscription accounts do.
     let clients = crate::oauth::OAuthClientConfig::from_env();
@@ -163,7 +307,6 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
         );
     }
     crate::opencode_free::spawn_session_saver(config.data_dir.clone(), session_file);
-    let addr = format!("{}:{}", config.host, config.port);
     let mut state = crate::state::AppState::new(config);
     state.oauth = crate::oauth::OAuthRuntime::with_clients(clients);
     let state = std::sync::Arc::new(state);
@@ -182,16 +325,26 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     for warning in startup_security_warnings(
         &state.config.host,
         state.config.api_key.as_deref().is_some_and(crate::config::is_usable_api_key),
-        state.api_keys.list().iter().any(|k| k.enabled),
+        state.api_keys.ever_configured(),
         state.auth.is_default_password(),
     ) {
         tracing::warn!("{warning}");
         eprintln!("[SECURITY] WARNING: {warning}");
     }
+    // Periodic flush bounds crash rollback of dirty counters/spend
+    // (shutdown flush alone loses everything since boot on SIGKILL).
+    {
+        let flush_state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                flush_state.flush_persisted_state();
+            }
+        });
+    }
     let app = crate::server::build_router(state.clone());
-    std::fs::write(pid_file(), std::process::id().to_string()).ok();
-
-    let listener = tokio::net::TcpListener::bind(&addr).await.context(format!("bind {addr}"))?;
     tracing::info!("omniroute-rust v{} listening on http://{}", crate::VERSION, addr);
     // TCP_NODELAY on every accepted socket: with Nagle left on, a small
     // first SSE frame (headers + first token) waits for the client's ACK
@@ -224,6 +377,17 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
     let requested_action = std::sync::Arc::new(std::sync::Mutex::new(
         None::<crate::service_control::ServiceAction>,
     ));
+    // SIGHUP must not kill the gateway leaving a stale pidfile: log and
+    // keep serving (there is no config-reload semantics to honour).
+    #[cfg(unix)]
+    tokio::spawn(async {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut hup) = signal(SignalKind::hangup()) {
+            while hup.recv().await.is_some() {
+                tracing::info!("SIGHUP received; ignoring (no reload semantics)");
+            }
+        }
+    });
     let coordinator_action = requested_action.clone();
     let mut control_rx = crate::service_control::register();
     tokio::spawn(async move {
@@ -446,12 +610,12 @@ async fn probe_health(port: u16) -> bool {
 
 /// `stop` — SIGTERM the pidfile pid, wait for exit.
 pub async fn stop() -> anyhow::Result<()> {
-    let Some(pid) = read_pid() else {
+    let Some(record) = read_pid_record() else {
         return Err(anyhow!("no pidfile at {}", pid_file().display()));
     };
-    if !pid_alive(pid) {
-        let _ = std::fs::remove_file(pid_file());
-        return Err(anyhow!("process {pid} not running"));
+    let pid = record.pid;
+    if let Err(e) = verify_pid_identity(&record) {
+        return Err(anyhow!(e));
     }
     #[cfg(unix)]
     {
@@ -487,7 +651,9 @@ pub async fn stop() -> anyhow::Result<()> {
         }
     }
     let _ = std::fs::remove_file(pid_file());
-    if !crate::is_json_output() {
+    if crate::is_json_output() {
+        println!("{}", serde_json::json!({"stopped": true, "pid": pid}));
+    } else {
         println!("stopped pid {pid}");
     }
     Ok(())
@@ -611,6 +777,7 @@ pub async fn combos() -> anyhow::Result<()> {
 /// diagnostics go to stderr only.
 pub async fn mcp_stdio() -> anyhow::Result<()> {
     use std::io::{BufRead, Write};
+    crate::set_read_only_mode(true);
     let config = Config::load(None).context("loading config")?;
     let state = crate::state::AppState::new(config);
     let stdin = std::io::stdin();
@@ -636,47 +803,97 @@ pub async fn mcp_stdio() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `doctor` — validate config/data-dir/credentials.
+/// `doctor` — validate config/data-dir/credentials. Read-only: creates
+/// nothing, quarantines nothing, and a corrupt document is a FAIL, not
+/// an OK with zero rows.
 pub async fn doctor() -> anyhow::Result<()> {
     let data_dir = resolve_data_dir();
     let mut checks: Vec<(String, bool, String)> = Vec::new();
 
-    let writable = std::fs::create_dir_all(&data_dir).is_ok();
-    checks.push(("data dir".into(), writable, data_dir.display().to_string()));
+    let dir_ok = data_dir.is_dir();
+    checks.push((
+        "data dir".into(),
+        dir_ok,
+        if dir_ok {
+            data_dir.display().to_string()
+        } else {
+            format!("{} does not exist (fresh install: serve creates it)", data_dir.display())
+        },
+    ));
 
-    // Sharing the TS gateway's data dir imports its providers and
-    // writes Rust state into its install; name it when it happens
-    // (only reachable via an explicit OMNIROUTE_DATA_DIR — a generic
-    // DATA_DIR pointing there is ignored at resolution).
     let ts_shared = crate::config::is_ts_omniroute_data_dir(&data_dir);
     checks.push((
         "ts data dir sharing".into(),
         !ts_shared,
         if ts_shared {
-            "data dir is the TypeScript OmniRoute dir — providers will be shared; \
-             point OMNIROUTE_DATA_DIR at ~/.omniroute-rust"
-                .into()
+            "data dir is the TypeScript OmniRoute dir — providers will be shared; point OMNIROUTE_DATA_DIR at ~/.omniroute-rust".into()
         } else {
             "not shared with TypeScript OmniRoute".into()
         },
     ));
 
-    let connections =
-        crate::server::providers_admin::ProviderConnectionStore::new(&data_dir)
-            .all_unmasked();
-    checks.push((
-        "provider-connections.json".into(),
-        true,
-        format!(
-            "{} connections{}",
-            connections.len(),
-            if connections.is_empty() {
-                " (fresh install: none seeded)"
-            } else {
-                ""
+    // Every tracked JSON document: parse + semantic spot checks.
+    fn check_json<T: serde::de::DeserializeOwned>(
+        checks: &mut Vec<(String, bool, String)>,
+        data_dir: &std::path::Path,
+        name: &str,
+        describe: impl Fn(&T) -> String,
+    ) -> Option<T> {
+        let path = data_dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match serde_json::from_str::<T>(&text) {
+                Ok(value) => {
+                    checks.push((name.into(), true, describe(&value)));
+                    Some(value)
+                }
+                Err(e) => {
+                    checks.push((name.into(), false, format!("corrupt: {e}")));
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                checks.push((name.into(), true, "absent (fresh install)".into()));
+                None
             }
-        ),
-    ));
+            Err(e) => {
+                checks.push((name.into(), false, format!("unreadable: {e}")));
+                None
+            }
+        }
+    }
+
+    let connections = check_json::<Vec<crate::server::providers_admin::ProviderConnection>>(
+        &mut checks,
+        &data_dir,
+        "provider-connections.json",
+        |c| format!("{} connections", c.len()),
+    );
+    let api_keys = check_json::<Vec<crate::server::security::ApiKeyEntry>>(
+        &mut checks,
+        &data_dir,
+        "api-keys.json",
+        |k| format!("{} keys ({} enabled)", k.len(), k.iter().filter(|x| x.enabled).count()),
+    );
+    let auth = check_json::<crate::server::security::DashboardAuth>(
+        &mut checks,
+        &data_dir,
+        "dashboard-auth.json",
+        |_| "present".into(),
+    );
+    if let Some(auth) = &auth {
+        if let Err(e) = auth.validate() {
+            checks.push(("dashboard-auth semantics".into(), false, e));
+        }
+    }
+    check_json::<Vec<crate::server::combos_admin::ManagedCombo>>(
+        &mut checks, &data_dir, "combos.json", |c| format!("{} combos", c.len()),
+    );
+    check_json::<crate::server::settings::Settings>(
+        &mut checks, &data_dir, "settings.json", |_| "present".into(),
+    );
+    check_json::<serde_json::Value>(
+        &mut checks, &data_dir, "proxies.json", |_| "present".into(),
+    );
 
     let creds = crate::config::load_credentials_file(&data_dir);
     checks.push((
@@ -698,12 +915,52 @@ pub async fn doctor() -> anyhow::Result<()> {
         },
     ));
 
-    if let Ok(c) = cfg {
+    // Can it actually chat / is it exposed? Doctor must not say all-OK
+    // for a gateway that cannot serve or is wide open.
+    if let Ok(c) = &cfg {
+        let has_connections = connections
+            .as_ref()
+            .is_some_and(|list| list.iter().any(|conn| conn.enabled));
+        let has_env_keys = !c.providers_with_keys().is_empty();
+        checks.push((
+            "can chat".into(),
+            has_connections || has_env_keys,
+            if has_connections || has_env_keys {
+                "at least one enabled provider account/key".into()
+            } else {
+                "no enabled provider connections and no provider keys configured".into()
+            },
+        ));
+        let keys_configured = api_keys.as_ref().is_some_and(|k| !k.is_empty())
+            || data_dir.join("api-keys.json").exists();
+        let open_inference = c.api_key.is_none() && !keys_configured;
+        checks.push((
+            "inference auth".into(),
+            !open_inference,
+            if open_inference {
+                "OPEN: no OMNIROUTE_API_KEY and no dashboard API keys ever created".into()
+            } else {
+                "api key required".into()
+            },
+        ));
         for p in c.providers_with_keys() {
-            let e = c.effective_registry().get(&p).map(|x| x.format).unwrap();
-            checks.push((format!("provider {p}"), true, format!("{e:?}")));
+            if let Some(entry) = c.effective_registry().get(&p) {
+                checks.push((format!("provider {p}"), true, format!("{:?}", entry.format)));
+            }
         }
     }
+    let default_password = auth.as_ref().is_some_and(|a| a.default_password);
+    checks.push((
+        "default password".into(),
+        !default_password,
+        if default_password {
+            "still CHANGEME (loopback-only login; change it in Settings)".into()
+        } else if auth.is_none() {
+            "no auth record yet (fresh install starts on CHANGEME, loopback-only)".into()
+        } else {
+            "changed".into()
+        },
+    ));
 
     if crate::is_json_output() {
         let arr: Vec<serde_json::Value> = checks
@@ -711,13 +968,10 @@ pub async fn doctor() -> anyhow::Result<()> {
             .map(|(name, ok, detail)| serde_json::json!({"check": name, "ok": ok, "detail": detail}))
             .collect();
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({"checks": arr}))?);
-        if checks.iter().all(|(_, ok, _)| *ok) {
-            return Ok(());
+    } else {
+        for (name, ok, detail) in &checks {
+            println!("{:<6} {:<28} {}", if *ok { "OK" } else { "FAIL" }, name, detail);
         }
-        return Err(anyhow!("doctor found problems"));
-    }
-    for (name, ok, detail) in &checks {
-        println!("{:<6} {:<28} {}", if *ok { "OK" } else { "FAIL" }, name, detail);
     }
     if checks.iter().all(|(_, ok, _)| *ok) {
         Ok(())
@@ -771,16 +1025,23 @@ pub fn reset_password(password: Option<String>, password_stdin: bool) -> anyhow:
         }
     };
 
-    if new_password.chars().count() < MIN {
-        anyhow::bail!("password too short (min {MIN} chars)");
+    if new_password.chars().count() < MIN || new_password.chars().count() > 1024 {
+        anyhow::bail!("password must be {MIN}..=1024 chars");
     }
 
     crate::server::security::reset_password(&data_dir, &new_password)
         .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", data_dir.join("dashboard-auth.json").display()))?;
 
-    println!("admin password updated ({} bytes written)", new_password.len());
-    println!("  record: {}", data_dir.join("dashboard-auth.json").display());
-    println!("  restart the gateway for the new password to take effect if it is already running");
+    if crate::is_json_output() {
+        println!(
+            "{}",
+            serde_json::json!({"ok": true, "record": data_dir.join("dashboard-auth.json").display().to_string()})
+        );
+    } else {
+        println!("admin password updated");
+        println!("  record: {}", data_dir.join("dashboard-auth.json").display());
+        println!("  restart the gateway for the new password to take effect if it is already running");
+    }
     Ok(())
 }
 

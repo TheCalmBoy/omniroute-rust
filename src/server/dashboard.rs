@@ -3,7 +3,7 @@
 //! gateway so no Node runtime is needed).
 
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use std::collections::HashMap;
@@ -1427,6 +1427,17 @@ pub async fn logs_export(
 }
 
 fn csv_cell(s: &str) -> String {
+    // Formula injection: a cell starting with = + - @ (or tab/CR before
+    // one) executes as a spreadsheet formula on open. Prefix a quote,
+    // the standard neutraliser, before CSV quoting.
+    let trimmed = s.trim_start_matches(['\t', '\r']);
+    let s_owned;
+    let s = if trimmed.starts_with(['=', '+', '-', '@']) {
+        s_owned = format!("'{s}");
+        &s_owned
+    } else {
+        s
+    };
     if s.contains(',') || s.contains('"') || s.contains('\n') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -4162,6 +4173,7 @@ pub async fn cache_health(
 /// gateway-wide custom system prompt (parity: the original's API 端点 page).
 pub async fn endpoints_overview(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
@@ -4243,16 +4255,35 @@ pub async fn endpoints_overview(
         .collect();
     let port = state.config.port;
     let host = state.config.host.clone();
-    let forwarded_scheme = headers
-        .get("x-forwarded-proto")
+    // Forwarded proto/host are honoured only from a trusted proxy
+    // peer (loopback or OMNIROUTE_TRUSTED_PROXIES); otherwise a caller
+    // could spoof the public base URL the dashboard hands out. The
+    // Host header itself already passed the allowlist guard.
+    let trusted_peer = crate::server::auth::is_trusted_proxy_peer(
+        remote.ip(),
+        &state.config.trusted_proxies,
+    );
+    let forwarded_scheme = if trusted_peer {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(str::trim)
+            .filter(|value| *value == "http" || *value == "https")
+            .unwrap_or("http")
+    } else {
+        "http"
+    };
+    let request_host = headers
+        .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| *value == "http" || *value == "https")
-        .unwrap_or("http");
-    let request_host = headers.get(axum::http::header::HOST).and_then(|value| value.to_str().ok());
+        .filter(|value| {
+            !value.trim().is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+        });
     let public_base = request_host
-        .filter(|value| !value.trim().is_empty())
         .map(|value| format!("{forwarded_scheme}://{value}/v1"))
         .unwrap_or_else(|| format!("{forwarded_scheme}://{}:{}/v1", host, port));
     let server_id = format!(
@@ -4312,7 +4343,10 @@ pub async fn custom_system_prompt_set(
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(str::to_string);
-    state.set_custom_system_prompt(value.clone());
+    if let Err(e) = state.set_custom_system_prompt(value.clone()) {
+        state.audit("settings.custom_system_prompt", "persist failed", false);
+        return crate::errors::ApiError::new(500, e).into();
+    }
     state.audit("settings.custom_system_prompt", if value.is_some() { "set" } else { "cleared" }, true);
     (
         StatusCode::OK,

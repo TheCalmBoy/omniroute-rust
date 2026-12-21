@@ -300,6 +300,7 @@ pub async fn combos_test(
                     priority: None,
                     created_at_ms: 0,
                     requires_plain_string_content: false,
+                    allow_internal: None,
                 });
             }
             // Moving to a sibling mirrors routing's own retry rule; anything

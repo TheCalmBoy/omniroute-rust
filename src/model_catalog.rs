@@ -732,9 +732,7 @@ pub fn save_disk(path: &std::path::Path, index: &Index) -> std::io::Result<()> {
             .unwrap_or(0),
         rows,
     };
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&cache)?)?;
-    std::fs::rename(&tmp, path)
+    crate::write_atomic_private(path, &serde_json::to_vec(&cache)?)
 }
 
 fn is_stale(fetched_at_ms: u128, ttl_hours: u64) -> bool {

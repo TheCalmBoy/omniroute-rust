@@ -1378,12 +1378,18 @@ pub struct CompressionUpdate {
 pub async fn compression_config_update(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: axum::Json<CompressionUpdate>,
+    bytes: axum::body::Bytes,
 ) -> impl IntoResponse {
+    // Auth before parse: no schema leak to unauthenticated callers.
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let b = body.0;
+    let b: CompressionUpdate = match serde_json::from_slice(&bytes) {
+        Ok(b) => b,
+        Err(_) => {
+            return crate::errors::ApiError::new(400, "invalid JSON body").into();
+        }
+    };
     let mut errors: Vec<String> = Vec::new();
     if let Some(m) = &b.default_mode {
         if crate::compression::CompressionMode::parse(m).is_none() {
@@ -1702,7 +1708,7 @@ pub async fn compression_config_update(
         axum::Json(serde_json::json!({
             "ok": true,
             "persisted": true,
-            "persisted_path": persisted_path.display().to_string(),
+            "persisted_path": persisted_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
             "enabled": applied.enabled,
             "default_mode": applied.default_mode.as_str(),
             "pipeline": applied.pipeline,
@@ -1717,7 +1723,7 @@ pub async fn compression_config_update(
             "lrc_dedupe_results": applied.lrc_dedupe_results,
             "lrc_trim_assistant_text": applied.lrc_trim_assistant_text,
             "lrc_dump": applied.lrc_dump,
-            "lrc_dump_dir": applied.lrc_dump_dir.as_ref().map(|p| p.display().to_string()),
+            "lrc_dump_dir": applied.lrc_dump_dir.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
         })),
     )
         .into_response()

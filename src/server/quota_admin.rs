@@ -974,6 +974,36 @@ pub async fn reset_post(
             }
         }
     };
+    // Strict DTO: a typo'd field must not clear every account.
+    let Some(object) = body.as_object() else {
+        return crate::errors::ApiError::new(
+            400,
+            "quota reset body must be a JSON object naming provider, connection_id, pool_id, or {\"all\":true}",
+        )
+        .into();
+    };
+    for (key, value) in object {
+        match key.as_str() {
+            "provider" | "connection_id" | "connectionId" | "pool_id" | "poolId" => {
+                if !value.is_string() {
+                    return crate::errors::ApiError::new(400, format!("{key} must be a string"))
+                        .into();
+                }
+            }
+            "all" => {
+                if !value.is_boolean() {
+                    return crate::errors::ApiError::new(400, "all must be a boolean").into();
+                }
+            }
+            other => {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("unknown field '{other}' in quota reset body"),
+                )
+                .into()
+            }
+        }
+    }
     let text = |key: &str| {
         body.get(key)
             .and_then(Value::as_str)
@@ -981,6 +1011,20 @@ pub async fn reset_post(
             .filter(|value| !value.is_empty())
             .map(str::to_string)
     };
+    let reset_all = body.get("all").and_then(Value::as_bool) == Some(true);
+    if !reset_all
+        && text("provider").is_none()
+        && text("connection_id").is_none()
+        && text("connectionId").is_none()
+        && text("pool_id").is_none()
+        && text("poolId").is_none()
+    {
+        return crate::errors::ApiError::new(
+            400,
+            "quota reset needs provider, connection_id, pool_id, or {\"all\":true} to clear everything",
+        )
+        .into();
+    }
     let connection_id = text("connection_id").or_else(|| text("connectionId"));
     let explicit_provider = text("provider");
     if let Some(pool_id) = text("pool_id").or_else(|| text("poolId")) {

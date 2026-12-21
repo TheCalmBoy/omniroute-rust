@@ -632,11 +632,20 @@ impl AppState {
         // start writing elided tool content to disk on upgrade.
         // The directory is defaulted only when the operator
         // explicitly enables dump via POST /v1/compression.
-        let auth_store = crate::server::security::AuthStore::new(
-            &config.data_dir,
-            config.admin_password.clone(),
-        );
-        let api_key_store = crate::server::security::ApiKeyStore::new(&config.data_dir);
+        let (auth_store, api_key_store) = if crate::read_only_mode() {
+            (
+                crate::server::security::AuthStore::new_read_only(&config.data_dir),
+                crate::server::security::ApiKeyStore::new_read_only(&config.data_dir),
+            )
+        } else {
+            (
+                crate::server::security::AuthStore::new(
+                    &config.data_dir,
+                    config.admin_password.clone(),
+                ),
+                crate::server::security::ApiKeyStore::new(&config.data_dir),
+            )
+        };
         let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
             .load();
         if settings_doc.group_live("runtime_limits") {
@@ -657,10 +666,17 @@ impl AppState {
                 .history_retention_days
                 .unwrap_or(crate::history::DEFAULT_RETENTION_DAYS)
         };
-        let history = crate::history::HistoryWriter::start(
-            config.data_dir.clone(),
-            history_retention_days,
-        );
+        let history = if crate::read_only_mode() {
+            crate::history::HistoryWriter::start_read_only(
+                config.data_dir.clone(),
+                history_retention_days,
+            )
+        } else {
+            crate::history::HistoryWriter::start(
+                config.data_dir.clone(),
+                history_retention_days,
+            )
+        };
         let data_dir_for_stores = config.data_dir.clone();
         // Quota limits are read once at boot; the file is the only source, so an
         // installation without one keeps the tracker inert (every check returns
@@ -867,6 +883,7 @@ impl AppState {
             log_level: "info".into(),
             cors_allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
+            trusted_proxies: Vec::new(),
             admin_password: None,
             history_retention_days: None,
         };
@@ -1300,6 +1317,9 @@ impl AppState {
 
     /// Debounced atomic snapshot of cumulative aggregates.
     fn maybe_save_aggregates(&self, force: bool) {
+        if crate::read_only_mode() {
+            return;
+        }
         let now = crate::router::quota::now_ms();
         {
             let mut save = self
@@ -1334,13 +1354,7 @@ impl AppState {
         if let Some(parent) = self.aggregates_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let tmp = self.aggregates_file.with_extension("json.tmp");
-        use std::io::Write;
-        let written = std::fs::File::create(&tmp).and_then(|mut f| {
-            f.write_all(text.as_bytes())?;
-            f.sync_all()
-        });
-        let renamed = written.and_then(|()| std::fs::rename(&tmp, &self.aggregates_file));
+        let renamed = crate::write_secret_file(&self.aggregates_file, &text);
         if let Err(e) = renamed {
             tracing::warn!(path = %self.aggregates_file.display(), error = %e,
                 "failed to persist model aggregates; will retry");
@@ -1353,6 +1367,12 @@ impl AppState {
 
     /// Force-persist aggregates + quota/ratelimit usage (shutdown hook).
     pub fn flush_persisted_state(&self) {
+        // Key counters/spend are dirty in memory between touches;
+        // shutdown/periodic flush must include them or a crash rolls
+        // spend back.
+        if let Err(e) = self.api_keys.flush() {
+            tracing::warn!(error = %e, "failed to flush api key counters");
+        }
         self.history.flush();
         self.maybe_save_aggregates(true);
         self.quota.flush_usage();
@@ -2197,31 +2217,26 @@ impl AppState {
     }
 
     /// Persist the gateway-wide system prompt (empty/None clears it).
-    pub fn set_custom_system_prompt(&self, value: Option<String>) {
+    pub fn set_custom_system_prompt(&self, value: Option<String>) -> Result<(), String> {
+        let path = custom_prompt_path(&self.config.data_dir);
+        // Persist first: a failed write is a failed save, not a
+        // success that reverts on restart.
+        match &value {
+            Some(v) => crate::write_secret_file(&path, v)
+                .map_err(|e| format!("failed to persist custom system prompt: {e}"))?,
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!("failed to delete custom system prompt file: {e}"))
+                }
+            },
+        }
         *self
             .system_prompt
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = value.clone();
-        let path = custom_prompt_path(&self.config.data_dir);
-        match value {
-            Some(v) => {
-                if let Err(e) = std::fs::write(&path, v) {
-                    tracing::warn!(path = %path.display(), error = %e,
-                        "failed to persist custom system prompt; it will revert on restart");
-                } else if let Err(e) = crate::set_file_mode_600(&path) {
-                    tracing::warn!(path = %path.display(), error = %e,
-                        "failed to restrict custom system prompt file permissions");
-                }
-            }
-            None => {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    if e.kind() != std::io::ErrorKind::NotFound {
-                        tracing::warn!(path = %path.display(), error = %e,
-                            "failed to delete custom system prompt file; it will return on restart");
-                    }
-                }
-            }
-        }
+            .unwrap_or_else(|e| e.into_inner()) = value;
+        Ok(())
     }
 }
 

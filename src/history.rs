@@ -489,6 +489,42 @@ impl HistoryWriter {
     /// back to daily JSONL if SQLite is unavailable for any reason.
     /// Returns a disabled writer rather than failing: losing history is a
     /// degraded feature, not a reason to refuse to start a gateway.
+    /// Read-only open (MCP stdio): never applies a pending restore,
+    /// deletes WAL sidecars, migrates, prunes, or creates anything.
+    /// Existing DB opens read-only; absent DB reads as disabled/JSONL.
+    pub fn start_read_only(dir: PathBuf, retention_days: u64) -> Self {
+        let path = dir.join(DB_FILE);
+        if path.exists() {
+            if let Ok(conn) = Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+                let _ = conn.execute_batch("PRAGMA query_only = ON; PRAGMA cache_size = -1024;");
+                return Self {
+                    tx: None,
+                    counters: Arc::new(Counters::default()),
+                    retention_days: Arc::new(AtomicU64::new(retention_days.max(1))),
+                    dir: dir.clone(),
+                    boot_ms: now_ms(),
+                    seq: Arc::new(AtomicU64::new(0)),
+                    backend: Backend::Sqlite,
+                    store: Some(Arc::new(Store {
+                        conn: Mutex::new(conn),
+                        path,
+                        readers: Mutex::new(Vec::new()),
+                    })),
+                    logs_cache: Arc::new((
+                        Mutex::new(LogsCache::default()),
+                        std::sync::Condvar::new(),
+                    )),
+                };
+            }
+        }
+        Self::disabled(&dir)
+    }
+
     pub fn start(dir: PathBuf, retention_days: u64) -> Self {
         let retention_days = retention_days.max(1);
         let counters = Arc::new(Counters::default());
@@ -634,6 +670,9 @@ impl HistoryWriter {
     /// falls back to the legacy JSONL append, which the next boot
     /// imports; the entry is never silently lost while disk works.
     pub fn record_audit(&self, entry: &AuditEntry) {
+        if crate::read_only_mode() {
+            return;
+        }
         if let Some(store) = &self.store {
             let inserted = store
                 .conn
@@ -1472,8 +1511,42 @@ fn start_sqlite(
     counters: &Counters,
 ) -> DbResult<Arc<Store>> {
     let path = dir.join(DB_FILE);
+    // Downgrade guard BEFORE any mutation: opening read-write sets WAL
+    // and ensure_schema creates tables/triggers, so a newer database
+    // must be refused from a read-only peek first.
+    if path.exists() {
+        if let Ok(peek) = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let version: Option<String> = peek
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .ok()
+                .flatten();
+            if let Some(v) = version {
+                if let Ok(v) = v.parse::<u32>() {
+                    if v > SCHEMA_VERSION {
+                        return Err(format!(
+                            "history.db schema_version {v} is newer than this build understands ({SCHEMA_VERSION}); refusing to write"
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+    }
     let conn = open_connection(&path)?;
     ensure_schema(&conn)?;
+    // Tighten db + WAL/SHM sidecars: history holds requester/IP/model.
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = crate::set_file_mode_600(&dir.join(format!("{DB_FILE}{suffix}")));
+    }
     // First-boot index/FTS/facet backfills over a large imported
     // history leave SQLite holding tens of MB of cache; hand it
     // back so idle RSS reflects the gateway, not the migration.
@@ -3049,8 +3122,12 @@ pub fn snapshot_history_db(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
     }
     let conn = open_connection(&path)
         .map_err(|e| format!("history.db could not be opened for backup: {e}"))?;
-    let tmp = data_dir.join(format!(".history-snapshot-{}.tmp", now_ms()));
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = data_dir.join(format!(
+        ".history-snapshot-{}-{}-{}.tmp",
+        std::process::id(),
+        now_ms(),
+        crate::server::security::random_id(8)
+    ));
     let result = conn
         .execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])
         .map_err(|e| format!("history.db snapshot failed: {e}"))
@@ -3127,10 +3204,7 @@ pub fn validate_history_db_bytes(bytes: &[u8]) -> Result<(u64, u64), String> {
 /// replaced under the running writer; `apply_pending_restore` swaps the
 /// file in before anything opens it.
 pub fn stage_pending_restore(data_dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = data_dir.join(format!(".{PENDING_RESTORE_FILE}.tmp"));
-    std::fs::write(&tmp, bytes)?;
-    let _ = crate::set_file_mode_600(&tmp);
-    std::fs::rename(&tmp, data_dir.join(PENDING_RESTORE_FILE))
+    crate::write_atomic_private(&data_dir.join(PENDING_RESTORE_FILE), bytes)
 }
 
 fn apply_pending_restore(dir: &Path) {
@@ -3258,10 +3332,20 @@ fn run_jsonl_writer(
 
 fn open_day_file(dir: &Path, day: &str) -> std::io::Result<std::fs::File> {
     let path = dir.join(format!("{day}.jsonl"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)?;
+    if path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "history day file is a symlink; refusing to follow",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&path)?;
     // History carries requester names and client IPs; operator-only.
     let _ = crate::set_file_mode_600(&path);
     Ok(file)
@@ -3274,11 +3358,14 @@ fn append_audit_jsonl(dir: &Path, entry: &AuditEntry) {
     }
     let file = dir.join(format!("{}.jsonl", day_key(entry.ts_ms)));
     if let Ok(line) = serde_json::to_string(entry) {
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&file)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&file) {
             let _ = crate::set_file_mode_600(&file);
             let _ = writeln!(f, "{line}");
         }

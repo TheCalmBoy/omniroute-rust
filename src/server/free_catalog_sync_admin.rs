@@ -57,11 +57,16 @@ pub async fn sync_status(State(state): State<Arc<AppState>>, headers: HeaderMap)
 pub async fn sync_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    bytes: axum::body::Bytes,
 ) -> Response {
+    // Auth before parse: an unauthenticated body must not leak schema.
     if let Err(e) = gate(&state, &headers) {
         return e;
     }
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return ApiError::new(400, "invalid JSON body").into(),
+    };
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return ApiError::new(400, "expected {\"enabled\": true|false}").into();
     };
@@ -112,11 +117,15 @@ pub async fn sync_preview(State(state): State<Arc<AppState>>, headers: HeaderMap
 pub async fn sync_apply(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(body): Json<Value>,
+    bytes: axum::body::Bytes,
 ) -> Response {
     if let Err(e) = gate(&state, &headers) {
         return e;
     }
+    let body: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return ApiError::new(400, "invalid JSON body").into(),
+    };
     let Some(preview_id) = body
         .get("previewId")
         .or_else(|| body.get("preview_id"))
@@ -157,14 +166,15 @@ pub async fn sync_apply(
 pub async fn sync_discard(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    body: Option<Json<Value>>,
+    bytes: axum::body::Bytes,
 ) -> Response {
     if let Err(e) = gate(&state, &headers) {
         return e;
     }
-    let preview_id = body
+    let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+    let preview_id = parsed
         .as_ref()
-        .and_then(|Json(value)| value.get("previewId").and_then(Value::as_str));
+        .and_then(|value| value.get("previewId").and_then(Value::as_str));
     match free_catalog_sync::discard(&state.config.data_dir, preview_id) {
         Ok(discarded) => {
             state.audit(

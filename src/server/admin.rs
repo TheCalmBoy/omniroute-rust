@@ -21,33 +21,55 @@ pub async fn login(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
+    // Strict DTO first: junk bodies (null/[]/123/missing/oversized) are
+    // 400s and never feed the lockout counter.
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
         Err(e) => {
             return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into()
         }
     };
+    let Some(object) = body.as_object() else {
+        return crate::errors::ApiError::new(400, "login body must be a JSON object").into();
+    };
+    if object.keys().any(|k| k != "password") {
+        return crate::errors::ApiError::new(400, "unknown field in login body").into();
+    }
+    let Some(password) = object.get("password").and_then(|p| p.as_str()) else {
+        return crate::errors::ApiError::new(400, "password must be a string").into();
+    };
+    if password.is_empty() || password.chars().count() > 1024 {
+        return crate::errors::ApiError::new(400, "password must be 1..=1024 chars").into();
+    }
+    let password = password.to_string();
+    let client = crate::server::auth::client_ip_trusted(remote, &headers, &state.config.trusted_proxies);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    if !state.auth.login_allowed(remote.ip(), now) {
-        return crate::errors::ApiError::new(
+    if let Some(retry_after) = state.auth.login_retry_after(client, now) {
+        let mut resp: axum::response::Response = crate::errors::ApiError::new(
             429,
             "too many failed login attempts; try again later",
         )
         .into();
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_str(&retry_after.to_string())
+                .unwrap_or(axum::http::HeaderValue::from_static("60")),
+        );
+        return resp;
     }
-    let password = body.get("password").and_then(|p| p.as_str()).unwrap_or("");
-    // CHANGEME restricted: the published default password authenticates
-    // from loopback only. On a LAN/public bind it would otherwise be a
-    // known credential for the whole management surface; remote first
-    // setup goes through OMNIROUTE_ADMIN_PASSWORD or reset-password.
+    if let Some(load_error) = state.auth.load_error() {
+        return crate::errors::ApiError::new(503, load_error.to_string()).into();
+    }
+    // CHANGEME restricted: loopback only, proxy-aware (a same-host
+    // reverse proxy must not make remote users "loopback").
     if password == crate::server::security::CHANGEME
         && state.auth.is_default_password()
-        && !remote.ip().is_loopback()
+        && !crate::server::auth::effectively_loopback(remote, &headers)
     {
-        state.auth.record_failed_login(remote.ip(), now);
+        state.auth.record_failed_login(client, now);
         state.audit("auth.login", "default password refused from non-loopback", false);
         return crate::errors::ApiError::new(
             403,
@@ -55,19 +77,28 @@ pub async fn login(
         )
         .into();
     }
-    match state.auth.login(password) {
+    if !state.auth.try_begin_verify() {
+        let mut resp: axum::response::Response =
+            crate::errors::ApiError::new(429, "too many concurrent login attempts").into();
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_static("1"),
+        );
+        return resp;
+    }
+    let verified = state.auth.login(&password);
+    state.auth.end_verify();
+    match verified {
         Some(token) => {
-            state.auth.record_successful_login(remote.ip());
-            // Path=/ so the browser sends the session to /v1/* as well as
-            // /dashboard (parity: the original's persistent dashboard
-            // session — a refresh must not drop the login).
-            // SameSite=Strict: the dashboard is same-origin and also
-            // carries the token as Bearer, so no cross-site flow needs
-            // the cookie. Secure when a TLS-terminating proxy says so.
+            state.auth.record_successful_login(client);
             let secure = if headers
                 .get("x-forwarded-proto")
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.eq_ignore_ascii_case("https"))
+                && crate::server::auth::is_trusted_proxy_peer(
+                    remote.ip(),
+                    &state.config.trusted_proxies,
+                )
             {
                 "; Secure"
             } else {
@@ -91,10 +122,7 @@ pub async fn login(
                 .into_response()
         }
         None => {
-            // Feed the rate limiter: without this the lockout in
-            // `login_allowed` never trips and the password (the documented
-            // CHANGEME default included) can be guessed at full speed.
-            state.auth.record_failed_login(remote.ip(), now);
+            state.auth.record_failed_login(client, now);
             state.audit("auth.login", "invalid password", false);
             crate::errors::ApiError::new(401, "invalid password").into()
         }
@@ -151,12 +179,29 @@ pub async fn change_password(
     let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
         return crate::errors::ApiError::new(400, "invalid JSON body").into();
     };
+    let Some(object) = body.as_object() else {
+        return crate::errors::ApiError::new(400, "body must be a JSON object").into();
+    };
+    if object
+        .keys()
+        .any(|k| k != "current_password" && k != "new_password")
+    {
+        return crate::errors::ApiError::new(400, "unknown field in change-password body").into();
+    }
+    for field in ["current_password", "new_password"] {
+        if let Some(v) = object.get(field) {
+            if !v.is_string() {
+                return crate::errors::ApiError::new(400, format!("{field} must be a string"))
+                    .into();
+            }
+        }
+    }
     let new_password = body
         .get("new_password")
         .and_then(|p| p.as_str())
         .unwrap_or("");
-    if new_password.chars().count() < 8 {
-        return crate::errors::ApiError::new(400, "new password too short (min 8 chars)").into();
+    if new_password.chars().count() < 8 || new_password.chars().count() > 1024 {
+        return crate::errors::ApiError::new(400, "new password must be 8..=1024 chars").into();
     }
     let current = body
         .get("current_password")
@@ -165,17 +210,42 @@ pub async fn change_password(
     // An untouched default password may be replaced without re-verification (the
     // forced-change flow). Any real password must be proved first — otherwise a
     // stale literal "CHANGEME" would let a hijacked session rotate the password.
-    if !state.auth.is_default_password() && !state.auth.verify(current) {
-        return crate::errors::ApiError::new(401, "current_password does not match").into();
+    if !state.auth.is_default_password() {
+        let now = crate::server::security::now_ms();
+        if !state.auth.reconfirm_allowed(now) {
+            return crate::errors::ApiError::new(
+                429,
+                "too many failed password confirmations; try again later",
+            )
+            .into();
+        }
+        if !state.auth.try_begin_verify() {
+            return crate::errors::ApiError::new(429, "too many concurrent verifications").into();
+        }
+        let ok = state.auth.verify(current);
+        state.auth.end_verify();
+        if !ok {
+            state.auth.record_failed_reconfirm(now);
+            return crate::errors::ApiError::new(401, "current_password does not match").into();
+        }
+        state.auth.record_successful_reconfirm();
     }
-    state.audit("auth.change_password", "admin password rotated", true);
-    state.auth.change_password(new_password, session.as_deref());
+    if let Err(e) = state.auth.change_password(new_password, session.as_deref()) {
+        state.audit("auth.change_password", "persist failed; password unchanged", false);
+        return crate::errors::ApiError::new(500, e).into();
+    }
+    state.secret_redaction.lock_vault_forced();
+    state.audit("auth.change_password", "admin password rotated; vault locked", true);
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
             "ok": true,
             "using_default_password": false,
-            "message": "password updated",
+            "message": if state.config.admin_password.is_some() {
+                "password updated, but OMNIROUTE_ADMIN_PASSWORD is set and will re-pin the password on restart"
+            } else {
+                "password updated"
+            },
         })),
     )
         .into_response()
@@ -200,7 +270,8 @@ pub async fn me(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl 
             "authenticated": authed,
             "method": method,
             "login_required": !authed,
-            "using_default_password": state.auth.is_default_password(),
+            "using_default_password": authed && state.auth.is_default_password(),
+            "password_env_pinned": authed && state.config.admin_password.is_some(),
         })),
     )
         .into_response()
@@ -259,7 +330,7 @@ pub async fn api_keys_list(
 /// anything that is not a non-negative integer is a 400, never a silent
 /// clear (a malformed PATCH must not un-expire a key).
 fn parse_expires_at_ms(body: &Value) -> Result<Option<u128>, crate::errors::ApiError> {
-    match body.get("expiresAtMs") {
+    match body.get("expiresAtMs").or_else(|| body.get("expires_at_ms")) {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_u64()
@@ -314,6 +385,43 @@ pub async fn api_keys_create(
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
+    // Unknown fields are 400s: a typo'd `expires_at_ms`/`daily_limit`
+    // must not silently mint a never-expiring unbudgeted key. Both
+    // camelCase and snake_case spellings of every field are accepted.
+    const KNOWN: &[&str] = &[
+        "name", "role", "type", "enabled",
+        "modelAccessMode", "model_access_mode",
+        "allowedModels", "allowed_models", "allowedCombos", "allowed_combos",
+        "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
+        "usageLimitEnabled", "usage_limit_enabled",
+        "dailyUsageLimitUsd", "daily_usage_limit_usd",
+        "weeklyUsageLimitUsd", "weekly_usage_limit_usd",
+        "chaosModeEnabled", "chaos_mode_enabled",
+        "expiresAtMs", "expires_at_ms",
+    ];
+    if let Some(object) = body.as_object() {
+        for key in object.keys() {
+            if !KNOWN.contains(&key.as_str()) {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("unknown field '{key}' in api-key create body"),
+                )
+                .into();
+            }
+        }
+    }
+    for field in [
+        "enabled", "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
+        "usageLimitEnabled", "usage_limit_enabled", "chaosModeEnabled",
+        "chaos_mode_enabled",
+    ] {
+        if let Some(v) = body.get(field) {
+            if !v.is_boolean() {
+                return crate::errors::ApiError::new(400, format!("{field} must be a boolean"))
+                    .into();
+            }
+        }
+    }
     // Present-but-wrong-typed fields are 400s, never silent defaults: a
     // numeric modelAccessMode used to create an unrestricted key, a string
     // allowedModels a restricted key with an empty allow list.
@@ -427,7 +535,10 @@ pub async fn api_keys_create(
         Ok(v) => v,
         Err(e) => return e.into(),
     };
-    for field in ["dailyUsageLimitUsd", "weeklyUsageLimitUsd"] {
+    for field in [
+        "dailyUsageLimitUsd", "daily_usage_limit_usd",
+        "weeklyUsageLimitUsd", "weekly_usage_limit_usd",
+    ] {
         if let Some(v) = body.get(field) {
             if !v.is_null() && v.as_f64().is_none_or(|n| !n.is_finite() || n < 0.0) {
                 return crate::errors::ApiError::new(
@@ -438,7 +549,10 @@ pub async fn api_keys_create(
             }
         }
     }
-    for field in ["chaosModeEnabled", "allowUsageCommand"] {
+    for field in [
+        "chaosModeEnabled", "chaos_mode_enabled",
+        "allowUsageCommand", "allow_usage_command",
+    ] {
         if body.get(field).and_then(|x| x.as_bool()) == Some(true) {
             return crate::errors::ApiError::new(
                 400,
@@ -447,24 +561,29 @@ pub async fn api_keys_create(
             .into();
         }
     }
+    let bool_field = |camel: &str, snake: &str| {
+        body.get(camel)
+            .or_else(|| body.get(snake))
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false)
+    };
+    let usd_field = |camel: &str, snake: &str| {
+        body.get(camel)
+            .or_else(|| body.get(snake))
+            .and_then(|x| x.as_f64())
+    };
     let entry = match state.api_keys.try_create(
         name,
         role,
         requested_mode,
         allowed_models,
         allowed_combos,
-        body.get("noLog").and_then(|x| x.as_bool()).unwrap_or(false),
-        body.get("allowUsageCommand")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false),
-        body.get("usageLimitEnabled")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false),
-        body.get("dailyUsageLimitUsd").and_then(|x| x.as_f64()),
-        body.get("weeklyUsageLimitUsd").and_then(|x| x.as_f64()),
-        body.get("chaosModeEnabled")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(false),
+        bool_field("noLog", "no_log"),
+        bool_field("allowUsageCommand", "allow_usage_command"),
+        bool_field("usageLimitEnabled", "usage_limit_enabled"),
+        usd_field("dailyUsageLimitUsd", "daily_usage_limit_usd"),
+        usd_field("weeklyUsageLimitUsd", "weekly_usage_limit_usd"),
+        bool_field("chaosModeEnabled", "chaos_mode_enabled"),
         expires_at_ms,
     ) {
         Ok(entry) => entry,
@@ -472,6 +591,14 @@ pub async fn api_keys_create(
             state.audit("api_key.create", format!("name={name} persist failed"), false);
             return crate::errors::ApiError::new(500, e).into();
         }
+    };
+    let entry = if body.get("enabled").and_then(|x| x.as_bool()) == Some(false) {
+        match state.api_keys.set_enabled(&entry.id, false) {
+            Ok(_) => state.api_keys.reveal(&entry.id).unwrap_or(entry),
+            Err(e) => return crate::errors::ApiError::new(500, e).into(),
+        }
+    } else {
+        entry
     };
     state.audit(
         "api_key.create",
@@ -504,6 +631,28 @@ pub async fn api_keys_update(
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
+    const KNOWN_PATCH: &[&str] = &[
+        "enabled", "name", "type", "role",
+        "modelAccessMode", "model_access_mode",
+        "allowedModels", "allowed_models", "allowedCombos", "allowed_combos",
+        "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
+        "usageLimitEnabled", "usage_limit_enabled",
+        "dailyUsageLimitUsd", "daily_usage_limit_usd",
+        "weeklyUsageLimitUsd", "weekly_usage_limit_usd",
+        "chaosModeEnabled", "chaos_mode_enabled",
+        "expiresAtMs", "expires_at_ms",
+    ];
+    if let Some(object) = body.as_object() {
+        for key in object.keys() {
+            if !KNOWN_PATCH.contains(&key.as_str()) {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("unknown field '{key}' in api-key patch body"),
+                )
+                .into();
+            }
+        }
+    }
     // Accept the camelCase spellings create accepts; silently ignoring
     // them reported a scoping change that never happened.
     for (camel, snake) in [
@@ -745,7 +894,7 @@ fn conn_json_reveal(c: &ProviderConnection, reveal_key: bool) -> Value {
             None => Value::Null,
         },
         "apiKeyFull": reveal_key && c.api_key.as_ref().is_some_and(|k| !k.trim().is_empty()),
-        "baseUrl": c.base_url, "apiType": c.api_type,
+        "baseUrl": c.base_url, "allowInternal": c.allow_internal_effective(), "apiType": c.api_type,
         "customKind": c.effective_custom_kind().map(|k| k.as_str()),
         // Optional custom chat path (`psd.chatPath` parity). Echoed as
         // configured; sanitization (leading `/`, no traversal/NUL) happens
@@ -950,6 +1099,55 @@ pub async fn provider_connections_create(
     if conn.provider.is_empty() {
         return crate::errors::ApiError::new(400, "missing required field: provider").into();
     }
+    // Strict DTO: unknown fields and wrong-typed known fields are 400s,
+    // never silently dropped (a typo must not store a different
+    // connection than the operator sent).
+    const KNOWN_CONN: &[&str] = &[
+        "id", "provider", "name", "oauth", "custom_kind", "customKind",
+        "api_key", "apiKey", "base_url", "baseUrl", "allow_internal",
+        "allowInternal", "api_type", "apiType", "chat_path", "chatPath",
+        "search_provider", "searchProvider", "account_id", "accountId",
+        "proxy_url", "proxyUrl", "requires_plain_string_content",
+        "requiresPlainStringContent", "model_list", "models",
+        "synced_models", "model_metadata", "synced_at_ms", "hidden_models",
+        "hiddenModels", "enabled", "priority", "created_at_ms",
+        "force_responses_upstream", "_omnirouteForceResponsesUpstream",
+    ];
+    if let Some(object) = raw.as_object() {
+        for (key, value) in object {
+            if !KNOWN_CONN.contains(&key.as_str()) {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("unknown field '{key}' in provider-connection body"),
+                )
+                .into();
+            }
+            let type_ok = match key.as_str() {
+                "enabled" | "allow_internal" | "allowInternal"
+                | "requires_plain_string_content" | "requiresPlainStringContent" => {
+                    value.is_boolean()
+                }
+                "models" | "model_list" | "synced_models" | "hidden_models"
+                | "hiddenModels" => {
+                    value.as_array().is_some_and(|a| a.iter().all(|v| v.is_string()))
+                }
+                "oauth" | "model_metadata" => value.is_object() || value.is_null(),
+                "priority" | "synced_at_ms" | "created_at_ms" => {
+                    value.is_number() || value.is_null()
+                }
+                _ => value.is_string() || value.is_null(),
+            };
+            if !type_ok {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("field '{key}' has the wrong type in provider-connection body"),
+                )
+                .into();
+            }
+        }
+    } else {
+        return crate::errors::ApiError::new(400, "body must be a JSON object").into();
+    }
     if conn.name.is_empty() {
         conn.name = conn.provider.clone();
     }
@@ -967,7 +1165,11 @@ pub async fn provider_connections_create(
     if conn.id.is_empty() {
         conn.id = format!("conn-{}", crate::server::security::random_id(8));
     }
-    let is_new = state.provider_connections.get(&conn.id).is_none();
+    let previous_provider = state
+        .provider_connections
+        .get(&conn.id)
+        .map(|c| c.provider);
+    let is_new = previous_provider.is_none();
     if is_new {
         // Priority is stamped only by the reorder endpoint; a create body
         // must not smuggle in a rank that collides with existing accounts.
@@ -976,8 +1178,37 @@ pub async fn provider_connections_create(
     if is_new {
         inherit_hidden_models(&state, &mut conn, requested_hidden);
         inherit_sibling_endpoint(&state, &mut conn);
+        // New connections are PublicOnly unless the operator explicitly
+        // opted into an internal base (or inherited a sibling endpoint
+        // that already carries that opt-in).
+        if conn.allow_internal.is_none() {
+            conn.allow_internal = Some(
+                conn.base_url
+                    .as_deref()
+                    .is_some_and(crate::server::providers_admin::url_host_is_internal)
+                    && state
+                        .provider_connections
+                        .all_unmasked()
+                        .iter()
+                        .any(|other| {
+                            other.provider == conn.provider
+                                && other.base_url == conn.base_url
+                                && other.allow_internal_effective()
+                        }),
+            );
+        }
     } else if let Some(explicit) = requested_hidden {
         conn.hidden_models = explicit;
+    }
+    if let Some(base) = conn.base_url.clone() {
+        if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
+            &base,
+            conn.ssrf_policy(),
+        )
+        .await
+        {
+            return crate::errors::ApiError::new(400, format!("invalid baseUrl: {e}")).into();
+        }
     }
     if let Err(e) = apply_connection(&state, &mut conn) {
         state.audit(
@@ -1008,6 +1239,16 @@ pub async fn provider_connections_create(
         .circuits
         .clear_account_verdict(&format!("{}#{}", conn.provider, conn.id));
     refresh_account_pool(&state, &conn.provider);
+    if let Some(old_provider) = previous_provider.as_deref() {
+        if old_provider != conn.provider {
+            // Provider move: the old pool must drop this account too, or
+            // its key keeps dispatching under the old provider.
+            refresh_account_pool(&state, old_provider);
+            state
+                .circuits
+                .clear_account_verdict(&format!("{}#{}", old_provider, conn.id));
+        }
+    }
     spawn_connection_sync(&state, conn.clone());
     (
         axum::http::StatusCode::CREATED,
@@ -1051,8 +1292,58 @@ pub async fn provider_connections_update(
     if let Some(n) = body.get("name").and_then(|x| x.as_str()) {
         conn.name = n.to_string();
     }
+    // Wrong-typed fields are 400s: `enabled:"false"` must not enable,
+    // a numeric api_key must not silently keep the old secret.
+    for (key, value) in body.as_object().map(|o| o.iter()).into_iter().flatten() {
+        const KNOWN_PATCH_CONN: &[&str] = &[
+            "api_key", "apiKey", "baseUrl", "base_url", "allowInternal",
+            "allow_internal", "name", "enabled", "api_type", "apiType",
+            "chat_path", "chatPath", "proxy_url", "proxyUrl", "models",
+            "hidden_models", "hiddenModels", "search_provider",
+            "searchProvider", "oauth", "custom_kind", "customKind",
+            "account_id", "accountId",
+        ];
+        if !KNOWN_PATCH_CONN.contains(&key.as_str()) {
+            return crate::errors::ApiError::new(
+                400,
+                format!("unknown field '{key}' in provider-connection patch body"),
+            )
+            .into();
+        }
+        let type_ok = match key.as_str() {
+            "enabled" | "allowInternal" | "allow_internal" => value.is_boolean(),
+            "models" | "hidden_models" | "hiddenModels" => {
+                value.as_array().is_some_and(|a| a.iter().all(|v| v.is_string()))
+            }
+            "oauth" => value.is_object() || value.is_null(),
+            _ => value.is_string() || value.is_null(),
+        };
+        if !type_ok {
+            return crate::errors::ApiError::new(
+                400,
+                format!("field '{key}' has the wrong type in provider-connection patch body"),
+            )
+            .into();
+        }
+    }
     if let Some(e) = body.get("enabled").and_then(|x| x.as_bool()) {
         conn.enabled = e;
+    }
+    if let Some(v) = body
+        .get("allowInternal")
+        .or_else(|| body.get("allow_internal"))
+        .and_then(|x| x.as_bool())
+    {
+        conn.allow_internal = Some(v);
+    }
+    if let Some(kind) = body
+        .get("custom_kind")
+        .or_else(|| body.get("customKind"))
+    {
+        conn.custom_kind = kind.as_str().map(str::to_string);
+    }
+    if let Some(account) = body.get("account_id").or_else(|| body.get("accountId")) {
+        conn.account_id = account.as_str().map(str::to_string);
     }
     if let Some(a) = body
         .get("api_type")
@@ -1159,6 +1450,16 @@ pub async fn provider_connections_update(
         || before.chat_path != conn.chat_path
         || before.model_list != conn.model_list
         || before.enabled != conn.enabled;
+    if let Some(base) = conn.base_url.clone() {
+        if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
+            &base,
+            conn.ssrf_policy(),
+        )
+        .await
+        {
+            return crate::errors::ApiError::new(400, format!("invalid baseUrl: {e}")).into();
+        }
+    }
     if let Err(e) = apply_connection(&state, &mut conn) {
         state.audit(
             "provider_connection.update",
@@ -1291,6 +1592,12 @@ pub(crate) fn inherit_sibling_endpoint(state: &Arc<AppState>, conn: &mut Provide
     if blank(&conn.chat_path) {
         conn.chat_path = pick(&|s| s.chat_path.clone());
     }
+    if conn.allow_internal.is_none() {
+        conn.allow_internal = siblings
+            .iter()
+            .find(|s| s.base_url == conn.base_url)
+            .map(|s| s.allow_internal_effective());
+    }
 }
 
 /// Register/refresh a connection in the live registry + credential overlay.
@@ -1343,11 +1650,8 @@ pub fn apply_connection(
         }
     }
     if let Some(base) = conn.base_url.as_deref() {
-        crate::server::providers_admin::validate_base_url(
-            base,
-            crate::server::providers_admin::SsrfPolicy::AllowInternal,
-        )
-        .map_err(|e| format!("connection '{}' has an invalid baseUrl: {e}", conn.id))?;
+        crate::server::providers_admin::validate_base_url(base, conn.ssrf_policy())
+            .map_err(|e| format!("connection '{}' has an invalid baseUrl: {e}", conn.id))?;
     }
     // Per-account egress: validate on every write (create and PATCH share
     // this path). A masked display value (`http://user:****@host`, the
@@ -1378,9 +1682,11 @@ pub fn apply_connection(
     // token, so it must be a well-formed http(s) URL with no embedded
     // credentials, and the client-auth method must be one we speak.
     if let Some(token_url) = conn.oauth.token_url() {
+        // OAuth token endpoints receive refresh tokens: never internal,
+        // even on an allow-internal connection.
         crate::server::providers_admin::validate_base_url(
             token_url,
-            crate::server::providers_admin::SsrfPolicy::AllowInternal,
+            crate::server::providers_admin::SsrfPolicy::PublicOnly,
         )
         .map_err(|e| format!("connection '{}' has an invalid oauth tokenUrl: {e}", conn.id))?;
     }
@@ -3372,7 +3678,21 @@ pub async fn provider_connections_sync_models(
     let metadata_count = metadata.len();
     // OAuth refresh may have rotated credentials while discovery was running;
     // reload so persisting the catalog does not clobber the rotated tokens.
-    conn = state.provider_connections.get(&id).unwrap_or(conn);
+    let Some(reloaded) = state.provider_connections.get(&id) else {
+        // Deleted while syncing: never resurrect it via upsert.
+        state.audit(
+            "provider_connection.sync_models",
+            format!("id={id} deleted during sync; not resurrected"),
+            false,
+        );
+        return (
+            axum::http::StatusCode::CONFLICT,
+            axum::Json(serde_json::json!({"ok": false, "provider": conn.provider,
+                "detail": "connection was deleted during sync"})),
+        )
+            .into_response();
+    };
+    conn = reloaded;
     conn.synced_models = models.clone();
     conn.model_metadata = metadata.clone();
     conn.synced_at_ms = crate::server::security::now_ms();
@@ -3383,7 +3703,10 @@ pub async fn provider_connections_sync_models(
     let mut persist_err = state.provider_connections.upsert(conn).err();
     if persist_err.is_none() {
         for mut sibling in state.provider_connections.all_unmasked() {
-            if sibling.provider == provider && sibling.id != id {
+            if sibling.provider == provider
+                && sibling.id != id
+                && state.provider_connections.get(&sibling.id).is_some()
+            {
                 sibling.synced_models = models.clone();
                 sibling.model_metadata = metadata.clone();
                 sibling.synced_at_ms = synced_at;
@@ -3731,6 +4054,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         let view = conn_json(&conn);
         assert_eq!(view["proxyUrl"], "http://p***.example:3128");
@@ -3814,6 +4138,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         apply_connection(&state, &mut conn).expect("openrouter falls back to its default base");
         assert!(conn.base_url.is_none(), "blank base URL normalized");
@@ -3859,6 +4184,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         apply_connection(&state, &mut keyed).unwrap();
         assert_eq!(state.api_key_for("openrouter").as_deref(), Some("sk-paid"));
@@ -3939,6 +4265,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         assert_eq!(
             models_listing_url(&conn, conn.base_url.as_deref().unwrap()).as_deref(),
@@ -4142,6 +4469,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         let view = connection_models_view(&state, &conn);
         let cards = view["cards"].as_array().unwrap();
@@ -4196,6 +4524,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         assert_eq!(probe_model(&bare, &entry), "openrouter/free");
         // an imported list headed by the paid `auto` router also probes free
@@ -4252,6 +4581,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         assert_eq!(probe_model(&conn, &entry), "oversea-free");
         // hidden entries are not probed when a visible one exists
@@ -4293,6 +4623,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         }).unwrap();
 
         // No `hidden_models` in the request: this is a new account with no
@@ -4320,6 +4651,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         inherit_hidden_models(&state, &mut second, None);
         assert_eq!(
@@ -4360,6 +4692,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         }).unwrap();
         let mut conn = ProviderConnection {
             custom_kind: None,
@@ -4384,6 +4717,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         // "Show all" on the second account clears its mask and stays cleared.
         inherit_hidden_models(&state, &mut conn, Some(Vec::new()));
@@ -4431,6 +4765,7 @@ mod tests {
                 priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
+                allow_internal: None,
             }).unwrap();
             refresh_account_pool(&state, "openai-compatible-four");
             let pool = state.accounts_for("openai-compatible-four");
@@ -4491,6 +4826,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         }).unwrap();
         let mut go = ProviderConnection {
             custom_kind: None,
@@ -4515,6 +4851,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         inherit_hidden_models(&state, &mut go, None);
         assert!(
@@ -4580,6 +4917,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         }
     }
 
@@ -4630,6 +4968,7 @@ mod tests {
                 priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
+                allow_internal: None,
             };
             let err = apply_connection(&state, &mut conn)
                 .expect_err("a placeholder base must be refused at save time");
@@ -4669,6 +5008,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         apply_connection(&state, &mut blank).expect("blank base is normalized, not rejected");
         assert!(blank.base_url.is_none());

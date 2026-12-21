@@ -1977,11 +1977,8 @@ pub fn save_disk(data_dir: &Path) -> std::io::Result<()> {
     let result: std::io::Result<()> = (|| {
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join(BUDGET_FILE);
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        let _ = crate::set_file_mode_600(&tmp);
-        std::fs::rename(&tmp, &path)
+        crate::write_atomic_private(&path, &bytes)
     })();
     if result.is_err() {
         with_state(|state| state.dirty = true);

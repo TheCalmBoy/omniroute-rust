@@ -105,15 +105,18 @@ impl DumpStore {
         if content.chars().count() < self.min_chars {
             return None;
         }
-        if std::fs::create_dir_all(&self.dir).is_err() {
+        if crate::ensure_private_dir(&self.dir).is_err() {
             return None;
         }
         let path = self.dir.join(format!("{}.txt", short_hash(content)));
+        if path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return None;
+        }
         if path.exists() {
             return Some(path.display().to_string());
         }
         prune(&self.dir, self.max_files);
-        std::fs::write(&path, content).ok()?;
+        crate::write_secret_file(&path, content).ok()?;
         Some(path.display().to_string())
     }
 }

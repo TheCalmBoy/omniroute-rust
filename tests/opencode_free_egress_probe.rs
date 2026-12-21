@@ -463,6 +463,7 @@ fn base_config(dir: &std::path::Path, upstream: &Upstream) -> Config {
         history_retention_days: None,
         cors_allowed_origins: Vec::new(),
         allowed_hosts: Vec::new(),
+    trusted_proxies: Vec::new(),
     };
     cfg.credentials.insert(
         "opencode-zen".into(),

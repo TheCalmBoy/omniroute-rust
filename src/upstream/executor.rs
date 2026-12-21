@@ -773,6 +773,83 @@ pub(crate) fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// Percent-encode one URL path segment (unreserved + sub-delims that
+/// model ids legitimately carry, e.g. `@cf/meta/llama` slashes are NOT
+/// kept: a slash would add path segments).
+pub(crate) fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Dial-time DNS re-check (A-06b): a public name that resolved public
+/// when stored can rebind to a private address later. Before a direct
+/// dial, resolve public names and refuse internal answers. Internal
+/// names/literals (allow-internal connections) skip: the operator opted
+/// into those explicitly. Verdicts cache 60s per host.
+async fn dial_recheck(url: &str) -> Result<(), UpstreamError> {
+    let Ok(parsed) = reqwest::Url::parse(url) else { return Ok(()) };
+    let Some(host) = parsed.host_str() else { return Ok(()) };
+    if host.parse::<std::net::IpAddr>().is_ok()
+        || !crate::server::providers_admin::classify_host(host)
+    {
+        return Ok(());
+    }
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<std::collections::HashMap<String, (std::time::Instant, bool)>>> =
+        Mutex::new(None);
+    {
+        let cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ok)) = cache.as_ref().and_then(|m| m.get(host)) {
+            if at.elapsed() < std::time::Duration::from_secs(60) {
+                return if *ok {
+                    Ok(())
+                } else {
+                    Err(UpstreamError::Transport(format!(
+                        "upstream host {host} resolves to an internal address; refusing to dial"
+                    )))
+                };
+            }
+        }
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await;
+    // Resolution failure: let reqwest produce its own error. A resolved
+    // internal address is a hard refusal.
+    let ok = match resolved {
+        Ok(Ok(addrs)) => addrs
+            .into_iter()
+            .all(|a| crate::server::providers_admin::classify_host(&a.ip().to_string())),
+        _ => true,
+    };
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(Default::default);
+        if map.len() > 512 {
+            map.clear();
+        }
+        map.insert(host.to_string(), (std::time::Instant::now(), ok));
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(UpstreamError::Transport(format!(
+            "upstream host {host} resolves to an internal address; refusing to dial"
+        )))
+    }
+}
+
 impl UpstreamClient {
     pub fn new(config: &Config) -> Self {
         // reqwest sends no User-Agent unless one is set, and an absent one is
@@ -853,6 +930,7 @@ impl UpstreamClient {
         body: Option<Bytes>,
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
+        dial_recheck(url).await?;
         let mut req = self.http().request(method, url);
         for (k, v) in headers {
             req = req.header(k, v);
@@ -891,6 +969,10 @@ impl UpstreamClient {
         body: Option<Bytes>,
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
+        let is_direct = matches!(exit, Exit::Direct);
+        if is_direct {
+            dial_recheck(target_url).await?;
+        }
         let (client, url, tunnel_url) = match exit {
             Exit::Direct => (self.http(), target_url.to_string(), None),
             Exit::Pinned {
@@ -1190,7 +1272,10 @@ pub fn build_upstream_request(
             } else {
                 "generateContent"
             };
-            let url = format!("{base}/models/{model}:{action}");
+            // The model id is one path segment: encode it so a crafted
+            // id ("../../v1beta/files", "?key=evil#x") cannot traverse
+            // or inject query/fragment into a URL carrying the key.
+            let url = format!("{base}/models/{}:{action}", encode_path_segment(model));
             (url, headers)
         }
         Format::OpenAI | Format::OpenAIResponses => {
@@ -1271,7 +1356,7 @@ pub fn upstream_error_with_text(
     // Bound every path, not just plain text: a JSON `error.message` was
     // forwarded unbounded, so a broken/hostile upstream could hand clients
     // an arbitrarily large (or internal-detail-laden) error body.
-    let message: String = message.trim().chars().take(500).collect();
+    let message: String = scrub_credentials(&message).trim().chars().take(500).collect();
     let mut error = ApiError::new(status, message);
     // Preserve the upstream's own structured verdict instead of re-deriving
     // type/code from the status alone: `insufficient_quota` on a 429,
@@ -1308,6 +1393,34 @@ pub fn upstream_error_with_text(
         }
     }
     error
+}
+
+/// Scrub credential-shaped tokens from upstream error text before it is
+/// returned to clients or logged: providers (and middleboxes) echo the
+/// presented key in 401 bodies, and the gateway must not amplify that.
+pub fn scrub_credentials(text: &str) -> String {
+    text.split_whitespace()
+        .map(|token| {
+            let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'));
+            let lower = trimmed.to_ascii_lowercase();
+            let known_prefix = [
+                "sk-", "sk_", "gsk_", "xai-", "aiza", "ghp_", "github_pat_",
+                "bearer", "api_key=", "apikey=", "key=", "token=", "secret=",
+            ]
+            .iter()
+            .any(|p| lower.starts_with(p) || lower.contains(&format!("={}", p.trim_end_matches('='))));
+            let long_token = trimmed.len() >= 40
+                && trimmed.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && trimmed.chars().any(|c| c.is_ascii_digit())
+                && trimmed.chars().any(|c| c.is_ascii_alphabetic());
+            if known_prefix || long_token {
+                "[redacted]".to_string()
+            } else {
+                token.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Standard OpenAI/Anthropic error types worth preserving verbatim.

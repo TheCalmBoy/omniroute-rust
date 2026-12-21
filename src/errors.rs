@@ -64,7 +64,12 @@ impl ApiError {
         let (etype, code) = error_type_for(status);
         Self {
             status,
-            message: message.into(),
+            // Bounded, control-free echo: a 100k model name or upstream
+            // body must not reflect unbounded into responses/logs.
+            message: crate::sanitize_log_field(&message.into())
+                .chars()
+                .take(500)
+                .collect(),
             etype: etype.to_string(),
             code: code.to_string(),
             rate_limit: None,

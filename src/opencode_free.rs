@@ -994,11 +994,8 @@ pub fn save_sessions_disk(data_dir: &std::path::Path, file_name: &str) -> std::i
     let result: std::io::Result<()> = (|| {
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join(file_name);
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        let _ = crate::set_file_mode_600(&tmp);
-        std::fs::rename(&tmp, &path)
+        crate::write_atomic_private(&path, &bytes)
     })();
     if result.is_err() {
         with_session_store(|store| store.dirty = true);
@@ -1905,9 +1902,7 @@ pub fn save_disk(data_dir: &std::path::Path) -> std::io::Result<()> {
     };
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(CACHE_FILE);
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&cache)?)?;
-    std::fs::rename(&tmp, &path)
+    crate::write_atomic_private(&path, &serde_json::to_vec(&cache)?)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

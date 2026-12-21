@@ -129,6 +129,7 @@ impl ComboConfig {
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerTuning {
     #[serde(default)]
     pub port: Option<u16>,
@@ -475,6 +476,7 @@ impl std::fmt::Debug for ArtificialAnalysisTuning {
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlFile {
     #[serde(default)]
     server: ServerTuning,
@@ -681,6 +683,11 @@ pub struct Config {
     /// authenticated requests skip the guard (a cross-origin page cannot
     /// attach an Authorization header without a passing preflight).
     pub allowed_hosts: Vec<String>,
+    /// Reverse-proxy peers whose forwarded headers may be trusted
+    /// (`OMNIROUTE_TRUSTED_PROXIES`, comma-separated IPs or CIDRs).
+    /// Loopback peers are always trusted (same-host proxy); any other
+    /// peer's `X-Forwarded-*` is ignored unless listed here.
+    pub trusted_proxies: Vec<String>,
     /// Bootstrap dashboard password (`OMNIROUTE_ADMIN_PASSWORD`, process
     /// env only). Carried on the config so `AppState` never reads the
     /// process environment itself: tests construct a `Config` directly
@@ -816,6 +823,8 @@ pub fn persist_compression_config(
 /// Parse an `.env` file (KEY=VALUE lines, `#` comments, quotes stripped).
 pub fn parse_env_file(text: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
+    // A UTF-8 BOM must not corrupt the first key.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -825,15 +834,20 @@ pub fn parse_env_file(text: &str) -> HashMap<String, String> {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let k = k.trim();
+        let k = k.trim().trim_start_matches('\u{feff}');
         let mut v = v.trim().to_string();
         if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
             || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
         {
             v = v[1..v.len() - 1].to_string();
+        } else if let Some(idx) = v.find(" #") {
+            // Unquoted inline comment: `KEY=value # note`.
+            v = v[..idx].trim_end().to_string();
         }
         if !k.is_empty() {
-            map.insert(k.to_string(), v);
+            // First wins, matching layer precedence; a duplicate later
+            // in the file must not silently override.
+            map.entry(k.to_string()).or_insert(v);
         }
     }
     map
@@ -963,6 +977,7 @@ impl Default for Config {
             log_level: "info".into(),
             cors_allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
+            trusted_proxies: Vec::new(),
             admin_password: None,
             history_retention_days: None,
         }
@@ -1017,9 +1032,13 @@ impl Config {
 
         // port: CLI --port > PORT env > toml > 20129
         let toml_path = data_dir.join("omniroute.toml");
+        if data_dir.exists() && !data_dir.is_dir() {
+            anyhow::bail!("data dir {} is not a directory", data_dir.display());
+        }
         let toml_file: TomlFile = if toml_path.exists() {
             let text = std::fs::read_to_string(&toml_path)?;
-            toml::from_str(&text)
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            toml::from_str(text)
                 .map_err(|e| anyhow::anyhow!("parse {}: {e}", toml_path.display()))?
         } else {
             TomlFile::default()
@@ -1030,9 +1049,19 @@ impl Config {
             .or(toml_file.server.port)
             .unwrap_or(DEFAULT_PORT);
 
+        if port == 0 {
+            anyhow::bail!("port 0 is not a usable listen port; set PORT/--port to 1..=65535");
+        }
         let host = env_get("HOST")
             .or_else(|| toml_file.server.host.clone())
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        let host = host.trim().trim_matches(|c| c == '[' || c == ']').to_string();
+        if host.is_empty()
+            || host.chars().any(|c| c.is_whitespace() || c.is_control())
+            || host.contains('/')
+        {
+            anyhow::bail!("invalid HOST {host:?}: expected an IP address or hostname");
+        }
 
         // request body cap: OMNIROUTE_MAX_BODY_BYTES env > [server] toml > 32 MiB
         let max_body_bytes = env_num(&env_get, "OMNIROUTE_MAX_BODY_BYTES")
@@ -1197,6 +1226,32 @@ impl Config {
             })
             .unwrap_or_default();
 
+        // A .env OMNIROUTE_ADMIN_PASSWORD is deliberately NOT honoured
+        // (process env only) — but never silently: the operator who
+        // put it there believes the password is set.
+        if process_env("OMNIROUTE_ADMIN_PASSWORD")
+            .filter(|v| !v.is_empty())
+            .is_none()
+            && env
+                .get("OMNIROUTE_ADMIN_PASSWORD")
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            tracing::warn!(
+                "OMNIROUTE_ADMIN_PASSWORD in .env is ignored (process environment only); the dashboard password is NOT pinned by that file"
+            );
+            eprintln!(
+                "[SECURITY] WARNING: OMNIROUTE_ADMIN_PASSWORD in .env is ignored (process environment only)"
+            );
+        }
+        let trusted_proxies = env_get("OMNIROUTE_TRUSTED_PROXIES")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
         Ok(Self {
             host,
             port,
@@ -1288,6 +1343,7 @@ impl Config {
             log_level,
             cors_allowed_origins,
             allowed_hosts,
+            trusted_proxies,
             // Process env only, matching the historical AppState read:
             // a `.env` layer must not silently pin the dashboard password.
             admin_password: process_env("OMNIROUTE_ADMIN_PASSWORD")

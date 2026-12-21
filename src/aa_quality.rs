@@ -535,12 +535,7 @@ fn utc_day(now_ms: u128) -> i64 {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    crate::write_atomic_private(path, bytes)
 }
 
 pub fn save_snapshot(data_dir: &Path, snapshot: &Snapshot) -> std::io::Result<()> {

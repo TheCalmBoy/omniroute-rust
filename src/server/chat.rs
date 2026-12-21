@@ -283,6 +283,11 @@ async fn run(
         Ok(m) => m,
         Err(e) => return e.into(),
     };
+    // CRLF/control in a model/provider name is log/header injection
+    // material and never a real model id.
+    if model.len() > 512 || model.chars().any(|c| c.is_control()) {
+        return crate::errors::ApiError::new(400, "model name is invalid").into();
+    }
     // Secret redaction: mask before compression/translation/dispatch so
     // only labels ever reach the provider, logs or cache-affinity hashing.
     let redaction =
@@ -462,6 +467,34 @@ fn parse_model_with_registry(state: &AppState, model: &str) -> crate::model::Par
     state.parse_model(model)
 }
 
+/// Exact-model scope verdict for passthrough surfaces. A restricted key
+/// naming one model of a provider must not use every model/surface of
+/// that provider: when the request names a model, judge that model;
+/// provider-wide access needs an explicit `provider/*` allow entry.
+fn scope_allows(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: &str,
+    model: Option<&str>,
+) -> bool {
+    let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
+        return true;
+    };
+    if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty() && *m != provider) {
+        let parsed = state.parse_model(model);
+        let native = if parsed.provider.as_deref() == Some(provider) {
+            parsed.model.clone()
+        } else {
+            model.to_string()
+        };
+        return state
+            .api_keys
+            .admits_model(&entry, &format!("{provider}/{native}"), false)
+            || state.api_keys.admits_model(&entry, model, false);
+    }
+    state.api_keys.admits_provider(&entry, provider)
+}
+
 async fn passthrough(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -483,14 +516,19 @@ async fn passthrough(
         let provider = parsed.provider.unwrap_or_else(|| state.resolve_provider_token(p));
         // Provider-only passthrough: the whole provider is the target, so a
         // restricted key must name it on the allow list (`provider/…` counts).
-        if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
-            // Provider-only passthrough: the header names a whole provider, so
-            // judge it as "any model of this provider" — an allow entry whose
-            // provider half matches (exact id, or the provider prefix of a
-            // bare model entry).
-            if !state.api_keys.admits_provider(&entry, &provider) {
-                return crate::errors::ApiError::model_not_allowed(&entry.name, &provider).into();
-            }
+        let body_model = parse_body(&bytes)
+            .ok()
+            .and_then(|b| b.get("model").and_then(|m| m.as_str()).map(str::to_string))
+            .or_else(|| extract_multipart_model(&bytes));
+        if !scope_allows(&state, &headers, &provider, body_model.as_deref()) {
+            let name = crate::server::auth::model_access_entry(&state, &headers)
+                .map(|e| e.name)
+                .unwrap_or_default();
+            return crate::errors::ApiError::model_not_allowed(
+                &name,
+                body_model.as_deref().unwrap_or(&provider),
+            )
+            .into();
         }
         // Mask JSON content on this branch too; a non-JSON (multipart)
         // body is forwarded untouched — redaction is a JSON-content
@@ -1264,7 +1302,13 @@ fn admit_search_candidates(
     let admitted: Vec<SearchCandidate> = candidates
         .into_iter()
         .filter(|c| {
-            state.api_keys.admits_provider(&entry, &c.provider)
+            state
+                .api_keys
+                .admits_model(&entry, &format!("{}/search", c.provider), false)
+                || state
+                    .api_keys
+                    .admits_model(&entry, &format!("{}/search", c.kind.id()), false)
+                || state.api_keys.admits_provider(&entry, &c.provider)
                 || state.api_keys.admits_provider(&entry, c.kind.id())
         })
         .collect();
@@ -1363,16 +1407,15 @@ async fn passthrough_search_inner(
         if provider_is_search_capable(&state, &provider) {
             if let Ok(body) = parse_body(&bytes) {
                 if let Some(req) = crate::search::SearchRequest::parse(&body) {
-                    if let Some(entry) =
-                        crate::server::auth::model_access_entry(&state, &headers)
-                    {
-                        if !state.api_keys.admits_provider(&entry, &provider) {
-                            return crate::errors::ApiError::model_not_allowed(
-                                &entry.name,
-                                &provider,
-                            )
-                            .into();
-                        }
+                    if !scope_allows(&state, &headers, &provider, Some("search")) {
+                        let name = crate::server::auth::model_access_entry(&state, &headers)
+                            .map(|e| e.name)
+                            .unwrap_or_default();
+                        return crate::errors::ApiError::model_not_allowed(
+                            &name,
+                            &format!("{provider}/search"),
+                        )
+                        .into();
                     }
                     let candidates: Vec<SearchCandidate> = search_candidates(&state)
                         .into_iter()
@@ -1522,12 +1565,15 @@ async fn passthrough_raw(
         Ok(v) => v,
         Err(e) => return e.into(),
     };
-    // Provider-only raw passthrough (audio/files): the allow-list verdict
-    // judges the provider name — a restricted key must name it on the list.
-    if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
-        if !state.api_keys.admits_provider(&entry, &provider) {
-            return crate::errors::ApiError::model_not_allowed(&entry.name, &provider).into();
-        }
+    if !scope_allows(&state, &headers, &provider, model.as_deref()) {
+        let name = crate::server::auth::model_access_entry(&state, &headers)
+            .map(|e| e.name)
+            .unwrap_or_default();
+        return crate::errors::ApiError::model_not_allowed(
+            &name,
+            model.as_deref().unwrap_or(&provider),
+        )
+        .into();
     }
     let ct = headers
         .get(axum::http::header::CONTENT_TYPE)
@@ -1665,6 +1711,14 @@ pub async fn passthrough_batches_list(
                 .into_response()
         }
     };
+    // Batches name no model: a restricted key needs provider-wide scope,
+    // otherwise it could read another tenant's batches on that provider.
+    if !scope_allows(&state, &headers, &provider, None) {
+        let name = crate::server::auth::model_access_entry(&state, &headers)
+            .map(|e| e.name)
+            .unwrap_or_default();
+        return crate::errors::ApiError::model_not_allowed(&name, &provider).into();
+    }
     let ctx = PassthroughCtx::new(
         &state,
         &headers,
@@ -1703,6 +1757,12 @@ pub async fn passthrough_batches_get(
                 .into_response()
         }
     };
+    if !scope_allows(&state, &headers, &provider, None) {
+        let name = crate::server::auth::model_access_entry(&state, &headers)
+            .map(|e| e.name)
+            .unwrap_or_default();
+        return crate::errors::ApiError::model_not_allowed(&name, &provider).into();
+    }
     // The id is caller-controlled and is interpolated into the upstream path.
     // Percent-decode it so an id that arrives encoded (`batch_%2Fabc`) is
     // forwarded as the id it denotes, and reject one that still contains a
@@ -2189,6 +2249,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         };
         for (id, provider) in [
             ("conn-t1", "tavily"),

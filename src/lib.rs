@@ -48,6 +48,75 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Process-wide read-only mode (`omniroute mcp` stdio): building state
+/// must not create/quarantine/rewrite any file, apply a pending restore,
+/// or append audit/history. Set once by the CLI before state is built;
+/// the HTTP server never sets it.
+static READ_ONLY_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_read_only_mode(v: bool) {
+    READ_ONLY_MODE.store(v, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn read_only_mode() -> bool {
+    READ_ONLY_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Load a JSON state document: missing = None (fresh install); corrupt /
+/// unreadable = quarantined byte-for-byte (never silently defaulted then
+/// overwritten by the first mutation) and reported. In read-only mode
+/// nothing is moved. Returns (value, load_error, write_blocked).
+pub fn load_json_or_quarantine<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> (Option<T>, Option<String>, bool) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match serde_json::from_str::<T>(&text) {
+            Ok(value) => (Some(value), None, false),
+            Err(e) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if read_only_mode() {
+                    return (
+                        None,
+                        Some(format!("{name} is corrupt ({e}); read-only mode left it untouched")),
+                        true,
+                    );
+                }
+                match quarantine_corrupt_file(path) {
+                    Ok(q) => {
+                        tracing::error!(path = %path.display(), quarantined = %q.display(), error = %e,
+                            "state document corrupt; quarantined");
+                        (
+                            None,
+                            Some(format!(
+                                "{name} was corrupt ({e}); original quarantined to {}",
+                                q.display()
+                            )),
+                            false,
+                        )
+                    }
+                    Err(qe) => (
+                        None,
+                        Some(format!(
+                            "{name} is corrupt ({e}) and could not be quarantined ({qe}); writes blocked"
+                        )),
+                        true,
+                    ),
+                }
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None, false),
+        Err(e) => (
+            None,
+            Some(format!("{} cannot be read ({e}); writes blocked", path.display())),
+            true,
+        ),
+    }
+}
+
 pub fn set_json_output(v: bool) {
     JSON_OUTPUT.store(v, std::sync::atomic::Ordering::Relaxed);
 }
@@ -58,14 +127,28 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
+    // Hash both sides first: comparing raw bytes early-returns on length,
+    // leaking the stored secret's length through timing. Digests are
+    // fixed-size, so the compare below is length-independent.
+    use sha2::Digest;
+    let da = sha2::Sha256::digest(a);
+    let db = sha2::Sha256::digest(b);
     let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
+    for (x, y) in da.iter().zip(db.iter()) {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Make an untrusted string safe to embed in a log line: control chars
+/// (newlines forge extra log records, ESC injects terminal sequences)
+/// become `?`, and the result is bounded so a 100k model name cannot
+/// flood the log.
+pub fn sanitize_log_field(s: &str) -> String {
+    s.chars()
+        .take(500)
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
 }
 
 pub fn set_file_mode_600(path: &std::path::Path) -> std::io::Result<()> {
@@ -89,6 +172,13 @@ pub fn set_file_mode_600(path: &std::path::Path) -> std::io::Result<()> {
 /// already in place and renames it over the target, so the secret is never
 /// exposed and the replace stays atomic.
 pub fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    write_atomic_private(path, contents.as_bytes())
+}
+
+/// Atomic private write for any state file: unique O_EXCL temp (never a
+/// fixed `*.tmp` a planted symlink can redirect), 0600 from creation,
+/// fsync, rename, directory fsync.
+pub fn write_atomic_private(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
     let dir = path.parent().unwrap_or(std::path::Path::new("."));
@@ -123,7 +213,7 @@ pub fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Res
         }
     };
     let written = file
-        .write_all(contents.as_bytes())
+        .write_all(contents)
         .and_then(|()| file.sync_all());
     drop(file);
     if let Err(error) = written {
@@ -154,6 +244,57 @@ pub fn write_secret_file(path: &std::path::Path, contents: &str) -> std::io::Res
             Err(error)
         }
     }
+}
+
+
+/// Move a corrupt state file aside byte-for-byte so a later write cannot
+/// destroy the only copy. Unique name, never overwrites an earlier
+/// quarantine. Returns the quarantine path.
+pub fn quarantine_corrupt_file(path: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "state".to_string());
+    for attempt in 0..100u32 {
+        let candidate = path.with_file_name(format!(
+            "{name}.corrupt-{stamp}-{}-{attempt}",
+            std::process::id()
+        ));
+        if candidate.exists() || candidate.symlink_metadata().is_ok() {
+            continue;
+        }
+        match std::fs::rename(path, &candidate) {
+            Ok(()) => {
+                let _ = set_file_mode_600(&candidate);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free quarantine file name",
+    ))
+}
+
+/// Create (or tighten) a directory that holds credentials/history to 0700.
+pub fn ensure_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Only tighten a real directory we own the path to; a symlinked
+        // data dir is the operator's explicit choice, leave its target.
+        if path.symlink_metadata().map(|m| !m.file_type().is_symlink()).unwrap_or(false) {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    Ok(())
 }
 
 /// Percent-decode `value` to raw bytes, leaving an invalid `%` sequence
@@ -206,6 +347,46 @@ pub fn parse_json_object_body(bytes: &[u8]) -> Result<serde_json::Value, String>
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(serde_json::json!({}));
     }
+    // Duplicate top-level keys are ambiguous (last-wins silently):
+    // refuse rather than guess which value the caller meant.
+    {
+        let text = String::from_utf8_lossy(bytes);
+        let mut seen = std::collections::HashSet::new();
+        let mut depth = 0i32;
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    let mut s = String::new();
+                    let mut escaped = false;
+                    for ch in chars.by_ref() {
+                        if escaped {
+                            s.push(ch);
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            break;
+                        } else {
+                            s.push(ch);
+                        }
+                    }
+                    if depth == 1 {
+                        let mut look = chars.clone();
+                        let is_key = look
+                            .find(|ch| !ch.is_whitespace())
+                            .is_some_and(|ch| ch == ':');
+                        if is_key && !seen.insert(s.clone()) {
+                            return Err(format!("duplicate field '{s}' in JSON body"));
+                        }
+                    }
+                }
+                '{' | '[' => depth += 1,
+                '}' | ']' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON body: {e}"))?;
     if !value.is_object() {
@@ -237,13 +418,23 @@ extern "C" {
 
 #[cfg(test)]
 mod tests {
-    use super::write_secret_file;
+    use super::{constant_time_eq, parse_json_object_body, sanitize_log_field, write_secret_file};
 
     /// Concurrent writers to one path must never interleave payloads:
     /// each write lands whole (unique tmp + rename), so the surviving
     /// file is always exactly one writer's complete document. A shared
     /// fixed `*.tmp` name would let writers truncate and rename each
     /// other's bytes into a corrupt mix.
+    #[test]
+    fn constant_time_eq_and_log_sanitize_and_duplicate_keys() {
+        assert!(constant_time_eq("secret", "secret"));
+        assert!(!constant_time_eq("secret", "secre"));
+        assert!(!constant_time_eq("secret", "secret-longer"));
+        assert_eq!(sanitize_log_field("a\nb\u{1b}[31m"), "a?b?[31m");
+        assert!(parse_json_object_body(br#"{"a":1,"a":2}"#).is_err());
+        assert!(parse_json_object_body(br#"{"a":{"a":1}}"#).is_ok());
+    }
+
     #[test]
     fn concurrent_writers_never_tear_the_document() {
         let dir = tempfile::tempdir().unwrap();

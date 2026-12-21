@@ -3380,6 +3380,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         });
         managed_combo_with_strategy(
             &state,
@@ -3901,6 +3902,7 @@ mod tests {
                 priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
+                allow_internal: None,
             }).unwrap();
         // Groq advertises the same id and would happily take a reroute.
         state.config.credentials.insert(
@@ -4044,6 +4046,7 @@ mod tests {
                 priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
+                allow_internal: None,
             }).unwrap();
 
         let cands = resolve_candidates(&st, "code");
@@ -4132,6 +4135,7 @@ mod tests {
                 priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
+                allow_internal: None,
             }).unwrap();
         state.config.credentials.insert(
             "openai".into(),

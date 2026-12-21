@@ -2493,6 +2493,7 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         history_retention_days: None,
         cors_allowed_origins: Vec::new(),
     allowed_hosts: Vec::new(),
+    trusted_proxies: Vec::new(),
     };
     cfg.credentials.insert(
         "openai-compatible-alpha".into(),
@@ -5418,6 +5419,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
         priority: None,
         created_at_ms: 0,
         requires_plain_string_content: false,
+        allow_internal: Some(true),
     };
     omniroute_rust::server::admin::apply_connection(&state, &mut conn)
         .expect("a mock local base is a usable baseUrl");

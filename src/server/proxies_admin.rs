@@ -793,6 +793,13 @@ impl ProxyStore {
         let (file, load_error, write_blocked) = match std::fs::read_to_string(&path) {
             Ok(text) => match parse_store_file(&text) {
                 Ok(file) => (file, None, false),
+                Err(error) if crate::read_only_mode() => (
+                    StoreFile::default(),
+                    Some(format!(
+                        "proxies.json is corrupt ({error}); read-only mode left it untouched"
+                    )),
+                    true,
+                ),
                 Err(error) => match quarantine_corrupt(&path) {
                     Ok(quarantined) => {
                         tracing::error!(

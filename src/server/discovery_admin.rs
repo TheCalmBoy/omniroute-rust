@@ -218,10 +218,12 @@ pub async fn probe(
     // only, https whenever a key is sent, and no redirects — the verdict
     // must be the endpoint's own answer, and a redirect must never carry
     // the bearer key to a second host.
-    if let Err(e) = crate::server::providers_admin::validate_base_url(
+    if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
         &endpoint,
         crate::server::providers_admin::SsrfPolicy::PublicOnly,
-    ) {
+    )
+    .await
+    {
         return crate::errors::ApiError::new(
             400,
             format!("candidate `{id}` endpoint rejected: {e}"),

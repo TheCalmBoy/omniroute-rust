@@ -133,9 +133,12 @@ function useHomeApi(path, validate) {
     inFlight.current = true;
     const my = ++seq.current;
     setState((st) => ({ ...st, loading: true }));
+    let token = null;
+    token = null; // cookie-only auth
     const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = ctl ? setTimeout(() => ctl.abort(), HOME_TIMEOUT_MS) : null;
     fetch(path, {
+      headers: token ? { authorization: 'Bearer ' + token } : {},
       signal: ctl ? ctl.signal : undefined,
     }).then((r) => {
       if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
@@ -777,6 +780,5 @@ window.registerPage('home', {
     const host = document.getElementById('ui-home-root');
     if (!host) return;
     render(html`<${Overview} />`, host);
-    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   },
 });

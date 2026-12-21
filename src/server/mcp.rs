@@ -335,6 +335,23 @@ enum ToolError {
 }
 
 fn run_tool(state: &AppState, name: &str, arguments: &Value) -> Result<Value, ToolError> {
+    // additionalProperties:false in every inputSchema must be enforced,
+    // not just advertised.
+    let allowed: &[&str] = match name {
+        "list_models" => &["provider", "limit"],
+        "usage_summary" => &["limit"],
+        "list_combos" | "health" | "selection_stats" | "quota_learned" => &[],
+        _ => return Err(ToolError::UnknownTool),
+    };
+    if let Some(object) = arguments.as_object() {
+        for key in object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(ToolError::InvalidArguments(format!(
+                    "unknown argument \"{key}\" for tool {name}"
+                )));
+            }
+        }
+    }
     match name {
         "list_models" => list_models(state, arguments),
         "list_combos" => Ok(list_combos(state)),

@@ -151,14 +151,16 @@ impl CapabilityOverride {
 pub struct CapabilityOverrideStore {
     overrides: RwLock<Vec<CapabilityOverride>>,
     path: PathBuf,
+    load_error: Option<String>,
+    write_blocked: bool,
 }
 
 impl CapabilityOverrideStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("model-capability-overrides.json");
-        let overrides = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<CapabilityOverride>>(&t).ok())
+        let (overrides, load_error, write_blocked) =
+            crate::load_json_or_quarantine::<Vec<CapabilityOverride>>(&path);
+        let overrides = overrides
             .unwrap_or_default()
             .into_iter()
             .map(CapabilityOverride::normalized)
@@ -166,6 +168,8 @@ impl CapabilityOverrideStore {
         Self {
             overrides: RwLock::new(overrides),
             path,
+            load_error,
+            write_blocked,
         }
     }
 
@@ -186,6 +190,12 @@ impl CapabilityOverrideStore {
     }
 
     fn persist(&self, list: &[CapabilityOverride]) -> Result<(), String> {
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(self
+                .load_error
+                .clone()
+                .unwrap_or_else(|| "capability override store is read-only".to_string()));
+        }
         let payload = serde_json::to_string_pretty(list)
             .map_err(|e| format!("serialize capability overrides failed: {e}"))?;
         crate::write_secret_file(&self.path, &payload)

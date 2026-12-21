@@ -144,12 +144,12 @@ const TRACKED: &[TrackedFile] = &[
         // Config + counters + per-key overrides only. The encrypted
         // vault file (secret-redaction-vault.json) is deliberately not
         // tracked: backups must not carry stored secrets, even sealed.
-        secret: false,
+        secret: true,
         text: false,
     },
     TrackedFile {
         name: "custom-system-prompt.txt",
-        secret: false,
+        secret: true,
         text: true,
     },
     TrackedFile {
@@ -359,6 +359,18 @@ pub fn export_filtered(
                 json: None,
                 present: false,
             },
+            Some(text) if redacted && !tracked.secret && !tracked.text => BackupFile {
+                // Non-secret documents can still carry unknown/future
+                // credential-shaped fields or secret-bearing URLs.
+                name: tracked.name.to_string(),
+                json: Some({
+                    let mut value: serde_json::Value = serde_json::from_str(&text)
+                        .map_err(|e| format!("{} is not valid JSON ({e}); refusing to export a broken backup", tracked.name))?;
+                    redact_credential_shaped(&mut value);
+                    finish_redaction(&value)?
+                }),
+                present: true,
+            },
             Some(text) if redacted && tracked.secret => BackupFile {
                 name: tracked.name.to_string(),
                 json: Some(redact_document(tracked.name, &text).map_err(|e| {
@@ -433,6 +445,12 @@ fn redact_document(name: &str, text: &str) -> Result<String, String> {
         "api-keys.json" => redact_api_keys(text),
         "dashboard-auth.json" => redact_dashboard_auth(text),
         "proxies.json" => redact_proxies(text),
+        "secret-redaction.json" => {
+            let mut value = parse_redactable(text)?;
+            redact_credential_shaped(&mut value);
+            finish_redaction(&value)
+        }
+        "custom-system-prompt.txt" => Ok("[redacted]".to_string()),
         other => Err(format!("no redactor for tracked file {other}")),
     }
 }
@@ -491,31 +509,33 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                     .filter(|c| c.is_ascii_alphanumeric())
                     .flat_map(|c| c.to_lowercase())
                     .collect();
-                match normalized.as_str() {
-                    "apikey" | "xapikey" | "accesstoken" | "refreshtoken" | "idtoken"
-                    | "token" | "bearer" | "password" | "passwordsha256" | "salt" | "secret"
-                    | "clientsecret" | "webhooksecret" | "privatekey" | "authorization"
-                    | "cookie" | "key" | "relaytoken" | "username" => {
-                        if let Some(raw) = slot.as_str() {
-                            *slot = serde_json::json!(mask(raw));
-                        } else if !slot.is_null() {
-                            *slot = serde_json::Value::Null;
-                        }
-                    }
-                    "proxyurl" | "egressproxyurl" => {
-                        if let Some(raw) = slot.as_str() {
-                            *slot = serde_json::json!(
-                                crate::server::settings_store::mask_proxy_url(Some(raw))
-                                    .unwrap_or_default()
-                            );
-                        } else if !slot.is_null() {
-                            *slot = serde_json::Value::Null;
-                        }
-                    }
-                    "providerspecificdata" => {
+                let credential_shaped = [
+                    "apikey", "accesstoken", "refreshtoken", "idtoken", "sessiontoken",
+                    "authtoken", "password", "passwd", "secret", "privatekey",
+                    "authorization", "cookie", "credential", "webhook", "bearer",
+                ]
+                .iter()
+                .any(|needle| normalized.contains(needle))
+                    || matches!(
+                        normalized.as_str(),
+                        "token" | "key" | "salt" | "username" | "relaytoken"
+                    );
+                if credential_shaped {
+                    if let Some(raw) = slot.as_str() {
+                        *slot = serde_json::json!(mask(raw));
+                    } else if !slot.is_null() {
                         *slot = serde_json::Value::Null;
                     }
-                    _ => redact_credential_shaped(slot),
+                } else if normalized.contains("proxyurl") || normalized == "url" || normalized.ends_with("url") {
+                    if let Some(raw) = slot.as_str() {
+                        *slot = serde_json::json!(sanitize_url_for_redaction(raw));
+                    } else {
+                        redact_credential_shaped(slot);
+                    }
+                } else if normalized == "providerspecificdata" {
+                    *slot = serde_json::Value::Null;
+                } else {
+                    redact_credential_shaped(slot);
                 }
             }
         }
@@ -524,8 +544,44 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                 redact_credential_shaped(row);
             }
         }
+        serde_json::Value::String(raw) => {
+            if raw.contains("://") {
+                *raw = sanitize_url_for_redaction(raw);
+            }
+        }
         _ => {}
     }
+}
+
+/// Strip URL userinfo and mask secret-shaped query values: a base_url /
+/// webhook / proxy URL must not leak credentials in a redacted export.
+fn sanitize_url_for_redaction(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw.trim()) else {
+        return crate::server::settings_store::mask_proxy_url(Some(raw)).unwrap_or_default();
+    };
+    if url.password().is_some() {
+        let _ = url.set_password(Some("****"));
+    }
+    let pairs: Vec<(String, String)> = url
+        .query_pairs()
+        .map(|(k, v)| {
+            let lk = k.to_ascii_lowercase();
+            if ["key", "token", "secret", "password", "auth", "credential"]
+                .iter()
+                .any(|n| lk.contains(n))
+            {
+                (k.into_owned(), "****".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    if pairs.is_empty() {
+        url.set_query(None);
+    } else {
+        url.query_pairs_mut().clear().extend_pairs(pairs);
+    }
+    url.to_string()
 }
 
 fn redact_settings(text: &str) -> Result<String, String> {
@@ -803,7 +859,14 @@ fn validated_documents(
     // A selective restore of non-secret documents (combos, quotas,
     // aliases, …) from a redacted backup is verbatim and safe, so it
     // must not demand the placeholder opt-in.
-    if backup.is_redacted() && !allow_redacted {
+    // Declared mode is self-asserted: a redacted export with `mode`
+    // flipped to "full" still carries masked placeholders. Detect them
+    // in credential fields and treat the backup as redacted.
+    let carries_masks = plan.iter().any(|(name, text)| {
+        TRACKED.iter().any(|t| t.name == *name && t.secret)
+            && document_carries_masked_secret(text)
+    });
+    if (backup.is_redacted() || carries_masks) && !allow_redacted {
         let secret_docs: Vec<&str> = plan
             .iter()
             .map(|(name, _)| *name)
@@ -824,6 +887,37 @@ fn validated_documents(
     }
     let history_db = validated_history_db(backup)?;
     Ok((plan, skipped_absent, history_db))
+}
+
+fn document_carries_masked_secret(text: &str) -> bool {
+    fn walk(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(object) => object.iter().any(|(key, slot)| {
+                let normalized: String = key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                let credential = [
+                    "apikey", "token", "password", "secret", "key", "salt",
+                    "authorization", "credential",
+                ]
+                .iter()
+                .any(|n| normalized.contains(n));
+                (credential
+                    && slot
+                        .as_str()
+                        .is_some_and(|v| v.contains("****") || v.contains("\u{2022}\u{2022}")))
+                    || walk(slot)
+            }),
+            serde_json::Value::Array(rows) => rows.iter().any(walk),
+            serde_json::Value::String(v) => v == "[redacted]",
+            _ => false,
+        }
+    }
+    serde_json::from_str::<serde_json::Value>(text)
+        .map(|v| walk(&v))
+        .unwrap_or(false)
 }
 
 /// Replace an imported settings document's CORS allowlist with the local
@@ -1070,9 +1164,44 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                 .map_err(|e| format!("invalid quotas document: {e}"))
         }
         "provider-connections.json" => {
-            serde_json::from_str::<Vec<crate::server::providers_admin::ProviderConnection>>(text)
-                .map(|_| ())
-                .map_err(|e| format!("invalid provider connections document: {e}"))
+            let rows = serde_json::from_str::<
+                Vec<crate::server::providers_admin::ProviderConnection>,
+            >(text)
+            .map_err(|e| format!("invalid provider connections document: {e}"))?;
+            let mut seen = std::collections::HashSet::new();
+            for row in &rows {
+                if row.provider.trim().is_empty() {
+                    return Err("invalid provider connections document: empty provider".into());
+                }
+                if !row.id.is_empty() && !seen.insert(row.id.as_str()) {
+                    return Err(format!(
+                        "invalid provider connections document: duplicate id '{}'",
+                        row.id
+                    ));
+                }
+                if let Some(base) = row.base_url.as_deref().filter(|b| !b.trim().is_empty()) {
+                    crate::server::providers_admin::validate_base_url(
+                        base,
+                        row.ssrf_policy(),
+                    )
+                    .map_err(|e| format!("invalid provider connections document: {e}"))?;
+                }
+                if let Some(token_url) = row.oauth.token_url() {
+                    crate::server::providers_admin::validate_base_url(
+                        token_url,
+                        crate::server::providers_admin::SsrfPolicy::PublicOnly,
+                    )
+                    .map_err(|e| format!("invalid provider connections document: {e}"))?;
+                }
+                if let Some(path) = row.chat_path.as_deref() {
+                    if path.contains("..") || path.contains('\\') || path.chars().any(|c| c.is_control()) {
+                        return Err(
+                            "invalid provider connections document: chat_path traversal".into(),
+                        );
+                    }
+                }
+            }
+            Ok(())
         }
         "provider-connection-extras.json" => {
             let rows = serde_json::from_str::<std::collections::HashMap<
@@ -1088,12 +1217,24 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        "api-keys.json" => serde_json::from_str::<Vec<crate::server::security::ApiKeyEntry>>(text)
-            .map(|_| ())
-            .map_err(|e| format!("invalid api keys document: {e}")),
+        "api-keys.json" => {
+            let rows = serde_json::from_str::<Vec<crate::server::security::ApiKeyEntry>>(text)
+                .map_err(|e| format!("invalid api keys document: {e}"))?;
+            let mut seen = std::collections::HashSet::new();
+            for row in &rows {
+                if row.id.trim().is_empty() || row.key.trim().is_empty() {
+                    return Err("invalid api keys document: empty id or key".into());
+                }
+                if !seen.insert(row.id.as_str()) {
+                    return Err(format!("invalid api keys document: duplicate id '{}'", row.id));
+                }
+            }
+            Ok(())
+        }
         "dashboard-auth.json" => {
-            serde_json::from_str::<crate::server::security::DashboardAuth>(text)
-                .map(|_| ())
+            let rec = serde_json::from_str::<crate::server::security::DashboardAuth>(text)
+                .map_err(|e| format!("invalid dashboard auth document: {e}"))?;
+            rec.validate()
                 .map_err(|e| format!("invalid dashboard auth document: {e}"))
         }
         "proxies.json" => crate::server::proxies_admin::validate_store_document(text)
@@ -1261,6 +1402,51 @@ pub struct DocumentSummary {
 }
 
 impl Backup {
+    /// A redacted rendering of this backup (for snapshot download with
+    /// ?redacted=1): secret documents masked, history dropped.
+    pub fn redacted_copy(&self) -> Result<Backup, String> {
+        let mut files = Vec::new();
+        for tracked in TRACKED {
+            let entry = self.file(tracked.name);
+            let file = match entry.and_then(|e| e.json.as_deref()) {
+                Some(text) if tracked.secret => BackupFile {
+                    name: tracked.name.to_string(),
+                    json: Some(redact_document(tracked.name, text)?),
+                    present: true,
+                },
+                Some(text) if !tracked.text => {
+                    let mut value: serde_json::Value = serde_json::from_str(text)
+                        .map_err(|e| format!("{} is not valid JSON ({e})", tracked.name))?;
+                    redact_credential_shaped(&mut value);
+                    BackupFile {
+                        name: tracked.name.to_string(),
+                        json: Some(finish_redaction(&value)?),
+                        present: true,
+                    }
+                }
+                Some(text) => BackupFile {
+                    name: tracked.name.to_string(),
+                    json: Some(text.to_string()),
+                    present: true,
+                },
+                None => BackupFile {
+                    name: tracked.name.to_string(),
+                    json: None,
+                    present: false,
+                },
+            };
+            files.push(file);
+        }
+        Ok(Backup {
+            format_version: self.format_version,
+            mode: "redacted".to_string(),
+            created_at_ms: self.created_at_ms,
+            app_version: self.app_version.clone(),
+            files,
+            history_db: None,
+        })
+    }
+
     /// Summarise without exposing document bodies — safe to render in the UI
     /// on an upload preview.
     pub fn summary(&self) -> BackupSummary {
@@ -1722,7 +1908,7 @@ mod backup_tests {
         for canary in ["canary-proxy-pass", "canary-user", "canary-pass", "canary-relay"] {
             assert!(!blob.contains(canary), "{canary} leaked");
         }
-        assert!(blob.contains("be terse"));
+        assert!(!blob.contains("be terse"), "custom prompt must not leak in redacted export");
         assert!(redacted.file("quota-limits.json").unwrap().present);
         let full = export(dir.path(), false).unwrap();
         let target = tempfile::tempdir().unwrap();

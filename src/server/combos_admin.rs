@@ -591,6 +591,8 @@ impl From<String> for ComboUpsertError {
 pub struct ComboStore {
     combos: RwLock<Vec<ManagedCombo>>,
     path: PathBuf,
+    load_error: Option<String>,
+    write_blocked: bool,
     /// Bumped on every mutation (in `persist`): dashboard caches
     /// key on it so combo edits show immediately, not after TTL.
     generation: std::sync::atomic::AtomicU64,
@@ -599,10 +601,9 @@ pub struct ComboStore {
 impl ComboStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("combos.json");
-        let combos = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<ManagedCombo>>(&t).ok())
-            .unwrap_or_default();
+        let (combos, load_error, write_blocked) =
+            crate::load_json_or_quarantine::<Vec<ManagedCombo>>(&path);
+        let combos = combos.unwrap_or_default();
         // Stored combos predate write-time strategy validation (or were
         // hand-edited): warn and keep booting — ordering falls back to
         // `priority` for the unknown name, the stored value stays visible
@@ -621,6 +622,8 @@ impl ComboStore {
         Self {
             combos: RwLock::new(combos),
             path,
+            load_error,
+            write_blocked,
             generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -629,7 +632,23 @@ impl ComboStore {
         self.generation.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    pub fn reload(&self) {
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if let Ok(combos) = serde_json::from_str::<Vec<ManagedCombo>>(&text) {
+                *self.combos.write().unwrap_or_else(|e| e.into_inner()) = combos;
+                self.generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
     fn persist(&self, list: &[ManagedCombo]) -> Result<(), String> {
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(format!(
+                "persist blocked: {}",
+                self.load_error.clone().unwrap_or_else(|| "combo store is read-only".to_string())
+                ));
+        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Atomic replace (unique tmp + fsync + rename), never a truncating
@@ -801,19 +820,30 @@ pub struct QuotaOverride {
 pub struct QuotaStore {
     overrides: RwLock<Vec<QuotaOverride>>,
     path: PathBuf,
+    load_error: Option<String>,
+    write_blocked: bool,
 }
 
 impl QuotaStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("quotas.json");
-        let overrides = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Vec<QuotaOverride>>(&t).ok())
-            .unwrap_or_default();
-        Self { overrides: RwLock::new(overrides), path }
+        let (overrides, load_error, write_blocked) =
+            crate::load_json_or_quarantine::<Vec<QuotaOverride>>(&path);
+        Self {
+            overrides: RwLock::new(overrides.unwrap_or_default()),
+            path,
+            load_error,
+            write_blocked,
+        }
     }
 
     fn persist(&self, list: &[QuotaOverride]) -> Result<(), String> {
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(format!(
+                "persist blocked: {}",
+                self.load_error.clone().unwrap_or_else(|| "quota store is read-only".to_string())
+                ));
+        }
         // Atomic replace, same reasoning as ComboStore::persist: a torn
         // quotas.json parses as "no overrides" on the next boot.
         let text = serde_json::to_string_pretty(list)
