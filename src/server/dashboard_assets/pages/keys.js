@@ -138,8 +138,8 @@
   cursor: pointer;
   line-height: 1.35;
 }
-.keys-key .ui-iconbtn.is-busy { opacity: .45; }
-.keys-key .ui-iconbtn.is-dead { opacity: .28; cursor: help; }
+.keys-key .ui-iconbtn.is-busy { opacity: .7; }
+.keys-key .ui-iconbtn.is-dead { opacity: .55; cursor: help; }
 .keys-key .ui-iconbtn[aria-pressed="true"] { color: var(--color-primary); }
 
 .keys-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: var(--sp-1); opacity: .9; }
@@ -229,7 +229,7 @@
 .keys-col + .keys-col { border-left: 1px solid var(--table-cell-border); }
 .keys-col-head { display: flex; align-items: baseline; gap: var(--sp-2); }
 .keys-col-head .ui-muted { font-variant-numeric: tabular-nums; }
-.keys-cols.is-off { opacity: .45; pointer-events: none; }
+.keys-cols.is-off { opacity: .7; pointer-events: none; }
 
 .keys-scroll {
   flex: 1; min-height: 140px; margin-top: var(--sp-2);
@@ -301,7 +301,7 @@ label.keys-opt {
 .keys-epgroup { display: flex; flex-direction: column; gap: var(--sp-2); }
 .keys-epgroup-head { display: flex; align-items: baseline; gap: var(--sp-2); }
 .keys-epgroup-head h2 { margin: 0; font-size: var(--fs-5); font-weight: 650; letter-spacing: -.01em; }
-.keys-epgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(248px, 1fr)); gap: var(--sp-3); }
+.keys-epgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(248px, 100%), 1fr)); gap: var(--sp-3); }
 .keys-epcard {
   display: flex; flex-direction: column; gap: 6px;
   min-width: 0;
@@ -626,8 +626,10 @@ label.keys-opt {
     if (e.key !== 'Tab' || !dlg || !dlg.modal) return;
     const focusable = qsa(dlg.modal,
       'button:not([disabled]), input:not([disabled]), select:not([disabled]),'
-      + ' textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')
-      .filter((el) => el.offsetParent !== null || el === document.activeElement);
+      + ' textarea:not([disabled]), a[href], summary, [contenteditable="true"],'
+      + ' [tabindex]:not([tabindex="-1"])')
+      .filter((el) => !el.closest('[aria-hidden="true"]')
+        && (el.getClientRects().length || el === document.activeElement));
     if (!focusable.length) { e.preventDefault(); return; }
     const first = focusable[0];
     const last = focusable[focusable.length - 1];
@@ -651,9 +653,18 @@ label.keys-opt {
       if (st.onClose) { try { st.onClose(); } catch (e) {} }
       // The opener row is often redrawn by the save's reload, detaching
       // prevFocus; fall back to the same action on the same row.
-      let target = (st.prevFocus && st.prevFocus.isConnected) ? st.prevFocus : null;
+      let target = (st.prevFocus && st.prevFocus.isConnected
+        && st.prevFocus.getClientRects().length) ? st.prevFocus : null;
       if (!target && st.prevFocusSel) target = document.querySelector(st.prevFocusSel);
-      if (target && target.focus) { try { target.focus(); } catch (e) {} }
+      if (!target) target = document.querySelector('#page h1, #page h2')
+        || document.getElementById('page');
+      if (target && target.focus) {
+        if (!target.hasAttribute('tabindex')
+            && !/^(A|BUTTON|INPUT|SELECT|TEXTAREA)$/.test(target.tagName)) {
+          target.setAttribute('tabindex', '-1');
+        }
+        try { target.focus(); } catch (e) {}
+      }
     }
   }
 
@@ -706,6 +717,15 @@ label.keys-opt {
     const scrim = root.querySelector('[data-scrim]');
     scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) closeDialog(); });
     if (opts.mount) { try { opts.mount(modal); } catch (e) { console.error('keys dialog mount failed', e); } }
+    if (!modal.contains(document.activeElement)) {
+      const initial = modal.querySelector(
+        '.keys-modal-body input, .keys-modal-body select, .keys-modal-body textarea')
+        || qsa(modal, 'button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])')
+          .find((el) => !el.hasAttribute('data-dlg-close') && el.getClientRects().length)
+        || modal;
+      if (initial === modal && !modal.hasAttribute('tabindex')) modal.setAttribute('tabindex', '-1');
+      try { initial.focus(); } catch (e) { /* noop */ }
+    }
     return modal;
   }
 

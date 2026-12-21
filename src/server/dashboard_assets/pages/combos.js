@@ -779,23 +779,59 @@
   }
 
   // ── drawer shell (shared by the editor and the test routing) ─────────
+  // Registered in the shared overlay stack and closed on SPA navigation:
+  // previously the document keydown listener survived navigation, so
+  // Escape on the next page was swallowed restoring focus to a detached
+  // opener, and initial focus landed on Close.
   let drawerAbort = null;
   let drawerOpener = null;
-  function closeDrawer() {
+  let drawerOverlay = null;
+  let drawerPrevOverflow = '';
+
+  function drawerFocusables(root) {
+    const items = [...root.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]),'
+      + ' textarea:not([disabled]), summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"])')]
+      .filter((el) => !el.hidden && !el.closest('[aria-hidden="true"]')
+        && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    const seenRadio = new Set();
+    return items.filter((el) => {
+      if (el.type !== 'radio' || !el.name) return true;
+      if (seenRadio.has(el.name)) return el.checked;
+      seenRadio.add(el.name);
+      return true;
+    });
+  }
+
+  function closeDrawer(opts) {
     const node = document.getElementById('cb-drawer');
+    const wasOpen = !!node;
     if (node) node.remove();
     if (drawerAbort) { drawerAbort.abort(); drawerAbort = null; }
-    if (drawerOpener && document.contains(drawerOpener)) drawerOpener.focus();
+    if (drawerOverlay) { drawerOverlay.release(); drawerOverlay = null; }
+    if (wasOpen) document.documentElement.style.overflow = drawerPrevOverflow || '';
+    if (window.uiCloseSelects) window.uiCloseSelects();
+    const restore = !opts || opts.restoreFocus !== false;
+    const opener = drawerOpener;
     drawerOpener = null;
+    if (!wasOpen || !restore) return;
+    if (opener && opener.isConnected && opener.getClientRects().length) {
+      try { opener.focus(); return; } catch (e) { /* fall through */ }
+    }
+    const fallback = document.querySelector('#page h1, #page h2') || document.getElementById('page');
+    if (fallback) {
+      if (!fallback.hasAttribute('tabindex')) fallback.setAttribute('tabindex', '-1');
+      try { fallback.focus(); } catch (e) { /* gone */ }
+    }
   }
 
   function openDrawer(title, bodyHtml, footHtml) {
-    closeDrawer();
+    closeDrawer({ restoreFocus: false });
     const host = document.getElementById('page') || document.body;
     const wrap = document.createElement('div');
     wrap.className = 'ui-scrim';
     wrap.id = 'cb-drawer';
-    wrap.innerHTML = `<div class="ui-drawer" role="dialog" aria-modal="true" aria-labelledby="cb-drawer-title">
+    wrap.innerHTML = `<div class="ui-drawer" role="dialog" aria-modal="true" aria-labelledby="cb-drawer-title" tabindex="-1">
       <div class="ui-drawer-head"><h2 id="cb-drawer-title">${esc(title)}</h2>
         <button type="button" class="ui-iconbtn" data-close="1" aria-label="Close" style="margin-left:auto">${ICON('close')}</button>
       </div>
@@ -804,23 +840,34 @@
     </div>`;
     host.appendChild(wrap);
     drawerOpener = document.activeElement;
-    const closeBtn = wrap.querySelector('[data-close="1"]');
-    if (closeBtn) closeBtn.focus();
+    drawerOverlay = window.uiOverlay ? window.uiOverlay.push(wrap, 'drawer') : null;
+    drawerPrevOverflow = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+    (window.__pageCleanups = window.__pageCleanups || []).push(() => {
+      if (document.getElementById('cb-drawer') === wrap) closeDrawer({ restoreFocus: false });
+    });
     drawerAbort = new AbortController();
     const ac = drawerAbort.signal;
     wrap.addEventListener('click', (e) => { if (e.target === wrap) closeDrawer(); }, { signal: ac });
-    wrap.querySelectorAll('[data-close="1"]').forEach((b) => b.addEventListener('click', closeDrawer, { signal: ac }));
+    wrap.querySelectorAll('[data-close="1"]').forEach((b) => b.addEventListener('click', () => closeDrawer(), { signal: ac }));
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); closeDrawer(); return; }
+      if (drawerOverlay && !drawerOverlay.isTop()) return;
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeDrawer(); return; }
       if (e.key !== 'Tab') return;
-      const items = [...wrap.querySelectorAll('button, input, select, textarea, [tabindex]:not([tabindex="-1"])')]
-        .filter((el) => !el.disabled && el.offsetParent !== null);
-      if (!items.length) return;
+      const items = drawerFocusables(wrap);
+      if (!items.length) { e.preventDefault(); wrap.querySelector('.ui-drawer').focus(); return; }
       const first = items[0];
       const last = items[items.length - 1];
-      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
-      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
-    }, { signal: ac });
+      if (e.shiftKey && (document.activeElement === first || !wrap.contains(document.activeElement))) {
+        e.preventDefault(); last.focus();
+      } else if (!e.shiftKey && (document.activeElement === last || !wrap.contains(document.activeElement))) {
+        e.preventDefault(); first.focus();
+      }
+    }, { signal: ac, capture: true });
+    const initial = wrap.querySelector('.ui-drawer-body input, .ui-drawer-body select, .ui-drawer-body textarea')
+      || drawerFocusables(wrap).find((el) => el.dataset.close !== '1')
+      || wrap.querySelector('.ui-drawer');
+    try { initial.focus(); } catch (e) { /* noop */ }
     return wrap;
   }
 

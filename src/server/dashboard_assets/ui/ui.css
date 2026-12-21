@@ -82,8 +82,15 @@
   --ui-shadow-drawer: -18px 0 40px rgba(0, 0, 0, 0.35);
 }
 
+html[data-theme="light"] {
+  --ui-ok-bg: rgba(22, 101, 52, 0.10);
+  --ui-warn-bg: rgba(146, 64, 14, 0.10);
+  --ui-err-bg: rgba(185, 28, 28, 0.10);
+}
+
 /* ── base ───────────────────────────────────────────────────────────────── */
 
+.ui-page .ui-page { padding-left: 0; padding-right: 0; }
 .ui-page {
   display: flex;
   flex-direction: column;
@@ -125,7 +132,7 @@
 .ui-phead-actions { margin-left: auto; display: flex; align-items: center; gap: var(--sp-2); }
 
 .ui-crumbs { display: flex; align-items: center; gap: 6px; font-size: var(--fs-1); color: var(--color-text-muted); margin-bottom: 6px; }
-.ui-crumbs a { color: inherit; text-decoration: none; }
+.ui-crumbs a { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .ui-crumbs a:hover { color: var(--color-text-main); }
 .ui-crumbs span.sep { opacity: 0.45; }
 
@@ -240,6 +247,7 @@
   font-weight: 650;
 }
 .ui-btn.primary:hover { background: var(--color-primary-hover); }
+.ui-btn.primary:active { background: var(--color-primary-active); color: var(--color-primary-active-ink, var(--color-primary-ink)); }
 
 .ui-btn.ghost { background: transparent; }
 .ui-btn.ghost:hover { background: var(--color-bg-alt); }
@@ -512,14 +520,15 @@
 /* ── buttons: one system ────────────────────────────────────────────────── */
 
 .ui-btn.sm { height: 26px; padding: 0 var(--sp-2); font-size: var(--fs-2); }
-.ui-btn:disabled, .ui-btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.ui-btn:disabled, .ui-btn[aria-disabled="true"] { opacity: 1; color: var(--color-text-muted); border-style: dashed; cursor: not-allowed; }
+.ui-btn.primary:disabled { background: var(--color-bg-alt); border-color: var(--color-border); }
 .ui-btn.danger:hover:not(:disabled) { background: var(--ui-err-bg); }
 .ui-btn:focus-visible, .ui-iconbtn:focus-visible, .ui-seg button:focus-visible,
 .ui-linkbtn:focus-visible {
   outline: var(--ui-focus-ring);
   outline-offset: 2px;
 }
-.ui-iconbtn:disabled { opacity: 0.45; cursor: not-allowed; }
+.ui-iconbtn:disabled { opacity: 1; color: var(--color-text-muted); cursor: not-allowed; }
 
 /* ── toolbar variants ───────────────────────────────────────────────────── */
 
@@ -534,7 +543,7 @@
 .ui-toolbar.wrap { flex-wrap: wrap; overflow: visible; }
 .ui-toolbar .ui-actions { margin-left: auto; display: flex; align-items: center; gap: var(--sp-2); }
 .ui-search:focus-within { border-color: var(--color-primary); }
-.ui-seg button:disabled { opacity: 0.45; cursor: not-allowed; }
+.ui-seg button:disabled { opacity: 1; color: var(--color-text-muted); cursor: not-allowed; }
 .ui-seg button:hover:not(:disabled):not([aria-pressed="true"]) { color: var(--color-text-main); }
 
 /* ── table: sortable, dense, sticky first column ────────────────────────── */
@@ -630,7 +639,7 @@
 /* ── KPI / stat ─────────────────────────────────────────────────────────── */
 
 .material-symbols-outlined { text-transform: none !important; letter-spacing: normal !important; }
-.ui-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--sp-3); }
+.ui-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); gap: var(--sp-3); }
 .ui-kpi { overflow: hidden;
   background: var(--color-surface);
   border: 1px solid var(--color-border);
@@ -660,7 +669,7 @@
 .ui-kpi-spark svg { display: block; width: 100%; height: 24px; }
 
 /* compact labelled stat sections (usage highlights band) */
-.ui-stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--sp-4); }
+.ui-stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: var(--sp-4); }
 .ui-stat-section { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
 .ui-stat-section > h3 {
   margin: 0; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
@@ -934,7 +943,7 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
 .ui-quota-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .ui-quota-name { font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .ui-quota-meta { font-size: var(--fs-2); color: var(--color-text-muted); }
-.ui-quota-windows { display: grid; grid-template-columns: repeat(auto-fit,minmax(86px,1fr)); gap: var(--sp-2); }
+.ui-quota-windows { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(86px,100%),1fr)); gap: var(--sp-2); }
 .ui-quota-window { min-width: 0; }
 .ui-quota-kind { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); }
 .ui-quota-left { font-size: var(--fs-6); font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
@@ -986,7 +995,7 @@ select, textarea, .ui-input, .ui-select, .ui-textarea, .ui-cselect-btn,
 .ui-search, .ui-seg,
 input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input),
 input[type="radio"], .ui-switch input, .ui-toggle input {
-  border-color: color-mix(in srgb, var(--color-text-muted) 50%, transparent);
+  border-color: color-mix(in srgb, var(--color-text-muted) 70%, transparent);
 }
 .ui-switch input:checked, .ui-toggle input:checked,
 input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):checked,
@@ -1046,11 +1055,73 @@ html[data-theme="light"][data-accent="red"] .ui-select {
 #toast { z-index: 300; }
 
 /* Coarse pointers: mouse-sized targets become touch-sized; desktop
-   density unchanged. */
+   density unchanged. The first version of this block silently missed most
+   of what it targeted: `.ui-btn-sm` is not a class (it is `.ui-btn.sm`),
+   the switch rule sized the label instead of the track, and bare element
+   selectors lost to the class rules that set 12.5px, so iOS focus-zoom
+   persisted. Page stylesheets inject after this file, so page-scoped
+   controls below carry a `body` ancestor to win on specificity. */
 @media (pointer: coarse) {
-  .ui-btn, .ui-btn-sm, .ui-iconbtn { min-height: 40px; min-width: 40px; }
-  .ui-seg button { min-height: 38px; }
-  .ui-switch { width: 48px; height: 28px; }
-  .ui-row-actions { opacity: 1; gap: 6px; }
-  input, select, textarea { font-size: 16px; }
+  .ui-btn, .ui-btn.sm, .ui-iconbtn, .icon-btn, button.mini,
+  body #topbar .icon-btn, body .keys-actions .ui-iconbtn,
+  body .combo-step-actions .icon-btn {
+    min-height: 40px; min-width: 40px;
+  }
+  .ui-seg button, body .keys-seg button, body .keys-pop .ui-seg button,
+  body .keys-pop .ui-btn, body .keys-switch,
+  .ui-tabs [role="tab"], body .ua-tabs [role="tab"], body .lg-dtabs [role="tab"],
+  body .lg-qchip, body .ua-legend button, body .cs-pick,
+  .ui-th-sort, .ui-tbl th .ui-sort, summary, .grp-toggle, .shell-grp-head {
+    min-height: 40px;
+  }
+  body .lg-chip button, body .keys-chip button { min-width: 40px; min-height: 40px; }
+  body .lg-chip, body .keys-chip { height: auto; min-height: 40px; }
+  .ui-linkbtn, .lg-qmore, .cp-detail, .ch-pick { min-height: 40px; padding-top: 8px; padding-bottom: 8px; }
+  /* switch track itself, not the label; knob travel matches the new track */
+  label.ui-switch > input[type="checkbox"], label.ui-toggle > input[type="checkbox"],
+  body .px-acts .ui-switch input, body .ft-page .ui-switch input {
+    width: 48px; height: 28px; flex: 0 0 48px;
+  }
+  label.ui-switch > input[type="checkbox"]::after,
+  label.ui-toggle > input[type="checkbox"]::after { width: 20px; height: 20px; top: 3px; left: 3px; }
+  label.ui-switch > input[type="checkbox"]:checked::after,
+  label.ui-toggle > input[type="checkbox"]:checked::after { transform: translateX(20px); }
+  .ui-switch, .ui-toggle, .ui-check { min-height: 40px; }
+  /* checkbox/radio: bigger box, and the label row is the real hit area */
+  input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input),
+  input[type="radio"] { width: 24px; height: 24px; }
+  label:has(> input[type="checkbox"]):not(.ui-switch):not(.ui-toggle),
+  label:has(> input[type="radio"]), .ui-check, .lg-check, label.keys-opt {
+    min-height: 40px; align-items: center;
+  }
+  label:has(> input[type="checkbox"]):not(.ui-switch):not(.ui-toggle) > input[type="checkbox"],
+  label:has(> input[type="radio"]) > input[type="radio"],
+  .ui-check > input[type="checkbox"], .ui-check > input[type="radio"] {
+    width: 24px; height: 24px; min-width: 24px; flex: 0 0 24px; transform: none;
+  }
+  /* sidebar pin: 24px and invisible until hover is not a touch target */
+  body #sidebar-nav .shell-pin { width: 40px; height: 40px; right: 4px; opacity: 0.85; }
+  body #sidebar-nav .shell-row > a { padding-right: 48px; }
+  /* row actions: visible without hover, destructive neighbours get air */
+  .ui-tbl .ui-row-actions, .ui-row-actions, .row-actions,
+  body .keys-actions, body .px-acts, body .cb-tacts, body .cb-card-foot {
+    opacity: 1; gap: 6px;
+  }
+  /* 16px in every field shape the form redesign styles, or iOS zooms.
+     The selector list mirrors that redesign plus page search fields. */
+  input[type="text"], input[type="number"], input[type="password"],
+  input[type="search"], input[type="email"], input[type="url"], input[type="tel"],
+  input[type="date"], input[type="time"], input[type="datetime-local"],
+  select, textarea, .ui-input, .ui-select, .ui-textarea, .ui-cselect-btn,
+  .ui-search input, .sb-search input,
+  body .keys-toolbar .ui-search input, body .lg-facet-search,
+  body .cb-weight input {
+    font-size: 16px;
+  }
+  .ui-search, body .keys-toolbar .ui-search { min-height: 40px; }
+}
+
+@media (max-width: 480px) {
+  .ui-page { padding: var(--sp-3) var(--sp-3) 48px; }
+  .ui-page .ui-page { padding-left: 0; padding-right: 0; }
 }
