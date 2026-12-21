@@ -174,6 +174,15 @@ jobs:
             pkgver="$manifest_version"
           fi
           echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
+      - name: Verify GUI version sync (gateway == shell == conf == PKGBUILD)
+        shell: bash
+        run: |
+          gw="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          gui="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' src-tauri/Cargo.toml | head -n 1)"
+          conf="$(python3 -c "import json;print(json.load(open('src-tauri/tauri.conf.json'))['version'])")"
+          pkg="$(grep -m1 '^pkgver=' packaging/arch/gui/PKGBUILD | cut -d= -f2)"
+          echo "gateway=$gw gui=$gui conf=$conf pkgbuild=$pkg"
+          [[ "$gw" == "$gui" && "$gw" == "$conf" && "$gw" == "$pkg" ]]
       - name: Build and verify the Arch GUI package
         env:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}

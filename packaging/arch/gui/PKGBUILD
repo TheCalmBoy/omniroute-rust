@@ -1,8 +1,11 @@
 # Maintainer: TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>
 # OmniRoute desktop shell (Tauri). Builds from the repo checkout:
 #   cd packaging/arch/gui && makepkg -si
-# The gateway itself comes from omniroute-rust-bin (or any omniroute
-# binary on PATH / OMNIROUTE_BINARY); this package is only the shell.
+# The gateway itself comes from omniroute-rust-bin, at least this
+# version: shell and gateway ship as a pair (CI asserts all four
+# version sites match), and a mismatched gateway is a tray warning
+# at best. (OMNIROUTE_BINARY can still point the shell at a dev
+# build.) This package is only the shell.
 pkgname=omniroute-rust-gui
 pkgver=1.2.3
 pkgrel=1
