@@ -24,7 +24,7 @@
 .pv2-health i{display:block;height:100%;flex:1;border-radius:99px;background:var(--color-border)} .pv2-health .ok{background:var(--ui-ok,#3fb68b)} .pv2-health .err{background:var(--ui-err)} .pv2-health .warn{background:var(--ui-warn,#d9a441)} .pv2-health .off{background:var(--color-border);opacity:.55}
 .pv2-mid{display:grid;gap:7px;align-content:start}
 .pv2-tilefacts{display:flex;flex-wrap:wrap;white-space:normal;gap:0;font-size:var(--fs-2);line-height:1.5;color:var(--color-text-muted);font-variant-numeric:tabular-nums}
-.pv2-tilefacts>span{flex:0 0 auto}.pv2-tilefacts>span:not(:last-child)::after{content:"·";margin:0 7px;opacity:.5}
+.pv2-tilefacts>span{flex:0 1 auto;min-width:0;overflow-wrap:anywhere}.pv2-tilefacts>span:not(:last-child)::after{content:"·";margin:0 7px;opacity:.5}
 .pv2-tilefacts b{color:var(--color-text-main);font-weight:650} .pv2-tilefacts .bad,.pv2-tilefacts .bad b{color:var(--ui-err)} .pv2-tilefacts .warn,.pv2-tilefacts .warn b{color:var(--ui-warn,#d9a441)}
 .pv2-models-preview{display:flex;flex-wrap:nowrap;gap:4px;overflow:hidden;min-height:21px}
 .pv2-mchip{font-family:ui-monospace,monospace;font-size:10.5px;line-height:1.5;border:1px solid var(--color-border);background:var(--color-bg-alt);color:var(--color-text-muted);border-radius:5px;padding:1px 6px;max-width:52%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:0 1 auto}
@@ -231,6 +231,16 @@
   const tagsOf = (p) => arr(p && p.capabilityTags);
   const num = (v) => Number.isFinite(Number(v)) ? Number(v) : 0;
   const arr = (v) => Array.isArray(v) ? v : [];
+  // api() returns a 200 {"error": ...} compute-failure body as data;
+  // treating it as an empty list rendered a failure as "nothing here".
+  const errorBody = (d) => {
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+    const e = d.error;
+    const msg = typeof e === 'string' ? e
+      : (e && e.message) || (d.ok === false ? d.detail : null) || null;
+    return msg ? String(msg) : null;
+  };
+  const checked = (d) => { const e = errorBody(d); if (e) throw new Error(e); return d; };
   const say = (m, ok, actionLabel, onAction) => { try { toast(m, ok !== false, actionLabel, onAction); } catch (e) {} };
   const isCompat = (id) => !!id && (id.indexOf('openai-compatible') === 0 || id.indexOf('anthropic-compatible') === 0);
   const slugify = (s) => String(s || '').trim().toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -535,15 +545,21 @@
           // Quotas/models are enrichment — after a large import /v1/models
           // is the slowest call on the page, and blocking first paint on it
           // left the page on "Loading connections…" for minutes.
-          let enrichFailed = false;
+          const enrichFailedParts = [];
+          const softCore = (label, fallback) => (e) => {
+            enrichFailedParts.push(label); return fallback; };
           const [cat, conn, live, prefixDoc] = await Promise.all([
-            api('/v1/provider-catalog'), api('/v1/provider-connections'),
-            api('/v1/providers').catch(() => { enrichFailed = true; return []; }),
-            api('/v1/provider-prefixes').catch(() => { enrichFailed = true; return null; }) ]);
+            api('/v1/provider-catalog', { cache:false }).then(checked),
+            api('/v1/provider-connections', { cache:false }).then(checked),
+            api('/v1/providers', { cache:false }).then(checked).catch(softCore('provider list', [])),
+            api('/v1/provider-prefixes', { cache:false }).then(checked)
+              .catch(softCore('model prefixes', null)) ]);
           if (gen !== loadGen.current) return; // a newer load superseded this one
           const prefixes = {};
           arr(prefixDoc && prefixDoc.prefixes).forEach((r) => { if (r && r.provider) prefixes[r.provider] = r; });
-          setData((d) => ({ ...d, loading:false, error:null, enrichFailed,
+          setData((d) => ({ ...d, loading:false, error:null,
+            enrichFailed: enrichFailedParts.length > 0,
+            enrichFailedParts,
             // A failed prefix read must not invent prefixes from ids:
             // keep the last good registry and flag the staleness instead.
             prefixes: prefixDoc ? prefixes : d.prefixes,
@@ -553,13 +569,15 @@
             live:new Map((Array.isArray(live) ? live : arr(live && live.providers)).map((p) => [p.id, p])) }));
         } catch (e) { if (gen === loadGen.current)
           setData((d) => ({ ...d, loading:false, error:(e && e.message) || String(e) })); return; }
-        let enrich2Failed = false;
-        const soft = (fallback) => (e) => { enrich2Failed = true; return fallback; };
+        const enrich2FailedParts = [];
+        const soft = (label, fallback) => (e) => {
+          enrich2FailedParts.push(label); return fallback; };
         Promise.all([
-          api('/v1/provider-quotas').catch(soft({ accounts:[] })),
-          api('/v1/models').catch(soft({ data:[] })),
-          api('/v1/account-quotas').catch(soft(null)),
-          api('/v1/quota/usage').catch(soft(null)) ]).then(([quota, models, acct, usage]) => {
+          api('/v1/provider-quotas', { cache:false }).then(checked).catch(soft('provider quotas', { accounts:[] })),
+          api('/v1/models', { cache:false }).then(checked).catch(soft('model list', { data:[] })),
+          api('/v1/account-quotas', { cache:false }).then(checked).catch(soft('account quotas', null)),
+          api('/v1/quota/usage').then(checked).catch(soft('local quota windows', null)) ])
+          .then(([quota, models, acct, usage]) => {
           if (gen !== loadGen.current) return;
           // Cutoff is per account: aggregate eligible accounts (hits and
           // capacity both sum) instead of last-account-wins, which compared
@@ -588,7 +606,8 @@
           arr(usage && usage.accounts).forEach((a) => {
             if (a && a.connection_id) usageQ[a.connection_id] = a; });
           setData((d) => ({ ...d, quotas, acct:acctQ, usage:usageQ,
-            enrichFailed: d.enrichFailed || enrich2Failed,
+            enrichFailed: d.enrichFailed || enrich2FailedParts.length > 0,
+            enrichFailedParts: [...(d.enrichFailedParts || []), ...enrich2FailedParts],
             modelCount: arr(models && models.data).length, models: arr(models && models.data) }));
         }).catch(() => {});
       }
@@ -619,7 +638,7 @@
         if (append) setCat((c) => ({ ...c, moreBusy:true }));
         else setCat((c) => ({ ...c, loading:true, error:null }));
         try {
-          const d = await api(catalogQuery(f, offset));
+          const d = checked(await api(catalogQuery(f, offset)));
           if (gen !== catGen.current) return; // stale response, a newer query won
           const meta2 = (d && d.meta) || {};
           setCat((c) => ({ loading:false, error:null, moreBusy:false,
@@ -673,7 +692,7 @@
           base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null,
           showRetired:false });
         try {
-          const d = await api('/v1/free-catalog/providers/' + encodeURIComponent(p.id));
+          const d = checked(await api('/v1/free-catalog/providers/' + encodeURIComponent(p.id)));
           setOnboard((o) => o && o.p.id === p.id
             ? { ...o, detail:(d && d.provider) || null, detailLoading:false } : o);
         } catch (e) {
@@ -996,7 +1015,7 @@
                   Could not refresh providers (${data.error}) — showing the last good list.
                   <${Button} variant="ghost" sm onClick=${load}>Retry<//></div>` : null}
                 ${data.enrichFailed && !data.error ? html`<p class="ui-small ui-muted" role="status">
-                  Some quota, model or prefix data could not be refreshed — those figures may be stale.</p>` : null}
+                  Could not refresh ${(data.enrichFailedParts || []).join(', ') || 'some provider data'} — those figures are unknown or stale, not zero.</p>` : null}
                 <${ListS} gs=${vis} av=${avail} /></div>`}
         </div>`}
         ${drawer && drawer.kind === 'provider' && html`<${ProviderDrawerS}
@@ -1092,7 +1111,7 @@
             <div class="pv2-quota" title=${quotaLine(p) + ' · ' + resetLine(p)}>
               ${quotaParts(p).length ? quotaLine(p) : html`<span>${quotaLine(p)}</span>`}</div>
             <div class="pv2-chips">
-              ${p.connected && html`<${Badge} tone="ok" dot>connected<//>`}
+              ${p.connected && html`<${Badge} dot title="An account is configured for this provider; that alone does not prove it answers">configured<//>`}
               ${caps.maxContext ? html`<${Badge} title="Largest known context window">ctx ${fmtCompactN(caps.maxContext)}<//>` : null}
               ${caps.vision === true && html`<${Badge}>vision<//>`}
               ${caps.thinking === true && html`<${Badge}>thinking<//>`}
@@ -1124,7 +1143,7 @@
               <option value="models">Most free models</option>
               <option value="recent">Recently seen</option>
             </select>
-            ${chip('Hide connected', null, catF.hideConnected,
+            ${chip('Hide configured', null, catF.hideConnected,
               () => setCatF({ ...catF, hideConnected:!catF.hideConnected }))}
             ${chip('Include retired', null, catF.status !== 'active',
               () => setCatF({ ...catF, status: catF.status === 'active' ? 'all' : 'active' }))}
@@ -1373,8 +1392,8 @@
           const egress = g.conns.filter((c) => cProxy(c)).length;
           const lastErr = (g.conns.find((c) => c.last_error) || {}).last_error || '';
           const status = g.st.err
-            ? g.st.err + (g.st.err === 1 ? ' error' : ' errors') + (g.st.ok ? ' · ' + g.st.ok + ' connected' : '')
-            : g.st.ok ? g.st.ok + ' connected' : 'Disabled';
+            ? g.st.err + (g.st.err === 1 ? ' error' : ' errors') + (g.st.ok ? ' · ' + g.st.ok + ' configured' : '')
+            : g.st.ok ? g.st.ok + ' configured' : 'Disabled';
           // Real routable models: union across accounts (manual + synced,
           // hidden excluded), then catalogue, then /v1/models — cached
           // per data load (tileModels), not rebuilt per keystroke.
@@ -1386,6 +1405,7 @@
             return (pass || fail || live) ? { pass, fail, live } : null; })();
           const kinds = {}; g.conns.forEach((c) => { const k = rowStatus(c, p).k;
             kinds[k] = (kinds[k] || 0) + 1; });
+          const probedOk = g.conns.filter((c) => c.last_probe_ok === true).length;
           const proto = protocolOf(g.id);
           const protoShort = proto.indexOf('catalog does not report') >= 0 ? ''
             : proto.replace(' (Anthropic Messages)', '').replace('-compatible', '');
@@ -1400,11 +1420,16 @@
           g.conns.forEach((c) => { const a = data.acct[c.id];
             arr(a && a.windows).forEach((w) => { if (w && w.remainingPercent != null
               && (!tight || num(w.remainingPercent) < num(tight.remainingPercent))) tight = w; }); });
-          const tone = g.st.err ? 'err' : cd > 0 || quota.severity === 'warning' ? 'warn' : g.st.ok ? 'ok' : '';
-          const tickCls = (k) => k === 'ok' ? 'ok' : k === 'off' ? 'off' : k === 'cooldown' ? 'warn' : 'err';
+          // Green is earned by a passing key test, not by configuration.
+          const tone = g.st.err ? 'err' : cd > 0 || quota.severity === 'warning' ? 'warn'
+            : g.st.ok && probedOk >= g.st.ok ? 'ok' : '';
+          const tickCls = (k, c) => k === 'ok'
+            ? (c && c.last_probe_ok === true ? 'ok' : 'off')
+            : k === 'off' ? 'off' : k === 'cooldown' ? 'warn' : 'err';
           const ticks = g.conns.length <= 28
-            ? g.conns.map((c) => tickCls(rowStatus(c, p).k))
-            : (() => { const classes = [['ok', g.st.ok], ['err', g.st.err], ['off', g.st.off]]
+            ? g.conns.map((c) => tickCls(rowStatus(c, p).k, c))
+            : (() => { const classes = [['ok', probedOk], ['err', g.st.err],
+                  ['off', g.st.off + Math.max(0, g.st.ok - probedOk)]]
                   .filter(([, n]) => n > 0);
                 const alloc = classes.map(([k, n]) => { const exact = 28 * n / g.conns.length;
                   return { k, n: Math.floor(exact), frac: exact - Math.floor(exact) }; });
@@ -1428,12 +1453,12 @@
                   <span class="ui-mono">${prefixOf(g.id)}/</span>${protoShort ? ' · ' + protoShort : ''}${host ? ' · ' + host : needsBaseOf(p) ? ' · base URL not set' : ''}</div></div>
               <${Badge} tone=${tone} dot>${status}<//></div>
             <div class="pv2-health" role="img"
-                aria-label=${g.st.ok + ' connected, ' + g.st.err + ' error, ' + g.st.off + ' disabled of ' + g.conns.length + ' accounts'}>
+                aria-label=${g.st.ok + ' configured, ' + g.st.err + ' in error, ' + g.st.off + ' disabled of ' + g.conns.length + ' accounts'}>
               ${ticks.map((t, i) => html`<i class=${t} key=${i}></i>`)}</div>
             <dl class="pv2-metrics">
               <div><dt>Accounts</dt><dd>${g.st.ok}<span class="ui-muted">/${g.conns.length}</span></dd></div>
               <div><dt>Models</dt><dd>${modelList.length || '—'}</dd></div>
-              <div><dt>Errors</dt><dd class=${g.st.err ? 'pv2-err' : 'zero'}>${g.st.err}</dd></div>
+              <div><dt title="Accounts in an error state, not failed requests">In error</dt><dd class=${g.st.err ? 'pv2-err' : 'zero'}>${g.st.err}</dd></div>
               <div><dt>${cd > 0 ? 'Cooldown' : 'Last sync'}</dt>
                 <dd title=${synced.length ? abs(Math.max(...synced)) : 'No account has synced models yet'}>
                   ${cd > 0 ? fmtDur(cd) : synced.length ? rel(Math.max(...synced)) : 'never'}</dd></div>
@@ -1452,7 +1477,9 @@
               ${synced.length && synced.length < g.conns.length
                 ? html`<span><b>${synced.length}/${g.conns.length}</b> synced</span>` : null}
               ${testAgg ? html`<span class=${testAgg.fail ? 'bad' : ''}>tests <b>${testAgg.live ? testAgg.live + ' running' : testAgg.pass + ' ok' + (testAgg.fail ? ' · ' + testAgg.fail + ' failed' : '')}</b>${testRun.finishedAt ? ' · ' + rel(testRun.finishedAt) : ''}</span>` : null}
-              ${!hasFacts && !testAgg ? html`<span>${g.st.ok ? 'no errors reported' : 'all accounts disabled'}</span>` : null}
+              ${!hasFacts && !testAgg ? html`<span>${!g.st.ok ? 'all accounts disabled'
+                : probedOk ? 'key test passed for ' + probedOk + ' account' + (probedOk === 1 ? '' : 's')
+                : 'configured, not tested yet — no error state is not proof it answers'}</span>` : null}
             </div>
             ${qPct != null ? html`<div class="pv2-qbar">
               <span class="row"><span>Local window${quota.severity ? ' · ' + quota.severity : ''}</span><span><b>${quota.windowHits}</b>/${quota.cutoff} hits · ${qPct}% · ${quota.cutoffPerAccount}/account</span></span>
@@ -1493,7 +1520,7 @@
           ${section('OAuth providers', oauth.length, oauth.map(tile))}
           ${!gs.length && html`<${Empty} icon="dns"
             text=${data.conns.length ? 'No configured provider matches these filters.'
-              : 'No provider connected yet — add one from the catalog below.'}
+              : 'No provider configured yet — add one from the catalog below.'}
             action=${data.conns.length ? html`<${Button} variant="ghost" onClick=${clearF}>Clear filters<//>` : null} />`}
           ${mode === 'all' && CatalogSection()}
           ${av.length || availAll.length ? html`<section class="pv2-sec"><div class="pv2-sechead"><h2>Other known services</h2>
@@ -1575,8 +1602,9 @@
               .catch(() => setSelMode({ failed:true }))); };
         useEffect(() => { let alive = true;
           loadSelection();
-          api('/v1/quota/upstream').then((d) => { if (alive) setUpstream(d || {}); })
-            .catch(() => { if (alive) setUpstream({}); });
+          api('/v1/quota/upstream').then((d) => { if (alive) setUpstream(checked(d) || {}); })
+            .catch((e) => { if (alive) setUpstream({ failed:true,
+              error:(e && e.message) || 'upstream quota read failed' }); });
           // Structured free-tier quota (#159): the provider catalogue only
           // carries a freeNote sentence, so the numbers/reset/card facts
           // come from the free catalog. 404 = not a free-catalog provider;
@@ -2112,8 +2140,10 @@
           return html`<section class="pv2-summary" aria-label="Upstream quota">
             <div class="sumhead">
               <h3>${uqReadings.length || uqFetcher ? 'Upstream quota' : 'Total quota'}</h3>
-              <span class="sub">${reportingAccounts} of ${g.conns.length} accounts reporting${resetMs
-                ? ' · resets ' + abs(resetMs) : qSchema.total ? '' : ' · no reading yet'}</span>
+              <span class="sub">${upstream && upstream.failed
+                ? 'upstream quota unknown — read failed, not zero'
+                : reportingAccounts + ' of ' + g.conns.length + ' accounts reporting'
+                  + (resetMs ? ' · resets ' + abs(resetMs) : qSchema.total ? '' : ' · no reading yet')}</span>
               <span class="sp"></span>
               ${(() => { const local = trusted.filter((r) => r.localOnly);
                 if (!local.length) return null;
@@ -2712,7 +2742,7 @@
                   : (p.baseUrl || g.conns.map(cBase).find(Boolean));
                 if (!base) return '';
                 try { return ' · ' + new URL(base).hostname; } catch (e) { return ''; } })()}
-              · ${g.conns.length} account${g.conns.length === 1 ? '' : 's'}${g.st.ok ? ' · ' + g.st.ok + ' connected' : ''}${g.st.err ? ' · ' + g.st.err + ' error' : ''}${g.st.off ? ' · ' + g.st.off + ' disabled' : ''}</span></div></div>
+              · ${g.conns.length} account${g.conns.length === 1 ? '' : 's'}${g.st.ok ? ' · ' + g.st.ok + ' configured' : ''}${g.st.err ? ' · ' + g.st.err + ' error' : ''}${g.st.off ? ' · ' + g.st.off + ' disabled' : ''}</span></div></div>
           <${Card} title="Details" actions=${html`<${Button} variant="ghost" sm icon="edit"
               onClick=${() => od({ kind:'provider', provider:g.id, edit:true })}>Edit provider<//>`}>
             <dl class="pv2-facts">

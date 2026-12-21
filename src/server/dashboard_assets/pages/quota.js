@@ -17,7 +17,7 @@
 // striped and marked approx; free and paid are never added together.
 //   POST /v1/provider-quotas/{provider}   {cutoff?, balance?, currency?, tier?, note?}
 //
-// One row is one connected provider (or one override whose provider has no live
+// One row is one configured provider (or one override whose provider has no live
 // registration). `windowHits` is this account's rate-window hit count;
 // `cutoff` is the operator's per-account threshold (each account gets its
 // own; provider totals are cutoff x eligible accounts). severity is
@@ -131,7 +131,20 @@
     selection: null,
     learned: null,
     pools: null,
+    asOfMs: 0,
+    accountsStale: false,
   };
+
+  // api() returns a 200 {"error": ...} compute-failure body as data;
+  // coercing it to [] rendered a failure as an empty gateway.
+  function quotaErrorBody(d) {
+    if (!d || typeof d !== 'object' || Array.isArray(d)) return null;
+    const e = d.error;
+    const msg = typeof e === 'string' ? e : (e && e.message) || (d.ok === false ? d.detail : null) || null;
+    return msg ? String(msg) : null;
+  }
+  const fmtIntOrDash = (n) => n == null || !Number.isFinite(Number(n))
+    ? '—' : Number(n).toLocaleString('en-US');
 
   const SEVERITIES = [['', 'All'], ['critical', 'Critical'], ['warning', 'Warning'], ['healthy', 'Healthy'], ['unknown', 'Unknown']];
   const TIERS = [['free', 'Free'], ['paid', 'Paid'], ['unknown', 'Unknown']]; // edit-form only
@@ -177,9 +190,9 @@
     const cell = (val, label, cls) => `<div class="pq-sum ${cls || ''}"><b>${Number(val) || 0}</b>${esc(label)}</div>`;
     return `<div class="pq-summary">
       ${cell(t.total, 'accounts · ' + t.reporting + ' reporting' + (t.synthetic ? ' · ' + t.synthetic + ' synthetic not counted' : ''))}
-      ${cell(t.critical, 'critical', 'critical')}
-      ${cell(t.warning, 'warning', 'warning')}
-      ${cell(t.healthy, 'healthy', 'healthy')}
+      ${cell(t.critical, 'critical', t.critical ? 'critical' : '')}
+      ${cell(t.warning, 'warning', t.warning ? 'warning' : '')}
+      ${cell(t.healthy, 'healthy', t.healthy ? 'healthy' : '')}
       ${cell(t.unknown, 'no reading yet')}
     </div>`;
   }
@@ -202,16 +215,22 @@
     return `<div class="ui-card"><div class="ui-card-body">
       <div class="ui-empty">
         <span class="material-symbols-outlined" aria-hidden="true">${filtered ? 'filter_alt_off' : 'tune'}</span>
-        <p>${filtered ? 'No account matches these filters.' : 'No connected providers yet.'}</p>
+        <p>${filtered ? 'No account matches these filters.' : 'No configured providers yet.'}</p>
       </div>
       ${filtered ? '<div class="pq-empty-actions"><button class="ui-btn" data-act="clear-filters">Clear filters</button></div>' : ''}
     </div></div>`;
   }
 
   function subLine() {
-    if (state.loading) return 'Reading quota state…';
-    if (state.error) return state.detail ? 'Quota partially unavailable — provider quotas failed to load' : 'Quota unavailable';
-    return 'Provider totals \u2014 amount left of each limit, and percent left';
+    if (state.loading && !state.asOfMs) return 'Reading quota state…';
+    const asOf = state.asOfMs
+      ? ' · as of ' + new Date(state.asOfMs).toLocaleTimeString()
+        + ' · auto-refresh 30s' : '';
+    if (state.error) return (state.detail || state.accounts.length
+      ? 'Quota partially unavailable — provider quotas failed to load'
+      : 'Quota unavailable') + asOf;
+    if (state.detailError) return 'Quota partially unavailable — some sources failed to load' + asOf;
+    return 'Provider totals \u2014 amount left of each limit, and percent left' + asOf;
   }
 
   function resetText(ms) {
@@ -312,15 +331,15 @@
       <span class="ui-muted ui-small">mode ${esc(s.mode || 'smart')}</span></div>
       <div class="ui-card-body">
       <div class="pq-summary">
-        ${cell('Selections', fmtInt(s.selections))}
+        ${cell('Selections', fmtIntOrDash(s.selections))}
         ${cell('Affinity hit rate', pct == null ? '—' : pct + '%')}
-        ${cell('Pinned conversations', fmtInt(s.pins))}
-        ${cell('Est. cache saved', fmtTok(s.estCacheSavedTokens) + ' tok')}
-        ${cell('Tokens re-read cold', fmtTok(s.coldIngestTokens) + ' tok')}
+        ${cell('Pinned conversations', fmtIntOrDash(s.pins))}
+        ${cell('Est. cache saved', s.estCacheSavedTokens == null ? '—' : fmtTok(s.estCacheSavedTokens) + ' tok')}
+        ${cell('Tokens re-read cold', s.coldIngestTokens == null ? '—' : fmtTok(s.coldIngestTokens) + ' tok')}
       </div>
-      <div class="ui-small ui-muted">Affinity hits ${fmtInt(s.affinityHits)} · group hits ${fmtInt(s.affinityGroupHits)} ·
-        pins broken for headroom ${fmtInt(s.affinityBroken)} · new conversations ${fmtInt(s.newConversations)} ·
-        spreads ${fmtInt(s.spreads)} · pin TTL ${fmtInt(s.affinityTtlSeconds)}s ·
+      <div class="ui-small ui-muted">Affinity hits ${fmtIntOrDash(s.affinityHits)} · group hits ${fmtIntOrDash(s.affinityGroupHits)} ·
+        pins broken for headroom ${fmtIntOrDash(s.affinityBroken)} · new conversations ${fmtIntOrDash(s.newConversations)} ·
+        spreads ${fmtIntOrDash(s.spreads)} · pin TTL ${s.affinityTtlSeconds == null ? '—' : fmtInt(s.affinityTtlSeconds) + 's'} ·
         pin breaks below ${Math.round((Number(s.breakHeadroomThreshold) || 0) * 100)}% left · challenger margin ${esc(s.hysteresis == null || !Number.isFinite(Number(s.hysteresis)) ? '—' : s.hysteresis)}
         ${reasons.length ? ' · reasons: ' + reasons.map(([k, v]) => esc(k) + ' ' + fmtInt(v)).join(', ') : ''}</div>
       </div></div>`;
@@ -335,43 +354,58 @@
     if (!l) return '';
     const models = (Array.isArray(l.models) ? l.models : []).filter((m) => m && typeof m === 'object');
     const cooldowns = (Array.isArray(l.cooldowns) ? l.cooldowns : []).filter((c) => c && typeof c === 'object');
+    const learnedHead = `<div class="ui-card-head"><h2>Learned rate limits</h2>
+      <span class="ui-muted ui-small">estimates from real 429s and rate-limit headers; they never raise a limit you set${l.generatedMs ? ' · as of ' + esc(new Date(Number(l.generatedMs)).toLocaleTimeString()) : ''}</span></div>`;
     if (!models.length && !cooldowns.length) {
-      return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2></div>
-        <div class="ui-card-body ui-muted">Nothing learned yet.</div></div>`;
+      return `<div class="ui-card">${learnedHead}
+        <div class="ui-card-body ui-muted">Nothing learned yet. A provider with no quota reading and no learned limit stays unknown — not zero, and not unlimited.</div></div>`;
     }
+    const sourceLabel = (src) => ({
+      'retry-after': 'Retry-After header',
+      'x-ratelimit': 'rate-limit headers',
+      'anthropic-ratelimit': 'rate-limit headers',
+      unattributed: 'no header named the limit',
+    }[src] || src || 'source not reported');
     const dimLabel = { rpm: 'req/min', rpd: 'req/day', tpm: 'tok/min', tpd: 'tok/day', rph: 'req/hour', tph: 'tok/hour' };
     const rows = [];
     for (const m of models) {
       const dims = m.dimensions && typeof m.dimensions === 'object' ? Object.entries(m.dimensions).filter(([, iv]) => iv && typeof iv === 'object') : [];
       if (!dims.length) {
         rows.push(`<tr><td>${esc(m.provider)}</td><td class="mono">${esc(m.model)}</td>
-          <td>—</td><td class="num">—</td><td class="num">—</td>
-          <td class="num">${fmtInt(m.successes)} ok · ${fmtInt(m.rateLimited)} × 429</td></tr>`);
+          <td>unknown</td><td class="num">—</td><td class="num">—</td>
+          <td class="num">${fmtIntOrDash(m.successes)} ok · ${fmtIntOrDash(m.rateLimited)} × 429${m.last429AtMs ? ' · last 429 ' + esc(relTime(m.last429AtMs)) + ' (' + esc(sourceLabel(m.last429Source)) + ')' : ''}</td></tr>`);
       }
       for (const [dim, iv] of dims) {
-        const range = iv.upper == null ? '≥ ' + fmtInt(iv.lower)
-          : fmtInt(iv.lower) + '–' + fmtInt(iv.upper);
+        // A zero floor proves nothing: say the floor is unknown rather
+        // than printing a fake 0 lower bound.
+        const range = iv.upper == null
+          ? (Number(iv.lower) > 0 ? '≥ ' + fmtInt(iv.lower) : 'unknown')
+          : Number(iv.lower) > 0 ? fmtInt(iv.lower) + '–' + fmtInt(iv.upper)
+          : '≤ ' + fmtInt(iv.upper) + ' (floor unknown)';
         rows.push(`<tr><td>${esc(m.provider)}</td><td class="mono">${esc(m.model)}</td>
           <td>${esc(dimLabel[dim] || dim)}</td><td class="num"><b>${esc(range)}</b></td>
           <td class="num">${iv.confidence == null ? '—' : Math.round(Number(iv.confidence) * 100) + '%'}</td>
-          <td class="num">${fmtInt(iv.samples)} samples · ${fmtInt(iv.attributed429s)} attributed · ${fmtInt(iv.heuristic429s)} inferred${Number(iv.contradictions) ? ' · ' + fmtInt(iv.contradictions) + ' contradictions' : ''}</td></tr>`);
+          <td class="num">${fmtIntOrDash(iv.samples)} samples · ${fmtIntOrDash(iv.attributed429s)} attributed · ${fmtIntOrDash(iv.heuristic429s)} inferred${Number(iv.contradictions) ? ' · ' + fmtInt(iv.contradictions) + ' contradictions' : ''}${m.last429AtMs ? ' · last 429 ' + esc(relTime(m.last429AtMs)) + ' (' + esc(sourceLabel(m.last429Source)) + (m.last429Dimension ? ', ' + esc(dimLabel[m.last429Dimension] || m.last429Dimension) : '') + ')' : ''}</td></tr>`);
       }
     }
     const shown = rows.slice(0, 50);
-    return `<div class="ui-card"><div class="ui-card-head"><h2>Learned rate limits</h2></div>
+    return `<div class="ui-card">${learnedHead}
       <div class="ui-card-body">
       ${rows.length ? `<div class="pq-table-wrap" tabindex="0" role="region" aria-label="Learned rate limits table"><table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Limit</th>
         <th class="num">Estimated range</th><th class="num">Confidence</th><th class="num">Evidence</th></tr></thead>
         <tbody>${shown.join('')}</tbody>
         </table></div>
         ${rows.length > shown.length ? `<div class="ui-small ui-muted">Showing ${shown.length} of ${rows.length} learned intervals.</div>` : ''}` : ''}
-      ${cooldowns.length ? `<h3>Cooling down now (${cooldowns.length})</h3>
+      ${cooldowns.length ? `<h3>Blocked by cooldown now (${cooldowns.length})</h3>
+        <div class="ui-small ui-muted">These accounts are parked after a 429. When the wait ends, one half-open probe request may test the water before normal traffic resumes.</div>
         <div class="pq-table-wrap" tabindex="0" role="region" aria-label="Cooling down table"><table class="ui-tbl"><thead><tr><th>Provider</th><th>Model</th><th>Account</th>
         <th class="num">Remaining</th><th>Reason</th></tr></thead><tbody>
         ${cooldowns.slice(0, 50).map((c) => `<tr><td>${esc(c.provider)}</td><td class="mono">${esc(c.model)}</td>
           <td class="mono">${esc(c.account)}</td>
-          <td class="num">${c.probeClaimed ? 'probing' : Math.ceil((Number(c.cooldownRemainingMs) || 0) / 1000) + 's'}</td>
-          <td>${esc(c.reason || '—')}${Number(c.level) ? ' · level ' + fmtInt(c.level) : ''}</td></tr>`).join('')}
+          <td class="num">${c.probeClaimed ? 'half-open probe claimed'
+            : c.cooldownRemainingMs == null ? 'unknown'
+            : 'resets in ' + Math.ceil(Number(c.cooldownRemainingMs) / 1000) + 's'}</td>
+          <td>${esc(c.reason ? (dimLabel[c.reason] || c.reason) : 'limit not named')}${Number(c.level) ? ' · level ' + fmtInt(c.level) : ''}</td></tr>`).join('')}
         </tbody></table></div>
         ${cooldowns.length > 50 ? `<div class="ui-small ui-muted">Showing 50 of ${cooldowns.length} cooling-down accounts.</div>` : ''}` : ''}
       </div></div>`;
@@ -429,6 +463,9 @@
     if (raw === 'upstream') return 'upstream';
     if (raw === 'local') return 'local';
     if (raw === 'error' || raw === 'unknown') return raw === 'error' ? 'upstream (read failed)' : 'upstream (no reading)';
+    if (raw === 'header' || raw === 'headers' || raw === 'x-ratelimit'
+      || raw === 'anthropic-ratelimit') return 'upstream headers';
+    if (raw === 'learned') return 'learned estimate';
     return raw;
   }
   const isUpstreamSource = (src) => /^upstream/.test(String(src || ''));
@@ -520,7 +557,9 @@
       if (!a || typeof a !== 'object') continue;
       const provider = a.provider || 'unknown';
       const row = rowFor(provider, a.connectionId || a.connection_id, a.name || a.account);
-      Object.assign(row, { severity: a.severity, tier: a.tier || row.tier, concurrent: a.concurrent,
+      Object.assign(row, { severity: a.severity, tier: a.tier || row.tier,
+        quotaStatus: typeof a.quotaStatus === 'string' ? a.quotaStatus : row.quotaStatus,
+        concurrent: a.concurrent,
         cooldownMs: a.cooldownMs, format: a.format, authKind: a.authKind,
         hasKey: a.hasKey, enabled: a.enabled, note: a.note,
         overrideBalance: a.balance, currency: a.currency || row.currency, cutoff: Number(a.cutoff) || 0 });
@@ -1112,7 +1151,8 @@
       ${meta ? `<div class="ui-small ui-muted">${esc(meta)}</div>` : ''}
       ${r.error ? `<div class="ui-error ui-small">${esc(r.error)}</div>` : ''}
       ${shown.length ? `<div class="pq-rows">${shown.map(lineHtml).join('')}</div>`
-        : '<div class="ui-muted ui-small">No quota windows reported.</div>'}
+        : '<div class="ui-muted ui-small">No quota windows reported — unknown, not zero.</div>'}
+      ${r.quotaStatus ? `<div class="ui-small ui-muted">${esc(r.quotaStatus)}</div>` : ''}
       ${hidden.length ? `<div class="pq-rows" hidden data-acct-more>${hidden.map(lineHtml).join('')}</div>
         <div><button class="ui-btn ghost sm" data-act="acct-more" aria-expanded="false">+${hidden.length} more limit${hidden.length === 1 ? '' : 's'}</button></div>` : ''}
     </div>`;
@@ -1167,7 +1207,7 @@
         <button class="ui-btn ghost" data-act="refresh-usage" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh subscription</button>
         <button class="ui-btn ghost" data-act="refresh-free" ${state.detailBusy ? 'disabled' : ''}>${icon('refresh')}Refresh free-lane list</button>
       </div>
-      ${state.error ? `<div class="ui-error" role="alert">Provider quotas could not be read — ${esc(state.error)}. Showing partial data from other sources only; cutoff editing is unavailable until this loads. <button class="ui-btn ghost sm" data-act="retry">${icon('refresh')}Retry</button></div>` : ''}
+      ${state.error ? `<div class="ui-error" role="alert">Provider quotas could not be read — ${esc(state.error)}. ${state.accountsStale ? 'Showing the last good provider list; it may be stale.' : 'Showing partial data from other sources only; cutoff editing is unavailable until this loads.'} <button class="ui-btn ghost sm" data-act="retry">${icon('refresh')}Retry</button></div>` : ''}
       ${state.detailError ? `<div class="ui-error" role="alert">${esc(state.detailError)} <button class="ui-btn ghost sm" data-act="retry">${icon('refresh')}Retry</button></div>` : ''}
       ${tools}
       <div style="display:grid;gap:var(--sp-3)">${inner}</div>
@@ -1236,11 +1276,25 @@
     </div>`;
   }
 
-  let detailSeq = 0; let loadSeq = 0;
+  let detailSeq = 0; let loadSeq = 0; let refreshInFlight = false;
   async function loadDetail() {
     const seq = ++detailSeq;
     const failed = [];
-    const grab = (label, path) => api(path).catch(() => { failed.push(label); return null; });
+    const isObj = (d) => !!d && typeof d === 'object' && !Array.isArray(d);
+    const shapes = {
+      '/v1/account-quotas': (d) => isObj(d) && Array.isArray(d.groups),
+      '/v1/quota/usage': (d) => isObj(d) && Array.isArray(d.accounts),
+      '/v1/quota/learned': (d) => isObj(d)
+        && (Array.isArray(d.models) || Array.isArray(d.cooldowns)),
+      '/v1/quota/pools': (d) => isObj(d) && Array.isArray(d.pools),
+    };
+    const grab = (label, path) => api(path, { cache: false }).then((d) => {
+      const err = quotaErrorBody(d);
+      if (err) throw new Error(err);
+      const shape = shapes[path] || isObj;
+      if (!shape(d)) throw new Error(label + ' returned an unexpected shape');
+      return d;
+    }).catch(() => { failed.push(label); return null; });
     const [accountQuotas, usage, opencodeUsage, opencodeFree, selection, learned, pools, upstreamQuota] = await Promise.all([
       grab('upstream account quotas', '/v1/account-quotas'),
       grab('local usage windows', '/v1/quota/usage'),
@@ -1252,13 +1306,24 @@
       grab('upstream quota readings', '/v1/quota/upstream'),
     ]);
     if (seq !== detailSeq) return; // a newer refresh superseded this one
-    state.pools = pools && Array.isArray(pools.pools) ? pools.pools : null;
-    state.selection = selection && typeof selection === 'object' ? selection : null;
-    state.learned = learned && typeof learned === 'object' ? learned : null;
-    state.detail = { accountQuotas, usage, opencodeUsage, opencodeFree, upstreamQuota };
+    // A failed source keeps its last good value (labelled by the error
+    // banner) instead of vanishing as if it were empty.
+    const prev = state.detail || {};
+    if (pools) state.pools = pools.pools;
+    if (selection) state.selection = selection;
+    if (learned) state.learned = learned;
+    state.detail = {
+      accountQuotas: accountQuotas || prev.accountQuotas || null,
+      usage: usage || prev.usage || null,
+      opencodeUsage: opencodeUsage || prev.opencodeUsage || null,
+      opencodeFree: opencodeFree || prev.opencodeFree || null,
+      upstreamQuota: upstreamQuota || prev.upstreamQuota || null,
+    };
     state.detailError = failed.length
-      ? 'Could not read ' + failed.join(', ') + '.'
+      ? 'Could not read ' + failed.join(', ')
+        + '. Those sections are unknown or showing the last good read, not empty.'
       : null;
+    if (failed.length < 8) state.asOfMs = Date.now();
     paint();
   }
 
@@ -1321,26 +1386,37 @@
   async function load() {
     const seq = ++loadSeq;
     try {
-      const res = await api('/v1/provider-quotas');
+      const res = await api('/v1/provider-quotas', { cache: false });
       if (seq !== loadSeq) return;
-      state.accounts = (res && Array.isArray(res.accounts))
-        ? res.accounts.filter((a) => a && typeof a === 'object') : [];
-      state.totals = (res && (res.summary || res.totals)) || { total: state.accounts.length };
+      const err = quotaErrorBody(res);
+      if (err) throw new Error(err);
+      if (!res || !Array.isArray(res.accounts)) {
+        throw new Error('provider quotas returned an unexpected shape');
+      }
+      state.accounts = res.accounts.filter((a) => a && typeof a === 'object');
+      state.totals = res.summary || res.totals || { total: state.accounts.length };
       state.error = null;
+      state.accountsStale = false;
+      state.asOfMs = Date.now();
     } catch (e) {
       if (seq !== loadSeq) return;
       state.error = (e && e.message) || 'Could not read provider quotas';
-      state.accounts = [];
+      // Keep the last good list, labelled stale, instead of emptying it.
+      state.accountsStale = state.accounts.length > 0;
+      if (!state.accountsStale) state.accounts = [];
     } finally {
-      state.loading = false;
+      if (seq === loadSeq) state.loading = false;
       paint();
     }
   }
 
-  async function refresh() {
-    state.loading = true;
-    paint();
-    await Promise.all([load(), loadDetail()]);
+  async function refresh(quiet) {
+    if (refreshInFlight) return;
+    refreshInFlight = true;
+    try {
+      if (!quiet || !state.accounts.length) { state.loading = true; paint(); }
+      await Promise.all([load(), loadDetail()]);
+    } finally { refreshInFlight = false; }
   }
 
   // ── drawer ───────────────────────────────────────────────────────────────
@@ -1398,9 +1474,11 @@
     const rows = state.visibleRows[provider] || g.rows;
     const reporting = rows.filter(acctReporting);
     const unknown = rows.filter((r) => !acctReporting(r));
+    const statusReasons = [...new Set(rows.map((r) => r.quotaStatus).filter(Boolean))];
     const body = `
       <div class="ui-small ui-muted">${rows.length} account${rows.length === 1 ? '' : 's'} · reporting first${rows.length !== g.rows.length ? ' · filtered from ' + g.rows.length : ''}</div>
       <div class="pq-sumbox">${rowsHtml(g, 0)}</div>
+      ${statusReasons.map((r) => `<div class="ui-small ui-muted">${esc(r)}</div>`).join('')}
       ${reporting.length ? `<div>${reporting.map(acctRowHtml).join('')}</div>`
         : '<div class="ui-muted ui-small">No account is reporting quota.</div>'}
       ${unknown.length ? `<div class="pq-group">
@@ -1698,11 +1776,11 @@
         }
         section.innerHTML = page.overviewHtml();
         bind(root);
-        if (state.loading || state.error || !state.accounts.length) {
-          state.loading = true;
-          paint();
-          await load(); loadDetail();
-        } else { loadDetail(); paint(); }
+        // Every revisit refetches provider quotas AND detail; cached
+        // rows paint first so the page never blanks, and the as-of
+        // stamp only advances when a read actually settles.
+        paint();
+        await refresh(true);
       };
       root.querySelectorAll('[data-qtab]').forEach((b) => {
         b.addEventListener('click', () => { qtab = b.dataset.qtab; renderTab(true); });
@@ -1719,6 +1797,17 @@
         });
       });
       await renderTab();
+      // Live page: poll every 30s while visible so countdowns and
+      // readings do not freeze. Cleanup runs on SPA navigation away;
+      // the presence check also stops a leaked timer from painting
+      // over another page.
+      const poll = setInterval(() => {
+        if (document.hidden || qtab !== 'overview') return;
+        if (!document.getElementById('pq-page')) return;
+        refresh(true);
+      }, 30000);
+      (window.__pageCleanups = window.__pageCleanups || [])
+        .push(() => clearInterval(poll));
     },
   };
 
