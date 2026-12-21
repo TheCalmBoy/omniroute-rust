@@ -65,10 +65,11 @@ main#page:has(#st-page) { overflow-x: visible; }
 
   const SECTIONS = [
     {
+      // The preserve-system-prompt toggle lives on Compression only
+      // (duplicate-settings rule); it is not re-exposed here.
       id: 'cache', title: 'Prompt cache', path: 'prompt_cache',
       fields: [
         { key: 'strip_historical_reasoning', label: 'Strip historical reasoning', type: 'bool', help: 'Drops old thinking blocks from the prompt.' },
-        { key: 'preserve_system_prompt', label: 'Preserve system prompt', type: 'bool', help: 'Keep the system prompt byte-identical across turns so upstream prompt caches stay valid.' },
         { key: 'cache_tool_definitions', label: 'Cache tool definitions', type: 'bool', help: 'Sorts tool definitions. Rewrites the request body.' },
         { key: 'cache_system_prompts', label: 'Cache system prompts', type: 'bool', help: 'Adds a cache marker to the system block.' },
       ],

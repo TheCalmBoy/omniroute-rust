@@ -32,8 +32,9 @@ fn language_dialog_traps_and_returns_focus_without_legacy_modal() {
 
 #[test]
 fn stranded_settings_fields_are_exposed_per_backend_contract() {
+    // preserve_system_prompt stays Compression-only (duplicate rule).
+    assert!(!SETTINGS_JS.contains("preserve_system_prompt"));
     for path in [
-        "preserve_system_prompt",
         "sticky_session_window_seconds",
         "egress_proxy_url",
     ] {
