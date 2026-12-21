@@ -8,11 +8,11 @@ url='https://github.com/TheCalmBoy/omniroute-rust'
 license=('MIT')
 depends=('gcc-libs' 'glibc')
 # Channel identity: the binary repo ships the same gateway as
-# 'omniroute-rust', this recipe as 'omniroute-rust-bin'. Both must
-# provide versioned 'omniroute' (the GUI depends on that, so either
-# channel satisfies it) and conflict with each other by name, so
-# switching channels is a clean replacement, not a file clash.
-provides=("omniroute=$pkgver" "omniroute-rust=$pkgver")
+# 'omniroute-rust', this recipe as 'omniroute-rust-bin'; conflict
+# with it by name so switching channels is a clean replacement,
+# not a file clash. Versioned virtual provides land later, with
+# both channels providing them together.
+provides=('omniroute')
 conflicts=('omniroute' 'omniroute-rust')
 install=omniroute-rust.install
 options=('!strip')

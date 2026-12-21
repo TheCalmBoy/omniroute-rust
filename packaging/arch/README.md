@@ -12,9 +12,9 @@ Two channels ship the same gateway; pick one, do not mix them:
   exact package release).
 - **GitHub releases**: `omniroute-rust-bin` + `omniroute-rust-gui`
   attached to version tags, plus the Linux tarball. The two gateway
-  packages conflict by name and both provide versioned `omniroute`,
-  so switching channels is a clean replacement and the GUI is
-  satisfied by either.
+  packages conflict by name, so switching channels is a clean
+  replacement; each channel's GUI depends on that channel's gateway
+  package.
 
 ## Install from the binary repo
 
