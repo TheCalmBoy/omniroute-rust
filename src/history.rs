@@ -2746,16 +2746,22 @@ fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Resu
     }
     let mut deleted = 0u64;
     while db_used_bytes(conn)? > max_bytes {
+        // Small batches + vacuum between them: one giant batch
+        // overshoots the cap (deleting far more history than the
+        // cap requires), and without vacuum the freed pages stay
+        // allocated, so used-bytes never reflects the deletions
+        // and the loop would delete every native row.
         let n = conn.execute(
             "DELETE FROM history WHERE id IN (\
                  SELECT id FROM history WHERE source_key IS NULL \
-                 ORDER BY ts_ms ASC, id ASC LIMIT 1000)",
+                 ORDER BY ts_ms ASC, id ASC LIMIT 100)",
             [],
         )?;
         if n == 0 {
             break;
         }
         deleted += n as u64;
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
     }
     if deleted > 0 {
         tracing::warn!(
