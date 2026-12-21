@@ -1973,10 +1973,7 @@ async fn opencode_free_lane_learns_the_egress_scope_and_stops_probing() {
         "the same candidate is retried on the sibling account first"
     );
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .!contains("attempts:"),
+        !body["error"]["message"].as_str().unwrap_or("").contains("attempts:"),
         "combo internals must not leak to clients: {body}"
     );
     assert_eq!(body["error"]["type"], "rate_limit_error", "{body}");
