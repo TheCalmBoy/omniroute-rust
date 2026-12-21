@@ -466,7 +466,10 @@ async fn inference_auth_guard(
                 || path.ends_with("/cancel")));
     if inference {
         if let Err(e) = auth::require(&state, req.headers()) {
-            return e.into_response();
+            // Same envelope rule as the handlers: an Anthropic-funnel
+            // auth refusal must not arrive in OpenAI shape just
+            // because the guard runs before the handler.
+            return e.into_response_for(crate::format::detect_format_from_endpoint(path));
         }
     }
     next.run(req).await
