@@ -7,6 +7,11 @@ const $ = (id) => document.getElementById(id);
 const storeGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
 const storeSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 const storeRemove = (k) => { try { localStorage.removeItem(k); } catch (e) {} };
+// Cookie-only JS auth: the HttpOnly session cookie rides same-origin
+// fetches automatically. Older builds also stored the token in
+// localStorage, where any XSS could exfiltrate a 7-day operator session;
+// purge that copy on boot and never write it again.
+storeRemove('omniroute_session');
 // Boot fetches (locale packs, auth check) must not hang the first paint:
 // abort after `ms` and let the caller's fallback run.
 const fetchTimed = (url, opts = {}, ms = 4000) => {
@@ -99,10 +104,10 @@ async function apiDetailed(path, opts = {}) {
   // refresh after it repaints pre-write state (the proxies master switch
   // appeared to snap back off because its PUT went through here).
   if (opts.method && opts.method !== 'GET' && window.__apiCache) window.__apiCache.clear();
-  const token = storeGet('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
-  if (token && !headers.authorization) headers.authorization = 'Bearer ' + token;
-  const r = await fetch(path, { ...opts, headers });
+  const r = await fetchTimed(path, { ...opts, headers }, 30000)
+    .catch((e) => { throw new Error(e && e.name === 'AbortError' ? 'Request timed out — outcome unknown, check before retrying.' : (e && e.message) || 'Network error'); });
+  if (opts.method && opts.method !== 'GET' && window.__apiCache) window.__apiCache.clear();
   const text = await r.text().catch(() => '');
   let j = null;
   try { j = text ? JSON.parse(text) : null; } catch { /* plain-text body */ }
@@ -120,6 +125,7 @@ let PACK = null;
 let BASE_PACK = null;
 let LANGSGLOBAL = null;
 async function loadPack(code) {
+  if (code === 'en' && BASE_PACK) { PACK = BASE_PACK; return; }
   PACK = null;
   try {
     const r = await fetchTimed('/dashboard/locales/' + code + '.json');
@@ -225,49 +231,59 @@ async function api(path, opts = {}) {
 }
 
 async function apiUncached(path, opts = {}) {
-  const token = storeGet('omniroute_session');
   const headers = Object.assign({}, opts.headers || {});
-  if (token) headers.authorization = 'Bearer ' + token;
-  // A hung endpoint must surface as an error, not an eternal spinner:
-  // reads time out by default, writes only when the caller opts in
-  // (opts.timeoutMs, 0 disables). Caller signals still win.
   const { timeoutMs, cache, ...rest } = opts;
-  // cache:false means "bypass the shared GET cache" (handled in api());
-  // it is not a valid RequestCache, so it must never reach fetch().
-  // String values ('no-store' etc.) are real fetch options: keep them.
   if (typeof cache === 'string') rest.cache = cache;
-  const limit = timeoutMs !== undefined ? timeoutMs
-    : (!rest.method || rest.method === 'GET') ? 20000 : 0;
-  let signal = rest.signal;
-  let timer = null;
-  if (limit > 0 && !signal && typeof AbortController !== 'undefined') {
-    const ctl = new AbortController();
-    signal = ctl.signal;
-    timer = setTimeout(() => ctl.abort(), limit);
-  }
-  const doFetch = async (p, o) => {
-    try { return await fetch(p, o); }
+  const isGet = !rest.method || rest.method === 'GET' || rest.method === 'HEAD';
+  // Reads 20s, writes 30s by default: a hung endpoint must surface as an
+  // error, not an eternal busy Save. timeoutMs 0 disables; caller
+  // signals still win.
+  const limit = timeoutMs !== undefined ? timeoutMs : (isGet ? 20000 : 30000);
+  const doFetch = async () => {
+    let signal = rest.signal;
+    let timer = null;
+    if (limit > 0 && !signal && typeof AbortController !== 'undefined') {
+      const ctl = new AbortController();
+      signal = ctl.signal;
+      timer = setTimeout(() => ctl.abort(), limit);
+    }
+    try { return await fetch(path, { ...rest, headers, signal }); }
     catch (e) {
-      if (e && e.name === 'AbortError') throw new Error(p + ': timed out after ' + Math.round(limit / 1000) + 's');
+      if (e && e.name === 'AbortError') {
+        throw new Error(isGet
+          ? path + ': timed out after ' + Math.round(limit / 1000) + 's'
+          : 'Request timed out — outcome unknown, check before retrying.');
+      }
       throw e;
     } finally { if (timer) clearTimeout(timer); }
   };
-  const r = await doFetch(path, { ...rest, headers, signal });
-  if (r.status === 401) {
-    const tok = storeGet('omniroute_session') || '';
-    const me = await fetchTimed('/v1/auth/me', tok ? { headers: { authorization: 'Bearer ' + tok } } : {}).then((x) => x.json());
-    if (!me.authenticated) {
-      if (tok) storeRemove('omniroute_session');
-      showLogin(true); throw new Error(path + ': 401');
+  const parse = async (r) => {
+    const text = await r.text().catch(() => '');
+    let j = null;
+    try { j = text ? JSON.parse(text) : null; } catch { /* plain-text body */ }
+    if (!r.ok) {
+      throw new Error(j ? errorDetailFrom(j, r.status)
+        : scrubDetail(text).trim().slice(0, 300) || (path + ': HTTP ' + r.status));
     }
-    const retry = await doFetch(path, { ...rest, headers, signal });
-    if (!retry.ok) throw new Error(path + ': HTTP ' + retry.status);
-    return retry.json();
+    return j;
+  };
+  const r = await doFetch();
+  if (r.status === 401) {
+    // Never replay a write: the first attempt may have landed, and a
+    // blind replay duplicates creates. Reads retry once (cookie-only
+    // auth means no stale Bearer can suppress the cookie anymore).
+    let me = null;
+    try { me = await fetchTimed('/v1/auth/me').then((x) => x.json()); } catch { /* logged out */ }
+    if (!me || !me.authenticated) { showLogin(true); throw new Error(path + ': 401'); }
+    if (!isGet) throw new Error(path + ': 401 — not retried, check before resending.');
+    return parse(await doFetch());
   }
-  if (!r.ok) throw new Error(path + ': HTTP ' + r.status);
-  return r.json();
+  const out = await parse(r);
+  // Clear again after a write resolves: clearing only before let a
+  // concurrent GET re-cache pre-write state for the TTL window.
+  if (!isGet) window.__apiCache.clear();
+  return out;
 }
-
 
 // ── backend-owned dashboard preferences ──
 // Only appearance (theme/accent/density/layout) and the session token
@@ -965,7 +981,18 @@ function wrapHostTabs(id) {
   };
 }
 
+// Page lifecycle: mounts register teardown (Preact unmount, listener
+// abort, drawer close) here; setPage runs it before wiping #page, or
+// pollers/listeners from every visit accumulate forever.
+window.__pageCleanups = window.__pageCleanups || [];
+window.__pageGen = 0;
+function runPageCleanups() {
+  const list = window.__pageCleanups.splice(0);
+  for (const fn of list) { try { fn(); } catch { /* teardown must not block nav */ } }
+}
 function setPage(id, { sync = true, itemId = null, push = false, search = null } = {}) {
+  runPageCleanups();
+  const gen = ++window.__pageGen;
   if (ANALYTICS_SECTION_BY_PAGE[id]) {
     window.__analyticsSection = ANALYTICS_SECTION_BY_PAGE[id];
     id = 'usage'; itemId = 'analytics';
@@ -1026,7 +1053,18 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
   $('page').querySelectorAll('[data-goto]').forEach((el) => {
     el.addEventListener('click', () => setPage(el.dataset.goto, { push: true }));
   });
-  if (p.after) p.after();
+  if (p.after) {
+    // Error boundary: a throwing/rejecting after() must not leave a
+    // permanent skeleton under the new title.
+    Promise.resolve().then(() => p.after()).catch((e) => {
+      if (gen !== window.__pageGen) return;
+      const host = $('page');
+      if (host) host.insertAdjacentHTML('beforeend',
+        '<div class="ui-error" role="alert">This page failed to load: '
+        + esc(plainErrorText(e && e.message) || 'unknown error')
+        + ' <button type="button" class="ui-btn ui-btn-sm" onclick="location.reload()">Reload</button></div>');
+    });
+  }
   // Write the URL from the entry we actually resolved (`it`), not the raw
   // argument — on a deep link like /dashboard/logs/activity the caller passes
   // only the page id, and using that would drop the item segment.
@@ -1056,10 +1094,11 @@ function toast(msg, ok = true, actionLabel, onAction) {
     b.addEventListener('click', () => { t.style.opacity = 0; t.style.pointerEvents = 'none'; onAction(); });
     t.appendChild(b);
   }
+  t.setAttribute('role', ok ? 'status' : 'alert');
   t.style.opacity = 1;
   clearTimeout(t.__hide);
   t.__hide = setTimeout(() => { t.style.opacity = 0; t.style.pointerEvents = 'none'; },
-    actionLabel ? 8000 : 2400);
+    actionLabel ? 8000 : (ok ? 2400 : 8000));
 }
 
 // ── pages ──
@@ -2921,7 +2960,7 @@ PAGES.storage = {
       say(text, kind === 'ok');
     };
 
-    const authHeader = () => ({ authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') });
+    const authHeader = () => ({}); // cookie-only auth
 
     // fetch() variant that keeps the server's error detail ({error:{message}})
     // instead of collapsing every failure to a bare "HTTP n".
@@ -3042,6 +3081,9 @@ PAGES.storage = {
                   sw('restore', 'Restore')))) return;
                 b.disabled = true;
                 if (act === 'download') {
+                  if (tr.dataset.redacted !== '1' && !(await confirmAction(sw('download', 'Download'),
+                    'This snapshot contains live secrets and history. Download it only to a place you trust.',
+                    sw('download', 'Download')))) return;
                   const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id), { headers: authHeader() });
                   const blob = await r.blob();
                   const a = document.createElement('a');
@@ -4295,7 +4337,7 @@ PAGES.playground = {
         ],
         stream: $('pg-stream').value === 'true',
       };
-      const headers = { 'content-type': 'application/json', authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') };
+      const headers = { 'content-type': 'application/json' };
       if ($('pg-comp').value) headers['x-omniroute-compression'] = $('pg-comp').value;
       setBusy(true);
       $('pg-clear').disabled = true;
@@ -4732,15 +4774,22 @@ PAGES.clicode = {
 // Changelog migrated to Preact in pages/settings.js (legacy-final).
 
 // ── health polling ──
+let __healthInFlight = false;
+let __healthSeq = 0;
 async function pollHealth() {
+  if (__healthInFlight || document.hidden) return;
+  __healthInFlight = true;
+  const seq = ++__healthSeq;
   try {
-    const r = await fetch('/healthz');
+    const r = await fetchTimed('/healthz', {}, 4000);
+    if (seq !== __healthSeq) return;
     $('health-dot').className = 'dot' + (r.ok ? ' ok' : '');
-    $('health-dot').title = r.ok ? 'healthy' : 'HTTP ' + r.status;
+    $('health-dot').title = r.ok ? 'gateway responding' : 'HTTP ' + r.status;
   } catch {
+    if (seq !== __healthSeq) return;
     $('health-dot').className = 'dot';
     $('health-dot').title = 'unreachable';
-  }
+  } finally { __healthInFlight = false; }
 }
 
 function showLogin(need) {
@@ -4755,10 +4804,8 @@ function showDefaultBanner(need) { $('default-pw-banner').style.display = need ?
 // token is sent as well so a refresh keeps the login (original parity).
 async function bootAuth() {
   try {
-    const tok = storeGet('omniroute_session') || '';
-    const r = await fetchTimed('/v1/auth/me', tok ? { headers: { authorization: 'Bearer ' + tok } } : {}, 6000);
+    const r = await fetchTimed('/v1/auth/me', {}, 6000);
     const me = await r.json();
-    if (!me.authenticated && tok) storeRemove('omniroute_session');
     showLogin(me.login_required === true);
     showDefaultBanner(me.using_default_password === true);
     return me.authenticated === true;
@@ -4778,7 +4825,7 @@ async function bootAuth() {
       const r = await fetch('/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: $('login-password').value }) });
       if (r.ok) {
         const v = await r.json();
-        storeSet('omniroute_session', v.token);
+        // Cookie-only: ignore v.token, never store it in localStorage.
         if (window.__apiCache) window.__apiCache.clear();
         $('login-error').textContent = '';
         showLogin(false);
@@ -4799,12 +4846,10 @@ async function bootAuth() {
   $('login-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('login-btn').click(); });
   $('logout').classList.add('hidden');
   $('logout').addEventListener('click', async () => {
-    // Send the stored token too: revocation must not depend on the
-    // cookie being present (localStorage-only sessions revoked nothing).
-    const tok = storeGet('omniroute_session') || '';
-    try { await fetch('/v1/auth/logout', { method: 'POST',
-      headers: tok ? { authorization: 'Bearer ' + tok } : {} }); } catch {}
-    storeRemove('omniroute_session');
+    try { await fetch('/v1/auth/logout', { method: 'POST' }); } catch {}
+    // Purge any service-worker cache so authenticated shell state does
+    // not persist past logout on a shared browser.
+    try { const ks = await caches.keys(); await Promise.all(ks.filter((k) => k.startsWith('omniroute-dashboard-')).map((k) => caches.delete(k))); } catch {}
     if (window.__apiCache) window.__apiCache.clear();
     if (window.__backendUi) window.__backendUi.invalidate();
     showLogin(true);
@@ -4813,7 +4858,6 @@ async function bootAuth() {
   $('pw-change').addEventListener('click', async () => {
     const np = $('new-pw').value;
     if (np.length < 8) { $('pw-msg').innerHTML = '<span class="s-err">min 8 chars</span>'; return; }
-    const tok = storeGet('omniroute_session') || '';
     // The server checks the *current* password before accepting a change
     // (admin::change_password validates it against the stored hash), so the
     // form must send what was actually typed. Hardcoding 'CHANGEME' here made
@@ -4821,7 +4865,7 @@ async function bootAuth() {
     const cur = ($('cur-pw') && $('cur-pw').value) || '';
     const r = await fetch('/v1/auth/change-password', {
       method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: 'Bearer ' + tok },
+      headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ current_password: cur, new_password: np }),
     });
     if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; }
@@ -4853,9 +4897,11 @@ async function bootAuth() {
     buildSidebar($('nav-search') ? $('nav-search').value : '');
     if ($('login-screen').style.display === 'none') setPage(CURRENT_PAGE || 'home');
   };
-  let langs = [];
-  try { langs = await (await fetchTimed('/dashboard/languages.json')).json(); }
-  catch { langs = Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : []; }
+  // Reuse the boot fetch instead of downloading languages.json twice.
+  let langs = Array.isArray(LANGSGLOBAL) ? LANGSGLOBAL : [];
+  if (!langs.length) {
+    try { langs = await (await fetchTimed('/dashboard/languages.json')).json(); } catch { langs = []; }
+  }
   const current_page = 'home';
 
   $('lang-selector').style.display = '';
@@ -4956,7 +5002,7 @@ async function bootAuth() {
     try {
       const r = await fetch('/v1/admin/service/' + action, {
         method: 'POST',
-        headers: { authorization: 'Bearer ' + (storeGet('omniroute_session') || '') },
+        
       });
       toast(r.ok ? which + ' …' : 'HTTP ' + r.status, r.ok);
     } catch (e) { toast(String(e), false); }

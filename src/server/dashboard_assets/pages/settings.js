@@ -119,7 +119,7 @@
   const state = { loading: true, error: null, doc: null, draft: null, saving: false, catalog: null, catalogError: null, catalogBusy: false };
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-  const icon = (name) => `<span class="material-symbols-outlined">${name}</span>`;
+  const icon = (name) => `<span class="material-symbols-outlined" aria-hidden="true">${name}</span>`;
   const at = (obj, path) => path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
 
   function fmtMs(ms) {
@@ -936,9 +936,7 @@
       // double-counting a wrong password against the throttle). A wrong
       // vault password is a 401 that must stay inline here.
       async function vaultPost(path, body) {
-        const token = localStorage.getItem('omniroute_session');
         const headers = { 'content-type': 'application/json' };
-        if (token) headers.authorization = 'Bearer ' + token;
         const r = await fetch(path, { method: 'POST', headers,
           body: JSON.stringify(body || {}) });
         let j = null;
@@ -955,9 +953,7 @@
         if (st === 401) {
           // Wrong password and an expired session are both 401; only the
           // second should send the operator back to login.
-          const token = localStorage.getItem('omniroute_session');
-          const me = await fetch('/v1/auth/me',
-            token ? { headers: { authorization: 'Bearer ' + token } } : {})
+          const me = await fetch('/v1/auth/me')
             .then((x) => x.json()).catch(() => null);
           if (!me || !me.authenticated) return 'Your session has expired — log in again, then retry.';
           return 'Wrong password — the vault is still locked. Try again.';
@@ -1058,9 +1054,7 @@
         try {
           // Direct fetch: a wrong password is a 401 here, not a dead
           // session, so it must not trigger the login overlay.
-          const token = localStorage.getItem('omniroute_session');
           const headers = { 'content-type': 'application/json' };
-          if (token) headers.authorization = 'Bearer ' + token;
           const r = await fetch('/v1/settings', { method: 'PATCH', headers,
             body: JSON.stringify({ security: { cors_allowed_origins: corsOrigins },
               current_password: pass }) });
@@ -1087,9 +1081,7 @@
           // Direct fetch, not api(): a wrong current password is a 401
           // while the session is still valid, and api()'s 401-retry
           // POSTed the change twice for one click (vault/CORS pattern).
-          const token = localStorage.getItem('omniroute_session');
           const headers = { 'content-type': 'application/json' };
-          if (token) headers.authorization = 'Bearer ' + token;
           const r = await fetch('/v1/auth/change-password', { method: 'POST', headers,
             body: JSON.stringify({ current_password: cur, new_password: next }) });
           if (window.__apiCache) window.__apiCache.clear();
@@ -1363,6 +1355,7 @@
 
     const App = { health: Health, runtime: Runtime, resilience: Resilience, security: Security }[kind];
     render(html`<${App} />`, host);
+    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   }
 
   const page = (kind, title) => ({
@@ -1557,7 +1550,7 @@
         setBusy(true);
         try {
           const url = '/v1/logs/export?limit=1000&format=' + format + (qs() ? '&' + qs() : '') + '&durable=1';
-          const r = await fetch(url, { headers: { authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') } });
+          const r = await fetch(url, {});
           if (!r.ok) { toast('Export failed: HTTP ' + r.status, false); return; }
           const a = document.createElement('a');
           a.href = URL.createObjectURL(await r.blob());
@@ -1625,8 +1618,7 @@
         const t0 = performance.now();
         try {
           const r = await fetch('/v1/messages', { method: 'POST',
-            headers: { 'content-type': 'application/json',
-              authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') },
+            headers: { 'content-type': 'application/json', },
             body: JSON.stringify({ model, max_tokens: Math.max(1, N(maxTokens) || 16),
               messages: [{ role: 'user', content: prompt || 'ping' }] }) });
           const text = await r.text();
@@ -1849,6 +1841,7 @@
     const App = { audit: Audit, logexport: LogExport, translator: Translator,
       batch: Batch, batchfiles: BatchFiles }[kind];
     render(html`<${App} />`, host);
+    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   }
 
   const page = (kind, title) => ({
@@ -2949,6 +2942,7 @@
     const App = { appearance: Appearance, embeddedservices: Embedded,
       freetiers: FreeTiers, quotashare: QuotaShare, routingtrace: RoutingTrace }[kind];
     render(html`<${App} />`, host);
+    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   }
 
   const page = (kind, title) => ({

@@ -491,9 +491,7 @@ export function useApi(path, deps = []) {
   useEffect(() => {
     let alive = true;
     setState((s) => ({ ...s, loading: true, error: null }));
-    let token = null;
-    try { token = localStorage.getItem('omniroute_session'); } catch (e) { /* storage blocked */ }
-    const headers = token ? { authorization: 'Bearer ' + token } : {};
+    const headers = {};
     // Shared GET cache with app.js api(): in-flight dedupe + 10s TTL.
     // reload() (nonce > 0) bypasses the read so Refresh really refreshes.
     const cache = (window.__apiCache = window.__apiCache || new Map());

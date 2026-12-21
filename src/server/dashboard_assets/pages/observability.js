@@ -95,10 +95,10 @@ html[data-theme="light"] .lg-counters .err { color: var(--ui-err); }
 .lg-tbl td { padding-top: 3px; padding-bottom: 3px; }
 .lg-pill { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 7px; border-radius:999px; font-size:11px; font-weight:650; border:1px solid var(--color-border); background:var(--color-bg-alt); color:var(--color-text-muted); max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; vertical-align:middle; }
 .lg-pill.ok { color:var(--ui-ok); border-color:color-mix(in srgb,var(--ui-ok) 45%,transparent); background:color-mix(in srgb,var(--ui-ok) 10%,transparent); }
-.lg-pill.warn { color:#e8b36a; border-color:color-mix(in srgb,#e8b36a 45%,transparent); background:color-mix(in srgb,#e8b36a 10%,transparent); }
+.lg-pill.warn { color:var(--ui-warn); border-color:color-mix(in srgb,var(--ui-warn) 45%,transparent); background:color-mix(in srgb,var(--ui-warn) 10%,transparent); }
 .lg-pill.err { color:#f87171; border-color:color-mix(in srgb,#f87171 50%,transparent); background:color-mix(in srgb,#f87171 12%,transparent); }
 html[data-theme="light"] .lg-pill.err { color:var(--ui-err); }
-.lg-pill.cache { color:#7dd3c8; border-color:color-mix(in srgb,#7dd3c8 40%,transparent); }
+.lg-pill.cache { color:var(--ui-info); border-color:color-mix(in srgb,var(--ui-info) 40%,transparent); }
 .lg-pill.saved { color:var(--color-primary); border-color:color-mix(in srgb,var(--color-primary) 40%,transparent); }
 .lg-prov-dot { width:7px; height:7px; border-radius:999px; flex:0 0 auto; }
 .lg-lat-fast { color:var(--ui-ok); } .lg-lat-mid { color:#e8b36a; } .lg-lat-slow { color:#f87171; font-weight:600; }
@@ -800,7 +800,6 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
           const timer = ctl ? setTimeout(() => ctl.abort(), 60000) : null;
           const r = await fetch('/v1/logs/export?' + p.toString(), {
-            headers: { authorization: 'Bearer ' + (localStorage.getItem('omniroute_session') || '') },
             signal: ctl ? ctl.signal : undefined,
           }).finally(() => { if (timer) clearTimeout(timer); });
           if (r.status === 401) throw new Error('session expired — sign in again');
@@ -1348,6 +1347,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     }
 
     render(html`<${LogsApp} />`, host);
+    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
   }
 
   // One Logs page. Export is the toolbar button + modal on Requests;
@@ -1706,7 +1706,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
 
   function providerTable() {
     const rows = sortRows(providerRows(), 'provider');
-    if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">dns</span><div>No provider has served a request in this window.</div></div>`;
+    if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined" aria-hidden="true">dns</span><div>No provider has served a request in this window.</div></div>`;
     const total = Math.max(1, rows.reduce((s, r) => s + N(r.requests), 0));
     const shown = rows.slice(0, U.caps.provider);
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by provider</caption>
@@ -1742,7 +1742,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       avgLatencyMs: N(m.avgLatencyMs),
       lastUsedMs: N(m.lastUsedMs) || msOf(m.lastUsed),
     })).sort((a, b) => (a.provider + ' ' + a.model).localeCompare(b.provider + ' ' + b.model)), 'model');
-    if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">model_training</span><div>No model usage in this window.</div></div>`;
+    if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined" aria-hidden="true">model_training</span><div>No model usage in this window.</div></div>`;
     const total = Math.max(1, rows.reduce((s, r) => s + N(r.totalTokens), 0));
     const shown = rows.slice(0, U.caps.model);
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by model</caption>
@@ -1766,7 +1766,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       name: k.name || k.apiKeyId || '(unnamed)', requests: N(k.requests),
       cost: k.cost == null ? null : N(k.cost), lastUsed: k.lastUsed || '',
     })), 'key');
-    if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined">key</span><div>No API keys reported by the gateway.</div></div>`;
+    if (!rows.length) return `<div class="ui-empty"><span class="material-symbols-outlined" aria-hidden="true">key</span><div>No API keys reported by the gateway.</div></div>`;
     const shown = rows.slice(0, U.caps.key);
     const html = `<table class="ui-tbl"><caption class="ua-sr">Usage by API key, lifetime totals</caption>
       <thead><tr>${sortTh('key', 'name', 'API key')}${sortTh('key', 'requests', 'Requests (lifetime)', 1)}${sortTh('key', 'cost', 'Cost (lifetime)', 1)}${sortTh('key', 'lastUsed', 'Last used')}</tr></thead>
@@ -1794,7 +1794,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     };
     if (!raw.length) {
       return cardHtml('Errors by type', windowLabel(),
-        `<div class="ua-pad"><div class="ui-empty"><span class="material-symbols-outlined">check_circle</span><div>No errors in this window.</div></div></div>`);
+        `<div class="ua-pad"><div class="ui-empty"><span class="material-symbols-outlined" aria-hidden="true">check_circle</span><div>No errors in this window.</div></div></div>`);
     }
     const rows = sortRows(raw.map((e) => ({
       errorType: String(e.errorType || 'unknown'), count: N(e.count),
@@ -1843,7 +1843,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       return out;
     })();
     const recent = filled.slice(-182);
-    if (!recent.length) return cardHtml('Activity', '', `<div class="ua-pad"><div class="ui-empty"><span class="material-symbols-outlined">calendar_month</span><div>No daily activity yet.</div></div></div>`);
+    if (!recent.length) return cardHtml('Activity', '', `<div class="ua-pad"><div class="ui-empty"><span class="material-symbols-outlined" aria-hidden="true">calendar_month</span><div>No daily activity yet.</div></div></div>`);
     // Pad to whole weeks (columns), Sunday-first rows.
     const first = new Date(recent[0].date + 'T00:00:00Z');
     const pad = Number.isFinite(first.getTime()) ? first.getUTCDay() : 0;
@@ -1973,7 +1973,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     if (U.error) {
       host.innerHTML = `<div class="ui-card"><div class="ui-card-body">
         <div class="ui-error" role="alert">Could not load analytics — ${esc(U.error)}
-        <button type="button" class="ui-btn" data-act="reload"><span class="material-symbols-outlined">refresh</span>Retry</button></div>
+        <button type="button" class="ui-btn" data-act="reload"><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Retry</button></div>
       </div></div>`;
       if (sub) sub.textContent = 'Unavailable';
       return;
@@ -2300,7 +2300,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${seg('fmt', [['compact', 'Compact', U.fmt === 'compact'], ['exact', 'Exact', U.fmt === 'exact']], 'Number format')}
             ${seg('range', [['1', '1D', String(U.range) === '1'], ['7', '7D', String(U.range) === '7'], ['30', '30D', String(U.range) === '30'], ['90', '90D', String(U.range) === '90'], ['all', 'All', U.range === 'all']], 'Time window')}
             ${window.ui ? window.ui.btn('Refresh', { kind: 'primary', icon: 'refresh', attrs: ' data-act="reload"' })
-              : '<button type="button" class="ui-btn primary" data-act="reload"><span class="material-symbols-outlined">refresh</span>Refresh</button>'}
+              : '<button type="button" class="ui-btn primary" data-act="reload"><span class="material-symbols-outlined" aria-hidden="true">refresh</span>Refresh</button>'}
           </div>
         </div>
         <div class="ua-tabs" id="ua-tabs" role="tablist" aria-label="Analytics sections">

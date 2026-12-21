@@ -1076,6 +1076,13 @@
         return { done, failed };
       };
       const save = async () => {
+        // Synchronous re-entry guard BEFORE any confirm await: a
+        // double-click during the dialog used to POST twice.
+        if (save.__busy) return;
+        save.__busy = true;
+        try { await saveInner(); } finally { save.__busy = false; }
+      };
+      const saveInner = async () => {
         const problem = validate();
         if (problem) { setErr(problem); return; }
         const renamedFrom = initial.name && st.name.trim() !== initial.name ? initial.name : '';
@@ -1760,6 +1767,7 @@
       </div>`;
     }
     render(html`<${Editor} />`, host);
+    (window.__pageCleanups = window.__pageCleanups || []).push(() => render(null, host));
     const nameInput = host.querySelector('#cb-f-name');
     if (nameInput) nameInput.focus();
   }

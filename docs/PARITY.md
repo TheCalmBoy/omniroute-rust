@@ -237,19 +237,19 @@ such as opencode-go select the wire format per known model.
   `--output json|table/--api-key/--base-url` flags (`--port` is
   per-subcommand, not global). pidfile start/stop logic mirrors the original `processSupervisor`.
 
-## 9. Web dashboard / PWA / Electron desktop shell
+## 9. Web dashboard / PWA / Tauri desktop shell
 
 The original's dashboard is a Next.js app (`src/app/(dashboard)`) wrapped by
 an Electron shell (`electron/main.js`: spawn server → wait `/healthz` →
 BrowserWindow + system tray + auto-updater). The Rust version replaces the
 Next.js runtime with an **embedded web dashboard served by the gateway
-itself** (no Node needed), plus a parity Electron wrapper:
+itself** (no Node needed), plus a Tauri desktop shell:
 
 | Surface | Original | Rust |
 |---|---|---|
 | Dashboard UI | Next.js React app (dashboard settings/analytics/logs pages) | ✅ embedded single-page app at `/dashboard` (Preact, no build step): sidebar mirrors `sections.ts` 1:1 (10 sections, 8 groups, 94 items in original order), 76 pages (34 data-backed + 42 honest stubs, see §9), every page full content width; `/` redirects to `/dashboard` |
 | PWA | installable dashboard | ✅ `manifest.webmanifest` (standalone) + service worker (`/dashboard/sw.js`, network-first, never caches `/v1/*` API) |
-| Electron shell | `electron/main.js` + tray + auto-updater + login/remote mode | ✅ `electron/` (spawn gateway → `/healthz` readiness → window; tray open/restart/quit; close-hides-to-tray; crash restart parity with ServerSupervisor; single-instance lock). Divergence: no auto-updater / remote login / credential inspection |
+| Desktop shell | Electron `electron/main.js` + tray + auto-updater + login/remote mode | ✅ Tauri `src-tauri/` (spawn gateway on loopback → `/healthz` readiness → window; tray open/restart/quit; close-hides-to-tray; crash restart; single-instance lock). Divergence: no auto-updater / remote login / credential inspection |
 | Request history | SQLite request-history DB | ✅ in-memory bounded ring buffer (last 500 requests) + `GET /v1/logs` |
 | Runtime stats | dashboard analytics | ✅ `GET /v1/stats` (uptime, request/failure counters, process RSS via /proc) |
 | Compression management UI | compression settings pages | ✅ runtime-editable compression config: `GET/POST /v1/compression` (validated) + dashboard editor; boot values still come from toml/env |

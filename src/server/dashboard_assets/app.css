@@ -60,9 +60,12 @@
   --table-row-zebra: rgba(255, 255, 255, 0.02);
   --table-row-hover: rgba(255, 255, 255, 0.04);
   --table-cell-border: rgba(255, 255, 255, 0.04);
-  --ok: #22c55e;
-  --bad: #ef4444;
-  --warn: #f59e0b;
+  --ok: #4ade80;
+  --bad: #f87171;
+  --warn: #fbbf24;
+  --ui-info: #9ecbff;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color-scheme: dark;
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -461,6 +464,8 @@ html[data-theme="light"] {
   --ok: #166534;
   --bad: #b91c1c;
   --warn: #92400e;
+  --ui-info: #1d4ed8;
+  color-scheme: light;
   --grid-line: rgba(0, 0, 0, 0.07);
   --table-header-bg: rgba(249, 249, 251, 0.95);
   --table-row-zebra: rgba(0, 0, 0, 0.02);
@@ -837,8 +842,8 @@ html[data-theme="light"] .kpi.crit .kpi-value { color: var(--bad); }
 .plogo2.icon-text { font-size: 12px; font-weight: 700; letter-spacing: 0.02em; }
 .mcard-actions .mini { padding: 3px 8px; }
 .mcard-name .icon-btn { margin-left: 2px; }
-.mcard-meta .tag.info { background: rgba(148, 163, 184, 0.16); color: #a8b0c2; }
-.pcard2-tags .tag.info { background: rgba(148, 163, 184, 0.16); color: #a8b0c2; }
+.mcard-meta .tag.info { background: rgba(148, 163, 184, 0.16); color: var(--color-text-muted); }
+.pcard2-tags .tag.info { background: rgba(148, 163, 184, 0.16); color: var(--color-text-muted); }
 .cap { font-size: 12px; opacity: 0.75; }
 .pcard2-foot .mini { margin-left: auto; }
 .usage-group-head .muted { margin-left: auto; }

@@ -13,7 +13,6 @@ catchup
 deploy
 design-options
 docs
-electron
 examples
 packaging
 src-tauri

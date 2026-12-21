@@ -1842,21 +1842,23 @@ label.keys-opt {
           qs(m, '[data-cancel]').addEventListener('click', closeDialog);
           qs(m, '#kc-create').addEventListener('click', async () => {
             const btn = qs(m, '#kc-create');
+            if (btn.disabled) return;
+            btn.disabled = true; // before confirm awaits: no orphan duplicates
             const name = (nameEl.value || '').trim();
             if (!name) {
               toast('Name the key first — the name is how you tell keys apart later.', false);
+              btn.disabled = false;
               try { nameEl.focus(); } catch (e) {}
               return;
             }
             if (all.some((x) => String(x.name || '').toLowerCase() === name.toLowerCase())
                 && !await window.uiConfirmDialog('Name already used',
                   'Another key is already named "' + name + '". Create a second one with the same name?',
-                  'Create anyway')) return;
+                  'Create anyway')) { btn.disabled = false; return; }
             let expiresAtMs;
-            try { expiresAtMs = readExpiry(); } catch (e) { toast(errText(e), false); return; }
+            try { expiresAtMs = readExpiry(); } catch (e) { toast(errText(e), false); btn.disabled = false; return; }
             if (expiresAtMs && expiresAtMs <= Date.now()
-                && !await window.uiConfirmDialog('Expiry in the past', aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Create anyway?'), 'Create anyway')) return;
-            btn.disabled = true;
+                && !await window.uiConfirmDialog('Expiry in the past', aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Create anyway?'), 'Create anyway')) { btn.disabled = false; return; }
             try {
               const v = await api('/v1/api-keys', {
                 method: 'POST',
