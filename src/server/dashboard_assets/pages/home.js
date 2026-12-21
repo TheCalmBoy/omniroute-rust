@@ -64,11 +64,12 @@ const providerStatus = (r) => {
   // whose every request failed is erroring, not "active".
   if (r.last_error || r.error || r.health === 'error' || r.connected === false ||
       r.status === 'error' || r.status === 'failed' || (req > 0 && err >= req)) return 'error';
-  return 'ok';
+  // No traffic in the window proves configuration, not activity.
+  return req > 0 ? 'ok' : 'configured';
 };
-const STATUS_ORDER = { error: 0, cooldown: 1, ok: 2, disabled: 3 };
-const STATUS_TONE = { error: 'err', cooldown: 'warn', ok: 'ok', disabled: '' };
-const STATUS_LABEL = { error: 'error', cooldown: 'cooldown', ok: 'active', disabled: 'disabled' };
+const STATUS_ORDER = { error: 0, cooldown: 1, ok: 2, configured: 2, disabled: 3 };
+const STATUS_TONE = { error: 'err', cooldown: 'warn', ok: 'ok', configured: '', disabled: '' };
+const STATUS_LABEL = { error: 'error', cooldown: 'cooldown', ok: 'active', configured: 'configured', disabled: 'disabled' };
 
 const fmtDur = (ms) => {
   const v = numOr(ms);
@@ -137,11 +138,22 @@ function useHomeApi(path, validate) {
     const timer = ctl ? setTimeout(() => ctl.abort(), HOME_TIMEOUT_MS) : null;
     fetch(path, {
       signal: ctl ? ctl.signal : undefined,
-    }).then((r) => {
-      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-      return r.json();
+    }).then(async (r) => {
+      const data = await r.json().catch(() => null);
+      // Keep the server's reason: "400 Bad Request" alone throws away
+      // exactly what the operator needs (errorDetail, same fields
+      // app.js errorDetailFrom reads).
+      const errorDetail = data && (typeof data.error === 'string' ? data.error
+        : (data.error && data.error.message) || data.detail || data.message);
+      if (!r.ok) throw new Error(errorDetail ? `${errorDetail} (HTTP ${r.status})`
+        : `HTTP ${r.status}${r.statusText ? ' ' + r.statusText : ''}`);
+      // A 200 compute-failure body is an error, not empty data; a
+      // bare detail/message on a successful payload is not.
+      if (data && (data.error || data.ok === false) && errorDetail) {
+        throw new Error(String(errorDetail));
+      }
+      return data;
     }).then((data) => {
-      if (data && typeof data.error === 'string' && data.error) throw new Error(data.error);
       const bad = validate ? validate(data) : null;
       if (bad) throw new Error(bad);
       if (my === seq.current) setState({ data, error: null, loading: false });
@@ -163,14 +175,19 @@ function useHomeApi(path, validate) {
 const needEntries = (d) => (d && Array.isArray(d.entries) ? null : 'history unavailable');
 const needAnalytics = (d) => (d && (Array.isArray(d.dailyTrend) ||
   (d.summary && typeof d.summary === 'object')) ? null : 'analytics unavailable');
+const needQuotaSummary = (d) => (d && (Array.isArray(d.accounts) ||
+  (d.summary && typeof d.summary === 'object') ||
+  (d.totals && typeof d.totals === 'object')) ? null : 'provider quotas unavailable');
+const needAccountQuotas = (d) => (d && Array.isArray(d.groups)
+  ? null : 'account quotas unavailable');
 
 function Overview() {
   const analytics = useHomeApi('/v1/usage/analytics', needAnalytics);
   const stats = useHomeApi('/v1/stats');
   const providerStats = useHomeApi('/v1/stats/providers?range=7');
   const providers = useHomeApi('/v1/providers');
-  const quotas = useHomeApi('/v1/provider-quotas');
-  const accountQuotas = useHomeApi('/v1/account-quotas');
+  const quotas = useHomeApi('/v1/provider-quotas', needQuotaSummary);
+  const accountQuotas = useHomeApi('/v1/account-quotas', needAccountQuotas);
   const opencodeUsage = useHomeApi('/v1/opencode-usage');
   const opencodeFree = useHomeApi('/v1/opencode-free');
   const lanes = useHomeApi('/v1/quotas');
@@ -267,6 +284,7 @@ function Overview() {
       (numOr(b.requests, 0) - numOr(a.requests, 0)));
   const visibleProviders = showAllProviders ? healthRows : healthRows.slice(0, 6);
   const activeCount = healthRows.filter((r) => r._status === 'ok').length;
+  const configuredCount = healthRows.filter((r) => r._status === 'configured').length;
   const cooldownCount = healthRows.filter((r) => r._status === 'cooldown').length;
   const healthFromList = !statRows.length && listRows.length > 0;
   const inFlight = healthRows.reduce((s, r) =>
@@ -310,6 +328,7 @@ function Overview() {
   const egressExits = arr(free?.egress?.exits);
 
   const dedup = cacheHealth.data?.dedup || null;
+  const savingsUnknown = !dedup && !!history.error && !history.data;
   const quotaSummary = quotas.data?.summary || quotas.data?.totals || null;
   const degradedCombos = arr(comboHealth.data?.combos).filter((c) => {
     if (c.healthy === false) return true;
@@ -377,6 +396,20 @@ function Overview() {
     ['recent history', history],
   ].filter(([, r]) => r.failed).map(([name]) => name);
   const attentionUnknown = failedParts.length > 0;
+  /* First paint is not an all-clear: while a part has neither data nor
+     an error yet, attention is still being checked. A refresh that
+     already has data keeps the settled verdict instead of flickering. */
+  const attentionLoading = parts.some((r) => r.loading && !r.data && !r.error);
+  /* Backend totals have no unknown bucket (unknown-severity accounts
+     increment only total), so derive it; never let the badges sum to
+     less than the account count or wear green at zero. */
+  const quotaUnknown = quotaSummary
+    ? Math.max(0, numOr(quotaSummary.total, 0) - numOr(quotaSummary.critical, 0)
+      - numOr(quotaSummary.warning, 0) - numOr(quotaSummary.healthy, 0))
+    : 0;
+  const quotaStatusReason = [...new Set(arr(quotas.data?.accounts)
+    .map((a) => a && typeof a.quotaStatus === 'string' ? a.quotaStatus.trim() : '')
+    .filter(Boolean))][0] || null;
 
   const summary = analytics.data?.summary || {};
   const periodTokens = trend.reduce((s2, d) => s2 + numOr(d.totalTokens, 0), 0);
@@ -535,13 +568,20 @@ function Overview() {
                   ? html`<div class="ui-quota-meta" style="margin-top:8px">6 lowest of ${fmtExact(accountRows.length)} accounts</div>`
                   : null}`
               : html`<${Empty} icon="speed"
-                    text="No account quota readings yet." />`}
+                    text=${accountQuotas.error
+                      ? 'Account quota readings unavailable — that source failed to load.'
+                      : accountQuotas.loading
+                        ? 'Reading account quotas…'
+                        : 'No account quota readings yet.'} />`}
           ${quotaSummary ? html`<div class="ui-quota-severity" aria-label="Local window severity">
             <${Badge} tone=${numOr(quotaSummary.critical,0) ? 'err' : ''}>${fmtExact(quotaSummary.critical)} critical</${Badge}>
             <${Badge} tone=${numOr(quotaSummary.warning,0) ? 'warn' : ''}>${fmtExact(quotaSummary.warning)} warning</${Badge}>
-            <${Badge} tone="ok">${fmtExact(quotaSummary.healthy)} healthy</${Badge}>
+            <${Badge} tone=${numOr(quotaSummary.healthy,0) ? 'ok' : ''}>${fmtExact(quotaSummary.healthy)} healthy</${Badge}>
+            ${quotaUnknown ? html`<${Badge}>${fmtExact(quotaUnknown)} unknown</${Badge}>` : null}
             <${Badge}>${fmtExact(quotaSummary.total)} accounts</${Badge}>
-          </div>` : null}
+          </div>
+          ${quotaStatusReason ? html`<div class="ui-small ui-muted" style="margin-top:8px"
+              title=${quotaStatusReason}>${quotaStatusReason}</div>` : null}` : null}
         </${Card}>
 
       </div>
@@ -553,26 +593,32 @@ function Overview() {
           <div class="ui-stack">
             <div class="ui-kpi-grid" aria-label="Savings and burn">
               <${Kpi} icon="savings" label="Tokens saved"
-                value=${fmtCompact(dedup?.tokensSaved ?? sampleSaved)}
-                title=${fmtExact(dedup?.tokensSaved ?? sampleSaved)}
-                sub=${dedup ? 'all retained history · compression + dedup'
+                value=${savingsUnknown ? '—' : fmtCompact(dedup?.tokensSaved ?? sampleSaved)}
+                title=${savingsUnknown ? null : fmtExact(dedup?.tokensSaved ?? sampleSaved)}
+                sub=${savingsUnknown ? 'unknown — history failed to load'
+                  : dedup ? 'all retained history · compression + dedup'
                   : `last ${fmtExact(entries.length)} sampled requests`} />
               <${Kpi} icon="compress" label="Requests compressed"
-                value=${fmtCompact(dedup?.requestsCompressed ?? sampleCompressed)}
-                title=${fmtExact(dedup?.requestsCompressed ?? sampleCompressed)}
-                sub=${dedup ? 'all retained history'
+                value=${savingsUnknown ? '—' : fmtCompact(dedup?.requestsCompressed ?? sampleCompressed)}
+                title=${savingsUnknown ? null : fmtExact(dedup?.requestsCompressed ?? sampleCompressed)}
+                sub=${savingsUnknown ? 'unknown — history failed to load'
+                  : dedup ? 'all retained history'
                   : `of last ${fmtExact(entries.length)} sampled requests`} />
               <${Kpi} icon="cached" label="Cache read"
-                value=${fmtCompact(sampleCacheRead)} title=${fmtExact(sampleCacheRead)}
-                sub=${`last ${fmtExact(entries.length)} sampled requests`} />
+                value=${savingsUnknown ? '—' : fmtCompact(sampleCacheRead)}
+                title=${savingsUnknown ? null : fmtExact(sampleCacheRead)}
+                sub=${savingsUnknown ? 'unknown — history failed to load'
+                  : `last ${fmtExact(entries.length)} sampled requests`} />
               <${Kpi} icon="local_fire_department" label="Burn"
-                value=${fmtCompact(Math.round(live15.tok)) + '/min'}
-                title=${fmtExact(Math.round(live15.tok)) + ' tokens/min'}
-                sub=${live15.floor ? 'last 15 min · sample-capped floor' : 'last 15 min'} />
+                value=${savingsUnknown ? '—' : fmtCompact(Math.round(live15.tok)) + '/min'}
+                title=${savingsUnknown ? null : fmtExact(Math.round(live15.tok)) + ' tokens/min'}
+                sub=${savingsUnknown ? 'unknown — history failed to load'
+                  : live15.floor ? 'last 15 min · sample-capped floor' : 'last 15 min'} />
               <${Kpi} icon="trending_up" label="Projected next 24h"
-                value=${fmtCompact(live15.tok * 1440)}
-                title=${fmtExact(Math.round(live15.tok * 1440))}
-                sub="estimate if the last 15 min continued" />
+                value=${savingsUnknown ? '—' : fmtCompact(live15.tok * 1440)}
+                title=${savingsUnknown ? null : fmtExact(Math.round(live15.tok * 1440))}
+                sub=${savingsUnknown ? 'unknown — history failed to load'
+                  : 'estimate if the last 15 min continued'} />
             </div>
             ${dedup?.savedRatioPct != null
               ? html`<${ShareBar} label="Saved ratio"
@@ -587,7 +633,9 @@ function Overview() {
             ? html`<${Badge} tone="warn">${attention.length}</${Badge}>`
             : attentionUnknown
               ? html`<${Badge} tone="warn">unknown</${Badge}>`
-              : html`<${Badge} tone="ok">clear</${Badge}>`}>
+              : attentionLoading
+                ? html`<${Badge}>checking</${Badge}>`
+                : html`<${Badge} tone="ok">clear</${Badge}>`}>
           ${attention.length
             ? html`<div class="ui-stack">
                 ${attention.slice(0, 6).map((a, i) => html`
@@ -606,8 +654,11 @@ function Overview() {
             : attentionUnknown
               ? html`<${Empty} icon="help"
                   text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load.'} />`
-              : html`<${Empty} icon="check_circle"
-                  text="Nothing needs attention." />`}
+              : attentionLoading
+                ? html`<${Empty} icon="hourglass_top"
+                    text="Checking providers, quotas and recent errors…" />`
+                : html`<${Empty} icon="check_circle"
+                    text="Nothing needs attention." />`}
         </${Card}>
       </div>
 
@@ -636,7 +687,9 @@ function Overview() {
                   <span>00:00</span><span>${fmtExact(todayCount)} today · last ${fmtExact(entries.length)} requests${entries.length >= 500
                     ? ' (sample cap — earlier hours may be missing)' : ''}</span><span>23:00</span>
                 </div>`
-              : html`<${Empty} icon="bar_chart" text="No requests today yet." />`}
+              : html`<${Empty} icon="bar_chart"
+                  text=${history.error ? 'Throughput unavailable — recent history failed to load.'
+                    : 'No requests today yet.'} />`}
         </${Card}>
 
         <${Card} title="Top models"
@@ -651,14 +704,20 @@ function Overview() {
                       value=${`${fmtCompact(m.totalTokens)} · ${modelTotal ? fmtPct((numOr(m.totalTokens, 0) / modelTotal) * 100, 0) : '—'}`}
                       pct=${modelTotal ? (numOr(m.totalTokens, 0) / modelTotal) * 100 : 0} />`)}
                 </div>`
-              : html`<${Empty} icon="model_training" text="No model usage yet." />`}
+              : html`<${Empty} icon="model_training"
+                  text=${analytics.error ? 'Model usage unavailable — analytics failed to load.'
+                    : 'No model usage yet.'} />`}
           ${topModels.length ? html`<div class="ui-small ui-muted" style="margin-top:8px">
             top ${topModels.length} models · share of all model tokens</div>` : null}
         </${Card}>
       </div>
 
       <${Card} title="Provider health · last 7 days" flush
-        chip=${html`<${Badge}>${activeCount} active${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}</${Badge}>`}
+        chip=${(providerStats.loading || providers.loading) && !healthRows.length
+          ? html`<${Badge}>checking</${Badge}>`
+          : providerStats.error && providers.error && !healthRows.length
+            ? html`<${Badge} tone="warn">unknown</${Badge}>`
+            : html`<${Badge}>${activeCount} active${configuredCount ? ` · ${configuredCount} configured` : ''}${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}</${Badge}>`}
         actions=${html`<${Button} variant="ghost" sm icon="dns"
           onClick=${go('/dashboard/providers')}>Manage</${Button}>`}
         footer=${healthRows.length > 6
@@ -688,9 +747,13 @@ function Overview() {
               ]}
               rows=${visibleProviders}
               rowKey=${(r) => r.provider || r.id || r.name}
-              empty=${html`<${Empty} icon="dns" text="No providers configured yet."
-                action=${html`<${Button} variant="primary" icon="add"
-                  onClick=${go('/dashboard/providers')}>Add a provider</${Button}>`} />`}
+              empty=${html`<${Empty} icon="dns"
+                text=${providerStats.error && providers.error
+                  ? 'Provider health unavailable — provider data failed to load.'
+                  : 'No providers configured yet.'}
+                action=${providerStats.error && providers.error ? null
+                  : html`<${Button} variant="primary" icon="add"
+                      onClick=${go('/dashboard/providers')}>Add a provider</${Button}>`} />`}
               render=${(r, c) => {
                 if (c.key === 'name') return html`
                   <div style="display:flex;align-items:center;gap:8px;min-width:0">
@@ -725,7 +788,8 @@ function Overview() {
                   if (r._status === 'disabled') {
                     return html`<span class="ui-small ui-muted">${r.hasKey === false || r.has_key === false ? 'no key configured' : 'disabled'}</span>`;
                   }
-                  return html`<span class="ui-small ui-muted">ready</span>`;
+                  return html`<span class="ui-small ui-muted">${r._status === 'configured'
+                    ? 'configured — no traffic in window' : 'ready'}</span>`;
                 }
                 return null;
               }} />`}
