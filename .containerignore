@@ -19,6 +19,8 @@ src-tauri
 tests
 tools
 *.md
+!LICENSE
+!THIRD-PARTY-NOTICES.md
 
 # Runtime data / secrets — must never enter an image layer
 .env
@@ -30,3 +32,11 @@ dashboard-auth.json
 *.pid
 .agent
 .tmp-gh
+api-keys.json
+provider-connections.json
+proxies.json
+settings.json
+omniroute.toml
+*.pem
+*.key
+history.db*

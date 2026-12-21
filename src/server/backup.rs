@@ -220,6 +220,11 @@ pub struct Backup {
     /// database yet, and backups from older builds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_db: Option<HistoryDbBackup>,
+    /// True only for an unfiltered export: `present: false` then means
+    /// "absent at export time" and restore deletes the live document.
+    /// Filtered/legacy backups leave absent documents untouched.
+    #[serde(default)]
+    pub complete: bool,
 }
 
 /// A `history.db` snapshot inside a full backup.
@@ -274,6 +279,7 @@ impl Backup {
             );
         }
         let mut narrowed = self.clone();
+        narrowed.complete = false;
         narrowed
             .files
             .retain(|file| documents.iter().any(|name| name == &file.name));
@@ -302,11 +308,17 @@ pub fn export(data_dir: &Path, redacted: bool) -> Result<Backup, String> {
 /// document; a selection must name at least one known document. The result
 /// carries only the selected entries — a restore treats the missing ones as
 /// "leave untouched", exactly like a backup from an older build.
+fn backup_io_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub fn export_filtered(
     data_dir: &Path,
     redacted: bool,
     documents: Option<&[String]>,
 ) -> Result<Backup, String> {
+    let _io_guard = backup_io_lock();
     let want_history_db = match documents {
         None => true,
         Some(names) => names.iter().any(|n| n == HISTORY_DB_DOCUMENT),
@@ -429,6 +441,7 @@ pub fn export_filtered(
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         files,
         history_db,
+        complete: documents.is_none(),
     })
 }
 
@@ -487,8 +500,7 @@ fn mask_proxy_field(
     match object.get(field) {
         None | Some(serde_json::Value::Null) => Ok(()),
         Some(serde_json::Value::String(raw)) => {
-            let masked = crate::server::settings_store::mask_proxy_url(Some(raw))
-                .unwrap_or_default();
+            let masked = sanitize_url_for_redaction(raw);
             object.insert(field.to_string(), serde_json::json!(masked));
             Ok(())
         }
@@ -503,6 +515,29 @@ fn mask_proxy_field(
 fn redact_credential_shaped(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(object) => {
+            let header_name = object
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| {
+                    n.chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .flat_map(|c| c.to_lowercase())
+                        .collect::<String>()
+                })
+                .filter(|n| {
+                    ["apikey", "token", "authorization", "cookie", "secret", "auth"]
+                        .iter()
+                        .any(|needle| n.contains(needle))
+                });
+            if header_name.is_some() {
+                if let Some(slot) = object.get_mut("value") {
+                    if let Some(raw) = slot.as_str() {
+                        *slot = serde_json::json!(mask(raw));
+                    } else if !slot.is_null() {
+                        *slot = serde_json::Value::Null;
+                    }
+                }
+            }
             for (key, slot) in object.iter_mut() {
                 let normalized: String = key
                     .chars()
@@ -511,17 +546,21 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                     .collect();
                 let credential_shaped = [
                     "apikey", "accesstoken", "refreshtoken", "idtoken", "sessiontoken",
-                    "authtoken", "password", "passwd", "secret", "privatekey",
+                    "authtoken", "password", "passwd", "passphrase", "secret", "privatekey",
                     "authorization", "cookie", "credential", "webhook", "bearer",
+                    "clientsecret", "signature", "jwt",
                 ]
                 .iter()
                 .any(|needle| normalized.contains(needle))
                     || matches!(
                         normalized.as_str(),
-                        "token" | "key" | "salt" | "username" | "relaytoken"
+                        "token" | "key" | "salt" | "username" | "user" | "login"
+                            | "relaytoken" | "auth" | "private"
                     );
                 if credential_shaped {
-                    if let Some(raw) = slot.as_str() {
+                    if matches!(normalized.as_str(), "username" | "user" | "login") {
+                        *slot = serde_json::json!("");
+                    } else if let Some(raw) = slot.as_str() {
                         *slot = serde_json::json!(mask(raw));
                     } else if !slot.is_null() {
                         *slot = serde_json::Value::Null;
@@ -547,6 +586,13 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
         serde_json::Value::String(raw) => {
             if raw.contains("://") {
                 *raw = sanitize_url_for_redaction(raw);
+            } else if raw.starts_with("sk-")
+                || raw.starts_with("sk-or-")
+                || raw.starts_with("ghp_")
+                || raw.starts_with("github_pat_")
+                || raw.to_ascii_lowercase().starts_with("bearer ")
+            {
+                *raw = mask(raw);
             }
         }
         _ => {}
@@ -559,27 +605,16 @@ fn sanitize_url_for_redaction(raw: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(raw.trim()) else {
         return crate::server::settings_store::mask_proxy_url(Some(raw)).unwrap_or_default();
     };
-    if url.password().is_some() {
-        let _ = url.set_password(Some("****"));
-    }
-    let pairs: Vec<(String, String)> = url
-        .query_pairs()
-        .map(|(k, v)| {
-            let lk = k.to_ascii_lowercase();
-            if ["key", "token", "secret", "password", "auth", "credential"]
-                .iter()
-                .any(|n| lk.contains(n))
-            {
-                (k.into_owned(), "****".to_string())
-            } else {
-                (k.into_owned(), v.into_owned())
-            }
-        })
-        .collect();
-    if pairs.is_empty() {
-        url.set_query(None);
-    } else {
-        url.query_pairs_mut().clear().extend_pairs(pairs);
+    let had_userinfo = !url.username().is_empty() || url.password().is_some();
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    if had_userinfo {
+        if let Some(host) = url.host_str().map(str::to_string) {
+            let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+            return format!("{}://****@{host}{port}{}", url.scheme(), url.path());
+        }
     }
     url.to_string()
 }
@@ -695,7 +730,10 @@ fn redact_proxies(text: &str) -> Result<String, String> {
                 "proxy row is not an object; cannot redact safely".to_string()
             })?;
             mask_proxy_field(row, "url")?;
-            for field in ["username", "password", "relay_token", "relayToken"] {
+            if row.contains_key("username") {
+                row.insert("username".to_string(), serde_json::json!(""));
+            }
+            for field in ["password", "relay_token", "relayToken"] {
                 mask_string_field(row, field)?;
             }
         }
@@ -765,6 +803,7 @@ fn redact_dashboard_auth(text: &str) -> Result<String, String> {
     // KDF metadata: drop it rather than mask (a masked kdf name is an
     // unknown kdf, and a masked iteration count / default flag would
     // not parse on restore). The placeholder reads as a legacy record.
+    object.insert("redacted_placeholder".to_string(), serde_json::json!(true));
     object.remove("kdf");
     object.remove("kdf_iterations");
     object.remove("default_password");
@@ -784,6 +823,10 @@ pub struct RestoreReport {
     /// Documents the backup recorded but that had no content (the export saw
     /// no file). Left untouched on disk rather than deleted.
     pub skipped_absent: Vec<String>,
+    /// Absent documents deleted because the backup was a complete export.
+    pub deleted_absent: Vec<String>,
+    /// Placeholder neutralizations and other restore-time warnings.
+    pub warnings: Vec<String>,
     /// Documents whose bytes did not change, so no write was needed.
     pub unchanged: Vec<String>,
     /// A `history.db` snapshot was staged and will replace the live
@@ -800,7 +843,8 @@ pub struct RestoreReport {
 /// never promise a restore that the real thing would refuse. Returns the
 /// names of the documents that would be restored.
 pub fn validate_backup(backup: &Backup, allow_redacted: bool) -> Result<Vec<String>, String> {
-    let (plan, _skipped, history_db) = validated_documents(backup, allow_redacted)?;
+    let (plan, _skipped, _deleted, history_db, _warnings) =
+        validated_documents(backup, allow_redacted)?;
     let mut names: Vec<String> =
         plan.into_iter().map(|(name, _)| name.to_string()).collect();
     if history_db.is_some() {
@@ -845,11 +889,259 @@ fn validated_history_db(backup: &Backup) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-/// Header + entry checks, then per-document validation. The restore plan:
-/// `(name, text)` for every present document, plus the tracked names the
-/// backup does not carry (left untouched on disk).
-/// `(document plan, skipped-absent names, history snapshot bytes)`.
-type ValidatedRestore = (Vec<(&'static str, String)>, Vec<String>, Option<Vec<u8>>);
+/// Header + entry checks, then per-document validation.
+/// `(plan, skipped-absent, deleted-absent, history bytes, warnings)`.
+type ValidatedRestore = (
+    Vec<(&'static str, String)>,
+    Vec<String>,
+    Vec<String>,
+    Option<Vec<u8>>,
+    Vec<String>,
+);
+
+fn is_placeholder(value: &str) -> bool {
+    value.contains("****") || value.contains("\u{2022}\u{2022}") || value == "[redacted]"
+}
+
+fn clear_placeholder_fields(
+    object: &mut serde_json::Map<String, serde_json::Value>,
+    fields: &[&str],
+) -> bool {
+    let mut hit = false;
+    for field in fields {
+        if object
+            .get(*field)
+            .and_then(|v| v.as_str())
+            .is_some_and(is_placeholder)
+        {
+            object.insert(field.to_string(), serde_json::Value::Null);
+            hit = true;
+        }
+    }
+    hit
+}
+
+fn clear_placeholder_recursive(value: &mut serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            let mut hit = false;
+            for (key, slot) in object.iter_mut() {
+                let normalized: String = key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .flat_map(|c| c.to_lowercase())
+                    .collect();
+                let credential_shaped = [
+                    "apikey", "token", "password", "passwd", "passphrase", "secret",
+                    "authorization", "cookie", "credential", "username", "user", "login",
+                ]
+                .iter()
+                .any(|needle| normalized.contains(needle));
+                if credential_shaped
+                    && slot.as_str().is_some_and(is_placeholder)
+                {
+                    *slot = serde_json::Value::Null;
+                    hit = true;
+                } else {
+                    hit |= clear_placeholder_recursive(slot);
+                }
+            }
+            hit
+        }
+        serde_json::Value::Array(rows) => {
+            let mut hit = false;
+            for row in rows {
+                hit |= clear_placeholder_recursive(row);
+            }
+            hit
+        }
+        _ => false,
+    }
+}
+
+/// Neutralize masked placeholders in one document before it goes live:
+/// placeholder API keys/connections/proxies are disabled, placeholder
+/// secrets are cleared, masked headers are dropped, and the redacted
+/// system prompt becomes empty. Returns warnings for the report.
+fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>), String> {
+    if name == "custom-system-prompt.txt" {
+        if text.trim() == "[redacted]" {
+            return Ok((
+                String::new(),
+                vec!["custom-system-prompt.txt: redacted placeholder cleared".into()],
+            ));
+        }
+        return Ok((text.to_string(), Vec::new()));
+    }
+    let mut value: serde_json::Value = match serde_json::from_str(text) {
+        Ok(v) => v,
+        Err(_) => return Ok((text.to_string(), Vec::new())),
+    };
+    let mut warnings = Vec::new();
+    match name {
+        "api-keys.json" => {
+            if let Some(rows) = value.as_array_mut() {
+                let mut disabled = 0usize;
+                for row in rows {
+                    if let Some(object) = row.as_object_mut() {
+                        if object
+                            .get("key")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(is_placeholder)
+                        {
+                            object.insert("enabled".into(), serde_json::json!(false));
+                            disabled += 1;
+                        }
+                    }
+                }
+                if disabled > 0 {
+                    warnings.push(format!(
+                        "api-keys.json: {disabled} placeholder key(s) restored disabled; rotate or re-enter them before enabling"
+                    ));
+                }
+            }
+        }
+        "provider-connections.json" => {
+            if let Some(rows) = value.as_array_mut() {
+                let mut disabled = 0usize;
+                for row in rows {
+                    if let Some(object) = row.as_object_mut() {
+                        let mut hit = clear_placeholder_fields(
+                            object,
+                            &["api_key", "apiKey", "proxy_url", "proxyUrl", "username", "password"],
+                        );
+                        if let Some(oauth) = object
+                            .get_mut("oauth")
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            hit |= clear_placeholder_fields(
+                                oauth,
+                                &[
+                                    "access_token", "accessToken", "refresh_token",
+                                    "refreshToken", "id_token", "idToken",
+                                ],
+                            );
+                        }
+                        if hit {
+                            object.insert("enabled".into(), serde_json::json!(false));
+                            disabled += 1;
+                        }
+                    }
+                }
+                if disabled > 0 {
+                    warnings.push(format!(
+                        "provider-connections.json: {disabled} connection(s) with placeholder secrets restored disabled with secrets cleared"
+                    ));
+                }
+            }
+        }
+        "provider-connection-extras.json" => {
+            if let Some(object) = value.as_object_mut() {
+                let mut dropped = 0usize;
+                for extras in object.values_mut() {
+                    if let Some(headers) = extras
+                        .get_mut("headers")
+                        .and_then(|v| v.as_array_mut())
+                    {
+                        let before = headers.len();
+                        headers.retain(|h| {
+                            !h.get("value")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(is_placeholder)
+                        });
+                        dropped += before - headers.len();
+                    }
+                }
+                if dropped > 0 {
+                    warnings.push(format!(
+                        "provider-connection-extras.json: {dropped} masked header(s) dropped"
+                    ));
+                }
+            }
+        }
+        "proxies.json" => {
+            if let Some(rows) = value
+                .get_mut("proxies")
+                .and_then(|v| v.as_array_mut())
+            {
+                let mut disabled = 0usize;
+                for row in rows {
+                    if let Some(object) = row.as_object_mut() {
+                        let mut hit = clear_placeholder_fields(
+                            object,
+                            &["username", "password", "relay_token", "relayToken"],
+                        );
+                        if let Some(url) = object.get("url").and_then(|v| v.as_str()) {
+                            if is_placeholder(url) {
+                                let stripped = sanitize_url_for_redaction(url)
+                                    .replacen("****@", "", 1);
+                                object.insert("url".into(), serde_json::json!(stripped));
+                                hit = true;
+                            }
+                        }
+                        if hit {
+                            object.insert("enabled".into(), serde_json::json!(false));
+                            disabled += 1;
+                        }
+                    }
+                }
+                if disabled > 0 {
+                    warnings.push(format!(
+                        "proxies.json: {disabled} proxy(ies) with placeholder secrets restored disabled with secrets cleared"
+                    ));
+                }
+            }
+        }
+        "settings.json" => {
+            if let Some(proxy_defaults) = value
+                .get_mut("proxy_defaults")
+                .and_then(|v| v.as_object_mut())
+            {
+                if clear_placeholder_fields(proxy_defaults, &["egress_proxy_url", "egressProxyUrl"])
+                {
+                    warnings.push(
+                        "settings.json: placeholder egress proxy cleared".into(),
+                    );
+                }
+            }
+        }
+        "dashboard-auth.json" => {
+            if let Some(object) = value.as_object_mut() {
+                let placeholder = object
+                    .get("redacted_placeholder")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    || object
+                        .get("password_sha256")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|h| h.len() == 64 && h.chars().all(|c| c == '0'))
+                    || object
+                        .get("salt")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(is_placeholder);
+                if placeholder {
+                    object.insert("redacted_placeholder".into(), serde_json::json!(true));
+                    warnings.push(
+                        "dashboard-auth.json: redacted placeholder password installed; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set"
+                            .into(),
+                    );
+                }
+            }
+        }
+        _ => {
+            if clear_placeholder_recursive(&mut value) {
+                warnings.push(format!(
+                    "{name}: placeholder credential field(s) cleared"
+                ));
+            }
+        }
+    }
+    if warnings.is_empty() {
+        Ok((text.to_string(), warnings))
+    } else {
+        Ok((finish_redaction(&value)?, warnings))
+    }
+}
 
 fn validated_documents(
     backup: &Backup,
@@ -864,53 +1156,35 @@ fn validated_documents(
     if backup.mode != "redacted" && backup.mode != "full" {
         return Err(format!("unknown backup mode \"{}\"", backup.mode));
     }
-
     reject_unknown_entries(backup)?;
-
-    let mut plan: Vec<(&'static str, String)> = Vec::new();
+    let mut raw_plan: Vec<(&'static str, String)> = Vec::new();
     let mut skipped_absent = Vec::new();
+    let mut deleted_absent = Vec::new();
     for tracked in TRACKED {
         let Some(entry) = backup.file(tracked.name) else {
-            // A backup from an older build (or a filtered export) may not
-            // carry every document. That is not an error: the missing ones
-            // stay as they are on disk.
             skipped_absent.push(tracked.name.to_string());
             continue;
         };
         if !entry.present {
-            // `reject_unknown_entries` has already refused content here.
-            skipped_absent.push(tracked.name.to_string());
+            if backup.complete {
+                deleted_absent.push(tracked.name.to_string());
+            } else {
+                skipped_absent.push(tracked.name.to_string());
+            }
             continue;
         }
-        // Present means content: an empty *text* document is a real value
-        // (a cleared system prompt restores as empty), while an empty JSON
-        // document fails its store validation below.
         let text = entry.json.as_deref().unwrap_or_default();
-        validate_document(tracked.name, text)
-            .map_err(|e| format!("refusing to restore {}: {e}", tracked.name))?;
-        plan.push((tracked.name, text.to_string()));
+        raw_plan.push((tracked.name, text.to_string()));
     }
-    // A redacted backup is refused only when the restore plan actually
-    // writes a secret-bearing document: those carry masked placeholders.
-    // A selective restore of non-secret documents (combos, quotas,
-    // aliases, …) from a redacted backup is verbatim and safe, so it
-    // must not demand the placeholder opt-in.
-    // Declared mode is self-asserted: a redacted export with `mode`
-    // flipped to "full" still carries masked placeholders. Detect them
-    // in credential fields and treat the backup as redacted.
-    let carries_masks = plan.iter().any(|(name, text)| {
+    let carries_masks = raw_plan.iter().any(|(name, text)| {
         TRACKED.iter().any(|t| t.name == *name && t.secret)
             && document_carries_masked_secret(text)
     });
     if (backup.is_redacted() || carries_masks) && !allow_redacted {
-        let secret_docs: Vec<&str> = plan
+        let secret_docs: Vec<&str> = raw_plan
             .iter()
             .map(|(name, _)| *name)
-            .filter(|name| {
-                TRACKED
-                    .iter()
-                    .any(|t| t.name == *name && t.secret)
-            })
+            .filter(|name| TRACKED.iter().any(|t| t.name == *name && t.secret))
             .collect();
         if !secret_docs.is_empty() {
             return Err(format!(
@@ -921,8 +1195,22 @@ fn validated_documents(
             ));
         }
     }
+    let mut plan = Vec::new();
+    let mut warnings = Vec::new();
+    for (name, text) in raw_plan {
+        let (text, mut doc_warnings) = if allow_redacted || carries_masks {
+            sanitize_placeholders(name, &text)
+                .map_err(|e| format!("refusing to restore {name}: {e}"))?
+        } else {
+            (text, Vec::new())
+        };
+        warnings.append(&mut doc_warnings);
+        validate_document(name, &text)
+            .map_err(|e| format!("refusing to restore {name}: {e}"))?;
+        plan.push((name, text));
+    }
     let history_db = validated_history_db(backup)?;
-    Ok((plan, skipped_absent, history_db))
+    Ok((plan, skipped_absent, deleted_absent, history_db, warnings))
 }
 
 fn document_carries_masked_secret(text: &str) -> bool {
@@ -963,18 +1251,18 @@ fn strip_imported_cors_origins(
     imported: &str,
     local: Option<&str>,
 ) -> Result<String, String> {
-    let mut doc: crate::server::settings::Settings = serde_json::from_str(imported)
+    let mut doc: serde_json::Value = serde_json::from_str(imported)
         .map_err(|e| format!("invalid settings document: {e}"))?;
     let local_security = local
-        .and_then(|text| serde_json::from_str::<crate::server::settings::Settings>(text).ok())
-        .map(|doc| doc.security)
-        .unwrap_or_default();
-    if doc.security == local_security {
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|doc| doc.get("security").cloned())
+        .unwrap_or_else(|| serde_json::json!({"cors_allowed_origins": [], "show_full_api_keys": false}));
+    if doc.get("security") == Some(&local_security) {
         return Ok(imported.to_string());
     }
-    // Security settings are local policy, not portable state: an imported
-    // document must not widen CORS or turn on full API key display.
-    doc.security = local_security;
+    if let Some(object) = doc.as_object_mut() {
+        object.insert("security".to_string(), local_security);
+    }
     serde_json::to_string_pretty(&doc)
         .map_err(|e| format!("could not re-serialise settings document: {e}"))
 }
@@ -1007,15 +1295,16 @@ fn restore_with_writer(
     allow_redacted: bool,
     write_file: &dyn Fn(&Path, &str) -> std::io::Result<()>,
 ) -> Result<RestoreReport, String> {
-    let (plan, skipped_absent, history_db) =
+    let _io_guard = backup_io_lock();
+    let (plan, skipped_absent, deleted_absent, history_db, warnings) =
         validated_documents(backup, allow_redacted)?;
 
     // ── snapshot current state before writing anything ───────────────────
     // `original: None` means the file does not exist yet, so rolling back
     // means removing the file this restore created.
     struct PlannedWrite {
-        name: &'static str,
-        text: String,
+        name: String,
+        text: Option<String>,
         original: Option<String>,
     }
     let mut writes: Vec<PlannedWrite> = Vec::new();
@@ -1049,8 +1338,29 @@ fn restore_with_writer(
             continue;
         }
         writes.push(PlannedWrite {
-            name,
-            text,
+            name: name.to_string(),
+            text: Some(text),
+            original,
+        });
+    }
+    for name in &deleted_absent {
+        let path = data_dir.join(name);
+        let original = match std::fs::read_to_string(&path) {
+            Ok(existing) => Some(existing),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(format!(
+                    "refusing to restore {name}: current document could not be read ({e})"
+                ))
+            }
+        };
+        if original.is_none() {
+            unchanged.push(name.clone());
+            continue;
+        }
+        writes.push(PlannedWrite {
+            name: name.clone(),
+            text: None,
             original,
         });
     }
@@ -1058,12 +1368,16 @@ fn restore_with_writer(
     // ── write, rolling back on failure ────────────────────────────────────
     let mut written: Vec<&PlannedWrite> = Vec::new();
     for write in &writes {
-        let path = data_dir.join(write.name);
-        if let Err(e) = write_file(&path, &write.text) {
+        let path = data_dir.join(&write.name);
+        let result = match &write.text {
+            Some(text) => write_file(&path, text),
+            None => std::fs::remove_file(&path),
+        };
+        if let Err(e) = result {
             let mut message = format!("writing {} failed: {e}", write.name);
             let mut rollback_errors = Vec::new();
             for done in written.iter().rev() {
-                let done_path = data_dir.join(done.name);
+                let done_path = data_dir.join(&done.name);
                 let rolled = match &done.original {
                     Some(original) => write_file(&done_path, original),
                     None => std::fs::remove_file(&done_path),
@@ -1097,7 +1411,7 @@ fn restore_with_writer(
         if let Err(e) = crate::history::stage_pending_restore(data_dir, bytes) {
             let mut rollback_errors = Vec::new();
             for done in written.iter().rev() {
-                let done_path = data_dir.join(done.name);
+                let done_path = data_dir.join(&done.name);
                 let rolled = match &done.original {
                     Some(original) => write_file(&done_path, original),
                     None => std::fs::remove_file(&done_path),
@@ -1131,8 +1445,18 @@ fn restore_with_writer(
     }
 
     Ok(RestoreReport {
-        written: written.iter().map(|w| w.name.to_string()).collect(),
+        written: written
+            .iter()
+            .filter(|w| w.text.is_some())
+            .map(|w| w.name.clone())
+            .collect(),
         skipped_absent,
+        deleted_absent: written
+            .iter()
+            .filter(|w| w.text.is_none())
+            .map(|w| w.name.clone())
+            .collect(),
+        warnings,
         unchanged,
         history_db_pending_restart,
     })
@@ -1182,6 +1506,12 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
         "settings.json" => {
             let doc: crate::server::settings::Settings = serde_json::from_str(text)
                 .map_err(|e| format!("invalid settings document: {e}"))?;
+            if doc.schema_version > 1 {
+                return Err(format!(
+                    "invalid settings document: schema_version {} is newer than this build understands (1); refusing to downgrade it",
+                    doc.schema_version
+                ));
+            }
             let errors = crate::server::settings::Settings::validate(&doc);
             if errors.is_empty() {
                 Ok(())
@@ -1216,18 +1546,22 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                     ));
                 }
                 if let Some(base) = row.base_url.as_deref().filter(|b| !b.trim().is_empty()) {
-                    crate::server::providers_admin::validate_base_url(
-                        base,
-                        row.ssrf_policy(),
-                    )
-                    .map_err(|e| format!("invalid provider connections document: {e}"))?;
+                    let policy = if row.enabled {
+                        row.ssrf_policy()
+                    } else {
+                        crate::server::providers_admin::SsrfPolicy::AllowInternal
+                    };
+                    crate::server::providers_admin::validate_base_url(base, policy)
+                        .map_err(|e| format!("invalid provider connections document: {e}"))?;
                 }
                 if let Some(token_url) = row.oauth.token_url() {
-                    crate::server::providers_admin::validate_base_url(
-                        token_url,
-                        row.ssrf_policy(),
-                    )
-                    .map_err(|e| format!("invalid provider connections document: {e}"))?;
+                    let policy = if row.enabled {
+                        row.token_ssrf_policy()
+                    } else {
+                        crate::server::providers_admin::SsrfPolicy::AllowInternal
+                    };
+                    crate::server::providers_admin::validate_base_url(token_url, policy)
+                        .map_err(|e| format!("invalid provider connections document: {e}"))?;
                 }
                 if let Some(path) = row.chat_path.as_deref() {
                     if path.contains("..") || path.contains('\\') || path.chars().any(|c| c.is_control()) {
@@ -1480,6 +1814,7 @@ impl Backup {
             app_version: self.app_version.clone(),
             files,
             history_db: None,
+            complete: self.complete,
         })
     }
 
@@ -1569,6 +1904,65 @@ mod backup_tests {
         "password_sha256": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "salt": "cafebabecafebabe", "created_at_ms": 1
     }"#;
 
+
+    #[test]
+    fn redacted_restore_disables_placeholder_keys_and_clears_secrets() {
+        let source = data_dir_with(&[
+            ("provider-connections.json", CONNECTIONS_JSON),
+            ("provider-connection-extras.json", EXTRAS_JSON),
+            ("api-keys.json", r#"[{"id":"k1","name":"admin","key":"sk-adminsecretvalue","role":"admin","enabled":true}]"#),
+            ("dashboard-auth.json", AUTH_JSON),
+            ("custom-system-prompt.txt", "be terse"),
+            ("proxies.json", r#"{"proxies":[{"id":"p1","kind":"http","url":"http://proxyuser:proxypass@proxy.internal:8080","username":"proxyuser","password":"proxypass","enabled":true}]}"#),
+        ]);
+        let backup = export(source.path(), true).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let report = restore(target.path(), &backup, true).unwrap();
+        assert!(!report.warnings.is_empty(), "{report:?}");
+        let keys = std::fs::read_to_string(target.path().join("api-keys.json")).unwrap();
+        assert!(keys.contains("\"enabled\": false"), "{keys}");
+        let conns = std::fs::read_to_string(target.path().join("provider-connections.json")).unwrap();
+        assert!(conns.contains("\"enabled\": false"), "{conns}");
+        assert!(!conns.contains("****@"), "{conns}");
+        let extras = std::fs::read_to_string(target.path().join("provider-connection-extras.json")).unwrap();
+        assert!(!extras.contains("header-secret"), "{extras}");
+        let prompt = std::fs::read_to_string(target.path().join("custom-system-prompt.txt")).unwrap();
+        assert_eq!(prompt, "");
+        let auth = std::fs::read_to_string(target.path().join("dashboard-auth.json")).unwrap();
+        assert!(auth.contains("redacted_placeholder"), "{auth}");
+        let proxies = std::fs::read_to_string(target.path().join("proxies.json")).unwrap();
+        assert!(!proxies.contains("proxyuser"), "{proxies}");
+    }
+
+    #[test]
+    fn complete_backup_absent_document_deletes_filtered_does_not() {
+        let source = data_dir_with(&[("combos.json", "[]")]);
+        let complete = export(source.path(), false).unwrap();
+        assert!(complete.complete);
+        let target = data_dir_with(&[("quotas.json", "[]"), ("combos.json", "[]")]);
+        let report = restore(target.path(), &complete, false).unwrap();
+        assert!(report.deleted_absent.contains(&"quotas.json".to_string()));
+        assert!(!target.path().join("quotas.json").exists());
+
+        let filtered = export_filtered(source.path(), false, Some(&["combos.json".to_string()])).unwrap();
+        assert!(!filtered.complete);
+        let target2 = data_dir_with(&[("quotas.json", "[]")]);
+        restore(target2.path(), &filtered, false).unwrap();
+        assert!(target2.path().join("quotas.json").exists());
+    }
+
+    #[test]
+    fn redacted_export_strips_username_query_and_unknown_secrets() {
+        let source = data_dir_with(&[
+            ("provider-connections.json", r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary&x=1","enabled":true,"custom":{"username":"usercanary","webhook_secret":"hookcanary","note":"Bearer bearercanary"}}]"#),
+        ]);
+        let backup = export(source.path(), true).unwrap();
+        let blob = backup.files.iter().filter_map(|f| f.json.as_deref()).collect::<Vec<_>>().join("\n");
+        for canary in ["querycanary", "usercanary", "hookcanary", "bearercanary"] {
+            assert!(!blob.contains(canary), "{canary} leaked: {blob}");
+        }
+    }
+
     #[test]
     fn full_export_contains_every_tracked_document_verbatim() {
         let dir = data_dir_with(&[
@@ -1640,7 +2034,7 @@ mod backup_tests {
         // The proxy URL keeps scheme + host and swaps only the password, so a
         // reader can still tell which proxy was configured.
         assert!(
-            blob.contains("user:****@proxy.internal:8080"),
+            blob.contains("****@proxy.internal:8080") && !blob.contains("user:"),
             "proxy password not masked in place"
         );
     }
@@ -1684,7 +2078,7 @@ mod backup_tests {
         ] {
             assert!(!blob.contains(canary), "{canary} leaked in redacted export");
         }
-        assert!(blob.contains("user:****@proxy.internal:8080"));
+        assert!(blob.contains("****@proxy.internal:8080") && !blob.contains("user:"));
         assert!(blob.contains("\"expires_at\": 123"));
         assert!(blob.contains("\"project_id\": \"proj\""));
         // Full export remains verbatim.
@@ -1851,6 +2245,7 @@ mod backup_tests {
                 },
             ],
             history_db: None,
+            complete: false,
         };
 
         let target = tempfile::tempdir().unwrap();
@@ -1882,6 +2277,7 @@ mod backup_tests {
                 present: true,
             }],
             history_db: None,
+            complete: false,
         };
         // Fresh target: the imported origins do not land.
         let target = tempfile::tempdir().unwrap();
@@ -1910,6 +2306,7 @@ mod backup_tests {
             app_version: "test".into(),
             files: vec![],
             history_db: None,
+            complete: false,
         };
         let dir = tempfile::tempdir().unwrap();
         let err = restore(dir.path(), &backup, false).unwrap_err();
@@ -1951,6 +2348,7 @@ mod backup_tests {
                 present: true,
             }],
             history_db: None,
+            complete: false,
         };
         let dir = tempfile::tempdir().unwrap();
         let err = restore(dir.path(), &backup, false).unwrap_err();
@@ -2014,6 +2412,7 @@ mod backup_tests {
             app_version: "1.0.0".into(),
             files: vec![],
             history_db: None,
+            complete: false,
         };
         assert_eq!(
             suggested_filename(&backup),
@@ -2034,6 +2433,7 @@ mod backup_tests {
             app_version: "test".into(),
             files,
             history_db: None,
+            complete: false,
         }
     }
 
@@ -2325,7 +2725,7 @@ mod backup_tests {
         ] {
             assert!(!blob.contains(canary), "{canary} leaked: {blob}");
         }
-        assert!(blob.contains("user:****@proxy.internal:8080"), "{blob}");
+        assert!(blob.contains("****@proxy.internal:8080") && !blob.contains("user:"), "{blob}");
     }
 
     #[test]
@@ -2407,6 +2807,7 @@ mod backup_tests {
             ok: true,
             actor: String::new(),
             ip: String::new(),
+            request_id: String::new(),
         });
         writer.flush();
         drop(writer);

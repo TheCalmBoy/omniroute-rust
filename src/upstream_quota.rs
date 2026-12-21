@@ -973,7 +973,9 @@ fn reconcile(reading: &QuotaReading) -> Anchor {
     // is exactly the burn analytics has not caught up with yet.
     let (delta, per_model, reqs, est_reqs, unpriced, last_local) = match &prev {
         Some(old) if old.day == day => {
-            let keep = (old.estimated_used() - reading.used_today).max(0.0);
+            let keep = (old.estimated_used() - reading.used_today)
+                .clamp(0.0, 1e12);
+            let keep = if keep.is_finite() { keep } else { 0.0 };
             // Scale the per-model split to the kept remainder; the
             // split is informational, the total is the contract.
             let scale = if old.local_delta_neurons > 0.0 {
@@ -1108,7 +1110,7 @@ pub fn record_local_usage(
     if !rollover_local_anchor(anchor, now) {
         return;
     }
-    let (neurons, estimated) = if reported_neurons > 0.0 {
+    let (neurons, estimated) = if reported_neurons.is_finite() && reported_neurons > 0.0 {
         (reported_neurons, false)
     } else {
         match price_for(&anchor.prices, model)
@@ -1124,7 +1126,8 @@ pub fn record_local_usage(
             }
         }
     };
-    anchor.local_delta_neurons += neurons;
+    let neurons = neurons.min(1e9);
+    anchor.local_delta_neurons = (anchor.local_delta_neurons + neurons).min(1e12);
     *anchor.local_per_model.entry(model.to_string()).or_insert(0.0) += neurons;
     anchor.local_delta_requests += 1;
     if estimated {

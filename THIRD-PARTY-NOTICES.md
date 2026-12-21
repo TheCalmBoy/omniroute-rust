@@ -73,13 +73,20 @@ of the Apache License 2.0 is available at
 - Integrity: SHA-256 pins in
   `src/server/dashboard_assets/vendor/SHA256SUMS`, verified in CI.
   Updating a vendored file means updating its pin in the same commit
-  and noting the upstream version here.
+  and noting the upstream version here. (The versions currently
+  vendored were not recorded when they were added; the SHA-256 pins
+  are the integrity record until the next vendor update names them.)
 
 ## 4. Rust crate dependencies
 
-All Rust crates resolved in `Cargo.lock` are distributed under
-permissive licenses (MIT / Apache-2.0 / BSD-family). Run
-`cargo install cargo-license && cargo license` for a per-crate report.
+Rust crates resolved in `Cargo.lock` are distributed under their
+own permissive licenses (mostly MIT / Apache-2.0, plus BSD, ISC,
+Zlib, Unicode-3.0, CDLA-Permissive-2.0 and similar for individual
+crates). This file does not reproduce every crate license text; run
+`cargo install cargo-license && cargo license` for the per-crate
+report against the exact lockfile you built. The bundled SQLite
+amalgamation (via `libsqlite3-sys`) is public domain; `ring` carries
+its own permissive license (see its crate).
 
 ## 5. Trademarks
 

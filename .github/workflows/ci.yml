@@ -9,6 +9,10 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+  # Weekly: a CVE disclosed while the repo is quiet must still
+  # surface. Only supply_chain runs on schedule (see job ifs).
+  schedule:
+    - cron: "17 6 * * 1"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -28,10 +32,13 @@ env:
 jobs:
   test:
     name: Test suite
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1
@@ -46,12 +53,42 @@ jobs:
       - name: Run test suite
         run: cargo test --locked --all-features
 
+  # Compile-check only: no Windows/macOS artifacts are shipped
+  # (multi-platform release prep was explicitly rejected), but the
+  # #[cfg(windows)] / non-unix branches must not rot uncompiled.
+  # Not a release gate: a Windows-only break must not block the
+  # Arch package, it must just be visible here.
+  cross_check:
+    name: Compile check (${{ matrix.os }})
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
+      - name: Check gateway compiles (all targets)
+        run: cargo check --locked --all-features --all-targets
+
   perf_gate:
     name: Heavy-load perf gate
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1
@@ -81,7 +118,7 @@ jobs:
   arch_bin:
     name: Build Arch Linux binary package
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: test
+    needs: [test, supply_chain, perf_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -90,6 +127,8 @@ jobs:
       pkgver: ${{ steps.version.outputs.pkgver }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1
@@ -114,10 +153,11 @@ jobs:
         env:
           PKGVER: ${{ steps.version.outputs.pkgver }}
         run: |
-          cargo build --release --locked --all-features
+          # Bake the exact commit into --version (build.rs).
+          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" cargo build --release --locked --all-features
           mkdir -p dist/root dist/release
           install -m 755 target/release/omniroute dist/root/omniroute
-          install -m 644 LICENSE README.md packaging/arch/omniroute-rust.service dist/root/
+          install -m 644 LICENSE THIRD-PARTY-NOTICES.md README.md packaging/arch/omniroute-rust.service packaging/arch/omniroute-rust.tmpfiles packaging/arch/omniroute-rust.install dist/root/
           archive="omniroute-${PKGVER}-x86_64-linux-gnu.tar.gz"
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C dist/root -cf - . | gzip -n > "dist/$archive"
           sha256sum "dist/$archive" > "dist/$archive.sha256"
@@ -134,11 +174,15 @@ jobs:
           PKGVER: ${{ steps.version.outputs.pkgver }}
           ARCHIVE: ${{ steps.archive.outputs.archive }}
         run: |
+          # The Arch container had the workspace bind-mounted rw;
+          # re-verify the tarball against the pre-docker hash before
+          # anything from dist/ is collected into the release.
+          (cd dist && sha256sum -c "$ARCHIVE.sha256")
           cp "dist/$ARCHIVE" "dist/$ARCHIVE.sha256" dist/release/
           cp dist/arch/*.pkg.tar.zst dist/release/
           (cd dist/release && sha256sum *.pkg.tar.zst > omniroute-rust-bin-${PKGVER}-x86_64.pkg.tar.zst.sha256)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            cp dist/arch/PKGBUILD dist/arch/.SRCINFO dist/release/
+            cp dist/arch/PKGBUILD dist/arch/.SRCINFO dist/arch/omniroute-rust.install dist/release/
           fi
       - name: Upload package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -152,7 +196,7 @@ jobs:
   arch_gui:
     name: Build Arch Linux GUI package
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: test
+    needs: [test, supply_chain, perf_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -161,6 +205,8 @@ jobs:
       pkgver: ${{ steps.version.outputs.pkgver }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
       - name: Read and verify package version
         id: version
         shell: bash
@@ -189,6 +235,7 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             cp dist/arch-gui/PKGBUILD dist/release-gui/PKGBUILD.gui
             cp dist/arch-gui/.SRCINFO dist/release-gui/.SRCINFO.gui
+            cp dist/arch-gui/omniroute-rust-gui.install dist/release-gui/
           fi
       - name: Upload GUI package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -239,6 +286,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1

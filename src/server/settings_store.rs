@@ -102,10 +102,18 @@ impl SettingsStore {
         if settings.schema_version > 1 {
             tracing::warn!(
                 schema_version = settings.schema_version,
-                "settings.json schema is newer than this build understands; unknown fields may be dropped on save"
+                "settings.json schema is newer than this build understands; saves are refused so future fields are not dropped"
             );
         }
-        settings.schema_version = 1;
+        let locale = settings.ui.locale.to_ascii_lowercase();
+        if locale.starts_with("zh") {
+            settings.ui.locale = "zh".into();
+        } else if locale.starts_with("en") {
+            settings.ui.locale = "en".into();
+        } else if !locale.is_empty() {
+            tracing::warn!(locale = %settings.ui.locale, "stored ui.locale is unsupported; falling back to en");
+            settings.ui.locale = "en".into();
+        }
         // Hand-edited invalid values: surface them at load instead of
         // applying raw and then failing every later save.
         let errors = Settings::validate(&settings);
@@ -175,14 +183,39 @@ impl SettingsStore {
 
     /// Atomically persist `settings`. Returns the path written.
     pub fn save(&self, settings: &Settings) -> Result<PathBuf, String> {
+        if settings.schema_version > 1 {
+            return Err(format!(
+                "settings schema_version {} is newer than this build understands (1); refusing to save and drop future fields",
+                settings.schema_version
+            ));
+        }
+        let existing: Option<serde_json::Value> = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        if let Some(existing) = &existing {
+            if existing
+                .get("schema_version")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|v| v > 1)
+            {
+                return Err(
+                    "stored settings schema is newer than this build understands; refusing to overwrite it"
+                        .into(),
+                );
+            }
+        }
         let mut stamped = settings.clone();
         stamped.schema_version = 1;
-        let settings = &stamped;
-        let errors = Settings::validate(settings);
+        let errors = Settings::validate(&stamped);
         if !errors.is_empty() {
             return Err(errors.join("; "));
         }
-        let payload = serde_json::to_string_pretty(settings)
+        let mut payload = serde_json::to_value(&stamped)
+            .map_err(|e| format!("serialize settings failed: {e}"))?;
+        if let Some(existing) = existing {
+            preserve_unknown_fields(&existing, &mut payload);
+        }
+        let payload = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("serialize settings failed: {e}"))?;
         crate::write_secret_file(&self.path, &payload)
             .map_err(|e| format!("write settings failed: {e}"))?;
@@ -209,6 +242,20 @@ impl SettingsStore {
         settings.updated_at_ms = crate::server::security::now_ms();
         self.save(&settings)?;
         Ok(settings)
+    }
+}
+
+fn preserve_unknown_fields(existing: &serde_json::Value, next: &mut serde_json::Value) {
+    let (Some(existing), Some(next)) = (existing.as_object(), next.as_object_mut()) else {
+        return;
+    };
+    for (key, value) in existing {
+        match next.get_mut(key) {
+            None => {
+                next.insert(key.clone(), value.clone());
+            }
+            Some(next_value) => preserve_unknown_fields(value, next_value),
+        }
     }
 }
 
@@ -307,6 +354,35 @@ pub fn resolve_masked_proxy_url(
 mod store_tests {
     use super::*;
     use crate::server::settings::{self, ProviderDefaults, ProxyDefaults};
+
+
+    #[test]
+    fn future_schema_refuses_save_and_unknown_fields_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SettingsStore::new(dir.path());
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"schema_version":2,"future_group":{"x":1},"ui":{"locale":"zh-CN","future_ui":true}}"#,
+        )
+        .unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.schema_version, 2);
+        assert_eq!(loaded.ui.locale, "zh");
+        assert!(store.save(&loaded).is_err());
+        let text = std::fs::read_to_string(dir.path().join("settings.json")).unwrap();
+        assert!(text.contains("future_group"), "{text}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = SettingsStore::new(dir2.path());
+        std::fs::write(
+            dir2.path().join("settings.json"),
+            r#"{"schema_version":1,"future_group":{"x":1},"ui":{"locale":"en","future_ui":true}}"#,
+        )
+        .unwrap();
+        store2.update(|s| s.ui.log_page_size = 42).unwrap();
+        let text = std::fs::read_to_string(dir2.path().join("settings.json")).unwrap();
+        assert!(text.contains("future_group") && text.contains("future_ui"), "{text}");
+    }
 
     #[test]
     fn settings_round_trip_and_survive_a_reload_from_disk() {

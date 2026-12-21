@@ -42,7 +42,7 @@ pub struct Rule {
 
 use Ctx::{All, Assistant, User};
 
-/// The full rule table (parity: `CAVEMAN_RULES`, 34 rules). Patterns mirror the
+/// The full rule table. Patterns mirror the
 /// original regex sources; maps mirror the original lookup functions.
 pub static RULES: &[Rule] = &[
     // ── Category 1: Filler removal ────────────────────────────────────────
@@ -50,7 +50,7 @@ pub static RULES: &[Rule] = &[
         // "no problem" is deliberately absent: it is a negation, and
         // dropping it from "there is no problem with X" inverts the
         // sentence. Keeping the standalone pleasantry costs two tokens.
-        r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|you'?re welcome|absolutely|certainly|of course|sure)\b[,.!?\s]*",
+        r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|you'?re welcome)\b[,.!?\s]*",
         Action::Remove, All),
     rule_plain("polite_framing",
         r"\b(please|kindly|could you please|would you please|can you please|i would like you to|i want you to|i need you to)\b\s*",
@@ -58,14 +58,14 @@ pub static RULES: &[Rule] = &[
     rule_plain("hedging",
         // probably/possibly are modal hedges, not filler: removing
         // them turns "it will probably work" into a certainty claim.
-        r"\b(it seems like|it appears that|i think that|i believe that|maybe it)\b\s*",
+        r"\b(it seems like|it appears that|i think that|i believe that)\b\s*",
         Action::Remove, All),
     rule_all_map("verbose_instructions",
         r"\b(provide a detailed explanation of|give me a comprehensive explanation of|write an in-depth explanation of|create a thorough explanation of|provide a detailed|give me a comprehensive|write an in-depth|create a thorough|explain in detail)\b",
         &[("provide a detailed explanation of", "explain "), ("give me a comprehensive explanation of", "explain "), ("write an in-depth explanation of", "explain "), ("create a thorough explanation of", "explain "), ("provide a detailed", "provide "), ("give me a comprehensive", "give "), ("write an in-depth", "write "), ("create a thorough", "create "), ("explain in detail", "explain ")],
         All),
     rule_plain("filler_adverbs",
-        r"(?<![a-z])\b(basically|essentially|actually|literally|simply|currently)\b\s*",
+        r"(?<![a-z])\b(basically|essentially|actually|literally|simply)\b\s*",
         Action::Remove, All),
     rule_anchored("filler_phrases",
         r"^(i want to|i need to|i'?d like to|i'?m looking for)\b\s*",
@@ -82,13 +82,10 @@ pub static RULES: &[Rule] = &[
     rule_plain("excessive_gratitude",
         r"\b(thank you so much|thanks in advance|i really appreciate)\b[,.!?\s]*",
         Action::Remove, All),
-    rule_plain("qualifier_removal",
-        r"\b(a bit|a little|somewhat|kind of|sort of)\b\s*",
-        Action::Remove, All),
     // ── Category 2: Context condensation ──────────────────────────────────
     rule_all_map("explanatory_prefix",
-        r"\b(the function appears to be handling|the code seems to|the class is|this module is)\b",
-        &[("the function appears to be handling", "Function:"), ("the code seems to", "Code:"), ("the class is", "Class:"), ("this module is", "Module:")],
+        r"\b(the function appears to be handling|the code seems to)\b",
+        &[("the function appears to be handling", "Function:"), ("the code seems to", "Code:")],
         All),
     rule_plain("question_to_directive",
         r"\b(can you explain why|could you show me how|would you tell me|can you tell me)\b\s*",
@@ -107,8 +104,8 @@ pub static RULES: &[Rule] = &[
         r"^(note that|keep in mind that|remember that)\b\s*",
         Action::Remove, All),
     rule_all_map("purpose_statement",
-        r"\b(for the purpose of|with the goal of|in an effort to|for every)\b",
-        &[("for the purpose of", "for"), ("with the goal of", "to"), ("in an effort to", "to"), ("for every", "per")],
+        r"\b(for the purpose of|with the goal of|in an effort to)\b",
+        &[("for the purpose of", "for"), ("with the goal of", "to"), ("in an effort to", "to")],
         All),
     // ── Category 3: Structural compression ────────────────────────────────
     rule_static("purpose_phrases",
@@ -117,12 +114,6 @@ pub static RULES: &[Rule] = &[
     rule_static("verbose_connectors",
         r"\b(furthermore|additionally|moreover|in addition)\b\s*",
         "also ", All),
-    rule_anchored("transition_removal",
-        r"^(on the other hand,?\s*|in contrast,?\s*|however,?\s*)",
-        Action::Remove, All),
-    rule_plain("emphasis_removal",
-        r"\b(very|really|extremely|highly|quite)\s+(?=[a-z])",
-        Action::Remove, All),
     // ── Category 4: Multi-turn dedup ───────────────────────────────────────
     rule_static("repeated_context",
         r"\b(as we discussed earlier|as mentioned before|as previously stated|as i said before)\b[,.]?\s*",
@@ -171,39 +162,28 @@ static COMPILED: Lazy<Vec<Option<Regex>>> = Lazy::new(|| {
 /// Keyword prefilter (parity: `shouldAttemptRule`).
 fn rule_keywords(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
-        "redundant_phrasing" => &["make sure", "be sure", "due to the fact", "the reason is", "it is important", "you should", "remember to"],
-        "pleasantries" => &["sure", "certainly", "of course", "happy to", "thanks", "thank you", "glad to help", "glad to", "welcome", "absolutely"],
+        "pleasantries" => &["happy to", "thanks", "thank you", "glad to help", "glad to", "welcome"],
         "polite_framing" => &["please", "kindly", "could you please", "would you please", "can you please", "i would like you", "i want you", "i need you"],
-        "hedging" => &["it seems like", "it appears that", "i think that", "i believe that", "maybe it"],
+        "hedging" => &["it seems like", "it appears that", "i think that", "i believe that"],
         "verbose_instructions" => &["provide a detailed", "give me a comprehensive", "write an in-depth", "create a thorough", "explain in detail"],
-        "filler_adverbs" => &["basically", "essentially", "actually", "literally", "simply", "currently"],
+        "filler_adverbs" => &["basically", "essentially", "actually", "literally", "simply"],
         "redundant_openers" => &["hi there", "hello", "good morning", "hey"],
         "verbose_requests" => &["i was wondering", "would it be possible"],
-        "leader_phrases" => &["i'll", "i will", "i can", "i'd", "let me", "you can", "we will", "we can", "let's"],
         "self_reference" => &["i am trying to", "i am working on", "i have been"],
         "excessive_gratitude" => &["thank you so much", "thanks in advance", "i really appreciate"],
-        "qualifier_removal" => &["a bit", "a little", "somewhat", "kind of", "sort of"],
-        "compound_collapse" => &["and any potential"],
-        "explanatory_prefix" => &["the function appears to be handling", "the code seems to", "the class is", "this module is"],
+        "explanatory_prefix" => &["the function appears to be handling", "the code seems to"],
         "question_to_directive" => &["can you explain why", "could you show me how", "would you tell me", "can you tell me"],
         "context_setup" => &["i have the following code", "here is my code", "below is the code"],
         "intent_clarification" => &["what i'm trying to do", "my objective is to", "what i need is", "i'm aiming to"],
         "background_removal" => &["as you may know", "as we discussed earlier"],
         "meta_commentary" => &["note that", "keep in mind", "remember that"],
-        "purpose_statement" => &["for the purpose of", "with the goal of", "in an effort to", "for every"],
-        "list_conjunction" => &["and also", "as well as"],
+        "purpose_statement" => &["for the purpose of", "with the goal of", "in an effort to"],
         "purpose_phrases" => &["in order to", "so as to"],
-        "redundant_quantifiers" => &["each and every", "any and all"],
         "verbose_connectors" => &["furthermore", "additionally", "moreover", "in addition"],
-        "transition_removal" => &["on the other hand", "in contrast", "however"],
-        "emphasis_removal" => &["very", "really", "extremely", "highly", "quite"],
-        "passive_voice" => &["is being used", "is being called", "is being generated", "was created", "was generated", "was implemented"],
         "repeated_context" => &["as we discussed earlier", "as mentioned before", "as previously stated", "as i said before"],
         "repeated_question" => &["same question as before", "i asked this earlier", "this is the same question"],
         "reestablished_context" => &["going back to the code above", "referring back to", "returning to"],
         "summary_replacement" => &["to summarize", "in summary of our conversation", "to recap"],
-        "ultra_abbreviations" => &["database", "configuration", "function", "request", "response", "implementation", "authentication", "authorization", "application", "dependency"],
-        "articles" => &[" a ", " an ", " the "],
         "filler_phrases" => &["i want to", "i need to", "i'd like to", "i'm looking for"],
         _ => return None,
     })
@@ -278,14 +258,11 @@ pub fn cleanup_artifacts(text: &str) -> String {
     }
     // Compiled once: fancy-regex compilation per message was the single
     // largest caveman cost (five patterns x every message).
-    static RE_SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?<=\S)[ \t]{2,}").unwrap());
+    // Aligned tables/diagrams and !!/?? emphasis are content, not
+    // artifacts: only the space a removal stranded before punctuation
+    // is tidied.
     static RE_BEFORE_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]+([,.;:!?])").unwrap());
-    // Never collapse "..": ranges (1..100), ellipses and decimal-ish
-    // spellings are semantic. Only shouty !/? runs collapse.
-    static RE_REPEAT_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"([!?]){2,}").unwrap());
-    let out = RE_SPACES.replace_all(text, " ");
-    let out = RE_BEFORE_PUNCT.replace_all(&out, "$1");
-    let out = RE_REPEAT_PUNCT.replace_all(&out, "$1");
+    let out = RE_BEFORE_PUNCT.replace_all(text, "$1");
     let mut per_line = String::new();
     for line in out.split('\n') {
         per_line.push_str(line.trim_end());
@@ -298,8 +275,10 @@ pub fn cleanup_artifacts(text: &str) -> String {
 
 /// Sentence recapitalization (parity: `recapitalizeSentences`).
 pub fn recapitalize_sentences(text: &str) -> String {
-    static RE: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(^|[.!?][ \t]|\n[ \t]*)([a-z])").unwrap());
+    // Not after abbreviations: "e.g. the" must not become "e.g. The".
+    static RE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(^|(?<![a-zA-Z]\.[a-zA-Z])[.!?][ \t]|\n[ \t]*)([a-z])").unwrap()
+    });
     RE.replace_all(text, |caps: &fancy_regex::Captures| {
         let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         let ch = caps.get(2).map(|m| m.as_str()).unwrap_or("");
@@ -796,4 +775,28 @@ mod historical_diff_tests {
         assert_eq!(out[0]["content"].as_str().unwrap(), original);
     }
 
+}
+
+#[cfg(test)]
+mod roxy3_tests {
+    use super::*;
+    #[test]
+    fn semantic_words_survive() {
+        let cfg = CavemanConfig::default();
+        let mut applied = Vec::new();
+        let out = apply_rules_to_text(
+            "Maybe it is kind of very slow currently. However, sure, this is the first.",
+            "user",
+            &cfg,
+            &mut applied,
+        );
+        for word in ["Maybe it", "kind of", "very", "currently", "However", "sure"] {
+            assert!(out.contains(word), "{word} lost: {out}");
+        }
+    }
+    #[test]
+    fn cleanup_keeps_alignment_and_abbreviations() {
+        assert_eq!(cleanup_artifacts("a  b!!"), "a  b!!");
+        assert_eq!(recapitalize_sentences("e.g. the thing"), "e.g. the thing");
+    }
 }

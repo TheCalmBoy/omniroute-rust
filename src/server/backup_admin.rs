@@ -102,6 +102,17 @@ impl FullQuery {
         bool_flag(&self.redacted)
     }
 
+    pub fn full_redacted(&self) -> Result<bool, ApiError> {
+        let full = self.full()?;
+        if full && self.redacted()? {
+            return Err(ApiError::new(
+                400,
+                "full=1 and redacted=1 conflict; pass only one",
+            ));
+        }
+        Ok(full)
+    }
+
     /// The selected document names, or `None` for "every tracked document".
     pub fn documents(&self) -> Result<Option<Vec<String>>, ApiError> {
         parse_documents(&self.documents, &self.docs)
@@ -224,6 +235,7 @@ fn new_snapshot_id(created_at_ms: u128) -> String {
         app_version: String::new(),
         files: vec![],
         history_db: None,
+        complete: false,
     });
     let stamp = base
         .strip_prefix("omniroute-backup-")
@@ -437,7 +449,7 @@ pub async fn create(
     Query(q): Query<FullQuery>,
 ) -> Result<(StatusCode, Json<Snapshot>), ApiError> {
     require_operator(&state, &headers)?;
-    let full = q.full()?;
+    let full = q.full_redacted()?;
     let documents = q.documents()?;
     let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
         .map_err(bad_request)?;
@@ -493,7 +505,7 @@ pub async fn export_current(
     Query(q): Query<FullQuery>,
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
-    let full = q.full()?;
+    let full = q.full_redacted()?;
     let documents = q.documents()?;
     let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
         .map_err(bad_request)?;
@@ -776,14 +788,49 @@ pub async fn inspect(
 /// combos/settings are live immediately and the next mutation cannot
 /// overwrite the restore with stale state. History still needs restart.
 fn reload_after_restore(state: &Arc<AppState>) {
+    let mut providers: std::collections::BTreeSet<String> = state
+        .provider_connections
+        .all_unmasked()
+        .into_iter()
+        .map(|c| c.provider)
+        .collect();
+    providers.extend(
+        state
+            .account_pools
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned(),
+    );
     state.api_keys.reload();
     state.provider_connections.reload();
     state.combos.reload();
+    state.proxies.reload();
+    state.quota_overrides.reload();
+    state.model_aliases.reload();
+    state.provider_prefixes.reload();
+    state.capability_overrides.reload();
+    state.secret_redaction.reload();
+    state.reload_custom_system_prompt();
+    providers.extend(
+        state
+            .provider_connections
+            .all_unmasked()
+            .into_iter()
+            .map(|c| c.provider),
+    );
+    for provider in &providers {
+        crate::server::admin::refresh_account_pool(state, provider);
+    }
+    state
+        .proxy_pool
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear_runtime();
+    state.sync_quota_cutoffs();
     let settings =
         crate::server::settings_store::SettingsStore::new(&state.config.data_dir).load();
     state.refresh_settings(&settings);
-    // Auth record is re-read on next session check, evicting sessions
-    // minted under the pre-restore password.
     let _ = state.auth.is_default_password();
 }
 
@@ -928,7 +975,8 @@ pub async fn get_snapshot(
     // `full=` is meaningless for a stored snapshot (its mode was fixed at
     // creation); a mismatched request fails closed instead of implying
     // redaction or elevation that did not happen.
-    if q.full()? && backup.is_redacted() {
+    let full = q.full_redacted()?;
+    if full && backup.is_redacted() {
         return Err(ApiError::new(
             400,
             "this snapshot was stored redacted; full=1 cannot unmask it",
@@ -938,7 +986,7 @@ pub async fn get_snapshot(
     // explicit full=1 confirmation, or serve the redacted rendering.
     let backup = if q.redacted()? {
         backup.redacted_copy().map_err(bad_request)?
-    } else if !backup.is_redacted() && !q.full()? {
+    } else if !backup.is_redacted() && !full {
         return Err(ApiError::new(
             400,
             "this snapshot contains full secrets; pass full=1 to confirm, or redacted=1 for a masked copy",

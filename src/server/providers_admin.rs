@@ -48,12 +48,27 @@ pub struct ProviderConnection {
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "baseUrl")]
     pub base_url: Option<String>,
     /// Per-connection SSRF opt-in: may `base_url` point at an
-    /// internal/loopback/LAN host (local Ollama/vLLM)? Default false for
-    /// new connections (PublicOnly). `None` = legacy record predating the
-    /// field: an already-stored internal base is grandfathered, a public
-    /// one is not silently upgraded.
+    /// internal/loopback/LAN host (local Ollama/vLLM)? Only explicit
+    /// `Some(true)` allows it; `None` (legacy/imported) is PublicOnly.
+    /// The store load migration stamps legacy internal records once,
+    /// with `allow_internal_inferred` provenance.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "allowInternal")]
     pub allow_internal: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "allowInternalInferred"
+    )]
+    pub allow_internal_inferred: bool,
+    /// Separate opt-in for an internal OAuth token URL. Base-URL
+    /// allow-internal never extends to the credential-bearing token
+    /// endpoint.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "allowInternalTokenUrl"
+    )]
+    pub allow_internal_token_url: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "apiType")]
     pub api_type: Option<String>,
     /// `_omnirouteForceResponsesUpstream` parity (`providerSpecificData`).
@@ -153,16 +168,17 @@ pub struct ProviderConnection {
 
 impl ProviderConnection {
     pub fn allow_internal_effective(&self) -> bool {
-        match self.allow_internal {
-            Some(v) => v,
-            None => self
-                .base_url
-                .as_deref()
-                .is_some_and(|b| url_host_is_internal(b)),
-        }
+        self.allow_internal == Some(true)
     }
     pub fn ssrf_policy(&self) -> SsrfPolicy {
         if self.allow_internal_effective() {
+            SsrfPolicy::AllowInternal
+        } else {
+            SsrfPolicy::PublicOnly
+        }
+    }
+    pub fn token_ssrf_policy(&self) -> SsrfPolicy {
+        if self.allow_internal_token_url {
             SsrfPolicy::AllowInternal
         } else {
             SsrfPolicy::PublicOnly
@@ -989,6 +1005,34 @@ impl ProviderConnectionStore {
                 }
             }
         }
+        let mut inferred = 0usize;
+        for conn in connections.iter_mut() {
+            if conn.allow_internal.is_none() {
+                let internal = conn
+                    .base_url
+                    .as_deref()
+                    .is_some_and(url_host_is_internal);
+                conn.allow_internal = Some(internal);
+                conn.allow_internal_inferred = internal;
+                if internal {
+                    inferred += 1;
+                }
+            }
+        }
+        if inferred > 0 {
+            tracing::warn!(
+                inferred,
+                "provider-connections.json: legacy internal base_url(s) stamped allow_internal (inferred); review them in the dashboard"
+            );
+            if !crate::read_only_mode() && !write_blocked {
+                if let Ok(payload) = serde_json::to_string_pretty(&connections) {
+                    if let Err(e) = write_private_json(&path, &payload) {
+                        tracing::warn!(path = %path.display(), error = %e,
+                            "failed to persist allow_internal migration; it will repeat next boot");
+                    }
+                }
+            }
+        }
         let extras_path = data_dir.join("provider-connection-extras.json");
         let (extras, extras_error, extras_blocked) =
             crate::load_json_or_quarantine::<
@@ -1016,20 +1060,43 @@ impl ProviderConnectionStore {
 
     pub fn reload(&self) {
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
-        if let Ok(text) = std::fs::read_to_string(&self.path) {
-            if let Ok(connections) = serde_json::from_str::<Vec<ProviderConnection>>(&text) {
-                *self.connections.write().unwrap_or_else(|e| e.into_inner()) = connections;
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                if let Ok(mut connections) =
+                    serde_json::from_str::<Vec<ProviderConnection>>(&text)
+                {
+                    for conn in connections.iter_mut() {
+                        if conn.allow_internal.is_none() {
+                            conn.allow_internal = Some(false);
+                        }
+                    }
+                    *self.connections.write().unwrap_or_else(|e| e.into_inner()) =
+                        connections;
+                    self.generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.connections.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
                 self.generation
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            Err(_) => {}
         }
-        if let Ok(text) = std::fs::read_to_string(&self.extras_path) {
-            if let Ok(extras) = serde_json::from_str::<
-                std::collections::HashMap<String, ConnectionExtras>,
-            >(&text)
-            {
-                *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+        match std::fs::read_to_string(&self.extras_path) {
+            Ok(text) => {
+                if let Ok(extras) = serde_json::from_str::<
+                    std::collections::HashMap<String, ConnectionExtras>,
+                >(&text)
+                {
+                    *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.extras.write().unwrap_or_else(|e| e.into_inner()) =
+                    std::collections::HashMap::new();
+            }
+            Err(_) => {}
         }
     }
 
@@ -1901,6 +1968,8 @@ mod header_guard_tests {
             created_at_ms: 0,
             requires_plain_string_content: false,
             allow_internal: None,
+            allow_internal_inferred: false,
+            allow_internal_token_url: false,
         }).unwrap();
         store.set_extras(
             "conn-1",
@@ -2309,6 +2378,8 @@ mod base_url_validation_tests {
             created_at_ms: 0,
             requires_plain_string_content: false,
             allow_internal: None,
+            allow_internal_inferred: false,
+            allow_internal_token_url: false,
         };
         assert!(egress_for(&conn).is_direct());
         conn.proxy_url = validate_proxy_url_of(Some("socks5h://user:pass@127.0.0.1:1080")).unwrap();
@@ -2356,6 +2427,8 @@ mod secret_file_permission_tests {
             created_at_ms: 0,
             requires_plain_string_content: false,
             allow_internal: None,
+            allow_internal_inferred: false,
+            allow_internal_token_url: false,
         })
         .unwrap();
 
@@ -2373,6 +2446,44 @@ mod secret_file_permission_tests {
 }
 
 #[cfg(test)]
+
+#[cfg(test)]
+mod allow_internal_tests {
+    use super::*;
+
+    #[test]
+    fn none_never_grandfathers_internal_and_token_flag_is_separate() {
+        let mut conn = ProviderConnection {
+            id: "c1".into(),
+            provider: "ollama".into(),
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            ..Default::default()
+        };
+        assert!(!conn.allow_internal_effective());
+        conn.allow_internal = Some(true);
+        assert!(conn.allow_internal_effective());
+        assert!(matches!(conn.token_ssrf_policy(), SsrfPolicy::PublicOnly));
+        conn.allow_internal_token_url = true;
+        assert!(matches!(conn.token_ssrf_policy(), SsrfPolicy::AllowInternal));
+    }
+
+    #[test]
+    fn legacy_internal_record_migrates_with_inferred_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("provider-connections.json"),
+            r#"[{"id":"c1","provider":"ollama","base_url":"http://127.0.0.1:11434/v1","enabled":true}]"#,
+        )
+        .unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        let conn = store.get("c1").unwrap();
+        assert!(conn.allow_internal_effective());
+        assert!(conn.allow_internal_inferred);
+        let text = std::fs::read_to_string(dir.path().join("provider-connections.json")).unwrap();
+        assert!(text.contains("allow_internal_inferred"), "{text}");
+    }
+}
+
 mod connection_serialization_tests {
     use super::ProviderConnection;
 
@@ -2402,6 +2513,8 @@ mod connection_serialization_tests {
             created_at_ms: 0,
             requires_plain_string_content: false,
             allow_internal: None,
+            allow_internal_inferred: false,
+            allow_internal_token_url: false,
         }
     }
 

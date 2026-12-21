@@ -4437,7 +4437,7 @@ async fn multimodal_passthrough_endpoints() {
         .post(format!("{gw}/v1/batches"))
         .bearer_auth("test-key")
         .header("x-omniroute-provider", "openai-compatible-beta")
-        .json(&json!({"input_file_id": "file-1", "endpoint": "/v1/chat/completions"}))
+        .json(&json!({"input_file_id": "file-1", "endpoint": "/v1/chat/completions", "completion_window": "24h"}))
         .send()
         .await
         .unwrap();
@@ -5006,7 +5006,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert_eq!(r.status(), 200);
     let csv = r.text().await.unwrap();
     assert!(
-        csv.starts_with("id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens"),
+        csv.starts_with("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens"),
         "csv header: {csv:.90}"
     );
     let r = client
@@ -5516,6 +5516,8 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
         created_at_ms: 0,
         requires_plain_string_content: false,
         allow_internal: Some(true),
+        allow_internal_inferred: false,
+        allow_internal_token_url: false,
     };
     omniroute_rust::server::admin::apply_connection(&state, &mut conn)
         .expect("a mock local base is a usable baseUrl");

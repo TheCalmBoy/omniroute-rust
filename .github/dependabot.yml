@@ -5,11 +5,18 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      # rusqlite + its bundled SQLite sys crate must move together.
+      sqlite:
+        patterns: ["rusqlite", "libsqlite3-sys"]
   - package-ecosystem: cargo
     directory: /src-tauri
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    groups:
+      tauri:
+        patterns: ["tauri", "tauri-*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

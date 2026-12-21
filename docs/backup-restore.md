@@ -103,3 +103,17 @@ backups are broken until it is green again.
 - A redacted backup never restores credentials or history, and a
   backup marked redacted that smuggles a history snapshot is
   refused.
+- Restoring a redacted backup (`allow_redacted=1`) disables API keys
+  whose secret is a placeholder, clears placeholder provider/proxy/
+  header secrets (disabling those records), clears a redacted custom
+  prompt, and leaves the dashboard password as a locked placeholder:
+  login stays refused until `omniroute reset-password` or
+  `OMNIROUTE_ADMIN_PASSWORD`. The restore report lists these as
+  warnings. Rotate or delete placeholder keys before re-enabling them.
+- A complete (unfiltered) export records which documents were absent;
+  restoring it deletes those documents live. Filtered and legacy
+  backups never delete absent documents. History is only replaced
+  when a snapshot is present; an absent history snapshot does not
+  delete live history.
+- `full=1` and `redacted=1` together are a 400, never a silent
+  choice of the full export.

@@ -46,6 +46,16 @@ pub mod usage_probe;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Exact build identity baked by build.rs (packaging-provided id or
+/// git commit). Two package builds of one semver must be tellable
+/// apart in a bug report; `VERSION` alone could not do that.
+pub const BUILD_ID: &str = env!("OMNIROUTE_BUILD_ID");
+
+/// `1.2.3+<build-id>` for `--version` and the startup log. API
+/// surfaces keep plain `VERSION` (semver consumers), with `BUILD_ID`
+/// as a separate additive field where identity matters.
+pub const VERSION_LONG: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("OMNIROUTE_BUILD_ID"));
+
 /// Sleep for a wall-clock duration, for background refresh loops.
 ///
 /// `tokio::time::sleep` is monotonic: on Linux the monotonic clock
@@ -176,6 +186,27 @@ pub fn sanitize_log_field(s: &str) -> String {
         .take(500)
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
+}
+
+/// A configured URL safe to log: userinfo, query and fragment stripped
+/// (a base URL can carry `?api_key=...` or `user:pass@`), then the
+/// usual control-char/bound treatment. Host and path stay, which is
+/// what an operator debugging a placeholder/wrong base needs.
+pub fn redact_url_for_log(url: &str) -> String {
+    let without_query = url.split(['?', '#']).next().unwrap_or(url);
+    let redacted = match without_query.split_once("://") {
+        Some((scheme, rest)) => match rest.rsplit_once('@') {
+            // Only strip userinfo in the authority, not an '@' in a path.
+            Some((_, host_and_path))
+                if !rest[..rest.len() - host_and_path.len() - 1].contains('/') =>
+            {
+                format!("{scheme}://{host_and_path}")
+            }
+            _ => without_query.to_string(),
+        },
+        None => without_query.to_string(),
+    };
+    sanitize_log_field(&redacted)
 }
 
 pub fn set_file_mode_600(path: &std::path::Path) -> std::io::Result<()> {
@@ -428,24 +459,16 @@ pub fn is_json_output() -> bool {
 
 /// Is stdin attached to a terminal? (used by the CLI to pick interactive vs piped paths)
 pub fn stdin_is_tty() -> bool {
-    #[cfg(unix)]
-    {
-        unsafe { libc_isatty(0) == 1 }
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
-}
-#[cfg(unix)]
-extern "C" {
-    #[link_name = "isatty"]
-    fn libc_isatty(fd: i32) -> i32;
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{constant_time_eq, parse_json_object_body, sanitize_log_field, write_secret_file};
+    use super::{
+        constant_time_eq, parse_json_object_body, redact_url_for_log, sanitize_log_field,
+        write_secret_file,
+    };
 
     /// Concurrent writers to one path must never interleave payloads:
     /// each write lands whole (unique tmp + rename), so the surviving
@@ -458,6 +481,18 @@ mod tests {
         assert!(!constant_time_eq("secret", "secre"));
         assert!(!constant_time_eq("secret", "secret-longer"));
         assert_eq!(sanitize_log_field("a\nb\u{1b}[31m"), "a?b?[31m");
+        assert_eq!(
+            redact_url_for_log("https://user:pass@example.com/v1?api_key=sekrit#frag"),
+            "https://example.com/v1"
+        );
+        assert_eq!(
+            redact_url_for_log("http://127.0.0.1:11434/v1"),
+            "http://127.0.0.1:11434/v1"
+        );
+        assert_eq!(
+            redact_url_for_log("https://example.com/a@b?x=1"),
+            "https://example.com/a@b"
+        );
         assert!(parse_json_object_body(br#"{"a":1,"a":2}"#).is_err());
         assert!(parse_json_object_body(br#"{"a":{"a":1}}"#).is_ok());
     }

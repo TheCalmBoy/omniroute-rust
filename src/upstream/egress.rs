@@ -710,6 +710,14 @@ impl ProxyPool {
         }
     }
 
+    pub fn clear_runtime(&mut self) {
+        self.entries.clear();
+        self.pins.clear();
+        self.membership.clear();
+        self.rotations.clear();
+        self.clients.clear();
+    }
+
     pub fn entries(&self) -> &[ProxyEntry] {
         &self.entries
     }

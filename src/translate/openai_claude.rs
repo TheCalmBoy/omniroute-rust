@@ -606,7 +606,9 @@ pub fn finish_reason_to_claude_stop(finish: &str) -> &'static str {
         "length" => "max_tokens",
         "tool_calls" | "function_call" => "tool_use",
         "content_filter" => "refusal",
-        _ => "refusal",
+        // Unknown-but-benign upstream stop reasons are not safety
+        // refusals; mapping them to refusal trips SDK refusal paths.
+        _ => "end_turn",
     }
 }
 
@@ -618,7 +620,7 @@ pub fn claude_stop_to_finish_reason(stop: &str) -> &'static str {
         "max_tokens" | "model_context_window_exceeded" => "length",
         "tool_use" => "tool_calls",
         "refusal" => "content_filter",
-        _ => "content_filter",
+        _ => "stop",
     }
 }
 
@@ -1344,7 +1346,9 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
     json!({
         "id": cid,
         "object": "chat.completion",
-        "created": cl.get("created").cloned().unwrap_or(json!(0)),
+        // Claude responses carry no created stamp; 0 claimed 1970.
+        // The translation instant is the honest upper bound.
+        "created": cl.get("created").cloned().unwrap_or_else(|| json!(crate::translate::responses::now_unix())),
         "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
         "usage": openai_usage

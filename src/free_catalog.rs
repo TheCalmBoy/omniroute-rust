@@ -579,6 +579,31 @@ pub fn baseline_free_model(provider: &str, model: &str) -> bool {
     ))
 }
 
+/// Is this provider/model marked discontinued in the baseline
+/// (status != active or disabledBy)? That flag records a free offer
+/// ending, not proof the model retired — so it must never delete a
+/// seed, but a probe must not *choose* such an id when asking the
+/// upstream (models listing) can name a live one instead.
+pub fn baseline_discontinued(provider: &str, model: &str) -> bool {
+    static SET: std::sync::OnceLock<std::collections::HashSet<(String, String)>> =
+        std::sync::OnceLock::new();
+    let set = SET.get_or_init(|| {
+        let mut out = std::collections::HashSet::new();
+        for entry in &baseline().providers {
+            for m in &entry.models {
+                if m.status != "active" || m.disabled_by.is_some() {
+                    out.insert((entry.id.clone(), m.id.clone()));
+                }
+            }
+        }
+        out
+    });
+    set.contains(&(
+        exact_catalog_provider_id(provider).to_string(),
+        model.to_string(),
+    ))
+}
+
 /// Load an overlay/local document from disk. Missing file is normal
 /// (`Ok(None)`); a present-but-invalid file is an error the caller turns
 /// into a warning — fail-soft, keep the last good layers.

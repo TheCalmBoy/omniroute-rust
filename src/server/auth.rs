@@ -23,7 +23,10 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(|v| {
+            let (scheme, rest) = v.split_once(char::is_whitespace)?;
+            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+        })
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
@@ -39,25 +42,42 @@ fn operator_session(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
 }
 
 /// Name of the dashboard API key (or the static master key) that admitted an
-/// inference request. `None` when access is open (nothing configured) or when
-/// the credential does not resolve to a managed key.
+/// inference request. A bearer key wins over an operator session cookie
+/// riding along on the same request: keyed traffic must attribute to the
+/// key, not to "dashboard operator". `None` when access is open (nothing
+/// configured) or when the credential does not resolve.
 pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
+    if let Some(key) = bearer(headers) {
+        if let Some(entry) = state.api_keys.by_key(&key) {
+            if entry.is_active_at(crate::server::security::now_ms()) {
+                let name = entry.name.trim();
+                return Some(if name.is_empty() { entry.id } else { name.to_string() });
+            }
+        }
+        if let Some(expected) = state.config.api_key.as_deref() {
+            if crate::constant_time_eq(&key, expected) {
+                return Some("master key".to_string());
+            }
+        }
+    }
     if operator_session(state, headers) {
         return Some("dashboard operator".to_string());
     }
-    let key = bearer(headers)?;
-    if let Some(entry) = state.api_keys.by_key(&key) {
-        if entry.is_active_at(crate::server::security::now_ms()) {
-            let name = entry.name.trim();
-            return Some(if name.is_empty() { entry.id } else { name.to_string() });
-        }
-    }
-    if let Some(expected) = state.config.api_key.as_deref() {
-        if crate::constant_time_eq(&key, expected) {
-            return Some("master key".to_string());
-        }
-    }
     None
+}
+
+/// Id of the dashboard API key that admitted an inference request, for
+/// spend attribution and `noLog` in `log_request`. `None` for the master
+/// key, an operator session, or open access. Resolved the same way
+/// `inference_requester` resolves its display name, so the log row's
+/// requester and its spend attribution can never disagree.
+pub fn inference_api_key_id(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
+    let key = bearer(headers)?;
+    state
+        .api_keys
+        .by_key(&key)
+        .filter(|entry| entry.is_active_at(crate::server::security::now_ms()))
+        .map(|entry| entry.id)
 }
 
 /// Inference authorization: admitted keys = managed enabled key, or the
@@ -131,14 +151,18 @@ pub fn client_ip_trusted(
 ) -> std::net::IpAddr {
     if is_trusted_proxy_peer(remote.ip(), trusted_proxies) {
         for name in ["x-forwarded-for", "x-real-ip"] {
-            if let Some(first) = headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.split(',').next())
-                .map(str::trim)
-            {
-                if let Ok(ip) = first.parse::<std::net::IpAddr>() {
-                    return ip;
+            if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
+                let entries: Vec<std::net::IpAddr> = raw
+                    .split(',')
+                    .filter_map(|part| part.trim().parse().ok())
+                    .collect();
+                if let Some(ip) = entries
+                    .iter()
+                    .rev()
+                    .find(|ip| !ip.is_loopback() && !is_trusted_proxy_peer(**ip, trusted_proxies))
+                    .or_else(|| entries.first())
+                {
+                    return *ip;
                 }
             }
         }
@@ -181,7 +205,7 @@ pub fn model_access_entry(state: &Arc<AppState>, headers: &HeaderMap) -> Option<
     if !entry.is_active_at(crate::server::security::now_ms()) {
         return None;
     }
-    if entry.model_access_mode != "restricted" || entry.role == "admin" {
+    if entry.role == "admin" || entry.model_access_mode == "all" {
         return None;
     }
     Some(entry)
@@ -258,6 +282,7 @@ pub fn management_allowed(
     let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
     if state.config.api_key.is_none()
         && keys_empty
+        && !state.api_keys.ever_configured()
         && !state.auth.login_enabled
     {
         return Ok(()); // nothing configured → local dev default
@@ -362,7 +387,11 @@ pub fn require_operator(
         return Ok(());
     }
     let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
-    if state.config.api_key.is_none() && keys_empty && !state.auth.login_enabled {
+    if state.config.api_key.is_none()
+        && keys_empty
+        && !state.api_keys.ever_configured()
+        && !state.auth.login_enabled
+    {
         return Ok(()); // local-dev default, same policy as management
     }
     // An invalid/expired session token is 401 (log in again); a
@@ -405,6 +434,17 @@ mod tests {
             );
         }
         headers
+    }
+
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "bearer sk-test".parse().unwrap(),
+        );
+        assert_eq!(bearer(&headers).as_deref(), Some("sk-test"));
     }
 
     #[test]
@@ -474,5 +514,66 @@ mod tests {
             &headers_with_bearer(Some("sess_bogus"))
         ));
         assert!(inference_allowed(&state, &headers_with_bearer(Some(""))));
+    }
+}
+
+#[cfg(test)]
+mod roxy3_tests {
+    use super::*;
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        for value in ["Bearer tok", "bearer tok", "BEARER  tok"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                value.parse().unwrap(),
+            );
+            assert_eq!(bearer_of(&headers).as_deref(), Some("tok"), "{value}");
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer".parse().unwrap());
+        assert_eq!(bearer_of(&headers), None);
+    }
+
+    #[test]
+    fn keyed_request_attributes_to_the_key_not_the_operator_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let created = state
+            .api_keys
+            .try_create("prod-main", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let token = state.auth.login("CHANGEME").expect("default password logs in");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", created.key).parse().unwrap(),
+        );
+        headers.insert(
+            axum::http::header::COOKIE,
+            format!("omniroute_session={token}").parse().unwrap(),
+        );
+        assert_eq!(
+            inference_requester(&state, &headers).as_deref(),
+            Some("prod-main")
+        );
+        assert_eq!(
+            inference_api_key_id(&state, &headers).as_deref(),
+            Some(created.id.as_str())
+        );
+        // Session alone still attributes to the operator, with no key id.
+        let mut session_only = HeaderMap::new();
+        session_only.insert(
+            axum::http::header::COOKIE,
+            format!("omniroute_session={token}").parse().unwrap(),
+        );
+        assert_eq!(
+            inference_requester(&state, &session_only).as_deref(),
+            Some("dashboard operator")
+        );
+        assert_eq!(inference_api_key_id(&state, &session_only), None);
     }
 }

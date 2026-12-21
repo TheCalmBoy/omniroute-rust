@@ -50,6 +50,27 @@ pub enum UpstreamError {
     BodyTooLarge { limit: usize },
 }
 
+impl UpstreamError {
+    /// True when the request provably never reached the upstream
+    /// (connect/DNS/proxy-setup phase), so replaying a non-idempotent
+    /// create on a sibling account cannot duplicate it.
+    pub fn is_connect_phase(&self) -> bool {
+        match self {
+            Self::Reqwest(e) => e.is_connect(),
+            Self::Transport(msg) => {
+                msg.starts_with("proxy connect failed")
+                    || msg.starts_with("proxy CONNECT refused")
+                    || msg.starts_with("proxy CONNECT timed out")
+                    || msg.starts_with("proxy closed during CONNECT")
+                    || msg.starts_with("tunnel handshake failed")
+                    || msg.contains("resolves to an internal address")
+            }
+            _ => false,
+        }
+    }
+}
+
+
 /// Cap for a non-2xx diagnostic body. Error envelopes are small; anything
 /// past this is truncated with a marker (see `error_text`) rather than
 /// buffered whole, so a hostile or broken upstream cannot OOM the gateway
@@ -714,7 +735,14 @@ async fn connect_tunnel_send(
     } else {
         format!("{target_host}:{target_port}")
     };
-    let timeout = Duration::from_millis(timeout_ms.max(1));
+    // timeout_ms == 0 means no total-lifetime cap: the caller governs
+    // the stream with its own idle/readiness timers (a total cap here
+    // killed healthy long streams mid-flight).
+    let timeout = if timeout_ms == 0 {
+        Duration::from_secs(86_400)
+    } else {
+        Duration::from_millis(timeout_ms)
+    };
     // Tunnel setup gets the connect budget, not the whole request budget:
     // a proxy trickling its CONNECT head byte by byte must not hold the
     // dispatch for the (minutes-long) streaming timeout.
@@ -1154,10 +1182,16 @@ impl UpstreamClient {
         if let Some(b) = body {
             req = req.body(b);
         }
-        let response = req
-            .timeout(Duration::from_millis(timeout_ms))
-            .send()
-            .await?;
+        // timeout_ms == 0: no reqwest total timeout (it spans connect
+        // through body-read, so it is a stream-lifetime cap, not a
+        // time-to-headers cap). Callers racing headers + governing
+        // body idle themselves pass 0.
+        let req = if timeout_ms > 0 {
+            req.timeout(Duration::from_millis(timeout_ms))
+        } else {
+            req
+        };
+        let response = req.send().await?;
         Ok(UpstreamResponse::from_reqwest(response))
     }
 
@@ -1242,24 +1276,56 @@ impl UpstreamClient {
         if let Some(b) = body {
             req = req.body(b);
         }
-        let response = req
-            .timeout(Duration::from_millis(timeout_ms))
-            .send()
-            .await?;
+        // timeout_ms == 0: no reqwest total timeout (it spans connect
+        // through body-read, so it is a stream-lifetime cap, not a
+        // time-to-headers cap). Callers racing headers + governing
+        // body idle themselves pass 0.
+        let req = if timeout_ms > 0 {
+            req.timeout(Duration::from_millis(timeout_ms))
+        } else {
+            req
+        };
+        let response = req.send().await?;
         Ok(UpstreamResponse::from_reqwest(response))
     }
 }
 
+/// The one API-root derivation chat, aux (embeddings/rerank/…) and
+/// models-listing URLs all share. Three private derivations disagreed
+/// for 15 registry bases: bare hosts got `/v1/chat/completions` +
+/// `/v1/models` but bare `/embeddings`, and a tenant segment after
+/// `/v1/` (gitlawb `.../v1/xiaomi-mimo`) was kept by chat, dropped by
+/// models, and kept differently by aux. Rules: strip a trailing
+/// chat/messages/responses/models path; a bare host gains `/v1`; an
+/// already-versioned or pathed base is its own root (tenant segments
+/// preserved, never truncated at the first `/v1/`).
+pub fn api_root(base: &str) -> String {
+    let mut b = base.trim_end_matches('/').to_string();
+    for suffix in ["/chat/completions", "/messages", "/responses", "/completions", "/models"] {
+        if let Some(stripped) = b.strip_suffix(suffix) {
+            b = stripped.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    let after_scheme = b.split("://").nth(1).unwrap_or(&b);
+    if !after_scheme.contains('/') {
+        format!("{b}/v1")
+    } else {
+        b
+    }
+}
+
 /// Parity: `normalizeOpenAIChatUrl`
-/// (`open-sse/executors/default/urlNormalizers.ts`). A base that already
-/// carries a chat path is used as-is; `.../v1` gains `/chat/completions`;
-/// anything else gains `/v1/chat/completions`.
+/// (`open-sse/executors/default/urlNormalizers.ts`), on the shared
+/// [`api_root`]: a base that already carries a chat path is used as-is;
+/// a versioned root gains `/chat/completions`; an unversioned pathed
+/// base keeps the historical `/v1/chat/completions` insertion.
 fn normalize_openai_chat_url(base: &str) -> String {
     let b = base.trim_end_matches('/');
     if b.ends_with("/chat/completions") || b.ends_with("/responses") || b.ends_with("/chat") {
         b.to_string()
-    } else if b.ends_with("/v1") {
-        format!("{b}/chat/completions")
+    } else if b.ends_with("/v1") || b.contains("/v1/") || !b.split("://").nth(1).unwrap_or(b).contains('/') {
+        format!("{}/chat/completions", api_root(b))
     } else {
         format!("{b}/v1/chat/completions")
     }
@@ -1425,7 +1491,10 @@ pub fn build_upstream_request(
         None => {
             return Err(ApiError::new(
                 500,
-                format!("no upstream configured for provider '{provider}'"),
+                format!(
+                    "no upstream configured for provider '{provider}': set the connection's base URL (for example {})",
+                    crate::registry::example_base_url(provider)
+                ),
             ))
         }
     };
@@ -1439,6 +1508,32 @@ pub fn build_upstream_request(
     } else {
         base.trim_end_matches('/')
     };
+
+    // Placeholder bases are templates, not endpoints: never dial
+    // literal braces (`{account}`, `{region}`) on any lane. Guards at
+    // write/config time miss stored/imported rows and overrides, so
+    // the executor — the last common funnel — refuses.
+    if base.contains('{') || base.contains('}') {
+        return Err(ApiError::new(
+            500,
+            format!(
+                "provider '{provider}' base URL still contains a placeholder ({base}); set the connection's real base URL (for example https://<your-account>.snowflakecomputing.com/api/v2 or your Databricks workspace URL)"
+            ),
+        ));
+    }
+    // Search providers have no chat endpoint: building one invents
+    // `https://api.tavily.com/v1/chat/completions` (and brave without
+    // its subscription-token header). Refuse locally, naming the
+    // surface that does exist. Header-only callers (models listing,
+    // quota) already skip search providers before reaching here.
+    if crate::search::SearchKind::for_provider(provider).is_some() {
+        return Err(ApiError::new(
+            400,
+            format!(
+                "provider '{provider}' is a search provider with no chat endpoint; use /v1/search"
+            ),
+        ));
+    }
 
     // The caller resolved this attempt's credential: a managed account's
     // own key, the free lane's `public`/keyed choice, or — only when no
@@ -2146,6 +2241,52 @@ mod tests {
             },
         );
         c
+    }
+
+    #[test]
+    fn placeholder_bases_and_search_chat_are_refused_locally() {
+        let c = cfg();
+        let reg = Registry::new(static_registry());
+        let openai = reg.get("openai").unwrap();
+        for base in [
+            "https://api.example.com/accounts/{account}/v1",
+            "https://{region}.api.example.com/v1",
+        ] {
+            let err = build_upstream_request(
+                &c, &reg, &openai, "openai", "gpt-4o", false,
+                Some("sk-test".into()), Some(base.into()),
+            )
+            .unwrap_err();
+            assert!(err.message.contains("placeholder"), "{base}: {}", err.message);
+        }
+        let tavily = reg.get("tavily").unwrap();
+        let err = build_upstream_request(
+            &c, &reg, &tavily, "tavily", "search", false,
+            Some("sk-test".into()), None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("/v1/search"), "{}", err.message);
+    }
+
+    #[test]
+    fn api_root_agrees_across_chat_aux_and_models() {
+        for (base, root) in [
+            ("https://api.dify.ai", "https://api.dify.ai/v1"),
+            ("https://api.deepinfra.com/v1/openai/chat/completions", "https://api.deepinfra.com/v1/openai"),
+            ("https://opengateway.gitlawb.com/v1/xiaomi-mimo", "https://opengateway.gitlawb.com/v1/xiaomi-mimo"),
+            ("https://api.openai.com/v1/chat/completions", "https://api.openai.com/v1"),
+            ("https://generativelanguage.googleapis.com/v1beta/models", "https://generativelanguage.googleapis.com/v1beta"),
+        ] {
+            assert_eq!(api_root(base), root, "{base}");
+        }
+        assert_eq!(
+            normalize_openai_chat_url("https://opengateway.gitlawb.com/v1/xiaomi-mimo"),
+            "https://opengateway.gitlawb.com/v1/xiaomi-mimo/chat/completions"
+        );
+        assert_eq!(
+            normalize_openai_chat_url("https://api.dify.ai"),
+            "https://api.dify.ai/v1/chat/completions"
+        );
     }
 
     #[test]

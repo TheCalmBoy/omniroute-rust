@@ -126,9 +126,19 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // multimodal generation surfaces (single-provider passthrough)
         .route("/v1/images/generations", post(chat::passthrough_images_generations))
         .route("/v1/images/edits", post(chat::passthrough_images_edits))
+        .route("/v1/images/variations", post(chat::passthrough_images_variations))
         .route("/v1/images/upscale", post(chat::passthrough_images_upscale))
         .route("/v1/videos", post(chat::passthrough_videos))
         .route("/v1/videos/generations", post(chat::passthrough_videos_generations))
+        .route(
+            "/v1/videos/{id}",
+            get(chat::passthrough_videos_get).delete(chat::passthrough_videos_delete),
+        )
+        .route("/v1/videos/{id}/content", get(chat::passthrough_videos_content))
+        .route("/v1/uploads", post(chat::passthrough_uploads_create))
+        .route("/v1/uploads/{id}/parts", post(chat::passthrough_uploads_part))
+        .route("/v1/uploads/{id}/complete", post(chat::passthrough_uploads_complete))
+        .route("/v1/uploads/{id}/cancel", post(chat::passthrough_uploads_cancel))
         .route("/v1/music/generations", post(chat::passthrough_music_generations))
         .route("/v1/search", post(chat::passthrough_search))
         .route("/v1/audio/transcriptions", post(chat::passthrough_audio_transcriptions))
@@ -244,6 +254,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .merge(backup_admin::router())
         .route("/v1/admin/service/restart", post(admin::service_restart))
         .route("/v1/admin/service/stop", post(admin::service_stop))
+        .route("/v1/admin/service/stop-token", post(admin::service_stop_token))
         // embedded web dashboard + PWA shell
         .route("/dashboard", get(dashboard::index))
         .route("/dashboard/{*path}", get(dashboard::asset))
@@ -286,12 +297,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             state.clone(),
             host_and_csrf_guard,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            inference_auth_guard,
+        ))
         .layer(axum::middleware::from_fn(request_id))
         .with_state(state)
 }
 
-/// Correlation id for one inbound request, stored in extensions for
-/// handlers/log lines and echoed as `x-request-id`. An inbound id is
+/// Correlation id for one inbound request, stored in extensions and
+/// in the `CURRENT_REQUEST_ID` task-local (so `ApiError` bodies adopt
+/// it instead of minting a second id), and echoed as `x-request-id`. An inbound id is
 /// honoured only in a conservative shape (bounded, printable token
 /// characters) so it is safe to log and reflect; anything else is
 /// replaced with a fresh id. `traceparent` is echoed when it has
@@ -341,7 +357,9 @@ async fn request_id(
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let started = std::time::Instant::now();
-    let mut response = next.run(req).await;
+    let mut response = crate::errors::CURRENT_REQUEST_ID
+        .scope(id.clone(), next.run(req))
+        .await;
     // A handler-set id (ApiError mints one its body carries) wins over
     // the middleware id, so header and body stay correlated.
     if !response.headers().contains_key("x-request-id") {
@@ -356,14 +374,38 @@ async fn request_id(
             }
         }
     }
-    tracing::debug!(
-        request_id = %id,
-        %method,
-        %path,
-        status = response.status().as_u16(),
-        latency_ms = started.elapsed().as_millis() as u64,
-        "request complete"
-    );
+    // Access log: visible at the default `info` level for anything an
+    // operator would ask about (mutations, inference, failures), but
+    // dashboard/health polling GETs stay at debug so a stock install
+    // does not journal a line every few seconds forever. For streams
+    // latency_ms is time-to-headers; the pump outlives this line.
+    let status = response.status().as_u16();
+    let poll = method == axum::http::Method::GET
+        && status < 400
+        && (path == "/healthz"
+            || path == "/livez"
+            || path == "/readyz"
+            || path.starts_with("/api/health")
+            || path.starts_with("/dashboard"));
+    if poll {
+        tracing::debug!(
+            request_id = %id,
+            %method,
+            path = %crate::sanitize_log_field(&path),
+            status,
+            latency_ms = started.elapsed().as_millis() as u64,
+            "request complete"
+        );
+    } else {
+        tracing::info!(
+            request_id = %id,
+            %method,
+            path = %crate::sanitize_log_field(&path),
+            status,
+            latency_ms = started.elapsed().as_millis() as u64,
+            "request complete"
+        );
+    }
     response
 }
 
@@ -382,6 +424,54 @@ async fn request_id(
 /// dashboard is same-origin, so it never trips this; a cross-site form or
 /// fetch riding the session cookie does. No-Origin clients (curl, SDKs)
 /// are unaffected.
+
+/// Inference auth from headers BEFORE the body extractor buffers
+/// anything: `ApiBytes` extraction ran before handler auth, so an
+/// unauthenticated client could make the gateway buffer up to the
+/// body cap (and gzip-decode it) before being refused. Handlers keep
+/// their own `auth::require` (same verdict); this only moves the
+/// refusal earlier for body-carrying inference routes.
+async fn inference_auth_guard(
+    axum::extract::State(state): axum::extract::State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let path = req.uri().path();
+    let inference = req.method() == axum::http::Method::POST
+        && matches!(
+            path,
+            "/v1/chat/completions"
+                | "/v1/completions"
+                | "/v1/messages"
+                | "/v1/messages/count_tokens"
+                | "/v1/responses"
+                | "/v1/embeddings"
+                | "/v1/rerank"
+                | "/v1/moderations"
+                | "/v1/search"
+                | "/v1/files"
+                | "/v1/batches"
+                | "/v1/uploads"
+        )
+        || (req.method() == axum::http::Method::POST
+            && (path.starts_with("/v1/images/")
+                || path.starts_with("/v1/videos")
+                || path.starts_with("/v1/music/")
+                || path.starts_with("/v1/audio/")
+                || path.starts_with("/v1/uploads/")
+                || path == "/v1/speech-to-text"
+                || path == "/v1/text-to-speech"
+                || path == "/v1/ocr"
+                || path.ends_with("/cancel")));
+    if inference {
+        if let Err(e) = auth::require(&state, req.headers()) {
+            return e.into_response();
+        }
+    }
+    next.run(req).await
+}
+
 async fn host_and_csrf_guard(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: axum::extract::Request,
@@ -411,7 +501,7 @@ async fn host_and_csrf_guard(
     }
     if let Some(host) = host.as_deref() {
         if !host_allowed(&state, host, host_raw.as_deref()) {
-            tracing::warn!(host, "rejected request with non-allowlisted Host header");
+            tracing::warn!(host = %crate::sanitize_log_field(host), "rejected request with non-allowlisted Host header");
             return crate::errors::ApiError::new(
                 403,
                 "host not allowed: set OMNIROUTE_ALLOWED_HOSTS to accept this hostname",

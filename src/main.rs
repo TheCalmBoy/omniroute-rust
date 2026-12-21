@@ -8,7 +8,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Parser)]
 #[command(
     name = "omniroute",
-    version = omniroute_rust::VERSION,
+    version = omniroute_rust::VERSION_LONG,
     about = "OmniRoute AI gateway (Rust rewrite): one endpoint, multi-provider routing with quota-aware fallback"
 )]
 struct Cli {
@@ -199,6 +199,20 @@ fn init_tracing() {
         eprintln!("warning: invalid log filter {wanted:?} ({e}); falling back to info");
         EnvFilter::new("info")
     });
+    // Panics get a structured log line with the correlation id of
+    // the request being served, instead of only the default payload.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let request_id = omniroute_rust::errors::CURRENT_REQUEST_ID
+            .try_with(|id| id.clone())
+            .unwrap_or_default();
+        tracing::error!(
+            request_id = %request_id,
+            panic = %omniroute_rust::sanitize_log_field(&info.to_string()),
+            "panic"
+        );
+        default_hook(info);
+    }));
     let _ = fmt()
         // ANSI escapes only on a terminal: piped/journal logs stay
         // grep-able plain text.

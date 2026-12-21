@@ -26,6 +26,8 @@ sed -e "s/@PKGVER@/$pkgver/g" \
     -e "s/@PKGREL@/$pkgrel/g" \
     -e "s/@SHA256@/$bin_sha256/g" \
     "$workspace/packaging/arch/PKGBUILD.in" > "$arch_dir/PKGBUILD"
+# makepkg embeds the install= scriptlet from beside the PKGBUILD.
+cp "$workspace/packaging/arch/omniroute-rust.install" "$arch_dir/"
 
 if ! id builder >/dev/null 2>&1; then
   useradd --create-home builder
@@ -44,4 +46,9 @@ if grep -q ' E: ' <<<"$namcap_out"; then
 fi
 runuser -u builder -- bash -c 'cd "$1" && unset OMNIROUTE_BIN_SOURCE && makepkg --printsrcinfo > .SRCINFO' _ "$arch_dir"
 pacman -U --noconfirm "$pkgfile"
-omniroute --version
+# Smoke: the binary must identify its exact build (version+commit),
+# and the shipped unit must parse under the distro systemd.
+omniroute --version | grep -E '^omniroute [0-9]+\.[0-9]+\.[0-9]+\+'
+systemd-analyze verify /usr/lib/systemd/user/omniroute-rust.service
+test -f /usr/lib/user-tmpfiles.d/omniroute-rust.conf
+test -f /usr/share/licenses/omniroute-rust-bin/THIRD-PARTY-NOTICES.md

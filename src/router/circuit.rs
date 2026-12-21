@@ -187,7 +187,10 @@ pub struct ModelCooldownRow {
 /// Store of per-connection health, keyed by provider id; model-level bans use
 /// `provider|model` keys.
 pub struct CircuitStore {
-    map: DashMap<String, ConnHealth>,
+    map: std::sync::Arc<DashMap<String, ConnHealth>>,
+    /// In-flight per provider|model, so load-aware ordering can tell
+    /// two models of one provider apart.
+    model_inflight: std::sync::Arc<DashMap<String, i64>>,
     /// per-connection concurrency cap (DEFAULT_API_LIMITS.concurrentRequests)
     concurrency_limit: std::sync::atomic::AtomicI64,
 }
@@ -227,12 +230,12 @@ fn extend_cooldown(slot: &mut Option<Instant>, until: Instant) {
 
 impl CircuitStore {
     pub fn new() -> Self {
-        Self { map: DashMap::new(), concurrency_limit: std::sync::atomic::AtomicI64::new(crate::config::DEFAULT_RATE_CONCURRENCY) }
+        Self { map: std::sync::Arc::new(DashMap::new()), model_inflight: std::sync::Arc::new(DashMap::new()), concurrency_limit: std::sync::atomic::AtomicI64::new(crate::config::DEFAULT_RATE_CONCURRENCY) }
     }
 
     /// Build with explicit limits (loaded from env/config).
     pub fn with_limits(concurrency_limit: i64) -> Self {
-        Self { map: DashMap::new(), concurrency_limit: std::sync::atomic::AtomicI64::new(concurrency_limit) }
+        Self { map: std::sync::Arc::new(DashMap::new()), model_inflight: std::sync::Arc::new(DashMap::new()), concurrency_limit: std::sync::atomic::AtomicI64::new(concurrency_limit) }
     }
 
     pub fn set_concurrency_limit(&self, limit: i64) {
@@ -253,9 +256,11 @@ impl CircuitStore {
     /// request finishes, and labelling it `provider_down` misreported a busy
     /// provider as broken.
     pub fn is_saturated(&self, provider: &str) -> bool {
-        self.map
-            .get(provider)
-            .is_some_and(|h| h.in_flight >= self.concurrency_limit())
+        self.concurrency_limit() > 0
+            && self
+                .map
+                .get(provider)
+                .is_some_and(|h| h.in_flight >= self.concurrency_limit())
     }
 
     pub fn is_available(&self, provider: &str) -> bool {
@@ -267,7 +272,7 @@ impl CircuitStore {
             if h.breaker_open_until.is_some_and(|u| now < u) {
                 return false;
             }
-            if h.in_flight >= self.concurrency_limit() {
+            if self.concurrency_limit() > 0 && h.in_flight >= self.concurrency_limit() {
                 return false;
             }
         }
@@ -354,7 +359,7 @@ impl CircuitStore {
             _ => Duration::from_secs(30),
         };
         if let Some(retry_after) = retry_after {
-            cooldown = cooldown.max(clamp_retry_after(retry_after));
+            cooldown = clamp_retry_after(retry_after);
         }
         extend_cooldown(&mut h.cooldown_until, now + cooldown);
         h.penalty_at = Some(now);
@@ -427,7 +432,7 @@ impl CircuitStore {
             _ => Duration::from_secs(30),
         };
         if let Some(retry_after) = retry_after {
-            cooldown = cooldown.max(clamp_retry_after(retry_after));
+            cooldown = clamp_retry_after(retry_after);
         }
         extend_cooldown(&mut h.cooldown_until, now + cooldown);
         h.penalty_at = Some(now);
@@ -513,7 +518,7 @@ impl CircuitStore {
                 _ => cooldown_for(kind, is_local),
             };
             if let Some(retry_after) = retry_after {
-                cooldown = cooldown.max(clamp_retry_after(retry_after));
+                cooldown = clamp_retry_after(retry_after);
             }
             extend_cooldown(&mut h.cooldown_until, now + cooldown);
             h.penalty_at = Some(now);
@@ -624,9 +629,11 @@ impl CircuitStore {
     /// Atomically claim the single half-open probe slot for a provider.
     /// One probe per cooldown episode across *all* concurrent requests;
     /// the claim expires so a probe that never reports cannot wedge it.
-    pub fn try_claim_probe(&self, provider: &str) -> bool {
+    /// Claim scoped to provider+model: one model's probe must not
+    /// starve a sibling model's (or account's) probe for 60s.
+    pub fn try_claim_probe(&self, provider: &str, model: &str) -> bool {
         let now = Instant::now();
-        let mut h = self.entry(provider);
+        let mut h = self.entry(&format!("probe:{provider}|{model}"));
         if h.probe_claim_until.is_some_and(|u| now < u) {
             return false;
         }
@@ -636,10 +643,14 @@ impl CircuitStore {
 
     pub fn release_probe(&self, key: &str) {
         let bare = key.split('#').next().unwrap_or(key);
-        if bare != key {
-            if let Some(mut h) = self.map.get_mut(bare) {
-                h.probe_claim_until = None;
+        let prefix = format!("probe:{bare}|");
+        for mut e in self.map.iter_mut() {
+            if e.key().starts_with(&prefix) {
+                e.probe_claim_until = None;
             }
+        }
+        if let Some(mut h) = self.map.get_mut(bare) {
+            h.probe_claim_until = None;
         }
     }
 
@@ -710,9 +721,24 @@ impl CircuitStore {
             return true;
         }
         let limit = self.concurrency_limit();
-        entries
-            .iter()
-            .any(|(_, inflight, blocked, _)| *blocked <= 0 && *inflight < limit)
+        entries.iter().any(|(_, inflight, blocked, _)| {
+            *blocked <= 0 && (limit <= 0 || *inflight < limit)
+        })
+    }
+
+    /// True when every account is merely concurrency-saturated (no
+    /// cooldown/breaker): the request should queue, not soft-skip
+    /// into the single half-open prober.
+    pub fn provider_only_saturated(&self, provider: &str) -> bool {
+        let limit = self.concurrency_limit();
+        if limit <= 0 {
+            return false;
+        }
+        let entries = self.provider_entries(provider);
+        !entries.is_empty()
+            && entries
+                .iter()
+                .all(|(_, inflight, blocked, _)| *blocked <= 0 && *inflight >= limit)
     }
 
     /// Soonest provider-level unblock (0 when any account is usable).
@@ -772,15 +798,47 @@ impl CircuitStore {
 
     /// RAII counterpart of [`Self::begin_request`]: the counter is released
     /// when the guard drops, including when the future is cancelled.
-    pub fn begin_request_guard(&self, provider: &str) -> InFlightGuard<'_> {
+    pub fn begin_request_guard(&self, provider: &str) -> InFlightGuard {
         self.begin_request(provider);
-        InFlightGuard { store: self, provider: provider.to_string() }
+        InFlightGuard {
+            map: self.map.clone(),
+            model_inflight: self.model_inflight.clone(),
+            provider: provider.to_string(),
+            model_key: None,
+        }
+    }
+
+    pub fn begin_request_guard_for_model(&self, provider: &str, model: &str) -> InFlightGuard {
+        self.begin_request(provider);
+        let model_key = format!("{}|{model}", provider.split('#').next().unwrap_or(provider));
+        *self.model_inflight.entry(model_key.clone()).or_insert(0) += 1;
+        InFlightGuard {
+            map: self.map.clone(),
+            model_inflight: self.model_inflight.clone(),
+            provider: provider.to_string(),
+            model_key: Some(model_key),
+        }
+    }
+
+    pub fn inflight_for_model(&self, provider: &str, model: &str) -> i64 {
+        self.model_inflight
+            .get(&format!("{provider}|{model}"))
+            .map(|v| *v)
+            .unwrap_or(0)
     }
 
     /// Atomic concurrency-cap claim: `None` when the account is already at
     /// its in-flight limit, so concurrent dispatches cannot all pass a
     /// check none of them has been charged for.
-    pub fn try_begin_request_guard(&self, provider: &str) -> Option<InFlightGuard<'_>> {
+    pub fn try_begin_request_guard(&self, provider: &str) -> Option<InFlightGuard> {
+        self.try_begin_request_guard_for_model(provider, None)
+    }
+
+    pub fn try_begin_request_guard_for_model(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+    ) -> Option<InFlightGuard> {
         let limit = self.concurrency_limit();
         {
             let mut h = self.entry(provider);
@@ -789,7 +847,17 @@ impl CircuitStore {
             }
             h.in_flight += 1;
         }
-        Some(InFlightGuard { store: self, provider: provider.to_string() })
+        let model_key = model.map(|model| {
+            let key = format!("{}|{model}", provider.split('#').next().unwrap_or(provider));
+            *self.model_inflight.entry(key.clone()).or_insert(0) += 1;
+            key
+        });
+        Some(InFlightGuard {
+            map: self.map.clone(),
+            model_inflight: self.model_inflight.clone(),
+            provider: provider.to_string(),
+            model_key,
+        })
     }
 
     pub fn end_request(&self, provider: &str) {
@@ -861,7 +929,7 @@ impl CircuitStore {
             .iter()
             .filter(|e| {
                 let k = e.key();
-                !k.starts_with("cool:") && !k.starts_with("ban:") && !k.starts_with("mcool-acc:")
+                !k.starts_with("cool:") && !k.starts_with("ban:") && !k.starts_with("mcool-acc:") && !k.starts_with("probe:")
             })
             .filter_map(|e| {
                 let cooldown_ms = e
@@ -1019,6 +1087,7 @@ impl CircuitStore {
                 if key.starts_with("cool:")
                     || key.starts_with("ban:")
                     || key.starts_with("mcool-acc:")
+                    || key.starts_with("probe:")
                 {
                     continue;
                 }
@@ -1056,7 +1125,7 @@ impl CircuitStore {
         let mut out: Vec<(String, i64, i64)> = self
             .map
             .iter()
-            .filter(|e| !e.key().contains('|') && !e.key().starts_with("cool:"))
+            .filter(|e| !e.key().contains('|') && !e.key().starts_with("cool:") && !e.key().starts_with("probe:"))
             .map(|e| {
                 let cd = e
                     .cooldown_until
@@ -1352,14 +1421,25 @@ mod model_ban_probe {
 /// This guard makes the accounting correct for every exit path — including
 /// cancellation and panics — instead of only the ones that run to
 /// completion.
-pub struct InFlightGuard<'a> {
-    store: &'a CircuitStore,
+/// Owned (no borrow): clone it into an `Arc` for the stream pump so
+/// the slot stays held for the whole stream, not just to headers.
+pub struct InFlightGuard {
+    map: std::sync::Arc<DashMap<String, ConnHealth>>,
+    model_inflight: std::sync::Arc<DashMap<String, i64>>,
     provider: String,
+    model_key: Option<String>,
 }
 
-impl Drop for InFlightGuard<'_> {
+impl Drop for InFlightGuard {
     fn drop(&mut self) {
-        self.store.end_request(&self.provider);
+        if let Some(mut h) = self.map.get_mut(&self.provider) {
+            h.in_flight = (h.in_flight - 1).max(0);
+        }
+        if let Some(key) = &self.model_key {
+            if let Some(mut v) = self.model_inflight.get_mut(key) {
+                *v = (*v - 1).max(0);
+            }
+        }
     }
 }
 
@@ -1484,10 +1564,10 @@ mod breaker_recovery_tests {
     #[test]
     fn half_open_probe_is_single_flight() {
         let store = CircuitStore::new();
-        assert!(store.try_claim_probe("alpha"));
-        assert!(!store.try_claim_probe("alpha"), "second probe must be refused");
+        assert!(store.try_claim_probe("alpha", "m"));
+        assert!(!store.try_claim_probe("alpha", "m"), "second probe must be refused");
         store.record_success("alpha#conn-1");
-        assert!(store.try_claim_probe("alpha"), "outcome releases the claim");
+        assert!(store.try_claim_probe("alpha", "m"), "outcome releases the claim");
     }
 
     #[test]

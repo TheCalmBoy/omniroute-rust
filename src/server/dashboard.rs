@@ -90,7 +90,7 @@ async fn cached_dashboard_body(
         }
         Err(e) => {
             tracing::warn!(error = %e, "dashboard compute panicked");
-            bytes::Bytes::from_static(br#"{"error":"dashboard compute failed"}"#)
+            bytes::Bytes::from(crate::errors::ApiError::new(500, "dashboard compute failed").to_json().to_string())
         }
     }
 }
@@ -443,24 +443,14 @@ pub async fn asset(Path(path): Path<String>, headers: HeaderMap) -> axum::respon
         // so a zh preference silently rendered English.
         "locales/zh.json" => ("application/json", LOCALE_PACKS.iter().find(|(c, _)| *c == "zh-CN").map(|(_, p)| *p).unwrap_or("{}")),
         _ if is_asset_path(&path) => {
-            return (
-                StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "application/json")],
-                r#"{"error":{"message":"not found","type":"not_found","code":"unknown_route"}}"#,
-            )
-                .into_response()
+            return crate::errors::ApiError::not_found_unknown_route(&path).into()
         }
         // Client routes: `/dashboard/<section>[/<item>]` are real paths.
         // Serve the shell so the JS can resolve the page, same as Next.js
         // serving `page.tsx`. A section we don't know is a true 404.
         _ if is_dashboard_route(&path) => return dashboard_shell(&headers),
         _ => {
-            return (
-                StatusCode::NOT_FOUND,
-                [(header::CONTENT_TYPE, "application/json")],
-                r#"{"error":{"message":"not found","type":"not_found","code":"unknown_route"}}"#,
-            )
-                .into_response()
+            return crate::errors::ApiError::not_found_unknown_route(&path).into()
         }
     };
     asset_response(&headers, ctype, body.as_bytes(), "no-cache")
@@ -595,8 +585,8 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
         axum::Json(serde_json::json!({
             "pid": std::process::id(),
             "version": crate::VERSION,
-            // Counters below are boot-scoped, not lifetime totals.
-            "counters_scope": "since_boot",
+            // Counters below are boot-scoped, not lifetime totals;
+            // scope is spelled out in `counters_scope` below.
             "open_fds": std::fs::read_dir("/proc/self/fd").map(|entries| entries.count()).ok(),
             "uptime_s": state.started_at.elapsed().as_secs(),
             "requests": state.request_log_total.load(std::sync::atomic::Ordering::Relaxed),
@@ -705,6 +695,9 @@ pub async fn logs(
         return e.into();
     }
     let q = Query::from_uri(&uri);
+    if let Some(e) = q.invalid_filter() {
+        return e.into();
+    }
     let limit: usize = q.parse("limit").unwrap_or(100).clamp(1, 1000);
     let offset: usize = q.parse("offset").unwrap_or(0);
     let cursor_raw = q.get("cursor").filter(|c| !c.is_empty()).map(str::to_string);
@@ -806,6 +799,46 @@ impl Query {
     }
     pub fn parse<T: std::str::FromStr>(&self, k: &str) -> Option<T> {
         self.get(k).and_then(|v| v.parse().ok())
+    }
+    /// A present-but-unparseable filter must 400, not silently widen
+    /// to unfiltered: the operator believes they filtered. Checks the
+    /// numeric/boolean/format keys these endpoints understand.
+    pub fn invalid_filter(&self) -> Option<crate::errors::ApiError> {
+        for key in ["limit", "offset", "days", "since_ms", "facet_limit"] {
+            if let Some(v) = self.get(key) {
+                if !v.is_empty() && v.parse::<u64>().is_err() {
+                    return Some(crate::errors::ApiError::invalid_param(
+                        key,
+                        format!("query parameter '{key}' must be a non-negative integer"),
+                    ));
+                }
+            }
+        }
+        for v in self.list("status") {
+            if v.parse::<u16>().is_err() {
+                return Some(crate::errors::ApiError::invalid_param(
+                    "status",
+                    "query parameter 'status' must be comma-separated HTTP status codes",
+                ));
+            }
+        }
+        if let Some(v) = self.get("ok") {
+            if !matches!(v, "true" | "false" | "1" | "0") {
+                return Some(crate::errors::ApiError::invalid_param(
+                    "ok",
+                    "query parameter 'ok' must be true or false",
+                ));
+            }
+        }
+        if let Some(v) = self.get("format") {
+            if !matches!(v, "csv" | "json") {
+                return Some(crate::errors::ApiError::invalid_param(
+                    "format",
+                    "query parameter 'format' must be csv or json",
+                ));
+            }
+        }
+        None
     }
     pub fn has(&self, k: &str) -> bool {
         self.0.get(k).map(|v| v != "false" && v != "0").unwrap_or(false)
@@ -1401,6 +1434,9 @@ pub async fn logs_export(
         return e.into();
     }
     let q = Query::from_uri(&uri);
+    if let Some(e) = q.invalid_filter() {
+        return e.into();
+    }
     let limit = q.parse("limit").unwrap_or(1000).min(10_000);
     // Same merged ring+durable set as `/v1/logs` (SQL-filtered, capped at
     // the export limit — no whole-history load). `days` from the UI maps
@@ -1418,11 +1454,12 @@ pub async fn logs_export(
     {
         Ok(rows) => rows,
         Err(e) => {
-            return crate::errors::ApiError::new(500, format!("logs export failed: {e}")).into()
+            tracing::warn!(error = %e, "logs export failed");
+            return crate::errors::ApiError::new(500, "logs export failed").into()
         }
     };
     if format == "csv" {
-        let mut out = String::from("id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream\n");
+        let mut out = String::from("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream\n");
         for r in &rows {
             out.push_str(&format!(
                 "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
@@ -1903,6 +1940,9 @@ pub async fn audit(
         return e.into();
     }
     let q = Query::from_uri(&uri);
+    if let Some(e) = q.invalid_filter() {
+        return e.into();
+    }
     let limit: usize = q.parse("limit").unwrap_or(200).clamp(1, 1000);
     let offset: usize = q.parse("offset").unwrap_or(0);
     let ring_entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY).len();
@@ -1964,6 +2004,9 @@ pub async fn audit_export(
         return e.into();
     }
     let q = Query::from_uri(&uri);
+    if let Some(e) = q.invalid_filter() {
+        return e.into();
+    }
     let actions = q.list("action");
     let ok = q.get("ok").map(|v| v == "true" || v == "1");
     let rows = match state.audit_export(&actions, ok, q.get("q")) {
@@ -1975,14 +2018,17 @@ pub async fn audit_export(
         }
     };
     if q.get("format") == Some("csv") {
-        let mut out = String::from("ts_ms,action,detail,ok\n");
+        let mut out = String::from("ts_ms,action,detail,ok,actor,ip,request_id\n");
         for r in &rows {
             out.push_str(&format!(
-                "{},{},{},{}\n",
+                "{},{},{},{},{},{},{}\n",
                 r.ts_ms,
                 csv_cell(&r.action),
                 csv_cell(&r.detail),
-                r.ok
+                r.ok,
+                csv_cell(&r.actor),
+                csv_cell(&r.ip),
+                csv_cell(&r.request_id)
             ));
         }
         return (
@@ -2636,9 +2682,14 @@ pub async fn provider_connections_import(
                         state
                             .provider_connections
                             .get(&conn.id)
-                            .map(|c| c.allow_internal_effective())
-                            .unwrap_or(false),
+                            .is_some_and(|c| {
+                                c.provider == conn.provider
+                                    && c.base_url == conn.base_url
+                                    && c.allow_internal_effective()
+                            }),
                     );
+                } else {
+                    conn.allow_internal_inferred = false;
                 }
                 // Priority is local operator state stamped by reorder:
                 // keep this gateway's rank for a known id, never import one.
@@ -2844,6 +2895,7 @@ impl AnalyticsRow<'_> {
             neurons: self.neurons,
             stream: self.stream,
             selection_reason: self.selection_reason.map(str::to_string),
+            request_id: String::new(),
         }
     }
 
@@ -3413,17 +3465,22 @@ pub async fn combos_upsert(
     // Echo the expanded step list: a step may name another combo or an
     // `auto/*` virtual combo, and the operator needs to see what that resolves
     // to right now (an empty list means every step was unknown or hidden).
-    let resolved: Vec<String> = {
+    state.invalidate_models_cache();
+    let resolved_candidates = {
         let _preview = crate::router::combo::PreviewGuard::enter();
         crate::router::combo::resolve_candidates(&state, &saved.name)
-    }
+    };
+    let expansion_truncated = resolved_candidates
+        .iter()
+        .any(|candidate| candidate.expansion_truncated);
+    let resolved: Vec<String> = resolved_candidates
         .iter()
         .map(|candidate| format!("{}/{}", candidate.provider, candidate.model))
         .collect();
     state.audit("combo.upsert", format!("name={}", saved.name), true);
     (
         StatusCode::CREATED,
-        axum::Json(serde_json::json!({ "combo": saved, "resolved": resolved })),
+        axum::Json(serde_json::json!({ "combo": saved, "resolved": resolved, "expansionTruncated": expansion_truncated })),
     )
         .into_response()
 }
@@ -3454,6 +3511,7 @@ pub async fn combos_patch(
                 return crate::errors::ApiError::new(500, e).into();
             }
         }
+        state.invalidate_models_cache();
         state.audit("combo.toggle", format!("id={id} enabled={enabled}"), true);
     }
     (
@@ -3475,6 +3533,7 @@ pub async fn combos_delete(
     }
     match state.combos.remove(&id) {
         Ok(true) => {
+            state.invalidate_models_cache();
             state.audit("combo.remove", format!("id={id}"), true);
             (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true }))).into_response()
         }
@@ -4438,6 +4497,7 @@ mod observability_tests {
             neurons: 0.0,
             stream: ts % 3 == 0,
             selection_reason: None,
+            request_id: String::new(),
         }
     }
 
@@ -4712,6 +4772,7 @@ mod observability_tests {
             ok: i != 5,
             actor: String::new(),
             ip: String::new(),
+            request_id: String::new(),
         }).collect();
         let (page, total) = audit_page(&rows, &query("/v1/audit?action=key.create,combo.upsert&ok=false"), 0, 10);
         assert_eq!(total, 1);
@@ -4767,6 +4828,7 @@ mod combo_log_filter_tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            request_id: String::new(),
         }
     }
 
@@ -4837,6 +4899,7 @@ mod combo_attribution_tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            request_id: String::new(),
         }
     }
 
@@ -5097,6 +5160,7 @@ fn analytics_test_entry(
         neurons: 0.0,
         stream: false,
         selection_reason: None,
+        request_id: String::new(),
     }
 }
 

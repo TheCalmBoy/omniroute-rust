@@ -281,7 +281,7 @@ pub(crate) fn env_bool_value(name: &str, value: &str) -> Option<bool> {
     } else {
         tracing::warn!(
             name,
-            value,
+            value = %crate::sanitize_log_field(value),
             "unrecognised boolean env value; ignoring it (expected true/false/1/0/on/off/yes/no)"
         );
         None
@@ -312,7 +312,7 @@ where
         Err(e) => {
             tracing::warn!(
                 name,
-                value = %value.trim(),
+                value = %crate::sanitize_log_field(value.trim()),
                 error = %e,
                 "ignoring unparseable numeric env value; falling back to the next config layer"
             );
@@ -1203,7 +1203,13 @@ impl Config {
             .or_else(|| env_bool(&env_get, "OMNIROUTE_AA_QUALITY_AUTOUPDATE"))
             .or(toml_file.artificial_analysis.auto_update)
             .unwrap_or(true);
-        let log_level = env_get("OMNIROUTE_LOG").unwrap_or_else(|| "info".into());
+        // Report the filter the subscriber actually uses (RUST_LOG
+        // wins), not just OMNIROUTE_LOG.
+        let log_level = resolve_log_filter(
+            process_env("RUST_LOG"),
+            env_get("OMNIROUTE_LOG"),
+            None,
+        );
         // Invalid entries (including `*`) are dropped with a warning, never
         // widened into an allow-any.
         let cors_allowed_origins = env_get("OMNIROUTE_CORS_ALLOWED_ORIGINS")
@@ -1250,9 +1256,6 @@ impl Config {
         {
             tracing::warn!(
                 "OMNIROUTE_ADMIN_PASSWORD in .env is ignored (process environment only); the dashboard password is NOT pinned by that file"
-            );
-            eprintln!(
-                "[SECURITY] WARNING: OMNIROUTE_ADMIN_PASSWORD in .env is ignored (process environment only)"
             );
         }
         let trusted_proxies = env_get("OMNIROUTE_TRUSTED_PROXIES")
@@ -1362,7 +1365,8 @@ impl Config {
                 .filter(|v| !v.is_empty()),
             history_retention_days: process_env("OMNIROUTE_HISTORY_RETENTION_DAYS")
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|d| *d > 0),
+                .filter(|d| *d > 0)
+                .map(crate::history::clamp_retention_days),
         })
     }
 
@@ -1388,7 +1392,7 @@ impl Config {
                 // still allowed — the guard reports it at request time.
                 if let Some(base) = c.base_url.as_deref() {
                     if !is_usable_base_url(base) {
-                        tracing::warn!(provider = %id, base_url = %base, "skipping compatible credential: placeholder baseUrl");
+                        tracing::warn!(provider = %id, base_url = %crate::redact_url_for_log(base), "skipping compatible credential: placeholder baseUrl");
                         continue;
                     }
                 }
@@ -1416,7 +1420,7 @@ impl Config {
                 }
                 if let Some(base) = t.base_url.as_deref() {
                     if !is_usable_base_url(base) {
-                        tracing::warn!(provider = %id, base_url = %base, "skipping compatible tuning: placeholder baseUrl");
+                        tracing::warn!(provider = %id, base_url = %crate::redact_url_for_log(base), "skipping compatible tuning: placeholder baseUrl");
                         continue;
                     }
                 }

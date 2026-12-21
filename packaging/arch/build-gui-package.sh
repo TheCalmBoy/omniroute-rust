@@ -29,6 +29,7 @@ rm -f "$gui_dir"/*.pkg.tar.zst
 sed -e "s/^pkgver=.*/pkgver=$pkgver/" \
     -e "s/^pkgrel=.*/pkgrel=$pkgrel/" \
     "$workspace/packaging/arch/gui/PKGBUILD" > "$gui_dir/PKGBUILD"
+cp "$workspace/packaging/arch/gui/omniroute-rust-gui.install" "$gui_dir/"
 
 if ! id builder >/dev/null 2>&1; then
   useradd --create-home builder
@@ -55,4 +56,7 @@ runuser -u builder -- bash -c 'cd "$1" && makepkg --printsrcinfo > .SRCINFO' _ "
 pacman -U --noconfirm -dd "$pkgfile"
 test -x /usr/bin/omniroute-gui
 test -f /usr/share/applications/omniroute-gui.desktop
+# The icon is a 512x512 PNG; it must land in the 512x512 slot.
+test -f /usr/share/icons/hicolor/512x512/apps/omniroute-gui.png
+test -f /usr/share/licenses/omniroute-rust-gui/THIRD-PARTY-NOTICES.md
 chmod -R a+rX "$gui_dir"

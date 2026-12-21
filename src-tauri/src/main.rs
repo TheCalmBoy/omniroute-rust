@@ -276,13 +276,22 @@ impl Supervisor {
         // the TypeScript gateway redirect this gateway into the TS
         // install, providers and all. An explicit OMNIROUTE_DATA_DIR
         // is the operator's choice and is left alone.
-        if std::env::var_os("OMNIROUTE_DATA_DIR").is_none() {
-            if let Some(home) = std::env::var_os("HOME") {
-                cmd.env(
-                    "OMNIROUTE_DATA_DIR",
-                    PathBuf::from(home).join(".omniroute-rust"),
-                );
-            }
+        let data_dir = match std::env::var_os("OMNIROUTE_DATA_DIR") {
+            Some(dir) => Some(PathBuf::from(dir)),
+            None => std::env::var_os("HOME").map(|home| {
+                let dir = PathBuf::from(home).join(".omniroute-rust");
+                cmd.env("OMNIROUTE_DATA_DIR", &dir);
+                dir
+            }),
+        };
+        // Pin cwd to the data dir like the systemd unit's
+        // WorkingDirectory: inheriting the desktop cwd let a stray
+        // ./.env there inject config (e.g. HOST=0.0.0.0) into the
+        // GUI-spawned gateway. Create it first; spawn fails on a
+        // missing cwd, and on a fresh install nothing else has.
+        if let Some(dir) = &data_dir {
+            let _ = std::fs::create_dir_all(dir);
+            cmd.current_dir(dir);
         }
         match cmd
             .stdout(Stdio::inherit())

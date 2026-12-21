@@ -273,6 +273,22 @@ impl SecretRedactionStore {
         doc
     }
 
+    pub fn reload(&self) {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                if let Ok(value) = serde_json::from_str::<SecretRedactionConfig>(&text) {
+                    *self.config.write().unwrap_or_else(|e| e.into_inner()) = value;
+                    
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.config.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                
+            }
+            Err(_) => {}
+        }
+    }
+
     pub fn get(&self) -> SecretRedactionConfig {
         self.config
             .read()

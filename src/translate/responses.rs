@@ -564,14 +564,17 @@ pub fn new_response_id() -> String {
     format!("resp_{}", uuid::Uuid::new_v4().simple())
 }
 
-fn response_id_for(chat: &Value) -> String {
-    match chat.get("id").and_then(Value::as_str) {
-        Some(id) if id.starts_with("resp_") => id.to_string(),
-        Some(id) if !id.is_empty() => {
-            format!("resp_{}", id.trim_start_matches("chatcmpl-").trim_start_matches("msg_"))
-        }
-        _ => new_response_id(),
-    }
+fn response_id_for(_chat: &Value) -> String {
+    // Always mint: deriving from the upstream chat id reuses the
+    // response id whenever the upstream reuses its own (mocks, some
+    // local servers), breaking client correlation/chaining.
+    new_response_id()
+}
+
+/// Item id unique to this response (constants collided across
+/// responses in client-side stores).
+fn item_id(prefix: &str, response_id: &str) -> String {
+    format!("{prefix}_{}", response_id.trim_start_matches("resp_"))
 }
 
 /// Convert a Chat Completions response into an OpenAI Responses object.
@@ -597,6 +600,7 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
         "content_filter" => Some("content_filter"),
         _ => None,
     };
+    let response_id = response_id_for(chat);
     let mut output: Vec<Value> = Vec::new();
     if let Some(reasoning) = message
         .get("reasoning_content")
@@ -605,7 +609,7 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
     {
         output.push(json!({
             "type": "reasoning",
-            "id": "rs_0",
+            "id": item_id("rs", &response_id),
             "summary": [{"type": "summary_text", "text": reasoning}],
             "status": "completed"
         }));
@@ -613,7 +617,7 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
     if !text.is_empty() {
         output.push(json!({
             "type": "message",
-            "id": "msg_0",
+            "id": item_id("msg", &response_id),
             "role": "assistant",
             "status": "completed",
             "content": [{"type": "output_text", "text": text, "annotations": []}]
@@ -626,7 +630,7 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
     {
         output.push(json!({
             "type": "message",
-            "id": "msg_refusal",
+            "id": item_id("msg_refusal", &response_id),
             "role": "assistant",
             "status": "completed",
             "content": [{"type": "refusal", "refusal": refusal}]
@@ -637,7 +641,7 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
             let f = tc.get("function").cloned().unwrap_or(json!({}));
             output.push(json!({
                 "type": "function_call",
-                "id": format!("fc_{i}"),
+                "id": format!("fc_{}_{i}", response_id.trim_start_matches("resp_")),
                 "call_id": tc.get("id").cloned().unwrap_or(json!("call_0")),
                 "name": f.get("name").cloned().unwrap_or(json!("")),
                 "arguments": f.get("arguments").cloned().unwrap_or(json!("{}")),
@@ -646,7 +650,7 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
         }
     }
     json!({
-        "id": response_id_for(chat),
+        "id": response_id,
         "object": "response",
         "created_at": chat.get("created").and_then(Value::as_i64).filter(|c| *c > 0).unwrap_or_else(now_unix),
         "status": if incomplete_reason.is_some() { "incomplete" } else { "completed" },
@@ -954,11 +958,11 @@ impl ResponsesStreamState {
                         "type": "response.output_item.added",
                         "output_index": index,
                         "sequence_number": seq(),
-                        "item": {"type": "reasoning", "id": "rs_0", "status": "in_progress", "summary": []}
+                        "item": {"type": "reasoning", "id": item_id("rs", response_id), "status": "in_progress", "summary": []}
                     }));
                     out.push(json!({
                         "type": "response.reasoning_summary_part.added",
-                        "item_id": "rs_0",
+                        "item_id": item_id("rs", response_id),
                         "output_index": index,
                         "part_index": 0,
                         "sequence_number": seq(),
@@ -974,7 +978,7 @@ impl ResponsesStreamState {
                 }
                 out.push(json!({
                     "type": "response.reasoning_summary_text.delta",
-                    "item_id": "rs_0",
+                    "item_id": item_id("rs", response_id),
                     "output_index": output_index,
                     "part_index": 0,
                     "sequence_number": seq(),
@@ -998,11 +1002,11 @@ impl ResponsesStreamState {
                             "type": "response.output_item.added",
                             "output_index": index,
                             "sequence_number": seq(),
-                            "item": {"type": "message", "id": "msg_0", "role": "assistant", "status": "in_progress", "content": []}
+                            "item": {"type": "message", "id": item_id("msg", response_id), "role": "assistant", "status": "in_progress", "content": []}
                         }));
                         out.push(json!({
                             "type": "response.content_part.added",
-                            "item_id": "msg_0",
+                            "item_id": item_id("msg", response_id),
                             "output_index": index,
                             "content_index": 0,
                             "sequence_number": seq(),
@@ -1018,7 +1022,7 @@ impl ResponsesStreamState {
                     }
                     out.push(json!({
                         "type": "response.output_text.delta",
-                        "item_id": "msg_0",
+                        "item_id": item_id("msg", response_id),
                         "output_index": output_index,
                         "content_index": 0,
                         "sequence_number": seq(),
@@ -1116,7 +1120,7 @@ impl ResponsesStreamState {
             if let Some(output_index) = self.reasoning_output_index {
                 out.push(json!({
                     "type": "response.reasoning_summary_text.done",
-                    "item_id": "rs_0",
+                    "item_id": item_id("rs", response_id),
                     "output_index": output_index,
                     "part_index": 0,
                     "sequence_number": seq(),
@@ -1124,7 +1128,7 @@ impl ResponsesStreamState {
                 }));
                 out.push(json!({
                     "type": "response.reasoning_summary_part.done",
-                    "item_id": "rs_0",
+                    "item_id": item_id("rs", response_id),
                     "output_index": output_index,
                     "part_index": 0,
                     "sequence_number": seq(),
@@ -1134,13 +1138,13 @@ impl ResponsesStreamState {
                     "type": "response.output_item.done",
                     "output_index": output_index,
                     "sequence_number": seq(),
-                    "item": {"type": "reasoning", "id": "rs_0", "status": item_status, "summary": [{"type": "summary_text", "text": self.reasoning}]}
+                    "item": {"type": "reasoning", "id": item_id("rs", response_id), "status": item_status, "summary": [{"type": "summary_text", "text": self.reasoning}]}
                 }));
             }
             if let Some(output_index) = self.message_output_index {
                 out.push(json!({
                     "type": "response.output_text.done",
-                    "item_id": "msg_0",
+                    "item_id": item_id("msg", response_id),
                     "output_index": output_index,
                     "content_index": 0,
                     "sequence_number": seq(),
@@ -1150,7 +1154,7 @@ impl ResponsesStreamState {
                     "type": "response.output_item.done",
                     "output_index": output_index,
                     "sequence_number": seq(),
-                    "item": {"type": "message", "id": "msg_0", "role": "assistant", "status": item_status, "content": [{"type": "output_text", "text": self.text, "annotations": []}]}
+                    "item": {"type": "message", "id": item_id("msg", response_id), "role": "assistant", "status": item_status, "content": [{"type": "output_text", "text": self.text, "annotations": []}]}
                 }));
             }
             for tool in self.tools.values() {
@@ -1188,13 +1192,13 @@ impl ResponsesStreamState {
             let mut output = Vec::new();
             if self.reasoning_output_index.is_some() {
                 output.push(json!({
-                    "type": "reasoning", "id": "rs_0", "status": item_status,
+                    "type": "reasoning", "id": item_id("rs", response_id), "status": item_status,
                     "summary": [{"type": "summary_text", "text": self.reasoning}]
                 }));
             }
             if self.message_output_index.is_some() {
                 output.push(json!({
-                    "type": "message", "id": "msg_0", "role": "assistant", "status": item_status,
+                    "type": "message", "id": item_id("msg", response_id), "role": "assistant", "status": item_status,
                     "content": [{"type": "output_text", "text": self.text, "annotations": []}]
                 }));
             }
@@ -1646,7 +1650,7 @@ mod responses_stream_reasoning_tests {
         );
         assert_eq!(output[1]["content"][0]["text"], "81");
         // the reasoning index precedes the message index
-        assert_eq!(output[0]["id"], "rs_0");
+        assert_eq!(output[0]["id"], "rs_1");
     }
 
     /// A model that did not think must not gain an empty reasoning item.
@@ -1742,4 +1746,22 @@ mod api_compat_edge_tests {
         assert_eq!(back["tool_choice"]["function"]["name"], "a");
     }
 
+}
+
+#[cfg(test)]
+mod roxy3_tests {
+    use super::*;
+    #[test]
+    fn response_and_item_ids_are_unique_per_conversion() {
+        let chat = serde_json::json!({
+            "id": "chatcmpl-same",
+            "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        });
+        let a = chat_response_to_responses(&chat, "m");
+        let b = chat_response_to_responses(&chat, "m");
+        assert_ne!(a["id"], b["id"]);
+        assert_ne!(a["output"][0]["id"], b["output"][0]["id"]);
+        assert_ne!(a["output"][0]["id"], "msg_0");
+    }
 }

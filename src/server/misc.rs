@@ -313,6 +313,8 @@ pub async fn combos_test(
                     created_at_ms: 0,
                     requires_plain_string_content: false,
                     allow_internal: None,
+                    allow_internal_inferred: false,
+                    allow_internal_token_url: false,
                 });
             }
             // Moving to a sibling mirrors routing's own retry rule; anything

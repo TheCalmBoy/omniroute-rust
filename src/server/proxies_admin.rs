@@ -912,6 +912,22 @@ impl ProxyStore {
 
     /// Every record, unmasked. Only the egress layer may use this: it needs the
     /// credentials to dial.
+    pub fn reload(&self) {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                if let Ok(value) = serde_json::from_str::<StoreFile>(&text) {
+                    *self.inner.write().unwrap_or_else(|e| e.into_inner()) = value;
+                    self.clients.write().unwrap_or_else(|e| e.into_inner()).clear();
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.inner.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                self.clients.write().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            Err(_) => {}
+        }
+    }
+
     pub fn all_unmasked(&self) -> Vec<Proxy> {
         self.snapshot().proxies
     }

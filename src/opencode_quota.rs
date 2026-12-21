@@ -243,6 +243,7 @@ fn parse_window(value: &Value) -> Option<Window> {
         .or_else(|| object.get("usedPercent"))
         .or_else(|| object.get("used_percent"))
         .and_then(|p| p.as_f64())
+        .filter(|p| p.is_finite())
         .unwrap_or(0.0)
         .clamp(0.0, 100.0);
     let resets_at_ms = object
@@ -615,9 +616,34 @@ pub fn parse_iso_ms(value: &str) -> Option<u128> {
     let hour = num(11..13)?;
     let minute = num(14..16)?;
     let second = num(17..19)?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if !(1..=12).contains(&month)
+        || day < 1
+        || day > month_days[(month - 1) as usize]
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+    {
         return None;
     }
+    // Zone: Z/z or ±HH:MM offset (previously ignored, shifting resets).
+    let tail = &value[19.min(value.len())..];
+    let offset_secs: i64 = if tail.starts_with(['Z', 'z']) || tail.is_empty() {
+        0
+    } else if let Some(pos) = tail.rfind(['+', '-']) {
+        let sign = if tail.as_bytes()[pos] == b'-' { -1 } else { 1 };
+        let zone = &tail[pos + 1..];
+        let (zh, zm) = zone.split_once(':').unwrap_or((zone, "0"));
+        let zh: i64 = zh.parse().ok()?;
+        let zm: i64 = zm.parse().ok()?;
+        if zh > 23 || zm > 59 {
+            return None;
+        }
+        sign * (zh * 3600 + zm * 60)
+    } else {
+        0
+    };
     // days since epoch (civil-from-days, Howard Hinnant's algorithm)
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -626,7 +652,7 @@ pub fn parse_iso_ms(value: &str) -> Option<u128> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let seconds = days * 86_400 + hour * 3_600 + minute * 60 + second - offset_secs;
     Some((seconds.max(0) as u128) * 1000)
 }
 
@@ -959,14 +985,10 @@ fn provider_gate_reading(readings: &[Arc<Usage>]) -> Option<Usage> {
     let mut healthy = (**roomiest).clone();
     healthy.error.clear();
     for window in [&mut healthy.rolling, &mut healthy.weekly, &mut healthy.monthly] {
-        if let Some(window) = window.as_mut() {
-            if window.exhausted() {
-                // A spent window on this credential says nothing about the
-                // provider: blank it instead of advertising its reset.
-                window.status = "ok".to_string();
-                window.used_percent = 0.0;
-                window.resets_at_ms = None;
-            }
+        if window.as_ref().is_some_and(|w| w.exhausted()) {
+            // A spent window on this credential says nothing about
+            // the provider: drop it (unknown), never fabricate ok/0%.
+            *window = None;
         }
     }
     Some(healthy)
@@ -978,9 +1000,21 @@ fn headroom(usage: &Usage) -> f64 {
     if !usage.error.is_empty() {
         return 0.0;
     }
-    [usage.rolling.as_ref(), usage.weekly.as_ref(), usage.monthly.as_ref()]
+    let windows: Vec<&Window> = [usage.rolling.as_ref(), usage.weekly.as_ref(), usage.monthly.as_ref()]
         .into_iter()
         .flatten()
+        .collect();
+    if windows.is_empty() {
+        // Balance/cap readings prove headroom only with money left;
+        // a bare unknown reading must not clear exhausted siblings.
+        let funded = usage.balance.is_some_and(|b| b.is_finite() && b > 0.0)
+            || usage
+                .limit_remaining
+                .is_some_and(|b| b.is_finite() && b > 0.0);
+        return if funded { f64::INFINITY } else { 0.0 };
+    }
+    windows
+        .iter()
         .map(|w| w.remaining_percent())
         .fold(f64::INFINITY, f64::min)
 }
@@ -1209,6 +1243,8 @@ mod tests {
                 force_responses_upstream: None,
                 requires_plain_string_content: false,
                 allow_internal: None,
+                allow_internal_inferred: false,
+                allow_internal_token_url: false,
                 id: id.into(),
                 provider: provider.into(),
                 name: name.into(),
@@ -1259,6 +1295,8 @@ mod tests {
             force_responses_upstream: None,
             requires_plain_string_content: false,
             allow_internal: None,
+            allow_internal_inferred: false,
+            allow_internal_token_url: false,
             id: "x".into(),
             provider: "openai-compatible-plain".into(),
             name: "plain".into(),

@@ -1220,18 +1220,18 @@ fn map_connections(
             .map(str::to_string)
             .or_else(|| psd_get(&["baseUrl", "base_url"]))
             .or_else(|| node.and_then(|n| n.base_url.clone()));
-        // Imported operator data: an internal base URL is kept only as
-        // an explicit per-connection opt-in, recorded + warned, never
-        // as a blanket AllowInternal default for future edits.
-        let mut imported_allow_internal = false;
+        // Imported data never self-authorizes internal egress: an
+        // internal base imports disabled without the opt-in, for the
+        // operator to review and enable in the dashboard.
+        let mut imported_internal = false;
         if let Some(url) = base_url.take() {
             match validate_base_url(&url, SsrfPolicy::AllowInternal) {
                 Ok(valid) => {
-                    imported_allow_internal =
+                    imported_internal =
                         crate::server::providers_admin::url_host_is_internal(&valid);
-                    if imported_allow_internal {
+                    if imported_internal {
                         mapped.warnings.push(format!(
-                            "connection {id}: imported internal base_url kept with allow_internal opt-in; review it"
+                            "connection {id}: imported internal base_url; connection imported disabled without allow-internal — review and enable it in the dashboard"
                         ));
                     }
                     base_url = Some(valid);
@@ -1339,7 +1339,7 @@ fn map_connections(
         if let Some(v) = base_url {
             conn.insert("base_url".into(), json!(v));
         }
-        conn.insert("allow_internal".into(), json!(imported_allow_internal));
+        conn.insert("allow_internal".into(), json!(false));
         let api_type = row_str(row, &["api_type", "apiType"])
             .map(str::to_string)
             .or_else(|| psd_get(&["apiType", "api_type"]))
@@ -1363,7 +1363,10 @@ fn map_connections(
         }
         conn.insert(
             "enabled".into(),
-            json!(row_bool(row, &["is_active", "isActive", "enabled"]).unwrap_or(true)),
+            json!(
+                row_bool(row, &["is_active", "isActive", "enabled"]).unwrap_or(true)
+                    && !imported_internal
+            ),
         );
         if let Some(p) = priority {
             conn.insert("priority".into(), json!(p));
@@ -2417,6 +2420,7 @@ fn map_usage(
             stream: row_bool(&row, &["stream", "is_stream"]).unwrap_or(false),
             selection_reason: None,
             source_key: Some(format!("ts-import:{hex}")),
+            request_id: String::new(),
         });
     }
     mapped.imported.usage_history = mapped.usage.len();
@@ -3656,6 +3660,22 @@ fn import_from_conn(
     let existing_settings: Option<Settings> = read_doc(data_dir, "settings.json")?;
     let existing_aliases: BTreeMap<String, String> =
         read_doc(data_dir, "model-aliases.json")?.unwrap_or_default();
+    if mode == ImportMode::Merge {
+        for conn in mapped.connections.iter_mut() {
+            if conn.allow_internal == Some(false) {
+                if let Some(existing) = existing_connections.iter().find(|c| {
+                    c.id == conn.id
+                        && c.provider == conn.provider
+                        && c.base_url == conn.base_url
+                        && c.allow_internal_effective()
+                }) {
+                    conn.allow_internal = Some(true);
+                    conn.allow_internal_inferred = existing.allow_internal_inferred;
+                    conn.enabled = existing.enabled;
+                }
+            }
+        }
+    }
     let settings_doc_exists = existing_settings.is_some();
     // Assignments resolve against imported proxies first, then the pool
     // already here (an assignments-only database can still bind them).
@@ -4475,6 +4495,7 @@ fn import_from_conn(
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             files,
             history_db: None,
+            complete: false,
         };
         let restore = backup::restore(data_dir, &backup, false).map_err(|e| ImportError {
             status: 400,
@@ -5014,6 +5035,7 @@ mod sqlite_import_tests {
             stream: false,
             selection_reason: None,
             source_key: None,
+            request_id: String::new(),
         };
         crate::history::import_history_rows(dir.path(), &[native], false).unwrap();
         let report = import_sqlite(

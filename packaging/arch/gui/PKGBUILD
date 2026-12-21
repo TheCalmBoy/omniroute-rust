@@ -1,7 +1,8 @@
 # Maintainer: TheCalmBoy <89049917+TheCalmBoy@users.noreply.github.com>
-# OmniRoute desktop shell (Tauri). Builds from the repo checkout:
+# OmniRoute desktop shell (Tauri). CI-internal recipe: builds from
+# the repo checkout, no source=() of its own (not an AUR package).
 #   cd packaging/arch/gui && makepkg -si
-# The gateway itself comes from omniroute-rust-bin (or any omniroute
+# The gateway itself comes from either gateway channel (or any omniroute
 # binary on PATH / OMNIROUTE_BINARY); this package is only the shell.
 pkgname=omniroute-rust-gui
 pkgver=1.2.3
@@ -10,8 +11,17 @@ pkgdesc='OmniRoute desktop shell (Tauri window, tray, gateway supervisor)'
 arch=('x86_64')
 url='https://github.com/TheCalmBoy/omniroute-rust'
 license=('MIT')
-depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'dbus' 'libsoup3'
-         'hicolor-icon-theme' "omniroute-rust-bin>=$pkgver")
+# Direct ELF dependencies listed explicitly, not just the umbrella
+# packages that happen to pull them in today: if upstream splits a
+# package, pacman must see the breakage, not the dynamic loader.
+# Gateway: depend on the versioned virtual 'omniroute' so either
+# channel (omniroute-rust from the binary repo, omniroute-rust-bin
+# from releases) satisfies it, and a gateway downgrade within the
+# same pkgver is not blocked by an exact-pkgrel floor.
+depends=('webkit2gtk-4.1' 'javascriptcoregtk-4.1' 'gtk3' 'glib2' 'cairo'
+         'gdk-pixbuf2' 'libayatana-appindicator' 'dbus' 'libsoup3'
+         'gcc-libs' 'glibc' 'hicolor-icon-theme' "omniroute>=$pkgver")
+install=omniroute-rust-gui.install
 makedepends=('rust' 'cargo')
 options=('!lto')
 
@@ -43,4 +53,6 @@ package() {
     "$pkgdir/usr/share/icons/hicolor/512x512/apps/omniroute-gui.png"
   install -Dm644 "$root/LICENSE" \
     "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$root/THIRD-PARTY-NOTICES.md" \
+    "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md"
 }
