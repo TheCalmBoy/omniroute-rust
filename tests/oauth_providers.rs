@@ -105,6 +105,7 @@ async fn setup_with(provider: &str, expired: bool, configure: impl FnOnce(&mut A
     state.provider_connections.upsert(ProviderConnection {
         free_lane_account: false,
         id:"account".into(), provider:provider.into(), enabled:true, base_url:Some(base.clone()),
+        allow_internal:Some(true), allow_internal_token_url:true,
         oauth:OAuthCredentials {
             access_token:Some("old-access".into()), refresh_token:Some("old-refresh".into()),
             expires_at:if expired {Some(1)} else {None}, project_id:Some("test-project".into()),
@@ -320,6 +321,7 @@ async fn combo_falls_back_from_codex_to_antigravity() {
     original.provider_connections.upsert(ProviderConnection {
         free_lane_account: false,
         id:"codex-rejected".into(),provider:"codex".into(),enabled:true,base_url:Some(base),
+        allow_internal:Some(true), allow_internal_token_url:true,
         oauth:OAuthCredentials{access_token:Some("rejected".into()),..Default::default()},
         ..Default::default()
     }).unwrap();
@@ -352,6 +354,7 @@ async fn subscription_account_failure_tries_sibling_before_failing_combo() {
     state.provider_connections.upsert(ProviderConnection {
         free_lane_account: false,
         id:"sibling".into(),provider:"codex".into(),enabled:true,base_url:Some(base),
+        allow_internal:Some(true), allow_internal_token_url:true,
         oauth:OAuthCredentials{access_token:Some("new-access".into()),..Default::default()},
         ..Default::default()
     }).unwrap();
