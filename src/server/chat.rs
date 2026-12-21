@@ -2982,7 +2982,10 @@ async fn forward_passthrough_attempt(
         )
         .into_response();
     }
-    if crate::search::SearchKind::for_provider(&provider).is_some()
+    // Search-kind providers keep their native search surface (the
+    // legacy query-less passthrough); every other aux surface is
+    // nonsense for them.
+    if (crate::search::SearchKind::for_provider(&provider).is_some() && sub != "search")
         || crate::oauth::is_subscription_provider(&provider)
     {
         ctx.log(&state, Some(&provider), None, 400, Default::default());
