@@ -2287,19 +2287,29 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             )),
                         );
                     }
+                    // An OAuth refresh failure still rotates to a sibling,
+                    // but records no verdict/cooldown here: the token
+                    // endpoint said no, not the account, and cooling it
+                    // would lock the account out even after the operator
+                    // fixes the refresh token (the outer Next handler
+                    // already exempts it; this inner loop recorded the
+                    // 401 as AuthRejected before that handler ran).
+                    let refresh_failure = err.code == crate::oauth::REFRESH_ERROR_CODE;
                     if quota_retry {
-                        if err.status == 429 {
+                        if err.status == 429 && !refresh_failure {
                             record_rate_limited(
                                 &state, &cand.provider, &cand.model, &account, err,
                                 reserved_tokens.max(1),
                             );
                         }
-                        state.circuits.record_account_model_failure_with_retry_after(
-                            &cand.provider, &cand.model, &circuit_key,
-                            FailureKind::RateLimit, entry.is_local,
-                            error_retry_after(err),
-                        );
-                    } else {
+                        if !refresh_failure {
+                            state.circuits.record_account_model_failure_with_retry_after(
+                                &cand.provider, &cand.model, &circuit_key,
+                                FailureKind::RateLimit, entry.is_local,
+                                error_retry_after(err),
+                            );
+                        }
+                    } else if !refresh_failure {
                         state.circuits.record_failure_with_retry_after(&circuit_key,
                             FailureKind::from_status(err.status), entry.is_local, entry.auth_type,
                             error_retry_after(err));

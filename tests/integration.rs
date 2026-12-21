@@ -4498,7 +4498,13 @@ async fn multimodal_image_input_via_chat() {
 async fn dashboard_auth_and_api_keys_and_providers() {
     let (mock_base, seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
-    let state = AppState::build(test_config_for(dir.path(), &mock_base));
+    let mut config = test_config_for(dir.path(), &mock_base);
+    // The endpoints-overview check below reads the public base URL back
+    // under a public Host; the DNS-rebinding guard refuses non-allowlisted
+    // hostnames even with a Bearer token, so allowlist it like an operator
+    // serving the dashboard under that name would.
+    config.allowed_hosts = vec!["public.example".into()];
+    let state = AppState::build(config);
     let gw = spawn_gateway(Arc::new(state)).await;
     let client = reqwest::Client::new();
 
