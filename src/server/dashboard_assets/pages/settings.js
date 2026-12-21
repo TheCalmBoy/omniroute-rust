@@ -5,7 +5,26 @@
 
   const CSS = `
 #st-page { padding: 0 0 var(--sp-6); max-width: none; }
-#st-toolbar { position: relative; overflow: visible; border-bottom: 0; flex-wrap: nowrap; }
+/* main#page overflow-x:auto would make it the sticky scroll box and
+   defeat the save bar; settings content is checked for overflow itself. */
+main#page:has(#st-page) { overflow-x: visible; }
+/* display:contents so the sticky toolbar's containing block is the
+   full-height page, not its own 48px wrapper. */
+#st-bar { display: contents; }
+#st-toolbar { position: sticky; top: 63px; z-index: 6; overflow: visible; flex-wrap: wrap;
+  background: var(--color-card, var(--color-surface)); box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+@media (max-width: 760px) { #st-toolbar { top: 53px; } }
+.st-row { scroll-margin-top: 150px; }
+.st-badge { font-size: 10.5px; letter-spacing: .02em; border: 1px solid var(--color-border);
+  border-radius: 999px; padding: 1px 7px; white-space: nowrap; color: var(--color-text-muted); }
+.st-badge-saved { color: var(--color-primary); border-color: var(--color-primary); }
+.st-src-row { display: grid; grid-template-columns: minmax(150px,1fr) auto auto; gap: var(--sp-3);
+  align-items: center; padding: 9px var(--sp-3); border-bottom: 1px solid var(--color-border); }
+.st-src-row:last-child { border-bottom: 0; }
+@media (max-width: 720px) { .st-src-row { grid-template-columns: 1fr auto; }
+  .st-src-row .ui-btn { grid-column: 1 / -1; justify-self: start; } }
+#st-page [aria-invalid="true"] { outline: 2px solid var(--ui-err, #ef4444); outline-offset: 1px; }
+.st-ro-val { font-size: 13px; font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
 .st-dirty { font-variant-numeric: tabular-nums; }
 .st-sec { margin-bottom: var(--sp-3); }
 .st-sec .ui-card-head { display: flex; align-items: baseline; gap: var(--sp-2); }
@@ -46,6 +65,8 @@
 
   const SECTIONS = [
     {
+      // The preserve-system-prompt toggle lives on Compression only
+      // (duplicate-settings rule); it is not re-exposed here.
       id: 'cache', title: 'Prompt cache', path: 'prompt_cache',
       fields: [
         { key: 'strip_historical_reasoning', label: 'Strip historical reasoning', type: 'bool', help: 'Drops old thinking blocks from the prompt.' },
@@ -66,11 +87,13 @@
       id: 'routing', title: 'Routing defaults', path: 'proxy_defaults',
       fields: [
         { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'Used when a combo names no strategy.' },
+        { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, min: 0, max: 86400, help: 'How long a session stays pinned to the account it started on. 0 means no routing override; account-selection affinity still applies.' },
+        { key: 'egress_proxy_url', label: 'Egress proxy URL', type: 'text', nullable: true, placeholder: 'http://host:port or socks5://host:port', help: 'Outbound proxy for upstream traffic. A saved password is shown masked (****); leave the masked value as-is to keep it, clear the field to remove the proxy.' },
       ],
     },
     {
-      // cache_groups (connection -> org label) has no scalar control here;
-      // it stays editable via the settings document/API.
+      // cache_groups / provider_modes are maps with no scalar control here;
+      // sectionHtml shows read-only counts and where each is edited.
       id: 'selection', title: 'Account selection', path: 'selection',
       fields: [
         { key: 'mode', label: 'Selection mode', type: 'select', options: SELECTION_MODES, optionLabels: SELECTION_LABELS, help: 'Smart keeps a conversation on one account; new ones spread by quota left.' },
@@ -116,7 +139,21 @@
     },
   ];
 
-  const state = { loading: true, error: null, doc: null, draft: null, saving: false, catalog: null, catalogError: null, catalogBusy: false };
+  const state = { loading: true, error: null, doc: null, draft: null, saving: false, catalog: null, catalogError: null, catalogBusy: false,
+    comboIds: null, comboError: null, unfreezeArm: null, unfreezeBusy: false };
+  // Mirrors settings.rs LIVE_GROUPS: a group not in live_groups is
+  // inherited (gateway config / live runtime wins) until this page
+  // edits it; saving that group freezes the shown values in.
+  const LIVE_GROUPS = [
+    ['compression_defaults', 'Compression defaults', 'Edited on the Compression page.'],
+    ['prompt_cache', 'Prompt cache', ''],
+    ['proxy_defaults', 'Routing defaults', ''],
+    ['provider_defaults', 'Upstream timeouts', ''],
+    ['log_retention', 'Log retention', ''],
+    ['runtime_limits', 'Runtime limits', ''],
+  ];
+  const isLive = (group) => !!(state.doc && Array.isArray(state.doc.live_groups)
+    && state.doc.live_groups.includes(group));
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const icon = (name) => `<span class="material-symbols-outlined" aria-hidden="true">${name}</span>`;
@@ -151,7 +188,8 @@
 
   function ctl(f, path, inert) {
     const v = at(state.draft, path);
-    const attrs = `data-path="${esc(path)}" data-type="${f.type}"${f.numeric ? ' data-numeric="1"' : ''} aria-label="${esc(f.label)}"${inert ? ' disabled aria-disabled="true"' : ''}`;
+    const helpId = 'st-help-' + path.replace(/[^a-z0-9]+/gi, '-');
+    const attrs = `data-path="${esc(path)}" data-type="${f.type}"${f.numeric ? ' data-numeric="1"' : ''} aria-label="${esc(f.label)}"${f.help ? ` aria-describedby="${helpId}"` : ''}${inert ? ' disabled aria-disabled="true"' : ''}`;
     if (f.type === 'bool') {
       return `<label class="ui-toggle st-toggle"><input type="checkbox" ${attrs} ${v ? 'checked' : ''}><span></span></label>`;
     }
@@ -164,7 +202,9 @@
       const extra = [f.min != null ? `min="${f.min}"` : '', f.max != null ? `max="${f.max}"` : '', f.step ? `step="${f.step}"` : ''].filter(Boolean).join(' ');
       return `<input class="ui-input st-num" type="number" inputmode="numeric" ${extra} ${attrs} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.placeholder || '')}"><span class="st-unit">${esc(f.unit || '')}</span>`;
     }
-    return `<input class="ui-input" type="text" ${attrs} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.placeholder || '')}" spellcheck="false">`;
+    const list = path === 'ui.default_combo' && state.comboIds && state.comboIds.length
+      ? ' list="st-combo-ids"' : '';
+    return `<input class="ui-input" type="text" autocomplete="off" ${attrs}${list} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.placeholder || '')}" spellcheck="false">`;
   }
 
   function secState(sec, doc) {
@@ -183,19 +223,82 @@
     return '';
   }
 
+  function liveBadge(group) {
+    if (!LIVE_GROUPS.some(([g]) => g === group)) return '';
+    return isLive(group)
+      ? '<span class="st-badge st-badge-saved" title="Values saved here win over gateway config">Saved here</span>'
+      : '<span class="st-badge" title="Gateway config wins until you edit and save this section">Inherited</span>';
+  }
+
+  function selectionReadOnlyRows() {
+    const sel = (state.draft && state.draft.selection) || {};
+    const groups = sel.cache_groups && typeof sel.cache_groups === 'object' ? sel.cache_groups : {};
+    const modes = sel.provider_modes && typeof sel.provider_modes === 'object' ? sel.provider_modes : {};
+    const gCount = Object.keys(groups).length;
+    const mCount = Object.keys(modes).length;
+    const modeList = Object.entries(modes).slice(0, 6)
+      .map(([k, v]) => esc(k) + ': ' + esc(v)).join(' · ');
+    return `<div class="st-row">
+        <div class="st-row-label"><b>Cache groups</b><div class="ui-help">Accounts sharing a group label are treated as one organisation for cache warmth. Edited via the settings API; shown here so the count is never hidden.</div></div>
+        <div class="st-row-ctl"><span class="st-ro-val">${gCount} account${gCount === 1 ? '' : 's'} grouped</span></div>
+      </div>
+      <div class="st-row">
+        <div class="st-row-label"><b>Provider selection overrides</b><div class="ui-help">Per-provider selection mode, set on each provider's page. Absent providers inherit the mode above.${modeList ? ' Current: ' + modeList + (mCount > 6 ? ' · +' + (mCount - 6) + ' more' : '') : ''}</div></div>
+        <div class="st-row-ctl"><span class="st-ro-val">${mCount} provider${mCount === 1 ? '' : 's'}</span></div>
+      </div>`;
+  }
+
   function sectionHtml(sec) {
     const rows = sec.fields.map((f) => {
       const path = sec.path + '.' + f.key;
       const v = at(state.draft, path);
       const off = f.zeroMeansOff && (v === 0 || v === null) ? '<span class="st-off">off</span>' : '';
+      const helpId = 'st-help-' + path.replace(/[^a-z0-9]+/gi, '-');
+      let help = f.help || '';
+      if (path === 'ui.default_combo') {
+        help += state.comboError
+          ? ' Combo names could not be checked just now, so a typo here will not be caught on save.'
+          : ' Must match an existing combo name.';
+      }
       return `<div class="st-row">
-        <div class="st-row-label"><b>${esc(f.label)}</b>${f.help ? `<div class="ui-help">${esc(f.help)}</div>` : ''}</div>
+        <div class="st-row-label"><b>${esc(f.label)}</b>${help ? `<div class="ui-help" id="${helpId}">${esc(help)}</div>` : ''}</div>
         <div class="st-row-ctl">${ctl(f, path, sec.inert)}${off}</div>
       </div>`;
-    }).join('');
+    }).join('') + (sec.id === 'selection' ? selectionReadOnlyRows() : '')
+      + (sec.id === 'ui' && state.comboIds && state.comboIds.length
+        ? `<datalist id="st-combo-ids">${state.comboIds.map((id) => `<option value="${esc(id)}"></option>`).join('')}</datalist>` : '');
+    const inheritedNote = LIVE_GROUPS.some(([g]) => g === sec.path) && !isLive(sec.path)
+      ? '<div class="st-ro-note">Inherited: gateway config wins for this section until you edit and save it — saving freezes the values shown here.</div>' : '';
     return `<section class="ui-card st-sec${sec.inert ? ' st-inert' : ''}" data-sec="${esc(sec.id)}">
-      <div class="ui-card-head"><h2>${esc(sec.title)}</h2><span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span></div>
+      <div class="ui-card-head"><h2>${esc(sec.title)}</h2>${liveBadge(sec.path)}<span class="ui-spacer"></span><span class="ui-chip st-state">${esc(secState(sec, state.draft))}</span></div>
+      ${inheritedNote}
       <div class="st-rows">${rows}</div>
+    </section>`;
+  }
+
+  function sourcesHtml() {
+    if (!state.doc) return '';
+    const dirty = diff().count > 0;
+    const rows = LIVE_GROUPS.map(([group, title, note]) => {
+      const live = isLive(group);
+      const armed = state.unfreezeArm === group;
+      const btn = live
+        ? `<button class="ui-btn ghost" data-act="unfreeze" data-group="${esc(group)}"
+             ${dirty || state.unfreezeBusy ? 'disabled' : ''}
+             title="${dirty ? 'Save or revert your changes first' : 'Stop using the values saved here; gateway config wins again'}">${armed ? 'Click again to use gateway config' : 'Use gateway config again'}</button>`
+        : '<span class="ui-muted" style="font-size:12px">Nothing to undo</span>';
+      return `<div class="st-src-row">
+        <div class="st-row-label"><b>${esc(title)}</b><div class="ui-help">${live
+          ? 'Saved here: the values on this page win over gateway config.'
+          : 'Inherited: gateway config / live runtime wins until this section is edited and saved.'}${note ? ' ' + esc(note) : ''}</div></div>
+        ${liveBadge(group)}${btn}
+      </div>`;
+    }).join('');
+    return `<section class="ui-card st-sec" data-sec="sources">
+      <div class="ui-card-head"><h2>Where these values come from</h2><span class="ui-spacer"></span>
+      <span class="ui-chip st-state">${LIVE_GROUPS.filter(([g]) => isLive(g)).length} saved here · ${LIVE_GROUPS.filter(([g]) => !isLive(g)).length} inherited</span></div>
+      <div class="st-rows">${rows}</div>
+      ${dirty ? '<div class="st-ro-note">Save or revert your unsaved changes before switching a section back to gateway config.</div>' : ''}
     </section>`;
   }
 
@@ -216,7 +319,7 @@
     }
     return `<section class="ui-card st-sec">
       <div class="ui-card-head"><h2>Model catalog</h2><span class="ui-spacer"></span>
-      <button class="ui-btn ghost" data-act="catalog-refresh" ${state.catalogBusy ? 'disabled' : ''}>${icon('refresh')}${state.catalogBusy ? 'Refreshing…' : 'Refresh now'}</button></div>
+      <button class="ui-btn ghost" data-act="catalog-refresh" ${state.catalogBusy ? 'aria-disabled="true"' : ''}>${icon('refresh')}${state.catalogBusy ? 'Refreshing…' : 'Refresh now'}</button></div>
       <div class="ui-card-body">${inner}</div></section>`;
   }
 
@@ -227,6 +330,7 @@
   }
 
   async function refreshCatalog() {
+    if (state.catalogBusy) return;
     state.catalogBusy = true; paint();
     try {
       const r = await api('/v1/model-catalog/refresh', { method: 'POST' });
@@ -244,7 +348,7 @@
         <button class="ui-btn ghost" data-act="retry">${icon('refresh')}Try again</button>
       </div></div>`;
     }
-    return catalogHtml() + SECTIONS.map(sectionHtml).join('');
+    return catalogHtml() + sourcesHtml() + SECTIONS.map(sectionHtml).join('');
   }
 
   function barHtml() {
@@ -263,7 +367,7 @@
     body() {
       return `<div class="ui-page" id="st-page">
         <div class="ui-phead"><div class="ui-phead-main">
-          <h1>Settings</h1>
+          <h1 tabindex="-1">Settings</h1>
           <div class="ui-phead-sub" id="st-sub">Gateway defaults</div>
         </div></div>
         <div id="st-bar">${barHtml()}</div>
@@ -283,9 +387,40 @@
     },
   };
 
+  function captureFocus(root) {
+    const el = document.activeElement;
+    if (!el || !root || !root.contains(el)) return null;
+    const key = el.dataset && el.dataset.path ? '[data-path="' + el.dataset.path + '"]'
+      : el.dataset && el.dataset.act ? '[data-act="' + el.dataset.act + '"]'
+        + (el.dataset.group ? '[data-group="' + el.dataset.group + '"]' : '')
+      : null;
+    if (!key) return null;
+    let sel = null;
+    try { sel = [el.selectionStart, el.selectionEnd]; } catch (e) {}
+    return { key, sel };
+  }
+  function restoreFocus(root, cap) {
+    if (!root || !cap) return;
+    const el = root.querySelector(cap.key);
+    if (el && !el.disabled) {
+      el.focus({ preventScroll: true });
+      if (cap.sel && cap.sel[0] != null) {
+        try { el.setSelectionRange(cap.sel[0], cap.sel[1]); } catch (e) {}
+      }
+      return;
+    }
+    // The focused control is gone or disabled (e.g. Save while saving):
+    // land on the page heading instead of dropping focus to <body>.
+    const h = root.querySelector('h1[tabindex="-1"]') || document.getElementById('st-page');
+    if (h && h.focus) h.focus({ preventScroll: true });
+  }
+
   function repaintBar() {
     const bar = document.getElementById('st-bar');
-    if (bar) bar.innerHTML = barHtml();
+    if (!bar) return;
+    const cap = captureFocus(bar);
+    bar.innerHTML = barHtml();
+    restoreFocus(bar, cap);
   }
 
   function readField(el) {
@@ -297,7 +432,7 @@
       if (raw === '') return null;
       const n = Number(raw);
       if (!Number.isFinite(n)) return null;
-      return type === 'int' ? Math.round(n) : n;
+      return n; // int fields validate whole numbers on save; never round silently
     }
     const v = el.value;
     return v === '' ? null : v;
@@ -316,6 +451,7 @@
         node = node[parts[i]];
       }
       node[parts[parts.length - 1]] = readField(el);
+      if (el.getAttribute('aria-invalid')) el.removeAttribute('aria-invalid');
       repaintBar();
     });
     root.addEventListener('change', (e) => {
@@ -332,18 +468,66 @@
       if (act === 'retry') { state.error = null; state.loading = true; paint(); load(); }
       if (act === 'revert') { state.draft = JSON.parse(JSON.stringify(state.doc)); paint(); }
       if (act === 'save') save();
-      if (act === 'catalog-refresh') refreshCatalog();
+      if (act === 'unfreeze') unfreeze(btn.dataset.group);
+      if (act === 'catalog-refresh' && !state.catalogBusy) refreshCatalog();
     });
   }
 
   function paint() {
     const page_ = document.getElementById('st-page');
     if (!page_) return;
+    const cap = captureFocus(page_);
     // Inner body only: page.body() is host-wrapped with the tab bar, and
     // repainting with it nested a fresh tab row on every paint.
     page_.outerHTML = (page.__hostInnerBody || page.body)();
     const fresh = document.getElementById('st-page');
-    if (fresh) bind(fresh);
+    if (fresh) { bind(fresh); restoreFocus(fresh, cap); }
+  }
+
+  async function unfreeze(group) {
+    if (!group || state.unfreezeBusy) return;
+    if (diff().count) { toast('Save or revert your changes first', false); return; }
+    if (state.unfreezeArm !== group) {
+      state.unfreezeArm = group; paint();
+      const btn = document.querySelector('[data-act="unfreeze"][data-group="' + group + '"]');
+      if (btn) btn.focus({ preventScroll: true });
+      return;
+    }
+    state.unfreezeArm = null;
+    state.unfreezeBusy = true; paint();
+    try {
+      const saved = await apiDetailed('/v1/settings', {
+        method: 'PATCH',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ unfreeze_groups: [group] }),
+      });
+      if (saved && typeof saved === 'object') {
+        const keepUi = state.doc && state.doc.ui;
+        state.doc = saved;
+        if (keepUi) state.doc.ui = keepUi;
+        state.draft = JSON.parse(JSON.stringify(state.doc));
+      }
+      toast('That section now follows gateway config again');
+    } catch (e) {
+      toast((e && e.message) || 'Could not switch back to gateway config', false);
+    } finally {
+      state.unfreezeBusy = false;
+      paint();
+    }
+  }
+
+  async function loadCombos() {
+    try {
+      const r = await api('/v1/combos/managed');
+      const list = r && Array.isArray(r.combos) ? r.combos : null;
+      if (!list) throw new Error('unexpected combo list');
+      state.comboIds = list.map((c) => String((c && (c.id || c.name)) || '')).filter(Boolean);
+      state.comboError = null;
+    } catch (e) {
+      state.comboIds = null;
+      state.comboError = (e && e.message) || 'combo list unavailable';
+    }
+    paint();
   }
 
   async function load() {
@@ -383,6 +567,7 @@
     }
     paint();
     loadCatalog();
+    loadCombos();
   }
 
   async function save() {
@@ -392,18 +577,44 @@
     // keep the old one and still report success. Name the field
     // and stop here instead. Thinking budget is the one numeric
     // field where empty legitimately clears.
+    const invalid = (sec, f, message) => {
+      const el = document.querySelector('#st-page [data-path="' + sec.path + '.' + f.key + '"]');
+      if (el) {
+        el.setAttribute('aria-invalid', 'true');
+        el.focus({ preventScroll: false });
+        el.scrollIntoView({ block: 'center' });
+      }
+      toast(message, false);
+    };
     for (const sec of SECTIONS) {
       for (const f of sec.fields) {
         if (!(sec.path in d.patch) || !(f.key in d.patch[sec.path])) continue;
         const v = d.patch[sec.path][f.key];
         if ((f.type === 'int' || f.type === 'float') && v == null
             && !(sec.path === 'runtime_limits' && f.key === 'thinking_budget')) {
-          toast(f.label + ' needs a number — clearing it does not reset it', false);
+          invalid(sec, f, f.label + ' needs a number — clearing it does not reset it');
+          return;
+        }
+        if (f.type === 'int' && typeof v === 'number' && !Number.isInteger(v)) {
+          invalid(sec, f, f.label + ' must be a whole number — ' + v + ' was not rounded for you');
           return;
         }
         if (typeof v === 'number' && ((f.min != null && v < f.min) || (f.max != null && v > f.max))) {
-          toast(f.label + ' must be between ' + f.min + ' and ' + f.max, false);
+          invalid(sec, f, f.label + ' must be between ' + f.min + ' and ' + f.max);
           return;
+        }
+        if (sec.path === 'ui' && f.key === 'default_combo' && v
+            && state.comboIds && !state.comboIds.includes(String(v))) {
+          invalid(sec, f, 'Default combo "' + v + '" does not match any combo — check the spelling or clear it');
+          return;
+        }
+        if (sec.path === 'proxy_defaults' && f.key === 'egress_proxy_url' && v) {
+          let ok = false;
+          try { const u = new URL(String(v)); ok = !!u.hostname && /^(https?|socks5h?)$/.test(u.protocol.replace(':', '')); } catch (e) {}
+          if (!ok) {
+            invalid(sec, f, 'Egress proxy URL must look like http://host:port or socks5://host:port');
+            return;
+          }
         }
       }
     }
@@ -438,6 +649,48 @@
       state.saving = false;
       paint();
     }
+  }
+
+  // ── dirty guard ────────────────────────────────────────────────────────
+  // General draft lives in module state (survives in-page revisit, not a
+  // reload); security drafts register through __omniSecurityDirty. One
+  // checker feeds beforeunload, sidebar/host-tab clicks, and shell's
+  // palette/language navigation.
+  const generalDirty = () => !!(state.doc && state.draft && diff().count);
+  window.__omniSettingsDirty = () => generalDirty()
+    || (typeof window.__omniSecurityDirty === 'function' && window.__omniSecurityDirty());
+  if (!window.__omniDirtyGuardInstalled) {
+    window.__omniDirtyGuardInstalled = true;
+    window.addEventListener('beforeunload', (e) => {
+      if (!window.__omniSettingsDirty()) return;
+      e.preventDefault();
+      e.returnValue = '';
+    });
+    let bypass = false;
+    document.addEventListener('click', (e) => {
+      if (bypass || !window.__omniSettingsDirty()) return;
+      const t = e.target && e.target.closest ? e.target : null;
+      if (!t) return;
+      // Leaving = sidebar nav, breadcrumb, or a settings host tab other
+      // than the one already showing the draft. Clicks inside the
+      // settings page itself (save/revert/fields) are not leaving.
+      const hostTab = t.closest('[data-hosttab]');
+      const nav = t.closest('#sidebar-nav a[data-page], .ui-crumbs a, .breadcrumb a');
+      const leaving = nav || (hostTab && hostTab.getAttribute('aria-selected') !== 'true');
+      if (!leaving) return;
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const target = leaving;
+      const ask = typeof window.__omniConfirmLeave === 'function'
+        ? window.__omniConfirmLeave('You have unsaved settings changes. Leave without saving them?')
+        : Promise.resolve(window.confirm('You have unsaved settings changes. Leave without saving them?'));
+      ask.then((leave) => {
+        if (!leave) return;
+        bypass = true;
+        try { target.click(); } finally { bypass = false; }
+      });
+    }, true);
   }
 
   if (typeof window.uiStyle === 'function') window.uiStyle('settings', CSS);
@@ -509,6 +762,17 @@
       }, [nonce]);
       return { ...st, reload: () => setNonce((n) => n + 1) };
     }
+    // Secondary loads: a failure is named, never folded into empty/zero.
+    const secondary = async (label, promise) => {
+      try { return { value: await promise, error: null }; }
+      catch (e) { return { value: null, error: label + ' failed to load'
+        + ((e && e.message) ? ' (' + e.message + ')' : '') + '.' }; }
+    };
+    const PartError = ({ message, onRetry }) => message ? html`
+      <div class="ui-error" role="alert" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <span>${message} What is shown below may be incomplete — it is not proof that nothing is there.</span>
+        ${onRetry ? html`<button type="button" class="ui-btn ghost" onClick=${onRetry}>Try again</button>` : null}
+      </div>` : null;
     const Facts = ({ rows }) => html`<dl class="sys-facts">${rows.map(([k, v]) => html`
       <dt key=${k}>${k}</dt><dd key=${k + 'v'}>${v == null || v === '' ? '—' : v}</dd>`)}</dl>`;
     const Shell = ({ title, sub, actions, children }) => html`
@@ -620,13 +884,14 @@
             return { probe: '/' + p, ok: r.ok, status: r.status, ms: performance.now() - t0 }; }
           catch (e) { return { probe: '/' + p, ok: false, status: 0, ms: performance.now() - t0 }; }
         }));
-        const stats = await api('/v1/stats').catch(() => null);
-        return { probes, stats: obj(stats) };
+        const statsR = await secondary('Gateway stats', api('/v1/stats'));
+        return { probes, stats: obj(statsR.value), statsError: statsR.error };
       });
       useEffect(() => { if (!auto) return;
         const id = setInterval(load.reload, 15000); return () => clearInterval(id);
       }, [auto]);
       const d = load.data || { probes: [], stats: {} };
+      const statsUnknown = !!d.statsError;
       const okCount = d.probes.filter((p) => p.ok).length;
       const failRate = N(d.stats.requests) ? (N(d.stats.failures) / N(d.stats.requests)) * 100 : null;
       return html`<${Shell} title="System health"
@@ -641,16 +906,17 @@
         ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
         : load.loading && !load.data ? html`<${Skeleton} rows=${5} label="Loading health" />`
         : html`
+          <${PartError} message=${d.statsError} onRetry=${load.reload} />
           <div class="sys-kpis">
             <${Kpi} icon="monitor_heart" label="Probes ok" value=${okCount + ' / ' + d.probes.length}
               tone=${okCount === d.probes.length ? null : 'err'} sub="healthz · readyz · livez" />
-            <${Kpi} icon="schedule" label="Uptime" value=${fmtDur(d.stats.uptime_s)}
-              sub=${'pid ' + (d.stats.pid ?? '—')} />
-            <${Kpi} icon="memory" label="Gateway RSS" value=${fmtKb(d.stats.memory_kb)}
-              sub="memory in use" />
-            <${Kpi} icon="error" label="Failure rate" value=${failRate == null ? '—' : fmtPct(failRate, 2)}
-              tone=${failRate > 5 ? 'err' : failRate > 1 ? 'warn' : null}
-              sub=${fmtExact(d.stats.failures) + ' of ' + fmtExact(d.stats.requests) + ' requests'} />
+            <${Kpi} icon="schedule" label="Uptime" value=${statsUnknown ? '—' : fmtDur(d.stats.uptime_s)}
+              sub=${statsUnknown ? 'stats unavailable' : 'pid ' + (d.stats.pid ?? '—')} />
+            <${Kpi} icon="memory" label="Gateway RSS" value=${statsUnknown ? '—' : fmtKb(d.stats.memory_kb)}
+              sub=${statsUnknown ? 'stats unavailable' : 'memory in use'} />
+            <${Kpi} icon="error" label="Failure rate" value=${statsUnknown || failRate == null ? '—' : fmtPct(failRate, 2)}
+              tone=${!statsUnknown && failRate > 5 ? 'err' : !statsUnknown && failRate > 1 ? 'warn' : null}
+              sub=${statsUnknown ? 'stats unavailable' : fmtExact(d.stats.failures) + ' of ' + fmtExact(d.stats.requests) + ' requests'} />
           </div>
           <div class="sys-grid">
             <${Card} title="Probes">
@@ -665,7 +931,7 @@
                   : fmtMs(r.ms)} />
             <//>
           </div>
-          <${StatsDetail} stats=${d.stats} />`}
+          ${statsUnknown ? null : html`<${StatsDetail} stats=${d.stats} />`}`}
       <//>`;
     }
 
@@ -738,10 +1004,12 @@
       const [busy, setBusy] = useState('');
       const load = useLoad(() => Promise.all([
         api('/v1/quotas'),
-        api('/v1/resilience/cooldowns').catch(() => null),
-        api('/v1/resilience/model-cooldowns').catch(() => null),
+        secondary('Account cooldowns', api('/v1/resilience/cooldowns')),
+        secondary('Model cooldowns', api('/v1/resilience/model-cooldowns')),
       ]).then(([quotas, cd, mcd]) => ({ quotas: obj(quotas),
-        cooldowns: arr(obj(cd).cooldowns).map(obj), modelCooldowns: arr(obj(mcd).modelCooldowns).map(obj) })));
+        cooldowns: arr(obj(cd.value).cooldowns).map(obj),
+        modelCooldowns: arr(obj(mcd.value).modelCooldowns).map(obj),
+        cooldownsError: cd.error, modelCooldownsError: mcd.error })));
       const d = load.data || { quotas: {}, cooldowns: [], modelCooldowns: [] };
       const post = (path, body, method) => api(path, { method: method || 'POST',
         headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) });
@@ -779,6 +1047,8 @@
         ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
         : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading resilience" />`
         : html`
+          <${PartError} message=${d.cooldownsError} onRetry=${load.reload} />
+          <${PartError} message=${d.modelCooldownsError} onRetry=${load.reload} />
           <div class="sys-kpis">
             <${Kpi} icon="ac_unit" label="Cooling down" value=${cooling.length}
               tone=${cooling.length ? 'warn' : null} sub=${'of ' + all.length + ' providers'} />
@@ -811,7 +1081,9 @@
                   { key: 'breaker', label: 'Breaker', align: 'right' }, { key: 'backoff', label: 'Backoff', align: 'right' },
                   { key: 'act', label: '' }]}
                 rows=${d.cooldowns} rowKey=${(r, i) => (r.provider || '') + (r.connectionId || i)}
-                empty=${html`<${Empty} icon="ac_unit" text="No account is cooling down." />`}
+                empty=${html`<${Empty} icon="ac_unit" text=${d.cooldownsError
+                  ? 'Account cooldowns could not be loaded — this does not mean none are cooling down.'
+                  : 'No account is cooling down.'} />`}
                 render=${(r, c) => c.key === 'provider' ? r.provider
                   : c.key === 'left' ? (N(r.cooldownRemainingMs) > 0 ? fmtMs(r.cooldownRemainingMs) + ' left' : 'ready')
                   : c.key === 'breaker' ? (N(r.breakerRemainingMs) > 0 ? fmtMs(r.breakerRemainingMs) + ' left' : 'closed')
@@ -824,7 +1096,9 @@
                 cols=${[{ key: 'model', label: 'Model' }, { key: 'kind', label: 'Kind' },
                   { key: 'left', label: 'Left', align: 'right' }, { key: 'act', label: '' }]}
                 rows=${d.modelCooldowns} rowKey=${(r, i) => (r.provider || '') + (r.model || i)}
-                empty=${html`<${Empty} icon="ac_unit" text="No model is cooling down." />`}
+                empty=${html`<${Empty} icon="ac_unit" text=${d.modelCooldownsError
+                  ? 'Model cooldowns could not be loaded — this does not mean none are cooling down.'
+                  : 'No model is cooling down.'} />`}
                 render=${(r, c) => c.key === 'model' ? (r.provider ? r.provider + '/' : '') + r.model
                   : c.key === 'kind' ? (r.kind || 'cooldown')
                   : c.key === 'left' ? fmtMs(r.cooldownRemainingMs)
@@ -860,14 +1134,19 @@
       const [corsBusy, setCorsBusy] = useState(false);
       const [corsMsg, setCorsMsg] = useState(null);
       const load = useLoad(() => Promise.all([
-        api('/v1/auth/me'), api('/v1/settings').catch(() => null),
-        api('/v1/security/secret-redaction').catch(() => null),
-        api('/v1/api-keys').catch(() => null),
-        api('/v1/settings/document').catch(() => null),
-      ]).then(([me, settings, redaction, keys, doc]) => ({ me: obj(me), settings: obj(settings),
-        redaction: redaction && typeof redaction === 'object' ? redaction : null,
-        corsOrigins: arr(obj(obj(doc).security).cors_allowed_origins),
-        keys: arr(obj(keys).keys || obj(keys).api_keys || obj(keys).data) })));
+        api('/v1/auth/me'),
+        secondary('Gateway settings', api('/v1/settings')),
+        secondary('Secret-redaction settings', api('/v1/security/secret-redaction')),
+        secondary('API keys', api('/v1/api-keys')),
+        secondary('Settings document (allowed origins)', api('/v1/settings/document')),
+      ]).then(([me, settingsR, redactionR, keysR, docR]) => ({
+        me: obj(me), settings: obj(settingsR.value),
+        redaction: redactionR.value && typeof redactionR.value === 'object' ? redactionR.value : null,
+        corsOrigins: arr(obj(obj(docR.value).security).cors_allowed_origins),
+        corsUnknown: !!docR.error,
+        keys: arr(obj(keysR.value).keys || obj(keysR.value).api_keys || obj(keysR.value).data),
+        partErrors: [settingsR.error, redactionR.error, keysR.error, docR.error].filter(Boolean),
+      })));
       const d = load.data || { me: {}, settings: {}, redaction: null, corsOrigins: [] };
       const redactReady = !!(d.redaction && typeof d.redaction.enabled === 'boolean'
         && typeof d.redaction.mode === 'string' && d.redaction.categories
@@ -1040,11 +1319,17 @@
           }
         } finally { setRedactBusy(false); }
       }
+      const corsUnknown = !!d.corsUnknown;
       const corsSaved = (d.corsOrigins || []).join('\n');
       const corsText = corsDraft == null ? corsSaved : corsDraft;
       const corsOrigins = corsText.split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
       const corsDirty = corsDraft != null
         && corsOrigins.join('\n') !== (d.corsOrigins || []).join('\n');
+      const securityDirty = !!(draft || corsDirty || cur || next);
+      useEffect(() => {
+        window.__omniSecurityDirty = () => securityDirty;
+        return () => { window.__omniSecurityDirty = () => false; };
+      }, [securityDirty]);
       async function saveCors() {
         if (!corsDirty || corsBusy) return;
         const el = document.getElementById('sys-cors-pass');
@@ -1108,6 +1393,7 @@
         ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
         : load.loading && !load.data ? html`<${Skeleton} rows=${5} label="Loading security" />`
         : html`
+          ${(d.partErrors || []).map((m) => html`<${PartError} key=${m} message=${m} onRetry=${load.reload} />`)}
           ${d.me.using_default_password ? html`<div class="ui-error" role="alert">
             <span>The default admin password is still active. Change it below.</span></div>` : null}
           <div class="sys-grid">
@@ -1151,11 +1437,12 @@
             <p class="sys-note">Websites allowed to call this gateway from a browser, one origin per line
               (for example <code>https://app.example.com</code>). This dashboard and local
               development origins are always allowed.</p>
+            ${corsUnknown ? html`<p class="sys-note" role="alert">Allowed origins could not be loaded, so this list is unknown — not empty. Editing is disabled until it loads.</p>` : null}
             <div class="sys-form">
               <${Field} id="sys-cors-origins" label="Origins">
                 <textarea class="ui-input" id="sys-cors-origins" rows="4" spellcheck="false"
-                  placeholder="https://app.example.com" value=${corsText}
-                  disabled=${corsBusy || null}
+                  placeholder="https://app.example.com" value=${corsUnknown ? '' : corsText}
+                  disabled=${corsBusy || corsUnknown || null}
                   onInput=${(e) => setCorsDraft(e.currentTarget.value)}></textarea><//>
               <${Field} id="sys-cors-pass" label="Admin password"
                 help="Required to change allowed origins.">
@@ -1164,7 +1451,7 @@
                   onInput=${(e) => setCorsPassLen(e.currentTarget.value.length)} /><//>
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <button type="button" class="ui-btn primary"
-                  disabled=${!corsDirty || !corsPassLen || corsBusy || null}
+                  disabled=${!corsDirty || !corsPassLen || corsBusy || corsUnknown || null}
                   onClick=${saveCors}>${corsBusy ? 'Saving…' : 'Save origins'}</button>
                 ${corsDirty ? html`<button type="button" class="ui-btn ghost" disabled=${corsBusy || null}
                   onClick=${() => { setCorsDraft(null); setCorsMsg(null); }}>Revert</button>` : null}
@@ -2215,11 +2502,15 @@
 
     function CatalogSync() {
       const load = useLoad(async () => {
-        const [sync, meta] = await Promise.all([
+        const [sync, metaR] = await Promise.all([
           apiDetailed('/v1/free-catalog/sync'),
-          apiDetailed('/v1/free-catalog/meta').catch(() => null),
+          apiDetailed('/v1/free-catalog/meta')
+            .then((value) => ({ value, error: null }))
+            .catch((e) => ({ value: null, error: 'Catalog summary failed to load'
+              + ((e && e.message) ? ' (' + e.message + ')' : '') + '.' })),
         ]);
-        return { sync: obj(sync), meta: meta ? obj(obj(meta).meta) : null };
+        return { sync: obj(sync), meta: metaR.value ? obj(obj(metaR.value).meta) : null,
+          metaError: metaR.error };
       });
       const [diff, setDiff] = useState(null);
       const [previewId, setPreviewId] = useState(null);
@@ -2364,6 +2655,7 @@
         <${ErrorBox} message=${'Catalog sync status unavailable. ' + load.error} onRetry=${load.reload} /><//>`;
       const byCat = obj(meta && meta.modelsByCategory);
       return html`<div class="ft-page">
+        ${load.data && load.data.metaError ? html`<div class="ui-error ft-warn" role="alert">${load.data.metaError} The summary counts are unknown, not zero.</div>` : null}
         ${meta ? html`<div class="ft-stats" aria-label="Catalog summary">
           <div class="ft-stat"><b>${fmtExact(meta.providerCount || 0)}</b><span>providers in catalog</span></div>
           ${['permanent', 'keyless', 'trial', 'credits', 'unknown'].filter((c) => byCat[c]).map((c) => html`
