@@ -2831,6 +2831,7 @@ fn run_sqlite_writer(
                         record.stream as i64,
                         record.selection_reason,
                         record.source_key,
+                        record.request_id,
                     ])? as u64;
                 }
             }

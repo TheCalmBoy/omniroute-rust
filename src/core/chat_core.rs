@@ -1444,11 +1444,11 @@ fn unsupported_param_for_wire(
             }
             match v {
                 Value::Object(m) => {
-                    // additionalProperties:false is the OpenAI
-                    // strict-tools spelling; Gemini drops it in
-                    // sanitization. true/schema forms still refuse.
-                    m.get("additionalProperties")
-                        .is_some_and(|v| v.as_bool() != Some(false))
+                    // Even additionalProperties:false (the OpenAI
+                    // strict-tools spelling) cannot be enforced by
+                    // Gemini; dropping it silently widens the schema.
+                    // Refuse this lane so failover can honour it.
+                    m.contains_key("additionalProperties")
                         || m.values().any(|x| has_additional(x, depth + 1))
                 }
                 Value::Array(a) => a.iter().any(|x| has_additional(x, depth + 1)),

@@ -1004,14 +1004,14 @@ impl SelectionStore {
             })
             .map(|(i, _)| i)
             .unwrap_or(0);
-        // Epsilon exploration, deterministic 1-in-8: an unpinned tiny
+        // Epsilon exploration, deterministic 1-in-6: an unpinned tiny
         // request (no cache at stake) periodically draws the
         // least-sampled eligible account instead of the greedy winner.
         // A score bonus alone never wins against a first-sample EWMA
         // penalty, so the exiled account earned no second sample and
         // stayed exiled (measured 120/120 draws to the sibling).
         // Pinned/cache-warm and quota-critical accounts are exempt.
-        let index = if pin.is_none() && bonus == 0.0 && selections % 8 == 7 {
+        let index = if pin.is_none() && bonus == 0.0 && selections % 6 == 5 {
             accounts
                 .iter()
                 .enumerate()
