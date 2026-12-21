@@ -687,6 +687,7 @@ pub fn bootstrap(data_dir: &Path) -> usize {
 /// returns the reason; the API key never appears in errors or logs.
 pub async fn refresh(api_key: &str, data_dir: &Path) -> Result<usize, String> {
     let client = reqwest::Client::builder()
+            .no_proxy()
         // The key must only ever reach artificialanalysis.ai: refuse
         // redirects rather than following one with the header attached.
         .redirect(reqwest::redirect::Policy::none())
@@ -805,7 +806,7 @@ pub fn spawn_background(data_dir: PathBuf, api_key: String) {
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            crate::sleep_wall(std::time::Duration::from_secs(3600)).await;
         }
     });
 }

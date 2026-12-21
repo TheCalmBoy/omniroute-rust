@@ -318,9 +318,24 @@ impl AuthStore {
         };
 
         let mut using_default = false;
+        // Change-gated: an unchanged env password reuses the stored
+        // record instead of a fresh salt + rewrite on every boot.
+        // (Verification costs the same PBKDF2 run as hashing; the
+        // saving is the disk write and salt churn, not the KDF.) A
+        // changed env password still wins immediately.
+        let mut record_unchanged = false;
         let record = match admin_password_env.filter(|p| !p.is_empty()) {
-            Some(pw) => Some(hashed(&pw)),
-            None => existing,
+            Some(pw) => match existing {
+                Some(rec) if rec.verify_password(&pw) && !rec.needs_kdf_upgrade() => {
+                    record_unchanged = true;
+                    Some(rec)
+                }
+                _ => Some(hashed(&pw)),
+            },
+            None => {
+                record_unchanged = existing.is_some();
+                existing
+            }
         };
         let record = match record {
             Some(r) => r,
@@ -340,13 +355,15 @@ impl AuthStore {
         };
         // The record holds the admin password hash — same rule as the other
         // credential stores: never world-readable, not even briefly.
-        if let Err(e) = crate::write_secret_file(
-            &path,
-            &serde_json::to_string_pretty(&record).unwrap_or_default(),
-        ) {
-            tracing::warn!(path = %path.display(), error = %e,
-                "failed to persist dashboard auth record; password will not survive restart");
-            eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
+        if !record_unchanged {
+            if let Err(e) = crate::write_secret_file(
+                &path,
+                &serde_json::to_string_pretty(&record).unwrap_or_default(),
+            ) {
+                tracing::warn!(path = %path.display(), error = %e,
+                    "failed to persist dashboard auth record; password will not survive restart");
+                eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
+            }
         }
         if using_default {
             eprintln!(
@@ -536,6 +553,18 @@ impl AuthStore {
         // Bound the map: an attacker rotating source addresses must not grow
         // it without limit. Entries whose window has passed carry no lock.
         map.retain(|_, (_, start)| now_ms.saturating_sub(*start) <= WINDOW_MS);
+        // Hard cap on top of the window prune: a flood of distinct
+        // source IPs inside one window evicts the oldest counters.
+        const MAX_TRACKED_IPS: usize = 4096;
+        if map.len() >= MAX_TRACKED_IPS && !map.contains_key(&ip) {
+            if let Some(victim) = map
+                .iter()
+                .min_by_key(|(_, (_, start))| *start)
+                .map(|(addr, _)| *addr)
+            {
+                map.remove(&victim);
+            }
+        }
         let entry = map.entry(ip).or_insert((0, now_ms));
         if now_ms.saturating_sub(entry.1) > WINDOW_MS {
             *entry = (0, now_ms);
@@ -563,7 +592,27 @@ impl AuthStore {
 
     pub fn new_session(&self) -> String {
         let token = format!("sess_{}", random_hex(32));
-        let expiry = now_ms() + 7 * 24 * 3600 * 1000;
+        let now = now_ms();
+        let expiry = now + 7 * 24 * 3600 * 1000;
+        // Bounded: minting sessions must not grow the map without
+        // limit. Expired entries go first, then earliest expiry.
+        const MAX_SESSIONS: usize = 1024;
+        if self.sessions.len() >= MAX_SESSIONS {
+            self.sessions.retain(|_, exp| *exp > now);
+        }
+        while self.sessions.len() >= MAX_SESSIONS {
+            let victim = self
+                .sessions
+                .iter()
+                .min_by_key(|entry| *entry.value())
+                .map(|entry| entry.key().clone());
+            match victim {
+                Some(victim) => {
+                    self.sessions.remove(&victim);
+                }
+                None => break,
+            }
+        }
         self.sessions.insert(token.clone(), expiry);
         token
     }
@@ -572,11 +621,19 @@ impl AuthStore {
         self.sessions.remove(token);
     }
 
-    /// Session valid? (purges expired entries opportunistically)
+    /// Session valid? O(1): the old retain-every-check made each
+    /// authenticated request scan every live session. Expired entries
+    /// are purged on insert (cap pressure) and on password change.
     pub fn session_valid(&self, token: &str) -> bool {
         let now = now_ms();
-        self.sessions.retain(|_, exp| *exp > now);
-        self.sessions.get(token).map(|exp| *exp > now).unwrap_or(false)
+        match self.sessions.get(token) {
+            Some(exp) if *exp > now => true,
+            Some(_) => {
+                self.sessions.remove(token);
+                false
+            }
+            None => false,
+        }
     }
 }
 
@@ -844,6 +901,21 @@ impl ApiKeyStore {
             })?
             .expect("create always applies");
         Ok(entry)
+    }
+
+    /// Revoke every admin-role key. Called on dashboard password
+    /// rotation: rotating the password is the operator's response to
+    /// a suspected compromise, and an admin key minted before it must
+    /// not survive with management access. Returns how many died.
+    pub fn revoke_admin_keys(&self) -> Result<usize, String> {
+        Ok(self
+            .mutate(|keys| {
+                let before = keys.len();
+                keys.retain(|x| x.role != "admin");
+                let removed = before - keys.len();
+                (removed > 0).then_some(removed)
+            })?
+            .unwrap_or(0))
     }
 
     pub fn revoke(&self, id: &str) -> Result<bool, String> {

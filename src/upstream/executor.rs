@@ -28,10 +28,13 @@ pub const DEFAULT_USER_AGENT: &str = concat!("omniroute-rust/", env!("CARGO_PKG_
 /// providers/proxies left hundreds of idle connections resident long
 /// after the traffic that opened them. A per-proxy client serves one
 /// exit to a handful of provider hosts, so 2 idle per host keeps the
-/// hot path warm; the shared direct client gets 8. 30s idle still
-/// covers back-to-back agent turns without hoarding sockets.
-pub const DIRECT_POOL_MAX_IDLE_PER_HOST: usize = 8;
-pub const PROXY_POOL_MAX_IDLE_PER_HOST: usize = 2;
+/// hot path warm; the shared direct client gets 32, sized against
+/// the inbound cap (512) and per-provider concurrency: a burst of
+/// parallel agent turns to one provider otherwise churned TCP+TLS
+/// handshakes because only 8 connections survived idle. 30s idle
+/// still covers back-to-back agent turns without hoarding sockets.
+pub const DIRECT_POOL_MAX_IDLE_PER_HOST: usize = 32;
+pub const PROXY_POOL_MAX_IDLE_PER_HOST: usize = 4;
 pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Failed upstream dispatch.
@@ -556,6 +559,113 @@ fn percent_decode(raw: &str) -> Vec<u8> {
     out
 }
 
+
+
+/// Drop hop-by-hop headers (and anything a `Connection:` token
+/// names) from an outbound header list. They describe one hop's
+/// framing, not the origin request; forwarding a caller's
+/// `transfer-encoding`/`connection: x-...` through reqwest or the
+/// tunnel is a smuggling/confusion shape. `host` is left to the
+/// caller here (the relay path sets it deliberately); the tunnel
+/// strips it separately.
+pub(crate) fn strip_hop_by_hop(headers: Vec<(String, String)>) -> Vec<(String, String)> {
+    let tokens: Vec<String> = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| {
+            value
+                .split(',')
+                .map(|token| token.trim().to_ascii_lowercase())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    headers
+        .into_iter()
+        .filter(|(name, _)| {
+            let lower = name.to_ascii_lowercase();
+            !matches!(
+                lower.as_str(),
+                "content-length"
+                    | "transfer-encoding"
+                    | "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "proxy-authorization"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+            ) && !tokens.contains(&lower)
+        })
+        .collect()
+}
+
+/// Wrap a tunnel body stream in the request's overall deadline. The
+/// reqwest path's timeout covers the body read; the manual tunnel
+/// returned after headers, so a trickling origin could hold the
+/// dispatch (and its concurrency permit) forever. Past the deadline
+/// the stream yields one `TimedOut` error and ends.
+fn deadline_stream(
+    stream: BoxStream<'static, std::io::Result<Bytes>>,
+    deadline: tokio::time::Instant,
+) -> BoxStream<'static, std::io::Result<Bytes>> {
+    Box::pin(futures::stream::unfold(
+        (stream, false),
+        move |(mut stream, done)| async move {
+            if done {
+                return None;
+            }
+            match tokio::time::timeout_at(deadline, stream.next()).await {
+                Ok(Some(item)) => Some((item, (stream, false))),
+                Ok(None) => None,
+                Err(_) => Some((
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "proxy CONNECT body timed out",
+                    )),
+                    (stream, true),
+                )),
+            }
+        },
+    ))
+}
+
+/// Decode a tunnel response body the way reqwest would have: the
+/// tunnel advertises `gzip, br`, so it must stream-decode both and
+/// drop the now-wrong `content-encoding`/`content-length`. An
+/// encoding we cannot decode is an error, never identity-labelled
+/// compressed bytes handed to the JSON/SSE parsers.
+fn decode_tunnel_body(
+    encoding: Option<&str>,
+    stream: BoxStream<'static, std::io::Result<Bytes>>,
+) -> Result<BoxStream<'static, std::io::Result<Bytes>>, UpstreamError> {
+    use tokio_util::io::{ReaderStream, StreamReader};
+    let Some(encoding) = encoding.map(str::trim).filter(|e| !e.is_empty()) else {
+        return Ok(stream);
+    };
+    let reader = StreamReader::new(stream);
+    let decoded: BoxStream<'static, std::io::Result<Bytes>> =
+        if encoding.eq_ignore_ascii_case("gzip") || encoding.eq_ignore_ascii_case("x-gzip") {
+            Box::pin(ReaderStream::new(
+                async_compression::tokio::bufread::GzipDecoder::new(
+                    tokio::io::BufReader::new(reader),
+                ),
+            ))
+        } else if encoding.eq_ignore_ascii_case("br") {
+            Box::pin(ReaderStream::new(
+                async_compression::tokio::bufread::BrotliDecoder::new(
+                    tokio::io::BufReader::new(reader),
+                ),
+            ))
+        } else if encoding.eq_ignore_ascii_case("identity") {
+            Box::pin(ReaderStream::new(reader))
+        } else {
+            return Err(UpstreamError::Transport(format!(
+                "upstream sent unsupported content-encoding '{encoding}' through CONNECT tunnel"
+            )));
+        };
+    Ok(decoded)
+}
+
 /// HTTP target through an HTTP CONNECT proxy. reqwest sends absolute-form
 /// for http targets instead of CONNECT, which CONNECT-only proxies refuse;
 /// tunnel explicitly, then speak HTTP/1.1 over the tunnel with hyper.
@@ -673,6 +783,7 @@ async fn connect_tunnel_send(
     let mut sender = tokio::time::timeout(setup_timeout, setup)
         .await
         .map_err(|_| UpstreamError::Transport("proxy CONNECT timed out".into()))??;
+    let body_deadline = tokio::time::Instant::now() + timeout;
     let work = async move {
         let path = if target.query().is_some() {
             format!("{}?{}", target.path(), target.query().unwrap_or_default())
@@ -685,13 +796,30 @@ async fn connect_tunnel_send(
             .method(method.as_str())
             .uri(path)
             .header(hyper::header::HOST, &authority);
+        // Headers named by a `Connection:` token are hop-by-hop too:
+        // a caller (or a registry extra header) naming e.g.
+        // `Connection: x-api-key` must not smuggle that header past
+        // the fixed list below into a different hop's semantics.
+        let connection_tokens: Vec<String> = headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+            .flat_map(|(_, value)| {
+                value
+                    .split(',')
+                    .map(|token| token.trim().to_ascii_lowercase())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut has_user_agent = false;
+        let mut has_accept_encoding = false;
         for (name, value) in &headers {
             // Hop-by-hop and framing headers belong to the tunnel hop, not
             // the origin: forwarding a caller's `content-length` next to
             // hyper's own (from `Full`) is a request-smuggling shape, and
             // `proxy-authorization` must never reach the origin.
+            let lower = name.to_ascii_lowercase();
             if matches!(
-                name.to_ascii_lowercase().as_str(),
+                lower.as_str(),
                 "host"
                     | "content-length"
                     | "transfer-encoding"
@@ -702,10 +830,23 @@ async fn connect_tunnel_send(
                     | "te"
                     | "trailer"
                     | "upgrade"
-            ) {
+            ) || connection_tokens.contains(&lower)
+            {
                 continue;
             }
+            has_user_agent |= lower == "user-agent";
+            has_accept_encoding |= lower == "accept-encoding";
             builder = builder.header(name.as_str(), value.as_str());
+        }
+        // Parity with the reqwest client, which always sends both:
+        // no User-Agent draws Cloudflare 403/1010 from some providers,
+        // and no Accept-Encoding meant origins that gzip anyway
+        // returned bytes the tunnel handed on still-compressed.
+        if !has_user_agent {
+            builder = builder.header(hyper::header::USER_AGENT, DEFAULT_USER_AGENT);
+        }
+        if !has_accept_encoding {
+            builder = builder.header(hyper::header::ACCEPT_ENCODING, "gzip, br");
         }
         let request = builder
             .body(Full::new(body.unwrap_or_default()))
@@ -725,18 +866,31 @@ async fn connect_tunnel_send(
                 response_headers.append(name, value);
             }
         }
-        let stream = response
-            .into_body()
-            .into_data_stream()
-            .map(|frame| {
-                frame
-                    .map(|bytes| bytes)
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-            });
+        let encoding = response_headers
+            .get(reqwest::header::CONTENT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let stream: BoxStream<'static, std::io::Result<Bytes>> = Box::pin(
+            response
+                .into_body()
+                .into_data_stream()
+                .map(|frame| {
+                    frame
+                        .map(|bytes| bytes)
+                        .map_err(|e| std::io::Error::other(e.to_string()))
+                }),
+        );
+        let decoded = decode_tunnel_body(encoding.as_deref(), stream)?;
+        if encoding.is_some() {
+            // The body is identity now; the compressed length and
+            // coding must not ride along to downstream parsers.
+            response_headers.remove(reqwest::header::CONTENT_ENCODING);
+            response_headers.remove(reqwest::header::CONTENT_LENGTH);
+        }
         Ok(UpstreamResponse {
             status,
             headers: response_headers,
-            body: UpstreamBody::Stream(Box::pin(stream)),
+            body: UpstreamBody::Stream(deadline_stream(decoded, body_deadline)),
         })
     };
     tokio::time::timeout(timeout, work)
@@ -773,6 +927,60 @@ pub(crate) fn same_origin_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// A one-off client with explicit egress: reqwest otherwise honours
+/// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` from the process environment,
+/// silently routing credentialed requests (and the CLI's loopback
+/// calls, bearer key attached) through an inherited proxy nobody
+/// configured in this gateway. Every client in the tree is built
+/// `.no_proxy()` for the same reason; a configured exit is installed
+/// explicitly as a `reqwest::Proxy`, never inherited.
+
+/// Add operator-supplied extra root CA(s) (`OMNIROUTE_EXTRA_CA_CERT`,
+/// a PEM bundle path) to a dispatch client builder. TLS roots are
+/// rustls' bundled webpki set, so a provider behind a private CA
+/// was simply unreachable; this is the explicit opt-in. Parsed
+/// once per process; a bad path/bundle warns and adds nothing (the
+/// resulting TLS failure names the real problem).
+pub(crate) fn with_extra_ca(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    static CERTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+    let certs = CERTS.get_or_init(|| {
+        let Some(path) = std::env::var_os("OMNIROUTE_EXTRA_CA_CERT") else {
+            return Vec::new();
+        };
+        match std::fs::read(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|pem| {
+                reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| e.to_string())
+            }) {
+            Ok(certs) => certs,
+            Err(e) => {
+                tracing::warn!(
+                    path = %std::path::Path::new(&path).display(),
+                    error = %e,
+                    "OMNIROUTE_EXTRA_CA_CERT unusable; continuing with bundled roots"
+                );
+                Vec::new()
+            }
+        }
+    });
+    let mut builder = builder;
+    for cert in certs {
+        builder = builder.add_root_certificate(cert.clone());
+    }
+    builder
+}
+
+pub fn explicit_egress_client() -> Client {
+    with_extra_ca(
+        Client::builder()
+            .no_proxy()
+            .redirect(same_origin_redirect_policy())
+            .user_agent(DEFAULT_USER_AGENT),
+    )
+    .build()
+    .expect("reqwest client")
+}
+
 impl UpstreamClient {
     pub fn new(config: &Config) -> Self {
         // reqwest sends no User-Agent unless one is set, and an absent one is
@@ -791,15 +999,16 @@ impl UpstreamClient {
     }
 
     fn build_client(connect_timeout_ms: u64, request_timeout_ms: u64) -> Client {
-        Client::builder()
+        with_extra_ca(Client::builder()
+            .no_proxy()
             .redirect(same_origin_redirect_policy())
             .user_agent(DEFAULT_USER_AGENT)
             .pool_max_idle_per_host(DIRECT_POOL_MAX_IDLE_PER_HOST)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
             .connect_timeout(Duration::from_millis(connect_timeout_ms))
-            .timeout(Duration::from_millis(request_timeout_ms))
-            .build()
-            .expect("reqwest client")
+            .timeout(Duration::from_millis(request_timeout_ms)))
+        .build()
+        .expect("reqwest client")
     }
 
     /// Adopt edited provider-default timeouts without a restart. The
@@ -830,6 +1039,14 @@ impl UpstreamClient {
         }
     }
 
+    /// The shared direct-egress client, for probe/quota fetches that
+    /// resolved to `Exit::Direct`: building a fresh `Client` per
+    /// probe discarded connection pooling and re-read the system
+    /// proxy environment each time.
+    pub fn direct_client(&self) -> Client {
+        self.http()
+    }
+
     fn http(&self) -> Client {
         self.http
             .read()
@@ -854,7 +1071,7 @@ impl UpstreamClient {
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
         let mut req = self.http().request(method, url);
-        for (k, v) in headers {
+        for (k, v) in strip_hop_by_hop(headers) {
             req = req.header(k, v);
         }
         if let Some(b) = body {
@@ -938,7 +1155,7 @@ impl UpstreamClient {
         timeout_ms: u64,
     ) -> Result<UpstreamResponse, UpstreamError> {
         let mut req = client.request(method, url);
-        for (k, v) in headers {
+        for (k, v) in strip_hop_by_hop(headers) {
             req = req.header(k, v);
         }
         if let Some(b) = body {
@@ -1433,6 +1650,107 @@ mod egress_dispatch_tests {
             )
             .await;
         assert!(refused.is_err(), "cross-origin redirect must be refused");
+    }
+
+    /// The manual CONNECT tunnel speaks the same dialect as the
+    /// reqwest client: default User-Agent + Accept-Encoding when the
+    /// caller set neither, hop-by-hop (incl. Connection-token)
+    /// headers stripped, and a gzip response stream-decoded with the
+    /// stale content-encoding/length removed.
+    #[tokio::test]
+    async fn connect_tunnel_injects_headers_and_decodes_gzip() {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        let captured = Arc::new(Mutex::new(String::new()));
+        let sink = captured.clone();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            // CONNECT head.
+            let mut buf = Vec::new();
+            let mut byte = [0u8; 1];
+            while !buf.ends_with(b"\r\n\r\n") {
+                if stream.read(&mut byte).unwrap_or(0) == 0 {
+                    return;
+                }
+                buf.push(byte[0]);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n");
+            // Tunneled request head + body (content-length framed).
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&request).into_owned();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length: usize = text[..head_end]
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+            }
+            *sink.lock().unwrap() = String::from_utf8_lossy(&request).into_owned();
+            let payload = br#"{"ok":true}"#;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            let _ = encoder.write_all(payload);
+            let gzipped = encoder.finish().unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                gzipped.len()
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&gzipped);
+        });
+        let client = UpstreamClient::new(&test_config());
+        let response = client
+            .execute_via(
+                Exit::Pinned {
+                    client: client.http(),
+                    url_override: None,
+                    egress_key: "http://127.0.0.1".into(),
+                    tunnel_url: Some(format!("http://127.0.0.1:{port}")),
+                },
+                "http://upstream.example/v1/chat",
+                Method::POST,
+                vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("connection".into(), "x-hop-secret".into()),
+                    ("x-hop-secret".into(), "must-not-cross".into()),
+                    ("x-api-key".into(), "test-key".into()),
+                ],
+                Some(Bytes::from_static(b"{}")),
+                5_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        assert!(
+            response.headers.get("content-encoding").is_none(),
+            "decoded body must not keep the gzip label"
+        );
+        let text = response.text_capped(1024).await.unwrap();
+        assert_eq!(text, "{\"ok\":true}", "gzip body decoded, not identity-labelled");
+        let request = captured.lock().unwrap().to_ascii_lowercase();
+        assert!(
+            request.contains(&format!("user-agent: {}", DEFAULT_USER_AGENT.to_ascii_lowercase())),
+            "default UA injected: {request}"
+        );
+        assert!(request.contains("accept-encoding: gzip, br"), "{request}");
+        assert!(!request.contains("must-not-cross"), "Connection-token header stripped: {request}");
+        assert!(request.contains("x-api-key: test-key"), "{request}");
     }
 
     /// A direct exit dispatches from the ordinary client, unchanged.

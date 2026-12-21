@@ -135,12 +135,15 @@ const SAVE_INTERVAL_MS: u64 = 2_000;
 /// How the free lane authenticates.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum CredentialMode {
-    /// Round-robin the provider's managed account keys; fall back to the
-    /// anonymous credential when the pool is empty, exhausted or cooling.
+    /// Round-robin the operator-designated free accounts
+    /// (`free_lane_account` connections only — never a paid key);
+    /// fall back to the anonymous credential when none is designated,
+    /// exhausted or cooling.
     #[default]
     Auto,
-    /// Rotate account keys like `Auto`, but a provider without a managed pool
-    /// may also use its env/config key (the legacy `*_USE_KEY=true` behaviour).
+    /// Like `Auto`, but never fall back to anonymous while a designated
+    /// free account exists. The env/config key is never used: it cannot
+    /// be designated a free account, so it may be a paid key.
     Key,
     /// Always the literal `public` credential; account pools are ignored.
     Public,
@@ -666,7 +669,12 @@ pub fn egress_masked_label(label: &str) -> String {
         .unwrap_or(masked)
 }
 
-/// The managed accounts of the free lane.
+/// The managed accounts of the free lane: only connections the
+/// operator designated `free_lane_account`. The free lane sends
+/// client-shaped (impersonating) requests; a paid Zen key caught in
+/// that shape risks the account, and free vs paid is indistinguishable
+/// from the key alone, so undesignated accounts are fenced out and
+/// the lane runs anonymous instead.
 ///
 /// Both Zen aliases (`opencode` and `opencode-zen`) resolve to the same
 /// upstream, and an operator may have registered the pool under either name
@@ -675,7 +683,11 @@ pub fn egress_masked_label(label: &str) -> String {
 pub fn free_lane_accounts(state: &AppState) -> Vec<AccountCredential> {
     let mut out: Vec<AccountCredential> = Vec::new();
     for id in ["opencode", "opencode-zen"] {
-        for account in state.accounts_for(id) {
+        for account in state
+            .accounts_for(id)
+            .into_iter()
+            .filter(|account| account.free_lane_account)
+        {
             let duplicate = out.iter().any(|seen| {
                 (!seen.connection_id.is_empty() && seen.connection_id == account.connection_id)
                     || (seen.connection_id.is_empty()
@@ -690,9 +702,10 @@ pub fn free_lane_accounts(state: &AppState) -> Vec<AccountCredential> {
     out
 }
 
-/// The ordered credential candidates for one free-lane request: managed
-/// accounts (skipping any the circuit store marked cooling), the env/config key
-/// in [`CredentialMode::Key`], then the anonymous credential.
+/// The ordered credential candidates for one free-lane request:
+/// designated free accounts (skipping any the circuit store marked
+/// cooling), then the anonymous credential. No other key — paid,
+/// env/config, or undesignated — is ever a candidate.
 ///
 /// Egress is resolved per credential: a managed account tunnels through its own
 /// `proxy_url` (or dials directly), and the anonymous credential is expanded
@@ -779,22 +792,6 @@ pub fn lane_credentials(
                         egress: explicit,
                     });
                 }
-            }
-        }
-        // `Key` is the legacy "use the configured credential" mode: a provider
-        // with no managed pool keeps working from its env/config key.
-        if out.is_empty() && accounts_proxied.is_empty() && accounts_direct.is_empty() && mode == CredentialMode::Key {
-            if let Some(key) = state
-                .api_key_for(provider)
-                .filter(|key| crate::config::is_usable_api_key(key))
-            {
-                accounts_direct.push(LaneCredential {
-                    bucket: config_bucket(provider),
-                    secret: key,
-                    account: None,
-                    anonymous: false,
-                    egress: Egress::Direct,
-                });
             }
         }
     }
@@ -2779,6 +2776,7 @@ mod tests {
         assert_eq!(
             account_bucket(
                 &AccountCredential {
+                    free_lane_account: false,
                     connection_id: "conn-1".into(),
                     chat_path: None,
                     force_responses_upstream: None,
@@ -2792,6 +2790,38 @@ mod tests {
             ),
             "conn:conn-1"
         );
+    }
+
+    #[test]
+    fn free_lane_only_uses_designated_free_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let account = |id: &str, designated: bool| AccountCredential {
+            free_lane_account: designated,
+            connection_id: id.into(),
+            name: id.into(),
+            api_key: Some(format!("sk-{id}")),
+            base_url: None,
+            api_type: None,
+            force_responses_upstream: None,
+            chat_path: None,
+            proxy_url: None,
+        };
+        state.refresh_account_pool(
+            "opencode-zen",
+            vec![account("paid", false), account("free", true)],
+        );
+        let accounts = free_lane_accounts(&state);
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].connection_id, "free");
+        for mode in [CredentialMode::Auto, CredentialMode::Key] {
+            let creds = lane_credentials(&state, "opencode-zen", "m-free", mode, 1_000, "seed");
+            assert!(
+                creds.iter().all(|c| c.secret != "sk-paid"),
+                "{mode:?} leaked the undesignated key"
+            );
+            assert!(creds.iter().any(|c| c.secret == "sk-free"));
+        }
     }
 
     /// A saturated pool clears in seconds; a spent budget clears at the UTC-day

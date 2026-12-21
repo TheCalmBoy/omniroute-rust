@@ -193,15 +193,6 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
 
     let listener = tokio::net::TcpListener::bind(&addr).await.context(format!("bind {addr}"))?;
     tracing::info!("omniroute-rust v{} listening on http://{}", crate::VERSION, addr);
-    // TCP_NODELAY on every accepted socket: with Nagle left on, a small
-    // first SSE frame (headers + first token) waits for the client's ACK
-    // of the previous segment — measured ~40ms held on loopback, the
-    // classic Nagle/delayed-ACK stall. Streaming tokens are exactly the
-    // small, latency-sensitive writes Nagle hurts.
-    use axum::serve::ListenerExt;
-    let listener = listener.tap_io(|stream| {
-        let _ = stream.set_nodelay(true);
-    });
     // SIGTERM/SIGINT and dashboard Restart/Shutdown share one graceful
     // path: stop accepting, drain in-flight requests for up to the grace
     // period, then force-close whatever is left (a long-lived SSE stream
@@ -257,13 +248,7 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
         // Hold the senders so a dropped channel can never look like a signal.
         std::future::pending::<()>().await;
     });
-    let server = axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        let _ = graceful_rx.await;
-    });
+    let server = serve_with_limits(listener, app, graceful_rx);
     let (outcome, result) = run_server_with_drain(server, drain_rx, force_rx, grace).await;
     match outcome {
         DrainOutcome::Clean => {
@@ -301,6 +286,88 @@ pub async fn serve(port: Option<u16>, host: Option<String>) -> anyhow::Result<()
         return restart_self(exe_path);
     }
     let _ = std::fs::remove_file(pid_file());
+    Ok(())
+}
+
+/// Inbound connection cap. A personal gateway serves one operator
+/// plus their agent clients; 512 concurrent connections is far above
+/// legitimate use (dashboard polls + streaming chats) and bounds FD
+/// exhaustion from a slowloris-style flood of partial headers.
+const MAX_INBOUND_CONNECTIONS: usize = 512;
+/// Deadline for a client to finish sending request headers. Without
+/// it, a trickle of partial headers holds connections (and FDs)
+/// forever — axum's default serve sets no header timeout.
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Serve `app` with an inbound connection cap and a header-read
+/// timeout, stopping accept on `graceful` and draining live
+/// connections (the caller's drain grace force-closes stragglers by
+/// dropping this future).
+async fn serve_with_limits(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    mut graceful: tokio::sync::oneshot::Receiver<()>,
+) -> std::io::Result<()> {
+    use tower::ServiceExt as _;
+    let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            _ = &mut graceful => break,
+            accepted = listener.accept() => {
+                let (stream, remote) = match accepted {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        // Transient accept errors (EMFILE under a flood)
+                        // must not kill the gateway: back off briefly
+                        // and keep accepting; the cap + header timeout
+                        // drain the flood.
+                        tracing::warn!(%error, "accept failed; backing off");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                // TCP_NODELAY: a small first SSE frame otherwise waits
+                // for the client's ACK — measured ~40ms on loopback,
+                // the classic Nagle/delayed-ACK stall.
+                let _ = stream.set_nodelay(true);
+                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                    // At cap: refuse immediately rather than queue
+                    // unbounded pending sockets in the listen backlog.
+                    drop(stream);
+                    continue;
+                };
+                let app = app.clone();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let service = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                        let app = app.clone();
+                        async move {
+                            req.extensions_mut()
+                                .insert(axum::extract::ConnectInfo(remote));
+                            let req = req.map(axum::body::Body::new);
+                            app.oneshot(req).await
+                        }
+                    });
+                    let mut builder = hyper_util::server::conn::auto::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    );
+                    builder
+                        .http1()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .header_read_timeout(HEADER_READ_TIMEOUT)
+                        .max_buf_size(256 * 1024);
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    if let Err(error) = builder.serve_connection(io, service).await {
+                        tracing::debug!(%error, %remote, "connection closed with error");
+                    }
+                });
+            }
+        }
+        // Reap finished connections so the JoinSet itself stays bounded.
+        while connections.try_join_next().is_some() {}
+    }
+    while connections.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -436,7 +503,7 @@ pub async fn status(port: u16) -> anyhow::Result<bool> {
 }
 
 async fn probe_health(port: u16) -> bool {
-    let client = reqwest::Client::new();
+    let client = crate::upstream::executor::explicit_egress_client();
     let url = format!("http://127.0.0.1:{port}/healthz");
     match client.get(&url).timeout(Duration::from_secs(2)).send().await {
         Ok(r) => r.status().is_success(),
@@ -500,7 +567,7 @@ fn base_url(base: Option<String>, port: u16) -> String {
 /// `models` — GET /v1/models from a running gateway.
 pub async fn models(base: Option<String>, port: u16, api_key: Option<String>) -> anyhow::Result<()> {
     let url = format!("{}/v1/models", base_url(base, port));
-    let client = reqwest::Client::new();
+    let client = crate::upstream::executor::explicit_egress_client();
     let mut req = client.get(&url).timeout(Duration::from_secs(10));
     if let Some(k) = api_key
         .or_else(|| std::env::var("OMNIROUTE_API_KEY").ok())
@@ -541,7 +608,7 @@ pub async fn models(base: Option<String>, port: u16, api_key: Option<String>) ->
 /// `providers` — GET /v1/providers from a running gateway.
 pub async fn providers(base: Option<String>, port: u16, api_key: Option<String>) -> anyhow::Result<()> {
     let url = format!("{}/v1/providers", base_url(base, port));
-    let client = reqwest::Client::new();
+    let client = crate::upstream::executor::explicit_egress_client();
     let mut req = client.get(&url).timeout(Duration::from_secs(10));
     if let Some(k) = api_key
         .or_else(|| std::env::var("OMNIROUTE_API_KEY").ok())

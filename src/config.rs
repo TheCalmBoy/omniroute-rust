@@ -934,7 +934,7 @@ impl Default for Config {
             thinking_mode: "passthrough".into(),
             thinking_budget: None,
             strip_historical_reasoning: true,
-            model_catalog_auto_update: true,
+            model_catalog_auto_update: false,
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
             free_catalog_sync_url: crate::free_catalog_sync::MNFST_DATA_URL.to_string(),
@@ -1108,8 +1108,12 @@ impl Config {
         // absence measurably degraded reasoning variety.
         let strip_historical_reasoning = env_bool(&env_get, "OMNIROUTE_STRIP_HISTORICAL_REASONING")
             .unwrap_or(true);
+        // Opt-in: this fetches unsigned third-party metadata
+        // (models.dev) that steers routing limits. The built-in
+        // snapshot + any cached copy serve until the operator
+        // enables refresh, matching the free-catalog sync rule.
         let model_catalog_auto_update = env_bool(&env_get, "OMNIROUTE_MODEL_CATALOG_AUTOUPDATE")
-            .unwrap_or(true);
+            .unwrap_or(false);
         let model_catalog_ttl_hours = env_num(&env_get, "OMNIROUTE_MODEL_CATALOG_TTL_HOURS")
             .unwrap_or(24);
         let model_catalog_url = env_get("OMNIROUTE_MODEL_CATALOG_URL")

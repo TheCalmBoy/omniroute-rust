@@ -38,11 +38,13 @@ pub enum Egress {
     Direct,
     /// Tunnel through an HTTP CONNECT proxy (`http://user:pass@host:port`).
     HttpConnect { url: String },
-    /// Tunnel through a SOCKS5 proxy that resolves the target hostname itself
-    /// (`socks5://user:pass@host:port`), per the configured scheme contract.
-    Socks5 { url: String },
     /// Tunnel through a SOCKS5 proxy with local name resolution
-    /// (`socks5h://...`), per the configured scheme contract.
+    /// (`socks5://user:pass@host:port`, curl convention: the gateway
+    /// resolves the target hostname, the proxy dials an IP).
+    Socks5 { url: String },
+    /// Tunnel through a SOCKS5 proxy that resolves the target hostname
+    /// itself (`socks5h://...`, curl convention: hostname goes to the
+    /// proxy, no local DNS lookup leaks the target name).
     Socks5h { url: String },
 }
 
@@ -74,7 +76,7 @@ impl Egress {
     /// Resolve a connection's optional `proxy_url` into an egress.
     ///
     /// The URL scheme selects the tunnel: `http`/`https` → HTTP CONNECT,
-    /// `socks5` → proxy-side resolution, `socks5h` → local resolution. An
+    /// `socks5` → local resolution, `socks5h` → proxy-side resolution. An
     /// unsupported scheme is kept in the HTTP variant so the dial reports it
     /// loudly instead of silently using the direct egress.
     pub fn from_proxy_url(proxy_url: Option<&str>) -> Self {
@@ -170,8 +172,8 @@ pub fn mask_egress_label(label: &str) -> String {
 }
 
 /// Mask the host part of a `host:port` authority. IPv4 keeps its first two
-/// octets, an IPv6 literal keeps its prefix, a hostname keeps its first
-/// character and its domain suffix.
+/// octets, an IPv6 literal keeps its first segment, a hostname keeps its
+/// first character and its domain suffix.
 fn mask_authority(authority: &str) -> String {
     let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) if !host.contains(':') || host.starts_with('[') => (host, Some(port)),
@@ -184,8 +186,9 @@ fn mask_authority(authority: &str) -> String {
                 format!("{}.{}.*.*", octets[0], octets[1])
             }
             IpAddr::V6(v6) => {
-                let segments = v6.segments();
-                format!("{:x}:{:x}:{:x}:…", segments[0], segments[1], segments[2])
+                // One segment only: three segments plus the port
+                // identified the exit's /48 and service.
+                format!("{:x}:…", v6.segments()[0])
             }
         }
     } else if let Some((first, suffix)) = host.split_once('.') {
@@ -1127,22 +1130,31 @@ fn pick_by_latency(candidates: &[&ProxyEntry]) -> usize {
     best_index
 }
 
+/// The URL handed to reqwest for one tunnel: scheme preserved
+/// verbatim, so `socks5` resolves locally and `socks5h` at the proxy
+/// (curl convention). Mapping both to `socks5h` silently turned
+/// local-resolution exits into remote-resolution ones.
+fn proxy_dial_url(proxy: &ProxyUrl) -> String {
+    format!("{}://{}", proxy.scheme.as_str(), proxy.authority_with_userinfo())
+}
+
 /// Build the CONNECT/SOCKS5 `Client` for one tunnel entry.
 fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_timeout_ms: u64) -> Result<Client, String> {
     if entry.kind == ProxyKind::CfWorker {
         return Err("a cf_worker entry is a relay, not a CONNECT tunnel".to_string());
     }
     let proxy = ProxyUrl::parse(&entry.url)?;
-    let mut builder = Client::builder()
+    let mut builder = crate::upstream::executor::with_extra_ca(Client::builder()
+            .no_proxy()
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
         .redirect(crate::upstream::executor::same_origin_redirect_policy())
         .pool_max_idle_per_host(crate::upstream::executor::PROXY_POOL_MAX_IDLE_PER_HOST)
         .pool_idle_timeout(crate::upstream::executor::POOL_IDLE_TIMEOUT)
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
-        .timeout(Duration::from_millis(request_timeout_ms));
+        .timeout(Duration::from_millis(request_timeout_ms)));
     builder = match proxy.scheme {
         ProxyScheme::Socks5 | ProxyScheme::Socks5h => builder.proxy(
-            reqwest::Proxy::all(format!("socks5h://{}", proxy.authority_with_userinfo()))
+            reqwest::Proxy::all(proxy_dial_url(&proxy))
                 .map_err(|e| format!("bad socks5 proxy: {e}"))?,
         ),
         ProxyScheme::Http | ProxyScheme::Https => builder.proxy(
@@ -1167,15 +1179,18 @@ fn build_worker_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     if parsed.host_str().filter(|h| !h.is_empty()).is_none() {
         return Err("cf worker origin has no host".to_string());
     }
-    Client::builder()
+    crate::upstream::executor::with_extra_ca(
+        Client::builder()
+            .no_proxy()
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
         .redirect(crate::upstream::executor::same_origin_redirect_policy())
         .pool_max_idle_per_host(crate::upstream::executor::PROXY_POOL_MAX_IDLE_PER_HOST)
         .pool_idle_timeout(crate::upstream::executor::POOL_IDLE_TIMEOUT)
         .connect_timeout(Duration::from_millis(connect_timeout_ms))
-        .timeout(Duration::from_millis(request_timeout_ms))
-        .build()
-        .map_err(|e| e.to_string())
+            .timeout(Duration::from_millis(request_timeout_ms)),
+    )
+    .build()
+    .map_err(|e| e.to_string())
 }
 
 /// Rewrite `url` so it targets the worker relay instead of the real upstream,
@@ -1557,7 +1572,8 @@ impl EgressPlan {
     ) -> Result<Client, String> {
         let mut plan = self.clone();
         plan.compose()?;
-        let mut builder = Client::builder()
+        let mut builder = crate::upstream::executor::with_extra_ca(Client::builder()
+            .no_proxy()
             .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
             // Same credential rule as every other dispatch client: a plan
             // client carries provider keys and the relay token, so a
@@ -1569,22 +1585,16 @@ impl EgressPlan {
             .pool_max_idle_per_host(crate::upstream::executor::PROXY_POOL_MAX_IDLE_PER_HOST)
             .pool_idle_timeout(crate::upstream::executor::POOL_IDLE_TIMEOUT)
             .connect_timeout(Duration::from_millis(connect_timeout_ms))
-            .timeout(Duration::from_millis(request_timeout_ms));
+            .timeout(Duration::from_millis(request_timeout_ms)));
         if let Some(url) = plan.proxy_url() {
             // Rebuild the dial URL from the parsed authority, like the
             // pool's tunnel builder: a stored pin may carry a path or
             // percent-encoded userinfo that reqwest's proxy parser would
-            // reject or misread. The configured scheme contract is
-            // proxy-side DNS for both socks5 and socks5h (see `Egress`);
-            // reqwest spells that `socks5h`.
+            // reject or misread. The scheme is preserved verbatim:
+            // socks5 resolves locally, socks5h at the proxy (see `Egress`).
             let parsed = ProxyUrl::parse(url)
                 .map_err(|e| format!("proxy {} unusable: {e}", mask_proxy_url(url)))?;
-            let scheme = match parsed.scheme {
-                ProxyScheme::Socks5 | ProxyScheme::Socks5h => "socks5h",
-                ProxyScheme::Http => "http",
-                ProxyScheme::Https => "https",
-            };
-            let dial_url = format!("{scheme}://{}", parsed.authority_with_userinfo());
+            let dial_url = proxy_dial_url(&parsed);
             let proxy = reqwest::Proxy::all(&dial_url).map_err(|error| {
                 format!("proxy {} unusable: {error}", mask_proxy_url(url))
             })?;
@@ -2788,6 +2798,14 @@ mod tests {
     }
 
     #[test]
+    fn socks_dial_url_preserves_dns_resolution_scheme() {
+        for url in ["socks5://user:pass@127.0.0.1:1080", "socks5h://127.0.0.1:1080"] {
+            let parsed = ProxyUrl::parse(url).unwrap();
+            assert_eq!(proxy_dial_url(&parsed), url);
+        }
+    }
+
+    #[test]
     fn proxy_urls_are_validated_and_ipv6_hosts_survive_parsing() {
         assert!(validate_proxy_url("http://127.0.0.1:3128").is_ok());
         assert!(validate_proxy_url("socks5://user:pass@127.0.0.1:1080").is_ok());
@@ -2833,5 +2851,10 @@ mod tests {
         assert!(!debug.contains("alice"), "{debug}");
         // An unparsable URL is never echoed (it may contain the password).
         assert_eq!(mask_proxy_url("garbage://user:secret@"), "<unparsable-proxy>");
+        // IPv6: one segment survives, not the /48.
+        let masked = mask_proxy_url("socks5h://alice:hunter2@[2001:db8:85a3::8a2e:370:7334]:1080");
+        assert!(!masked.contains("db8"), "{masked}");
+        assert!(!masked.contains("85a3"), "{masked}");
+        assert!(!masked.contains("hunter2"), "{masked}");
     }
 }

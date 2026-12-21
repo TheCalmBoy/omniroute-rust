@@ -559,41 +559,30 @@ fn normalize_openrouter_tool_schema(tool: &Value, removed: &mut usize) -> Option
 ///
 /// Call this after endpoint/provider resolution but before request
 /// serialization, so routed upstreams always receive valid JSON Schema.
-pub fn normalize_openrouter_tool_schemas(provider: &str, body: &Value) -> Value {
+pub fn normalize_openrouter_tool_schemas(provider: &str, mut body: Value) -> Value {
     if provider != "openrouter" {
-        return body.clone();
+        return body;
     }
-    let Some(tools) = body.get("tools").and_then(Value::as_array) else {
-        return body.clone();
+    let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
+        return body;
     };
 
+    // In place: only a tool whose schema actually loses a pattern is
+    // rebuilt; every other tool (and the body itself) is never cloned.
     let mut removed = 0usize;
-    let mut normalized_tools: Vec<Value> = Vec::with_capacity(tools.len());
-    let mut changed = false;
-    for tool in tools {
-        match normalize_openrouter_tool_schema(tool, &mut removed) {
-            Some(stripped) => {
-                normalized_tools.push(stripped);
-                changed = true;
-            }
-            None => normalized_tools.push(tool.clone()),
+    for tool in tools.iter_mut() {
+        if let Some(stripped) = normalize_openrouter_tool_schema(tool, &mut removed) {
+            *tool = stripped;
         }
     }
-    if !changed {
-        return body.clone();
+    if removed > 0 {
+        tracing::debug!(
+            removed,
+            "openrouter: stripped invalid pattern constraint{} from tool schemas",
+            if removed == 1 { "" } else { "s" }
+        );
     }
-
-    tracing::debug!(
-        removed,
-        "openrouter: stripped invalid pattern constraint{} from tool schemas",
-        if removed == 1 { "" } else { "s" }
-    );
-
-    let mut result = body.clone();
-    if let Some(target) = result.get_mut("tools") {
-        *target = Value::Array(normalized_tools);
-    }
-    result
+    body
 }
 
 /// Translate an upstream JSON response back into the inbound format.
@@ -876,11 +865,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         .unwrap_or_else(|_| state.config.compression.clone());
     // Owned apply: with compression off (the default) the body comes back
     // untouched — no clone, no token-estimate walk.
-    let compression = crate::compression::apply_owned(
+    let compression = crate::compression::apply_owned_off_worker(
         std::mem::take(&mut req.body),
-        &runtime_cfg,
-        req.compression_header.as_deref(),
-    );
+        runtime_cfg,
+        req.compression_header.clone(),
+    )
+    .await;
     let compression_header_value = compression.response_header.clone();
     let tokens_saved = compression
         .stats
@@ -4782,8 +4772,11 @@ async fn try_candidate(
             .read()
             .map(|c| c.clone())
             .unwrap_or_else(|_| state.config.compression.clone());
-        let applied =
-            crate::compression::apply(&upstream_body, &post_cfg, req.compression_header.as_deref());
+        let applied = crate::compression::apply_owned_if_wins(
+            std::mem::take(&mut upstream_body),
+            &post_cfg,
+            req.compression_header.as_deref(),
+        );
         // Only a real reduction is swapped in and reported; anything else keeps
         // the translated body byte-identical, which is what preserves the
         // provider-side prompt cache.
@@ -4796,8 +4789,10 @@ async fn try_candidate(
         if saved > 0 {
             post_tx.tokens_saved = saved;
             post_tx.header = applied.response_header.clone();
-            upstream_body = applied.body;
         }
+        // apply_owned_if_wins already restored the original body when
+        // the pass did not shrink it.
+        upstream_body = applied.body;
     }
     // Never ask an upstream for more output than it advertises. The client cap
     // is already clamped this way inside the window-fit test, so clamping here
@@ -4869,7 +4864,7 @@ async fn try_candidate(
     // tool carries a `pattern` that cannot be compiled (observed: Cohere). Drop
     // only those constraints, only here after endpoint/provider resolution and
     // before serialization, so other providers' bodies stay untouched.
-    upstream_body = normalize_openrouter_tool_schemas(&cand.provider, &upstream_body);
+    upstream_body = normalize_openrouter_tool_schemas(&cand.provider, upstream_body);
     // The anonymous lane only answers a streaming, agent-shaped body: the
     // official CLI system prompt, the official `read` tool and one canonical
     // `ses_` session. See `crate::opencode_free::apply_agent_shape`. Shaping
@@ -4928,9 +4923,14 @@ async fn try_candidate(
     // uses; the fallback only serves direct callers that skip the planner.
     let key_override = if free_lane {
         ctx.lane_credential.clone().or_else(|| {
+            // Direct-caller fallback, same fence as the planner: only a
+            // designated free account's key, never an undesignated or
+            // env/config (possibly paid) key.
+            let designated = account
+                .as_ref()
+                .is_some_and(|a| a.free_lane_account);
             crate::opencode_free::lane_credential(
-                state.config.opencode_free_credential_mode
-                    == crate::opencode_free_budget::CredentialMode::Key,
+                designated && state.config.opencode_free_credential_mode.uses_key(),
                 configured_key.clone(),
                 now_ms(),
             )
@@ -10069,6 +10069,7 @@ mod quota_dispatch_tests {
     /// A managed connection pointing at one mock lane.
     fn account(conn: &str, base: &str, lane: &str) -> crate::state::AccountCredential {
         crate::state::AccountCredential {
+            free_lane_account: false,
             connection_id: conn.into(),
             name: conn.into(),
             api_key: Some("k".into()),

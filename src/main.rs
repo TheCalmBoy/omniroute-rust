@@ -16,7 +16,9 @@ struct Cli {
     #[arg(long, global = true, value_parser = ["table", "json"], default_value = "table")]
     output: String,
 
-    #[arg(long, global = true, value_name = "KEY", env = "OMNIROUTE_API_KEY")]
+    /// API key for CLI queries. Prefer the OMNIROUTE_API_KEY env var:
+    /// a --api-key value is visible in `ps` output to other local users.
+    #[arg(long, global = true, value_name = "KEY", env = "OMNIROUTE_API_KEY", hide_env_values = true)]
     api_key: Option<String>,
 
     /// base URL of a running gateway (defaults to http://127.0.0.1:<port>)
@@ -69,7 +71,8 @@ enum Command {
     Doctor,
     /// Reset the dashboard admin password (parity: bin/reset-password.mjs)
     ResetPassword {
-        /// New password (>= 8 chars). Omit to read it from stdin.
+        /// New password (>= 8 chars). Omit to read it from stdin
+        /// (preferred: an argv value is visible in `ps` output).
         #[arg(long)]
         password: Option<String>,
         /// Read the new password from stdin (whole stream)
@@ -122,6 +125,18 @@ fn main() {
 }
 
 async fn async_main() {
+    // Secrets on argv are world-readable via /proc/<pid>/cmdline while
+    // the process runs. The flags stay for script compatibility, but
+    // never silently: point at the env/stdin routes instead.
+    for arg in std::env::args_os().skip(1) {
+        let arg = arg.to_string_lossy();
+        if arg == "--api-key" || arg.starts_with("--api-key=") {
+            eprintln!("warning: --api-key on the command line is visible in ps output; use OMNIROUTE_API_KEY instead");
+        }
+        if arg == "--password" || arg.starts_with("--password=") {
+            eprintln!("warning: --password on the command line is visible in ps output; use --password-stdin instead");
+        }
+    }
     let cli = Cli::parse();
     omniroute_rust::set_json_output(cli.output == "json");
 
@@ -181,6 +196,9 @@ fn init_tracing() {
         EnvFilter::new("info")
     });
     let _ = fmt()
+        // ANSI escapes only on a terminal: piped/journal logs stay
+        // grep-able plain text.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_env_filter(filter)
         .with_target(true)
         .with_writer(std::io::stderr)

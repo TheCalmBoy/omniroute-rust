@@ -1856,6 +1856,14 @@ fn prune_first_seen(state: &mut State) {
 /// One refresh round: S1 live directory. Cheap enough to run on a short TTL
 /// (the payload is ~7 KB) and it is the only thing that notices a rollout.
 pub async fn refresh(client: &reqwest::Client, base: &str) -> Result<usize, String> {
+    // Single-flight: manual refresh racing the background loop
+    // coalesces onto the running round instead of duplicating the
+    // directory fetch (and its fallback chain).
+    static REFRESH_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_flight) = REFRESH_FLIGHT.try_lock() else {
+        let _ = REFRESH_FLIGHT.lock().await;
+        return Ok(models().len());
+    };
     match fetch_live_models(client, base).await {
         Ok(ids) => {
             let count = ids.len();
@@ -2259,7 +2267,12 @@ pub fn roster_rows() -> Vec<serde_json::Value> {
 pub fn spawn_background(data_dir: std::path::PathBuf, base: String, ttl_seconds: u64) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(10))
+            // Same-origin redirects only: the default policy would
+            // follow a cross-host redirect (potentially to a private
+            // address) carrying this client's headers.
+            .redirect(crate::upstream::executor::same_origin_redirect_policy())
             .build()
         {
             Ok(client) => client,

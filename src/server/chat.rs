@@ -285,11 +285,18 @@ async fn run(
     };
     // Secret redaction: mask before compression/translation/dispatch so
     // only labels ever reach the provider, logs or cache-affinity hashing.
-    let redaction =
-        match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, true) {
-            Ok(outcome) => outcome,
-            Err(e) => return e.into(),
-        };
+    let (body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
+        state.clone(),
+        headers.clone(),
+        body,
+        true,
+        bytes.len(),
+    )
+    .await;
+    let redaction = match redaction {
+        Ok(outcome) => outcome,
+        Err(e) => return e.into(),
+    };
     let stream = stream_flag(&body);
     let compression_header = headers
         .get("x-omniroute-compression")
@@ -500,10 +507,17 @@ async fn passthrough(
         // integer precision on a feature that is off by default.
         let mut redaction = None;
         let bytes = match parse_body(&bytes) {
-            Ok(mut body) => {
-                match crate::server::secret_redaction::mask_request(
-                    &state, &headers, &mut body, false,
-                ) {
+            Ok(body) => {
+                let (body, outcome) =
+                    crate::server::secret_redaction::mask_request_off_worker(
+                        state.clone(),
+                        headers.clone(),
+                        body,
+                        false,
+                        bytes.len(),
+                    )
+                    .await;
+                match outcome {
                     Ok(outcome) => {
                         let forwarded = if outcome.is_some() {
                             Bytes::from(body.to_string())
@@ -565,11 +579,18 @@ async fn passthrough(
             return crate::errors::ApiError::model_not_allowed(&entry.name, &model).into();
         }
     }
-    let redaction =
-        match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, false) {
-            Ok(outcome) => outcome,
-            Err(e) => return e.into(),
-        };
+    let (mut body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
+        state.clone(),
+        headers.clone(),
+        body,
+        false,
+        bytes.len(),
+    )
+    .await;
+    let redaction = match redaction {
+        Ok(outcome) => outcome,
+        Err(e) => return e.into(),
+    };
     // Forward the provider-native model id, not the `provider/model`
     // routing id the client addressed us with. (This rewrite reserializes
     // regardless of redaction; the header branch above stays verbatim
@@ -1294,10 +1315,16 @@ pub async fn passthrough_search(
     // fallback masks again, which is a no-op over labels.
     let mut redaction = None;
     let bytes = match parse_body(&bytes.0) {
-        Ok(mut body) => {
-            match crate::server::secret_redaction::mask_request(
-                &state, &headers, &mut body, false,
-            ) {
+        Ok(body) => {
+            let (body, outcome) = crate::server::secret_redaction::mask_request_off_worker(
+                state.clone(),
+                headers.clone(),
+                body,
+                false,
+                bytes.0.len(),
+            )
+            .await;
+            match outcome {
                 Ok(outcome) => {
                     let forwarded = if outcome.is_some() {
                         Bytes::from(body.to_string())
@@ -1539,10 +1566,17 @@ async fn passthrough_raw(
     let mut redaction = None;
     let bytes = if ct.as_deref().is_some_and(|c| c.contains("json")) {
         match parse_body(&bytes) {
-            Ok(mut body) => {
-                match crate::server::secret_redaction::mask_request(
-                    &state, &headers, &mut body, false,
-                ) {
+            Ok(body) => {
+                let (body, outcome) =
+                    crate::server::secret_redaction::mask_request_off_worker(
+                        state.clone(),
+                        headers.clone(),
+                        body,
+                        false,
+                        bytes.len(),
+                    )
+                    .await;
+                match outcome {
                     Ok(outcome) => {
                         let forwarded = if outcome.is_some() {
                             Bytes::from(body.to_string())
@@ -2167,6 +2201,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         let conn = |id: &str, provider: &str| crate::server::providers_admin::ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: id.into(),

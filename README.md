@@ -225,12 +225,15 @@ The dashboard is an embedded single-page app at `/dashboard` (Preact, no
 build step, installable as a PWA). Its sidebar mirrors the original's
 navigation (10 sections, 94 items) and registers **76 pages: 34 data-backed
 and 42 honest stubs** for upstream-only modules that state the gap instead
-of showing mock data. It ships **2 locale packs** (English and Simplified Chinese) with
-browser-language detection and English fallback.
+of showing mock data. It ships **66 locale packs** inherited from the
+original with browser-language detection and English fallback; coverage of
+newer strings varies by locale.
 
 The desktop shell is **Tauri** (`src-tauri/`, OS webview — WebKitGTK on
 Linux): window + tray + gateway supervisor + autostart; it reuses an
-already-running gateway instead of killing it. See
+already-running gateway instead of killing it. The older `electron/`
+directory is the previous shell, kept for reference; it is not built,
+packaged or maintained — use the Tauri shell. See
 [src-tauri/README.md](src-tauri/README.md).
 
 ## MCP and CLI
@@ -357,7 +360,8 @@ variables the code actually reads are listed.
 | `OMNIROUTE_STRIP_HISTORICAL_REASONING` | true | Drop historical `reasoning_content` before dispatch (signed thinking blocks are kept) |
 | `OMNIROUTE_THINKING_MODE` | passthrough | Reasoning policy: passthrough, auto, adaptive, custom |
 | `OMNIROUTE_THINKING_BUDGET` | unset | Fixed reasoning budget used by custom mode |
-| `OMNIROUTE_MODEL_CATALOG_AUTOUPDATE` | true | Background refresh of the model-capability catalog |
+| `OMNIROUTE_MODEL_CATALOG_AUTOUPDATE` | false | Background refresh of the model-capability catalog (opt-in: unsigned third-party metadata) |
+| `OMNIROUTE_EXTRA_CA_CERT` | unset | PEM bundle of extra root CA(s) for providers behind a private CA (added to the bundled roots on dispatch clients) |
 | `OMNIROUTE_MODEL_CATALOG_TTL_HOURS` | 24 | Refresh the catalog when older than this |
 | `OMNIROUTE_MODEL_CATALOG_URL` | https://models.dev/api.json | Upstream capability catalog |
 | `OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY` | unset | Opt-in Artificial Analysis quality term for the `decision` strategy (operator's own key; unset = off, see `docs/aa-quality.md`) |

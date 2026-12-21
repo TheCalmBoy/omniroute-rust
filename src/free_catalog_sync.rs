@@ -1418,7 +1418,7 @@ pub fn spawn_background(data_dir: std::path::PathBuf, source_url: String) {
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            crate::sleep_wall(std::time::Duration::from_secs(3600)).await;
         }
     });
 }

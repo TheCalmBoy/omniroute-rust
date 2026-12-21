@@ -815,7 +815,7 @@ pub async fn opencode_free_refresh(State(state): State<Arc<AppState>>, headers: 
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let client = reqwest::Client::new();
+    let client = crate::upstream::executor::explicit_egress_client();
     let base = state
         .base_url_for(&state.registry, "opencode")
         .unwrap_or_else(|| state.config.opencode_free_url.clone());
@@ -874,7 +874,7 @@ pub async fn opencode_usage_refresh(State(state): State<Arc<AppState>>, headers:
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let client = reqwest::Client::new();
+    let client = crate::upstream::executor::explicit_egress_client();
     let updated = crate::opencode_quota::refresh_all_credentials(&state, &client).await;
     state.audit(
         "opencode_usage.refresh",

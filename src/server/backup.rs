@@ -1525,6 +1525,38 @@ mod backup_tests {
         }
     }
 
+    /// The CI restore drill (docs/backup-restore.md): a full export
+    /// serialized to bytes — as it would sit in off-box storage —
+    /// parsed back and restored into a fresh directory must
+    /// reproduce the source documents.
+    #[test]
+    fn backup_restore_drill_roundtrip() {
+        let source = data_dir_with(&[
+            ("settings.json", SETTINGS_JSON),
+            ("provider-connections.json", CONNECTIONS_JSON),
+            ("api-keys.json", API_KEYS_JSON),
+            ("dashboard-auth.json", AUTH_JSON),
+        ]);
+        let exported = export(source.path(), false).unwrap();
+        let bytes = serde_json::to_vec(&exported).unwrap();
+        let parsed = parse_upload(&bytes).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let report = restore(target.path(), &parsed, false).unwrap();
+        assert_eq!(report.written.len(), 4, "{report:?}");
+        for name in [
+            "settings.json",
+            "provider-connections.json",
+            "api-keys.json",
+            "dashboard-auth.json",
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(target.path().join(name)).unwrap(),
+                std::fs::read_to_string(source.path().join(name)).unwrap(),
+                "{name} did not survive the drill"
+            );
+        }
+    }
+
     #[test]
     fn restore_from_a_fresh_directory_reports_absent_documents_as_skipped() {
         let source = tempfile::tempdir().unwrap(); // nothing on disk
@@ -2107,6 +2139,8 @@ mod backup_tests {
             action: "auth.login".into(),
             detail: "seeded".into(),
             ok: true,
+            actor: String::new(),
+            ip: String::new(),
         });
         writer.flush();
         drop(writer);

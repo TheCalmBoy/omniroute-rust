@@ -17,12 +17,15 @@ pub enum ServiceAction {
     Stop,
 }
 
-static SENDER: Mutex<Option<mpsc::UnboundedSender<ServiceAction>>> = Mutex::new(None);
+static SENDER: Mutex<Option<mpsc::Sender<ServiceAction>>> = Mutex::new(None);
 
 /// Register the serve loop as the action consumer. Replaces any previous
 /// registration (a re-exec'd process starts fresh; tests may re-register).
-pub fn register() -> mpsc::UnboundedReceiver<ServiceAction> {
-    let (tx, rx) = mpsc::unbounded_channel();
+pub fn register() -> mpsc::Receiver<ServiceAction> {
+    // Bounded: restart/stop are idempotent operator actions, a flood
+    // of them must not queue without limit. Two slots cover the
+    // drain-then-force second action.
+    let (tx, rx) = mpsc::channel(2);
     *SENDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     rx
 }
@@ -33,7 +36,7 @@ pub fn register() -> mpsc::UnboundedReceiver<ServiceAction> {
 pub fn request(action: ServiceAction) -> bool {
     let sender = SENDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match sender {
-        Some(tx) => tx.send(action).is_ok(),
+        Some(tx) => tx.try_send(action).is_ok(),
         None => false,
     }
 }

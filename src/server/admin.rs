@@ -168,8 +168,15 @@ pub async fn change_password(
     if !state.auth.is_default_password() && !state.auth.verify(current) {
         return crate::errors::ApiError::new(401, "current_password does not match").into();
     }
-    state.audit("auth.change_password", "admin password rotated", true);
     state.auth.change_password(new_password, session.as_deref());
+    // Password rotation is the compromise response: admin API keys
+    // minted under the old password must not survive it.
+    let revoked_admin = state.api_keys.revoke_admin_keys().unwrap_or(0);
+    state.audit(
+        "auth.change_password",
+        format!("admin password rotated; {revoked_admin} admin API key(s) revoked"),
+        true,
+    );
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
@@ -231,23 +238,82 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
     })
 }
 
+
+/// Optional server-side pagination + search for list endpoints:
+/// `?limit=&offset=&q=`. Absent parameters keep the legacy
+/// whole-list response the dashboard expects; when present, the
+/// payload is bounded and carries `total`/`offset`/`limit` so a
+/// client with hundreds of keys/accounts need not pull (or render)
+/// the entire roster to show one page. `limit` is clamped to
+/// 1..=1000; malformed values are a 400, never a silent full list.
+struct PageParams {
+    limit: Option<usize>,
+    offset: usize,
+    query: String,
+}
+
+fn page_params(uri: &axum::http::Uri) -> Result<PageParams, crate::errors::ApiError> {
+    let q = crate::server::dashboard::Query::from_uri(uri);
+    let parse_usize = |name: &str| -> Result<Option<usize>, crate::errors::ApiError> {
+        match q.get(name) {
+            None => Ok(None),
+            Some(raw) => raw.trim().parse::<usize>().map(Some).map_err(|_| {
+                crate::errors::ApiError::new(
+                    400,
+                    format!("{name} must be a non-negative integer"),
+                )
+            }),
+        }
+    };
+    Ok(PageParams {
+        limit: parse_usize("limit")?.map(|limit| limit.clamp(1, 1000)),
+        offset: parse_usize("offset")?.unwrap_or(0),
+        query: q.get("q").unwrap_or_default().trim().to_ascii_lowercase(),
+    })
+}
+
+impl PageParams {
+    fn matches(&self, fields: &[&str]) -> bool {
+        self.query.is_empty()
+            || fields
+                .iter()
+                .any(|field| field.to_ascii_lowercase().contains(&self.query))
+    }
+}
+
 /// `GET /v1/api-keys` — list (keys masked).
 pub async fn api_keys_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let keys: Vec<Value> = state
-        .api_keys
-        .list()
+    let page = match page_params(&uri) {
+        Ok(page) => page,
+        Err(e) => return e.into(),
+    };
+    let all = state.api_keys.list();
+    let filtered: Vec<_> = all
         .iter()
+        .filter(|k| page.matches(&[&k.id, &k.name, &k.role]))
+        .collect();
+    let total = filtered.len();
+    let keys: Vec<Value> = filtered
+        .into_iter()
+        .skip(page.offset)
+        .take(page.limit.unwrap_or(usize::MAX))
         .map(|k| key_json(k, &mask_key(&k.key)))
         .collect();
     (
         axum::http::StatusCode::OK,
-        axum::Json(json!({ "api_keys": keys })),
+        axum::Json(json!({
+            "api_keys": keys,
+            "total": total,
+            "offset": page.offset,
+            "limit": page.limit,
+        })),
     )
         .into_response()
 }
@@ -346,6 +412,13 @@ pub async fn api_keys_create(
         .unwrap_or("default");
     if role != "admin" && role != "default" {
         return crate::errors::ApiError::new(400, "role must be \"admin\" or \"default\"").into();
+    }
+    if role == "admin" {
+        if let Err(e) =
+            crate::server::auth::require_not_admin_key(&state, &headers, "creating an admin API key")
+        {
+            return e.into();
+        }
     }
     // validate name (parity: MAX 200 chars)
     if name.chars().count() > 200 {
@@ -573,6 +646,15 @@ pub async fn api_keys_update(
             .into();
         }
     }
+    if body.get("type").and_then(|v| v.as_str()) == Some("admin") {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "promoting an API key to admin",
+        ) {
+            return e.into();
+        }
+    }
     let has_scoping = body.get("model_access_mode").is_some()
         || body.get("allowed_models").is_some()
         || body.get("allowed_combos").is_some();
@@ -711,6 +793,17 @@ pub async fn api_keys_revoke(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    if state
+        .api_keys
+        .reveal(&id)
+        .is_some_and(|entry| entry.role == "admin")
+    {
+        if let Err(e) =
+            crate::server::auth::require_not_admin_key(&state, &headers, "revoking an admin API key")
+        {
+            return e.into();
+        }
+    }
     let revoked = match state.api_keys.revoke(&id) {
         Ok(revoked) => revoked,
         Err(e) => {
@@ -775,6 +868,9 @@ fn conn_json_reveal(c: &ProviderConnection, reveal_key: bool) -> Value {
         // Operator priority within the provider (1 = preferred), or null
         // when the operator never reordered this provider's accounts.
         "priority": c.priority,
+        // Designated free account for the OpenCode free lane (see
+        // ProviderConnection::free_lane_account).
+        "freeLaneAccount": c.free_lane_account,
         "syncedModels": c.synced_models, "syncedAtMs": c.synced_at_ms,
         "modelMetadata": c.model_metadata,
         "hiddenModels": c.hidden_models,
@@ -829,10 +925,15 @@ fn last_errors_by_connection(
 pub async fn provider_connections_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> impl IntoResponse {
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let page = match page_params(&uri) {
+        Ok(page) => page,
+        Err(e) => return e.into(),
+    };
     // Borrow under the read lock and serialise one connection at a
     // time on a blocking thread. The old path cloned every
     // connection (synced model lists included, ~10k strings at
@@ -851,9 +952,19 @@ pub async fn provider_connections_list(
             // request ring: the newest entry for the account
             // decides — an error surfaces, a later success clears it.
             let errors = last_errors_by_connection(listed, &ring);
+            let filtered: Vec<_> = listed
+                .iter()
+                .filter(|c| page.matches(&[&c.id, &c.provider, &c.name]))
+                .collect();
+            let total = filtered.len();
             let mut out = Vec::with_capacity(64 * 1024);
             out.extend_from_slice(b"{\"connections\":[");
-            for (i, c) in listed.iter().enumerate() {
+            for (i, c) in filtered
+                .into_iter()
+                .skip(page.offset)
+                .take(page.limit.unwrap_or(usize::MAX))
+                .enumerate()
+            {
                 if i > 0 {
                     out.push(b',');
                 }
@@ -890,7 +1001,16 @@ pub async fn provider_connections_list(
                 }
                 let _ = serde_json::to_writer(&mut out, &v);
             }
-            out.extend_from_slice(b"]}");
+            out.extend_from_slice(
+                format!(
+                    "],\"total\":{total},\"offset\":{},\"limit\":{}}}",
+                    page.offset,
+                    page.limit
+                        .map(|limit| limit.to_string())
+                        .unwrap_or_else(|| "null".to_string())
+                )
+                .as_bytes(),
+            );
             out
         })
     })
@@ -1053,6 +1173,13 @@ pub async fn provider_connections_update(
     }
     if let Some(e) = body.get("enabled").and_then(|x| x.as_bool()) {
         conn.enabled = e;
+    }
+    if let Some(f) = body
+        .get("free_lane_account")
+        .or_else(|| body.get("freeLaneAccount"))
+        .and_then(|x| x.as_bool())
+    {
+        conn.free_lane_account = f;
     }
     if let Some(a) = body
         .get("api_type")
@@ -1745,6 +1872,7 @@ pub fn refresh_account_pool(state: &Arc<AppState>, provider: &str) {
             force_responses_upstream: c.force_responses_upstream,
             chat_path: c.chat_path.clone(),
             proxy_url: c.proxy_url,
+            free_lane_account: c.free_lane_account,
         })
         .collect();
     state.refresh_account_pool(provider, accounts);
@@ -2527,9 +2655,11 @@ pub async fn probe_connection_with_model(
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
     let key = if free_lane {
+        // Fence: only an operator-designated free account's key may ride
+        // the client-shaped lane; any other connection probes anonymous.
         crate::opencode_free::lane_credential(
-            state.config.opencode_free_credential_mode
-                == crate::opencode_free_budget::CredentialMode::Key,
+            conn.free_lane_account
+                && state.config.opencode_free_credential_mode.uses_key(),
             key,
             crate::server::security::now_ms(),
         )
@@ -3619,6 +3749,11 @@ fn service_action(
     if let Err(e) = crate::server::auth::require_management(state, headers) {
         return e.into();
     }
+    if let Err(e) =
+        crate::server::auth::require_not_admin_key(state, headers, "service control")
+    {
+        return e.into();
+    }
     let (name, message) = match action {
         crate::service_control::ServiceAction::Restart => ("restart", "restarting"),
         crate::service_control::ServiceAction::Stop => ("stop", "stopping"),
@@ -3654,6 +3789,11 @@ pub async fn api_keys_reveal(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    if let Err(e) =
+        crate::server::auth::require_not_admin_key(&state, &headers, "revealing an API key")
+    {
+        return e.into();
+    }
     match state.api_keys.reveal(&id) {
         Some(entry) => {
             state.audit(
@@ -3683,6 +3823,17 @@ pub async fn api_keys_rotate(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    if state
+        .api_keys
+        .reveal(&id)
+        .is_some_and(|entry| entry.role == "admin")
+    {
+        if let Err(e) =
+            crate::server::auth::require_not_admin_key(&state, &headers, "rotating an admin API key")
+        {
+            return e.into();
+        }
+    }
     match state.api_keys.rotate(&id) {
         Ok(Some(entry)) => {
             state.audit("api_key.rotate", format!("id={id}"), true);
@@ -3709,6 +3860,7 @@ mod tests {
     #[test]
     fn a_connection_view_masks_the_proxy_credentials() {
         let mut conn = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "c-proxy".into(),
@@ -3792,6 +3944,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let mut conn = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "c1".into(),
@@ -3837,6 +3990,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let mut keyed = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "c1".into(),
@@ -3915,6 +4069,7 @@ mod tests {
     fn cloudflare_listing_uses_models_search_not_ai_v1_models() {
         // CF has no GET /ai/v1/models (7001); catalogue is models/search.
         let mut conn = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "cf1".into(),
@@ -4120,6 +4275,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let conn = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "cards".into(),
@@ -4174,6 +4330,7 @@ mod tests {
         // registry default (openrouter's free router: bare ids are a 404
         // upstream and the paid `auto` router 402s free-only keys)
         let bare = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "c1".into(),
@@ -4230,6 +4387,7 @@ mod tests {
             .get("openai-compatible-omniroute-server")
             .unwrap();
         let conn = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "chain".into(),
@@ -4271,6 +4429,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "first".into(),
@@ -4298,6 +4457,7 @@ mod tests {
         // No `hidden_models` in the request: this is a new account with no
         // opinion yet, so it inherits.
         let mut second = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "second".into(),
@@ -4338,6 +4498,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "first".into(),
@@ -4362,6 +4523,7 @@ mod tests {
             requires_plain_string_content: false,
         }).unwrap();
         let mut conn = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "second".into(),
@@ -4409,6 +4571,7 @@ mod tests {
         for n in 1..=4 {
             let id = format!("conn-{n}");
             state.provider_connections.upsert(ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 id: id.clone(),
@@ -4469,6 +4632,7 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         state.provider_connections.upsert(ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "zen".into(),
@@ -4493,6 +4657,7 @@ mod tests {
             requires_plain_string_content: false,
         }).unwrap();
         let mut go = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "go".into(),
@@ -4558,6 +4723,7 @@ mod tests {
 
     fn probe_conn(proxy_url: Option<&str>) -> ProviderConnection {
         ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "c-probe".into(),
@@ -4608,6 +4774,7 @@ mod tests {
             "https://example.com/v1",
         ] {
             let mut conn = ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 id: "c-placeholder".into(),
@@ -4647,6 +4814,7 @@ mod tests {
 
         // A blank base still normalizes to "inherit the default" (no rejection).
         let mut blank = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "c-blank".into(),

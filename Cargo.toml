@@ -7,14 +7,14 @@ license = "MIT"
 
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "time", "sync", "fs", "io-util"] }
 tokio-stream = "0.1"
-hyper = { version = "1", features = ["full"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server", "server-auto", "tokio", "service"] }
 http-body-util = "0.1"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "brotli", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "gzip", "brotli", "socks", "http2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
@@ -27,7 +27,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2"
 anyhow = "1"
-async-trait = "0.1"
 futures = "0.3"
 bytes = "1"
 base64 = "0.22"
@@ -38,6 +37,13 @@ once_cell = "1"
 fancy-regex = "0.15"
 # Dashboard asset precompression; already in the tree via reqwest gzip.
 flate2 = "1"
+# Streaming gzip/br decode for the manual CONNECT tunnel (already in
+# the tree via reqwest); the tunnel bypasses reqwest, so it must
+# decode what it advertises itself.
+async-compression = { version = "0.4", default-features = false, features = ["tokio", "gzip", "brotli"] }
+# StreamReader/ReaderStream adapters for the tunnel decoder above;
+# already in the tree via hyper-util.
+tokio-util = { version = "0.7", default-features = false, features = ["io"] }
 # TS OmniRoute storage.sqlite import: bundled SQLite (no system lib),
 # scrypt + AES-256-GCM for enc:v1 credential fields (16-byte IV, so ring's
 # 12-byte-nonce AEAD cannot read them).
@@ -53,7 +59,9 @@ tokio = { version = "1", features = ["test-util"] }
 
 [profile.release]
 opt-level = 2
-lto = false
+# Thin LTO: most of fat LTO's size/speed win at a fraction of the
+# link time (CI and the Arch package build this on every release).
+lto = "thin"
 strip = true
 
 [[bin]]

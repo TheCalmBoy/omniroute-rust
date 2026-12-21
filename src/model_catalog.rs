@@ -805,11 +805,17 @@ pub fn client_for(url: &str) -> reqwest::Client {
     .is_ok();
     if public {
         reqwest::Client::builder()
+            .no_proxy()
             .redirect(crate::server::providers_admin::public_redirect_policy())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .unwrap_or_else(|_| crate::upstream::executor::explicit_egress_client())
     } else {
-        reqwest::Client::new()
+        // Local mirror: default redirects, but still no inherited
+        // environment proxy (see explicit_egress_client).
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| crate::upstream::executor::explicit_egress_client())
     }
 }
 
@@ -843,7 +849,7 @@ pub fn spawn_background(data_dir: std::path::PathBuf, ttl_hours: u64, url: Strin
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            crate::sleep_wall(std::time::Duration::from_secs(3600)).await;
         }
     });
 }

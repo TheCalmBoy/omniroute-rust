@@ -3358,6 +3358,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "hidden-groq".into(),
@@ -3879,6 +3880,7 @@ mod tests {
         state
             .provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-openai".into(),
@@ -4022,6 +4024,7 @@ mod tests {
         );
         st.provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-openai-model".into(),
@@ -4110,6 +4113,7 @@ mod tests {
         state
             .provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-glm".into(),

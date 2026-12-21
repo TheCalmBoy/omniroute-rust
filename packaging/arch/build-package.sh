@@ -2,6 +2,16 @@
 set -euo pipefail
 
 workspace="$(pwd)"
+
+# Host-danger guard: these scripts run pacman -Syu, useradd and
+# pacman -U. They are written for a disposable archlinux container;
+# refuse to run them on a real host unless explicitly overridden.
+if [[ ! -e /.dockerenv && ! -e /run/.containerenv && "${OMNIROUTE_ALLOW_HOST_PACKAGE_BUILD:-}" != "1" ]]; then
+  echo "refusing to run package build outside a container (set OMNIROUTE_ALLOW_HOST_PACKAGE_BUILD=1 to override)" >&2
+  exit 1
+fi
+pkgrel="${OMNIROUTE_PKGREL:-1}"
+[[ "$pkgrel" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "invalid OMNIROUTE_PKGREL: $pkgrel" >&2; exit 1; }
 pkgver="${OMNIROUTE_PKGVER:?OMNIROUTE_PKGVER is required}"
 bin_sha256="${OMNIROUTE_BIN_SHA256:?OMNIROUTE_BIN_SHA256 is required}"
 bin_source="${OMNIROUTE_BIN_SOURCE:?OMNIROUTE_BIN_SOURCE is required}"
@@ -9,7 +19,11 @@ arch_dir="$workspace/dist/arch"
 
 pacman -Syu --noconfirm --needed namcap
 mkdir -p "$arch_dir"
+# Fresh artifacts only: a stale package from a previous run must
+# never be collected as this run's output.
+rm -f "$arch_dir"/*.pkg.tar.zst
 sed -e "s/@PKGVER@/$pkgver/g" \
+    -e "s/@PKGREL@/$pkgrel/g" \
     -e "s/@SHA256@/$bin_sha256/g" \
     "$workspace/packaging/arch/PKGBUILD.in" > "$arch_dir/PKGBUILD"
 
@@ -21,7 +35,13 @@ runuser -u builder -- bash -c 'cd "$1" && env HOME=/home/builder OMNIROUTE_BIN_S
 
 pkgfile="$(find "$arch_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
-namcap "$arch_dir/PKGBUILD" "$pkgfile"
+# namcap exits 0 even when it reports errors; gate on its output.
+namcap_out="$(namcap "$arch_dir/PKGBUILD" "$pkgfile" || true)"
+printf '%s\n' "$namcap_out"
+if grep -q ' E: ' <<<"$namcap_out"; then
+  echo "namcap reported errors" >&2
+  exit 1
+fi
 runuser -u builder -- bash -c 'cd "$1" && unset OMNIROUTE_BIN_SOURCE && makepkg --printsrcinfo > .SRCINFO' _ "$arch_dir"
 pacman -U --noconfirm "$pkgfile"
 omniroute --version

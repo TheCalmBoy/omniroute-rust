@@ -562,6 +562,7 @@ mod tests {
 
     fn conn(provider: &str, oauth: OAuthCredentials) -> ProviderConnection {
         ProviderConnection {
+            free_lane_account: false,
             id: "c1".into(),
             provider: provider.into(),
             enabled: true,

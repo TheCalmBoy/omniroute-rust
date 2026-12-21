@@ -489,11 +489,7 @@ async fn egress_get(
         .map_err(|e| format!("egress unavailable: {}", e.message))?;
     let (client, final_url) = match exit {
         crate::upstream::executor::Exit::Direct => (
-            reqwest::Client::builder()
-                .redirect(crate::upstream::executor::same_origin_redirect_policy())
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .build()
-                .map_err(|e| format!("http client: {e}"))?,
+            state.upstream.direct_client(),
             url.to_string(),
         ),
         crate::upstream::executor::Exit::Pinned { client, url_override, .. } => {
@@ -706,6 +702,7 @@ pub fn gate_has_known_reset(now: u128) -> bool {
 pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .no_proxy()
             .redirect(crate::upstream::executor::same_origin_redirect_policy())
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()
@@ -719,7 +716,7 @@ pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
         let ttl = ttl_seconds.max(60);
         loop {
             refresh_all_credentials(&state, &client).await;
-            tokio::time::sleep(std::time::Duration::from_secs(ttl)).await;
+            crate::sleep_wall(std::time::Duration::from_secs(ttl)).await;
         }
     });
 }
@@ -833,37 +830,62 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
 pub async fn refresh_all_credentials(
     state: &crate::state::AppState,
     // Retained for call-site compatibility: egress resolution owns the
-    // client choice now (pinned client, or a same-origin-redirect direct
-    // client), so an ambient client must not be dialed with a credential
-    // whose connection is pinned elsewhere.
+    // client choice now (pinned client, or the shared direct client),
+    // so an ambient client must not be dialed with a credential whose
+    // connection is pinned elsewhere.
     _client: &reqwest::Client,
 ) -> usize {
+    // Single-flight: a manual refresh racing the background round
+    // (or a second manual click) coalesces onto the running round
+    // instead of fanning out a duplicate probe per credential. The
+    // waiter returns 0 — the readings it wanted are the ones the
+    // running round just installed.
+    static REFRESH_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_flight) = REFRESH_FLIGHT.try_lock() else {
+        let _ = REFRESH_FLIGHT.lock().await;
+        return 0;
+    };
     let targets = credential_targets(state);
+    // Bounded-parallel: sequential probing cost N x (20s timeout x
+    // fallback URLs) of wall clock with many credentials, while an
+    // unbounded fanout would stampede providers and egress exits.
+    // Results are re-ordered to target order before installing, so
+    // gate tie-breaking matches the sequential behaviour.
+    use futures::StreamExt as _;
+    let mut outcomes: Vec<(usize, Usage)> = futures::stream::iter(targets.iter().enumerate())
+        .map(|(index, target): (usize, &CredentialTarget)| async move {
+            let outcome = match target.probe {
+                // The OpenCode lane keeps its byte-identical request; the
+                // lane is fingerprint-sensitive and must not gain a
+                // different user-agent.
+                None => fetch(state, target).await,
+                Some(_probe) => fetch_probe(state, target).await,
+            };
+            let usage = match outcome {
+                Ok(usage) => usage,
+                Err(error) => Usage {
+                    provider: target.provider.clone(),
+                    url: target
+                        .probe
+                        .map(|p| p.usage_url(&target.base))
+                        .unwrap_or_else(|| usage_url(&target.base)),
+                    fetched_at_ms: now_ms(),
+                    error,
+                    ..Default::default()
+                },
+            };
+            (index, usage)
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    outcomes.sort_by_key(|(index, _)| *index);
     let mut updated = 0usize;
-    // Every reading of this run, so the gate can ask "is the whole provider
-    // spent?" instead of trusting a single flattened value.
+    // Every reading of this run, so the gate can ask "is the whole
+    // provider spent?" instead of trusting a single flattened value.
     let mut readings: Vec<Arc<Usage>> = Vec::new();
-
-    for target in &targets {
-        let outcome = match target.probe {
-            // The OpenCode lane keeps its byte-identical request; the lane is
-            // fingerprint-sensitive and must not gain a different user-agent.
-            None => fetch(state, target).await,
-            Some(_probe) => fetch_probe(state, target).await,
-        };
-        let usage = match outcome {
-            Ok(usage) => usage,
-            Err(error) => Usage {
-                provider: target.provider.clone(),
-                url: target
-                    .probe
-                    .map(|p| p.usage_url(&target.base))
-                    .unwrap_or_else(|| usage_url(&target.base)),
-                fetched_at_ms: now_ms(),
-                error,
-                ..Default::default()
-            },
-        };
+    for (index, usage) in outcomes {
+        let target = &targets[index];
         if usage.error.is_empty() {
             tracing::info!(
                 provider = %target.provider,
@@ -885,15 +907,7 @@ pub async fn refresh_all_credentials(
         }
         install_for(&target.credential, usage.clone());
         updated += 1;
-
-        // The single-value slot drives `gated()`, which has no account
-        // dimension. Keeping the *tightest* reading there made one exhausted
-        // subscription stop the whole provider: the healthy siblings were never
-        // tried even though each key has its own budget upstream — the same
-        // mistake the account-scoped denials fix removed one layer down. Park
-        // the provider only when **every** credential is out of headroom.
-        let usage = Arc::new(usage);
-        readings.push(usage);
+        readings.push(Arc::new(usage));
     }
 
     if let Some(reading) = provider_gate_reading(&readings) {
@@ -1176,6 +1190,7 @@ mod tests {
         ] {
             let key = if id == "c3" { "key-second" } else { "key-shared" };
             state.provider_connections.upsert(ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 chat_path: None,
@@ -1224,6 +1239,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         state.provider_connections.upsert(ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             chat_path: None,

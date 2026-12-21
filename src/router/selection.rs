@@ -465,12 +465,15 @@ struct Inner {
     stats: SelectionStats,
     dirty: bool,
     last_save_ms: u64,
+    save_seq: u64,
 }
 
 /// Affinity pins + per-account EWMA + selection stats, persisted bounded.
 pub struct SelectionStore {
     inner: Mutex<Inner>,
     path: Option<PathBuf>,
+    /// Highest snapshot sequence durably written (see `finish_save`).
+    written_seq: Mutex<u64>,
 }
 
 impl Default for SelectionStore {
@@ -502,39 +505,71 @@ impl SelectionStore {
                 }
             }
         }
-        Self { inner: Mutex::new(inner), path }
+        Self { inner: Mutex::new(inner), path, written_seq: Mutex::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn maybe_save(&self, inner: &mut Inner, now_ms: u64, force: bool) {
+    /// Snapshot for persistence, taken under the inner lock; the
+    /// caller drops the lock and hands the snapshot to `finish_save`
+    /// so the fsync never runs under the state mutex.
+    fn maybe_save(
+        &self,
+        inner: &mut Inner,
+        now_ms: u64,
+        force: bool,
+    ) -> Option<(u64, PathBuf, String)> {
         if !inner.dirty {
-            return;
+            return None;
         }
         if !force && now_ms.saturating_sub(inner.last_save_ms) < SAVE_THROTTLE_MS {
-            return;
+            return None;
         }
         let Some(path) = &self.path else {
             inner.dirty = false;
-            return;
+            return None;
         };
         let persisted = Persisted {
             pins: inner.pins.clone(),
             stats: inner.stats.clone(),
         };
-        let Ok(text) = serde_json::to_string(&persisted) else { return };
-        if crate::write_secret_file(path, &text).is_ok() {
-            inner.dirty = false;
-            inner.last_save_ms = now_ms;
+        let text = serde_json::to_string(&persisted).ok()?;
+        inner.dirty = false;
+        inner.last_save_ms = now_ms;
+        inner.save_seq += 1;
+        Some((inner.save_seq, path.clone(), text))
+    }
+
+    /// Write a snapshot taken by `maybe_save`, outside the inner lock:
+    /// fsync under the state mutex stalled every concurrent selection /
+    /// pacing decision behind disk latency. Writes are sequenced so an
+    /// older snapshot can never land after a newer one; a failed write
+    /// re-marks the state dirty for the next save.
+    fn finish_save(&self, pending: Option<(u64, PathBuf, String)>) {
+        let Some((seq, path, text)) = pending else { return };
+        let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= *written {
+            return;
+        }
+        if crate::write_secret_file(&path, &text).is_ok() {
+            *written = seq;
+        } else {
+            drop(written);
+            self.lock().dirty = true;
         }
     }
+
 
     pub fn flush(&self, now_ms: u64) {
         let mut inner = self.lock();
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, true);
+        let pending = self.maybe_save(&mut inner, now_ms, true);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     fn pin_key(provider: &str, model: &str, key: &AffinityKey) -> String {
@@ -651,7 +686,11 @@ impl SelectionStore {
             }
         }
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, false);
+        let pending = self.maybe_save(&mut inner, now_ms, false);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     /// EWMA latency/error per account, fed from dispatch outcomes.
@@ -756,7 +795,11 @@ impl SelectionStore {
             _ => {}
         }
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, false);
+        let pending = self.maybe_save(&mut inner, now_ms, false);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     #[allow(clippy::too_many_arguments)]

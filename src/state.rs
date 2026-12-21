@@ -38,6 +38,10 @@ pub struct AccountCredential {
     /// exit's upstream quota bucket. `None` keeps the direct dial this gateway
     /// has always used.
     pub proxy_url: Option<String>,
+    /// Operator-designated free account (see
+    /// `ProviderConnection::free_lane_account`): the only managed
+    /// credentials the OpenCode free lane may impersonate with.
+    pub free_lane_account: bool,
 }
 
 impl std::fmt::Debug for AccountCredential {
@@ -307,6 +311,24 @@ pub struct AuditEntry {
     pub action: String,
     pub detail: String,
     pub ok: bool,
+    /// Credential class that performed the action (`operator-session`,
+    /// `master-key`, `admin-key:<name>`, `api-key:<name>`, `anonymous`,
+    /// `system` for non-request callers). Empty on rows written before
+    /// actor tracking existed.
+    #[serde(default)]
+    pub actor: String,
+    /// Peer IP of the request that performed the action (the TCP peer,
+    /// never a forwarded-for header a caller can forge). Empty when
+    /// unknown / pre-tracking rows.
+    #[serde(default)]
+    pub ip: String,
+}
+
+tokio::task_local! {
+    /// `(actor, ip)` of the request currently being served, set by the
+    /// router middleware so every `audit()` call inside a handler is
+    /// attributed without threading headers through each call site.
+    pub static AUDIT_ACTOR: (String, String);
 }
 
 /// Live runtime view of one provider connection.
@@ -503,17 +525,21 @@ fn load_model_aggregates(
     }
     let mut map: std::collections::HashMap<(String, String), ModelAggregate> =
         std::collections::HashMap::new();
-    for record in history.recent(AUDIT_RETENTION_DAYS) {
+    // Streamed, not materialized: a first boot over an imported
+    // 30-day history must not build a Vec of every record just to
+    // fold it into aggregates.
+    history.for_each_recent(AUDIT_RETENTION_DAYS, &mut |record| {
         if record.combo_known {
-            if let (Some(combo), Some(model)) = (record.combo, record.routed_model) {
-                if map.len() < MAX_AGGREGATES || map.contains_key(&(combo.clone(), model.clone())) {
-                    map.entry((combo, model))
+            if let (Some(combo), Some(model)) = (&record.combo, &record.routed_model) {
+                let key = (combo.clone(), model.clone());
+                if map.len() < MAX_AGGREGATES || map.contains_key(&key) {
+                    map.entry(key)
                         .or_default()
                         .record(record.status, record.latency_ms);
                 }
             }
         }
-    }
+    });
     map
 }
 
@@ -603,6 +629,7 @@ impl AppState {
                     force_responses_upstream: c.force_responses_upstream,
                     chat_path: c.chat_path.clone(),
                     proxy_url: c.proxy_url.clone(),
+                    free_lane_account: c.free_lane_account,
                 });
             let cred = crate::config::ProviderCredentials {
                 api_key: c.api_key.clone(),
@@ -1122,9 +1149,16 @@ impl AppState {
                         combo.to_string(),
                         entry.routed_model.clone().unwrap_or_default(),
                     );
-                    map.entry(key)
-                        .or_default()
-                        .record(entry.status, entry.latency_ms);
+                    // Bounded live map: combo/model strings are
+                    // caller-influenced, so a flood of distinct names
+                    // must not grow this without limit. Existing keys
+                    // keep counting; new keys past the cap are dropped
+                    // (the durable history still has every row).
+                    if map.len() < MAX_AGGREGATES || map.contains_key(&key) {
+                        map.entry(key)
+                            .or_default()
+                            .record(entry.status, entry.latency_ms);
+                    }
                 }
             }
         }
@@ -1277,6 +1311,9 @@ impl AppState {
     pub fn audit(&self, action: &str, detail: impl Into<String>, ok: bool) {
         // Bounded fields: the audit trail is durable now, so a caller
         // passing an unbounded string must not grow it without limit.
+        let (actor, ip) = AUDIT_ACTOR
+            .try_with(|ctx| ctx.clone())
+            .unwrap_or_else(|_| ("system".to_string(), String::new()));
         let entry = AuditEntry {
             ts_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1285,6 +1322,8 @@ impl AppState {
             action: action.chars().take(128).collect(),
             detail: detail.into().chars().take(512).collect(),
             ok,
+            actor: actor.chars().take(128).collect(),
+            ip: ip.chars().take(64).collect(),
         };
         // Durable copy first, synchronously (SQLite insert, or legacy
         // JSONL append in fallback): management actions are rare and an
@@ -1317,14 +1356,25 @@ impl AppState {
             .model_aggregates
             .lock()
             .map(|map| {
-                map.iter()
-                    .take(MAX_AGGREGATES)
+                // Deterministic: busiest aggregates survive the cap,
+                // not whichever HashMap iteration order picks.
+                let mut rows: Vec<PersistedAggregate> = map
+                    .iter()
                     .map(|((combo, model), aggregate)| PersistedAggregate {
                         combo: combo.clone(),
                         model: model.clone(),
                         aggregate: *aggregate,
                     })
-                    .collect()
+                    .collect();
+                rows.sort_by(|a, b| {
+                    b.aggregate
+                        .requests
+                        .cmp(&a.aggregate.requests)
+                        .then_with(|| a.combo.cmp(&b.combo))
+                        .then_with(|| a.model.cmp(&b.model))
+                });
+                rows.truncate(MAX_AGGREGATES);
+                rows
             })
             .unwrap_or_default();
         if rows.is_empty() {
@@ -1807,6 +1857,7 @@ impl AppState {
             // compression_defaults being live made a lone Prompt-cache
             // edit a silent no-op.
             let applied = if let Ok(mut c) = self.compression_config.write() {
+                let before = serde_json::to_string(&*c).unwrap_or_default();
                 if settings.group_live("compression_defaults") {
                     let d = &settings.compression_defaults;
                     c.enabled = d.enabled;
@@ -1827,7 +1878,11 @@ impl AppState {
                     c.preserve_system_prompt =
                         settings.prompt_cache.preserve_system_prompt;
                 }
-                Some(c.clone())
+                // Change-gated persist: an unrelated settings PATCH
+                // republishes the whole document and must not
+                // rewrite omniroute.toml every time.
+                (serde_json::to_string(&*c).unwrap_or_default() != before)
+                    .then(|| c.clone())
             } else {
                 None
             };
@@ -2812,6 +2867,7 @@ mod tests {
         state.refresh_account_pool(
             "opencode-go",
             vec![AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-a".into(),
                 name: "primary".into(),
                 api_key: Some("key-a".into()),

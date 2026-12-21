@@ -481,6 +481,7 @@ fn anonymous_state(config: &Config) -> AppState {
 
 fn account(id: &str, key: &str, upstream: &Upstream, proxy_url: Option<String>) -> AccountCredential {
     AccountCredential {
+        free_lane_account: false,
         connection_id: id.to_string(),
         name: format!("account {id}"),
         api_key: Some(key.to_string()),

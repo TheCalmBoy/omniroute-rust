@@ -61,13 +61,26 @@ The icon font is bundled to allow the dashboard to run fully offline. A copy
 of the Apache License 2.0 is available at
 <https://www.apache.org/licenses/LICENSE-2.0>.
 
-## 3. Rust crate dependencies
+## 3. Preact + htm (vendored dashboard JS)
+
+- Projects: **Preact** — <https://github.com/preactjs/preact> (MIT,
+  Copyright (c) 2015-present Jason Miller) and **htm** —
+  <https://github.com/developit/htm> (Apache License 2.0,
+  Copyright Jason Miller).
+- Files: `src/server/dashboard_assets/vendor/{preact.mjs,hooks.mjs,htm.mjs,preact-htm.js}`
+  (minified upstream builds, bundled for offline dashboard use).
+- Integrity: SHA-256 pins in
+  `src/server/dashboard_assets/vendor/SHA256SUMS`, verified in CI.
+  Updating a vendored file means updating its pin in the same commit
+  and noting the upstream version here.
+
+## 4. Rust crate dependencies
 
 All Rust crates resolved in `Cargo.lock` are distributed under
 permissive licenses (MIT / Apache-2.0 / BSD-family). Run
 `cargo install cargo-license && cargo license` for a per-crate report.
 
-## 4. Trademarks
+## 5. Trademarks
 
 Provider and product names referenced in the registry and dashboard (for
 example OpenAI, Anthropic, Google Gemini, Groq) are trademarks of their

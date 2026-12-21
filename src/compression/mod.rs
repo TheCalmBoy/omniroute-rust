@@ -893,6 +893,95 @@ pub fn apply_owned(body: Value, config: &CompressionConfig, header: Option<&str>
     apply_plan(body, config, plan, estimated)
 }
 
+/// Cheap upper-bound-ish size of a JSON body (string bytes + node
+/// overhead), for deciding whether CPU-heavy passes leave the async
+/// worker. Iterative so a deeply nested body cannot blow the stack.
+fn approx_json_len(body: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<&Value> = vec![body];
+    while let Some(value) = stack.pop() {
+        total = total.saturating_add(16);
+        match value {
+            Value::String(s) => total = total.saturating_add(s.len()),
+            Value::Array(items) => stack.extend(items.iter()),
+            Value::Object(map) => {
+                for (key, item) in map {
+                    total = total.saturating_add(key.len());
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
+        if total >= 64 * 1024 {
+            return total;
+        }
+    }
+    total
+}
+
+/// [`apply_owned`] with large bodies on the blocking pool: the
+/// engines cost ~1 CPU-second per MB, which on a tokio worker stalls
+/// unrelated requests. Compression off / small bodies stay inline.
+pub async fn apply_owned_off_worker(
+    body: Value,
+    config: CompressionConfig,
+    header: Option<String>,
+) -> Applied {
+    let may_run = config.enabled || header.is_some();
+    if !may_run || approx_json_len(&body) < 64 * 1024 {
+        return apply_owned(body, &config, header.as_deref());
+    }
+    match tokio::task::spawn_blocking(move || apply_owned(body, &config, header.as_deref())).await
+    {
+        Ok(applied) => applied,
+        // A panicked compression task must not lose the request: the
+        // body is gone with the task, so this is a hard failure the
+        // caller surfaces via an empty-body Applied. Compression
+        // engines are total over JSON values; this is unreachable in
+        // practice and logged loudly if it ever fires.
+        Err(join_error) => {
+            tracing::error!(%join_error, "compression task panicked; body lost");
+            Applied {
+                body: Value::Null,
+                mode: CompressionMode::Off,
+                source: PlanSource::Default,
+                stats: None,
+                response_header: None,
+                body_tokens: None,
+                pipeline: Vec::new(),
+                pipeline_ran: false,
+            }
+        }
+    }
+}
+
+/// [`apply_owned`] that hands back the *original* body when the pass
+/// did not shrink it (post-translation callers keep the translated
+/// bytes byte-identical for prompt-cache stability). The backup
+/// clone is only paid when an engine actually runs — compression
+/// off, the common case, clones nothing.
+pub fn apply_owned_if_wins(
+    body: Value,
+    config: &CompressionConfig,
+    header: Option<&str>,
+) -> Applied {
+    let (plan, _) = plan(&body, config, header);
+    if plan.stages.is_empty() || !body.get("messages").is_some_and(Value::is_array) {
+        return apply_owned(body, config, header);
+    }
+    let original = body.clone();
+    let mut applied = apply_owned(body, config, header);
+    let saved = applied
+        .stats
+        .as_ref()
+        .map(|s| s.original_tokens - s.compressed_tokens)
+        .unwrap_or(0);
+    if saved <= 0 {
+        applied.body = original;
+    }
+    applied
+}
+
 /// Outcome of one stage over an owned body.
 struct StageOutcome {
     body: Value,

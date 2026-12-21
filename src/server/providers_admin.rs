@@ -129,6 +129,19 @@ pub struct ProviderConnection {
     pub priority: Option<u32>,
     #[serde(default)]
     pub created_at_ms: u128,
+    /// Operator designation: this account is a *free* account that may
+    /// be used on the OpenCode free lane (client-shaped requests).
+    /// Default false — a paid key must never be sent through the free
+    /// lane's impersonation shape, and the gateway cannot tell a free
+    /// Zen account from a paid one by looking at the key, so the
+    /// operator marks the free ones. Only honoured for the free-lane
+    /// providers (`opencode` / `opencode-zen`).
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        alias = "freeLaneAccount"
+    )]
+    pub free_lane_account: bool,
 }
 
 impl std::fmt::Debug for ProviderConnection {
@@ -1691,6 +1704,7 @@ mod header_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = ProviderConnectionStore::new(dir.path());
         store.upsert(ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "conn-1".into(),
@@ -2085,6 +2099,7 @@ mod base_url_validation_tests {
         // A validated proxy lands on the connection and resolves to the matching
         // tunnel (one proxy per account), without leaking its password.
         let mut conn = ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "p".into(),
@@ -2130,6 +2145,7 @@ mod secret_file_permission_tests {
 
         let store = super::ProviderConnectionStore::new(&dir);
         store.upsert(super::ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "c".into(),
@@ -2174,6 +2190,7 @@ mod connection_serialization_tests {
 
     fn sample(proxy_url: Option<String>) -> ProviderConnection {
         ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "conn-1".into(),
@@ -2334,6 +2351,7 @@ mod batch_visibility_tests {
 
     fn conn(id: &str, provider: &str, hidden: &[&str]) -> ProviderConnection {
         ProviderConnection {
+            free_lane_account: false,
             id: id.to_string(),
             provider: provider.to_string(),
             hidden_models: hidden.iter().map(|m| m.to_string()).collect(),

@@ -230,17 +230,30 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
     else {
         return false;
     };
-    value.split(',').any(|token| {
+    // Coding tokens are case-insensitive (`GZIP` is gzip), and the
+    // qvalue is a number, not one of four spellings of zero.
+    let mut gzip_q: Option<f32> = None;
+    let mut star_q: Option<f32> = None;
+    for token in value.split(',') {
         let mut parts = token.split(';');
         let name = parts.next().unwrap_or("").trim();
-        if name != "gzip" && name != "*" {
-            return false;
+        let q = parts
+            .filter_map(|param| {
+                let (key, value) = param.trim().split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("q")
+                    .then(|| value.trim().parse::<f32>().ok())
+                    .flatten()
+            })
+            .next()
+            .unwrap_or(1.0);
+        if name.eq_ignore_ascii_case("gzip") {
+            gzip_q = Some(q);
+        } else if name == "*" {
+            star_q = Some(q);
         }
-        !parts.any(|param| {
-            let param = param.trim();
-            param == "q=0" || param == "q=0.0" || param == "q=0.00" || param == "q=0.000"
-        })
-    })
+    }
+    gzip_q.or(star_q).is_some_and(|q| q > 0.0)
 }
 
 /// Serve one embedded text asset with a strong ETag (revalidation under
@@ -255,25 +268,36 @@ fn asset_response(
     cache_control: &'static str,
 ) -> axum::response::Response {
     let cached = cached_asset(body);
+    // The gzip and identity forms are different representations, so
+    // they get different strong ETags: sharing one let a cache
+    // revalidate a gzip body against an identity request (and vice
+    // versa) and serve the wrong bytes under a 304.
+    let serve_gzip = accepts_gzip(headers) && cached.gzip.is_some();
+    let etag = if serve_gzip {
+        format!("\"{}-gzip\"", cached.etag.trim_matches('"'))
+    } else {
+        cached.etag.clone()
+    };
     let mut response = axum::response::Response::new(axum::body::Body::empty());
     let out = response.headers_mut();
     out.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
     out.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
-    out.insert(header::ETAG, cached.etag.parse().unwrap());
+    out.insert(header::ETAG, etag.parse().unwrap());
     out.insert(header::VARY, "Accept-Encoding".parse().unwrap());
     if let Some(if_none_match) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
     {
-        let matches = if_none_match
-            .split(',')
-            .any(|candidate| candidate.trim() == cached.etag || candidate.trim() == "*");
+        let matches = if_none_match.split(',').any(|candidate| {
+            let candidate = candidate.trim().trim_start_matches("W/");
+            candidate == etag || candidate == "*"
+        });
         if matches {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             return response;
         }
     }
-    if accepts_gzip(headers) {
+    if serve_gzip {
         if let Some(gzip) = &cached.gzip {
             out.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
             *response.body_mut() = axum::body::Body::from(gzip.clone());
@@ -566,6 +590,10 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
         StatusCode::OK,
         axum::Json(serde_json::json!({
             "pid": std::process::id(),
+            "version": crate::VERSION,
+            // Counters below are boot-scoped, not lifetime totals.
+            "counters_scope": "since_boot",
+            "open_fds": std::fs::read_dir("/proc/self/fd").map(|entries| entries.count()).ok(),
             "uptime_s": state.started_at.elapsed().as_secs(),
             "requests": state.request_log_total.load(std::sync::atomic::Ordering::Relaxed),
             "failures": state.request_log_failures.load(std::sync::atomic::Ordering::Relaxed),
@@ -4625,6 +4653,8 @@ mod observability_tests {
             action: if i % 2 == 0 { "key.create".into() } else { "combo.upsert".into() },
             detail: format!("thing {i}"),
             ok: i != 5,
+            actor: String::new(),
+            ip: String::new(),
         }).collect();
         let (page, total) = audit_page(&rows, &query("/v1/audit?action=key.create,combo.upsert&ok=false"), 0, 10);
         assert_eq!(total, 1);
@@ -4842,7 +4872,10 @@ fn asset_response_gzips_and_revalidates() {
     headers.insert(header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
     let gzipped = asset_response(&headers, "application/javascript", body, "no-cache");
     assert_eq!(gzipped.headers()[header::CONTENT_ENCODING], "gzip");
-    assert_eq!(gzipped.headers()[header::ETAG].to_str().unwrap(), etag);
+    // Different representation, different strong ETag.
+    let gzip_etag = gzipped.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(gzip_etag, etag);
+    assert!(gzip_etag.contains("-gzip"));
     let encoded = futures::executor::block_on(axum::body::to_bytes(
         gzipped.into_body(),
         usize::MAX,
@@ -4855,18 +4888,37 @@ fn asset_response_gzips_and_revalidates() {
         .unwrap();
     assert_eq!(decoded, body);
 
-    // Revalidation with the ETag: bodyless 304, even asking for gzip.
+    // Revalidation with the gzip ETag: bodyless 304.
     let mut headers = HeaderMap::new();
     headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+    headers.insert(header::IF_NONE_MATCH, gzip_etag.parse().unwrap());
     let revalidated = asset_response(&headers, "application/javascript", body, "no-cache");
     assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
 
-    // gzip refused with q=0 stays raw.
+    // The identity ETag must not 304 a gzip request (wrong bytes).
     let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT_ENCODING, "gzip;q=0".parse().unwrap());
-    let refused = asset_response(&headers, "application/javascript", body, "no-cache");
-    assert!(refused.headers().get(header::CONTENT_ENCODING).is_none());
+    headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+    let cross = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_eq!(cross.status(), StatusCode::OK);
+
+    // Coding tokens are case-insensitive.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, "GZIP".parse().unwrap());
+    let upper = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_eq!(upper.headers()[header::CONTENT_ENCODING], "gzip");
+
+    // gzip refused with q=0 (any spelling) stays raw, and an
+    // explicit gzip;q=0 beats a wildcard.
+    for value in ["gzip;q=0", "gzip;q=0.0000", "*;q=1, gzip;q=0"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, value.parse().unwrap());
+        let refused = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert!(
+            refused.headers().get(header::CONTENT_ENCODING).is_none(),
+            "{value} must stay raw"
+        );
+    }
 }
 
 #[test]

@@ -243,6 +243,7 @@ fn concurrent_connection_upserts_do_not_drop_rows() {
         let store = store.clone();
         handles.push(std::thread::spawn(move || {
             let conn = omniroute_rust::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
                 id: format!("conn-{i}"),
                 provider: "alpha".into(),
                 name: format!("alpha-{i}"),

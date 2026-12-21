@@ -179,6 +179,74 @@ pub fn management_allowed(
     ))
 }
 
+/// Who is calling, for the audit trail: credential class plus the
+/// managed key's name/id when one admitted the request. Never the
+/// secret itself.
+pub fn actor_label(state: &Arc<AppState>, headers: &HeaderMap) -> String {
+    if operator_session(state, headers) {
+        return "operator-session".to_string();
+    }
+    if let Some(b) = bearer(headers) {
+        if let Some(expected) = state.config.api_key.as_deref() {
+            if crate::constant_time_eq(&b, expected) {
+                return "master-key".to_string();
+            }
+        }
+        if let Some(e) = state.api_keys.by_key(&b) {
+            if e.is_active_at(crate::server::security::now_ms()) {
+                let name = e.name.trim();
+                return format!(
+                    "{}-key:{}",
+                    if e.role == "admin" { "admin" } else { "api" },
+                    if name.is_empty() { e.id.as_str() } else { name }
+                );
+            }
+        }
+        return "invalid-credential".to_string();
+    }
+    "anonymous".to_string()
+}
+
+/// True when the only credential presented is an admin-role API key
+/// (no operator session, not the master key). Admin keys are scoped
+/// management automation, not the operator: they must not mint or
+/// reveal credentials, promote keys, or stop the service — a leaked
+/// admin key otherwise survives password rotation with full control.
+pub fn is_admin_key_credential(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
+    if operator_session(state, headers) {
+        return false;
+    }
+    let Some(b) = bearer(headers) else { return false };
+    if let Some(expected) = state.config.api_key.as_deref() {
+        if crate::constant_time_eq(&b, expected) {
+            return false;
+        }
+    }
+    state.api_keys.by_key(&b).is_some_and(|e| {
+        e.is_active_at(crate::server::security::now_ms()) && e.role == "admin"
+    })
+}
+
+/// Gate for surfaces an admin API key must not reach (credential
+/// minting/reveal/promotion, service control). Operator session,
+/// master key and the unconfigured local-dev default pass; callers
+/// run `require_management` first for the general check.
+pub fn require_not_admin_key(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    surface: &str,
+) -> Result<(), crate::errors::ApiError> {
+    if is_admin_key_credential(state, headers) {
+        return Err(crate::errors::ApiError::new(
+            403,
+            format!(
+                "{surface} requires an operator session or the master key: admin API keys are scoped management automation, not the operator"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Inference check.
 pub fn require(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), crate::errors::ApiError> {
     if inference_allowed(state, headers) {
@@ -270,6 +338,27 @@ mod tests {
         let err = require_operator(&state, &headers_with_bearer(None), "vault passphrase")
             .unwrap_err();
         assert_eq!(err.status, 401);
+    }
+
+    #[test]
+    fn admin_key_is_scoped_not_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let headers = headers_with_bearer(Some(&admin.key));
+        assert!(management_allowed(&state, &headers).is_ok());
+        assert!(is_admin_key_credential(&state, &headers));
+        assert_eq!(actor_label(&state, &headers), "admin-key:automation");
+        let err = require_not_admin_key(&state, &headers, "service control").unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(state.api_keys.revoke_admin_keys().unwrap(), 1);
+        assert!(management_allowed(&state, &headers).is_err());
     }
 
     #[test]

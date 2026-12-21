@@ -46,6 +46,33 @@ pub mod usage_probe;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Sleep for a wall-clock duration, for background refresh loops.
+///
+/// `tokio::time::sleep` is monotonic: on Linux the monotonic clock
+/// pauses while the machine is suspended, so an hourly loop that
+/// slept through a weekend resume would wait another hour before
+/// refreshing stale quota/catalog data. Chunking the sleep and
+/// re-checking the wall clock makes an overdue loop fire within
+/// one chunk of resume. A backwards wall jump cannot extend the
+/// sleep past the monotonic budget either.
+pub async fn sleep_wall(duration: std::time::Duration) {
+    const CHUNK: std::time::Duration = std::time::Duration::from_secs(30);
+    let wall_deadline = std::time::SystemTime::now() + duration;
+    let mono_deadline = tokio::time::Instant::now() + duration;
+    loop {
+        let wall_remaining = wall_deadline
+            .duration_since(std::time::SystemTime::now())
+            .unwrap_or_default();
+        let mono_remaining = mono_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = wall_remaining.min(mono_remaining);
+        if remaining.is_zero() {
+            return;
+        }
+        tokio::time::sleep(remaining.min(CHUNK)).await;
+    }
+}
+
+
 static JSON_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_json_output(v: bool) {

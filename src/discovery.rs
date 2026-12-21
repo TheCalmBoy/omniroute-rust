@@ -1037,6 +1037,7 @@ pub fn load(data_dir: &std::path::Path) -> Vec<Candidate> {
 /// whether a stale candidate file is acceptable (it usually is).
 pub async fn refresh(data_dir: &std::path::Path) -> Result<Vec<Candidate>, String> {
     let client = reqwest::Client::builder()
+            .no_proxy()
         .timeout(std::time::Duration::from_secs(30))
         .redirect(crate::server::providers_admin::public_redirect_policy())
         .build()

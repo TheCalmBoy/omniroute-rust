@@ -649,6 +649,7 @@ fn free_lane_pool_state(
     let pool: Vec<omniroute_rust::state::AccountCredential> = accounts
         .iter()
         .map(|(id, key)| omniroute_rust::state::AccountCredential {
+            free_lane_account: false,
             connection_id: (*id).to_string(),
             name: format!("account {id}"),
             api_key: Some((*key).to_string()),
@@ -1035,6 +1036,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
         "opencode-go",
         vec![
             omniroute_rust::state::AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-spent".into(),
                 name: "go-spent".into(),
                 api_key: Some("sk-spent".into()),
@@ -1045,6 +1047,7 @@ async fn a_spent_subscription_account_retries_the_same_candidate_on_a_sibling() 
                 chat_path: None,
             },
             omniroute_rust::state::AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-live".into(),
                 name: "go-live".into(),
                 api_key: Some("sk-live".into()),
@@ -1120,6 +1123,7 @@ async fn combo_test_walks_sibling_accounts_instead_of_only_the_first() {
         state
             .provider_connections
             .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
                 oauth: Default::default(),
                 id: id.into(),
                 provider: "opencode-go".into(),
@@ -1194,6 +1198,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
         "opencode-go",
         vec![
             omniroute_rust::state::AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-spent".into(),
                 name: "go-spent".into(),
                 api_key: Some("sk-spent".into()),
@@ -1204,6 +1209,7 @@ async fn a_spent_subscription_account_does_not_cool_the_model() {
                 chat_path: None,
             },
             omniroute_rust::state::AccountCredential {
+                free_lane_account: false,
                 connection_id: "conn-live".into(),
                 name: "go-live".into(),
                 api_key: Some("sk-live".into()),
@@ -1445,6 +1451,7 @@ fn free_lane_candidates_fall_back_in_the_documented_order() {
     state.refresh_account_pool(
         "opencode-zen",
         vec![omniroute_rust::state::AccountCredential {
+            free_lane_account: false,
             connection_id: "conn-acct".into(),
             name: "acct".into(),
             api_key: Some("sk-test-account".into()),
@@ -3591,6 +3598,7 @@ async fn nonstandard_400_rate_limit_text_cools_only_managed_connection() {
     state.refresh_account_pool(
         provider,
         vec![omniroute_rust::state::AccountCredential {
+            free_lane_account: false,
             connection_id: "conn-rate-limit-400".into(),
             name: "rate limit test account".into(),
             api_key: Some("k-rate-limit-test".into()),
@@ -5396,6 +5404,7 @@ async fn provider_sync_background_uses_a_short_cadence_and_empty_model_list() {
     let state = Arc::new(AppState::build(cfg));
 
     let mut conn = omniroute_rust::server::providers_admin::ProviderConnection {
+        free_lane_account: false,
         oauth: Default::default(),
         id: "bg-sync".into(),
         provider: "openai-compatible-bgsync".into(),

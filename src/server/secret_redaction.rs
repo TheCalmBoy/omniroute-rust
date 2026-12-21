@@ -1673,6 +1673,44 @@ pub struct MaskOutcome {
     pub restore_tool_args: bool,
 }
 
+/// Bodies at least this large mask on the blocking pool: the regex
+/// passes cost ~1 CPU-second per MB, and running that on a tokio
+/// worker stalls every other request (healthz included) behind one
+/// large prompt. Small bodies stay inline — spawn overhead would
+/// exceed the scan.
+pub const MASK_OFF_WORKER_BYTES: usize = 64 * 1024;
+
+/// [`mask_request`] for async handlers: large bodies run on
+/// `spawn_blocking`, small ones inline. Returns the (possibly
+/// masked) body back with the outcome.
+pub async fn mask_request_off_worker(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    mut body: Value,
+    inject_note: bool,
+    approx_len: usize,
+) -> (Value, Result<Option<MaskOutcome>, ApiError>) {
+    if approx_len < MASK_OFF_WORKER_BYTES {
+        let outcome = mask_request(&state, &headers, &mut body, inject_note);
+        return (body, outcome);
+    }
+    match tokio::task::spawn_blocking(move || {
+        let outcome = mask_request(&state, &headers, &mut body, inject_note);
+        (body, outcome)
+    })
+    .await
+    {
+        Ok(pair) => pair,
+        Err(join_error) => (
+            Value::Null,
+            Err(ApiError::new(
+                500,
+                format!("secret redaction task failed: {join_error}"),
+            )),
+        ),
+    }
+}
+
 /// Mask one inbound JSON body in place. `Err` is the block-mode refusal
 /// (types/counts only — the secret is never echoed back).
 pub fn mask_request(

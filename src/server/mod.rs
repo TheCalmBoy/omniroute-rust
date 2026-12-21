@@ -271,7 +271,79 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             state.clone(),
             host_and_csrf_guard,
         ))
+        .layer(axum::middleware::from_fn(request_id))
         .with_state(state)
+}
+
+
+/// Correlation id for one inbound request, stored in extensions for
+/// handlers/log lines and echoed as `x-request-id`. An inbound id is
+/// honoured only in a conservative shape (bounded, printable token
+/// characters) so it is safe to log and reflect; anything else is
+/// replaced with a fresh UUID. `traceparent` is echoed when it has
+/// the W3C shape, so a caller's trace survives the gateway hop.
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
+fn valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn valid_traceparent(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('-').collect();
+    parts.len() == 4
+        && parts[0].len() == 2
+        && parts[1].len() == 32
+        && parts[2].len() == 16
+        && parts[3].len() == 2
+        && parts
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+async fn request_id(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| valid_request_id(v))
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let traceparent = req
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| valid_traceparent(v))
+        .map(str::to_string);
+    req.extensions_mut().insert(RequestId(id.clone()));
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let mut response = next.run(req).await;
+    if let Ok(value) = id.parse() {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    if let Some(traceparent) = traceparent {
+        if let Ok(value) = traceparent.parse() {
+            response.headers_mut().insert("traceparent", value);
+        }
+    }
+    tracing::debug!(
+        request_id = %id,
+        %method,
+        %path,
+        status = response.status().as_u16(),
+        latency_ms = started.elapsed().as_millis() as u64,
+        "request complete"
+    );
+    response
 }
 
 /// DNS-rebinding + CSRF guard, outermost layer.
@@ -350,7 +422,18 @@ async fn host_and_csrf_guard(
             }
         }
     }
-    next.run(req).await
+    // Attribute any audit() call in the handler to this request's
+    // credential class and TCP peer. Peer IP only: forwarded-for
+    // headers are caller-forgeable and would poison the trail.
+    let actor = auth::actor_label(&state, req.headers());
+    let ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip().to_string())
+        .unwrap_or_default();
+    crate::state::AUDIT_ACTOR
+        .scope((actor, ip), next.run(req))
+        .await
 }
 
 /// `example.com:20129` / `[::1]:20129` → bare lowercase host.

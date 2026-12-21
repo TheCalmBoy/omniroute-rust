@@ -616,6 +616,7 @@ struct Inner {
     snapshot_cache: HashMap<(String, String, String), (u64, usize, HashMap<Dimension, u64>)>,
     last_save_ms: u64,
     dirty: bool,
+    save_seq: u64,
 }
 
 /// Cloneable handle (Arc inside via Mutex state shared by reference in
@@ -623,6 +624,8 @@ struct Inner {
 pub struct SmartRateLimiter {
     inner: Mutex<Inner>,
     path: Option<PathBuf>,
+    /// Highest snapshot sequence durably written (see `finish_save`).
+    written_seq: Mutex<u64>,
 }
 
 impl Default for SmartRateLimiter {
@@ -752,7 +755,7 @@ impl SmartRateLimiter {
                 }
             }
         }
-        Self { inner: Mutex::new(inner), path }
+        Self { inner: Mutex::new(inner), path, written_seq: Mutex::new(0) }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -762,16 +765,23 @@ impl SmartRateLimiter {
     /// Persist estimates+cooldowns+aggregated usage atomically (tmp +
     /// rename), throttled to one write per SAVE_THROTTLE_MS of activity —
     /// never per request. Usage buckets make pacing restart-safe.
-    fn maybe_save(&self, inner: &mut Inner, now_ms: u64, force: bool) {
+    /// Snapshot under the inner lock; caller drops it and calls
+    /// `finish_save` so the fsync never runs under the state mutex.
+    fn maybe_save(
+        &self,
+        inner: &mut Inner,
+        now_ms: u64,
+        force: bool,
+    ) -> Option<(u64, PathBuf, String)> {
         if !inner.dirty {
-            return;
+            return None;
         }
         if !force && now_ms.saturating_sub(inner.last_save_ms) < SAVE_THROTTLE_MS {
-            return;
+            return None;
         }
         let Some(path) = &self.path else {
             inner.dirty = false;
-            return;
+            return None;
         };
         let persisted = Persisted {
             estimates: inner
@@ -793,14 +803,30 @@ impl SmartRateLimiter {
                 })
                 .collect(),
         };
-        let Ok(text) = serde_json::to_string(&persisted) else { return };
+        let text = serde_json::to_string(&persisted).ok()?;
+        inner.dirty = false;
+        inner.last_save_ms = now_ms;
+        inner.save_seq += 1;
+        Some((inner.save_seq, path.clone(), text))
+    }
+
+    /// Write a snapshot taken by `maybe_save`, outside the inner lock:
+    /// fsync under the state mutex stalled every concurrent pacing
+    /// decision behind disk latency. Writes are sequenced so an older
+    /// snapshot can never land after a newer one; a failed write
+    /// re-marks the state dirty for the next save.
+    fn finish_save(&self, pending: Option<(u64, PathBuf, String)>) {
+        let Some((seq, path, text)) = pending else { return };
+        let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
+        if seq <= *written {
+            return;
+        }
         // write_secret_file: unique tmp + fsync + rename + dir fsync.
-        // The old fixed-tmp write had no fsync, so a power loss could
-        // rename a zero-length/partial file over the learned state.
-        // (Saves here already serialize on the inner lock.)
-        if crate::write_secret_file(path, &text).is_ok() {
-            inner.dirty = false;
-            inner.last_save_ms = now_ms;
+        if crate::write_secret_file(&path, &text).is_ok() {
+            *written = seq;
+        } else {
+            drop(written);
+            self.lock().dirty = true;
         }
     }
 
@@ -808,7 +834,11 @@ impl SmartRateLimiter {
     pub fn flush(&self, now_ms: u64) {
         let mut inner = self.lock();
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, true);
+        let pending = self.maybe_save(&mut inner, now_ms, true);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     /// Window usage snapshot for one key+model across every dimension.
@@ -903,6 +933,7 @@ impl SmartRateLimiter {
             {
                 inner.usage.remove(&victim);
                 inner.last_used_ms.remove(&victim);
+                inner.snapshot_cache.remove(&victim);
             }
         }
         inner
@@ -950,7 +981,11 @@ impl SmartRateLimiter {
             cooldown.level = cooldown.level.saturating_sub(1);
         }
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, false);
+        let pending = self.maybe_save(&mut inner, now_ms, false);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     /// A 429 landed on this key+model. Returns the cooldown expiry (ms).
@@ -1086,7 +1121,11 @@ impl SmartRateLimiter {
             },
         );
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, true);
+        let pending = self.maybe_save(&mut inner, now_ms, true);
+
+        drop(inner);
+
+        self.finish_save(pending);
         until
     }
 
@@ -1158,6 +1197,21 @@ impl SmartRateLimiter {
             }
             _ => {
                 let usage = Self::snapshot(&inner, &key, now_ms);
+                // Bounded like the usage map it mirrors: assess() is
+                // reachable with caller-influenced model names, so the
+                // cache must not outgrow MAX_USAGE_KEYS.
+                if inner.snapshot_cache.len() >= MAX_USAGE_KEYS
+                    && !inner.snapshot_cache.contains_key(&key)
+                {
+                    if let Some(victim) = inner
+                        .snapshot_cache
+                        .iter()
+                        .min_by_key(|(_, (cached_bucket, _, _))| *cached_bucket)
+                        .map(|(k, _)| k.clone())
+                    {
+                        inner.snapshot_cache.remove(&victim);
+                    }
+                }
                 inner
                     .snapshot_cache
                     .insert(key.clone(), (bucket, event_len, usage.clone()));
@@ -1276,7 +1330,11 @@ impl SmartRateLimiter {
         inner.usage.retain(|(p, _, a), _| !matches(p, a));
         inner.snapshot_cache.retain(|(p, _, a), _| !matches(p, a));
         inner.dirty = true;
-        self.maybe_save(&mut inner, now_ms, true);
+        let pending = self.maybe_save(&mut inner, now_ms, true);
+
+        drop(inner);
+
+        self.finish_save(pending);
     }
 
     /// Observability snapshot for the API/dashboard (Eli builds the UI).

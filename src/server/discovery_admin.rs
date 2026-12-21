@@ -237,6 +237,7 @@ pub async fn probe(
     }
 
     let client = match reqwest::Client::builder()
+            .no_proxy()
         .timeout(std::time::Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
