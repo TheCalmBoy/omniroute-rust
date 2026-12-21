@@ -994,11 +994,8 @@ pub fn save_sessions_disk(data_dir: &std::path::Path, file_name: &str) -> std::i
     let result: std::io::Result<()> = (|| {
         std::fs::create_dir_all(data_dir)?;
         let path = data_dir.join(file_name);
-        let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        let _ = crate::set_file_mode_600(&tmp);
-        std::fs::rename(&tmp, &path)
+        crate::write_atomic_private(&path, &bytes)
     })();
     if result.is_err() {
         with_session_store(|store| store.dirty = true);
@@ -1591,7 +1588,9 @@ pub struct Decision {
 
 /// `isFreeModel` (reference `catalog.ts`): the name-level fallback.
 pub fn is_free_name(model: &str) -> bool {
-    model.to_ascii_lowercase().contains("free")
+    // One shared name rule with combo routing: `freedom`/`carefree` are
+    // not free offers.
+    crate::router::combo::is_free_name(model)
 }
 
 /// The models.dev verdict for a single id, independent of the cache:
@@ -1766,7 +1765,17 @@ fn prune_stale_ages(state: &mut State) {
 
 /// `GET {base}/v1/models` with the anonymous credential; returns the ids.
 pub async fn fetch_live_models(client: &reqwest::Client, base: &str) -> Result<Vec<String>, String> {
-    fetch_models_at(client, &format!("{}/v1/models", base.trim_end_matches('/'))).await
+    // Honour an env-provided base that already ends in /v1 (or /models):
+    // appending blindly produced /v1/v1/models and a dead refresh.
+    let base = base.trim_end_matches('/');
+    let url = if base.ends_with("/v1/models") {
+        base.to_string()
+    } else if base.ends_with("/v1") {
+        format!("{base}/models")
+    } else {
+        format!("{base}/v1/models")
+    };
+    fetch_models_at(client, &url).await
 }
 
 fn models_request_headers(url: &str) -> Vec<(String, String)> {
@@ -1856,6 +1865,14 @@ fn prune_first_seen(state: &mut State) {
 /// One refresh round: S1 live directory. Cheap enough to run on a short TTL
 /// (the payload is ~7 KB) and it is the only thing that notices a rollout.
 pub async fn refresh(client: &reqwest::Client, base: &str) -> Result<usize, String> {
+    // Single-flight: manual refresh racing the background loop
+    // coalesces onto the running round instead of duplicating the
+    // directory fetch (and its fallback chain).
+    static REFRESH_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Ok(_flight) = REFRESH_FLIGHT.try_lock() else {
+        let _ = REFRESH_FLIGHT.lock().await;
+        return Ok(models().len());
+    };
     match fetch_live_models(client, base).await {
         Ok(ids) => {
             let count = ids.len();
@@ -1905,9 +1922,7 @@ pub fn save_disk(data_dir: &std::path::Path) -> std::io::Result<()> {
     };
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(CACHE_FILE);
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&cache)?)?;
-    std::fs::rename(&tmp, &path)
+    crate::write_atomic_private(&path, &serde_json::to_vec(&cache)?)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2259,7 +2274,12 @@ pub fn roster_rows() -> Vec<serde_json::Value> {
 pub fn spawn_background(data_dir: std::path::PathBuf, base: String, ttl_seconds: u64) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(std::time::Duration::from_secs(10))
+            // Same-origin redirects only: the default policy would
+            // follow a cross-host redirect (potentially to a private
+            // address) carrying this client's headers.
+            .redirect(crate::upstream::executor::same_origin_redirect_policy())
             .build()
         {
             Ok(client) => client,

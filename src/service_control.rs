@@ -17,24 +17,40 @@ pub enum ServiceAction {
     Stop,
 }
 
-static SENDER: Mutex<Option<mpsc::UnboundedSender<ServiceAction>>> = Mutex::new(None);
+static SENDER: Mutex<Option<mpsc::Sender<ServiceAction>>> = Mutex::new(None);
+
+/// Outcome of [`request`], so the dashboard can answer honestly instead of
+/// pretending the process is about to restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome {
+    Queued,
+    /// No serve loop is registered (embedded router / tests), or it exited.
+    Unavailable,
+    /// An action is already queued; the first one wins.
+    AlreadyPending,
+}
 
 /// Register the serve loop as the action consumer. Replaces any previous
 /// registration (a re-exec'd process starts fresh; tests may re-register).
-pub fn register() -> mpsc::UnboundedReceiver<ServiceAction> {
-    let (tx, rx) = mpsc::unbounded_channel();
+pub fn register() -> mpsc::Receiver<ServiceAction> {
+    // Bounded at one: a second restart/stop queued behind the first is
+    // meaningless, and an unbounded queue let a stuck serve loop pile up
+    // stale actions.
+    let (tx, rx) = mpsc::channel(1);
     *SENDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     rx
 }
 
-/// Queue an action for the serve loop. Returns false when no serve loop is
-/// registered (embedded router / tests), so the caller can answer honestly
-/// instead of pretending the process is about to restart.
-pub fn request(action: ServiceAction) -> bool {
+/// Queue an action for the serve loop.
+pub fn request(action: ServiceAction) -> RequestOutcome {
     let sender = SENDER.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match sender {
-        Some(tx) => tx.send(action).is_ok(),
-        None => false,
+        Some(tx) => match tx.try_send(action) {
+            Ok(()) => RequestOutcome::Queued,
+            Err(mpsc::error::TrySendError::Full(_)) => RequestOutcome::AlreadyPending,
+            Err(mpsc::error::TrySendError::Closed(_)) => RequestOutcome::Unavailable,
+        },
+        None => RequestOutcome::Unavailable,
     }
 }
 
@@ -45,11 +61,20 @@ mod tests {
     #[tokio::test]
     async fn request_reaches_registered_serve_loop() {
         let mut rx = register();
-        assert!(request(ServiceAction::Restart));
+        assert_eq!(request(ServiceAction::Restart), RequestOutcome::Queued);
+        assert_eq!(
+            request(ServiceAction::Stop),
+            RequestOutcome::AlreadyPending,
+            "bounded at one: the first queued action wins"
+        );
         assert_eq!(rx.recv().await, Some(ServiceAction::Restart));
-        assert!(request(ServiceAction::Stop));
+        assert_eq!(request(ServiceAction::Stop), RequestOutcome::Queued);
         assert_eq!(rx.recv().await, Some(ServiceAction::Stop));
         drop(rx);
-        assert!(!request(ServiceAction::Restart), "dropped receiver is not queued");
+        assert_eq!(
+            request(ServiceAction::Restart),
+            RequestOutcome::Unavailable,
+            "dropped receiver is not queued"
+        );
     }
 }

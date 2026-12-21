@@ -154,15 +154,24 @@ async fn probe_of_local_upstream_is_reachable_and_leaves_through_assigned_proxy(
         }
     };
 
-    let (status, login) = call(
-        reqwest::Method::POST,
-        "/v1/auth/login".into(),
-        None,
-        Some(json!({ "password": "CHANGEME" })),
-    )
-    .await;
-    assert_eq!(status, 200, "{login}");
-    let token = login["token"].as_str().unwrap().to_string();
+    let login_resp = client
+        .post(format!("{gw}/v1/auth/login"))
+        .json(&json!({ "password": "CHANGEME" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_resp.status().as_u16(), 200);
+    let token = login_resp.headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("login sets the session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("omniroute_session=")
+        .expect("session cookie carries the token")
+        .to_string();
 
     let (status, body) = call(
         reqwest::Method::POST,
@@ -243,6 +252,7 @@ fn concurrent_connection_upserts_do_not_drop_rows() {
         let store = store.clone();
         handles.push(std::thread::spawn(move || {
             let conn = omniroute_rust::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
                 id: format!("conn-{i}"),
                 provider: "alpha".into(),
                 name: format!("alpha-{i}"),

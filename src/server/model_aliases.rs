@@ -49,9 +49,17 @@ pub fn validate_alias(alias: &str, target: &str) -> Result<(), String> {
         if value.chars().any(|c| c.is_control()) {
             return Err(format!("{label} must not contain control characters"));
         }
+        if value.chars().any(|c| c.is_whitespace()) {
+            return Err(format!("{label} must not contain whitespace"));
+        }
     }
     if alias == target {
         return Err("alias and target are identical".to_string());
+    }
+    // Wildcards are not implemented; accepting `gpt-*` stored a rule that
+    // silently never matched.
+    if alias.contains('*') {
+        return Err("wildcard aliases are not supported".to_string());
     }
     let head = alias.split('/').next().unwrap_or("");
     if matches!(head, "auto" | "combo" | "search") {
@@ -66,15 +74,16 @@ pub fn validate_alias(alias: &str, target: &str) -> Result<(), String> {
 pub struct ModelAliasStore {
     aliases: RwLock<BTreeMap<String, String>>,
     path: PathBuf,
+    load_error: Option<String>,
+    write_blocked: bool,
 }
 
 impl ModelAliasStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join(FILE_NAME);
-        let raw: BTreeMap<String, String> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let (raw, load_error, write_blocked) =
+            crate::load_json_or_quarantine::<BTreeMap<String, String>>(&path);
+        let raw = raw.unwrap_or_default();
         // A hand-edited or stale file must not poison routing: keep only
         // entries that would pass today's validation.
         let mut aliases = BTreeMap::new();
@@ -90,6 +99,8 @@ impl ModelAliasStore {
         Self {
             aliases: RwLock::new(aliases),
             path,
+            load_error,
+            write_blocked,
         }
     }
 
@@ -151,13 +162,14 @@ impl ModelAliasStore {
     }
 
     fn persist(&self, aliases: &BTreeMap<String, String>) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(self
+                .load_error
+                .clone()
+                .unwrap_or_else(|| "model alias store is read-only".to_string()));
         }
         let text = serde_json::to_string_pretty(aliases).map_err(|e| e.to_string())?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| e.to_string())
+        crate::write_secret_file(&self.path, &text).map_err(|e| e.to_string())
     }
 }
 
@@ -269,4 +281,12 @@ mod tests {
             .apply(&[("same".into(), Some("same".into()))])
             .is_err());
     }
+
+    #[test]
+    fn wildcard_alias_is_rejected() {
+        assert!(validate_alias("gpt-*", "openai/gpt-4o").is_err());
+        assert!(validate_alias("fast", "my-combo").is_ok());
+        assert!(validate_alias("fast", "auto/best-free").is_ok());
+    }
+
 }

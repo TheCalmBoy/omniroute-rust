@@ -203,6 +203,17 @@ pub struct ModelCost {
     pub cache_read_per_1m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_per_1m: Option<f64>,
+    /// models.dev `cost.context_over_200k`: the per-1M prices that apply
+    /// once the prompt crosses 200k tokens (often 2x). Ignoring the tier
+    /// under-billed long-context requests by that factor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_input_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_output_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_cache_read_per_1m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_cache_write_per_1m: Option<f64>,
 }
 
 impl ModelCost {
@@ -212,6 +223,10 @@ impl ModelCost {
         output_per_1m: Some(0.0),
         cache_read_per_1m: None,
         cache_write_per_1m: None,
+        tier_input_per_1m: None,
+        tier_output_per_1m: None,
+        tier_cache_read_per_1m: None,
+        tier_cache_write_per_1m: None,
     };
 
     pub fn priced(input_per_1m: f64, output_per_1m: f64, cache_read_per_1m: Option<f64>) -> Self {
@@ -220,6 +235,10 @@ impl ModelCost {
             output_per_1m: Some(output_per_1m),
             cache_read_per_1m,
             cache_write_per_1m: None,
+            tier_input_per_1m: None,
+            tier_output_per_1m: None,
+            tier_cache_read_per_1m: None,
+            tier_cache_write_per_1m: None,
         }
     }
 
@@ -273,17 +292,27 @@ impl ModelCost {
                 .map(|p| p * tokens as f64 / 1_000_000.0)
         };
         let fresh_input = prompt_tokens.saturating_sub(cache_read_tokens);
+        // Long-context tier: past 200k prompt tokens the tier prices
+        // replace the base ones leg by leg where published.
+        let tier = prompt_tokens > 200_000;
+        let pick = |base: Option<f64>, tier_price: Option<f64>| {
+            if tier { tier_price.or(base) } else { base }
+        };
+        let input = pick(self.input_per_1m, self.tier_input_per_1m);
         Some(
-            per_token(self.input_per_1m, fresh_input)?
+            per_token(input, fresh_input)?
                 + per_token(
-                    self.cache_read_per_1m.or(self.input_per_1m),
+                    pick(self.cache_read_per_1m, self.tier_cache_read_per_1m).or(input),
                     cache_read_tokens,
                 )?
                 + per_token(
-                    self.cache_write_per_1m.or(self.input_per_1m),
+                    pick(self.cache_write_per_1m, self.tier_cache_write_per_1m).or(input),
                     cache_write_tokens,
                 )?
-                + per_token(self.output_per_1m, completion_tokens)?,
+                + per_token(
+                    pick(self.output_per_1m, self.tier_output_per_1m),
+                    completion_tokens,
+                )?,
         )
     }
 
@@ -388,7 +417,10 @@ impl Index {
             // so a re-saved cache keeps the verdict in its new form.
             row.cost = row.resolved_cost();
             row.legacy_free = None;
-            by_model.entry(row.model.clone()).or_default().push(row);
+            by_model
+                .entry(row.model.to_ascii_lowercase())
+                .or_default()
+                .push(row);
         }
         Self { by_model }
     }
@@ -398,15 +430,59 @@ impl Index {
         self.by_model.len()
     }
 
+    pub fn row_count(&self) -> usize {
+        self.by_model.values().map(|rows| rows.len()).sum()
+    }
+
+    pub fn priced_row_count(&self) -> usize {
+        self.by_model
+            .values()
+            .flat_map(|rows| rows.iter())
+            .filter(|row| row.cost.is_some())
+            .count()
+    }
+
     /// Model-first lookup: an exact `provider|model` row wins, otherwise the same
     /// model id on any provider resolves (relays and gateways re-export ids).
     /// Disagreeing rows take the most common value, ties resolved conservatively
     /// (smaller window / fewer modalities) so a relay is never over-advertised.
     pub fn lookup(&self, provider: &str, model: &str) -> Option<CatalogEntry> {
-        let model = model.rsplit('/').next().unwrap_or(model);
+        // Normalised candidates, exact first: full id, bare segment,
+        // then effort-suffixed variants (`-high`, `:xhigh`, `(max)`)
+        // stripped — only as a fallback, so a real `qwen-max` row wins.
+        let lower = model.trim().to_ascii_lowercase();
+        let bare = lower.rsplit('/').next().unwrap_or(&lower).to_string();
+        let mut candidates = vec![lower.clone(), bare.clone()];
+        for base in [lower.clone(), bare] {
+            for suffix in [
+                "-minimal", "-low", "-medium", "-high", "-xhigh", "-max", "-none",
+                ":minimal", ":low", ":medium", ":high", ":xhigh", ":max", ":none",
+                "(minimal)", "(low)", "(medium)", "(high)", "(xhigh)", "(max)",
+            ] {
+                if let Some(stripped) = base.strip_suffix(suffix) {
+                    candidates.push(stripped.to_string());
+                    candidates.push(
+                        stripped.rsplit('/').next().unwrap_or(stripped).to_string(),
+                    );
+                }
+            }
+        }
+        candidates.dedup();
+        for candidate in &candidates {
+            if let Some(entry) = self.lookup_key(provider, candidate) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    fn lookup_key(&self, provider: &str, model: &str) -> Option<CatalogEntry> {
         let rows = self.by_model.get(model)?;
 
-        if let Some(row) = rows.iter().find(|row| row.provider == provider) {
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row.provider.eq_ignore_ascii_case(provider))
+        {
             return Some(row.clone().into());
         }
         if rows.len() == 1 {
@@ -591,11 +667,21 @@ fn parse_cost(model: &serde_json::Value) -> Option<ModelCost> {
             .and_then(|value| value.as_f64())
             .filter(|value| value.is_finite() && *value >= 0.0)
     };
+    let tier = cost.get("context_over_200k");
+    let tier_price = |field: &str| {
+        tier.and_then(|tier| tier.get(field))
+            .and_then(|value| value.as_f64())
+            .filter(|value| value.is_finite() && *value >= 0.0)
+    };
     let parsed = ModelCost {
         input_per_1m: price("input"),
         output_per_1m: price("output"),
         cache_read_per_1m: price("cache_read"),
         cache_write_per_1m: price("cache_write"),
+        tier_input_per_1m: tier_price("input"),
+        tier_output_per_1m: tier_price("output"),
+        tier_cache_read_per_1m: tier_price("cache_read"),
+        tier_cache_write_per_1m: tier_price("cache_write"),
     };
     (parsed != ModelCost::default()).then_some(parsed)
 }
@@ -610,21 +696,12 @@ fn parse_cost(model: &serde_json::Value) -> Option<ModelCost> {
 /// does not set the price. Rows with no blended figure (partial or legacy
 /// known-paid) sort last; if none has one, the first eligible row stands.
 fn fallback_cost(rows: &[Row]) -> Option<ModelCost> {
+    // No invented price: another provider's median is not this provider's
+    // price. Only a unanimous verdict survives the model-first fallback —
+    // every spoken row agrees on the exact figures (incl. unanimous free).
     let spoken: Vec<ModelCost> = rows.iter().filter_map(|row| row.cost).collect();
-    let charging: Vec<ModelCost> = spoken
-        .iter()
-        .copied()
-        .filter(|cost| cost.free_verdict() == Some(false))
-        .collect();
-    let mut eligible = if charging.is_empty() { spoken } else { charging };
-    if eligible.is_empty() {
-        return None;
-    }
-    eligible.sort_by(|a, b| {
-        let key = |cost: &ModelCost| cost.blended_per_1m().unwrap_or(f64::INFINITY);
-        key(a).total_cmp(&key(b))
-    });
-    Some(eligible[eligible.len() / 2])
+    let first = *spoken.first()?;
+    spoken.iter().all(|cost| *cost == first).then_some(first)
 }
 
 /// models.dev deprecation markers: the boolean flag, a retired/disabled
@@ -732,9 +809,7 @@ pub fn save_disk(path: &std::path::Path, index: &Index) -> std::io::Result<()> {
             .unwrap_or(0),
         rows,
     };
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&cache)?)?;
-    std::fs::rename(&tmp, path)
+    crate::write_atomic_private(path, &serde_json::to_vec(&cache)?)
 }
 
 fn is_stale(fetched_at_ms: u128, ttl_hours: u64) -> bool {
@@ -764,9 +839,24 @@ pub fn model_count() -> usize {
 /// Load the disk cache when present, else the built-in snapshot.
 /// Returns `(model_count, from_disk)`.
 pub fn bootstrap(data_dir: &std::path::Path) -> (usize, bool) {
-    if let Some((index, _)) = load_disk(&cache_path(data_dir)) {
-        install(index);
-        return (model_count(), true);
+    if let Some((index, fetched_at)) = load_disk(&cache_path(data_dir)) {
+        // A wiped/tiny cache (a bad refresh persisted before the sanity
+        // gate existed) must not replace the built-in snapshot, and a
+        // future-dated cache must not pin itself as forever-fresh.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or(0);
+        let sane = index.row_count() >= builtin_index().row_count() / 2
+            && fetched_at <= now + 86_400_000;
+        if sane {
+            install(index);
+            return (model_count(), true);
+        }
+        tracing::warn!(
+            rows = index.row_count(),
+            "model catalog disk cache failed sanity check; using built-in snapshot"
+        );
     }
     install(builtin_index());
     (model_count(), false)
@@ -788,6 +878,26 @@ pub async fn refresh(
     )
     .await?;
     let (index, rows) = Index::from_models_dev(&payload).map_err(anyhow::Error::msg)?;
+    // Keep-last-good: an empty/truncated feed (`{}` parses fine) must not
+    // wipe pricing and capabilities. Validate before swap or persist.
+    let current = shared()
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clone();
+    let min_rows = (current.row_count() / 2).max(50);
+    if rows < min_rows {
+        anyhow::bail!(
+            "model catalog refresh rejected: {rows} rows is below the sanity floor {min_rows} (keeping last good catalog)"
+        );
+    }
+    let current_priced = current.priced_row_count();
+    if current_priced > 0 && index.priced_row_count() < current_priced / 2 {
+        anyhow::bail!(
+            "model catalog refresh rejected: priced rows collapsed {} -> {} (keeping last good catalog)",
+            current_priced,
+            index.priced_row_count()
+        );
+    }
     save_disk(&cache_path(data_dir), &index)?;
     let fetched_at = load_disk(&cache_path(data_dir)).map(|(_, at)| at).unwrap_or(0);
     install(index);
@@ -805,11 +915,17 @@ pub fn client_for(url: &str) -> reqwest::Client {
     .is_ok();
     if public {
         reqwest::Client::builder()
+            .no_proxy()
             .redirect(crate::server::providers_admin::public_redirect_policy())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
+            .unwrap_or_else(|_| crate::upstream::executor::explicit_egress_client())
     } else {
-        reqwest::Client::new()
+        // Local mirror: default redirects, but still no inherited
+        // environment proxy (see explicit_egress_client).
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap_or_else(|_| crate::upstream::executor::explicit_egress_client())
     }
 }
 
@@ -843,7 +959,7 @@ pub fn spawn_background(data_dir: std::path::PathBuf, ttl_hours: u64, url: Strin
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            crate::sleep_wall(std::time::Duration::from_secs(3600)).await;
         }
     });
 }
@@ -855,7 +971,7 @@ pub fn lookup(provider: &str, model: &str) -> Option<CatalogEntry> {
         .unwrap_or_else(|poison| poison.into_inner())
         .lookup(provider, model);
     entry.map(|mut entry| {
-        apply_overrides(model, &mut entry);
+        apply_overrides(provider, model, &mut entry);
         entry
     })
 }
@@ -906,7 +1022,12 @@ const MODALITY_OVERRIDES: &[(&str, &[&str])] = &[
     ("glm-5.3-flash-free", &["text", "image"]),
 ];
 
-fn apply_overrides(model: &str, entry: &mut CatalogEntry) {
+fn apply_overrides(provider: &str, model: &str, entry: &mut CatalogEntry) {
+    // Measured on the OpenCode lane only; the same id on another
+    // provider keeps that provider's published figures.
+    if !provider.to_ascii_lowercase().starts_with("opencode") {
+        return;
+    }
     let bare = model.rsplit('/').next().unwrap_or(model);
     if let Some((_, modalities)) = MODALITY_OVERRIDES.iter().find(|(id, _)| *id == bare) {
         entry.modalities = modalities.iter().map(|m| (*m).to_string()).collect();
@@ -919,12 +1040,10 @@ fn apply_limit_override(model: &str, entry: &mut CatalogEntry) {
     let Some((_, context, output)) = LIMIT_OVERRIDES.iter().find(|(id, _, _)| *id == bare) else {
         return;
     };
-    if *context > entry.context_window {
-        entry.context_window = *context;
-    }
-    if *output > entry.max_output_tokens {
-        entry.max_output_tokens = *output;
-    }
+    // Exact measured values, not raise-only: a feed that overstates
+    // the window is as wrong as one that understates it.
+    entry.context_window = *context;
+    entry.max_output_tokens = *output;
 }
 
 #[cfg(test)]
@@ -1051,7 +1170,7 @@ mod tests {
         let (index, _) = Index::from_models_dev(payload).unwrap();
         let read = |model: &str| {
             let mut entry = index.lookup("opencode", model).expect("row");
-            apply_overrides(model, &mut entry);
+            apply_overrides("opencode", model, &mut entry);
             entry.modalities
         };
         assert_eq!(read("deepseek-v4.1-flash-free"), vec!["text", "image", "pdf"]);
@@ -1061,14 +1180,14 @@ mod tests {
     }
 
     #[test]
-    fn a_feed_value_above_the_override_is_never_lowered() {
+    fn measured_override_is_exact_not_raise_only() {
         let payload = r#"{"opencode":{"models":{"glm-5.3-flash-free":{"cost":{"input":0,"output":0},
             "limit":{"context":2000000,"output":500000},"modalities":{"input":["text"]}}}}}"#;
         let (index, _) = Index::from_models_dev(payload).unwrap();
         let mut entry = index.lookup("opencode", "glm-5.3-flash-free").unwrap();
         apply_limit_override("glm-5.3-flash-free", &mut entry);
-        assert_eq!(entry.context_window, 2_000_000, "the feed wins when it is already larger");
-        assert_eq!(entry.max_output_tokens, 500_000);
+        assert_eq!(entry.context_window, 1_000_000, "measured value wins both ways");
+        assert_eq!(entry.max_output_tokens, 131_072);
     }
 
     #[test]
@@ -1149,10 +1268,11 @@ mod tests {
     }
 
     #[test]
-    fn model_first_fallback_never_claims_free_and_takes_the_median_price() {
+    fn model_first_fallback_never_claims_free_or_invents_a_price() {
         // Same id on four providers: free on one, charged on three. The
-        // fallback must not call it free, and the representative price is
-        // the median of the charging rows.
+        // fallback must not call it free, and must not invent a price
+        // (a median of other providers' prices billed relays at a rate
+        // nobody charged). Disagreement is unknown.
         let payload = r#"{
           "a": {"models": {"shared": {"cost": {"input": 0, "output": 0},
               "limit": {"context": 1000, "output": 10}}}},
@@ -1167,10 +1287,9 @@ mod tests {
         // Exact provider rows stay precise.
         assert_eq!(index.lookup("a", "shared").unwrap().free(), Some(true));
         assert_eq!(index.lookup("b", "shared").unwrap().cost.unwrap().input_per_1m, Some(1.0));
-        // Fallback: charging rows blend to 1, 2, 9 -> median 2.
         let fallback = index.lookup("some-relay", "shared").unwrap();
-        assert_eq!(fallback.free(), Some(false));
-        assert_eq!(fallback.cost.unwrap().input_per_1m, Some(2.0));
+        assert_eq!(fallback.free(), None);
+        assert!(fallback.cost.is_none(), "{:?}", fallback.cost);
 
         // Unanimously free stays free through the fallback.
         let payload = r#"{
@@ -1262,4 +1381,36 @@ mod tests {
             "unknown price must not read as free"
         );
     }
+
+    #[test]
+    fn empty_feed_parses_to_zero_rows_for_the_sanity_gate() {
+        let (index, rows) = Index::from_models_dev("{}").unwrap();
+        assert_eq!(rows, 0);
+        assert_eq!(index.row_count(), 0);
+        assert!(builtin_index().row_count() > 100);
+    }
+
+    #[test]
+    fn tier_pricing_applies_past_200k_and_fallback_is_not_invented() {
+        let payload = r#"{
+          "alpha": {"models": {"m": {
+              "limit": {"context": 1000000, "output": 8000},
+              "cost": {"input": 1.0, "output": 2.0,
+                       "context_over_200k": {"input": 2.0, "output": 4.0}}}}},
+          "beta": {"models": {"m": {
+              "limit": {"context": 1000000, "output": 8000},
+              "cost": {"input": 9.0, "output": 9.0}}}}
+        }"#;
+        let (index, _) = Index::from_models_dev(payload).unwrap();
+        let exact = index.lookup("alpha", "m").unwrap();
+        let cost = exact.cost.unwrap();
+        let small = cost.cost_usd(100_000, 0, 0, 0).unwrap();
+        let large = cost.cost_usd(300_000, 0, 0, 0).unwrap();
+        assert!((small - 0.1).abs() < 1e-9, "{small}");
+        assert!((large - 0.6).abs() < 1e-9, "tier price: {large}");
+        // Relay fallback across disagreeing prices: unknown, not a median.
+        let relay = index.lookup("some-relay", "m").unwrap();
+        assert!(relay.cost.is_none(), "invented fallback price: {:?}", relay.cost);
+    }
+
 }

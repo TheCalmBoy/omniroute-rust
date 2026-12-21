@@ -1,5 +1,13 @@
 # omniroute-rust 部署指南（Linux / WSL2 从零部署）
 
+> **部分内容已过时（2026-12-21 标注）**：本文写于 BoringSSL 时期，
+> 其中 cmake/libclang 构建前置、musl 交叉编译补丁、产物 ≈84 MB、
+> BoringSSL 指纹等说法与当前代码不符——当前 TLS 为 rustls（自带根证书），
+> 构建只需 stable Rust + C 编译器（`ring`/`mimalloc` 编译 C 代码），
+> 无需 cmake/libclang/OpenSSL。快速开始与安全默认值以
+> [README_zh.md](../README_zh.md) 为准；本文的 systemd/代理池/运维
+> 章节仍可参考，冲突处以 README 与单元模板为准。
+
 单 crate Rust 网关：OpenAI / Claude / Gemini 兼容端点，默认监听 `127.0.0.1:20129`，
 数据目录默认 `~/.omniroute-rust`。本指南面向**另一台本地电脑（Ubuntu 22.04+ / WSL2，
 或 macOS）从零部署**，重点覆盖：
@@ -34,7 +42,7 @@ sudo apt update && sudo apt install -y build-essential cmake git curl jq && cmak
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh && source "$HOME/.cargo/env"
 
 # 3) 拉源码
-git clone https://github.com/liudasheng/omniroute-rust.git && cd omniroute-rust
+git clone -b catchup/main https://github.com/TheCalmBoy/omniroute-rust.git && cd omniroute-rust
 
 # 4) 构建（首次 5–20 分钟，BoringSSL 占大头；产物 ≈ 84 MB）
 cargo build --release
@@ -127,7 +135,7 @@ source "$HOME/.cargo/env"
 ### 1.5 构建与产物
 
 ```bash
-git clone https://github.com/liudasheng/omniroute-rust.git
+git clone -b catchup/main https://github.com/TheCalmBoy/omniroute-rust.git
 cd omniroute-rust
 cargo build --release
 
@@ -272,7 +280,7 @@ ssh "<user>@<deploy-host>" 'sudo systemctl stop omniroute-rust \
 ### 2.1 systemd 用户服务（推荐，与仓库模板一致）
 
 ```bash
-git clone https://github.com/liudasheng/omniroute-rust.git
+git clone -b catchup/main https://github.com/TheCalmBoy/omniroute-rust.git
 cd omniroute-rust
 cargo build --release
 
@@ -331,18 +339,45 @@ OMNIROUTE_DATA_DIR="$HOME/.omniroute-rust" \
 Description=OmniRoute-Rust AI Gateway
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 User=<service-user>
 Group=<service-user>
 ExecStart=/usr/local/bin/omniroute serve
 Environment=OMNIROUTE_DATA_DIR=/var/lib/omniroute
-# 可选：匿名免费 lane 出口池（示例，按需替换或删除整行）
-Environment=OMNIROUTE_OPENCODE_FREE_PROXY_POOL=http://<user>:<pass>@<proxy-host>:3128
+# 含口令的变量（代理池、API key、管理员密码）放 0600 的 EnvironmentFile，
+# 不要写 Environment=（systemctl show 可见）。文件属主为服务用户、权限 0600。
+EnvironmentFile=-/var/lib/omniroute/omniroute.env
+WorkingDirectory=/var/lib/omniroute
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=30
+UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/omniroute
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectClock=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RemoveIPC=true
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]
 WantedBy=multi-user.target
@@ -379,7 +414,7 @@ chmod 600 "$HOME/.omniroute-rust/.env" 2>/dev/null || true
 
 ## 3. 首次登录与管理员密码
 
-首次部署后管理员密码默认为 **CHANGEME**（与原版一致）。打开 `http://127.0.0.1:20129/dashboard`
+首次部署后管理员密码默认为 **CHANGEME**（与原版一致，且默认密码只能从回环地址登录）。打开 `http://127.0.0.1:20129/dashboard`
 会显示密码输入框，也可以在仪表盘顶部横幅里立即改密。
 
 ```bash
@@ -391,11 +426,9 @@ journalctl --user -u omniroute-rust -n 10 | grep CHANGEME
 
 1. 仪表盘顶部横幅 → 输入新密码 → change now
 2. `curl -X POST http://127.0.0.1:20129/v1/auth/change-password -H ... -d '{"current_password":"CHANGEME","new_password":"..."}'`
-3. 下次启动带环境变量：`systemctl --user edit omniroute-rust` 加
-   `Environment=OMNIROUTE_ADMIN_PASSWORD=你的密码` 并 restart
+3. 下次启动带环境变量：把 `OMNIROUTE_ADMIN_PASSWORD=<新密码>` 写进 0600 的 EnvironmentFile（见 §9.2 的 drop-in 方式；该变量只认进程环境，写进数据目录 `.env` 无效），再 restart
 
-密码哈希（加盐 SHA-256，无明文，权限 600）位于 `~/.omniroute-rust/dashboard-auth.json`；
-部署级覆盖是 systemd 单元里的 `Environment=OMNIROUTE_ADMIN_PASSWORD=...`。
+密码哈希（PBKDF2-HMAC-SHA256 60 万次迭代，无明文，权限 600）位于 `~/.omniroute-rust/dashboard-auth.json`；部署级覆盖是经 EnvironmentFile 注入的 `OMNIROUTE_ADMIN_PASSWORD`（不要写 `Environment=`，`systemctl show` 可见）。
 **忘了密码 / 改完登不上时重置**（服务运行时也可，立即生效）：
 
 ```bash
@@ -406,7 +439,7 @@ omniroute reset-password --password-stdin <<< '新密码'  # 整段 stdin 作为
 
 重置写的是 `$DATA_DIR/dashboard-auth.json`，网关会热读取该文件，无需重启。
 
-> 安全提醒：若仪表盘端口对公网开放（如 0.0.0.0:20129），务必先改掉默认的 `CHANGEME`。
+> 安全提醒：若仪表盘端口对公网开放（如 0.0.0.0:20129），务必先改掉默认的 `CHANGEME` 并设置 `OMNIROUTE_API_KEY`；未配置任何密钥时推理接口对能连上端口的人开放。完整说明见 README_zh「安全默认值」。
 
 ## 4. 免费 lane 最小可用配置（OpenCode Zen 匿名档）
 
@@ -873,15 +906,25 @@ systemctl --user disable --now omniroute-rust   # 取消自启
 
 ## 11. 配置 provider key（付费/托管 provider）
 
-编辑 `~/.omniroute-rust/provider-credentials.json`（模板已就位），或往服务里加环境变量：
+编辑 `~/.omniroute-rust/provider-credentials.json`，或把环境变量写进
+0600 的 EnvironmentFile 并用 drop-in 引入（方式见 §9.2；不要把密钥写进
+unit 的 `Environment=` 行，`systemctl show` 可见）：
 
 ```bash
-systemctl --user edit omniroute-rust
-# [Service]
-# Environment=OPENAI_API_KEY=sk-...
-# Environment=OMNIROUTE_API_KEY=sk-master   # 设置后 /v1/* 需要 Bearer 鉴权
-# Environment=OMNIROUTE_THINKING_MODE=auto   # 小上下文客户端移除客户端推理字段
-# Environment=OMNIROUTE_COMPRESSION=lite     # 同时压缩重复历史
+# ~/.omniroute-rust/omniroute.env（chmod 600）
+OPENAI_API_KEY=<redacted>
+OMNIROUTE_API_KEY=<redacted>
+OMNIROUTE_THINKING_MODE=auto
+OMNIROUTE_COMPRESSION=rtk
+```
+
+```bash
+mkdir -p "$HOME/.config/systemd/user/omniroute-rust.service.d"
+cat > "$HOME/.config/systemd/user/omniroute-rust.service.d/10-env.conf" <<'EOF'
+[Service]
+EnvironmentFile=-%h/.omniroute-rust/omniroute.env
+EOF
+systemctl --user daemon-reload
 systemctl --user restart omniroute-rust
 ```
 
@@ -952,30 +995,23 @@ WSL2 本地端口转发默认开启：Windows 里 `curl http://127.0.0.1:20129/h
 需要局域网访问时把 unit 里 host 改成 `0.0.0.0`
 （`Environment=HOST=0.0.0.0`），并注意暴露范围。
 
-## 15. 仪表盘功能（与原版侧边栏 1:1 对齐）
+## 15. 仪表盘功能
 
-侧边栏与原版 `sections.ts` 完全一致：10 个 section、8 个分组、94 个条目
-（Home · OmniProxy · Analytics · Costs · Monitoring · Dev Tools ·
-Agentic Features · Other Features · Configuration · Help），内容区全宽无限宽。
+精简的网关侧边栏：24 个条目（23 个可见——Radar 已注册但标记未实现而
+隐藏；Docs/Issues/Changelog 为外链），共 **38 个已注册页面**，全部为
+真实数据/功能页（完整审计见 `docs/PAGES.md` / `docs/zh/PAGES.md`）：
+首页 · Endpoints · API Manager · Providers · Proxies · Combos ·
+Compression · Quota · Free Tier Catalog · Usage · Logs · Audit log ·
+Health · Runtime · Resilience · Playground · Batch ·
+Settings（General/Security/Backup & Restore）等。未移植的原版模块
+（agent 舰队、gamification、webhooks、插件运行时、成本核算等）没有
+页面，路由直接 not-found，不造假数据。
 
-共 76 个页面（完整审计见 `docs/PAGES.md` / `docs/zh/PAGES.md`）：
-
-- **34 个真实数据页面**：首页（快速入门 / 提供者拓扑 / 最近请求）·
-  Endpoints · API Manager（多密钥 CRUD）· Providers（连接 CRUD + 连通性测试）·
-  Combos · Combos Studio · Provider Quota · Quota share · Compression（设置 +
-  Caveman/RTK/Headroom/Ultra/Aggressive/Lite 等全部引擎）· Playground（真发请求）·
-  Translator · Batch · Traffic inspector · Usage · Combo Health · Utilization ·
-  Cache Health · Route tracing · Compression analytics · Provider Stats ·
-  Free tiers · Activity · Logs · Log export（CSV/JSON 下载）· Audit log ·
-  Health · Runtime · Resilience · Settings·General/Appearance/Sidebar/Security ·
-  CLI code（原版 CLI 工具目录静态复刻）。
-- **42 个诚实占位页**：原版上游专属模块（agent 舰队 / gamification /
-  MCP·A2A·插件运行时 / 成本核算 / 部分设置子页等），Rust 后端尚未移植，
-  页面明示差异、零假数据。
-
-默认语言自动跟随浏览器（顶栏可切换 66 语言、原版消息包，选择持久化，回退 en）、深浅主题、Ctrl+K 快速导航；侧边栏底部
-是「重启服务 / 停止服务」（`POST /v1/admin/service/{restart,stop}`，需要登录态；
-restart 依赖 systemd `Restart=on-failure`，stop 为干净退出）。
+默认语言自动跟随浏览器（只提供 en 与 zh-CN 两套语言包，选择持久化，
+回退 en；zh-CN 仍有 94 个键显示英文）、深浅主题、Ctrl+K 快速导航；
+侧边栏底部是「重启服务 / 停止服务」
+（`POST /v1/admin/service/{restart,stop}`，需要登录态；restart 依赖
+systemd `Restart=on-failure`，stop 为干净退出）。
 
 ## 16. 基准测试注意
 
@@ -985,7 +1021,7 @@ restart 依赖 systemd `Restart=on-failure`，stop 为干净退出）。
 OMNIROUTE_DATA_DIR=/tmp/omni-bench-rs OMNIROUTE_API_KEY=bench-master \
 OMNIROUTE_REQUESTS_PER_MINUTE=100000 OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS=0 \
 OMNIROUTE_CONCURRENT_REQUESTS=128 \
-~/.local/bin/omniroute serve --port 20129 &
+~/.local/bin/omniroute serve --port 20139 &
 ```
 
 原版侧必须先用会话（`omniroute reset-password` → `POST /api/auth/login`）执行

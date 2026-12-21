@@ -7,13 +7,17 @@
 
 use crate::server::combos_admin::{ComboRuntimeConfig, ComboTarget, ManagedCombo};
 use crate::state::AppState;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Hard limits (comboPredicates.ts).
 pub const MAX_COMBO_DEPTH: usize = 3;
 pub const MAX_COMBO_DEPTH_HARD: usize = 10;
 pub const MAX_GLOBAL_ATTEMPTS: usize = 30;
+/// Hard cap on candidates one combo expansion may materialise. Depth alone
+/// does not bound branching: 10 steps x 10 steps x 10 leaves is 1,000
+/// candidates built per request. Expansion stops at the cap instead.
+pub const MAX_EXPANDED_CANDIDATES: usize = 256;
 pub const MAX_GLOBAL_ATTEMPTS_HARD: usize = 200;
 pub const MAX_FALLBACK_WAIT_MS: u64 = 5_000;
 pub const COMBO_LOOP_SAFETY_TIMEOUT_MS: u64 = 10 * 60 * 1_000;
@@ -259,8 +263,25 @@ impl Candidate {
     }
 }
 
-/// Shared round-robin cursor across combos.
-static RR_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Round-robin cursors, one per combo (keyed by combo name, or by the
+/// candidate-list fingerprint for ad-hoc ordering). A single shared cursor
+/// made alternating combos starve each other exactly ([100,0]/[0,100])
+/// and froze nested round-robin blocks.
+static RR_COUNTERS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, u64>>,
+> = std::sync::OnceLock::new();
+
+fn next_rr_offset(cursor_key: &str, n: u64) -> u64 {
+    let counters = RR_COUNTERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut counters = counters.lock().unwrap_or_else(|e| e.into_inner());
+    if counters.len() > 4096 && !counters.contains_key(cursor_key) {
+        counters.clear();
+    }
+    let counter = counters.entry(cursor_key.to_string()).or_insert(0);
+    let offset = *counter % n.max(1);
+    *counter = counter.wrapping_add(1);
+    offset
+}
 
 // True while an *introspection* read resolves a chain (dashboard GETs).
 //
@@ -375,10 +396,6 @@ pub(crate) fn provider_cost(provider: &str) -> u64 {
         | "fireworks" => 2,
         _ => 1,
     }
-}
-
-pub fn provider_cost_for_test(provider: &str) -> u64 {
-    provider_cost(provider)
 }
 
 // ---------------------------------------------------------------------------
@@ -515,7 +532,13 @@ pub fn request_features(
             Value::String(text) => match key {
                 Some("content" | "text" | "input" | "instructions" | "system") => {
                     if sample.len() < 65_536 {
-                        sample.push_str(&text[..text.len().min(65_536 - sample.len())]);
+                        // Byte-slicing at the 64KiB cap panics when the cut
+                        // lands inside a multi-byte char; floor to a boundary.
+                        let mut end = text.len().min(65_536 - sample.len());
+                        while end > 0 && !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        sample.push_str(&text[..end]);
                         sample.push('\n');
                     }
                 }
@@ -797,7 +820,7 @@ fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile 
             .aa_api_key
             .as_ref()
             .and_then(|_| crate::aa_quality::lookup(&candidate.model)),
-        load: state.circuits.inflight(&candidate.provider),
+        load: state.circuits.inflight_for_provider(&candidate.provider),
         coding_name: coding_model_name(&candidate.model),
         small_tier: small_tier_model_name(&candidate.model),
     }
@@ -837,10 +860,12 @@ struct StepGroup {
 }
 
 fn group_load(state: &AppState, group: &StepGroup) -> i64 {
+    // Dispatch records in-flight under `provider#connection`; reading the
+    // bare provider made every load-aware strategy see zero load.
     group
         .candidates
         .iter()
-        .map(|c| state.circuits.inflight(&c.provider))
+        .map(|c| state.circuits.inflight_for_provider(&c.provider))
         .sum()
 }
 
@@ -848,7 +873,7 @@ fn group_last_success(state: &AppState, group: &StepGroup) -> u128 {
     group
         .candidates
         .iter()
-        .filter_map(|c| state.circuits.last_success(&c.provider))
+        .filter_map(|c| state.circuits.last_success_for_provider(&c.provider))
         .map(|t| t.elapsed().as_nanos())
         .min()
         .unwrap_or(u128::MAX)
@@ -886,6 +911,7 @@ fn order_groups_with_features(
     strategy: &str,
     mut groups: Vec<StepGroup>,
     features: Option<&RequestFeatures>,
+    cursor_key: &str,
 ) -> Vec<StepGroup> {
     if groups.len() <= 1 {
         return groups;
@@ -905,7 +931,7 @@ fn order_groups_with_features(
             let n = sub.len() as u64;
             // A display read must not move the cursor.
             if !preview_only() {
-                let offset = RR_COUNTER.fetch_add(1, Ordering::Relaxed) % n;
+                let offset = next_rr_offset(cursor_key, n);
                 sub.rotate_left(offset as usize);
             }
         }
@@ -925,7 +951,14 @@ fn order_groups_with_features(
                 let len = sub.len();
                 let mut rng = rand::rng();
                 let a = rand::Rng::random_range(&mut rng, 0..len);
-                let b = rand::Rng::random_range(&mut rng, 0..len);
+                // Sample without replacement: with replacement the pair
+                // often collapsed to one choice and the last candidate
+                // could never be the second choice.
+                let b = if len > 1 {
+                    (a + 1 + rand::Rng::random_range(&mut rng, 0..len - 1)) % len
+                } else {
+                    a
+                };
                 let load = |g: &StepGroup| group_load(state, g);
                 // The lighter of the two choices must end up at the *front* of the
                 // chain, not merely swapped between two sampled slots — otherwise
@@ -953,17 +986,28 @@ fn order_groups_with_features(
             let selected = if preview_only() {
                 0usize
             } else {
-                let total: f64 = sub.iter().map(|g| g.weight.max(0.001)).sum();
-                let mut pick = rand::Rng::random::<f64>(&mut rand::rng()) * total;
-                let mut chosen = 0usize;
-                for (i, g) in sub.iter().enumerate() {
-                    pick -= g.weight.max(0.001);
-                    if pick <= 0.0 {
-                        chosen = i;
-                        break;
+                let weight_of = |g: &StepGroup| {
+                    if g.weight.is_finite() && g.weight > 0.0 {
+                        g.weight
+                    } else {
+                        0.0
                     }
+                };
+                let total: f64 = sub.iter().map(weight_of).sum();
+                if total <= 0.0 {
+                    rand::Rng::random_range(&mut rand::rng(), 0..sub.len())
+                } else {
+                    let mut pick = rand::Rng::random::<f64>(&mut rand::rng()) * total;
+                    let mut chosen = sub.len() - 1;
+                    for (i, g) in sub.iter().enumerate() {
+                        pick -= weight_of(g);
+                        if pick < 0.0 {
+                            chosen = i;
+                            break;
+                        }
+                    }
+                    chosen
                 }
-                chosen
             };
             // Rotate the picked candidate to the front, keeping the others.
             sub.rotate_left(selected);
@@ -1073,7 +1117,7 @@ pub fn order_candidates_with_features(
     cands: Vec<Candidate>,
     features: Option<&RequestFeatures>,
 ) -> Vec<Candidate> {
-    let groups = cands
+    let groups: Vec<StepGroup> = cands
         .into_iter()
         .map(|c| StepGroup {
             weight: c.weight,
@@ -1081,7 +1125,13 @@ pub fn order_candidates_with_features(
             candidates: vec![c],
         })
         .collect();
-    order_groups_with_features(state, strategy, groups, features)
+    let cursor_key = groups
+        .iter()
+        .flat_map(|g| g.candidates.iter())
+        .map(|c| format!("{}/{}", c.provider, c.model))
+        .collect::<Vec<_>>()
+        .join(",");
+    order_groups_with_features(state, strategy, groups, features, &cursor_key)
         .into_iter()
         .flat_map(|group| group.candidates)
         .collect()
@@ -1090,7 +1140,13 @@ pub fn order_candidates_with_features(
 /// Parse "provider" | "provider/model" | "provider=model" | "provider/model=2".
 pub fn parse_provider_spec(spec: &str) -> (String, Option<String>, f64) {
     let (head, weight) = match spec.rsplit_once('=') {
-        Some((h, w)) if !h.is_empty() => (h, w.parse::<f64>().unwrap_or(1.0)),
+        Some((h, w)) if !h.is_empty() => (
+            h,
+            w.parse::<f64>()
+                .ok()
+                .filter(|weight| weight.is_finite() && *weight >= 0.0)
+                .unwrap_or(1.0),
+        ),
         _ => (spec, 1.0),
     };
     match head.split_once('/') {
@@ -1185,7 +1241,7 @@ fn candidates_for_combo(
     // discovery. Otherwise a failed visible target can fall through to a
     // model the operator explicitly disabled in the dashboard. Filtering
     // happens before ordering, so a hidden member cannot hold a rotation slot.
-    let groups = visible_groups(state, groups);
+    let groups = dedupe_groups(visible_groups(state, groups));
     if groups.is_empty() {
         return None;
     }
@@ -1195,6 +1251,7 @@ fn candidates_for_combo(
         strategy.unwrap_or(&default_strategy),
         groups,
         features,
+        combo_name,
     )
         .into_iter()
         .flat_map(|group| group.candidates)
@@ -1209,24 +1266,6 @@ fn candidates_for_combo(
     // `priority` for every combo that merely *contained* an `auto/best-free`
     // step, making it always start at candidate #1.
     Some(cands)
-}
-
-/// Does `name` refer to a combo whose own steps expand the scored free roster?
-/// Retained for nested-step diagnostics; `order_locked` is now stamped during
-/// expansion instead of overriding the enclosing combo's strategy.
-#[allow(dead_code)]
-fn free_combo_reference(state: &AppState, name: &str) -> bool {
-    combo_reference(state, name)
-        .map(|reference| {
-            reference.providers.iter().any(|spec| {
-                let bare = spec
-                    .rsplit_once('=')
-                    .map(|(head, _)| head)
-                    .unwrap_or(spec.as_str());
-                AUTO_FREE_COMBO_NAMES.contains(&bare)
-            })
-        })
-        .unwrap_or(false)
 }
 
 /// One combo definition, as the resolver sees it.
@@ -1279,6 +1318,35 @@ fn local_lane_opted_in(state: &AppState, provider: &str) -> bool {
         || state.providers_with_keys().iter().any(|id| id == provider)
 }
 
+/// Drop duplicate leaf steps (same provider/model/account restriction),
+/// summing their weights so a weighted combo keeps the declared share.
+/// Duplicates otherwise burn attempt budget re-trying an identical target.
+fn dedupe_groups(groups: Vec<StepGroup>) -> Vec<StepGroup> {
+    let mut out: Vec<StepGroup> = Vec::with_capacity(groups.len());
+    for group in groups {
+        if group.candidates.len() == 1 && !group.order_locked {
+            let candidate = &group.candidates[0];
+            if let Some(existing) = out.iter_mut().find(|g: &&mut StepGroup| {
+                g.candidates.len() == 1
+                    && !g.order_locked
+                    && g.candidates[0].provider == candidate.provider
+                    && g.candidates[0].model == candidate.model
+                    && g.candidates[0].pinned_connection_id == candidate.pinned_connection_id
+                    && g.candidates[0].allowed_connection_ids
+                        == candidate.allowed_connection_ids
+                    && g.candidates[0].quota_only == candidate.quota_only
+                    && g.candidates[0].hidden == candidate.hidden
+            }) {
+                existing.weight += group.weight;
+                existing.candidates[0].weight += candidate.weight;
+                continue;
+            }
+        }
+        out.push(group);
+    }
+    out
+}
+
 /// Expand a combo's step list into step blocks of concrete candidates.
 ///
 /// Each step is one of:
@@ -1290,6 +1358,7 @@ fn local_lane_opted_in(state: &AppState, provider: &str) -> bool {
 /// on the stack, so a combo that references itself (directly or through a
 /// cycle) resolves to nothing extra instead of looping forever. Weights
 /// multiply down the chain.
+#[allow(clippy::too_many_arguments)]
 fn expand_groups(
     state: &AppState,
     specs: &[String],
@@ -1300,6 +1369,26 @@ fn expand_groups(
     combo_name: &str,
     fit: Option<RequestFit>,
     features: Option<&RequestFeatures>,
+) -> Vec<StepGroup> {
+    let mut budget = MAX_EXPANDED_CANDIDATES;
+    expand_groups_budgeted(
+        state, specs, targets, member_model, depth, chain, combo_name, fit, features,
+        &mut budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expand_groups_budgeted(
+    state: &AppState,
+    specs: &[String],
+    targets: &[ComboTarget],
+    member_model: &str,
+    depth: usize,
+    chain: &mut Vec<String>,
+    combo_name: &str,
+    fit: Option<RequestFit>,
+    features: Option<&RequestFeatures>,
+    budget: &mut usize,
 ) -> Vec<StepGroup> {
     let mut out: Vec<StepGroup> = Vec::new();
     let now = crate::router::schedule::now_unix();
@@ -1323,6 +1412,10 @@ fn expand_groups(
             .push_back(target);
     }
     for spec in specs {
+        if *budget == 0 {
+            tracing::warn!(combo = %combo_name, "combo expansion candidate cap reached; remaining steps skipped");
+            break;
+        }
         let (provider, model, weight) = parse_provider_spec(spec);
         let spec_name = spec
             .rsplit_once('=')
@@ -1366,6 +1459,10 @@ fn expand_groups(
             // shuffle them away (only this step, not the whole combo).
             let roster_locked = AUTO_FREE_COMBO_NAMES.contains(&spec_name);
             for mut candidate in auto_candidates(state, spec_name, fit) {
+                if *budget == 0 {
+                    break;
+                }
+                *budget -= 1;
                 candidate.weight *= weight;
                 candidate.combo = Some(combo_name.to_string());
                 candidate.order_locked = roster_locked;
@@ -1405,7 +1502,7 @@ fn expand_groups(
                     continue;
                 }
                 chain.push(spec_name.to_string());
-                let inner = expand_groups(
+                let inner = expand_groups_budgeted(
                     state,
                     &nested.providers,
                     &nested.targets,
@@ -1415,6 +1512,7 @@ fn expand_groups(
                     combo_name,
                     fit,
                     features,
+                    budget,
                 );
                 chain.pop();
                 // The nested combo's own strategy orders its members first;
@@ -1423,8 +1521,9 @@ fn expand_groups(
                 let ordered = order_groups_with_features(
                     state,
                     nested.strategy.as_deref().unwrap_or(&default_strategy),
-                    visible_groups(state, inner),
+                    dedupe_groups(visible_groups(state, inner)),
                     features,
+                    spec_name,
                 );
                 let mut candidates: Vec<Candidate> =
                     ordered.into_iter().flat_map(|group| group.candidates).collect();
@@ -1452,7 +1551,10 @@ fn expand_groups(
                         }
                     }
                 }
-                let block_weight = candidates.iter().map(|c| c.weight).sum();
+                // The block's weighted share is the step's weight, not the
+                // sum of its members: a 10-member block at step weight 1
+                // must not take 10/11 of the draws against a leaf at 1.
+                let block_weight = weight;
                 out.push(StepGroup {
                     // A block made only of ranked free-roster steps is itself
                     // a ranking: the enclosing strategy must not move it.
@@ -1476,6 +1578,7 @@ fn expand_groups(
             tracing::debug!(combo = %combo_name, step = %spec, "local lane has no enabled connection/credential; skipped");
             continue;
         }
+        *budget = budget.saturating_sub(1);
         out.push(StepGroup {
             weight,
             order_locked: false,
@@ -1750,9 +1853,12 @@ pub fn model_cost(provider: &str, model: &str) -> Option<crate::model_catalog::M
 
 /// A zero-cost model id by name: a `-free` suffix or the literal `free`.
 pub fn is_free_name(model: &str) -> bool {
-    model.eq_ignore_ascii_case("free")
-        || model.to_ascii_lowercase().ends_with("-free")
-        || model.to_ascii_lowercase().starts_with("free-")
+    let lower = model.to_ascii_lowercase();
+    lower == "free"
+        || lower.ends_with("-free")
+        || lower.ends_with(":free")
+        || lower.ends_with("/free")
+        || lower.starts_with("free-")
 }
 
 /// Order model ids best-first: widest context window, then reasoning support,
@@ -1886,6 +1992,18 @@ pub fn resolve_candidates_with_features(
     fit: Option<RequestFit>,
     features: Option<&RequestFeatures>,
 ) -> Vec<Candidate> {
+    // Operator aliases rewrite the *routing* name, not just the parse:
+    // alias -> combo and alias -> auto/* must resolve as if the caller had
+    // typed the target, and alias -> provider/model is an explicit provider
+    // request no combo may hijack.
+    let aliased;
+    let model_str = match state.model_aliases.resolve(model_str) {
+        Some(target) => {
+            aliased = target;
+            aliased.as_str()
+        }
+        None => model_str,
+    };
     let parsed = parse_with_registry(state, model_str);
 
     // Built-in auto/* models are virtual combos. The Rust build does not have
@@ -3154,7 +3272,7 @@ mod tests {
     }
 
     /// Register a dashboard-managed combo with an explicit strategy.
-    fn managed_combo_with_strategy(
+    pub(super) fn managed_combo_with_strategy(
         state: &AppState,
         name: &str,
         strategy: &str,
@@ -3179,7 +3297,7 @@ mod tests {
 
     /// Register a dashboard-managed combo (the dashboard path matches a combo
     /// by its exact name, unlike config combos which double as catch-alls).
-    fn managed_combo(state: &AppState, name: &str, providers: Vec<String>) {
+    pub(super) fn managed_combo(state: &AppState, name: &str, providers: Vec<String>) {
         state
             .combos
             .upsert(crate::server::combos_admin::ManagedCombo {
@@ -3358,6 +3476,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
         state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
+            free_lane_account: false,
             custom_kind: None,
             oauth: Default::default(),
             id: "hidden-groq".into(),
@@ -3380,6 +3499,7 @@ mod tests {
             priority: None,
             created_at_ms: 0,
             requires_plain_string_content: false,
+            allow_internal: None,
         });
         managed_combo_with_strategy(
             &state,
@@ -3879,6 +3999,7 @@ mod tests {
         state
             .provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-openai".into(),
@@ -3901,6 +4022,7 @@ mod tests {
                 priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
+                allow_internal: None,
             }).unwrap();
         // Groq advertises the same id and would happily take a reroute.
         state.config.credentials.insert(
@@ -4022,6 +4144,7 @@ mod tests {
         );
         st.provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-openai-model".into(),
@@ -4044,6 +4167,7 @@ mod tests {
                 priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
+                allow_internal: None,
             }).unwrap();
 
         let cands = resolve_candidates(&st, "code");
@@ -4110,6 +4234,7 @@ mod tests {
         state
             .provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
             custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-glm".into(),
@@ -4132,6 +4257,7 @@ mod tests {
                 priority: None,
                 created_at_ms: 0,
                 requires_plain_string_content: false,
+                allow_internal: None,
             }).unwrap();
         state.config.credentials.insert(
             "openai".into(),
@@ -4244,7 +4370,7 @@ mod tests {
 mod preview_guard_tests {
     use super::*;
 
-    fn cand(p: &str) -> Candidate {
+    pub(super) fn cand(p: &str) -> Candidate {
         Candidate {
             provider: p.to_string(),
             model: "m".into(),
@@ -4267,7 +4393,17 @@ mod preview_guard_tests {
     #[test]
     fn a_preview_read_does_not_advance_the_round_robin_cursor() {
         let state = AppState::for_tests(Vec::new(), None);
-        let cursor = || RR_COUNTER.load(Ordering::Relaxed);
+        let cursor = || {
+            RR_COUNTERS
+                .get()
+                .map(|c| {
+                    c.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .values()
+                        .sum::<u64>()
+                })
+                .unwrap_or(0)
+        };
 
         let before = cursor();
         for _ in 0..5 {
@@ -4470,5 +4606,85 @@ mod target_metadata_tests {
         assert_eq!(out[0].weight, 3.0);
         assert!(out[0].label.is_none());
         assert!(!out[0].hidden && !out[0].quota_only);
+    }
+
+    #[test]
+    fn decision_features_survive_large_non_ascii_prompt() {
+        // >64KiB of multi-byte text used to panic on the sample slice.
+        let body = serde_json::json!({
+            "messages": [{"role": "user", "content": "é".repeat(40_000)}]
+        });
+        let features = request_features(&body, None, None);
+        assert!(features.non_latin_script || !features.code);
+    }
+
+    #[test]
+    fn round_robin_cursors_are_per_combo() {
+        let state = AppState::for_tests(Vec::new(), None);
+        super::tests::managed_combo_with_strategy(
+            &state,
+            "rr-a",
+            "round-robin",
+            vec!["openai/m1".into(), "openai/m2".into()],
+        );
+        super::tests::managed_combo_with_strategy(
+            &state,
+            "rr-b",
+            "round-robin",
+            vec!["openai/m3".into(), "openai/m4".into()],
+        );
+        let mut a_heads = Vec::new();
+        let mut b_heads = Vec::new();
+        for _ in 0..4 {
+            a_heads.push(resolve_candidates(&state, "rr-a")[0].model.clone());
+            b_heads.push(resolve_candidates(&state, "rr-b")[0].model.clone());
+        }
+        assert!(a_heads.contains(&"m1".to_string()) && a_heads.contains(&"m2".to_string()), "{a_heads:?}");
+        assert!(b_heads.contains(&"m3".to_string()) && b_heads.contains(&"m4".to_string()), "{b_heads:?}");
+    }
+
+    #[test]
+    fn combo_expansion_is_capped_and_deduped() {
+        let state = AppState::for_tests(Vec::new(), None);
+        // Branching: 20 x 20 leaves would be 400 candidates uncapped.
+        let leaves: Vec<String> = (0..20).map(|i| format!("openai/leaf-{i}")).collect();
+        super::tests::managed_combo(&state, "branch-leaf", leaves);
+        super::tests::managed_combo(&state, "branch-top", vec!["branch-leaf".to_string(); 20]);
+        let candidates = resolve_candidates(&state, "branch-top");
+        assert!(
+            candidates.len() <= MAX_EXPANDED_CANDIDATES,
+            "expansion cap: {}",
+            candidates.len()
+        );
+        // Exact duplicate steps collapse to one candidate.
+        super::tests::managed_combo(
+            &state,
+            "dupes",
+            vec!["openai/m1".into(), "openai/m1".into(), "openai/m2".into()],
+        );
+        let dupes = resolve_candidates(&state, "dupes");
+        assert_eq!(dupes.len(), 2, "{dupes:?}");
+    }
+
+    #[test]
+    fn weighted_zero_weight_is_never_picked_and_bad_weights_sanitize() {
+        assert_eq!(parse_provider_spec("openai/m=inf").2, 1.0);
+        assert_eq!(parse_provider_spec("openai/m=-5").2, 1.0);
+        assert_eq!(parse_provider_spec("openai/m=0").2, 0.0);
+        let state = AppState::for_tests(Vec::new(), None);
+        let mut zero = super::preview_guard_tests::cand("zero");
+        zero.weight = 0.0;
+        let mut one = super::preview_guard_tests::cand("one");
+        one.weight = 1.0;
+        for _ in 0..50 {
+            let out = order_candidates(&state, "weighted", vec![zero.clone(), one.clone()]);
+            assert_eq!(out[0].provider, "one");
+        }
+    }
+
+    #[test]
+    fn free_name_covers_colon_and_slash_spellings() {
+        assert!(is_free_name("vendor/model:free"));
+        assert!(is_free_name("vendor/model/free"));
     }
 }

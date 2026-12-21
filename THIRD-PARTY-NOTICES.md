@@ -15,7 +15,7 @@ This repository is an independent Rust rewrite of the upstream gateway. The
 following material is derived from the upstream project and is redistributed
 here under the terms of its MIT license:
 
-- `src/server/dashboard_assets/locales/*.json` — locale message packs (66 packs).
+- `src/server/dashboard_assets/locales/*.json` — locale message packs (`en`, `zh-CN`; the other 64 inherited packs were deleted 2026-12).
 - `src/server/dashboard_assets/languages.json` — language index.
 - `src/server/dashboard_assets/providers.json` — provider catalog metadata.
 - Sidebar structure, page inventory, colour tokens and layout rules in
@@ -61,13 +61,27 @@ The icon font is bundled to allow the dashboard to run fully offline. A copy
 of the Apache License 2.0 is available at
 <https://www.apache.org/licenses/LICENSE-2.0>.
 
-## 3. Rust crate dependencies
+## 3. Preact + htm (vendored dashboard JS)
+
+- Projects: **Preact** — <https://github.com/preactjs/preact> (MIT,
+  Copyright (c) 2015-present Jason Miller; including `preact/hooks`) and
+  **htm** — <https://github.com/developit/htm> (Apache License 2.0,
+  Copyright Jason Miller).
+- Files: `src/server/dashboard_assets/vendor/{preact.mjs,hooks.mjs,htm.mjs}`
+  (minified upstream builds, bundled for offline dashboard use);
+  `vendor/preact-htm.js` is this repo's own binding of htm to Preact.
+- Integrity: SHA-256 pins in
+  `src/server/dashboard_assets/vendor/SHA256SUMS`, verified in CI.
+  Updating a vendored file means updating its pin in the same commit
+  and noting the upstream version here.
+
+## 4. Rust crate dependencies
 
 All Rust crates resolved in `Cargo.lock` are distributed under
 permissive licenses (MIT / Apache-2.0 / BSD-family). Run
 `cargo install cargo-license && cargo license` for a per-crate report.
 
-## 4. Trademarks
+## 5. Trademarks
 
 Provider and product names referenced in the registry and dashboard (for
 example OpenAI, Anthropic, Google Gemini, Groq) are trademarks of their

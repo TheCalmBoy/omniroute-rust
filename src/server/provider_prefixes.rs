@@ -172,6 +172,8 @@ pub(crate) fn validate_provider_shape(provider: &str) -> Result<(), String> {
 pub struct ProviderPrefixStore {
     overrides: RwLock<BTreeMap<String, String>>,
     path: PathBuf,
+    load_error: Option<String>,
+    write_blocked: bool,
     /// Bumped on every mutation (in `persist`): dashboard caches
     /// key on it so prefix edits show immediately, not after TTL.
     generation: std::sync::atomic::AtomicU64,
@@ -180,10 +182,9 @@ pub struct ProviderPrefixStore {
 impl ProviderPrefixStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("provider-prefixes.json");
-        let raw: BTreeMap<String, String> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
+        let (raw, load_error, write_blocked) =
+            crate::load_json_or_quarantine::<BTreeMap<String, String>>(&path);
+        let raw = raw.unwrap_or_default();
         // A hand-edited or stale file must not poison routing: keep only
         // entries that would pass today's validation, first claim wins.
         let mut overrides = BTreeMap::new();
@@ -204,6 +205,8 @@ impl ProviderPrefixStore {
         Self {
             overrides: RwLock::new(overrides),
             path,
+            load_error,
+            write_blocked,
             generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -417,6 +420,12 @@ impl ProviderPrefixStore {
     }
 
     fn persist(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
+        if self.write_blocked || crate::read_only_mode() {
+            return Err(self
+                .load_error
+                .clone()
+                .unwrap_or_else(|| "provider prefix store is read-only".to_string()));
+        }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let payload = serde_json::to_string_pretty(map)

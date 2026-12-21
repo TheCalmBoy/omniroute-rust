@@ -1,4 +1,8 @@
-use super::{apply, estimate_body_tokens, CompressionConfig, CompressionMode};
+//! Compression fidelity audit corpus + scoring. Example-only: this lived in
+//! `src/compression/` and shipped in the gateway binary although its only
+//! caller was this example, so it moved here (Roxy cycle 1, row 39/42).
+
+use omniroute_rust::compression::{apply, estimate_body_tokens, CompressionConfig, CompressionMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -1902,7 +1906,7 @@ pub fn corpus_manifest(results: &AuditResults) -> CorpusManifest {
         schema_version: 1,
         seed: results.seed,
         items_per_shape: results.items_per_shape,
-        generator: "src/compression/fidelity.rs generate_corpus".to_string(),
+        generator: "examples/compression_fidelity/fidelity.rs generate_corpus".to_string(),
         source: "deterministic in-repo synthetic templates; no production prompts, no external datasets, no secrets".to_string(),
         license: "repository license (MIT); synthetic content".to_string(),
         items: results

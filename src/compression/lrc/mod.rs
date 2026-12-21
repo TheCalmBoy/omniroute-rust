@@ -105,15 +105,18 @@ impl DumpStore {
         if content.chars().count() < self.min_chars {
             return None;
         }
-        if std::fs::create_dir_all(&self.dir).is_err() {
+        if crate::ensure_private_dir(&self.dir).is_err() {
             return None;
         }
         let path = self.dir.join(format!("{}.txt", short_hash(content)));
+        if path.symlink_metadata().map(|m| m.file_type().is_symlink()).unwrap_or(false) {
+            return None;
+        }
         if path.exists() {
             return Some(path.display().to_string());
         }
         prune(&self.dir, self.max_files);
-        std::fs::write(&path, content).ok()?;
+        crate::write_secret_file(&path, content).ok()?;
         Some(path.display().to_string())
     }
 }
@@ -199,8 +202,14 @@ impl LrcConfig {
                 cfg.dedupe_results = false;
                 cfg.schema_mode = SchemaMode::Spec;
             }
-            Profile::Balanced => {}
+            Profile::Balanced => {
+                // Balanced is the default profile: retiring historical
+                // tool arguments discards content irreversibly, so it
+                // belongs to Aggressive/Extreme only.
+                cfg.retire_args = false;
+            }
             Profile::Aggressive => {
+                cfg.retire_args = true;
                 cfg.schema_mode = SchemaMode::Stub;
                 cfg.trim_assistant_text = true;
                 cfg.recent_turns = 3;
@@ -842,7 +851,9 @@ mod tests {
             {"role":"assistant","content":"ok"},{"role":"user","content":"go"},
             {"role":"assistant","content":"ok"},{"role":"user","content":"go"},
             {"role":"assistant","content":"ok"},{"role":"user","content":"finish"}]});
-        let outcome = apply(&body, &cfg()).expect("applies");
+        // Arg retirement is Aggressive+ only now; Balanced (default)
+        // must not discard historical tool arguments.
+        let outcome = apply(&body, &LrcConfig::preset(Profile::Aggressive)).expect("applies");
         let args = outcome.body["messages"][1]["tool_calls"][0]["function"]["arguments"]
             .as_str()
             .unwrap();

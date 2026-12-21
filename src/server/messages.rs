@@ -25,12 +25,9 @@ pub async fn messages(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into_response_for(Format::Claude);
     }
-    let mut body: Value = match serde_json::from_slice(&bytes.0) {
+    let mut body: Value = match crate::server::body::parse_json_body(&bytes.0) {
         Ok(b) => b,
-        Err(e) => {
-            return ApiError::new(400, format!("invalid JSON body: {e}"))
-                .into_response_for(Format::Claude)
-        }
+        Err(e) => return e.into_response_for(Format::Claude),
     };
     let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("").trim().to_string();
     if model.is_empty() {
@@ -38,8 +35,15 @@ pub async fn messages(
     }
     let stream = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     // Secret redaction, same funnel rule as the OpenAI-shaped handlers.
-    let redaction = match crate::server::secret_redaction::mask_request(&state, &headers, &mut body, true)
-    {
+    let (body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
+        state.clone(),
+        headers.clone(),
+        body,
+        true,
+        bytes.0.len(),
+    )
+    .await;
+    let redaction = match redaction {
         Ok(outcome) => outcome,
         Err(e) => return e.into(),
     };
@@ -70,8 +74,8 @@ pub async fn messages(
     }
 }
 
-/// `POST /v1/messages/count_tokens` — local estimation
-/// (tokens ≈ utf8 bytes / 4), no upstream round-trip. Still scope-checked: a
+/// `POST /v1/messages/count_tokens` — local conservative estimation,
+/// no upstream round-trip. Still scope-checked: a
 /// restricted key must not learn which models it could size a prompt for.
 pub async fn count_tokens(
     State(state): State<Arc<AppState>>,
@@ -82,13 +86,28 @@ pub async fn count_tokens(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into_response_for(Format::Claude);
     }
-    let body: Value = match serde_json::from_slice(&bytes.0) {
+    let body: Value = match crate::server::body::parse_json_body(&bytes.0) {
         Ok(b) => b,
-        Err(e) => {
-            return ApiError::new(400, format!("invalid JSON body: {e}"))
+        Err(e) => return e.into_response_for(Format::Claude),
+    };
+    // Validate like the real endpoint: bogus model / missing messages
+    // is a 400 naming the parameter, not a confident 200 estimate.
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    if model.is_empty() {
+        return ApiError::invalid_param("model", "model is required")
+            .into_response_for(Format::Claude);
+    }
+    if state.parse_model(model).provider.is_none() {
+        return ApiError::invalid_param("model", format!("unknown model: {model}"))
+            .into_response_for(Format::Claude);
+    }
+    match body.get("messages") {
+        Some(Value::Array(rows)) if !rows.is_empty() => {}
+        _ => {
+            return ApiError::invalid_param("messages", "messages must be a non-empty array")
                 .into_response_for(Format::Claude)
         }
-    };
+    }
     if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
         if let Some(model) = body.get("model").and_then(|m| m.as_str()) {
             let (target, is_combo) = crate::core::chat_core::scope_target(&state, model);
@@ -102,15 +121,16 @@ pub async fn count_tokens(
     // estimate counted only a string `system` and the messages, so an
     // array-of-blocks system prompt and every tool schema counted as
     // zero — a large undercount exactly where prompts are biggest.
-    let mut total = 0usize;
+    // Conservative estimator (media flat, CJK/code/JSON density)
+    // instead of bytes/4, which undercounted images and CJK badly.
+    let mut subset = serde_json::Map::new();
     for field in ["system", "messages", "tools", "tool_choice"] {
         if let Some(v) = body.get(field) {
-            total += match v.as_str() {
-                Some(s) => s.len(),
-                None => serde_json::to_string(v).map(|s| s.len()).unwrap_or(0),
-            };
+            subset.insert(field.to_string(), v.clone());
         }
     }
-    let tokens = (total as f64 / 4.0).ceil() as i64;
+    let tokens =
+        crate::compression::estimate::estimate_value_tokens_official(&Value::Object(subset))
+            .max(1);
     (axum::http::StatusCode::OK, axum::Json(json!({ "input_tokens": tokens }))).into_response()
 }

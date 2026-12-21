@@ -1,4 +1,6 @@
-use omniroute_rust::compression::fidelity::{
+mod fidelity;
+
+use fidelity::{
     cf_probe_plan, corpus_manifest, parse_cf_results, render_report, results_json, run_audit,
     DEFAULT_CF_MAX_NEURONS, DEFAULT_ITEMS_PER_SHAPE, DEFAULT_SEED,
 };

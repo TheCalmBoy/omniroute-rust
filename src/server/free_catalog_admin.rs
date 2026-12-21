@@ -786,6 +786,7 @@ mod tests {
 
     fn conn(id: &str, provider: &str, base_url: Option<&str>) -> ProviderConnection {
         ProviderConnection {
+            free_lane_account: false,
             id: id.to_string(),
             provider: provider.to_string(),
             base_url: base_url.map(str::to_string),

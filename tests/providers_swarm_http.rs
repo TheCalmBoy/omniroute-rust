@@ -61,9 +61,16 @@ impl Gateway {
             .await
             .unwrap();
         assert_eq!(resp.status().as_u16(), 200);
-        resp.json::<Value>().await.unwrap()["token"]
-            .as_str()
+        resp.headers()
+            .get(reqwest::header::SET_COOKIE)
+            .expect("login sets the session cookie")
+            .to_str()
             .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("omniroute_session=")
+            .expect("session cookie carries the token")
             .to_string()
     }
 

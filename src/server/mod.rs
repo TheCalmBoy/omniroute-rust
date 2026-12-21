@@ -109,6 +109,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/messages/count_tokens", post(messages::count_tokens))
         .route("/v1/responses", post(chat::responses))
         .route("/v1/models", get(models::list))
+        .route("/v1/models/{*id}", get(models::get_one))
+        // Webhooks are not implemented (no delivery engine); answer an
+        // honest 501 instead of the SPA/404 a client cannot act on.
+        .route("/v1/webhooks", axum::routing::any(misc::webhooks_not_implemented))
+        .route(
+            "/v1/webhooks/{*path}",
+            axum::routing::any(misc::webhooks_not_implemented),
+        )
         // Compatibility with clients that append /v1/models to a /v1 base URL.
         .route("/v1/v1/models", get(models::list))
         .route("/v1/model-catalog/choices", get(models::catalog_choices))
@@ -129,10 +137,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/speech-to-text", post(chat::passthrough_speech_to_text))
         .route("/v1/text-to-speech", post(chat::passthrough_text_to_speech))
         .route("/v1/ocr", post(chat::passthrough_ocr))
-        .route("/v1/files", post(chat::passthrough_files))
+        .route("/v1/files", post(chat::passthrough_files).get(chat::passthrough_files_list))
+        .route("/v1/files/{id}", get(chat::passthrough_files_get).delete(chat::passthrough_files_delete))
+        .route("/v1/files/{id}/content", get(chat::passthrough_files_content))
         .route("/v1/batches", post(chat::passthrough_batches))
         .route("/v1/batches", get(chat::passthrough_batches_list))
         .route("/v1/batches/{id}", get(chat::passthrough_batches_get))
+        .route("/v1/batches/{id}/cancel", post(chat::passthrough_batches_cancel))
         // management-ish read endpoints
         .route("/v1/providers", get(models::providers))
         .route("/v1/quotas", get(models::quotas))
@@ -154,6 +165,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/v1/security/secret-redaction/vault/lock",
             post(secret_redaction::lock_vault),
+        )
+        .route(
+            "/v1/security/secret-redaction/vault/rekey",
+            post(secret_redaction::rekey_vault),
         )
         .route("/v1/api-keys", get(admin::api_keys_list))
         .route("/v1/api-keys", post(admin::api_keys_create))
@@ -271,7 +286,85 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             state.clone(),
             host_and_csrf_guard,
         ))
+        .layer(axum::middleware::from_fn(request_id))
         .with_state(state)
+}
+
+/// Correlation id for one inbound request, stored in extensions for
+/// handlers/log lines and echoed as `x-request-id`. An inbound id is
+/// honoured only in a conservative shape (bounded, printable token
+/// characters) so it is safe to log and reflect; anything else is
+/// replaced with a fresh id. `traceparent` is echoed when it has
+/// the W3C shape, so a caller's trace survives the gateway hop.
+#[derive(Debug, Clone)]
+pub struct RequestId(pub String);
+
+fn valid_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn valid_traceparent(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('-').collect();
+    parts.len() == 4
+        && parts[0].len() == 2
+        && parts[1].len() == 32
+        && parts[2].len() == 16
+        && parts[3].len() == 2
+        && parts
+            .iter()
+            .all(|part| part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+async fn request_id(
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| valid_request_id(v))
+        .map(str::to_string)
+        .unwrap_or_else(crate::errors::new_request_id);
+    let traceparent = req
+        .headers()
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| valid_traceparent(v))
+        .map(str::to_string);
+    req.extensions_mut().insert(RequestId(id.clone()));
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let mut response = next.run(req).await;
+    // A handler-set id (ApiError mints one its body carries) wins over
+    // the middleware id, so header and body stay correlated.
+    if !response.headers().contains_key("x-request-id") {
+        if let Ok(value) = id.parse() {
+            response.headers_mut().insert("x-request-id", value);
+        }
+    }
+    if let Some(traceparent) = traceparent {
+        if !response.headers().contains_key("traceparent") {
+            if let Ok(value) = traceparent.parse() {
+                response.headers_mut().insert("traceparent", value);
+            }
+        }
+    }
+    tracing::debug!(
+        request_id = %id,
+        %method,
+        %path,
+        status = response.status().as_u16(),
+        latency_ms = started.elapsed().as_millis() as u64,
+        "request complete"
+    );
+    response
 }
 
 /// DNS-rebinding + CSRF guard, outermost layer.
@@ -296,24 +389,34 @@ async fn host_and_csrf_guard(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let headers = req.headers();
-    let host = headers
+    let host_raw = headers
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
-        .map(|h| normalize_host(h));
-    let has_bearer = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.starts_with("Bearer ") && v.len() > 7);
-    if !has_bearer {
-        if let Some(host) = host.as_deref() {
-            if !host_allowed(&state, host) {
-                tracing::warn!(host, "rejected request with non-allowlisted Host header");
-                return crate::errors::ApiError::new(
-                    403,
-                    "host not allowed: set OMNIROUTE_ALLOWED_HOSTS to accept this hostname",
-                )
-                .into_response();
-            }
+        .map(str::to_string);
+    let host = host_raw.as_deref().map(normalize_host);
+    // Host allowlist applies to EVERY request carrying a Host, Bearer or
+    // not: a syntactic `Authorization: Bearer x` from a DNS-rebinding page
+    // must not skip it (that page then logs in with the default password
+    // and reads the token). API clients on arbitrary hostnames use
+    // OMNIROUTE_ALLOWED_HOSTS.
+    let mutating_req = !matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if host_raw.is_none()
+        && (mutating_req || req.uri().path().starts_with("/v1/auth/"))
+    {
+        // Missing Host must not skip the guard on login/mutations.
+        return crate::errors::ApiError::new(400, "missing Host header").into_response();
+    }
+    if let Some(host) = host.as_deref() {
+        if !host_allowed(&state, host, host_raw.as_deref()) {
+            tracing::warn!(host, "rejected request with non-allowlisted Host header");
+            return crate::errors::ApiError::new(
+                403,
+                "host not allowed: set OMNIROUTE_ALLOWED_HOSTS to accept this hostname",
+            )
+            .into_response();
         }
     }
     let mutating = !matches!(
@@ -325,22 +428,55 @@ async fn host_and_csrf_guard(
             .get(axum::http::header::ORIGIN)
             .and_then(|v| v.to_str().ok())
         {
-            let origin_host = origin
-                .split("://")
-                .nth(1)
-                .map(|rest| normalize_host(rest.split('/').next().unwrap_or(rest)));
-            let same_host = origin_host.is_some() && origin_host == host;
+            // Exact authority match (host AND port): a different local
+            // service on another port is a different origin and must not
+            // ride the session cookie. Automatic local-dev exemption is
+            // gone for mutations; explicitly CORS-allowlisted origins
+            // (operator-configured) may still mutate.
+            let (origin_scheme, origin_authority) = match origin.split_once("://") {
+                Some((scheme, rest)) => (
+                    scheme.to_ascii_lowercase(),
+                    Some(rest.split('/').next().unwrap_or(rest).to_ascii_lowercase()),
+                ),
+                None => (String::new(), None),
+            };
+            // Effective scheme: direct serving is http; https only via a
+            // trusted proxy's X-Forwarded-Proto. An https Origin against
+            // a plain-http request is a different origin.
+            let peer_trusted = req
+                .extensions()
+                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                .is_some_and(|ci| {
+                    crate::server::auth::is_trusted_proxy_peer(
+                        ci.0.ip(),
+                        &state.config.trusted_proxies,
+                    )
+                });
+            let effective_scheme = if peer_trusted {
+                headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.split(',').next())
+                    .map(|v| v.trim().to_ascii_lowercase())
+                    .filter(|v| v == "http" || v == "https")
+                    .unwrap_or_else(|| "http".to_string())
+            } else {
+                "http".to_string()
+            };
+            let same_origin = origin_authority.is_some()
+                && origin_scheme == effective_scheme
+                && origin_authority.as_deref()
+                    == host_raw.as_deref().map(|h| h.to_ascii_lowercase()).as_deref();
             let cors_allowed = crate::server::settings::normalize_cors_origin(origin)
                 .is_some_and(|o| {
-                    crate::server::settings::is_local_dev_origin(&o)
-                        || state.config.cors_allowed_origins.contains(&o)
+                    state.config.cors_allowed_origins.contains(&o)
                         || state
                             .settings
                             .read()
                             .map(|doc| doc.security.cors_allowed_origins.contains(&o))
                             .unwrap_or(false)
                 });
-            if !same_host && !cors_allowed {
+            if !same_origin && !cors_allowed {
                 tracing::warn!(origin, "rejected cross-origin state-changing request (CSRF guard)");
                 return crate::errors::ApiError::new(
                     403,
@@ -350,7 +486,30 @@ async fn host_and_csrf_guard(
             }
         }
     }
-    next.run(req).await
+    // Attribute any audit() call in the handler to this request's
+    // credential class and TCP peer. Peer IP only: forwarded-for
+    // headers are caller-forgeable and would poison the trail.
+    let actor = auth::actor_label(&state, req.headers());
+    let ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip().to_string())
+        .unwrap_or_default();
+    let mut resp = crate::state::AUDIT_ACTOR
+        .scope((actor, ip), next.run(req))
+        .await;
+    let h = resp.headers_mut();
+    h.entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    h.entry(axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    h.entry(axum::http::header::REFERRER_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
+    h.entry(axum::http::header::CONTENT_SECURITY_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ));
+    resp
 }
 
 /// `example.com:20129` / `[::1]:20129` → bare lowercase host.
@@ -367,35 +526,66 @@ fn normalize_host(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn host_allowed(state: &Arc<AppState>, host: &str) -> bool {
-    if host == "localhost" || host.ends_with(".localhost") {
+pub(crate) fn host_allowed(state: &Arc<AppState>, host: &str, host_raw: Option<&str>) -> bool {
+    if host == "localhost" {
         return true;
     }
+    let bind = normalize_host(&state.config.host);
+    let bind_is_loopback = bind == "localhost"
+        || bind.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return ip.is_loopback()
-            || ip.is_unspecified()
-            || match ip {
-                std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
-                std::net::IpAddr::V6(v6) => {
-                    // fe80::/10 link-local, fc00::/7 unique-local.
-                    (v6.segments()[0] & 0xffc0) == 0xfe80
-                        || (v6.segments()[0] & 0xfe00) == 0xfc00
-                }
-            };
+        if ip.is_loopback() {
+            return true;
+        }
+        // Private/link-local literals only when the operator exposed the
+        // gateway beyond loopback (LAN bind) or bound that exact address:
+        // a loopback-only gateway reached via a private Host arrived
+        // through something the operator did not configure.
+        let private = match ip {
+            std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+            std::net::IpAddr::V6(v6) => {
+                (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+            }
+        };
+        return private && (!bind_is_loopback || bind == host);
     }
-    if normalize_host(&state.config.host) == host {
+    if bind == host {
         return true;
     }
+    // Port-aware allowlist: an entry with a port matches only that port
+    // (request port, else the configured listen port); a bare entry
+    // matches any port. `*.example` matches subdomains, not the apex.
+    let request_port = host_raw.and_then(|raw| {
+        let raw = raw.trim();
+        let rest = raw.strip_prefix('[').and_then(|r| r.split_once(']').map(|(_, p)| p));
+        let port_str = match rest {
+            Some(p) => p.strip_prefix(':'),
+            None => raw.rsplit_once(':').map(|(_, p)| p),
+        };
+        port_str.and_then(|p| p.parse::<u16>().ok())
+    });
     let listed = |entry: &str| {
-        entry == host
-            || entry
+        let entry = entry.trim().to_ascii_lowercase();
+        let (entry_host, entry_port) = match entry.rsplit_once(':') {
+            Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
+                (normalize_host(h), p.parse::<u16>().ok())
+            }
+            _ => (normalize_host(&entry), None),
+        };
+        if let Some(port) = entry_port {
+            if request_port.unwrap_or(state.config.port) != port {
+                return false;
+            }
+        }
+        entry_host == host
+            || entry_host
                 .strip_prefix("*.")
                 .is_some_and(|suffix| host.ends_with(&format!(".{suffix}")))
     };
     if state.config.allowed_hosts.iter().any(|e| listed(e)) {
         return true;
     }
-    // A CORS-allowlisted origin's host is an operator-approved name.
     let cors_host = |origin: &str| {
         origin
             .split("://")
@@ -434,15 +624,26 @@ mod guard_tests {
             "localhost",
             "127.0.0.1",
             "::1",
-            "192.168.1.20",
-            "10.0.0.5",
             "gw.example.com",
             "nas.home.example",
         ] {
-            assert!(host_allowed(&state, ok), "{ok} must be allowed");
+            assert!(host_allowed(&state, ok, Some(ok)), "{ok} must be allowed");
         }
-        for bad in ["evil.example", "8.8.8.8", "home.example", "gw.example.com.evil.example"] {
-            assert!(!host_allowed(&state, bad), "{bad} must be rejected");
+        for bad in ["evil.example", "8.8.8.8", "home.example", "gw.example.com.evil.example", "192.168.1.20", "10.0.0.5", "x.localhost"] {
+            assert!(!host_allowed(&state, bad, Some(bad)), "{bad} must be rejected");
         }
+    }
+
+    #[test]
+    fn host_allowlist_port_entry_and_lan_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = crate::config::Config::default();
+        config.data_dir = dir.path().to_path_buf();
+        config.host = "0.0.0.0".into();
+        config.allowed_hosts = vec!["gw.example.com:8443".into()];
+        let state = Arc::new(AppState::build(config));
+        assert!(host_allowed(&state, "192.168.1.20", Some("192.168.1.20:20129")));
+        assert!(host_allowed(&state, "gw.example.com", Some("gw.example.com:8443")));
+        assert!(!host_allowed(&state, "gw.example.com", Some("gw.example.com:20129")));
     }
 }

@@ -102,10 +102,17 @@ const SAVE_THROTTLE_MS: u64 = 5_000;
 /// (`Permit::release`, `Permit::drop`); every accounting decision accepts an
 /// injected timestamp so tests never depend on the clock.
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
+    // Max-seen clamp: quota windows are wall-clock buckets, so a clock
+    // rollback (NTP step, VM resume, operator change) would otherwise
+    // re-open spent windows and let the same budget be spent again, and
+    // oscillation could reset them repeatably. Time only moves forward
+    // for accounting; a forward jump still ages buckets out normally.
+    static MAX_SEEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    MAX_SEEN_MS.fetch_max(wall, Ordering::Relaxed).max(wall)
 }
 
 // ---------------------------------------------------------------------------
@@ -825,9 +832,18 @@ impl QuotaTracker {
                 let Some(static_name) = LIMIT_NAMES.iter().find(|n| **n == name) else {
                     continue;
                 };
+                let window = counter.window.to_window();
                 let shape = Shape {
-                    window: counter.window.to_window(),
-                    basis_ms: counter.basis_ms,
+                    window,
+                    // basis_ms=0 in a restored non-month file divided by
+                    // zero and crash-looped the gateway. Month legitimately
+                    // carries basis 0 (calendar buckets), and the shape must
+                    // match the live limiter's or the counter is orphaned.
+                    basis_ms: if window == Window::Month {
+                        0
+                    } else {
+                        counter.basis_ms.max(1)
+                    },
                     anchor_ms: counter.anchor_ms,
                     span: counter.span.clamp(1, 1024),
                     month_anchor_day: counter.month_anchor_day,
@@ -1969,6 +1985,9 @@ impl AccountState {
 /// Bucket index on the grid `anchor, anchor + width, ...`, using Euclidean
 /// division so timestamps before the anchor still land in the right bucket.
 fn bucket_key(now_ms: u64, width_ms: u64, anchor_ms: u64) -> i64 {
+    if width_ms == 0 {
+        return 0;
+    }
     let elapsed = now_ms as i128 - anchor_ms as i128;
     (elapsed.div_euclid(width_ms as i128)) as i64
 }

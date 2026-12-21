@@ -48,16 +48,26 @@ async fn preflight(gw: &Gateway, origin: &str) -> Option<String> {
 }
 
 async fn login(gw: &Gateway) -> String {
-    let body: Value = reqwest::Client::new()
+    // Cookie-only login: the session token rides the HttpOnly cookie,
+    // never the JSON body.
+    let resp = reqwest::Client::new()
         .post(format!("{}/v1/auth/login", gw.base))
         .json(&json!({ "password": "CHANGEME" }))
         .send()
         .await
-        .unwrap()
-        .json()
-        .await
         .unwrap();
-    body["token"].as_str().unwrap().to_string()
+    assert_eq!(resp.status(), 200);
+    resp.headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("login sets the session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("omniroute_session=")
+        .expect("session cookie carries the token")
+        .to_string()
 }
 
 #[tokio::test]

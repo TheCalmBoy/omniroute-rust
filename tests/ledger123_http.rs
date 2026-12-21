@@ -63,16 +63,24 @@ impl Gateway {
     }
 
     async fn login(&self) -> String {
-        let (status, body) = self
-            .call(
-                reqwest::Method::POST,
-                "/v1/auth/login",
-                None,
-                Some(json!({ "password": "CHANGEME" })),
-            )
-            .await;
-        assert_eq!(status, 200, "{body}");
-        body["token"].as_str().unwrap().to_string()
+        let resp = reqwest::Client::new()
+            .post(format!("{}/v1/auth/login", self.base))
+            .json(&json!({ "password": "CHANGEME" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        resp.headers()
+            .get(reqwest::header::SET_COOKIE)
+            .expect("login sets the session cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("omniroute_session=")
+            .expect("session cookie carries the token")
+            .to_string()
     }
 
     async fn make_proxy(&self, token: &str, id: &str, url: &str) {

@@ -17,6 +17,23 @@ proxies.json
 /settings.json
 secret-redaction.json
 secret-redaction-vault.json
+combos.json
+model-aliases.json
+model-catalog.json
+model-aggregates.json
+model-capability-overrides.json
+discovered-providers.json
+provider-prefixes.json
+quota-limits.json
+quota-usage.json
+upstream-quota-anchors.json
+selection-affinity.json
+aa-quality.json
+aa-quality-budget.json
+free-catalog-*.json
+opencode-free.json
+opencode-free-budget.json
+opencode-free-sessions.json
 /omniroute.toml
 omniroute-backup-*.json
 *.sqlite
@@ -39,7 +56,7 @@ docs/reports/*.html
 # Local scratch workspace — analysis scripts, raw notes, one-off artifacts
 docs/scratch/
 
-# Node / Electron
+# Node (tooling only; no Node app ships)
 node_modules/
 npm-debug.log*
 yarn-error.log*

@@ -263,6 +263,7 @@ async fn connected_state_is_exact_id_only_and_host_match_is_a_hint() {
         state
             .provider_connections
             .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
                 id: id.into(),
                 provider: provider.into(),
                 base_url: base_url.map(str::to_string),

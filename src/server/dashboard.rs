@@ -3,7 +3,7 @@
 //! gateway so no Node runtime is needed).
 
 use crate::state::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{ConnectInfo, Path, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use std::collections::HashMap;
@@ -100,7 +100,11 @@ fn cached_json(body: bytes::Bytes) -> axum::response::Response {
     use axum::response::IntoResponse as _;
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "application/json")],
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "private, max-age=5"),
+            (header::HeaderName::from_static("x-omniroute-cache-ttl-seconds"), "5"),
+        ],
         body,
     )
         .into_response()
@@ -230,17 +234,30 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
     else {
         return false;
     };
-    value.split(',').any(|token| {
+    // Coding tokens are case-insensitive (`GZIP` is gzip), and the
+    // qvalue is a number, not one of four spellings of zero.
+    let mut gzip_q: Option<f32> = None;
+    let mut star_q: Option<f32> = None;
+    for token in value.split(',') {
         let mut parts = token.split(';');
         let name = parts.next().unwrap_or("").trim();
-        if name != "gzip" && name != "*" {
-            return false;
+        let q = parts
+            .filter_map(|param| {
+                let (key, value) = param.trim().split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("q")
+                    .then(|| value.trim().parse::<f32>().ok())
+                    .flatten()
+            })
+            .next()
+            .unwrap_or(1.0);
+        if name.eq_ignore_ascii_case("gzip") {
+            gzip_q = Some(q);
+        } else if name == "*" {
+            star_q = Some(q);
         }
-        !parts.any(|param| {
-            let param = param.trim();
-            param == "q=0" || param == "q=0.0" || param == "q=0.00" || param == "q=0.000"
-        })
-    })
+    }
+    gzip_q.or(star_q).is_some_and(|q| q > 0.0)
 }
 
 /// Serve one embedded text asset with a strong ETag (revalidation under
@@ -255,25 +272,36 @@ fn asset_response(
     cache_control: &'static str,
 ) -> axum::response::Response {
     let cached = cached_asset(body);
+    // The gzip and identity forms are different representations, so
+    // they get different strong ETags: sharing one let a cache
+    // revalidate a gzip body against an identity request (and vice
+    // versa) and serve the wrong bytes under a 304.
+    let serve_gzip = accepts_gzip(headers) && cached.gzip.is_some();
+    let etag = if serve_gzip {
+        format!("\"{}-gzip\"", cached.etag.trim_matches('"'))
+    } else {
+        cached.etag.clone()
+    };
     let mut response = axum::response::Response::new(axum::body::Body::empty());
     let out = response.headers_mut();
     out.insert(header::CONTENT_TYPE, content_type.parse().unwrap());
     out.insert(header::CACHE_CONTROL, cache_control.parse().unwrap());
-    out.insert(header::ETAG, cached.etag.parse().unwrap());
+    out.insert(header::ETAG, etag.parse().unwrap());
     out.insert(header::VARY, "Accept-Encoding".parse().unwrap());
     if let Some(if_none_match) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|v| v.to_str().ok())
     {
-        let matches = if_none_match
-            .split(',')
-            .any(|candidate| candidate.trim() == cached.etag || candidate.trim() == "*");
+        let matches = if_none_match.split(',').any(|candidate| {
+            let candidate = candidate.trim().trim_start_matches("W/");
+            candidate == etag || candidate == "*"
+        });
         if matches {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
             return response;
         }
     }
-    if accepts_gzip(headers) {
+    if serve_gzip {
         if let Some(gzip) = &cached.gzip {
             out.insert(header::CONTENT_ENCODING, "gzip".parse().unwrap());
             *response.body_mut() = axum::body::Body::from(gzip.clone());
@@ -566,11 +594,19 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
         StatusCode::OK,
         axum::Json(serde_json::json!({
             "pid": std::process::id(),
+            "version": crate::VERSION,
+            // Counters below are boot-scoped, not lifetime totals.
+            "counters_scope": "since_boot",
+            "open_fds": std::fs::read_dir("/proc/self/fd").map(|entries| entries.count()).ok(),
             "uptime_s": state.started_at.elapsed().as_secs(),
             "requests": state.request_log_total.load(std::sync::atomic::Ordering::Relaxed),
             "failures": state.request_log_failures.load(std::sync::atomic::Ordering::Relaxed),
             "providers_with_keys": providers.len(),
             "models": models,
+            "models_scope": "routable models on providers with keys",
+            "catalog_models": crate::model_catalog::model_count(),
+            "catalog_models_scope": "distinct model ids in the models.dev catalog index",
+            "counters_scope": "since process start (restart resets requests/failures)",
             "memory_kb": read_self_rss_kb(),
             "latency": latency_summary(sample.iter().map(|e| e.latency_ms).collect()),
             "routes": route_latency(&sample),
@@ -1427,6 +1463,17 @@ pub async fn logs_export(
 }
 
 fn csv_cell(s: &str) -> String {
+    // Formula injection: a cell starting with = + - @ (or tab/CR before
+    // one) executes as a spreadsheet formula on open. Prefix a quote,
+    // the standard neutraliser, before CSV quoting.
+    let trimmed = s.trim_start_matches(['\t', '\r']);
+    let s_owned;
+    let s = if trimmed.starts_with(['=', '+', '-', '@']) {
+        s_owned = format!("'{s}");
+        &s_owned
+    } else {
+        s
+    };
     if s.contains(',') || s.contains('"') || s.contains('\n') {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
@@ -4162,6 +4209,7 @@ pub async fn cache_health(
 /// gateway-wide custom system prompt (parity: the original's API 端点 page).
 pub async fn endpoints_overview(
     State(state): State<Arc<AppState>>,
+    ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
@@ -4243,16 +4291,35 @@ pub async fn endpoints_overview(
         .collect();
     let port = state.config.port;
     let host = state.config.host.clone();
-    let forwarded_scheme = headers
-        .get("x-forwarded-proto")
+    // Forwarded proto/host are honoured only from a trusted proxy
+    // peer (loopback or OMNIROUTE_TRUSTED_PROXIES); otherwise a caller
+    // could spoof the public base URL the dashboard hands out. The
+    // Host header itself already passed the allowlist guard.
+    let trusted_peer = crate::server::auth::is_trusted_proxy_peer(
+        remote.ip(),
+        &state.config.trusted_proxies,
+    );
+    let forwarded_scheme = if trusted_peer {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next())
+            .map(str::trim)
+            .filter(|value| *value == "http" || *value == "https")
+            .unwrap_or("http")
+    } else {
+        "http"
+    };
+    let request_host = headers
+        .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(',').next())
-        .map(str::trim)
-        .filter(|value| *value == "http" || *value == "https")
-        .unwrap_or("http");
-    let request_host = headers.get(axum::http::header::HOST).and_then(|value| value.to_str().ok());
+        .filter(|value| {
+            !value.trim().is_empty()
+                && value
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+        });
     let public_base = request_host
-        .filter(|value| !value.trim().is_empty())
         .map(|value| format!("{forwarded_scheme}://{value}/v1"))
         .unwrap_or_else(|| format!("{forwarded_scheme}://{}:{}/v1", host, port));
     let server_id = format!(
@@ -4312,7 +4379,10 @@ pub async fn custom_system_prompt_set(
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(str::to_string);
-    state.set_custom_system_prompt(value.clone());
+    if let Err(e) = state.set_custom_system_prompt(value.clone()) {
+        state.audit("settings.custom_system_prompt", "persist failed", false);
+        return crate::errors::ApiError::new(500, e).into();
+    }
     state.audit("settings.custom_system_prompt", if value.is_some() { "set" } else { "cleared" }, true);
     (
         StatusCode::OK,
@@ -4625,6 +4695,8 @@ mod observability_tests {
             action: if i % 2 == 0 { "key.create".into() } else { "combo.upsert".into() },
             detail: format!("thing {i}"),
             ok: i != 5,
+            actor: String::new(),
+            ip: String::new(),
         }).collect();
         let (page, total) = audit_page(&rows, &query("/v1/audit?action=key.create,combo.upsert&ok=false"), 0, 10);
         assert_eq!(total, 1);
@@ -4842,7 +4914,10 @@ fn asset_response_gzips_and_revalidates() {
     headers.insert(header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
     let gzipped = asset_response(&headers, "application/javascript", body, "no-cache");
     assert_eq!(gzipped.headers()[header::CONTENT_ENCODING], "gzip");
-    assert_eq!(gzipped.headers()[header::ETAG].to_str().unwrap(), etag);
+    // Different representation, different strong ETag.
+    let gzip_etag = gzipped.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(gzip_etag, etag);
+    assert!(gzip_etag.contains("-gzip"));
     let encoded = futures::executor::block_on(axum::body::to_bytes(
         gzipped.into_body(),
         usize::MAX,
@@ -4855,18 +4930,37 @@ fn asset_response_gzips_and_revalidates() {
         .unwrap();
     assert_eq!(decoded, body);
 
-    // Revalidation with the ETag: bodyless 304, even asking for gzip.
+    // Revalidation with the gzip ETag: bodyless 304.
     let mut headers = HeaderMap::new();
     headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+    headers.insert(header::IF_NONE_MATCH, gzip_etag.parse().unwrap());
     let revalidated = asset_response(&headers, "application/javascript", body, "no-cache");
     assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
 
-    // gzip refused with q=0 stays raw.
+    // The identity ETag must not 304 a gzip request (wrong bytes).
     let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT_ENCODING, "gzip;q=0".parse().unwrap());
-    let refused = asset_response(&headers, "application/javascript", body, "no-cache");
-    assert!(refused.headers().get(header::CONTENT_ENCODING).is_none());
+    headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+    let cross = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_eq!(cross.status(), StatusCode::OK);
+
+    // Coding tokens are case-insensitive.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, "GZIP".parse().unwrap());
+    let upper = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_eq!(upper.headers()[header::CONTENT_ENCODING], "gzip");
+
+    // gzip refused with q=0 (any spelling) stays raw, and an
+    // explicit gzip;q=0 beats a wildcard.
+    for value in ["gzip;q=0", "gzip;q=0.0000", "*;q=1, gzip;q=0"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, value.parse().unwrap());
+        let refused = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert!(
+            refused.headers().get(header::CONTENT_ENCODING).is_none(),
+            "{value} must stay raw"
+        );
+    }
 }
 
 #[test]

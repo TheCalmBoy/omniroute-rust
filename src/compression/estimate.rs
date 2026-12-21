@@ -18,6 +18,9 @@ struct Counts {
     utf16: i64,
     /// ASCII characters.
     ascii: i64,
+    /// ASCII punctuation/symbol characters (subset of `ascii`): code
+    /// and JSON tokenize far denser than prose.
+    punct: i64,
     /// Non-ASCII characters (one per Unicode scalar, astral included).
     wide: i64,
 }
@@ -27,6 +30,19 @@ impl Counts {
     fn ascii_text(&mut self, n: i64) {
         self.utf16 += n;
         self.ascii += n;
+        // Structural JSON / escapes: punctuation-dense by construction.
+        self.punct += n;
+    }
+
+    fn ascii_prose(&mut self, n: i64) {
+        self.utf16 += n;
+        self.ascii += n;
+    }
+
+    fn ascii_mixed(&mut self, n: i64, punct: i64) {
+        self.utf16 += n;
+        self.ascii += n;
+        self.punct += punct;
     }
 
     /// One JSON string literal, quotes included, with serde_json's escape
@@ -44,7 +60,13 @@ impl Counts {
             // serializing.
             let word = u64::from_le_bytes(chunk.try_into().unwrap());
             if !word_has_special(word) {
-                self.ascii_text(8);
+                // Punctuation inside the word still counts denser.
+                let punct = chunk
+                    .iter()
+                    .filter(|b| b.is_ascii_punctuation())
+                    .count() as i64;
+                self.ascii_prose(8);
+                self.punct += punct;
                 continue;
             }
             for &byte in chunk {
@@ -58,9 +80,15 @@ impl Counts {
 
     fn string_byte(&mut self, byte: u8) {
         match byte {
-            b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => self.ascii_text(2),
-            0x00..=0x1F => self.ascii_text(6),
-            0x20..=0x7F => self.ascii_text(1),
+            b'"' | b'\\' => self.ascii_text(2),
+            0x08 | 0x0C | b'\n' | b'\r' | b'\t' => self.ascii_mixed(2, 1),
+            0x00..=0x1F => self.ascii_mixed(6, 1),
+            0x20..=0x7F => {
+                self.ascii_prose(1);
+                if byte.is_ascii_punctuation() {
+                    self.punct += 1;
+                }
+            }
             // UTF-8 lead bytes: one wide character each; a 4-byte lead
             // is an astral character, two UTF-16 units. Continuation
             // bytes (0x80..=0xBF) count nothing.
@@ -88,19 +116,20 @@ impl Counts {
                 rest /= 10;
             }
             let negative = number.as_i64().is_some_and(|v| v < 0);
-            self.ascii_text(digits + i64::from(negative));
+            self.ascii_mixed(digits + i64::from(negative), i64::from(negative));
         } else {
             use std::fmt::Write as _;
-            struct Counter(i64);
+            struct Counter(i64, i64);
             impl std::fmt::Write for Counter {
                 fn write_str(&mut self, s: &str) -> std::fmt::Result {
                     self.0 += s.len() as i64;
+                    self.1 += s.bytes().filter(|b| b.is_ascii_punctuation()).count() as i64;
                     Ok(())
                 }
             }
-            let mut counter = Counter(0);
+            let mut counter = Counter(0, 0);
             let _ = write!(counter, "{number}");
-            self.ascii_text(counter.0);
+            self.ascii_mixed(counter.0, counter.1);
         }
     }
 
@@ -109,9 +138,9 @@ impl Counts {
     /// `images` instead of being walked (the official estimate's rule).
     fn value(&mut self, value: &Value, strip_binary: bool, images: &mut i64) {
         match value {
-            Value::Null => self.ascii_text(4),
-            Value::Bool(true) => self.ascii_text(4),
-            Value::Bool(false) => self.ascii_text(5),
+            Value::Null => self.ascii_prose(4),
+            Value::Bool(true) => self.ascii_prose(4),
+            Value::Bool(false) => self.ascii_prose(5),
             Value::Number(number) => self.number(number),
             Value::String(text) => self.string(text),
             Value::Array(items) => {
@@ -131,10 +160,17 @@ impl Counts {
                     // length as text is what made an image-bearing request
                     // look a hundred times its real size.
                     let binary = strip_binary
-                        && matches!(key.as_str(), "url" | "data" | "file_data" | "file_data_url")
-                        && item
-                            .as_str()
-                            .is_some_and(|s| s.starts_with("data:") || s.len() > 1024);
+                        && matches!(
+                            key.as_str(),
+                            "url"
+                                | "data"
+                                | "file_data"
+                                | "file_data_url"
+                                | "image_url"
+                                | "b64_json"
+                                | "base64"
+                        )
+                        && item.as_str().is_some_and(is_binary_payload);
                     if binary {
                         *images += 1;
                         self.string("<binary>");
@@ -145,6 +181,20 @@ impl Counts {
             }
         }
     }
+}
+
+/// A value is binary only when it actually looks like encoded media:
+/// a `data:...;base64,` URI or a long pure-base64 string. The old rule
+/// (any long string under url/data) charged 200k of prose as one
+/// 1600-token image and routed it to a tiny model.
+fn is_binary_payload(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix("data:") {
+        return rest.contains(";base64,");
+    }
+    s.len() > 1024
+        && s.len() % 4 == 0
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
 }
 
 /// SWAR check: does this word contain a byte that is non-ASCII, a control
@@ -220,8 +270,8 @@ pub fn estimate_value_tokens(value: &Value) -> i64 {
     (counts.utf16 + 3) / 4
 }
 
-/// Estimate a string with DeepSeek's published conversion: one English
-/// character is about 0.3 token and one Chinese character about 0.6.
+/// Conservative estimate: English prose about 0.3 token/char, code/JSON
+/// punctuation about 0.7, CJK/emoji about 1.
 ///
 /// The ratios are the vendor's own, so this is the estimate to judge a request
 /// against a DeepSeek model's window with. Counting UTF-16 code units per four
@@ -229,6 +279,7 @@ pub fn estimate_value_tokens(value: &Value) -> i64 {
 /// the fit test.
 pub fn estimate_tokens_official(text: &str) -> i64 {
     let mut ascii: i64 = 0;
+    let mut punct: i64 = 0;
     let mut wide: i64 = 0;
     let bytes = text.as_bytes();
     let mut chunks = bytes.chunks_exact(8);
@@ -236,11 +287,15 @@ pub fn estimate_tokens_official(text: &str) -> i64 {
         let word = u64::from_le_bytes(chunk.try_into().unwrap());
         if word & 0x8080_8080_8080_8080 == 0 {
             ascii += 8;
+            punct += chunk.iter().filter(|b| b.is_ascii_punctuation()).count() as i64;
             continue;
         }
         for &byte in chunk {
             if byte < 0x80 {
                 ascii += 1;
+                if byte.is_ascii_punctuation() {
+                    punct += 1;
+                }
             } else if byte >= 0xC0 {
                 wide += 1;
             }
@@ -249,12 +304,23 @@ pub fn estimate_tokens_official(text: &str) -> i64 {
     for &byte in chunks.remainder() {
         if byte < 0x80 {
             ascii += 1;
+            if byte.is_ascii_punctuation() {
+                punct += 1;
+            }
         } else if byte >= 0xC0 {
             wide += 1;
         }
     }
-    // Rounded up per class so each term stays an upper bound of its own share.
-    (ascii * 3 + 9) / 10 + (wide * 6 + 9) / 10
+    conservative_tokens(ascii, punct, wide)
+}
+
+/// Conservative context-fit estimate. Prose ~0.3 token/char, but code
+/// and JSON punctuation tokenizes at roughly double that, and CJK /
+/// emoji run ~1 token per character on common tokenizers (the old
+/// 0.6 undercounted fit by 1.3-4x on code/JSON/CJK/emoji).
+fn conservative_tokens(ascii: i64, punct: i64, wide: i64) -> i64 {
+    let prose = (ascii - punct).max(0);
+    (prose * 3 + 9) / 10 + (punct * 7 + 9) / 10 + wide
 }
 
 /// What one embedded binary payload costs: the upstream bills an image by its
@@ -274,8 +340,7 @@ pub fn estimate_value_tokens_official(value: &Value) -> i64 {
     let mut counts = Counts::default();
     let mut images: i64 = 0;
     counts.value(value, true, &mut images);
-    // Same rounding as estimate_tokens_official over the serialized text.
-    (counts.ascii * 3 + 9) / 10 + (counts.wide * 6 + 9) / 10 + images * IMAGE_TOKEN_COST
+    conservative_tokens(counts.ascii, counts.punct, counts.wide) + images * IMAGE_TOKEN_COST
 }
 
 #[cfg(test)]
@@ -305,9 +370,9 @@ mod tests {
     #[test]
     fn official_estimate_matches_deepseek_ratios() {
         assert_eq!(estimate_tokens_official(""), 0);
-        // 0.3 per English character, 0.6 per Chinese one.
+        // 0.3 per English prose character, 1 per Chinese one.
         assert_eq!(estimate_tokens_official(&"a".repeat(100)), 30);
-        assert_eq!(estimate_tokens_official(&"汉".repeat(100)), 60);
+        assert_eq!(estimate_tokens_official(&"汉".repeat(100)), 100);
         // A ratio that is not a whole number rounds up, never down.
         assert_eq!(estimate_tokens_official("a"), 1);
         assert_eq!(estimate_tokens_official("汉"), 1);
@@ -399,4 +464,26 @@ mod tests {
                 + IMAGE_TOKEN_COST
         );
     }
+
+    #[test]
+    fn roxy1_estimate_prose_under_data_is_not_binary() {
+        let prose = "the quick brown fox jumps over the lazy dog ".repeat(200);
+        let v = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "text", "data": prose}]}]});
+        let est = estimate_value_tokens_official(&v);
+        assert!(est > 2000, "9k prose chars must not charge as one image: {est}");
+        let img = serde_json::json!({"messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{}", "QUJD".repeat(1000))}}]}]});
+        let est = estimate_value_tokens_official(&img);
+        assert!(est < IMAGE_TOKEN_COST + 100, "image flat charge: {est}");
+    }
+
+    #[test]
+    fn roxy1_estimate_cjk_and_code_density() {
+        assert_eq!(estimate_tokens_official(&"漢".repeat(100)), 100);
+        let code = estimate_tokens_official("{\"a\":[1,2,{\"b\":\"c\"}],\"d\":true}");
+        let prose = estimate_tokens_official("the quick brown fox jumps over it");
+        assert!(code > prose, "code {code} vs prose {prose}");
+    }
+
 }

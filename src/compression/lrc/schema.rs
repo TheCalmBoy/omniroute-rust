@@ -148,7 +148,10 @@ fn rewrite_schema(
                 if !keys_are_names && NOISE_KEYS.contains(&k.as_str()) {
                     continue;
                 }
-                if !keys_are_names && k == "description" && depth >= 2 {
+                // Spec mode keeps descriptions (they are how the model
+                // knows what a parameter means); only Stub/Prune drop
+                // nested ones.
+                if mode != SchemaMode::Spec && !keys_are_names && k == "description" && depth >= 2 {
                     continue;
                 }
                 if mode == SchemaMode::Stub && depth >= 3 && !keys_are_names {
@@ -183,7 +186,7 @@ fn rewrite_schema(
                     rewrite_schema(v, mode, depth + 1, false, child_keys_are_names),
                 );
             }
-            if is_root && mode != SchemaMode::Stub {
+            if is_root && mode != SchemaMode::Stub && mode != SchemaMode::Spec {
                 // root descriptions are kept but truncated
                 let mut val = Value::Object(out);
                 truncate_description(&mut val);

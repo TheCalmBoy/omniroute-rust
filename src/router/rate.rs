@@ -10,6 +10,11 @@ struct Window {
     hits: VecDeque<Instant>,
 }
 
+/// Hard cap on tracked provider windows. Keys are provider ids, but
+/// they arrive via caller-influenced model strings on some paths, so
+/// the map must not grow with distinct names forever.
+const MAX_WINDOWS: usize = 4096;
+
 pub struct RateLimiter {
     windows: DashMap<String, Window>,
     rpm: AtomicU64,
@@ -47,6 +52,27 @@ impl RateLimiter {
         let rpm = self.rpm();
         let min_interval = self.min_interval();
         let now = Instant::now();
+        if !self.windows.contains_key(provider) && self.windows.len() >= MAX_WINDOWS {
+            // Evict windows whose hits have all aged out first; if
+            // every window is live, drop the stalest one. A dropped
+            // window only resets that provider's pacing, it never
+            // admits past the RPM of a retained window.
+            self.windows.retain(|_, w| {
+                w.hits
+                    .back()
+                    .is_some_and(|last| now.duration_since(*last) <= Duration::from_secs(60))
+            });
+            if self.windows.len() >= MAX_WINDOWS {
+                if let Some(stalest) = self
+                    .windows
+                    .iter()
+                    .min_by_key(|entry| entry.value().hits.back().copied())
+                    .map(|entry| entry.key().clone())
+                {
+                    self.windows.remove(&stalest);
+                }
+            }
+        }
         let mut w = self.windows.entry(provider.to_string()).or_insert_with(|| Window { hits: VecDeque::new() });
         // drop hits older than 60s
         while let Some(front) = w.hits.front() {
@@ -69,7 +95,22 @@ impl RateLimiter {
     }
 
     pub fn hit_count(&self, provider: &str) -> usize {
-        self.windows.get(provider).map(|w| w.hits.len()).unwrap_or(0)
+        // Prune on read: the dashboard's rpmWindowHits otherwise
+        // reported hits from hours ago as current-window load.
+        let now = Instant::now();
+        match self.windows.get_mut(provider) {
+            Some(mut w) => {
+                while let Some(front) = w.hits.front() {
+                    if now.duration_since(*front) > Duration::from_secs(60) {
+                        w.hits.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                w.hits.len()
+            }
+            None => 0,
+        }
     }
 
     /// Milliseconds until this provider admits its next request (0 = now).
@@ -143,6 +184,15 @@ mod tests {
         // min-interval 350ms means at most 2 quick hits are rejected after 1
         assert!(rl.allow("fast"));
         assert!(!rl.allow("fast"));
+    }
+
+    #[test]
+    fn windows_are_bounded() {
+        let rl = RateLimiter::with_limits(60, 0);
+        for i in 0..(MAX_WINDOWS + 100) {
+            rl.allow(&format!("provider-{i}"));
+        }
+        assert!(rl.windows.len() <= MAX_WINDOWS, "{}", rl.windows.len());
     }
 
     #[test]

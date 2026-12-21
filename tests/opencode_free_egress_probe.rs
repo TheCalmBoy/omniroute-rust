@@ -463,6 +463,7 @@ fn base_config(dir: &std::path::Path, upstream: &Upstream) -> Config {
         history_retention_days: None,
         cors_allowed_origins: Vec::new(),
         allowed_hosts: Vec::new(),
+    trusted_proxies: Vec::new(),
     };
     cfg.credentials.insert(
         "opencode-zen".into(),
@@ -481,6 +482,7 @@ fn anonymous_state(config: &Config) -> AppState {
 
 fn account(id: &str, key: &str, upstream: &Upstream, proxy_url: Option<String>) -> AccountCredential {
     AccountCredential {
+        free_lane_account: false,
         connection_id: id.to_string(),
         name: format!("account {id}"),
         api_key: Some(key.to_string()),
@@ -493,17 +495,22 @@ fn account(id: &str, key: &str, upstream: &Upstream, proxy_url: Option<String>) 
 }
 
 async fn management_token(gateway: &str) -> String {
-    reqwest::Client::new()
+    let resp = reqwest::Client::new()
         .post(format!("{gateway}/v1/auth/login"))
         .json(&json!({"password": "CHANGEME"}))
         .send()
         .await
+        .unwrap();
+    resp.headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("login sets the session cookie")
+        .to_str()
         .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap()["token"]
-        .as_str()
+        .split(';')
+        .next()
         .unwrap()
+        .strip_prefix("omniroute_session=")
+        .expect("session cookie carries the token")
         .to_string()
 }
 

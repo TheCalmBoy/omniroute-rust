@@ -103,6 +103,7 @@ async fn setup_with(provider: &str, expired: bool, configure: impl FnOnce(&mut A
     configure(&mut state);
     let state = Arc::new(state);
     state.provider_connections.upsert(ProviderConnection {
+        free_lane_account: false,
         id:"account".into(), provider:provider.into(), enabled:true, base_url:Some(base.clone()),
         oauth:OAuthCredentials {
             access_token:Some("old-access".into()), refresh_token:Some("old-refresh".into()),
@@ -218,6 +219,7 @@ fn startup_rejects_missing_oauth_client_before_binding() {
     let dir = tempfile::tempdir().unwrap();
     let store = omniroute_rust::server::providers_admin::ProviderConnectionStore::new(dir.path());
     store.upsert(ProviderConnection {
+        free_lane_account: false,
         id: "startup-account".into(), provider: "antigravity".into(), enabled: true,
         oauth: OAuthCredentials { access_token: Some("synthetic-access".into()), ..Default::default() },
         ..Default::default()
@@ -259,8 +261,8 @@ async fn subscription_fanout_obeys_global_attempt_budget_for_quota_and_auth() {
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let body = String::from_utf8_lossy(&body);
         assert!(
-            body.contains(&format!("attempts: {MAX_GLOBAL_ATTEMPTS}")),
-            "status {status}: terminal count is the real dispatch count: {body}"
+            !body.contains("attempts:"),
+            "status {status}: combo internals must not leak: {body}"
         );
         let count = mock.requests.lock().unwrap().len();
         assert_eq!(count, MAX_GLOBAL_ATTEMPTS, "status {status}: bounded sibling fanout");
@@ -287,8 +289,8 @@ async fn subscription_refresh_retries_draw_from_the_same_attempt_budget() {
     let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     let body = String::from_utf8_lossy(&body);
     assert!(
-        body.contains(&format!("attempts: {MAX_GLOBAL_ATTEMPTS}")),
-        "terminal count includes refresh retries: {body}"
+        !body.contains("attempts:"),
+        "combo internals must not leak: {body}"
     );
     assert_eq!(
         mock.requests.lock().unwrap().len(),
@@ -316,6 +318,7 @@ async fn combo_falls_back_from_codex_to_antigravity() {
     let (original,dir,mock,task)=setup("antigravity",false).await;
     let base=original.provider_connections.get("account").unwrap().base_url.unwrap();
     original.provider_connections.upsert(ProviderConnection {
+        free_lane_account: false,
         id:"codex-rejected".into(),provider:"codex".into(),enabled:true,base_url:Some(base),
         oauth:OAuthCredentials{access_token:Some("rejected".into()),..Default::default()},
         ..Default::default()
@@ -347,6 +350,7 @@ async fn subscription_account_failure_tries_sibling_before_failing_combo() {
     first.oauth.refresh_token=None;
     state.provider_connections.upsert(first).unwrap();
     state.provider_connections.upsert(ProviderConnection {
+        free_lane_account: false,
         id:"sibling".into(),provider:"codex".into(),enabled:true,base_url:Some(base),
         oauth:OAuthCredentials{access_token:Some("new-access".into()),..Default::default()},
         ..Default::default()
@@ -380,6 +384,7 @@ async fn quota_page_lists_real_oauth_accounts_without_exposing_tokens() {
     for (provider,count) in [("antigravity",18),("codex",1)] {
         for i in 0..count {
             state.provider_connections.upsert(ProviderConnection {
+                free_lane_account: false,
                 id:format!("{provider}-{i}"),name:format!("Account {i}"),provider:provider.into(),enabled:true,
                 oauth:OAuthCredentials{refresh_token:Some("private-test-refresh".into()),..Default::default()},
                 ..Default::default()

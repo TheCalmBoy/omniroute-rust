@@ -550,9 +550,18 @@ fn credentialled_url_spans(text: &str) -> Vec<(usize, usize)> {
             && scheme.as_bytes()[0].is_ascii_alphabetic()
             && authority.contains('@')
         {
-            spans.push((scheme_start, authority_end));
+            // The span runs through path/query/fragment too: a
+            // credentialled URL's path can carry tokens, and
+            // sanitizing only the authority left it in the name.
+            let mut span_end = authority_end;
+            while span_end < bytes.len() && !bytes[span_end].is_ascii_whitespace() {
+                span_end += 1;
+            }
+            spans.push((scheme_start, span_end));
+            search_from = span_end.max(colon + 3);
+        } else {
+            search_from = authority_end.max(colon + 3);
         }
-        search_from = authority_end.max(colon + 3);
     }
     spans
 }
@@ -793,6 +802,13 @@ impl ProxyStore {
         let (file, load_error, write_blocked) = match std::fs::read_to_string(&path) {
             Ok(text) => match parse_store_file(&text) {
                 Ok(file) => (file, None, false),
+                Err(error) if crate::read_only_mode() => (
+                    StoreFile::default(),
+                    Some(format!(
+                        "proxies.json is corrupt ({error}); read-only mode left it untouched"
+                    )),
+                    true,
+                ),
                 Err(error) => match quarantine_corrupt(&path) {
                     Ok(quarantined) => {
                         tracing::error!(
@@ -2799,6 +2815,7 @@ mod store_tests {
         assert!(!rendered.contains("canary"), "{rendered}");
 
         let account = crate::state::AccountCredential {
+            free_lane_account: false,
             connection_id: "conn-a".into(),
             name: "a".into(),
             api_key: Some("canary-key".into()),
@@ -2892,6 +2909,14 @@ mod store_tests {
         }
         assert_eq!(store.all_unmasked().len(), 8, "no upsert may be lost");
         assert_eq!(store.provider_assignments().len(), 8);
+        // Path/query after a credentialled authority are dropped too.
+        let with_path = sanitize_credentialled_name(
+            "socks5://alice:hunter2@[2001:db8::1]:1080/secret-path?token=abc 2",
+        );
+        for leak in ["hunter2", "alice", "secret-path", "token=abc", "db8"] {
+            assert!(!with_path.contains(leak), "{leak} leaked: {with_path}");
+        }
+        assert!(with_path.ends_with(" 2"), "{with_path}");
         let reopened = ProxyStore::new(dir.path());
         assert_eq!(reopened.all_unmasked().len(), 8, "disk matches memory");
         assert_eq!(reopened.provider_assignments().len(), 8);

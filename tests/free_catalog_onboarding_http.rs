@@ -647,6 +647,7 @@ async fn wrong_typed_flags_are_400_and_hint_connections_are_never_overwritten() 
     state
         .provider_connections
         .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+            free_lane_account: false,
             id: "unrelated".into(),
             provider: "evil-mockfree".into(),
             name: "Unrelated".into(),
@@ -724,6 +725,7 @@ async fn keyless_add_never_adopts_a_hint_connection() {
     state
         .provider_connections
         .upsert(omniroute_rust::server::providers_admin::ProviderConnection {
+            free_lane_account: false,
             id: "unrelated".into(),
             provider: "evil-keylessfree".into(),
             name: "Unrelated".into(),

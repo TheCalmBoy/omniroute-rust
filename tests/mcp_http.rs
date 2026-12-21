@@ -200,7 +200,7 @@ async fn mcp_tool_calls_return_structured_content_and_audit() {
     assert!(result["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("\"models\""));
+        .contains("untrusted"));
 
     let body = call_tool(
         &client,

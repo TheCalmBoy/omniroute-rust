@@ -7,7 +7,7 @@ const TAURI_MAIN: &str = include_str!("../src-tauri/src/main.rs");
 
 #[test]
 fn service_worker_allowlists_dashboard_only() {
-    assert!(SW_JS.contains("omniroute-dashboard-v152"));
+    assert!(SW_JS.contains("omniroute-dashboard-v153"));
     assert!(SW_JS.contains("url.pathname === \"/dashboard\""));
     assert!(!SW_JS.contains("startsWith(\"/v1/\")"));
     assert!(SW_JS.contains("/dashboard/providers.json"));

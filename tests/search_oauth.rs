@@ -278,15 +278,21 @@ async fn search_translation_failover_allowlist_and_back_compat() {
     assert_eq!(serper[0].body["gl"], "de");
     assert_eq!(serper[0].body["tbs"], "qdr:w");
 
-    // Unknown provider keeps the legacy passthrough, verbatim.
+    // Unknown provider keeps the legacy passthrough, verbatim —
+    // including provider-native fields the normalized shape does not
+    // know (validating them here 400'd working legacy clients).
     let r = mgmt(client.post(format!("{gw}/v1/search")))
-        .json(&json!({"model": "openai-compatible-mock/whatever", "query": "x"}))
+        .json(&json!({"model": "openai-compatible-mock/whatever", "query": "x",
+                      "native_filter": {"depth": 3}, "freshness": "hour"}))
         .send()
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["native"], true);
+    let compat = hits(&seen, "/compat/search");
+    assert_eq!(compat[0].body["native_filter"]["depth"], 3);
+    assert_eq!(compat[0].body["freshness"], "hour");
 
     // Query-less body to a search provider also keeps passthrough.
     let r = mgmt(client.post(format!("{gw}/v1/search")))

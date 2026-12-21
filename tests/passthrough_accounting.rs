@@ -173,11 +173,11 @@ async fn passthrough_and_search_are_quota_charged_logged_and_paired() {
 
     // count_tokens: array system + tool definitions count too.
     let small = auth(client.post(format!("{gw}/v1/messages/count_tokens")))
-        .json(&json!({"model": "x/y", "messages": [{"role": "user", "content": "hi"}]}))
+        .json(&json!({"model": "anthropic/claude-3", "messages": [{"role": "user", "content": "hi"}]}))
         .send().await.unwrap().json::<Value>().await.unwrap();
     let big = auth(client.post(format!("{gw}/v1/messages/count_tokens")))
         .json(&json!({
-            "model": "x/y",
+            "model": "anthropic/claude-3",
             "system": [{"type": "text", "text": "s".repeat(400)}],
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"name": "t", "description": "d".repeat(400), "input_schema": {"type": "object"}}]

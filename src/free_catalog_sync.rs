@@ -130,12 +130,8 @@ fn save_state(data_dir: &Path, state: &SyncState) -> Result<(), String> {
 /// Write via a sibling tmp file + rename: readers see the old file or
 /// the new one, never a torn write.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    crate::write_secret_file(path, text)
+        .map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 /// Turn the opt-in on/off. Turning it off also drops any pending
@@ -1418,7 +1414,7 @@ pub fn spawn_background(data_dir: std::path::PathBuf, source_url: String) {
                     }
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            crate::sleep_wall(std::time::Duration::from_secs(3600)).await;
         }
     });
 }

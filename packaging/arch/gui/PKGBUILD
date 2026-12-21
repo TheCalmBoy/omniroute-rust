@@ -11,7 +11,7 @@ arch=('x86_64')
 url='https://github.com/TheCalmBoy/omniroute-rust'
 license=('MIT')
 depends=('webkit2gtk-4.1' 'gtk3' 'libayatana-appindicator' 'dbus' 'libsoup3'
-         'hicolor-icon-theme' 'omniroute-rust-bin')
+         'hicolor-icon-theme' "omniroute-rust-bin>=$pkgver")
 makedepends=('rust' 'cargo')
 options=('!lto')
 
@@ -27,7 +27,9 @@ _repo_root() {
 
 build() {
   cd "$(_repo_root)/src-tauri"
-  cargo build --release --locked 2>/dev/null || cargo build --release
+  # --locked with the committed src-tauri/Cargo.lock: no silent
+  # fallback to floating dependency resolution.
+  cargo build --release --locked
 }
 
 package() {

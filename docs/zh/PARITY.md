@@ -2,7 +2,7 @@
 
 > English version: [docs/PARITY.md](../PARITY.md)。
 
-来源：`diegosouzapw/OmniRoute` v3.8.x（ shallow clone 分析于 `open-sse/` 网关引擎 + `src/server` HTTP 层 + `bin/cli`）。原项目约 14,400 文件（含 Next.js 桌面/PWA/UI、352+ provider 专网 executor、MCP/A2A 等）。本仓库用 Rust 完全重写其**核心网关**，以下逐项对照。
+来源：`diegosouzapw/OmniRoute` v3.8.x（ shallow clone 分析于 `open-sse/` 网关引擎 + `src/server` HTTP 层 + `bin/cli`）。原项目约 14,400 文件（含 Next.js 桌面/PWA/UI、352+ provider 专网 executor、MCP/A2A 等）。本仓库用 Rust 重写其**核心网关**（不是整个产品），以下逐项对照。
 
 ## 1. 端点对照
 
@@ -18,7 +18,7 @@
 | `GET /healthz /readyz /livez /api/health(/ping)` | ✅ | ✅ | 同形状（`ok\n` / JSON） |
 | 未知路径 | JSON 404 `unknown_route` | ✅ 相同 | 绝不返回 HTML |
 | `/v1/combos(/test)`, `/v1/providers`, `/v1/quotas` | ✅ | ✅ | combos 只读 + test 干跑；providers/quotas 从内存熔断态聚合 |
-| 管理面（dashboard 会话、CRUD、分析） | ✅ | ✅ | Rust 版：会话登录 + API 密钥 + provider 连接 + 分析/审计/日志导出（无数据库：JSON 文件 + 内存环）。见 §11 |
+| 管理面（dashboard 会话、CRUD、分析） | ✅ | ✅ | Rust 版：会话登录 + API 密钥 + provider 连接 + 分析/审计/日志导出（JSON 配置/状态文件 + SQLite 请求历史/审计）。见 §11 |
 | `错误形状` | `{error:{message,type,code}}` | ✅ 相同 | `errorConfig.ts#ERROR_TYPES` 映射一致 |
 
 ### 多模态图片输入（chat 内）
@@ -75,7 +75,7 @@ Provider connection 可主动刷新上游 `/models`；同步到的非敏感能�
 ## 2. Provider 体系
 
 - 原版 `providerRegistry.ts` ≈ 240 个 provider（OAuth/网页逆向 executor：antigravity/grok-web/deepseek-web/cursor/bedrock/vertex…）。
-- Rust 版默认静态注册 **151 个 provider**：25 个手写高频条目另加 122 个批量提取的纯 HTTP API-key 条目、codex/antigravity 订阅 OAuth 与 tavily/exa/brave/serper 搜索 provider（ollama/lmstudio 默认关闭，OMNIROUTE_ENABLE_LOCAL_AI=1 时共 153 个）（openai/openai-responses/claude/gemini 四格式、默认 executor、可表示的 key 头、base URL 逐字取自原版，含别名、claude `anthropic-version` 头与 `chatPath` 覆盖），URL/认证头/URL 后缀（`?beta=true`）与原版 registry 一致：
+- Rust 版静态注册 **169 个 provider**：122 个批量提取的纯 HTTP API-key 条目 + 手写条目 + ollama/lmstudio 本地线 + 12 个需自备 base URL 的本地网关（无 `OMNIROUTE_ENABLE_LOCAL_AI` 开关）+ codex/antigravity 订阅 OAuth + 7 个搜索 provider（tavily/exa/brave/serper/firecrawl/jina/tinyfish）。注册不等于可用，需先给凭据；352 条目录只是可连接清单。批量条目的 base URL/认证头/URL 后缀（`?beta=true`）逐字取自原版 registry：
   - anthropic：`https://api.anthropic.com/v1/messages?beta=true` + `x-api-key` + `anthropic-version: 2023-06-01`
   - gemini：`{base}/models/{m}:streamGenerateContent?alt=sse` + `x-goog-api-key`
   - kimi：`forceStream`（上游强制 SSE，网关折叠回 JSON）
@@ -161,51 +161,49 @@ opencode-go 这类混合协议 provider 则按已知模型选择出站格式。
 
 - 端口默认 **20129**（`--port` > `PORT` env > toml > 20129）——比原版 20128 高一位，两者可并行运行（8317 只是原版 mitm 子系统端口）。
 - 凭据文件沿用原版 `provider-credentials.json`（camelCase `apiKey`/`baseUrl` 兼容，扁平 schema 也接受）。
-- `.env` 三层 first-wins 加载一致。
-- CLI：原版 88 子命令（ Electron tray、MCP stdio、dashboard 管理、backup/update 等）；Rust 版实现核心 **9 个**：serve(默认)/status/stop/models/providers/combos/mcp/doctor/reset-password，通用 `--output json|table/--api-key/--base-url`（`--port` 为子命令级）。pidfile 停启逻辑同原版 `processSupervisor`。
+- `.env` 分层与原版相反：先到先得顺序为**进程环境 → `$DATA_DIR/.env` → `~/.omniroute-rust/.env` → `cwd/.env`**。`OMNIROUTE_ADMIN_PASSWORD` 与 `OMNIROUTE_HISTORY_RETENTION_DAYS` 只认进程环境。
+- CLI：原版 88 子命令（桌面 tray、MCP stdio、dashboard 管理、backup/update 等）；Rust 版实现核心 **9 个**：serve(默认)/status/stop/models/providers/combos/mcp/doctor/reset-password，通用 `--output json|table/--api-key/--base-url`（`--port` 为子命令级）。pidfile 停启逻辑同原版 `processSupervisor`。
 
-## 9. Web 仪表盘 / PWA / Electron 桌面壳
+## 9. Web 仪表盘 / PWA / 桌面壳
 
-原版仪表盘是 Next.js 应用（`src/app/(dashboard)`），外层用 Electron 壳包装
-（`electron/main.js`：启动 server → 等待 `/healthz` → BrowserWindow + 系统
-托盘 + 自动更新）。Rust 版用**网关自身内嵌的 Web 仪表盘**替代 Next.js 运行时
-（无需 Node），并提供同构 Electron 包装：
+原版仪表盘是 Next.js 应用，外层用 Electron 壳包装。Rust 版用**网关自身
+内嵌的 Web 仪表盘**替代 Next.js 运行时（无需 Node），桌面壳为 **Tauri**
+（`src-tauri/`）；旧 Electron 包装已于 2026-12 删除。
 
 | 面 | 原版 | Rust 版 |
 |---|---|---|
-| 仪表盘 UI | Next.js React 应用（设置/分析/日志页） | ✅ 网关直接内嵌单页应用：`/dashboard`（Overview 卡片、Providers 健康、Models 目录过滤、Combos、Compression 运行时编辑、Logs）；`/` 重定向到 `/dashboard` |
-| PWA | 可安装仪表盘 | ✅ `manifest.webmanifest`（standalone）+ service worker（`/dashboard/sw.js`，network-first，API 响应永不缓存） |
-| Electron 壳 | `electron/main.js` + 托盘 + 自动更新 + 远程登录 | ✅ `electron/`（spawn 网关 → `/healthz` 就绪 → 开窗；托盘 open/restart/quit；关闭隐藏到托盘；崩溃自动重启对照 ServerSupervisor；单实例锁）。差异：无自动更新 / 远程登录 / 凭据检查 |
-| 请求历史 | SQLite 请求历史库 | ✅ 内存有界环形缓冲（最近 500 条）+ `GET /v1/logs` |
-| 运行统计 | 仪表盘分析 | ✅ `GET /v1/stats`（运行时长、请求/失败计数、进程 RSS 经 /proc/self/status） |
-| 压缩管理 UI | 压缩设置页 | ✅ 运行时可编辑压缩配置：`GET/POST /v1/compression`（带校验）+ 仪表盘编辑器；启动值仍来自 toml/env |
-| 仪表盘鉴权 | dashboard JWT/session | ✅ 账号登录：首装默认密码 **CHANGEME**（与原版一致），`POST /v1/auth/login|logout|change-password`，API key 管理可给客户端授权 |
+| 仪表盘 UI | Next.js React 应用（约 93 个导航条目、10 个 section） | ✅ 网关内嵌单页应用 `/dashboard`（Preact，无构建步骤）：精简侧边栏 **24 个条目（23 可见，Radar 隐藏，3 个外链）**，**38 个已注册页面**，无占位页；`/` 重定向到 `/dashboard`。见 [PAGES.md](PAGES.md) |
+| 语言包 | 66 套 | ⚠️ 只提供 2 套（`en`、`zh-CN`）；其余 64 套从未被服务，已删除。zh-CN 仍有 94 个键显示英文；无 RTL 布局 |
+| PWA | 可安装仪表盘 | ✅ `manifest.webmanifest`（standalone）+ service worker（`/dashboard/sw.js`） |
+| 桌面壳 | Electron + 托盘 + 自动更新 + 远程登录 | ✅ Tauri（`src-tauri/`）：窗口 + 托盘 + 网关 supervisor + 自启动，复用已运行网关。差异：无自动更新 / 远程登录 / 凭据检查 |
+| 请求历史 | SQLite 请求历史库 | ✅ SQLite 历史/审计存储 + 内存环（实时日志视图） |
+| 运行统计 | 仪表盘分析 | ✅ `GET /v1/stats`（运行时长、请求/失败计数、进程 RSS） |
+| 压缩管理 UI | 压缩设置页 | ✅ 运行时可编辑压缩配置：`GET/POST /v1/compression`（带校验）+ 仪表盘编辑器 |
+| 仪表盘鉴权 | dashboard JWT/session | ✅ 账号登录：首装默认密码 **CHANGEME**（默认密码仅回环可登录），`POST /v1/auth/login|logout|change-password`，7 天会话 + Cookie；`OMNIROUTE_ADMIN_PASSWORD` 仅进程环境覆盖 |
 
 ## 10. 明确未重写（超出核心网关）
 
 - 网页级逆向 executor（`open-sse/executors/*.ts` 数百个：chatgpt-web、claude-web、gemini-web、cursor、antigravity、grok-web、kiro…）
 - A2A 协议服务、WebSocket 路由事件流（只读 MCP 已实现：POST /mcp + omniroute mcp）
 - 语义缓存/幂等缓存、服务端 tool-loop、streamRecovery、吞吐 watchdog（token 压缩已实现 — 见 §6）
-- SQLite 存储 + STORAGE_ENCRYPTION_KEY 加密列（Rust 版配置来自文件+环境变量）
+- webhook 投递、插件运行时、agent 舰队、gamification、成本核算页（均无仪表盘页面，见 [PAGES.md](PAGES.md)）
+- STORAGE_ENCRYPTION_KEY 加密列（Rust 版状态为数据目录内 JSON 文件 + SQLite 历史/审计）
 
 ## 验证
 
-- `cargo test`：161 单元（解析/翻译/策略/熔断/限流/SSE 解析/模型目录）+ 21 集成（mock upstream 全链路：非流式、SSE、claude⇄openai 双向、failover、目录、鉴权、404、模型目录刷新）。
+- `cargo test`：单元 + 集成/probe 套件（mock upstream 全链路）；数量以 cargo/CI 输出为准，不在此钉死。
 - 二进制冒烟：`omniroute serve` 起服后 `/healthz`、`/v1/models`、CLI status/doctor 验证。
 
 ## 11. 仪表盘与管理面（Rust 实现）
 
-Rust 版仪表盘复刻了原版侧边栏信息架构
-（`src/shared/constants/sidebarVisibility/sections.ts`）与
-`DashboardLayout` / `Sidebar` / `LanguageSelector` 组件，但不运行 Next.js：
-网关直接在 `/dashboard` 内嵌单页应用。
+Rust 版仪表盘是精简的网关 SPA，由网关在 `/dashboard` 直接服务（无 Next.js），不复刻原版侧边栏信息架构。
 
 ### 鉴权
 | 项 | Rust 实现 |
 |---|---|
 | 首装默认密码 | **`CHANGEME`**（与原版首次部署默认值一致） |
-| 存放 | `$DATA_DIR/dashboard-auth.json`，加盐 SHA-256，权限 600，每次校验重读 → 重置无需重启 |
-| 环境变量覆盖 | `OMNIROUTE_ADMIN_PASSWORD`（每次启动生效） |
+| 存放 | `$DATA_DIR/dashboard-auth.json`，PBKDF2-HMAC-SHA256 60 万次迭代（旧加盐 SHA-256 记录登录时升级），权限 600，每次校验重读 → 重置无需重启 |
+| 环境变量覆盖 | `OMNIROUTE_ADMIN_PASSWORD`（仅进程环境；每次启动生效） |
 | 端点 | `POST /v1/auth/login`（7 天会话 + HttpOnly Cookie）、`/logout`、`GET /auth/me`、`POST /auth/change-password` |
 | 找回 | `omniroute reset-password [--password X \| --password-stdin \| 管道 stdin]`（对齐 `bin/reset-password.mjs`） |
 | 默认密码提示 | `/auth/me` 返回 `using_default_password`，界面顶部强制改密横幅 |
@@ -225,39 +223,27 @@ Rust 版仪表盘复刻了原版侧边栏信息架构
 | `POST /v1/admin/service/restart\|stop` | 侧边栏服务按钮（适配 systemd：restart 走 abort、stop 走 exit 0） |
 
 ### 侧边栏覆盖度
-侧边栏与原版 `sections.ts` **1:1**：10 个 section（Home · OmniProxy ·
-Analytics · Costs · Monitoring · Dev Tools · Agentic Features · Other
-Features · Configuration · Help）、8 个分组（Compression Context · Tools ·
-Integrations · Logs · Audit · System · Gamification · Batch）、94 个条目按
-原版顺序排列，id/图标/i18nKey/labelFallback/subtitleFallback 全部对齐。
 
-共 76 个页面（34 个数据驱动 + 42 个占位；完整审计见 [PAGES.md](PAGES.md)）。
-数据驱动：首页（快速入门、提供者拓扑、最近请求）· Endpoints · API Manager ·
-Providers · Combos · Combos Studio · Provider Quota · Quota share ·
-Compression（设置 + Caveman/RTK/Headroom/Ultra/Aggressive/Lite）· Playground ·
-Translator · Batch · Traffic inspector（日志行详情）· Usage · Combo Health ·
-Utilization · Cache Health · Route tracing · Compression analytics ·
-Provider Stats · Free tiers · Activity · Logs · Log export · Audit log ·
-Health · Runtime · Resilience · Settings（General/Appearance/Sidebar/
-Resilience/Security）· CLI code（原版 CLI 工具目录静态复刻）· Changelog（静态）。
-占位：42 个原版上游专属模块（agent 舰队、gamification、MCP/A2A/插件运行时、
-成本核算、部分设置子页等）由统一的 `upstreamPlaceholder` 工厂渲染——原版
-布局、明示「Rust 后端尚未移植」、零假数据。所有页面内容区与原版一致占满
-全宽（无 1120px 限宽）。
+侧边栏共 **24 个条目**（Home · Gateway · Quota & cost · Observe ·
+System · Tools · Settings · Help；23 个可见——Radar 已注册但隐藏，
+Docs/Issues/Changelog 为外链），对应 **38 个已注册页面**，全部为真实
+数据/功能页。没有占位页，也没有 `upstreamPlaceholder` 工厂；未移植的
+原版模块没有页面，路由 not-found。完整清单见 [PAGES.md](PAGES.md)。
 
-UI 对齐细节：66 套原版语言包（`src/i18n/messages/*`）+
-`LanguageSelector` 选择器、自托管 Material Symbols Outlined 字体、原版深色
-**与浅色** 令牌（`globals.css`）、方格纸背景、可折叠分组（持久化于
-`sidebar-expanded-sections`）、逐项确定性图标配色
-（`getDeterministicIconAccent` 移植）、220px 侧边栏、Ctrl+K 快速导航。
+UI 细节：语言包只提供 `en` 与 `zh-CN` 两套（zh-CN 仍有 94 个键显示
+英文，无 RTL）、自托管 Material Symbols 子集字体、深/浅主题、可折叠
+分组、Ctrl+K 快速导航。
 
 ### 有意保留的差异（Rust 版无对应实现）
-仪表盘侧边栏已列出原版全部模块（1:1），但以下仍是**后端**层面的空缺，
-通过诚实占位页呈现：OAuth/网页反向执行器（antigravity、grok-web、cursor…）·
-MCP stdio 引擎 · A2A · cloud agents/conductor · 游戏化/Token/排行榜 ·
-media-provider 流水线 · 代理池/webhooks 编辑器 · 特性开关与缓存管理 ·
-`costs/*` 成本核算（无价格表）· `analytics/evals`、`analytics/search` ·
-Electron 桌面壳（Rust 版仅 PWA）。
+
+网页反向执行器 · A2A · cloud agents/conductor · 游戏化/Token/排行榜 ·
+media-provider 流水线 · webhook 投递/编辑器 · 插件/技能运行时 ·
+特性开关与缓存管理 · `costs/*` 成本核算 · `analytics/evals`、
+`analytics/search`。（只读 MCP 以 API 形式存在：6 个工具
+`list_models`/`list_combos`/`usage_summary`/`health`/
+`selection_stats`/`quota_learned`，HTTP + stdio，无仪表盘页面、无 SSE
+传输；原版约 110 工具 / 3 传输未移植。代理注册表、定价保留/成本路由
+与 Tauri 桌面壳确实存在——见 §9 与 README。）
 
 ### Providers 页面对齐说明
 Providers 页复刻原版结构：首提供者引导卡、汇总卡（provider/模型双搜索、

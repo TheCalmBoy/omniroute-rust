@@ -22,7 +22,7 @@ pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
         let ttl = Duration::from_secs(ttl_seconds.max(1));
         let mut attempts = 0;
         loop {
-            tokio::time::sleep(ttl).await;
+            crate::sleep_wall(ttl).await;
             match sync_all(&state).await {
                 Ok(count) => {
                     info!("provider sync: periodic round complete ({count} connections synced)");

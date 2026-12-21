@@ -115,7 +115,7 @@ impl Gateway {
 
     /// Log in with the bootstrap password and return the session token.
     async fn login(&self) -> String {
-        let (s, _, b) = self
+        let (s, headers, b) = self
             .call(
                 reqwest::Method::POST,
                 "/v1/auth/login",
@@ -124,12 +124,19 @@ impl Gateway {
             )
             .await;
         assert_eq!(s, 200, "login with the bootstrap password failed: {b}");
+        // Cookie-only login: token is in the HttpOnly cookie, not the body.
         let v: Value = serde_json::from_str(&b).expect("login json");
-        v["token"]
-            .as_str()
-            .or_else(|| v["session_token"].as_str())
-            .or_else(|| v["session"].as_str())
-            .unwrap_or_else(|| panic!("login response carried no token: {v}"))
+        assert!(v.get("token").is_none(), "login body must not carry the token: {v}");
+        headers
+            .get(reqwest::header::SET_COOKIE)
+            .expect("login sets the session cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("omniroute_session=")
+            .expect("session cookie carries the token")
             .to_string()
     }
 }

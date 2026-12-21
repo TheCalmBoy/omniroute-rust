@@ -3,7 +3,17 @@
 > Subjects: the original [diegosouzapw/OmniRoute](https://github.com/diegosouzapw/OmniRoute)
 > v3.8.50 (published npm package, Next.js standalone production build) vs this
 > Rust rewrite **v1.1.7** (release build). 中文版见 [docs/zh/BENCHMARK.md](zh/BENCHMARK.md)；
-> results summary also in [README.md](../README.md#benchmark-summary)。
+> results summary also in [README.md](../README.md#benchmarks-and-memory--with-the-conditions-attached)。
+>
+> **Historical, not current.** These numbers were measured 2026-10-29
+> against v1.1.7 and have not been re-run for the current release. The
+> chat-throughput rows compare against the original's flat 64 rps
+> in-memory limiter ceiling (see the note under the tables), not its
+> engine throughput, and the load generator used at the time measured
+> response headers in wave barriers — it has since been rewritten
+> closed-loop with body draining and warmup, so new runs are not
+> directly comparable to the tables below. Current idle/warm RSS for a
+> real deployment is far above the fresh-boot 14 MB below (see README).
 
 ## 1. Methodology
 
@@ -12,7 +22,7 @@
 | Machine | One machine (22 logical CPUs / 16 GB, WSL2, Linux 6.18.54, Ubuntu 20.04, glibc 2.31); both gateways run serially, not concurrently |
 | Upstream | Both gateways point at the **same** high-performance mock upstream (`examples/mock_upstream.rs`, axum; instant JSON / 6-chunk SSE), eliminating upstream variance |
 | Endpoints under test | ① `GET /healthz` (pure gateway overhead, no upstream) ② `POST /v1/chat/completions` JSON non-streaming ③ same endpoint, SSE streaming |
-| Load tool | `examples/loadgen.rs` (tokio + reqwest), concurrency 16 / 64, 5–6 s per scenario |
+| Load tool | `examples/loadgen.rs` (tokio + reqwest), concurrency 16 / 64, 5–6 s per scenario. As run in 2026-10 it spawned request waves, stopped at response headers, and divided by the nominal duration; the current version is closed-loop with warmup, body draining/validation, per-request timeout, and rps over actual elapsed time |
 | Memory metric | Sum of process-tree RSS (CLI launcher + child processes); sampled mid-load per scenario, idle = mean of 3 samples |
 | Rate limits | Raised **identically** on both sides (original via `PATCH /api/resilience` → 100,000 RPM / 0 ms interval / 128 concurrent; Rust via the same values through env vars) so the benchmark measures the engine, not the quota queue |
 | Fairness | Same mock upstream, same logical model (`mock-model`; provider prefixes are implementation-specific), same load client |
@@ -86,28 +96,36 @@ idle.
    axum dispatches straight to the handler.
 2. **Per-request database writes**: the original writes every request to its
    SQLite history (request/response/routing diagnostics) plus its in-memory
-   rate-limit accounting — a major factor in the flat 56–64 rps ceiling. The
-   Rust core is database-free by design (in-memory circuit/quota state); zero
-   disk writes on the hot path.
+   rate-limit accounting — a major factor in the flat 56–64 rps ceiling. At
+   benchmark time (v1.1.7) the Rust core kept history in memory only; the
+   current release persists request history/audit to SQLite too, so this
+   factor no longer applies as written and is one more reason the tables
+   are historical.
 3. **Memory baseline**: the intrinsic cost of Next.js + Node V8 heap +
    instrumentation + catalog caches; Rust has no GC and a static registry.
 4. **SSE transactions**: the original pushes every stream frame through PII
    sanitization / compression echo / statistics pipelines; the Rust version
    translates frames with direct conversions.
 
-## 4. Conclusion
+## 4. Conclusion (historical, v1.1.7 vs original v3.8.50)
 
 Against the original production stack — same upstream, same load tool, same
-machine, run serially — the Rust rewrite achieves:
+machine, run serially — the Rust rewrite achieved, in that 2026-10-29 run:
 
 - Memory: idle **~57× lower** (14 MB vs 794 MB), under load **~37–71× lower**
   (14–33 MB vs 987 MB–1.22 GB)
-- Throughput: JSON proxy **~155–223×**, pure gateway path **~23–36×**, SSE
-  streaming **~6.0–20×**
+- Throughput: JSON proxy **~155–223×** and SSE streaming **~6.0–20×**
+  *against the original's 64 rps limiter ceiling*, pure gateway path
+  (`/healthz`) **~23–36×**
 - Latency: JSON proxy p50 is 1–3 ms vs 231–835 ms; at 64 concurrent,
   tail latency (p99) is 4 ms vs 1,070 ms (JSON) and 51 ms vs 1,176 ms (SSE)
 
 ## 5. How to reproduce
+
+Bench-only instances on bench-only ports with throwaway data dirs — never
+the live service port (20129) or a real data dir. Background auto-updaters
+are disabled so network refreshes cannot pollute the run, and the load
+generator authenticates with the bench key.
 
 ```bash
 # 1) Build the mock upstream, the load generator and the gateway
@@ -117,57 +135,64 @@ cargo build --release
 # 2) Start the mock upstream (:9900)
 ./target/release/examples/mock_upstream 9900 &
 
-# 3) Rust gateway on a BENCH-ONLY port (never the live service port).
-#    Point the bench provider at the mock. Use the same API key and the same
-#    raised limits as the original.
-mkdir -p /tmp/omni-bench-rs6 && cat > /tmp/omni-bench-rs6/provider-credentials.json <<'JSON'
+# 3) Rust gateway on a BENCH-ONLY port (20139). Seed the bench provider
+#    pointing at the mock, raise limits, disable every auto-updater.
+mkdir -p /tmp/omni-bench-rs && cat > /tmp/omni-bench-rs/provider-credentials.json <<'JSON'
 {"providers":{"openai-compatible-bench":{"apiKey":"bench-upstream",
   "baseUrl":"http://127.0.0.1:9900/v1","models":["mock-model"]}}}
 JSON
-OMNIROUTE_DATA_DIR=/tmp/omni-bench-rs6 \
-OMNIROUTE_API_KEY=bench-master \
+OMNIROUTE_DATA_DIR=/tmp/omni-bench-rs \
+OMNIROUTE_API_KEY=<redacted> \
 OMNIROUTE_REQUESTS_PER_MINUTE=100000 OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS=0 \
-OMNIROUTE_CONCURRENT_REQUESTS=128 OMNIROUTE_MODEL_CATALOG_AUTOUPDATE=false \
-./target/release/omniroute serve --port 20129 &
+OMNIROUTE_CONCURRENT_REQUESTS=128 \
+OMNIROUTE_MODEL_CATALOG_AUTOUPDATE=false \
+OMNIROUTE_OPENCODE_FREE_AUTOUPDATE=false \
+OMNIROUTE_OPENCODE_QUOTA_AUTOUPDATE=false \
+OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE=false \
+OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE=false \
+./target/release/omniroute serve --port 20139 &
+RS_PID=$!
 
-# 4) Original (npm 3.8.50) on :20130 with its own DATA_DIR (its default is
+# 4) Original (npm 3.8.50) on :20140 with its own DATA_DIR (its default is
 #    ~/.omniroute), raise its limits FIRST — otherwise its request queue
 #    dominates the result — then register the mock as a provider node +
 #    connection and issue an API key. First dashboard password is CHANGEME.
-DATA_DIR=/tmp/omni-bench-ts2/data omniroute serve --port 20130 --no-open --no-tray &
-curl -s -c /tmp/cj.txt -X POST http://127.0.0.1:20130/api/auth/login \
+DATA_DIR=/tmp/omni-bench-ts/data omniroute serve --port 20140 --no-open --no-tray &
+curl -s -c /tmp/cj.txt -X POST http://127.0.0.1:20140/api/auth/login \
   -H 'content-type: application/json' -d '{"password":"CHANGEME"}'
-curl -X PATCH http://127.0.0.1:20130/api/resilience -b /tmp/cj.txt \
+curl -X PATCH http://127.0.0.1:20140/api/resilience -b /tmp/cj.txt \
   -H 'content-type: application/json' \
   -d '{"requestQueue":{"requestsPerMinute":100000,"minTimeBetweenRequestsMs":0,"concurrentRequests":128}}'
 #    -> {"node":{"id":"openai-compatible-chat-<uuid>",...}}
-curl -X POST http://127.0.0.1:20130/api/provider-nodes -b /tmp/cj.txt \
+curl -X POST http://127.0.0.1:20140/api/provider-nodes -b /tmp/cj.txt \
   -H 'content-type: application/json' \
   -d '{"name":"Mock Bench","prefix":"openai-compatible-bench",
        "baseUrl":"http://127.0.0.1:9900/v1","apiType":"chat"}'
-curl -X POST http://127.0.0.1:20130/api/providers -b /tmp/cj.txt \
+curl -X POST http://127.0.0.1:20140/api/providers -b /tmp/cj.txt \
   -H 'content-type: application/json' \
   -d '{"provider":"openai-compatible-chat-<uuid>","name":"Mock Bench","apiKey":"bench-upstream"}'
-curl -X POST http://127.0.0.1:20130/api/keys -b /tmp/cj.txt \
+curl -X POST http://127.0.0.1:20140/api/keys -b /tmp/cj.txt \
   -H 'content-type: application/json' -d '{"name":"bench-master"}'   # -> sk-...
 
-# 5) Load
-./target/release/examples/loadgen --url http://127.0.0.1:20129/v1/chat/completions \
-  --mode json --concurrency 64 --duration 6 \
+# 5) Load (closed-loop; 2 s warmup excluded, bodies drained and validated)
+./target/release/examples/loadgen --url http://127.0.0.1:20139/v1/chat/completions \
+  --mode json --concurrency 64 --duration 6 --warmup 2 \
   --model "openai-compatible-bench/mock-model" --api-key bench-master
 
-# 6) Memory mid-load: sum the process tree (the original is a supervisor + Next
-#    server + helper children)
-ps -eo pid,ppid,rss --no-headers | awk '{s+=$3} END {print s" KB"}'
+# 6) Memory mid-load: the Rust gateway is one process; the original is a
+#    supervisor + Next server + helper children, so sum its whole tree.
+ps -o rss= -p "$RS_PID"                 # Rust gateway RSS (KB)
+pstree -p <original-supervisor-pid>     # then sum rss= over those pids
 ```
 
-The numbers above were collected with `examples/loadgen.rs` after checking the
-bench ports were free, running Rust on 20129 and the original on 20130 with the
-same key/limits, and sampling process-tree RSS mid-load (4 samples 1.5–5.5 s
-into each 6 s run; idle = mean of 3 samples of a freshly booted instance). The
-original provider node was configured to point at the same mock upstream.
-All results are single runs; the Rust figures repeat within ~2% across runs,
-the original's flat 56–64 rps ceiling is reproduced in every run.
+The historical numbers above were collected with the earlier wave-barrier
+loadgen, Rust on 20129 and the original on 20130, sampling process-tree
+RSS mid-load (4 samples 1.5–5.5 s into each 6 s run; idle = mean of 3
+samples of a freshly booted instance). All results are single runs; the
+Rust figures repeated within ~2% across runs, and the original's flat
+56–64 rps ceiling reproduced in every run. A re-run with the current
+closed-loop loadgen and current release would supersede the tables; until
+then they are a historical record, not a current claim.
 
 ## 6. Limitations
 
@@ -177,7 +202,8 @@ the original's flat 56–64 rps ceiling is reproduced in every run.
 - The benchmark model issues very short requests (the mock replies instantly),
   which amplifies framework-overhead differences; for real minute-long
   generations the durable difference is the **memory cost per concurrent
-  connection** (KB-scale in Rust vs a per-request history row in the
-  original).
+  connection**.
+- Single runs on one contended WSL2 machine, no repetition statistics;
+  treat ratios as order-of-magnitude, not precise multipliers.
 - WSL2 environment, single-machine loopback; network RTT is zero, so results
   do not include cross-host latency.

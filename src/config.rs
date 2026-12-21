@@ -1,11 +1,16 @@
 //! Configuration layer (parity: `bin/cli/data-dir.mjs` +
 //! `open-sse/config/credentialLoader.ts` + `bin/cli/commands/serve.mjs`).
 //!
-//! Layering, first-wins per key like the original `loadEnvFile`:
-//!   1. `$DATA_DIR/.env`
-//!   2. `~/.omniroute-rust/.env`
-//!   3. `cwd/.env`
-//!   4. process environment
+//! Layering, first-wins per key (note: unlike the original `loadEnvFile`,
+//! the process environment wins over every `.env` file — see
+//! `load_with_process_env`):
+//!   1. process environment
+//!   2. `$DATA_DIR/.env`
+//!   3. `~/.omniroute-rust/.env`
+//!   4. `cwd/.env`
+//!
+//! `OMNIROUTE_ADMIN_PASSWORD` and `OMNIROUTE_HISTORY_RETENTION_DAYS` are
+//! process-env only and are ignored in `.env` files.
 //!
 //! Credentials: `$DATA_DIR/provider-credentials.json` (same schema as the
 //! original) + `<PROVIDER>_API_KEY` env vars. Runtime tuning: `$DATA_DIR/omniroute.toml`.
@@ -34,6 +39,9 @@ pub fn is_usable_base_url(value: &str) -> bool {
         && !value.contains("placeholder")
         && !value.contains("change-me")
         && !value.contains("changeme")
+        && !value.contains('{')
+        && !value.contains('}')
+        && !value.contains("adb-0000000000000000")
 }
 
 // Rate limit defaults (parity: DEFAULT_API_LIMITS in `open-sse/config/constants.ts`
@@ -129,6 +137,7 @@ impl ComboConfig {
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ServerTuning {
     #[serde(default)]
     pub port: Option<u16>,
@@ -261,21 +270,21 @@ fn falsy(value: &str) -> bool {
 
 /// Parse an env boolean case-insensitively (`False`, `OFF`, `No` all mean
 /// false; the old exact-match checks read them as true). An unrecognised
-/// non-empty value keeps the historical "anything else is true" behaviour
-/// but is logged, so a typo like `OMNIROUTE_...=flase` is visible instead
-/// of silently enabling the feature.
-pub(crate) fn env_bool_value(name: &str, value: &str) -> bool {
+/// non-empty value is `None` (unset, so the caller's default decides) and
+/// is logged: a typo like `OMNIROUTE_...=flase` must not silently enable
+/// the feature it meant to disable.
+pub(crate) fn env_bool_value(name: &str, value: &str) -> Option<bool> {
     if truthy(value) {
-        true
+        Some(true)
     } else if falsy(value) {
-        false
+        Some(false)
     } else {
         tracing::warn!(
             name,
             value,
-            "unrecognised boolean env value; treating as true (expected true/false/1/0/on/off/yes/no)"
+            "unrecognised boolean env value; ignoring it (expected true/false/1/0/on/off/yes/no)"
         );
-        true
+        None
     }
 }
 
@@ -285,7 +294,7 @@ pub(crate) fn env_bool_value(name: &str, value: &str) -> bool {
 fn env_bool(get: &dyn Fn(&str) -> Option<String>, name: &str) -> Option<bool> {
     get(name)
         .filter(|v| !v.trim().is_empty())
-        .map(|v| env_bool_value(name, &v))
+        .and_then(|v| env_bool_value(name, &v))
 }
 
 /// Parse a numeric env value, warning (instead of silently falling back to
@@ -475,6 +484,7 @@ impl std::fmt::Debug for ArtificialAnalysisTuning {
 }
 
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TomlFile {
     #[serde(default)]
     server: ServerTuning,
@@ -681,6 +691,11 @@ pub struct Config {
     /// authenticated requests skip the guard (a cross-origin page cannot
     /// attach an Authorization header without a passing preflight).
     pub allowed_hosts: Vec<String>,
+    /// Reverse-proxy peers whose forwarded headers may be trusted
+    /// (`OMNIROUTE_TRUSTED_PROXIES`, comma-separated IPs or CIDRs).
+    /// Loopback peers are always trusted (same-host proxy); any other
+    /// peer's `X-Forwarded-*` is ignored unless listed here.
+    pub trusted_proxies: Vec<String>,
     /// Bootstrap dashboard password (`OMNIROUTE_ADMIN_PASSWORD`, process
     /// env only). Carried on the config so `AppState` never reads the
     /// process environment itself: tests construct a `Config` directly
@@ -816,6 +831,8 @@ pub fn persist_compression_config(
 /// Parse an `.env` file (KEY=VALUE lines, `#` comments, quotes stripped).
 pub fn parse_env_file(text: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
+    // A UTF-8 BOM must not corrupt the first key.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -825,15 +842,20 @@ pub fn parse_env_file(text: &str) -> HashMap<String, String> {
         let Some((k, v)) = line.split_once('=') else {
             continue;
         };
-        let k = k.trim();
+        let k = k.trim().trim_start_matches('\u{feff}');
         let mut v = v.trim().to_string();
         if (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
             || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2)
         {
             v = v[1..v.len() - 1].to_string();
+        } else if let Some(idx) = v.find(" #") {
+            // Unquoted inline comment: `KEY=value # note`.
+            v = v[..idx].trim_end().to_string();
         }
         if !k.is_empty() {
-            map.insert(k.to_string(), v);
+            // First wins, matching layer precedence; a duplicate later
+            // in the file must not silently override.
+            map.entry(k.to_string()).or_insert(v);
         }
     }
     map
@@ -934,7 +956,7 @@ impl Default for Config {
             thinking_mode: "passthrough".into(),
             thinking_budget: None,
             strip_historical_reasoning: true,
-            model_catalog_auto_update: true,
+            model_catalog_auto_update: false,
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
             free_catalog_sync_url: crate::free_catalog_sync::MNFST_DATA_URL.to_string(),
@@ -963,6 +985,7 @@ impl Default for Config {
             log_level: "info".into(),
             cors_allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
+            trusted_proxies: Vec::new(),
             admin_password: None,
             history_retention_days: None,
         }
@@ -1017,9 +1040,13 @@ impl Config {
 
         // port: CLI --port > PORT env > toml > 20129
         let toml_path = data_dir.join("omniroute.toml");
+        if data_dir.exists() && !data_dir.is_dir() {
+            anyhow::bail!("data dir {} is not a directory", data_dir.display());
+        }
         let toml_file: TomlFile = if toml_path.exists() {
             let text = std::fs::read_to_string(&toml_path)?;
-            toml::from_str(&text)
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            toml::from_str(text)
                 .map_err(|e| anyhow::anyhow!("parse {}: {e}", toml_path.display()))?
         } else {
             TomlFile::default()
@@ -1030,9 +1057,19 @@ impl Config {
             .or(toml_file.server.port)
             .unwrap_or(DEFAULT_PORT);
 
+        if port == 0 {
+            anyhow::bail!("port 0 is not a usable listen port; set PORT/--port to 1..=65535");
+        }
         let host = env_get("HOST")
             .or_else(|| toml_file.server.host.clone())
             .unwrap_or_else(|| "127.0.0.1".to_string());
+        let host = host.trim().trim_matches(|c| c == '[' || c == ']').to_string();
+        if host.is_empty()
+            || host.chars().any(|c| c.is_whitespace() || c.is_control())
+            || host.contains('/')
+        {
+            anyhow::bail!("invalid HOST {host:?}: expected an IP address or hostname");
+        }
 
         // request body cap: OMNIROUTE_MAX_BODY_BYTES env > [server] toml > 32 MiB
         let max_body_bytes = env_num(&env_get, "OMNIROUTE_MAX_BODY_BYTES")
@@ -1108,8 +1145,12 @@ impl Config {
         // absence measurably degraded reasoning variety.
         let strip_historical_reasoning = env_bool(&env_get, "OMNIROUTE_STRIP_HISTORICAL_REASONING")
             .unwrap_or(true);
+        // Opt-in: this fetches unsigned third-party metadata
+        // (models.dev) that steers routing limits. The built-in
+        // snapshot + any cached copy serve until the operator
+        // enables refresh, matching the free-catalog sync rule.
         let model_catalog_auto_update = env_bool(&env_get, "OMNIROUTE_MODEL_CATALOG_AUTOUPDATE")
-            .unwrap_or(true);
+            .unwrap_or(false);
         let model_catalog_ttl_hours = env_num(&env_get, "OMNIROUTE_MODEL_CATALOG_TTL_HOURS")
             .unwrap_or(24);
         let model_catalog_url = env_get("OMNIROUTE_MODEL_CATALOG_URL")
@@ -1193,6 +1234,32 @@ impl Config {
                 raw.split(',')
                     .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
                     .filter(|h| !h.is_empty() && h != "*")
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // A .env OMNIROUTE_ADMIN_PASSWORD is deliberately NOT honoured
+        // (process env only) — but never silently: the operator who
+        // put it there believes the password is set.
+        if process_env("OMNIROUTE_ADMIN_PASSWORD")
+            .filter(|v| !v.is_empty())
+            .is_none()
+            && env
+                .get("OMNIROUTE_ADMIN_PASSWORD")
+                .is_some_and(|v| !v.trim().is_empty())
+        {
+            tracing::warn!(
+                "OMNIROUTE_ADMIN_PASSWORD in .env is ignored (process environment only); the dashboard password is NOT pinned by that file"
+            );
+            eprintln!(
+                "[SECURITY] WARNING: OMNIROUTE_ADMIN_PASSWORD in .env is ignored (process environment only)"
+            );
+        }
+        let trusted_proxies = env_get("OMNIROUTE_TRUSTED_PROXIES")
+            .map(|raw| {
+                raw.split(',')
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
                     .collect()
             })
             .unwrap_or_default();
@@ -1288,6 +1355,7 @@ impl Config {
             log_level,
             cors_allowed_origins,
             allowed_hosts,
+            trusted_proxies,
             // Process env only, matching the historical AppState read:
             // a `.env` layer must not silently pin the dashboard password.
             admin_password: process_env("OMNIROUTE_ADMIN_PASSWORD")
@@ -1406,13 +1474,17 @@ impl Config {
         out
     }
 
-    /// Resolve API key for a provider: credentials file/env, else tuning.
+    /// Resolve API key for a provider. One precedence for key, base URL
+    /// and enabled (see `base_url_for`): the credentials layer wins as a
+    /// unit over tuning, and a disabled credentials entry disables the
+    /// provider instead of letting tuning resurrect it with another pair.
     pub fn api_key_for(&self, provider: &str) -> Option<String> {
         if let Some(c) = self.credentials.get(provider) {
-            if c.enabled != Some(false) {
-                if let Some(k) = c.api_key.clone().filter(|k| is_usable_api_key(k)) {
-                    return Some(k);
-                }
+            if c.enabled == Some(false) {
+                return None;
+            }
+            if let Some(k) = c.api_key.clone().filter(|k| is_usable_api_key(k)) {
+                return Some(k);
             }
         }
         if let Some(t) = self.tuning.get(provider) {
@@ -1430,21 +1502,28 @@ impl Config {
     }
 
     pub fn base_url_for(&self, reg: &Registry, provider: &str) -> Option<String> {
-        // A stored base still pinned to the retired OpenCode Zen inference
-        // surface is superseded by the registry default (see
-        // `opencode_free::normalize_base`); any other configured base wins.
+        // Same precedence as `api_key_for`: credentials, then tuning,
+        // then the registry default. A disabled credentials entry
+        // disables the provider (no base to dial).
         let normalized = |b: &str| crate::opencode_free::normalize_base(provider, b);
-        if let Some(t) = self.tuning.get(provider) {
-            if let Some(b) = t.base_url.as_ref().filter(|b| is_usable_base_url(b)) {
-                return Some(normalized(b).unwrap_or_else(|| b.clone()));
-            }
-        }
         if let Some(c) = self.credentials.get(provider) {
+            if c.enabled == Some(false) {
+                return None;
+            }
             if let Some(b) = c.base_url.as_ref().filter(|b| is_usable_base_url(b)) {
                 return Some(normalized(b).unwrap_or_else(|| b.clone()));
             }
         }
-        reg.get(provider).map(|e| e.base_url.clone())
+        if let Some(t) = self.tuning.get(provider) {
+            if t.enabled != Some(false) {
+                if let Some(b) = t.base_url.as_ref().filter(|b| is_usable_base_url(b)) {
+                    return Some(normalized(b).unwrap_or_else(|| b.clone()));
+                }
+            }
+        }
+        reg.get(provider)
+            .map(|e| e.base_url.clone())
+            .filter(|b| is_usable_base_url(b))
     }
 
     pub fn auth_type_for(&self, reg: &Registry, provider: &str) -> AuthType {
@@ -1916,7 +1995,7 @@ mod tests {
             ("false", false), ("False", false), ("FALSE", false), ("0", false),
             ("off", false), ("OFF", false), ("no", false), ("No", false),
         ] {
-            assert_eq!(env_bool_value("X", raw), expected, "{raw}");
+            assert_eq!(env_bool_value("X", raw), Some(expected), "{raw}");
         }
         let get = |name: &str| match name {
             "EMPTY" => Some(String::new()),
@@ -1928,6 +2007,9 @@ mod tests {
         assert_eq!(env_bool(&get, "BLANK"), None);
         assert_eq!(env_bool(&get, "OFF"), Some(false));
         assert_eq!(env_bool(&get, "MISSING"), None);
+        // A typo is unset, never true: `=flase` must not enable a feature.
+        assert_eq!(env_bool_value("X", "flase"), None);
+        assert_eq!(env_bool_value("X", "enabled"), None);
     }
 
     #[test]

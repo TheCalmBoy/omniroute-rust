@@ -107,8 +107,17 @@ impl Gateway {
             .await
             .unwrap();
         assert_eq!(res.status(), 200);
-        let v: Value = res.json().await.unwrap();
-        v["token"].as_str().unwrap().to_string()
+        res.headers()
+            .get(reqwest::header::SET_COOKIE)
+            .expect("login sets the session cookie")
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .strip_prefix("omniroute_session=")
+            .expect("session cookie carries the token")
+            .to_string()
     }
 
     async fn import(

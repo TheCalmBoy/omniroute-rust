@@ -48,87 +48,9 @@ const SIZE_LIMIT_FIELDS: [&str; 6] = [
     "maxProperties",
 ];
 
-/// `schemaCoercion.ts:27-34`.
-const NUMERIC_FIELDS: [&str; 9] = [
-    "minimum",
-    "maximum",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
-    "minLength",
-    "maxLength",
-    "minItems",
-    "maxItems",
-    "multipleOf",
-];
-
-/// `schemaValueShapes.ts` — string counts under `contains`.
-const CONTAINS_COUNT_FIELDS: [&str; 2] = ["minContains", "maxContains"];
-
 /// `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// Object-map keywords whose *values* are themselves schemas.
-const OBJECT_MAP_FIELDS: [&str; 5] = [
-    "properties",
-    "patternProperties",
-    "definitions",
-    "$defs",
-    "dependentSchemas",
-];
-
-/// Single-slot keywords holding a schema.
-const SINGLE_SCHEMA_FIELDS: [&str; 12] = [
-    "items",
-    "contains",
-    "additionalProperties",
-    "unevaluatedProperties",
-    "propertyNames",
-    "not",
-    "if",
-    "then",
-    "else",
-    "additionalItems",
-    "contentSchema",
-    "unevaluatedItems",
-];
-
-/// Array-of-schemas keywords.
-const SCHEMA_ARRAY_FIELDS: [&str; 4] = ["prefixItems", "anyOf", "oneOf", "allOf"];
-
-fn is_plain_object(value: &Value) -> bool {
-    value.is_object()
-}
-
-/// `coerceNumericString` — `"5"` → `5`, `"10.5"` → `10.5`, `"abc"` → unchanged.
-///
-/// Mirrors JavaScript `Number(trimmed)` for the forms a JSON Schema numeric
-/// keyword can plausibly carry (decimal with optional fraction/exponent). Hex
-/// and `Infinity` literals are intentionally not accepted: they are not schema
-/// values, and parsing them would rewrite caller data.
-fn coerce_numeric_string(field: &str, value: &Value) -> Value {
-    let Some(text) = value.as_str() else {
-        return value.clone();
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return value.clone();
-    }
-    if !is_decimal_number(trimmed) {
-        return value.clone();
-    }
-    let Ok(parsed) = trimmed.parse::<f64>() else {
-        return value.clone();
-    };
-    if !parsed.is_finite() {
-        return value.clone();
-    }
-    if SIZE_LIMIT_FIELDS.contains(&field) && parsed.abs() > MAX_SAFE_INTEGER {
-        return value.clone();
-    }
-    number_value(parsed)
-}
-
-/// `^[+-]?(digits[.digits?] | .digits)([eE][+-]?digits)?$`
 fn is_decimal_number(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -179,21 +101,7 @@ fn number_value(parsed: f64) -> Value {
 }
 
 /// `coerceContainsCount` — `" 0 "` → `0`, `"-1"`/`"1.5"`/`""` unchanged.
-fn coerce_contains_count(value: &Value) -> Value {
-    let Some(text) = value.as_str() else {
-        return value.clone();
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return value.clone();
-    }
-    match trimmed.parse::<u64>() {
-        Ok(count) if (count as f64) <= MAX_SAFE_INTEGER => Value::Number(count.into()),
-        _ => value.clone(),
-    }
-}
-
-/// In-place [`coerce_numeric_string`]: assigns only on a real change, so a
+/// Coerce a numeric string in place: assigns only on a real change, so a
 /// clean schema pays no clone per numeric field.
 fn coerce_numeric_string_in_place(field: &str, value: &mut Value) -> bool {
     let Some(text) = value.as_str() else {
@@ -215,7 +123,7 @@ fn coerce_numeric_string_in_place(field: &str, value: &mut Value) -> bool {
     true
 }
 
-/// In-place [`coerce_contains_count`].
+/// Coerce a contains-count in place.
 fn coerce_contains_count_in_place(value: &mut Value) -> bool {
     let Some(text) = value.as_str() else {
         return false;
@@ -287,130 +195,8 @@ fn has_unescaped_unicode_property(pattern: &str) -> bool {
     false
 }
 
-/// `keepOpaqueObjectSchemasOpen` — an object schema with no declared
-/// properties gets `properties: {}` and `additionalProperties: true`, and an
-/// object schema with an empty `properties` map gets `additionalProperties:
-/// true`. An explicit `additionalProperties` is never overridden.
-fn keep_opaque_object_schemas_open(schema: &mut Map<String, Value>) -> bool {
-    if schema.contains_key("additionalProperties") {
-        return false;
-    }
-    let is_object_schema = schema.get("type").and_then(Value::as_str) == Some("object")
-        || schema.get("properties").is_some_and(is_plain_object);
-    if !is_object_schema {
-        return false;
-    }
-    let properties_state = schema.get("properties").map(|properties| match properties {
-        Value::Object(map) => Some(map.is_empty()),
-        _ => None,
-    });
-    match properties_state {
-        // No `properties` at all: declare an empty map and open the object.
-        None => {
-            schema.insert("properties".into(), Value::Object(Map::new()));
-            schema.insert("additionalProperties".into(), Value::Bool(true));
-            true
-        }
-        // `properties: {}` — nothing declared, so the object is opaque.
-        Some(Some(true)) => {
-            schema.insert("additionalProperties".into(), Value::Bool(true));
-            true
-        }
-        _ => false,
-    }
-}
-
-/// `coerceSchemaNumericFields` — recursive, copy-on-write.
-///
-/// Walks the JSON Schema shape once, stripping `default`, dropping
-/// unsupported regex syntax from `pattern`, coercing numeric constraints and
-/// contains counts, and finally opening opaque object schemas.
-pub fn coerce_schema_numeric_fields(schema: &Value) -> Value {
-    match schema {
-        Value::Array(entries) => {
-            Value::Array(entries.iter().map(coerce_schema_numeric_fields).collect())
-        }
-        Value::Object(object) => {
-            let mut result = object.clone();
-            result.remove("default");
-
-            if result
-                .get("pattern")
-                .and_then(Value::as_str)
-                .is_some_and(has_unsupported_regex_syntax)
-            {
-                result.remove("pattern");
-            }
-
-            for field in NUMERIC_FIELDS {
-                let coerced = result
-                    .get(field)
-                    .map(|value| coerce_numeric_string(field, value));
-                if let Some(coerced) = coerced {
-                    result.insert(field.into(), coerced);
-                }
-            }
-            for field in CONTAINS_COUNT_FIELDS {
-                let coerced = result.get(field).map(coerce_contains_count);
-                if let Some(coerced) = coerced {
-                    result.insert(field.into(), coerced);
-                }
-            }
-
-            for field in OBJECT_MAP_FIELDS {
-                let walked = match result.get(field) {
-                    Some(Value::Object(map)) => Some(
-                        map.iter()
-                            .map(|(key, value)| (key.clone(), coerce_schema_numeric_fields(value)))
-                            .collect::<Map<String, Value>>(),
-                    ),
-                    _ => None,
-                };
-                if let Some(walked) = walked {
-                    result.insert(field.into(), Value::Object(walked));
-                }
-            }
-            for field in SINGLE_SCHEMA_FIELDS {
-                // `additionalProperties`/`unevaluatedProperties` may be a
-                // boolean schema; only recurse into objects, like upstream.
-                let is_open_slot =
-                    matches!(field, "additionalProperties" | "unevaluatedProperties");
-                let recurse = match result.get(field) {
-                    Some(value) if is_open_slot => value.is_object(),
-                    Some(value) => value.is_object() || value.is_array(),
-                    None => false,
-                };
-                if recurse {
-                    let walked = result
-                        .get(field)
-                        .map(coerce_schema_numeric_fields)
-                        .unwrap_or(Value::Null);
-                    result.insert(field.into(), walked);
-                }
-            }
-            for field in SCHEMA_ARRAY_FIELDS {
-                let walked = match result.get(field) {
-                    Some(Value::Array(entries)) => Some(
-                        entries
-                            .iter()
-                            .map(coerce_schema_numeric_fields)
-                            .collect::<Vec<Value>>(),
-                    ),
-                    _ => None,
-                };
-                if let Some(walked) = walked {
-                    result.insert(field.into(), Value::Array(walked));
-                }
-            }
-
-            keep_opaque_object_schemas_open(&mut result);
-            Value::Object(result)
-        }
-        other => other.clone(),
-    }
-}
-
-/// `sanitizeDescriptionValue` — `null` → `""`, non-string → string form.
+/// A non-string tool description coerces to its string form; structured
+/// values (object/array) have no string form and are left alone.
 fn sanitize_description_value(value: &Value) -> Option<Value> {
     match value {
         Value::Null => Some(Value::String(String::new())),
@@ -421,122 +207,6 @@ fn sanitize_description_value(value: &Value) -> Option<Value> {
     }
 }
 
-fn apply_description_sanitizer(target: &mut Map<String, Value>) {
-    if let Some(description) = target.get("description") {
-        if let Some(clean) = sanitize_description_value(description) {
-            target.insert("description".into(), clean);
-        }
-    }
-}
-
-/// `sanitizeToolDescription` — one tool, either wire shape.
-pub fn sanitize_tool_description(tool: &Value) -> Value {
-    let Some(map) = tool.as_object() else {
-        return tool.clone();
-    };
-    let mut result = map.clone();
-    if let Some(Value::Object(function)) = result.get("function") {
-        if function.contains_key("description") {
-            let mut next = function.clone();
-            apply_description_sanitizer(&mut next);
-            result.insert("function".into(), Value::Object(next));
-        }
-    } else {
-        apply_description_sanitizer(&mut result);
-    }
-    if let Some(Value::Array(declarations)) = result.get("functionDeclarations") {
-        let cleaned: Vec<Value> = declarations
-            .iter()
-            .map(|declaration| {
-                let Some(decl_map) = declaration.as_object() else {
-                    return declaration.clone();
-                };
-                let mut next = decl_map.clone();
-                apply_description_sanitizer(&mut next);
-                Value::Object(next)
-            })
-            .collect();
-        result.insert("functionDeclarations".into(), Value::Array(cleaned));
-    }
-    Value::Object(result)
-}
-
-/// `coerceToolSchemas` — applies schema coercion to whichever tool shape the
-/// body carries: Chat Completions (`function.parameters`), Responses
-/// (`parameters` / `input_schema` flat), and Gemini
-/// (`functionDeclarations[].parameters`).
-pub fn coerce_tool_schemas(tools: &Value) -> Value {
-    let Some(entries) = tools.as_array() else {
-        return tools.clone();
-    };
-    let coerced: Vec<Value> = entries
-        .iter()
-        .map(|tool| {
-            let Some(map) = tool.as_object() else {
-                return tool.clone();
-            };
-            let mut result = map.clone();
-
-            // Chat Completions: schema lives under `function.parameters`.
-            let nested_params = match result.get("function") {
-                Some(Value::Object(function)) => function
-                    .get("parameters")
-                    .map(coerce_schema_numeric_fields)
-                    .map(|parameters| (function.clone(), parameters)),
-                _ => None,
-            };
-            if let Some((function, parameters)) = nested_params {
-                let mut next = function;
-                next.insert("parameters".into(), parameters);
-                result.insert("function".into(), Value::Object(next));
-            }
-            // Claude: `input_schema` sits at the tool's top level.
-            let input_schema = result.get("input_schema").map(coerce_schema_numeric_fields);
-            if let Some(input_schema) = input_schema {
-                result.insert("input_schema".into(), input_schema);
-            }
-            // Responses: a flat `parameters` key, but never when the tool is in
-            // the nested `function` shape (that case was handled above).
-            let nested_function = result.get("function").is_some_and(Value::is_object);
-            if !nested_function {
-                let flat_parameters = result.get("parameters").map(coerce_schema_numeric_fields);
-                if let Some(flat_parameters) = flat_parameters {
-                    result.insert("parameters".into(), flat_parameters);
-                }
-            }
-            // Gemini: declarations nest one level deeper.
-            let declarations = match result.get("functionDeclarations") {
-                Some(Value::Array(declarations)) => Some(
-                    declarations
-                        .iter()
-                        .map(|declaration| {
-                            let Some(decl_map) = declaration.as_object() else {
-                                return declaration.clone();
-                            };
-                            let mut next = decl_map.clone();
-                            let parameters =
-                                decl_map.get("parameters").map(coerce_schema_numeric_fields);
-                            if let Some(parameters) = parameters {
-                                next.insert("parameters".into(), parameters);
-                            }
-                            Value::Object(next)
-                        })
-                        .collect::<Vec<Value>>(),
-                ),
-                _ => None,
-            };
-            if let Some(declarations) = declarations {
-                result.insert("functionDeclarations".into(), Value::Array(declarations));
-            }
-            Value::Object(result)
-        })
-        .collect();
-    Value::Array(coerced)
-}
-
-/// `schemaCoercion.ts:712` — composition keywords Anthropic refuses at the
-/// *root* of a tool `input_schema`. Nested occurrences are legal and are never
-/// touched.
 const CLAUDE_ROOT_UNION_KEYWORDS: [&str; 3] = ["anyOf", "oneOf", "allOf"];
 
 /// `claudeUnionBranchCanBeObject` — a branch may contribute properties when it
@@ -567,7 +237,7 @@ fn merge_claude_required(target: &mut Vec<Value>, seen: &mut Vec<String>, branch
 }
 
 /// `hasRootLevelSchemaUnion` — whether Anthropic would reject this root shape.
-pub fn has_root_level_schema_union(schema: &Value) -> bool {
+fn has_root_level_schema_union(schema: &Value) -> bool {
     let Some(map) = schema.as_object() else {
         return false;
     };
@@ -587,7 +257,7 @@ pub fn has_root_level_schema_union(schema: &Value) -> bool {
 /// branches all apply at once — contributes `required`; `anyOf`/`oneOf`
 /// requirements are alternatives, so promoting them would reject calls the
 /// original schema accepts.
-pub fn normalize_claude_tool_input_schema(schema: &Value) -> Value {
+pub(crate) fn normalize_claude_tool_input_schema(schema: &Value) -> Value {
     if !has_root_level_schema_union(schema) {
         return schema.clone();
     }
@@ -642,39 +312,10 @@ pub fn normalize_claude_tool_input_schema(schema: &Value) -> Value {
     Value::Object(result)
 }
 
-/// `sanitizeClaudeToolSchemas` — Anthropic refuses a tool whose `input_schema`
-/// root carries `anyOf`/`oneOf`/`allOf`, which MCP and agent clients routinely
-/// emit. Upstream rewrites those at the executor for the Claude wire
-/// (`open-sse/executors/base.ts:1137`), so a single such tool otherwise fails
-/// every request carrying the catalogue.
-pub fn sanitize_claude_tool_schemas(tools: &Value) -> Value {
-    let Some(entries) = tools.as_array() else {
-        return tools.clone();
-    };
-    let sanitized: Vec<Value> = entries
-        .iter()
-        .map(|tool| {
-            let Some(map) = tool.as_object() else {
-                return tool.clone();
-            };
-            let Some(input_schema) = map.get("input_schema") else {
-                return tool.clone();
-            };
-            let mut next = map.clone();
-            next.insert(
-                "input_schema".into(),
-                normalize_claude_tool_input_schema(input_schema),
-            );
-            Value::Object(next)
-        })
-        .collect();
-    Value::Array(sanitized)
-}
-
-/// In-place form of [`coerce_schema_numeric_fields`]: mutates only the
+/// Coerce schema numeric fields in place: mutates only the
 /// fields that actually change and reports whether anything did, so a clean
 /// schema costs a walk, not a deep clone of every tool on every request.
-fn coerce_schema_numeric_fields_in_place(schema: &mut Value) -> bool {
+pub(crate) fn coerce_schema_numeric_fields_in_place(schema: &mut Value) -> bool {
     match schema {
         Value::Array(entries) => entries
             .iter_mut()
@@ -798,7 +439,7 @@ fn apply_description_sanitizer_in_place(target: &mut Map<String, Value>) -> bool
     true
 }
 
-fn sanitize_tool_description_in_place(tool: &mut Value) -> bool {
+pub(crate) fn sanitize_tool_description_in_place(tool: &mut Value) -> bool {
     let Some(map) = tool.as_object_mut() else {
         return false;
     };
@@ -820,7 +461,7 @@ fn sanitize_tool_description_in_place(tool: &mut Value) -> bool {
     changed
 }
 
-fn coerce_tool_schemas_in_place(tools: &mut Value) -> bool {
+pub(crate) fn coerce_tool_schemas_in_place(tools: &mut Value) -> bool {
     let Some(entries) = tools.as_array_mut() else {
         return false;
     };
@@ -880,7 +521,7 @@ fn sanitize_claude_tool_schemas_in_place(tools: &mut Value) -> bool {
     changed
 }
 
-/// Claude-wire variant of [`normalize_request_tool_schemas_in_place`]. Returns
+/// Claude-wire tool-schema pass. Returns
 /// `true` when the body's `tools` were rewritten.
 pub fn normalize_claude_request_tool_schemas_in_place(body: &mut Value) -> bool {
     let Some(tools) = body.get_mut("tools") else {
@@ -889,19 +530,8 @@ pub fn normalize_claude_request_tool_schemas_in_place(body: &mut Value) -> bool 
     sanitize_claude_tool_schemas_in_place(tools)
 }
 
-/// Whole-body pass: `coerceToolSchemas` + `sanitizeToolDescriptions`, in the
-/// upstream order.
-///
-/// Returns the body unchanged when it carries no `tools` array, or when the
-/// pass would not change anything — only the `tools` array is ever cloned, so a
-/// request with clean schemas pays one array clone, not a body clone.
-pub fn normalize_request_tool_schemas(body: &Value) -> Value {
-    let mut result = body.clone();
-    normalize_request_tool_schemas_in_place(&mut result);
-    result
-}
-
-/// In-place form of [`normalize_request_tool_schemas`]. Returns `true` when the
+/// Whole-body pass: coerce tool schemas + sanitize descriptions, in place.
+/// Returns `true` when the
 /// body's `tools` were rewritten.
 pub fn normalize_request_tool_schemas_in_place(body: &mut Value) -> bool {
     let Some(tools) = body.get_mut("tools") else {
@@ -987,7 +617,7 @@ fn widen_type_with_null(type_value: Option<&Value>) -> Option<Value> {
 }
 
 /// `shouldInjectNullOmission` — optional, default-less, enum-valued.
-fn should_inject_null_omission(key: &str, prop: &Value, required: Option<&Value>) -> bool {
+pub(crate) fn should_inject_null_omission(key: &str, prop: &Value, required: Option<&Value>) -> bool {
     let Some(map) = prop.as_object() else {
         return false;
     };
@@ -998,7 +628,7 @@ fn should_inject_null_omission(key: &str, prop: &Value, required: Option<&Value>
 
 /// `shouldInjectStringNullOmission` — optional, default-less, plain string,
 /// and not an enum (enums belong to the helper above).
-fn should_inject_string_null_omission(key: &str, prop: &Value, required: Option<&Value>) -> bool {
+pub(crate) fn should_inject_string_null_omission(key: &str, prop: &Value, required: Option<&Value>) -> bool {
     let Some(map) = prop.as_object() else {
         return false;
     };
@@ -1009,7 +639,7 @@ fn should_inject_string_null_omission(key: &str, prop: &Value, required: Option<
         && !map.contains_key("default")
 }
 
-fn widen_property_for_null_omission(prop: &Map<String, Value>) -> Value {
+pub(crate) fn widen_property_for_null_omission(prop: &Map<String, Value>) -> Value {
     let mut widened = prop.clone();
     if let Some(Value::Array(values)) = prop.get("enum") {
         let mut next = values.clone();
@@ -1028,7 +658,7 @@ fn widen_property_for_null_omission(prop: &Map<String, Value>) -> Value {
     Value::Object(widened)
 }
 
-fn widen_string_property_for_null_omission(prop: &Map<String, Value>) -> Value {
+pub(crate) fn widen_string_property_for_null_omission(prop: &Map<String, Value>) -> Value {
     let mut widened = prop.clone();
     if let Some(type_value) = widen_type_with_null(prop.get("type")) {
         widened.insert("type".into(), type_value);
@@ -1040,152 +670,9 @@ fn widen_string_property_for_null_omission(prop: &Map<String, Value>) -> Value {
     Value::Object(widened)
 }
 
-/// `injectOptionalEnumOmissionSentinel` — widen the optional, default-less,
-/// enum-valued properties of one schema.
-pub fn inject_optional_enum_omission_sentinel(schema: &Value) -> Value {
-    let Some(map) = schema.as_object() else {
-        return schema.clone();
-    };
-    let Some(Value::Object(properties)) = map.get("properties") else {
-        return schema.clone();
-    };
-    let required = map.get("required");
-    let mut next = properties.clone();
-    let mut changed = false;
-    for (key, prop) in properties {
-        if !should_inject_null_omission(key, prop, required) {
-            continue;
-        }
-        let Some(prop_map) = prop.as_object() else {
-            continue;
-        };
-        next.insert(key.clone(), widen_property_for_null_omission(prop_map));
-        changed = true;
-    }
-    if !changed {
-        return schema.clone();
-    }
-    let mut out = map.clone();
-    out.insert("properties".into(), Value::Object(next));
-    Value::Object(out)
-}
-
-/// `injectOptionalEnumOmissionForTools` — the flat Responses tool shape only
-/// (`parameters` on the tool itself), matching upstream.
-pub fn inject_optional_enum_omission_for_tools(tools: &Value) -> Value {
-    let Some(entries) = tools.as_array() else {
-        return tools.clone();
-    };
-    let mut changed = false;
-    let next: Vec<Value> = entries
-        .iter()
-        .map(|tool| {
-            let Some(map) = tool.as_object() else {
-                return tool.clone();
-            };
-            let is_flat = map.contains_key("parameters")
-                && !map.get("function").map(Value::is_object).unwrap_or(false);
-            if !is_flat {
-                return tool.clone();
-            }
-            let Some(parameters) = map.get("parameters") else {
-                return tool.clone();
-            };
-            let widened = inject_optional_enum_omission_sentinel(parameters);
-            if widened == *parameters {
-                return tool.clone();
-            }
-            let mut out = map.clone();
-            out.insert("parameters".into(), widened);
-            changed = true;
-            Value::Object(out)
-        })
-        .collect();
-    if !changed {
-        return tools.clone();
-    }
-    Value::Array(next)
-}
-
-/// `injectOptionalStringOmissionSentinel` — same treatment for optional,
-/// default-less plain string properties (no enum to widen).
-pub fn inject_optional_string_omission_sentinel(schema: &Value) -> Value {
-    let Some(map) = schema.as_object() else {
-        return schema.clone();
-    };
-    let Some(Value::Object(properties)) = map.get("properties") else {
-        return schema.clone();
-    };
-    let required = map.get("required");
-    let mut next = properties.clone();
-    let mut changed = false;
-    for (key, prop) in properties {
-        if !should_inject_string_null_omission(key, prop, required) {
-            continue;
-        }
-        let Some(prop_map) = prop.as_object() else {
-            continue;
-        };
-        next.insert(
-            key.clone(),
-            widen_string_property_for_null_omission(prop_map),
-        );
-        changed = true;
-    }
-    if !changed {
-        return schema.clone();
-    }
-    let mut out = map.clone();
-    out.insert("properties".into(), Value::Object(next));
-    Value::Object(out)
-}
-
-/// `injectOptionalStringOmissionForTools` — both wire shapes: Chat
-/// Completions `function.parameters` and the flat Responses `parameters`.
-pub fn inject_optional_string_omission_for_tools(tools: &Value) -> Value {
-    let Some(entries) = tools.as_array() else {
-        return tools.clone();
-    };
-    let mut changed = false;
-    let next: Vec<Value> = entries
-        .iter()
-        .map(|tool| {
-            let Some(map) = tool.as_object() else {
-                return tool.clone();
-            };
-            let mut out = map.clone();
-            if let Some(Value::Object(function)) = map.get("function") {
-                if let Some(parameters) = function.get("parameters") {
-                    let widened = inject_optional_string_omission_sentinel(parameters);
-                    if widened != *parameters {
-                        let mut function = function.clone();
-                        function.insert("parameters".into(), widened);
-                        out.insert("function".into(), Value::Object(function));
-                        changed = true;
-                    }
-                }
-                return Value::Object(out);
-            }
-            if let Some(parameters) = map.get("parameters") {
-                let widened = inject_optional_string_omission_sentinel(parameters);
-                if widened != *parameters {
-                    out.insert("parameters".into(), widened);
-                    changed = true;
-                }
-            }
-            Value::Object(out)
-        })
-        .collect();
-    if !changed {
-        return tools.clone();
-    }
-    Value::Array(next)
-}
-
-/// In-place form of the omission sentinels: widen only the properties that
-/// qualify, in the schema that is already there. The copying forms clone
-/// the whole tool catalogue per request even when nothing widens.
-fn inject_omission_sentinel_in_place(
+/// Widen the optional, default-less properties of one schema that
+/// `should_inject` selects, in place.
+pub(crate) fn inject_omission_sentinel_in_place(
     schema: &mut Value,
     should_inject: fn(&str, &Value, Option<&Value>) -> bool,
     widen: fn(&Map<String, Value>) -> Value,
@@ -1227,8 +714,8 @@ fn inject_omission_sentinel_in_place(
     changed
 }
 
-/// In-place [`inject_optional_enum_omission_for_tools`] (flat shape only).
-fn inject_optional_enum_omission_for_tools_in_place(tools: &mut Value) -> bool {
+/// Inject enum-omission sentinels in place (flat shape only).
+pub(crate) fn inject_optional_enum_omission_for_tools_in_place(tools: &mut Value) -> bool {
     let Some(entries) = tools.as_array_mut() else {
         return false;
     };
@@ -1253,8 +740,8 @@ fn inject_optional_enum_omission_for_tools_in_place(tools: &mut Value) -> bool {
     changed
 }
 
-/// In-place [`inject_optional_string_omission_for_tools`] (both shapes).
-fn inject_optional_string_omission_for_tools_in_place(tools: &mut Value) -> bool {
+/// Inject string-omission sentinels in place (both shapes).
+pub(crate) fn inject_optional_string_omission_for_tools_in_place(tools: &mut Value) -> bool {
     let Some(entries) = tools.as_array_mut() else {
         return false;
     };
@@ -1282,14 +769,6 @@ fn inject_optional_string_omission_for_tools_in_place(tools: &mut Value) -> bool
         }
     }
     changed
-}
-
-/// `sanitizeToolDescriptions` — the fork's per-tool sanitizer, mapped.
-pub fn sanitize_tool_descriptions(tools: &Value) -> Value {
-    let Some(entries) = tools.as_array() else {
-        return tools.clone();
-    };
-    Value::Array(entries.iter().map(sanitize_tool_description).collect())
 }
 
 /// `sanitizeToolId` — Anthropic accepts `[a-zA-Z0-9_-]` in `tool_use.id` only.
@@ -1411,52 +890,10 @@ fn requires_reasoning_replay(provider: &str, model: &str, allow_legacy_fallback:
         .any(|re| re.is_match(model).unwrap_or(false))
 }
 
-/// `injectEmptyReasoningContentForToolCalls` — an assistant turn that replays
-/// tool calls with no `reasoning_content` key at all is a 400 on those
-/// upstreams; an explicit empty string satisfies the contract.
-pub fn inject_empty_reasoning_content_for_tool_calls(
-    messages: &Value,
-    provider: &str,
-    model: &str,
-) -> Value {
-    if !requires_reasoning_replay(provider, model, true) {
-        return messages.clone();
-    }
-    let Some(entries) = messages.as_array() else {
-        return messages.clone();
-    };
-    let mut changed = false;
-    let next: Vec<Value> = entries
-        .iter()
-        .map(|message| {
-            let Some(map) = message.as_object() else {
-                return message.clone();
-            };
-            if map.get("role").and_then(Value::as_str) != Some("assistant") {
-                return message.clone();
-            }
-            let Some(calls) = map.get("tool_calls").and_then(Value::as_array) else {
-                return message.clone();
-            };
-            if calls.is_empty() || map.contains_key("reasoning_content") {
-                return message.clone();
-            }
-            let mut out = map.clone();
-            out.insert("reasoning_content".into(), Value::String(String::new()));
-            changed = true;
-            Value::Object(out)
-        })
-        .collect();
-    if !changed {
-        return messages.clone();
-    }
-    Value::Array(next)
-}
-
-/// In-place [`inject_empty_reasoning_content_for_tool_calls`]: the copying
-/// form cloned the entire message history per request to add one key to
-/// (usually) zero messages.
-fn inject_empty_reasoning_content_in_place(
+/// Inject empty `reasoning_content` in place: a copying form cloned the
+/// entire message history per request to add one key to (usually) zero
+/// messages, so only this form exists.
+pub(crate) fn inject_empty_reasoning_content_in_place(
     messages: &mut Value,
     provider: &str,
     model: &str,
