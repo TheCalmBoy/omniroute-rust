@@ -4,6 +4,7 @@ on:
   push:
     branches: [catchup/main, main]
     paths:
+      - "Cargo.toml"
       - "src-tauri/**"
       - "packaging/arch/gui/**"
       - "packaging/arch/build-gui-package.sh"
@@ -11,6 +12,7 @@ on:
       - ".github/workflows/tauri-gui.yml"
   pull_request:
     paths:
+      - "Cargo.toml"
       - "src-tauri/**"
       - "packaging/arch/gui/**"
       - "packaging/arch/build-gui-package.sh"
@@ -39,8 +41,9 @@ jobs:
           gw=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           gui=$(grep -m1 '^version' src-tauri/Cargo.toml | cut -d'"' -f2)
           conf=$(python3 -c "import json;print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
-          echo "gateway=$gw gui=$gui conf=$conf"
-          [ "$gw" = "$gui" ] && [ "$gw" = "$conf" ]
+          pkg=$(grep -m1 '^pkgver=' packaging/arch/gui/PKGBUILD | cut -d= -f2)
+          echo "gateway=$gw gui=$gui conf=$conf pkgbuild=$pkg"
+          [ "$gw" = "$gui" ] && [ "$gw" = "$conf" ] && [ "$gw" = "$pkg" ]
       - name: Install WebKitGTK deps
         run: |
           sudo apt-get update
@@ -53,6 +56,6 @@ jobs:
         with:
           workspaces: src-tauri
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
-      - name: cargo check (shell)
+      - name: cargo test (shell)
         working-directory: src-tauri
-        run: cargo check --release --locked
+        run: cargo test --locked
