@@ -1842,12 +1842,10 @@ pub fn apply_connection(
     // token, so it must be a well-formed http(s) URL with no embedded
     // credentials, and the client-auth method must be one we speak.
     if let Some(token_url) = conn.oauth.token_url() {
-        // OAuth token endpoints receive refresh tokens: never internal,
-        // even on an allow-internal connection.
-        crate::server::providers_admin::validate_base_url(
-            token_url,
-            crate::server::providers_admin::SsrfPolicy::PublicOnly,
-        )
+        // OAuth token endpoints receive refresh tokens: internal only
+        // when the operator opted this connection into allow-internal
+        // (self-hosted OAuth), same policy as its base URL.
+        crate::server::providers_admin::validate_base_url(token_url, conn.ssrf_policy())
         .map_err(|e| format!("connection '{}' has an invalid oauth tokenUrl: {e}", conn.id))?;
     }
     if let Some(method) = conn

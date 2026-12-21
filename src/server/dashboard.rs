@@ -4209,7 +4209,7 @@ pub async fn cache_health(
 /// gateway-wide custom system prompt (parity: the original's API 端点 page).
 pub async fn endpoints_overview(
     State(state): State<Arc<AppState>>,
-    ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
+    remote: Option<ConnectInfo<std::net::SocketAddr>>,
     headers: HeaderMap,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
@@ -4295,10 +4295,12 @@ pub async fn endpoints_overview(
     // peer (loopback or OMNIROUTE_TRUSTED_PROXIES); otherwise a caller
     // could spoof the public base URL the dashboard hands out. The
     // Host header itself already passed the allowlist guard.
-    let trusted_peer = crate::server::auth::is_trusted_proxy_peer(
-        remote.ip(),
-        &state.config.trusted_proxies,
-    );
+    let trusted_peer = remote.is_some_and(|remote| {
+        crate::server::auth::is_trusted_proxy_peer(
+            remote.0.ip(),
+            &state.config.trusted_proxies,
+        )
+    });
     let forwarded_scheme = if trusted_peer {
         headers
             .get("x-forwarded-proto")

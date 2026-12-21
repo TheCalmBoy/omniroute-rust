@@ -308,7 +308,7 @@ async fn backup_filter_is_server_side_and_typo_fails_closed() {
     let (status, body) = gw
         .call(
             reqwest::Method::GET,
-            &format!("/v1/backup/{id}?documents=settings.json"),
+            &format!("/v1/backup/{id}?full=1&documents=settings.json"),
             Some(&token),
             None,
         )

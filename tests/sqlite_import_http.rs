@@ -195,7 +195,7 @@ async fn sqlite_import_blocks_without_key_and_imports_with_it() {
 async fn unified_restore_detects_sqlite_by_magic_and_cleans_temp() {
     // Pedro's TS database is 1 GB: the cap must clear it, and restore must
     // stream to disk rather than hold the body in RAM.
-    assert_eq!(omniroute_rust::server::sqlite_import::MAX_SQLITE_BYTES, 0); // unlimited
+    assert!(omniroute_rust::server::sqlite_import::MAX_SQLITE_BYTES >= 16 * 1024 * 1024 * 1024);
     let gw = spawn().await;
     let token = gw.login().await;
     let res = reqwest::Client::new()

@@ -225,7 +225,7 @@ fn startup_rejects_missing_oauth_client_before_binding() {
         ..Default::default()
     }).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_omniroute"))
-        .args(["serve", "--port", "0"])
+        .args(["serve", "--port", "18923"])
         .env("OMNIROUTE_DATA_DIR", dir.path())
         .env_remove("CODEX_OAUTH_CLIENT_ID")
         .env_remove("ANTIGRAVITY_OAUTH_CLIENT_ID")

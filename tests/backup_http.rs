@@ -810,7 +810,7 @@ async fn export_filter_and_no_store_headers() {
         .unwrap()
         .to_string();
     let (s, hdr, _) = gw
-        .call(reqwest::Method::GET, &format!("/v1/backup/{id}"), Some(&token), None)
+        .call(reqwest::Method::GET, &format!("/v1/backup/{id}?full=1"), Some(&token), None)
         .await;
     assert_eq!(s, 200);
     assert_eq!(

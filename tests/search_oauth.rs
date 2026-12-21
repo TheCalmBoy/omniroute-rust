@@ -205,7 +205,7 @@ async fn search_translation_failover_allowlist_and_back_compat() {
         ("openai-compatible-mock", format!("{mock}/compat"), "k-compat"),
     ] {
         let r = mgmt(client.post(format!("{gw}/v1/provider-connections")))
-            .json(&json!({"provider": provider, "baseUrl": base, "apiKey": key}))
+            .json(&json!({"provider": provider, "baseUrl": base, "apiKey": key, "allowInternal": true}))
             .send()
             .await
             .unwrap();
@@ -377,6 +377,7 @@ async fn generic_oauth_refresh_rotation_single_flight_and_recovery() {
             "id": "conn-oauth",
             "provider": "openai-compatible-oauth",
             "baseUrl": format!("{mock}/compat"),
+            "allowInternal": true,
             "models": ["mock-model"],
             "oauth": {
                 "access_token": "old-access",

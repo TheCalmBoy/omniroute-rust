@@ -39,7 +39,7 @@ async fn spawn(allowed_hosts: Vec<String>) -> Gateway {
 }
 
 #[tokio::test]
-async fn host_allowlist_blocks_rebinding_names_but_not_bearer_clients() {
+async fn host_allowlist_blocks_rebinding_names_even_with_bearer_header() {
     let gw = spawn(vec!["gw.example.com".into()]).await;
     let client = reqwest::Client::new();
 
@@ -62,8 +62,9 @@ async fn host_allowlist_blocks_rebinding_names_but_not_bearer_clients() {
         .unwrap();
     assert_eq!(resp.status(), 200, "allowlisted Host passes");
 
-    // Bearer clients skip the guard (cross-origin pages cannot attach
-    // the header without a passing preflight).
+    // A syntactic Bearer header does not skip the guard: a rebinding
+    // page can attach one, then log in with the default password.
+    // API clients on arbitrary hostnames use the allowlist.
     let resp = client
         .get(format!("{}/v1/models", gw.base))
         .header("host", "api.somewhere.example")
@@ -71,7 +72,15 @@ async fn host_allowlist_blocks_rebinding_names_but_not_bearer_clients() {
         .send()
         .await
         .unwrap();
-    assert_ne!(resp.status(), 403, "bearer request is not Host-guarded");
+    assert_eq!(resp.status(), 403, "bearer header must not skip Host guard");
+    let resp = client
+        .get(format!("{}/v1/models", gw.base))
+        .header("host", "gw.example.com")
+        .bearer_auth("master-test-key")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(resp.status(), 403, "allowlisted Host passes for bearer clients");
 }
 
 #[tokio::test]

@@ -2340,6 +2340,7 @@ async fn opencode_free_probes_share_one_session_per_provider() {
             "name": "zen probe",
             "api_key": "sk-probe",
             "base_url": format!("{mock_base}/zen-accounts/v1"),
+            "allowInternal": true,
             "models": ["zen-test-free", "big-pickle"],
             "enabled": true
         }))
@@ -2408,6 +2409,7 @@ async fn opencode_free_probe_falls_back_to_a_warm_session() {
             "name": "zen probe",
             "api_key": "sk-probe",
             "base_url": format!("{mock_base}/zen-accounts/v1"),
+            "allowInternal": true,
             "models": ["zen-test-free"],
             "enabled": true
         }))
@@ -5133,6 +5135,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "primary",
             "api_key": "k-first",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "models": ["m-one", "m-two"],
             "hidden_models": ["m-two"],
             "enabled": true
@@ -5149,6 +5152,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "backup",
             "api_key": "k-second",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "models": ["m-one", "m-two"],
             "enabled": true
         }))
@@ -5172,6 +5176,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "third",
             "api_key": "k-third",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "models": ["m-one", "m-two"],
             "hidden_models": [],
             "enabled": true
@@ -5201,6 +5206,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "live relay",
             "api_key": "k-live",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "enabled": true
         }))
         .send().await.unwrap();
@@ -5263,6 +5269,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
                 "name": "authcheck",
                 "api_key": key,
                 "base_url": format!("{mock_base}/authcheck/v1"),
+                "allowInternal": true,
                 "enabled": true
             }))
             .send().await.unwrap();
@@ -5292,6 +5299,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "sync",
             "api_key": "k",
             "base_url": format!("{mock_base}/sync/v1"),
+            "allowInternal": true,
             "enabled": true
         }))
         .send().await.unwrap();
@@ -5323,6 +5331,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "empty sync",
             "api_key": "k",
             "base_url": format!("{mock_base}/emptysync/v1"),
+            "allowInternal": true,
             "enabled": true
         }))
         .send().await.unwrap();
@@ -5348,6 +5357,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             "name": "manual",
             "api_key": "k",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "models": ["manual-delete-me", "manual/delete-me", "manual-keep-me"],
             "enabled": true
         }))
@@ -5530,6 +5540,7 @@ async fn creating_a_connection_syncs_models_without_waiting_for_the_ttl() {
             "name": "immediate sync",
             "api_key": "k-immediate",
             "base_url": format!("{mock_base}/sync/v1"),
+            "allowInternal": true,
             "enabled": true
         }))
         .send()
@@ -6201,6 +6212,7 @@ async fn compatible_custom_chat_path_override() {
             "name": "custom path",
             "api_key": "k",
             "base_url": format!("{mock_base}/custom-chat-path/v1"),
+            "allowInternal": true,
             "chat_path": "/endpoint",
             "models": ["m"],
             "enabled": true
@@ -6236,6 +6248,7 @@ async fn compatible_custom_chat_path_override() {
             "name": "bad path",
             "api_key": "k",
             "base_url": format!("{mock_base}/beta/v1"),
+            "allowInternal": true,
             "chat_path": "endpoint",
             "models": ["m"],
             "enabled": true

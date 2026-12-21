@@ -1002,7 +1002,8 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                                     | "text_editor_code_execution_tool_result"
                                     | "tool_search_tool_result"
                                     | "mcp_tool_use" | "mcp_tool_result"
-                                    | "container_upload"
+                                    | "container_upload" | "tool-call" | "toolCall"
+                                    | "function_call"
                             ) {
                                 return Err(ApiError::unsupported_param(
                                     "messages",
@@ -2777,7 +2778,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let message = if quota_gated {
         format!("quota exhausted ({})", quota_gate.reason())
     } else if let Some(e) = &terminal {
-        e.message.clone()
+        // A subscription-quota skip is user-actionable (wait for reset /
+        // pick another model), unlike the other skipped-candidate
+        // internals: name it beside the terminal verdict.
+        let quota_skips: Vec<&str> = skipped
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.contains("subscription quota exhausted"))
+            .collect();
+        if quota_skips.is_empty() {
+            e.message.clone()
+        } else {
+            format!("{}; skipped: {}", e.message, quota_skips.join(", "))
+        }
     } else {
         format!("model '{}' is temporarily unavailable", req.model_str)
     };
