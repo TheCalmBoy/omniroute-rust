@@ -1306,8 +1306,72 @@ pub fn upstream_error_with_text(
         {
             error.etype = etype.to_string();
         }
+        // Param / request id / details: clients branch on param, support
+        // correlates on request id, and details carry the field-level
+        // verdict. All bounded and secret-scrubbed; a wrapper shape
+        // ({error:{error:{...}}}) is unwrapped one level.
+        let inner = b
+            .pointer("/error/error")
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| b.get("error").unwrap_or(b));
+        if let Some(param) = inner
+            .get("param")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty() && v.len() <= 128)
+        {
+            error.param = Some(param.to_string());
+        }
+        error.upstream_request_id = [
+            "/error/request_id",
+            "/error/requestId",
+            "/request_id",
+            "/requestId",
+            "/error/id",
+        ]
+        .iter()
+        .find_map(|ptr| b.pointer(ptr).and_then(|v| v.as_str()))
+        .filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_whitespace))
+        .map(str::to_string);
+        if let Some(details) = inner.get("details").or_else(|| inner.get("errors")) {
+            let scrubbed = scrub_error_details(details, 0);
+            if scrubbed.to_string().len() <= 2048 {
+                error.details = Some(scrubbed);
+            }
+        }
     }
     error
+}
+
+/// Recursively scrub structured error detail: secret-shaped keys drop,
+/// strings bound, depth/size cap. Detail is diagnostic, never a channel
+/// for credentials an upstream echoed back.
+fn scrub_error_details(value: &Value, depth: usize) -> Value {
+    if depth > 4 {
+        return Value::Null;
+    }
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| {
+                    let k = k.to_ascii_lowercase();
+                    !["key", "token", "secret", "password", "authorization", "credential"]
+                        .iter()
+                        .any(|bad| k.contains(bad))
+                })
+                .take(32)
+                .map(|(k, v)| (k.clone(), scrub_error_details(v, depth + 1)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .take(32)
+                .map(|v| scrub_error_details(v, depth + 1))
+                .collect(),
+        ),
+        Value::String(text) => Value::String(text.chars().take(300).collect()),
+        other => other.clone(),
+    }
 }
 
 /// Standard OpenAI/Anthropic error types worth preserving verbatim.

@@ -199,8 +199,14 @@ impl LrcConfig {
                 cfg.dedupe_results = false;
                 cfg.schema_mode = SchemaMode::Spec;
             }
-            Profile::Balanced => {}
+            Profile::Balanced => {
+                // Balanced is the default profile: retiring historical
+                // tool arguments discards content irreversibly, so it
+                // belongs to Aggressive/Extreme only.
+                cfg.retire_args = false;
+            }
             Profile::Aggressive => {
+                cfg.retire_args = true;
                 cfg.schema_mode = SchemaMode::Stub;
                 cfg.trim_assistant_text = true;
                 cfg.recent_turns = 3;
@@ -842,7 +848,9 @@ mod tests {
             {"role":"assistant","content":"ok"},{"role":"user","content":"go"},
             {"role":"assistant","content":"ok"},{"role":"user","content":"go"},
             {"role":"assistant","content":"ok"},{"role":"user","content":"finish"}]});
-        let outcome = apply(&body, &cfg()).expect("applies");
+        // Arg retirement is Aggressive+ only now; Balanced (default)
+        // must not discard historical tool arguments.
+        let outcome = apply(&body, &LrcConfig::preset(Profile::Aggressive)).expect("applies");
         let args = outcome.body["messages"][1]["tool_calls"][0]["function"]["arguments"]
             .as_str()
             .unwrap();

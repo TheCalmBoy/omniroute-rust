@@ -195,6 +195,9 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             };
             data.push(json!({
                 "id": full,
+                "object": "model",
+                "created": 0,
+                "owned_by": id,
                 "gatewayId": gateway_id,
                 "prefix": prefix,
                 "name": m,
@@ -356,6 +359,9 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             let max_tokens = caps.iter().filter(|c| c.output_known).map(|c| c.max_output_tokens).max();
             data.push(json!({
                 "id": name,
+                "object": "model",
+                "created": 0,
+                "owned_by": "combo",
                 "name": name,
                 "provider": "combo",
                 "contextLength": context_length,
@@ -382,6 +388,54 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     }
     let body = json!({"object": "list", "data": data});
     (axum::http::StatusCode::OK, axum::Json(body)).into_response()
+}
+
+/// `GET /v1/models/{id}` — one model object from the same listing the
+/// caller may see (allow-list filtered), or a documented 404.
+pub async fn get_one(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let resp = list(State(state), headers).await.into_response();
+    if resp.status() != axum::http::StatusCode::OK {
+        return resp;
+    }
+    let bytes = match axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(_) => {
+            return crate::errors::ApiError::new(500, "model listing unavailable")
+                .into_response()
+        }
+    };
+    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
+    let found = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter().find(|row| {
+                row.get("id").and_then(Value::as_str) == Some(id.as_str())
+                    || row.get("gatewayId").and_then(Value::as_str) == Some(id.as_str())
+            })
+        })
+        .cloned();
+    match found {
+        Some(row) => (axum::http::StatusCode::OK, axum::Json(row)).into_response(),
+        None => {
+            let mut e = crate::errors::ApiError::new(
+                404,
+                format!(
+                    "model '{}' was not found",
+                    id.chars()
+                        .filter(|c| !c.is_control())
+                        .take(128)
+                        .collect::<String>()
+                ),
+            );
+            e.param = Some("model".into());
+            e.into_response()
+        }
+    }
 }
 
 /// `GET /v1/model-catalog/choices` — every model and combo an operator may put

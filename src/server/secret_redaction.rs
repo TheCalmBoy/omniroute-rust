@@ -1516,23 +1516,105 @@ fn kind_from_label(label: &str) -> String {
     }
 }
 
-/// Fields whose string values are identifiers, not content: masking them
-/// would break routing/shape instead of protecting a secret.
-fn is_identifier_field(key: &str) -> bool {
-    matches!(
-        key,
-        "model" | "role" | "type" | "id" | "name" | "tool_call_id" | "finish_reason"
-    )
+/// Is this JSON key name itself a secret context? Structured payloads
+/// (`{"metadata": {"password": "hunter2..."}}`, tool-call argument
+/// objects, schema defaults) carry the context in the key, not in
+/// `password:` prose the shape detector can see.
+fn secret_key_kind(key: &str) -> Option<&'static str> {
+    let k = key.to_ascii_lowercase().replace('-', "_");
+    if matches!(
+        k.as_str(),
+        "password" | "passwd" | "pwd" | "passphrase" | "pin"
+    ) || k.ends_with("_password")
+        || k.ends_with("_passphrase")
+    {
+        return Some("password");
+    }
+    if k.contains("api_key")
+        || k.contains("apikey")
+        || k.contains("client_secret")
+        || k.contains("secret_key")
+        || k.contains("access_token")
+        || k.contains("auth_token")
+        || k.contains("refresh_token")
+        || k.contains("private_key")
+        || k.contains("access_key")
+        || k == "secret"
+        || k.ends_with("_secret")
+        || k == "token"
+        || k.ends_with("_token")
+        || k == "authorization"
+        || k == "credential"
+        || k == "credentials"
+        || k.contains("session_key")
+        || k.contains("signing_key")
+    {
+        return Some("generic");
+    }
+    None
+}
+
+fn mask_secret_value(
+    value: &mut Value,
+    kind: &str,
+    cfg: &SecretRedactionConfig,
+    vault: &mut Vault,
+    taken: &HashSet<String>,
+) {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.len() >= 4
+                && !looks_like_placeholder(trimmed)
+                && !trimmed.starts_with("[SECRET:")
+                && !trimmed.starts_with("data:")
+            {
+                let label = vault.label_for(trimmed, kind, &cfg.label_style, taken);
+                vault.kinds.push(kind.to_string());
+                *s = label;
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                mask_secret_value(row, kind, cfg, vault, taken);
+            }
+        }
+        Value::Object(object) => {
+            // Schema-shaped value under a secret-named property:
+            // default/example/const/enum carry the literal secret.
+            for (key, slot) in object.iter_mut() {
+                if matches!(key.as_str(), "default" | "example" | "const" | "enum") {
+                    mask_secret_value(slot, kind, cfg, vault, taken);
+                } else {
+                    mask_value(slot, cfg, vault, taken);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault, taken: &HashSet<String>) {
     match value {
         Value::String(s) => {
-            // Embedded media (data URLs) is not prompt text; base64 can
-            // accidentally match token shapes.
-            if !s.starts_with("data:") {
-                *s = vault.mask_text(s, cfg, taken);
+            if s.starts_with("data:") {
+                return;
             }
+            // Tool-call arguments and other JSON-in-a-string payloads:
+            // parse and mask structurally so key context inside the
+            // string is honoured, then reserialize only if changed.
+            let trimmed = s.trim_start();
+            if (trimmed.starts_with('{') || trimmed.starts_with('[')) && s.len() < 1_000_000 {
+                if let Ok(mut parsed) = serde_json::from_str::<Value>(s) {
+                    let before = parsed.clone();
+                    mask_value(&mut parsed, cfg, vault, taken);
+                    if parsed != before {
+                        *s = parsed.to_string();
+                        return;
+                    }
+                }
+            }
+            *s = vault.mask_text(s, cfg, taken);
         }
         Value::Array(rows) => {
             for row in rows {
@@ -1540,10 +1622,32 @@ fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault,
             }
         }
         Value::Object(object) => {
-            for (key, slot) in object.iter_mut() {
-                if is_identifier_field(key) {
-                    continue;
+            // A secret used as a JSON key itself.
+            let secret_keys: Vec<String> = object
+                .keys()
+                .filter(|k| !detect(k, &cfg.categories).is_empty())
+                .cloned()
+                .collect();
+            for key in secret_keys {
+                if let Some(slot) = object.remove(&key) {
+                    let masked_key = vault.mask_text(&key, cfg, taken);
+                    object.insert(masked_key, slot);
                 }
+            }
+            for (key, slot) in object.iter_mut() {
+                if let Some(kind) = secret_key_kind(key) {
+                    let category_ok = if kind == "password" {
+                        cfg.categories.passwords
+                    } else {
+                        cfg.categories.generic
+                    };
+                    if category_ok {
+                        mask_secret_value(slot, kind, cfg, vault, taken);
+                        continue;
+                    }
+                }
+                // Identifier fields keep their value unless it is
+                // itself secret-shaped (a key pasted as a tool name).
                 mask_value(slot, cfg, vault, taken);
             }
         }
@@ -1564,10 +1668,7 @@ fn exact_mask_value(value: &mut Value, vault: &mut Vault) {
             }
         }
         Value::Object(object) => {
-            for (key, slot) in object.iter_mut() {
-                if is_identifier_field(key) {
-                    continue;
-                }
+            for (_key, slot) in object.iter_mut() {
                 exact_mask_value(slot, vault);
             }
         }
@@ -1911,8 +2012,11 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
 #[derive(Clone, Copy, PartialEq)]
 enum DeltaKind {
     OpenAiContent,
+    OpenAiToolArgs,
     AnthropicText,
+    AnthropicInputJson,
     ResponsesDelta,
+    ResponsesToolArgs,
 }
 
 struct Queued {
@@ -1955,13 +2059,35 @@ impl RestoreState {
         }
         match delta_text(&json) {
             Some((kind, text)) => {
+                let is_tool = matches!(
+                    kind,
+                    DeltaKind::OpenAiToolArgs
+                        | DeltaKind::AnthropicInputJson
+                        | DeltaKind::ResponsesToolArgs
+                );
+                if is_tool && !outcome.restore_tool_args {
+                    self.flush(outcome);
+                    self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+                    return;
+                }
+                // A new delta kind (content -> tool args) must not
+                // merge pending text across the boundary.
+                if self.queue.last().is_some_and(|q| q.kind != kind) {
+                    self.flush(outcome);
+                }
                 self.pending_text.push_str(&text);
                 self.queue.push(Queued { prefix, json, kind });
                 self.emit_safe(outcome);
             }
             None => {
                 self.flush(outcome);
-                self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+                // Terminal/complete events (output_item.done with full
+                // arguments, message_stop payloads) can carry labels
+                // too; restore structurally, honouring tool-args flag.
+                let mut json = json;
+                restore_value(&mut json, outcome, false);
+                self.outbox
+                    .push_back(bytes::Bytes::from(format!("{prefix}data: {json}\n\n")));
             }
         }
     }
@@ -2065,8 +2191,27 @@ fn delta_text(json: &Value) -> Option<(DeltaKind, String)> {
     // attributing text to the wrong choice).
     if let Some(choices) = json.get("choices").and_then(Value::as_array) {
         if choices.len() == 1 {
-            if let Some(content) = choices[0]
-                .get("delta")
+            let delta = choices[0].get("delta");
+            if let Some(content) = delta
+                .and_then(|d| d.get("content"))
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty())
+            {
+                return Some((DeltaKind::OpenAiContent, content.to_string()));
+            }
+            // Streaming tool arguments: labels split across argument
+            // deltas were never restored, so agents received the label
+            // instead of the secret in the tool call.
+            if let Some(args) = delta
+                .and_then(|d| d.get("tool_calls"))
+                .and_then(Value::as_array)
+                .and_then(|calls| calls.first())
+                .and_then(|call| call.pointer("/function/arguments"))
+                .and_then(Value::as_str)
+            {
+                return Some((DeltaKind::OpenAiToolArgs, args.to_string()));
+            }
+            if let Some(content) = delta
                 .and_then(|d| d.get("content"))
                 .and_then(Value::as_str)
             {
@@ -2082,9 +2227,21 @@ fn delta_text(json: &Value) -> Option<(DeltaKind, String)> {
                 return Some((DeltaKind::AnthropicText, text.to_string()));
             }
         }
+        if delta.get("type").and_then(Value::as_str) == Some("input_json_delta") {
+            if let Some(text) = delta.get("partial_json").and_then(Value::as_str) {
+                return Some((DeltaKind::AnthropicInputJson, text.to_string()));
+            }
+        }
         // Responses: {"type":"response.output_text.delta","delta":"…"}
         if let Some(text) = delta.as_str() {
-            return Some((DeltaKind::ResponsesDelta, text.to_string()));
+            let kind = if json.get("type").and_then(Value::as_str)
+                == Some("response.function_call_arguments.delta")
+            {
+                DeltaKind::ResponsesToolArgs
+            } else {
+                DeltaKind::ResponsesDelta
+            };
+            return Some((kind, text.to_string()));
         }
     }
     None
@@ -2103,12 +2260,35 @@ fn set_delta_text(json: &mut Value, kind: DeltaKind, text: &str) {
                 *slot = Value::String(text.to_string());
             }
         }
+        DeltaKind::OpenAiToolArgs => {
+            if let Some(slot) = json
+                .get_mut("choices")
+                .and_then(Value::as_array_mut)
+                .and_then(|c| c.first_mut())
+                .and_then(|c| c.get_mut("delta"))
+                .and_then(|d| d.get_mut("tool_calls"))
+                .and_then(Value::as_array_mut)
+                .and_then(|calls| calls.first_mut())
+                .and_then(|call| call.get_mut("function"))
+                .and_then(|f| f.get_mut("arguments"))
+            {
+                *slot = Value::String(text.to_string());
+            }
+        }
         DeltaKind::AnthropicText => {
             if let Some(slot) = json.get_mut("delta").and_then(|d| d.get_mut("text")) {
                 *slot = Value::String(text.to_string());
             }
         }
-        DeltaKind::ResponsesDelta => {
+        DeltaKind::AnthropicInputJson => {
+            if let Some(slot) = json
+                .get_mut("delta")
+                .and_then(|d| d.get_mut("partial_json"))
+            {
+                *slot = Value::String(text.to_string());
+            }
+        }
+        DeltaKind::ResponsesDelta | DeltaKind::ResponsesToolArgs => {
             if let Some(slot) = json.get_mut("delta") {
                 *slot = Value::String(text.to_string());
             }
@@ -3172,4 +3352,29 @@ mod tests {
         assert!(reloaded.enabled);
         assert_eq!(reloaded.counters.get("openai"), Some(&2));
     }
+
+    #[test]
+    fn roxy1_structured_secret_keys_and_tool_arg_json_masked() {
+        let mut body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"password": "correcthorsebatterystaple"},
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {
+                "type": "object",
+                "properties": {"api_key": {"type": "string", "default": "tok-default-value-1234"}}}}}],
+            "tool_calls": [{"function": {"name": "f",
+                "arguments": "{\"client_secret\": \"shhh-secret-value-99\", \"n\": 1}"}}]
+        });
+        let vault = mask(&mut body, &cfg());
+        let text = body.to_string();
+        assert!(!text.contains("correcthorsebatterystaple"), "{text}");
+        assert!(!text.contains("tok-default-value-1234"), "{text}");
+        assert!(!text.contains("shhh-secret-value-99"), "{text}");
+        assert!(vault.count() >= 3);
+        // Restore puts the structured values back.
+        let outcome = MaskOutcome { vault, restore: true, restore_tool_args: true };
+        let mut restored = body.clone();
+        restore_value(&mut restored, &outcome, false);
+        assert_eq!(restored["metadata"]["password"], "correcthorsebatterystaple");
+    }
+
 }

@@ -50,7 +50,13 @@ pub fn resolve_bare_model(model: &str) -> Option<(&'static str, String)> {
             "haiku" => ("anthropic", "claude-haiku-4-5-20251001".into()),
             _ => ("anthropic", m.to_string()),
         }
-    } else if m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("chatgpt-") {
+    } else if m.starts_with("gpt-") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4") || m.starts_with("chatgpt-")
+        // Aux-surface bare ids clients send without a provider prefix:
+        // embeddings / images / speech / transcription / moderation.
+        || m.starts_with("text-embedding-") || m.starts_with("dall-e-")
+        || m.starts_with("tts-") || m.starts_with("whisper-")
+        || m.starts_with("omni-moderation-") || m.starts_with("text-moderation-")
+    {
         ("openai", m.to_string())
     } else if m.starts_with("gemini-") {
         ("gemini", m.to_string())
@@ -214,4 +220,13 @@ mod tests {
         assert_eq!(p.provider, None);
         assert_eq!(p.model, "accounts/fireworks/models/llama-v3");
     }
+
+    #[test]
+    fn roxy1_bare_aux_models_resolve_to_openai() {
+        for model in ["text-embedding-3-small", "dall-e-3", "tts-1", "whisper-1",
+                      "omni-moderation-latest"] {
+            assert_eq!(parse_model(model).provider.as_deref(), Some("openai"), "{model}");
+        }
+    }
+
 }

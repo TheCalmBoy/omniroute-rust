@@ -29,6 +29,17 @@ pub async fn method_not_allowed(
         .into_response_for(crate::format::detect_format_from_endpoint(uri.path()))
 }
 
+/// Webhooks have no delivery engine in this gateway. A 501 with a
+/// stable code is the honest stub; the dashboard/docs claim no more.
+pub async fn webhooks_not_implemented() -> axum::response::Response {
+    let mut e = ApiError::new(
+        501,
+        "webhooks are not implemented: this gateway has no webhook delivery engine",
+    );
+    e.code = "not_implemented".into();
+    e.into_response()
+}
+
 /// Hard bounds on one combo-test execute run. Candidates × sibling
 /// accounts is otherwise unbounded (a 1024-step combo over many accounts),
 /// and each probe is a real upstream request: cap the total number of

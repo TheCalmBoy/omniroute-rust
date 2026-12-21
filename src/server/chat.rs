@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 fn parse_body(bytes: &Bytes) -> Result<Value, ApiError> {
-    serde_json::from_slice(bytes).map_err(|e| ApiError::new(400, format!("invalid JSON body: {e}")))
+    crate::server::body::parse_json_body(bytes)
 }
 
 fn extract_model(body: &Value) -> Result<String, ApiError> {
@@ -364,58 +364,164 @@ fn resolve_passthrough_provider(
     Err(ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header"))
 }
 
-/// Crude multipart scan: find the `model` field value in a multipart body.
-fn extract_multipart_model(body: &[u8]) -> Option<String> {
-    let marker = b"name=\"model\"";
-    let idx = body.windows(marker.len()).position(|w| w == marker)?;
-    let after = &body[idx + marker.len()..];
-    // skip past the header separator, the value runs until CRLF
-    let b = after;
-    // skip past the header separator (CRLF CRLF), then the value runs until CRLF
-    let sep = b.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let mut value: Vec<u8> = Vec::new();
-    let mut i = sep + 4;
-    while i < b.len() {
-        if b[i] == b'\r' && i + 1 < b.len() && b[i + 1] == b'\n' {
+/// One parsed multipart part: byte ranges into the original body.
+struct MultipartPart {
+    name: String,
+    is_file: bool,
+    value_start: usize,
+    value_end: usize,
+}
+
+/// Parse multipart framing by boundary. The old crude scan searched
+/// for `name="model"` anywhere in the body, so file *content*
+/// containing that marker hijacked routing, and the rewrite could
+/// splice into file bytes. Here only real part headers count, file
+/// parts are never treated as fields, and every byte outside the
+/// rewritten value is preserved exactly.
+fn parse_multipart_parts(body: &[u8], boundary: &str) -> Vec<MultipartPart> {
+    let delim = format!("--{boundary}");
+    let delim = delim.as_bytes();
+    let mut parts = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = find_subslice(&body[pos..], delim) {
+        let after = pos + rel + delim.len();
+        // Closing delimiter `--boundary--`.
+        if body[after..].starts_with(b"--") {
             break;
         }
-        value.push(b[i]);
-        i += 1;
+        // Part headers start after CRLF (or LF) and end at blank line.
+        let header_start = if body[after..].starts_with(b"\r\n") {
+            after + 2
+        } else if body[after..].starts_with(b"\n") {
+            after + 1
+        } else {
+            pos = after;
+            continue;
+        };
+        let Some(sep_rel) = find_subslice(&body[header_start..], b"\r\n\r\n") else {
+            break;
+        };
+        let headers = String::from_utf8_lossy(&body[header_start..header_start + sep_rel])
+            .to_ascii_lowercase();
+        let value_start = header_start + sep_rel + 4;
+        // Value runs to CRLF + delimiter.
+        let mut terminator = Vec::with_capacity(delim.len() + 2);
+        terminator.extend_from_slice(b"\r\n");
+        terminator.extend_from_slice(delim);
+        let Some(end_rel) = find_subslice(&body[value_start..], &terminator) else {
+            break;
+        };
+        let value_end = value_start + end_rel;
+        if let Some(name) = disposition_param(&headers, "name") {
+            parts.push(MultipartPart {
+                is_file: disposition_param(&headers, "filename").is_some(),
+                name,
+                value_start,
+                value_end,
+            });
+        }
+        pos = value_end + 2;
     }
-    let s = String::from_utf8_lossy(&value).to_string();
-    if s.is_empty() {
+    parts
+}
+
+fn disposition_param(headers: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=\"");
+    let start = headers.find(&needle)? + needle.len();
+    let end = headers[start..].find('"')? + start;
+    Some(headers[start..end].to_string())
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w == needle)
+}
+
+/// Boundary from the Content-Type header, else inferred from the
+/// body's first delimiter line.
+fn multipart_boundary(body: &[u8], content_type: Option<&str>) -> Option<String> {
+    if let Some(ct) = content_type {
+        for param in ct.split(';') {
+            let param = param.trim();
+            if let Some(v) = param.strip_prefix("boundary=") {
+                let v = v.trim().trim_matches('"');
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    let first_line = body.split(|b| *b == b'\n').next()?;
+    let line = std::str::from_utf8(first_line).ok()?.trim_end_matches('\r');
+    line.strip_prefix("--")
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+}
+
+fn extract_multipart_model(body: &[u8]) -> Option<String> {
+    extract_multipart_field(body, None, "model")
+}
+
+fn extract_multipart_field(body: &[u8], content_type: Option<&str>, field: &str) -> Option<String> {
+    let boundary = multipart_boundary(body, content_type)?;
+    let parts = parse_multipart_parts(body, &boundary);
+    let part = parts.iter().find(|p| p.name == field && !p.is_file)?;
+    let value = String::from_utf8_lossy(&body[part.value_start..part.value_end])
+        .trim()
+        .to_string();
+    if value.is_empty() {
         None
     } else {
-        Some(s)
+        Some(value)
     }
 }
 
-/// Replace the value of one multipart field in place, leaving every other byte
-/// (including the file part and the boundary) untouched.
-///
-/// Returns `None` when the field is absent or the framing is not the
-/// `name="x"` / CRLF-CRLF / value / CRLF shape this scan understands, so the
-/// caller can fall back to relaying the original body rather than risk
-/// corrupting it.
+/// Replace the value of one non-file multipart field, leaving every
+/// other byte (file parts, boundaries, headers) untouched.
 fn rewrite_multipart_field(body: &[u8], field: &str, new_value: &str) -> Option<Vec<u8>> {
-    let marker = format!("name=\"{field}\"");
-    let idx = body
-        .windows(marker.len())
-        .position(|w| w == marker.as_bytes())?;
-    let sep_rel = body[idx..].windows(4).position(|w| w == b"\r\n\r\n")?;
-    let val_start = idx + sep_rel + 4;
-    let val_len = body[val_start..].windows(2).position(|w| w == b"\r\n")?;
+    let boundary = multipart_boundary(body, None)?;
+    let parts = parse_multipart_parts(body, &boundary);
+    let part = parts.iter().find(|p| p.name == field && !p.is_file)?;
     let mut out = Vec::with_capacity(body.len() + new_value.len());
-    out.extend_from_slice(&body[..val_start]);
+    out.extend_from_slice(&body[..part.value_start]);
     out.extend_from_slice(new_value.as_bytes());
-    out.extend_from_slice(&body[val_start + val_len..]);
+    out.extend_from_slice(&body[part.value_end..]);
     Some(out)
 }
 
 /// Whether a multipart body carries a part with this field name.
 fn multipart_has_field(body: &[u8], field: &str) -> bool {
-    let marker = format!("name=\"{field}\"");
-    body.windows(marker.len()).any(|w| w == marker.as_bytes())
+    let Some(boundary) = multipart_boundary(body, None) else {
+        return false;
+    };
+    parse_multipart_parts(body, &boundary)
+        .iter()
+        .any(|p| p.name == field)
+}
+
+/// Join an aux sub-path onto a provider base URL. Most registry bases
+/// end in `/chat/completions` (the chat path); blindly appending
+/// produced `.../chat/completions/rerank` for 109/158 providers.
+/// Strip a trailing chat/messages/responses path, and never duplicate
+/// the sub-path when the base already ends with it.
+fn aux_url(base: &str, sub: &str) -> String {
+    let mut base = base.trim_end_matches('/').to_string();
+    let sub = sub.trim_start_matches('/');
+    for suffix in ["/chat/completions", "/messages", "/responses", "/completions"] {
+        if let Some(stripped) = base.strip_suffix(suffix) {
+            base = stripped.trim_end_matches('/').to_string();
+            break;
+        }
+    }
+    if base.ends_with(&format!("/{sub}")) {
+        base
+    } else {
+        format!("{base}/{sub}")
+    }
 }
 
 fn auth_headers_for(
@@ -462,6 +568,45 @@ fn parse_model_with_registry(state: &AppState, model: &str) -> crate::model::Par
     state.parse_model(model)
 }
 
+/// Required-field validation for aux surfaces, naming the parameter.
+/// Embeddings with no input used to embed "" with a 200.
+fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
+    let need = |param: &str, ok: bool| -> Result<(), ApiError> {
+        if ok {
+            Ok(())
+        } else {
+            Err(ApiError::invalid_param(
+                param,
+                format!("{param} is required for /v1/{sub}"),
+            ))
+        }
+    };
+    let nonempty = |v: Option<&Value>| match v {
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
+        None => false,
+    };
+    match sub {
+        "embeddings" => need("input", nonempty(body.get("input"))),
+        "rerank" => {
+            need("query", nonempty(body.get("query")))?;
+            need("documents", nonempty(body.get("documents")))
+        }
+        "moderations" => need("input", nonempty(body.get("input"))),
+        "images/generations" => need("prompt", nonempty(body.get("prompt"))),
+        "audio/speech" | "text-to-speech" => {
+            need("input", nonempty(body.get("input")))?;
+            need("voice", nonempty(body.get("voice")))
+        }
+        "batches" => {
+            need("input_file_id", nonempty(body.get("input_file_id")))?;
+            need("endpoint", nonempty(body.get("endpoint")))
+        }
+        _ => Ok(()),
+    }
+}
+
 async fn passthrough(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -501,6 +646,9 @@ async fn passthrough(
         let mut redaction = None;
         let bytes = match parse_body(&bytes) {
             Ok(mut body) => {
+                if let Err(e) = validate_aux_body(sub, &body) {
+                    return e.into();
+                }
                 match crate::server::secret_redaction::mask_request(
                     &state, &headers, &mut body, false,
                 ) {
@@ -547,9 +695,26 @@ async fn passthrough(
         Ok(b) => b,
         Err(e) => return e.into(),
     };
+    if let Err(e) = validate_aux_body(sub, &body) {
+        return e.into();
+    }
+    // Moderations model is spec-optional; batches carry no model at
+    // all (the provider is named by header or not at all).
+    if sub == "moderations" && body.get("model").and_then(Value::as_str).is_none() {
+        body["model"] = Value::String("omni-moderation-latest".into());
+    }
     let model = match extract_model(&body) {
         Ok(m) => m,
-        Err(e) => return e.into(),
+        Err(e) => {
+            if sub == "batches" {
+                return ApiError::invalid_param(
+                    "x-omniroute-provider",
+                    "batch creation requires an x-omniroute-provider header (batches have no model field)",
+                )
+                .into();
+            }
+            return e.into();
+        }
     };
     let parsed = parse_model_with_registry(&state, &model);
     let Some(provider) = parsed.provider else {
@@ -611,20 +776,21 @@ json_passthrough_handler!(passthrough_embeddings, "embeddings");
 json_passthrough_handler!(passthrough_rerank, "rerank");
 json_passthrough_handler!(passthrough_moderations, "moderations");
 json_passthrough_handler!(passthrough_images_generations, "images/generations");
-json_passthrough_handler!(passthrough_images_edits, "images/edits");
-json_passthrough_handler!(passthrough_images_upscale, "images/upscale");
-json_passthrough_handler!(passthrough_videos, "videos");
+// images/edits is multipart in the spec; registering it as JSON made
+// every real client 400. Raw passthrough forwards multipart verbatim
+// (and still accepts JSON bodies for providers that take them).
+// (raw handlers for images/edits etc. are declared with the other
+// raw passthrough handlers below, after the macro definition.)
 // The Endpoints catalogue advertises these three; they were unrouted (404)
 // while the generic single-provider passthrough machinery already existed.
 // Search has dedicated executors below; music/video remain generic
 // passthrough — see catchup/TS-PARITY.md.
-json_passthrough_handler!(passthrough_videos_generations, "videos/generations");
-json_passthrough_handler!(passthrough_music_generations, "music/generations");
+// declared as raw handlers below (multipart or JSON)
 
 // ── search executors ────────────────────────────────────────────────────
 //
 // `/v1/search` with a normalized `{query, max_results, …}` body is
-// translated per provider (Tavily/Exa/Brave/Serper, see `src/search.rs`)
+// translated per provider (7 search kinds, see `src/search.rs`)
 // and answered in one shape. Routing:
 //   model "search/auto" (or header `x-omniroute-provider: search`)
 //     → failover across every configured search-capable connection
@@ -981,15 +1147,30 @@ async fn execute_search(
         ctx.log(&state, None, None, 503, Default::default());
         return ApiError::new(
             503,
-            "no search provider configured: add a tavily/exa/brave/serper \
-             connection (or set searchProvider on a connection), or set \
-             TAVILY_API_KEY / EXA_API_KEY / BRAVE_API_KEY / SERPER_API_KEY",
+            "no search provider configured: add a search-provider \
+             connection (or set searchProvider on a connection)",
         )
         .into_response();
     }
     // Cooling candidates are skipped while a healthy one exists; when
     // every candidate is cooling they are still tried (the verdict may
     // be stale), matching account selection's fallback.
+    // Filters a provider cannot honour exclude it; if none can, the
+    // client gets a 400 naming the filter instead of silently
+    // unfiltered results.
+    let supported: Vec<SearchCandidate> = candidates
+        .iter()
+        .filter(|c| req.unsupported_for(c.kind).is_none())
+        .cloned()
+        .collect();
+    if supported.is_empty() && !candidates.is_empty() {
+        let param = req
+            .unsupported_for(candidates[0].kind)
+            .unwrap_or("query");
+        ctx.log(&state, None, None, 400, Default::default());
+        return ApiError::unsupported_param(param, "search").into_response();
+    }
+    let candidates = supported;
     let available: Vec<&SearchCandidate> = candidates
         .iter()
         .filter(|c| state.circuits.cooldown_remaining_ms(&c.circuit_key()) <= 0)
@@ -1319,6 +1500,13 @@ pub async fn passthrough_search(
     }
 }
 
+fn search_validation_error(body: &Value) -> Option<axum::response::Response> {
+    crate::search::SearchRequest::validate(body).err().map(|param| {
+        ApiError::invalid_param(param, format!("invalid search parameter: {param}"))
+            .into_response()
+    })
+}
+
 async fn passthrough_search_inner(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -1339,6 +1527,9 @@ async fn passthrough_search_inner(
             let Some(req) = crate::search::SearchRequest::parse(&body) else {
                 return ApiError::new(400, "search requires a 'query' field").into();
             };
+            if let Some(r) = search_validation_error(&body) {
+                return r;
+            }
             let unscoped = crate::server::auth::model_access_entry(&state, &headers)
                 .is_some_and(|entry| {
                     state.api_keys.admits_model(&entry, "search/auto", false)
@@ -1363,6 +1554,9 @@ async fn passthrough_search_inner(
         if provider_is_search_capable(&state, &provider) {
             if let Ok(body) = parse_body(&bytes) {
                 if let Some(req) = crate::search::SearchRequest::parse(&body) {
+                    if let Some(r) = search_validation_error(&body) {
+                        return r;
+                    }
                     if let Some(entry) =
                         crate::server::auth::model_access_entry(&state, &headers)
                     {
@@ -1404,6 +1598,9 @@ async fn passthrough_search_inner(
         return passthrough(state, headers, bytes, "search").await;
     };
 
+    if let Some(r) = search_validation_error(&body) {
+        return r;
+    }
     if model == "search" || model == "search/auto" {
         let unscoped = crate::server::auth::model_access_entry(&state, &headers)
             .is_some_and(|entry| {
@@ -1565,19 +1762,30 @@ async fn passthrough_raw(
     // only accepts the native name (`whisper-1`). Parity with
     // open-sse/handlers/audioTranslation.ts, which rebuilds the form with
     // `model: modelId` instead of forwarding the request through.
-    let bytes = if sub == "audio/translations" {
-        let Some(model) = model.as_deref() else {
-            return crate::errors::ApiError::new(400, "model is required").into();
-        };
-        if !multipart_has_field(&bytes, "file") {
-            return crate::errors::ApiError::new(400, "file is required").into();
-        }
-        // Only strip a routing prefix addressed to this provider; a
-        // native slash id for another namespace stays verbatim.
-        match native_model_for(&state.parse_model(model), &provider) {
-            Some(native) => match rewrite_multipart_field(&bytes, "model", &native) {
-                Some(rewritten) => Bytes::from(rewritten),
-                // Framing we do not understand: relay unchanged rather than corrupt.
+    let is_multipart = ct
+        .as_deref()
+        .is_some_and(|c| c.starts_with("multipart/form-data"));
+    if is_multipart
+        && matches!(
+            sub,
+            "audio/transcriptions" | "audio/translations" | "images/edits" | "files"
+        )
+        && !multipart_has_field(&bytes, "file")
+        && !multipart_has_field(&bytes, "image")
+    {
+        return ApiError::invalid_param("file", format!("file is required for /v1/{sub}")).into();
+    }
+    let bytes = if is_multipart {
+        // Rewrite a routing-id model field to the provider-native id
+        // on every multipart surface (transcriptions previously did
+        // not rewrite at all, edits could not even parse). Only the
+        // model part's value changes; file bytes are untouched.
+        match model.as_deref() {
+            Some(model) => match native_model_for(&state.parse_model(model), &provider) {
+                Some(native) => match rewrite_multipart_field(&bytes, "model", &native) {
+                    Some(rewritten) => Bytes::from(rewritten),
+                    None => bytes,
+                },
                 None => bytes,
             },
             None => bytes,
@@ -1629,6 +1837,11 @@ raw_passthrough_handler!(passthrough_speech_to_text, "speech-to-text");
 raw_passthrough_handler!(passthrough_text_to_speech, "text-to-speech");
 raw_passthrough_handler!(passthrough_ocr, "ocr");
 raw_passthrough_handler!(passthrough_files, "files");
+raw_passthrough_handler!(passthrough_images_edits, "images/edits");
+raw_passthrough_handler!(passthrough_images_upscale, "images/upscale");
+raw_passthrough_handler!(passthrough_videos, "videos");
+raw_passthrough_handler!(passthrough_videos_generations, "videos/generations");
+raw_passthrough_handler!(passthrough_music_generations, "music/generations");
 
 /// `POST /v1/batches` (JSON) — alias of passthrough_batches_create.
 pub async fn passthrough_batches(
@@ -1651,36 +1864,14 @@ pub async fn passthrough_batches(
 pub async fn passthrough_batches_list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
 ) -> axum::response::Response {
-    if let Err(e) = crate::server::auth::require(&state, &headers) {
-        return e.into();
-    }
-    let provider = match headers
-        .get("x-omniroute-provider")
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(p) => p.to_string(),
-        None => {
-            return ApiError::new(400, "batch listing requires an x-omniroute-provider header")
-                .into_response()
-        }
-    };
-    let ctx = PassthroughCtx::new(
-        &state,
-        &headers,
-        format!("{provider}/batches"),
-        None,
-        "batches",
-        0,
-    );
-    forward_single_provider(
+    passthrough_provider_path(
         state,
-        provider,
-        "batches",
-        Bytes::new(),
-        None,
+        headers,
+        "batches".into(),
         reqwest::Method::GET,
-        ctx,
+        uri.query().map(str::to_string),
     )
     .await
 }
@@ -1688,27 +1879,92 @@ pub async fn passthrough_batches_list(
 pub async fn passthrough_batches_get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Path(batch_id): axum::extract::Path<String>,
+    Path(batch_id): Path<String>,
+) -> axum::response::Response {
+    match valid_resource_id(&batch_id) {
+        Some(id) => {
+            passthrough_provider_path(
+                state,
+                headers,
+                format!("batches/{id}"),
+                reqwest::Method::GET,
+                None,
+            )
+            .await
+        }
+        None => ApiError::invalid_param("batch_id", "batch id must be a single path segment")
+            .into_response(),
+    }
+}
+
+/// Provider-header passthrough for model-less resources (files,
+/// batches): list/get/delete/content/cancel. These used to 404/405
+/// locally while create worked, making the batch API unusable end to
+/// end. Query strings are forwarded; ids must be one path segment.
+async fn passthrough_provider_path(
+    state: Arc<AppState>,
+    headers: HeaderMap,
+    sub: String,
+    method: reqwest::Method,
+    query: Option<String>,
 ) -> axum::response::Response {
     if let Err(e) = crate::server::auth::require(&state, &headers) {
+        return e.into();
+    }
+    if let Some(e) = crate::server::auth::spend_limit_error(&state, &headers) {
         return e.into();
     }
     let provider = match headers
         .get("x-omniroute-provider")
         .and_then(|v| v.to_str().ok())
     {
-        Some(p) => p.to_string(),
+        Some(p) => {
+            let parsed = state.parse_model(p);
+            parsed
+                .provider
+                .unwrap_or_else(|| state.resolve_provider_token(p))
+        }
         None => {
-            return ApiError::new(400, "batch lookup requires an x-omniroute-provider header")
-                .into_response()
+            return ApiError::invalid_param(
+                "x-omniroute-provider",
+                format!("/{sub} requires an x-omniroute-provider header"),
+            )
+            .into_response()
         }
     };
-    // The id is caller-controlled and is interpolated into the upstream path.
-    // Percent-decode it so an id that arrives encoded (`batch_%2Fabc`) is
-    // forwarded as the id it denotes, and reject one that still contains a
-    // slash after decoding — that would address another resource.
-    let decoded = percent_decode(&batch_id);
-    if decoded.contains('/')
+    if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
+        if !state.api_keys.admits_provider(&entry, &provider) {
+            return crate::errors::ApiError::model_not_allowed(&entry.name, &provider).into();
+        }
+    }
+    let full_sub = match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("{sub}?{q}"),
+        None => sub.clone(),
+    };
+    let ctx = PassthroughCtx::new(
+        &state,
+        &headers,
+        format!("{provider}/{sub}"),
+        None,
+        &sub,
+        0,
+    );
+    forward_single_provider_owned(
+        state,
+        provider,
+        full_sub,
+        Bytes::new(),
+        None,
+        method,
+        ctx,
+    )
+    .await
+}
+
+fn valid_resource_id(id: &str) -> Option<String> {
+    let decoded = percent_decode(id);
+    if decoded.is_empty()
+        || decoded.contains('/')
         || decoded.contains('\\')
         || decoded.contains('?')
         || decoded.contains('#')
@@ -1716,27 +1972,109 @@ pub async fn passthrough_batches_get(
         || decoded == ".."
         || decoded.chars().any(|c| c.is_control())
     {
-        return ApiError::new(400, "batch id must be a single path segment").into_response();
+        None
+    } else {
+        Some(decoded)
     }
-    let sub = format!("batches/{decoded}");
-    let ctx = PassthroughCtx::new(
-        &state,
-        &headers,
-        format!("{provider}/batches"),
-        None,
-        "batches",
-        0,
-    );
-    forward_single_provider_owned(
+}
+
+pub async fn passthrough_files_list(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
+    passthrough_provider_path(
         state,
-        provider,
-        sub,
-        Bytes::new(),
-        None,
+        headers,
+        "files".into(),
         reqwest::Method::GET,
-        ctx,
+        uri.query().map(str::to_string),
     )
     .await
+}
+
+pub async fn passthrough_files_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> axum::response::Response {
+    match valid_resource_id(&file_id) {
+        Some(id) => {
+            passthrough_provider_path(
+                state,
+                headers,
+                format!("files/{id}"),
+                reqwest::Method::GET,
+                None,
+            )
+            .await
+        }
+        None => ApiError::invalid_param("file_id", "file id must be a single path segment")
+            .into_response(),
+    }
+}
+
+pub async fn passthrough_files_delete(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> axum::response::Response {
+    match valid_resource_id(&file_id) {
+        Some(id) => {
+            passthrough_provider_path(
+                state,
+                headers,
+                format!("files/{id}"),
+                reqwest::Method::DELETE,
+                None,
+            )
+            .await
+        }
+        None => ApiError::invalid_param("file_id", "file id must be a single path segment")
+            .into_response(),
+    }
+}
+
+pub async fn passthrough_files_content(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(file_id): Path<String>,
+) -> axum::response::Response {
+    match valid_resource_id(&file_id) {
+        Some(id) => {
+            passthrough_provider_path(
+                state,
+                headers,
+                format!("files/{id}/content"),
+                reqwest::Method::GET,
+                None,
+            )
+            .await
+        }
+        None => ApiError::invalid_param("file_id", "file id must be a single path segment")
+            .into_response(),
+    }
+}
+
+pub async fn passthrough_batches_cancel(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(batch_id): Path<String>,
+) -> axum::response::Response {
+    match valid_resource_id(&batch_id) {
+        Some(id) => {
+            passthrough_provider_path(
+                state,
+                headers,
+                format!("batches/{id}/cancel"),
+                reqwest::Method::POST,
+                None,
+            )
+            .await
+        }
+        None => ApiError::invalid_param("batch_id", "batch id must be a single path segment")
+            .into_response(),
+    }
 }
 
 /// Percent-decode a path segment, leaving an invalid sequence as-is.
@@ -1919,11 +2257,35 @@ async fn forward_single_provider_owned(
         )
         .into_response();
     };
-    let url = format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        sub.trim_start_matches('/')
-    );
+    // Anthropic/Gemini-native providers have no OpenAI aux surface;
+    // dialing {base}/embeddings there is a guaranteed nonsense 404
+    // against the account. Refuse locally, naming the surface.
+    if matches!(entry.format, crate::registry::Format::Claude | crate::registry::Format::Gemini)
+        && !sub.starts_with("batches")
+        && !sub.starts_with("files")
+    {
+        ctx.log(&state, Some(&provider), None, 400, Default::default());
+        return ApiError::unsupported_param(&sub, entry.format.as_str()).into_response();
+    }
+    // Never dial a public provider keyless: a bare aux model resolving
+    // to an unconfigured provider must 404 locally, not hit the real
+    // API with no credential.
+    let has_oauth = passthrough_conn
+        .as_ref()
+        .is_some_and(|c| crate::oauth::has_oauth_credential(c));
+    if api_key.is_none()
+        && !has_oauth
+        && entry.auth_type == crate::registry::AuthType::ApiKey
+        && !entry.is_local
+    {
+        ctx.log(&state, Some(&provider), None, 404, Default::default());
+        return ApiError::new(
+            404,
+            format!("provider '{provider}' is not configured (no credential); add a connection for it first"),
+        )
+        .into_response();
+    }
+    let url = aux_url(&base, &sub);
     let mut headers_v = auth_headers_for(&entry, api_key.as_deref());
     // Preserve the client's content-type when it is not plain JSON
     // (multipart audio/files).
@@ -2093,7 +2455,11 @@ async fn forward_single_provider_owned(
 
 #[cfg(test)]
 mod tests {
-    use super::{multipart_has_field, native_model_for, rewrite_multipart_field, search_combo_candidates};
+    use super::{
+        aux_url, extract_multipart_model, multipart_has_field, native_model_for,
+        rewrite_multipart_field, search_combo_candidates, validate_aux_body,
+    };
+    use serde_json::json;
 
     /// A realistic Whisper translation form: routing id + file part.
     fn form(model: &str) -> Vec<u8> {
@@ -2297,4 +2663,36 @@ mod tests {
         assert!(!multipart_has_field(&body, "language"));
         assert!(!multipart_has_field(b"--X--\r\n", "file"));
     }
+
+    #[test]
+    fn roxy1_aux_url_strips_chat_suffix() {
+        assert_eq!(
+            aux_url("https://api.example.com/v1/chat/completions", "rerank"),
+            "https://api.example.com/v1/rerank"
+        );
+        assert_eq!(
+            aux_url("https://api.example.com/v1/", "embeddings"),
+            "https://api.example.com/v1/embeddings"
+        );
+    }
+
+    #[test]
+    fn roxy1_multipart_file_content_cannot_hijack_model() {
+        let body = b"--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.bin\"\r\n\r\nname=\"model\"\r\n\r\nevil\r\n--BOUND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nopenai/whisper-1\r\n--BOUND--\r\n";
+        assert_eq!(extract_multipart_model(body).as_deref(), Some("openai/whisper-1"));
+        let rewritten = rewrite_multipart_field(body, "model", "whisper-1").unwrap();
+        let text = String::from_utf8_lossy(&rewritten);
+        assert!(text.contains("evil"), "file bytes preserved: {text}");
+        assert!(text.contains("\r\nwhisper-1\r\n"));
+        assert!(!text.contains("openai/whisper-1"));
+    }
+
+    #[test]
+    fn roxy1_aux_validation_names_input() {
+        let e = validate_aux_body("embeddings", &json!({"model": "m"})).unwrap_err();
+        assert_eq!(e.param.as_deref(), Some("input"));
+        let e = validate_aux_body("batches", &json!({})).unwrap_err();
+        assert_eq!(e.param.as_deref(), Some("input_file_id"));
+    }
+
 }

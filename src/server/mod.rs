@@ -109,6 +109,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/messages/count_tokens", post(messages::count_tokens))
         .route("/v1/responses", post(chat::responses))
         .route("/v1/models", get(models::list))
+        .route("/v1/models/{*id}", get(models::get_one))
+        // Webhooks are not implemented (no delivery engine); answer an
+        // honest 501 instead of the SPA/404 a client cannot act on.
+        .route("/v1/webhooks", axum::routing::any(misc::webhooks_not_implemented))
+        .route(
+            "/v1/webhooks/{*path}",
+            axum::routing::any(misc::webhooks_not_implemented),
+        )
         // Compatibility with clients that append /v1/models to a /v1 base URL.
         .route("/v1/v1/models", get(models::list))
         .route("/v1/model-catalog/choices", get(models::catalog_choices))
@@ -129,10 +137,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/speech-to-text", post(chat::passthrough_speech_to_text))
         .route("/v1/text-to-speech", post(chat::passthrough_text_to_speech))
         .route("/v1/ocr", post(chat::passthrough_ocr))
-        .route("/v1/files", post(chat::passthrough_files))
+        .route("/v1/files", post(chat::passthrough_files).get(chat::passthrough_files_list))
+        .route("/v1/files/{id}", get(chat::passthrough_files_get).delete(chat::passthrough_files_delete))
+        .route("/v1/files/{id}/content", get(chat::passthrough_files_content))
         .route("/v1/batches", post(chat::passthrough_batches))
         .route("/v1/batches", get(chat::passthrough_batches_list))
         .route("/v1/batches/{id}", get(chat::passthrough_batches_get))
+        .route("/v1/batches/{id}/cancel", post(chat::passthrough_batches_cancel))
         // management-ish read endpoints
         .route("/v1/providers", get(models::providers))
         .route("/v1/quotas", get(models::quotas))
@@ -271,7 +282,37 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             state.clone(),
             host_and_csrf_guard,
         ))
+        .layer(axum::middleware::from_fn(request_id_middleware))
         .with_state(state)
+}
+
+/// Every response carries `x-request-id`: the client's valid id is
+/// echoed, otherwise one is minted. Error bodies carry the same field
+/// (ApiError mints its own; this layer preserves that header).
+async fn request_id_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let incoming = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 128
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+        .map(str::to_string);
+    let mut resp = next.run(req).await;
+    if !resp.headers().contains_key("x-request-id") {
+        let id = incoming.unwrap_or_else(crate::errors::new_request_id);
+        if let Ok(v) = axum::http::HeaderValue::from_str(&id) {
+            resp.headers_mut().insert("x-request-id", v);
+        }
+    }
+    resp
 }
 
 /// DNS-rebinding + CSRF guard, outermost layer.

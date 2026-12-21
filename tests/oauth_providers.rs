@@ -259,8 +259,8 @@ async fn subscription_fanout_obeys_global_attempt_budget_for_quota_and_auth() {
         let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let body = String::from_utf8_lossy(&body);
         assert!(
-            body.contains(&format!("attempts: {MAX_GLOBAL_ATTEMPTS}")),
-            "status {status}: terminal count is the real dispatch count: {body}"
+            !body.contains("attempts:"),
+            "status {status}: combo internals must not leak: {body}"
         );
         let count = mock.requests.lock().unwrap().len();
         assert_eq!(count, MAX_GLOBAL_ATTEMPTS, "status {status}: bounded sibling fanout");
@@ -287,8 +287,8 @@ async fn subscription_refresh_retries_draw_from_the_same_attempt_budget() {
     let body = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
     let body = String::from_utf8_lossy(&body);
     assert!(
-        body.contains(&format!("attempts: {MAX_GLOBAL_ATTEMPTS}")),
-        "terminal count includes refresh retries: {body}"
+        !body.contains("attempts:"),
+        "combo internals must not leak: {body}"
     );
     assert_eq!(
         mock.requests.lock().unwrap().len(),

@@ -70,13 +70,10 @@ use Intensity::Lite as ILite;
 pub static RULES: &[Rule] = &[
     // ── Category 1: Filler removal ────────────────────────────────────────
     rule_plain("pleasantries",
-        r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|no problem|you'?re welcome|absolutely|certainly|of course|sure)\b[,.!?\s]*",
+        r"\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|you'?re welcome)\b[,.!?\s]*",
         Action::Remove, All, ILite),
     rule_plain("polite_framing",
         r"\b(please|kindly|could you please|would you please|can you please|i would like you to|i want you to|i need you to)\b\s*",
-        Action::Remove, All, ILite),
-    rule_plain("hedging",
-        r"\b(it seems like|it appears that|i think that|i believe that|probably|possibly|maybe it)\b\s*",
         Action::Remove, All, ILite),
     rule_all_map("verbose_instructions",
         r"\b(provide a detailed explanation of|give me a comprehensive explanation of|write an in-depth explanation of|create a thorough explanation of|provide a detailed|give me a comprehensive|write an in-depth|create a thorough|explain in detail)\b",
@@ -99,9 +96,6 @@ pub static RULES: &[Rule] = &[
         Action::Remove, User, ILite),
     rule_plain("excessive_gratitude",
         r"\b(thank you so much|thanks in advance|i really appreciate)\b[,.!?\s]*",
-        Action::Remove, All, ILite),
-    rule_plain("qualifier_removal",
-        r"\b(a bit|a little|somewhat|kind of|sort of)\b\s*",
         Action::Remove, All, ILite),
     // ── Category 2: Context condensation ──────────────────────────────────
     rule_all_map("explanatory_prefix",
@@ -135,9 +129,6 @@ pub static RULES: &[Rule] = &[
     rule_static("verbose_connectors",
         r"\b(furthermore|additionally|moreover|in addition)\b\s*",
         "also ", All, ILite),
-    rule_anchored("transition_removal",
-        r"^(on the other hand,?\s*|in contrast,?\s*|however,?\s*)",
-        Action::Remove, All, ILite),
     rule_plain("emphasis_removal",
         r"\b(very|really|extremely|highly|quite)\s+(?=[a-z])",
         Action::Remove, All, ILite),
@@ -296,9 +287,11 @@ pub fn cleanup_artifacts(text: &str) -> String {
     }
     // Compiled once: fancy-regex compilation per message was the single
     // largest caveman cost (five patterns x every message).
-    static RE_SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]{2,}").unwrap());
+    static RE_SPACES: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?<=\S)[ \t]{2,}").unwrap());
     static RE_BEFORE_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"[ \t]+([,.;:!?])").unwrap());
-    static RE_REPEAT_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"([.!?]){2,}").unwrap());
+    // Never collapse "..": ranges (1..100), ellipses and decimal-ish
+    // spellings are semantic. Only shouty !/? runs collapse.
+    static RE_REPEAT_PUNCT: Lazy<Regex> = Lazy::new(|| Regex::new(r"([!?]){2,}").unwrap());
     let out = RE_SPACES.replace_all(text, " ");
     let out = RE_BEFORE_PUNCT.replace_all(&out, "$1");
     let out = RE_REPEAT_PUNCT.replace_all(&out, "$1");
@@ -424,6 +417,31 @@ fn role_selected(config: &CavemanConfig, role: &str) -> bool {
 fn compress_text_for_role(text: &str, role: &str, config: &CavemanConfig, applied: &mut Vec<String>) -> String {
     if text.len() < config.min_message_length {
         return text.to_string();
+    }
+    // Structured payloads are not prose: unfenced JSON/YAML values and
+    // keys were rewritten by phrase rules. Leave them verbatim.
+    let trimmed = text.trim_start();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+    {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() >= 3 {
+        let yaml_like = lines
+            .iter()
+            .filter(|l| {
+                let t = l.trim_start();
+                t.split_once(':')
+                    .is_some_and(|(k, _)| {
+                        !k.is_empty()
+                            && k.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+                    })
+            })
+            .count();
+        if yaml_like * 2 >= lines.len() {
+            return text.to_string();
+        }
     }
     let should_preserve = has_protected_structure(text);
     let (working, blocks) = if should_preserve {
@@ -765,4 +783,30 @@ mod historical_diff_tests {
             "the patch was altered:\n--- got ---\n{got}\n--- want ---\n{DIFF}"
         );
     }
+
+    #[test]
+    fn roxy1_caveman_keeps_negation_hedges_quotes_and_ranges() {
+        let original = "thanks, please note there is no problem with the range 1..100 and it will probably work; the label \"no problem at all\" must stay exactly as written for the migration review meeting tomorrow morning";
+        let msgs = json!([
+            {"role": "user", "content": original},
+            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+        ]);
+        let (out, _) = caveman_compress(&msgs, &CavemanConfig::default());
+        let text = out[0]["content"].as_str().unwrap();
+        assert!(text.contains("no problem with the range 1..100"), "{text}");
+        assert!(text.contains("probably"), "{text}");
+        assert!(text.contains("\"no problem at all\""), "{text}");
+    }
+
+    #[test]
+    fn roxy1_caveman_leaves_json_payload_verbatim() {
+        let original = "{\"note\": \"thanks, please keep this value exactly\", \"count\": 3, \"range\": \"1..100\"}";
+        let msgs = json!([
+            {"role": "user", "content": original},
+            {"role": "user", "content": "and now the live instruction that must stay verbatim for the current turn"}
+        ]);
+        let (out, _) = caveman_compress(&msgs, &CavemanConfig::default());
+        assert_eq!(out[0]["content"].as_str().unwrap(), original);
+    }
+
 }

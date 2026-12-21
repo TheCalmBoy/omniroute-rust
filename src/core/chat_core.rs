@@ -266,6 +266,17 @@ fn translate_request_body(
         passthrough["stream"] = json!(stream);
         return passthrough;
     }
+    // Claude -> Claude is identity passthrough for the same reason:
+    // pivoting through OpenAI dropped thinking blocks/signatures,
+    // cache_control breakpoints, output_config, server tools, top_k
+    // and service_tier, and unsigned thinking then 400'd the next
+    // tool turn upstream. Only routing fields are re-stamped.
+    if from == Format::Claude && to == ProvFormat::Claude {
+        let mut passthrough = body.clone();
+        passthrough["model"] = json!(model);
+        passthrough["stream"] = json!(stream);
+        return passthrough;
+    }
     let mut openai_shape: Value = match from {
         Format::OpenAI => body.clone(),
         Format::Claude => claude_request_to_openai(body),
@@ -601,6 +612,9 @@ fn translate_json_response(from: ProvFormat, to: Format, resp: &Value, model: &s
     if from == ProvFormat::OpenAIResponses && to == Format::OpenAIResponses {
         return resp.clone();
     }
+    if from == ProvFormat::Claude && to == Format::Claude {
+        return resp.clone();
+    }
     // normalize upstream → openai chat completion, then re-shape for inbound
     let openai_json = match from {
         ProvFormat::OpenAI => resp.clone(),
@@ -788,7 +802,570 @@ fn apply_custom_system_prompt(body: &mut Value, format: Format, prompt: &str) {
 }
 
 /// Handle a chat-family request end-to-end and produce the downstream reply.
+/// Validate the inbound request shape and parameter ranges. Invalid
+/// values used to be forwarded verbatim (temperature 99, n=100000,
+/// missing/wrong-typed messages) and either 400'd upstream against the
+/// account or, worse, were silently dropped with a 200. Every refusal
+/// names the parameter (`param` field + message).
+fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
+    let bad = |param: &str, msg: String| ApiError::invalid_param(param, msg);
+    let Some(obj) = body.as_object() else {
+        return Err(bad("body", "request body must be a JSON object".into()));
+    };
+    // Gemini-shaped body on a chat route: contents/parts with no
+    // messages/input would silently empty out.
+    if matches!(format, Format::OpenAI | Format::Claude)
+        && obj.contains_key("contents")
+        && !obj.contains_key("messages")
+    {
+        return Err(bad(
+            "contents",
+            "Gemini-shaped body (contents) is not accepted on this endpoint; send messages".into(),
+        ));
+    }
+    // Unknown top-level fields were forwarded verbatim to whichever
+    // upstream the combo picked: a typo'd parameter silently did
+    // nothing on one lane and 400'd against the account on another.
+    // Pedro's rule: honour or 400 naming the parameter.
+    const KNOWN_FIELDS: &[&str] = &[
+        "model", "messages", "input", "instructions", "prompt", "suffix", "echo",
+        "best_of", "system", "stream", "stream_options", "temperature", "top_p",
+        "top_k", "n", "stop", "stop_sequences", "max_tokens",
+        "max_completion_tokens", "max_output_tokens", "presence_penalty",
+        "frequency_penalty", "logit_bias", "logprobs", "top_logprobs", "user",
+        "metadata", "response_format", "tools", "tool_choice",
+        "parallel_tool_calls", "seed", "reasoning", "reasoning_effort",
+        "reasoning_budget", "thinking", "output_config", "service_tier",
+        "store", "previous_response_id", "conversation", "include",
+        "truncation", "background", "text", "modalities", "audio", "verbosity",
+        "prediction", "web_search_options", "functions", "function_call",
+        "cache_control", "prompt_cache_key", "prompt_cache_retention",
+        "safety_identifier", "provider", "models", "route", "transforms",
+        "plugins", "session_id", "conversation_id", "mcp_servers", "container",
+        "context_management", "documents", "input_file_id", "client_metadata",
+    ];
+    for key in obj.keys() {
+        if !KNOWN_FIELDS.contains(&key.as_str()) {
+            return Err(ApiError::unsupported_param(key, "gateway"));
+        }
+    }
+    if let Some(tools) = obj.get("tools").and_then(Value::as_array) {
+        if tools.len() > 1024 {
+            return Err(bad("tools", "tools must contain at most 1024 entries".into()));
+        }
+    }
+    match format {
+        Format::OpenAI | Format::Claude => {
+            let Some(messages) = obj.get("messages").and_then(Value::as_array) else {
+                return Err(bad("messages", "messages is required and must be an array".into()));
+            };
+            if messages.is_empty() {
+                return Err(bad("messages", "messages must not be empty".into()));
+            }
+            if messages.len() > 10_000 {
+                return Err(bad(
+                    "messages",
+                    "messages must contain at most 10000 entries".into(),
+                ));
+            }
+            // Sanitizer collisions: two distinct raw tool ids that map
+            // to one Claude-wire id would pair results with wrong calls.
+            let mut wire_ids: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for (i, msg) in messages.iter().enumerate() {
+                let Some(msg) = msg.as_object() else {
+                    return Err(bad("messages", format!("messages[{i}] must be an object")));
+                };
+                let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+                let roles_ok = if format == Format::Claude {
+                    matches!(role, "user" | "assistant")
+                } else {
+                    matches!(
+                        role,
+                        "system" | "developer" | "user" | "assistant" | "tool" | "function"
+                    )
+                };
+                if !roles_ok {
+                    return Err(bad(
+                        "messages",
+                        format!("messages[{i}].role is missing or not a known role"),
+                    ));
+                }
+                if let Some(name) = msg.get("name") {
+                    let ok = name.as_str().is_some_and(|n| {
+                        !n.is_empty()
+                            && n.len() <= 64
+                            && n.chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                    });
+                    if !ok {
+                        return Err(bad(
+                            "messages",
+                            format!("messages[{i}].name must match [A-Za-z0-9_-]{{1,64}}"),
+                        ));
+                    }
+                }
+                let has_calls = msg
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|t| !t.is_empty())
+                    || msg.contains_key("function_call");
+                match msg.get("content") {
+                    Some(Value::String(text)) => {
+                        if text.is_empty()
+                            && !(role == "assistant"
+                                && (has_calls
+                                    || msg.contains_key("refusal")
+                                    || msg.contains_key("reasoning_content")))
+                        {
+                            return Err(bad(
+                                "messages",
+                                format!("messages[{i}].content must not be empty"),
+                            ));
+                        }
+                    }
+                    Some(Value::Array(parts)) => {
+                        if parts.is_empty() && !has_calls {
+                            return Err(bad(
+                                "messages",
+                                format!("messages[{i}].content must not be empty"),
+                            ));
+                        }
+                        if parts.len() > 1024 {
+                            return Err(bad(
+                                "messages",
+                                format!("messages[{i}].content has too many parts"),
+                            ));
+                        }
+                        for part in parts {
+                            let Some(part) = part.as_object() else {
+                                return Err(bad(
+                                    "messages",
+                                    format!("messages[{i}].content parts must be objects"),
+                                ));
+                            };
+                            let ptype =
+                                part.get("type").and_then(Value::as_str).unwrap_or("");
+                            if !matches!(
+                                ptype,
+                                "text" | "image_url" | "input_audio" | "audio"
+                                    | "audio_url" | "video_url" | "input_video"
+                                    | "file" | "input_file" | "input_image"
+                                    | "input_text" | "output_text" | "refusal"
+                                    | "document" | "image" | "thinking"
+                                    | "redacted_thinking" | "tool_result"
+                                    | "tool_use" | "server_tool_use"
+                                    | "web_search_tool_result" | "search_result"
+                            ) {
+                                return Err(ApiError::unsupported_param(
+                                    "messages",
+                                    "gateway",
+                                ));
+                            }
+                        }
+                    }
+                    Some(Value::Null) | None if role == "assistant" && has_calls => {}
+                    _ => {
+                        return Err(bad(
+                            "messages",
+                            format!("messages[{i}].content must be a string or an array of parts"),
+                        ));
+                    }
+                }
+                if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                    let mut seen: std::collections::HashSet<&str> =
+                        std::collections::HashSet::new();
+                    for call in calls {
+                        if let Some(id) = call.get("id").and_then(Value::as_str) {
+                            if id.is_empty() || id.len() > 128 || !seen.insert(id) {
+                                return Err(bad(
+                                    "messages",
+                                    format!("messages[{i}].tool_calls ids must be unique and non-empty"),
+                                ));
+                            }
+                            let wire =
+                                crate::translate::schema_guard::sanitize_tool_id(Some(id));
+                            if let Some(prev) = wire_ids.insert(wire, id.to_string()) {
+                                if prev != id {
+                                    return Err(bad(
+                                        "messages",
+                                        "tool call ids collide after wire sanitization".into(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+                if role == "tool"
+                    && msg
+                        .get("tool_call_id")
+                        .and_then(Value::as_str)
+                        .is_none_or(|id| id.is_empty())
+                {
+                    return Err(bad(
+                        "messages",
+                        format!("messages[{i}].tool_call_id is required for tool messages"),
+                    ));
+                }
+            }
+        }
+        Format::OpenAIResponses => {
+            match obj.get("input") {
+                Some(Value::String(s)) if !s.is_empty() => {}
+                Some(Value::Array(items)) if !items.is_empty() && items.len() <= 10_000 => {}
+                _ => {
+                    return Err(bad(
+                        "input",
+                        "input is required and must be a non-empty string or array of at most 10000 items".into(),
+                    ));
+                }
+            }
+        }
+        Format::Completions => match obj.get("prompt") {
+            Some(Value::String(_)) | Some(Value::Array(_)) => {}
+            _ => {
+                return Err(bad(
+                    "prompt",
+                    "prompt is required and must be a string or array".into(),
+                ));
+            }
+        },
+        Format::Gemini => {}
+    }
+    let num = |key: &str, lo: f64, hi: f64| -> Result<(), ApiError> {
+        if let Some(v) = obj.get(key) {
+            if v.is_null() {
+                return Ok(());
+            }
+            match v.as_f64().filter(|n| n.is_finite()) {
+                Some(n) if (lo..=hi).contains(&n) => Ok(()),
+                _ => Err(bad(
+                    key,
+                    format!("{key} must be a number between {lo} and {hi}"),
+                )),
+            }
+        } else {
+            Ok(())
+        }
+    };
+    let temp_hi = if format == Format::Claude { 1.0 } else { 2.0 };
+    num("temperature", 0.0, temp_hi)?;
+    num("top_p", 0.0, 1.0)?;
+    num("frequency_penalty", -2.0, 2.0)?;
+    num("presence_penalty", -2.0, 2.0)?;
+    let int_range = |key: &str, lo: i64, hi: i64| -> Result<(), ApiError> {
+        if let Some(v) = obj.get(key) {
+            if v.is_null() {
+                return Ok(());
+            }
+            match v.as_i64() {
+                Some(n) if (lo..=hi).contains(&n) => Ok(()),
+                _ => Err(bad(
+                    key,
+                    format!("{key} must be an integer between {lo} and {hi}"),
+                )),
+            }
+        } else {
+            Ok(())
+        }
+    };
+    int_range("n", 1, 128)?;
+    int_range("top_k", 0, 1000)?;
+    int_range("top_logprobs", 0, 20)?;
+    for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+        int_range(key, 1, 10_000_000)?;
+    }
+    if let Some(v) = obj.get("seed") {
+        if !v.is_null() && v.as_i64().is_none() {
+            return Err(bad("seed", "seed must be an integer".into()));
+        }
+    }
+    for key in ["stream", "logprobs", "parallel_tool_calls"] {
+        if let Some(v) = obj.get(key) {
+            if !v.is_null() && !v.is_boolean() {
+                return Err(bad(key, format!("{key} must be a boolean")));
+            }
+        }
+    }
+    if let Some(v) = obj.get("logit_bias") {
+        let ok = v.as_object().is_some_and(|m| {
+            m.values()
+                .all(|x| x.as_f64().is_some_and(|n| (-100.0..=100.0).contains(&n)))
+        });
+        if !ok {
+            return Err(bad(
+                "logit_bias",
+                "logit_bias must be an object of numbers between -100 and 100".into(),
+            ));
+        }
+    }
+    if let Some(v) = obj.get("stop") {
+        let ok = match v {
+            Value::String(_) => true,
+            Value::Array(a) => a.iter().all(Value::is_string),
+            Value::Null => true,
+            _ => false,
+        };
+        if !ok {
+            return Err(bad("stop", "stop must be a string or array of strings".into()));
+        }
+    }
+    let has_tools = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty());
+    if let Some(v) = obj.get("tools") {
+        if !v.is_null() && !v.is_array() {
+            return Err(bad("tools", "tools must be an array".into()));
+        }
+    }
+    if let Some(tc) = obj.get("tool_choice") {
+        let (valid, needs_tools) = match tc {
+            Value::String(s) => (
+                matches!(s.as_str(), "auto" | "none" | "required"),
+                s == "required",
+            ),
+            Value::Object(_) => {
+                let ty = tc.get("type").and_then(Value::as_str).unwrap_or("");
+                let name = tc
+                    .pointer("/function/name")
+                    .or_else(|| tc.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty());
+                match ty {
+                    "auto" | "none" => (true, false),
+                    "any" | "required" => (true, true),
+                    "function" | "tool" => (name.is_some(), true),
+                    "allowed_tools" => (
+                        tc.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()),
+                        true,
+                    ),
+                    _ => (false, false),
+                }
+            }
+            _ => (false, false),
+        };
+        if !valid {
+            return Err(bad(
+                "tool_choice",
+                "tool_choice must be auto|none|required or a named-tool object with a non-empty name".into(),
+            ));
+        }
+        if needs_tools && !has_tools {
+            return Err(bad(
+                "tool_choice",
+                "tool_choice requires a non-empty tools array".into(),
+            ));
+        }
+    }
+    if let Some(format_v) = obj.get("response_format") {
+        let ty = format_v.get("type").and_then(Value::as_str).unwrap_or("");
+        let ok = match ty {
+            "text" | "json_object" => true,
+            "json_schema" => format_v
+                .pointer("/json_schema/schema")
+                .is_some_and(Value::is_object),
+            _ => false,
+        };
+        if !ok {
+            return Err(bad(
+                "response_format",
+                "response_format.type must be text|json_object|json_schema with a schema object".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parameters the target wire cannot honour. Pedro's rule: implement
+/// or 400 naming the parameter — never drop silently with a 200.
+/// Returning `Next` lets a combo fall through to a lane that supports
+/// the parameter; the terminal error keeps status/param when none do.
+fn unsupported_param_for_wire(
+    format: Format,
+    wire: ProvFormat,
+    body: &Value,
+) -> Option<ApiError> {
+    let has = |key: &str| body.get(key).is_some_and(|v| !v.is_null());
+    let n_gt_1 = body.get("n").and_then(Value::as_i64).is_some_and(|n| n > 1);
+    let lane = match wire {
+        ProvFormat::Claude => "Anthropic",
+        ProvFormat::Gemini => "Gemini",
+        ProvFormat::OpenAIResponses => "OpenAI Responses",
+        ProvFormat::OpenAI => "OpenAI",
+    };
+    let unsupported: &[&str] = match wire {
+        ProvFormat::OpenAI => &[],
+        // Gemini maps seed/penalties/n/logprobs natively (see gemini.rs).
+        ProvFormat::Gemini => &["logit_bias"],
+        ProvFormat::Claude => &[
+            "seed",
+            "logprobs",
+            "top_logprobs",
+            "frequency_penalty",
+            "presence_penalty",
+            "logit_bias",
+        ],
+        ProvFormat::OpenAIResponses => &[
+            "seed",
+            "frequency_penalty",
+            "presence_penalty",
+            "logit_bias",
+        ],
+    };
+    if n_gt_1 && matches!(wire, ProvFormat::Claude | ProvFormat::OpenAIResponses) {
+        return Some(ApiError::unsupported_param("n", lane));
+    }
+    for key in unsupported {
+        if has(key) {
+            // logprobs:false is the default spelling, not a request.
+            if *key == "logprobs" && body.get(key).and_then(Value::as_bool) == Some(false) {
+                continue;
+            }
+            return Some(ApiError::unsupported_param(key, lane));
+        }
+    }
+    if wire == ProvFormat::Gemini
+        && body.get("parallel_tool_calls").and_then(Value::as_bool) == Some(false)
+    {
+        return Some(ApiError::unsupported_param("parallel_tool_calls", lane));
+    }
+    // Stateful Responses chaining only survives same-wire; cross-wire
+    // it was silently ignored and the model answered with amnesia.
+    if format == Format::OpenAIResponses && wire != ProvFormat::OpenAIResponses {
+        for key in ["previous_response_id", "conversation"] {
+            if has(key) {
+                return Some(ApiError::unsupported_param(key, lane));
+            }
+        }
+    }
+    // Multimodal / role fidelity per wire (C-15/C-16): a part the lane
+    // cannot carry must fail over or 400, never vanish with a 200.
+    if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+        for msg in messages {
+            let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+                continue;
+            };
+            for part in parts {
+                let ptype = part.get("type").and_then(Value::as_str).unwrap_or("");
+                let url = part
+                    .pointer("/image_url/url")
+                    .or_else(|| part.get("image_url"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mime = url
+                    .strip_prefix("data:")
+                    .and_then(|r| r.split(';').next())
+                    .unwrap_or("");
+                let ext = url
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match wire {
+                    ProvFormat::Claude => {
+                        if matches!(
+                            ptype,
+                            "input_audio" | "audio" | "audio_url" | "video_url"
+                                | "input_video"
+                        ) {
+                            return Some(ApiError::unsupported_param("messages", lane));
+                        }
+                        if matches!(ptype, "image_url" | "input_image")
+                            && (matches!(
+                                mime,
+                                "image/svg+xml" | "image/bmp" | "image/tiff"
+                                    | "image/avif" | "image/x-icon"
+                            ) || matches!(ext.as_str(), "svg" | "bmp" | "tif" | "tiff" | "avif" | "ico"))
+                        {
+                            return Some(ApiError::unsupported_param("messages", lane));
+                        }
+                        if part.pointer("/image_url/detail").is_some()
+                            || part.get("detail").is_some()
+                        {
+                            return Some(ApiError::unsupported_param("messages", lane));
+                        }
+                    }
+                    ProvFormat::Gemini => {
+                        if matches!(ptype, "image_url" | "input_image") {
+                            if matches!(
+                                mime,
+                                "image/svg+xml" | "image/bmp" | "image/tiff"
+                                    | "image/avif" | "image/x-icon"
+                            ) || matches!(ext.as_str(), "svg" | "bmp" | "tif" | "tiff" | "avif" | "ico")
+                            {
+                                return Some(ApiError::unsupported_param("messages", lane));
+                            }
+                            // Unknown-extension http image: mime was
+                            // guessed png. Refuse rather than mislabel.
+                            if (url.starts_with("http://") || url.starts_with("https://"))
+                                && !matches!(
+                                    ext.as_str(),
+                                    "png" | "jpg" | "jpeg" | "webp" | "gif" | "heic" | "heif"
+                                )
+                            {
+                                return Some(ApiError::unsupported_param("messages", lane));
+                            }
+                            if part.pointer("/image_url/detail").is_some()
+                                || part.get("detail").is_some()
+                            {
+                                return Some(ApiError::unsupported_param("messages", lane));
+                            }
+                        }
+                        // file_id names an OpenAI-side upload Gemini
+                        // cannot resolve.
+                        let file = part.get("file").unwrap_or(part);
+                        if file.get("file_id").is_some() {
+                            return Some(ApiError::unsupported_param("messages", lane));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    // Gemini schema weakening: additionalProperties cannot be enforced
+    // by the protobuf Schema; refuse instead of silently widening.
+    if wire == ProvFormat::Gemini {
+        fn has_additional(v: &Value, depth: usize) -> bool {
+            if depth > 16 {
+                return false;
+            }
+            match v {
+                Value::Object(m) => {
+                    m.contains_key("additionalProperties")
+                        || m.values().any(|x| has_additional(x, depth + 1))
+                }
+                Value::Array(a) => a.iter().any(|x| has_additional(x, depth + 1)),
+                _ => false,
+            }
+        }
+        if body.get("tools").is_some_and(|t| has_additional(t, 0))
+            || body
+                .pointer("/response_format/json_schema/schema")
+                .is_some_and(|t| has_additional(t, 0))
+        {
+            return Some(ApiError::unsupported_param("tools", lane));
+        }
+    }
+    // Anthropic metadata accepts only user_id; other keys were dropped.
+    if wire == ProvFormat::Claude && format != Format::Claude {
+        if let Some(meta) = body.get("metadata").and_then(Value::as_object) {
+            if meta.keys().any(|k| k != "user_id") {
+                return Some(ApiError::unsupported_param("metadata", lane));
+            }
+        }
+    }
+    None
+}
+
 pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::response::Response {
+    if let Err(e) = validate_chat_request(req.inbound_format, &req.body) {
+        return e.into_response_for(req.inbound_format);
+    }
     req.reasoning_effort = req
         .reasoning_effort
         .take()
@@ -1981,33 +2558,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     } else {
         503
     };
-    let mut message = format!(
-        "All providers failed for model '{}' (combo '{}', attempts: {attempts}).",
-        req.model_str,
-        if combo_name.is_empty() {
-            "-"
-        } else {
-            &combo_name
-        }
-    );
-    if quota_gated {
-        // Name the budget: a 429 that says only "quota" leaves the operator
-        // guessing which window to raise.
-        message.push_str(&format!(" Quota gate: {}.", quota_gate.reason()));
-    }
-    if let Some(e) = &terminal {
-        message.push_str(&format!(
-            " Last error: [{} {}] {}",
-            e.etype, e.code, e.message
-        ));
-    }
-    if !skipped.is_empty() {
-        message.push_str(&format!(
-            " Skipped {} candidate(s): {}.",
-            skipped.len(),
-            skipped.join("; ")
-        ));
-    }
+    // Client-facing message is the terminal verdict itself. Combo name,
+    // attempt count and skipped-candidate reasons are operator internals
+    // (logged below), not part of the API error contract.
+    let message = if quota_gated {
+        format!("quota exhausted ({})", quota_gate.reason())
+    } else if let Some(e) = &terminal {
+        e.message.clone()
+    } else {
+        format!("model '{}' is temporarily unavailable", req.model_str)
+    };
     let retry_after_ms = if dispatched_any {
         0
     } else if quota_gated {
@@ -2113,6 +2673,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // synthetic status (nothing dispatched) keeps its own honest type.
     if let Some(t) = terminal.as_ref().filter(|t| t.status == status && !t.etype.is_empty()) {
         error.etype = t.etype.clone();
+        error.param = t.param.clone();
+        error.upstream_request_id = t.upstream_request_id.clone();
+        error.details = t.details.clone();
+        error.rate_limit = t.rate_limit.clone();
     }
     if quota_gated {
         // Same code upstream's quota classification uses, so clients that
@@ -4753,6 +5317,9 @@ async fn try_candidate(
     }
     let want_stream = req.stream;
     let free_lane = is_opencode_free_lane(&cand.provider, &cand.model);
+    if let Some(e) = unsupported_param_for_wire(req.inbound_format, wire_format, &req.body) {
+        return TryResult::Next(e);
+    }
     // The anonymous lane only answers a streaming, agent-shaped body
     // (`stream: true` + the official prompt and `read` tool) — see
     // `crate::opencode_free::apply_agent_shape`.
@@ -5386,6 +5953,10 @@ async fn try_candidate(
                     req.api_key_id.clone(),
                     ctx.quota_permit.clone(),
                     ctx.selection_reason.clone(),
+                    req.body
+                        .pointer("/stream_options/include_usage")
+                        .and_then(Value::as_bool)
+                        != Some(false),
                 ),
                 None,
                 post_tx.clone(),
@@ -5559,6 +6130,9 @@ fn is_context_length_refusal(status: u16, body: &str) -> bool {
 }
 
 fn value_has_output(value: &Value) -> bool {
+    if is_refusal_response(value) {
+        return true;
+    }
     if let Some(choices) = value.get("choices").and_then(|c| c.as_array()) {
         for choice in choices {
             for holder in [choice.get("message"), choice.get("delta"), Some(choice)] {
@@ -5567,7 +6141,7 @@ fn value_has_output(value: &Value) -> bool {
                 };
                 // `reasoning_content` is produced output: a reasoning model that
                 // spent its whole budget thinking answered, it did not go silent.
-                for key in ["content", "reasoning_content", "tool_calls", "text"] {
+                for key in ["content", "reasoning_content", "tool_calls", "text", "refusal"] {
                     match obj.get(key) {
                         Some(Value::String(v)) if !v.is_empty() => return true,
                         Some(Value::Array(v)) if !v.is_empty() => return true,
@@ -5841,7 +6415,55 @@ fn reply_text_of(value: &Value) -> String {
 /// with [`value_has_output`], which already refuses to call such a response
 /// empty — keeping the check here as well makes the intent explicit and keeps
 /// the two from drifting apart.
+/// A refusal / safety stop is valid model output, not an empty reply:
+/// it must be returned in-format and must never cool/exile the account.
+fn is_refusal_response(value: &Value) -> bool {
+    if value.get("stop_reason").and_then(Value::as_str) == Some("refusal") {
+        return true;
+    }
+    if value.pointer("/incomplete_details/reason").and_then(Value::as_str)
+        == Some("content_filter")
+    {
+        return true;
+    }
+    if value
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+        .is_some_and(|r| !r.is_empty() && r != "BLOCK_REASON_UNSPECIFIED")
+    {
+        return true;
+    }
+    let choice_refusal = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices.iter().any(|c| {
+                c.get("finish_reason").and_then(Value::as_str) == Some("content_filter")
+                    || c.pointer("/message/refusal")
+                        .and_then(Value::as_str)
+                        .is_some_and(|r| !r.is_empty())
+            })
+        });
+    if choice_refusal {
+        return true;
+    }
+    value
+        .get("candidates")
+        .and_then(Value::as_array)
+        .is_some_and(|cands| {
+            cands.iter().any(|c| {
+                matches!(
+                    c.get("finishReason").and_then(Value::as_str),
+                    Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII")
+                )
+            })
+        })
+}
+
 fn upstream_content_is_empty(value: &Value) -> bool {
+    if is_refusal_response(value) {
+        return false;
+    }
     if let Some(choices) = value.get("choices").and_then(|c| c.as_array()) {
         if let Some(first) = choices.first() {
             let msg = first.get("message");
@@ -5935,37 +6557,68 @@ pub fn completions_request_to_chat(body: &Value) -> Value {
 
 /// Project an openai chat.completion JSON onto the legacy completion shape.
 pub fn chat_completion_to_completions(chat: &Value) -> Value {
-    let choice = chat.pointer("/choices/0").cloned().unwrap_or(json!({}));
-    let text = choice
-        .pointer("/message/content")
-        .and_then(|t| t.as_str())
-        .unwrap_or("");
+    // Every choice survives: n>1 used to return choice 0 only (and the
+    // Responses lane merged c0+c1 into one string).
+    let choices: Vec<Value> = chat
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(i, choice)| {
+                    let text = choice
+                        .pointer("/message/content")
+                        .or_else(|| choice.get("text"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("");
+                    let mut out = json!({
+                        "index": choice.get("index").cloned().unwrap_or(json!(i)),
+                        "text": text,
+                        "finish_reason": choice.get("finish_reason").cloned().unwrap_or(json!("stop"))
+                    });
+                    if let Some(lp) = choice.get("logprobs") {
+                        out["logprobs"] = lp.clone();
+                    }
+                    out
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     json!({
         "id": chat.get("id").cloned().unwrap_or(json!("cmpl-omniroute")),
         "object": "text_completion",
         "created": chat.get("created").cloned().unwrap_or(json!(0)),
         "model": chat.get("model").cloned().unwrap_or(json!("unknown")),
-        "choices": [{"index": 0, "text": text, "finish_reason": choice.get("finish_reason").cloned().unwrap_or(json!("stop"))}],
+        "choices": choices,
         "usage": chat.get("usage").cloned().unwrap_or(json!({}))
     })
 }
 
-/// Project an openai chat chunk onto a legacy completion stream chunk.
 pub fn chat_chunk_to_completions(chunk: &Value) -> Value {
-    let delta_text = chunk
-        .pointer("/choices/0/delta/content")
-        .cloned()
-        .unwrap_or(json!(""));
-    let finish = chunk
-        .pointer("/choices/0/finish_reason")
-        .cloned()
-        .unwrap_or(Value::Null);
+    let choices: Vec<Value> = chunk
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(i, choice)| {
+                    json!({
+                        "index": choice.get("index").cloned().unwrap_or(json!(i)),
+                        "text": choice.pointer("/delta/content")
+                            .or_else(|| choice.get("text"))
+                            .cloned().unwrap_or(json!("")),
+                        "finish_reason": choice.get("finish_reason").cloned().unwrap_or(Value::Null)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let mut out = json!({
         "id": chunk.get("id").cloned().unwrap_or(json!("cmpl-omniroute")),
         "object": "text_completion",
         "created": chunk.get("created").cloned().unwrap_or(json!(0)),
         "model": chunk.get("model").cloned().unwrap_or(json!("unknown")),
-        "choices": [{"index": 0, "text": delta_text, "finish_reason": finish}]
+        "choices": choices
     });
     if let Some(u) = chunk.get("usage") {
         if u.is_object() {
@@ -5983,7 +6636,7 @@ pub fn chat_chunk_to_completions(chunk: &Value) -> Value {
 enum UpstreamSource {
     Openai,
     Claude(ClaudeToOpenaiStream),
-    Gemini(GeminiStreamState, String, i64),
+    Gemini(GeminiStreamState, String, i64, String),
     Responses(ResponsesToOpenaiStream),
 }
 
@@ -5991,7 +6644,12 @@ impl UpstreamSource {
     fn new(format: ProvFormat, model: String) -> Self {
         match format {
             ProvFormat::Claude => UpstreamSource::Claude(ClaudeToOpenaiStream::new()),
-            ProvFormat::Gemini => UpstreamSource::Gemini(GeminiStreamState::default(), model, 0),
+            ProvFormat::Gemini => UpstreamSource::Gemini(
+                GeminiStreamState::default(),
+                model,
+                crate::translate::responses::now_unix(),
+                format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
+            ),
             ProvFormat::OpenAIResponses => {
                 UpstreamSource::Responses(ResponsesToOpenaiStream::default())
             }
@@ -6068,13 +6726,13 @@ impl UpstreamSource {
                 }
             }
             UpstreamSource::Claude(inner) => inner.translate(ev),
-            UpstreamSource::Gemini(state, _model, created) => {
+            UpstreamSource::Gemini(state, _model, created, chunk_id) => {
                 let Ok(data) = serde_json::from_str::<Value>(&ev.data) else {
                     return Vec::new();
                 };
                 // Cloud Code wraps native Gemini payloads in `response`.
                 let data = data.get("response").unwrap_or(&data);
-                gemini_stream_to_openai_chunks(data, model, "chatcmpl-gemini", *created, state)
+                gemini_stream_to_openai_chunks(data, model, chunk_id, *created, state)
             }
             UpstreamSource::Responses(inner) => inner.translate(ev),
         }
@@ -6093,9 +6751,16 @@ impl InboundSink {
     fn new(inbound: Format, response_id: &str) -> Self {
         match inbound {
             Format::Claude => InboundSink::Claude(OpenaiToClaudeStream::new()),
-            Format::OpenAIResponses => {
-                InboundSink::Responses(ResponsesStreamState::default(), response_id.to_string())
-            }
+            Format::OpenAIResponses => InboundSink::Responses(
+                ResponsesStreamState::default(),
+                // Callers pass the model name here; a response id must
+                // be unique per response, never the model.
+                if response_id.starts_with("resp_") {
+                    response_id.to_string()
+                } else {
+                    crate::translate::responses::new_response_id()
+                },
+            ),
             Format::Completions => InboundSink::Completions,
             _ => InboundSink::Openai,
         }
@@ -6306,6 +6971,7 @@ fn stream_response_pump(
     // If the task is aborted, dropping the last clone settles it instead.
     quota_permit: Option<Arc<Permit>>,
     selection_reason: Option<String>,
+    include_usage: bool,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
     let timeouts = state.effective_timeouts();
@@ -6446,8 +7112,13 @@ fn stream_response_pump(
                         // the pump finishes now instead of waiting out a
                         // full idle window for a close that may never come.
                         let terminal = up.is_terminal(&ev);
-                        for chunk in up.translate(&ev, &model) {
+                        for mut chunk in up.translate(&ev, &model) {
                             let u = crate::state::usage_from_value(&chunk);
+                            if !include_usage {
+                                if let Some(obj) = chunk.as_object_mut() {
+                                    obj.remove("usage");
+                                }
+                            }
                             if !u.is_zero() {
                                 usage = u;
                             }
@@ -6529,15 +7200,13 @@ fn stream_response_pump(
                     gap_deadline = Box::pin(tokio::time::sleep(budget));
                 }
                 Some(Err(e)) => {
-                    if disconnect_grace.is_zero() {
-                        let _ = tx.send(Err(e)).await;
-                    } else {
-                        let _ = tokio::time::timeout(disconnect_grace, tx.send(Err(e))).await;
-                    }
-                    // The upstream dropped mid-stream: tell the client AND
-                    // record a failure, so the log row and combo-health agree
-                    // with the fact that no usable reply was delivered.
-                    upstream_status = 502;
+                    // Mid-stream drop: SSE error frame + [DONE] via the
+                    // failure tail. Aborting the body (curl 18) gave the
+                    // client no parseable signal at all.
+                    failure = Some((
+                        "upstream_stream_error",
+                        format!("upstream stream interrupted: {}", e.kind()),
+                    ));
                     break;
                 }
             }
@@ -6552,6 +7221,9 @@ fn stream_response_pump(
             );
             upstream_status = 502;
             let _ = send_downstream(&tx, down.error_frame(code, &message), disconnect_grace).await;
+            if matches!(down, InboundSink::Openai | InboundSink::Completions) {
+                let _ = send_downstream(&tx, frame_data(DONE_MARKER), disconnect_grace).await;
+            }
             if usage.prompt == 0 && usage.completion == 0 && saw_output {
                 usage.prompt = prompt_estimate;
                 usage.completion =
@@ -6610,6 +7282,9 @@ fn stream_response_pump(
             );
             upstream_status = 504;
             let _ = send_downstream(&tx, down.error_frame(code, message), disconnect_grace).await;
+            if matches!(down, InboundSink::Openai | InboundSink::Completions) {
+                let _ = send_downstream(&tx, frame_data(DONE_MARKER), disconnect_grace).await;
+            }
             if usage.prompt == 0 && usage.completion == 0 && saw_output {
                 usage.prompt = prompt_estimate;
                 usage.completion =
@@ -6734,9 +7409,9 @@ fn stream_response_pump(
                 "upstream reported no usage; reporting an estimate"
             );
             let usage_chunk = json!({
-                "id": "chatcmpl-omniroute-estimate",
+                "id": format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
                 "object": "chat.completion.chunk",
-                "created": 0,
+                "created": crate::translate::responses::now_unix(),
                 "model": model,
                 "choices": [],
                 "usage": {
@@ -6746,8 +7421,10 @@ fn stream_response_pump(
                     "omniroute_estimated": true
                 }
             });
-            for frame in down.emit(&usage_chunk) {
-                let _ = send_downstream(&tx, frame, disconnect_grace).await;
+            if include_usage {
+                for frame in down.emit(&usage_chunk) {
+                    let _ = send_downstream(&tx, frame, disconnect_grace).await;
+                }
             }
         }
         for frame in down.finish() {
@@ -8056,6 +8733,8 @@ mod tests {
                         etype: type_field.to_string(),
                         code: code_field.to_string(),
                         rate_limit: None,
+                        param: None,
+                        request_id: crate::errors::new_request_id(), upstream_request_id: None, details: None,
                     },
                 )];
                 let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
@@ -8087,6 +8766,10 @@ mod tests {
                     etype: etype.to_string(),
                     code: code.to_string(),
                     rate_limit: None,
+                    param: None,
+                request_id: crate::errors::new_request_id(),
+                upstream_request_id: None,
+                details: None,
                 },
             )];
             let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
@@ -8111,6 +8794,10 @@ mod tests {
                     etype: "insufficient_quota".to_string(),
                     code: "credits_exhausted".to_string(),
                     rate_limit: None,
+                    param: None,
+                request_id: crate::errors::new_request_id(),
+                upstream_request_id: None,
+                details: None,
                 },
             )];
             let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
@@ -8132,6 +8819,8 @@ mod tests {
             etype: "insufficient_quota".to_string(),
             code: "credits_exhausted".to_string(),
             rate_limit: None,
+            param: None,
+            request_id: crate::errors::new_request_id(), upstream_request_id: None, details: None,
         };
         let cases: Vec<Vec<(String, ApiError)>> = vec![
             vec![
@@ -8168,6 +8857,10 @@ mod tests {
                 etype: "rate_limit_error".to_string(),
                 code: "credits_exhausted".to_string(),
                 rate_limit: None,
+                param: None,
+                request_id: crate::errors::new_request_id(),
+                upstream_request_id: None,
+                details: None,
             },
         )];
         let chosen = terminal_error_for_lanes(&neutral, None).unwrap();
@@ -8186,6 +8879,10 @@ mod tests {
                 etype: "AUTHZ_INSUFFICIENT_BALANCE".to_string(),
                 code: "rate_limit_exceeded".to_string(),
                 rate_limit: None,
+                param: None,
+                request_id: crate::errors::new_request_id(),
+                upstream_request_id: None,
+                details: None,
             },
         )];
         let chosen = terminal_error_for_lanes(&neutral_type, None).unwrap();
@@ -8205,6 +8902,10 @@ mod tests {
                 etype: "rate_limit_error".to_string(),
                 code: "rate_limit_exceeded".to_string(),
                 rate_limit: None,
+                param: None,
+                request_id: crate::errors::new_request_id(),
+                upstream_request_id: None,
+                details: None,
             },
         )];
         let chosen = terminal_error_for_lanes(&daily, None).unwrap();
@@ -8222,6 +8923,10 @@ mod tests {
                 etype: "rate_limit_error".to_string(),
                 code: "credits_exhausted".to_string(),
                 rate_limit: None,
+                param: None,
+                request_id: crate::errors::new_request_id(),
+                upstream_request_id: None,
+                details: None,
             },
         )];
         let chosen = terminal_error_for_lanes(&minute, None).unwrap();
@@ -10541,8 +11246,8 @@ mod quota_dispatch_tests {
         assert!(retry_after > 0, "retry_after must be positive");
         let body = body_text(resp).await;
         assert!(
-            body.contains("attempts: 0"),
-            "a quota-gated candidate never dispatched, so it is not an attempt: {body}"
+            !body.contains("attempts:"),
+            "combo internals must not leak: {body}"
         );
         assert!(body.contains("rpm"), "the body names the limit: {body}");
         assert!(body.contains("quota"), "the body names the refusal: {body}");
@@ -11123,7 +11828,7 @@ mod quota_dispatch_tests {
         assert_eq!(resp.status(), 504, "idle expiry is a gateway timeout");
         let body = body_text(resp).await;
         assert!(body.contains("stream idle timeout"), "{body}");
-        assert!(body.contains("attempts: 1"), "{body}");
+        assert!(!body.contains("attempts:"), "{body}");
     }
 
     /// The final chunk arrives without its trailing blank line (or even
@@ -11355,5 +12060,109 @@ mod reasoning_only_output {
             "stop_reason": "max_tokens"
         });
         assert!(value_has_output(&reply), "redacted thinking is still output");
+    }
+
+    #[test]
+    fn roxy1_claude_passthrough_preserves_native_fields() {
+        let body = json!({
+            "model": "claude-x", "max_tokens": 100, "top_k": 5,
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "t", "signature": "sig123"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "f", "input": {}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok",
+                     "cache_control": {"type": "ephemeral"}}
+                ]}
+            ],
+            "tools": [{"type": "web_search_20250305", "name": "web_search"}]
+        });
+        let out = translate_request_body(
+            Format::Claude, ProvFormat::Claude, &body, "claude-y".into(), true, false,
+        );
+        assert_eq!(out["model"], "claude-y");
+        assert_eq!(out["messages"][0]["content"][0]["signature"], "sig123");
+        assert_eq!(out["output_config"]["format"]["type"], "json_schema");
+        assert_eq!(out["tools"][0]["type"], "web_search_20250305");
+        assert_eq!(out["top_k"], 5);
+    }
+
+    #[test]
+    fn roxy1_validation_names_params() {
+        for (body, param) in [
+            (json!({"model": "m", "temperature": 99, "messages": [{"role": "user", "content": "hi"}]}), "temperature"),
+            (json!({"model": "m", "n": 100000, "messages": [{"role": "user", "content": "hi"}]}), "n"),
+            (json!({"model": "m", "max_tokens": -5, "messages": [{"role": "user", "content": "hi"}]}), "max_tokens"),
+            (json!({"model": "m", "contents": [{"parts": [{"text": "hi"}]}]}), "contents"),
+            (json!({"model": "m", "messages": "nope"}), "messages"),
+        ] {
+            let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
+            assert_eq!(e.status, 400);
+            assert_eq!(e.param.as_deref(), Some(param), "{body}");
+        }
+        let e = validate_chat_request(Format::OpenAIResponses, &json!({"model": "m"})).unwrap_err();
+        assert_eq!(e.param.as_deref(), Some("input"));
+    }
+
+    #[test]
+    fn roxy1_unsupported_params_400_naming_param() {
+        let body = json!({"model": "m", "seed": 7, "messages": [{"role": "user", "content": "hi"}]});
+        let e = unsupported_param_for_wire(Format::OpenAI, ProvFormat::Claude, &body).unwrap();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.param.as_deref(), Some("seed"));
+        assert!(e.message.contains("seed"));
+        let body = json!({"model": "m", "n": 3, "messages": [{"role": "user", "content": "hi"}]});
+        let e = unsupported_param_for_wire(Format::OpenAI, ProvFormat::Claude, &body).unwrap();
+        assert_eq!(e.param.as_deref(), Some("n"));
+        // Gemini implements n/seed/penalties/logprobs: no refusal.
+        let body = json!({"model": "m", "n": 3, "seed": 1, "logprobs": true,
+            "frequency_penalty": 0.5, "messages": [{"role": "user", "content": "hi"}]});
+        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, &body).is_none());
+        let body = json!({"model": "m", "previous_response_id": "resp_1", "input": "hi"});
+        let e = unsupported_param_for_wire(Format::OpenAIResponses, ProvFormat::OpenAI, &body).unwrap();
+        assert_eq!(e.param.as_deref(), Some("previous_response_id"));
+    }
+
+    #[test]
+    fn roxy1_refusal_is_output_not_empty() {
+        let reply = json!({"stop_reason": "refusal", "content": []});
+        assert!(value_has_output(&reply));
+        assert!(!upstream_content_is_empty(&reply));
+    }
+
+    #[test]
+    fn roxy1_residual_c_validation_and_wire_gates() {
+        // Unknown field, empty user, bad name, tool-id collision, caps.
+        for body in [
+            json!({"model":"m","bogus":1,"messages":[{"role":"user","content":"hi"}]}),
+            json!({"model":"m","messages":[{"role":"user","content":""}]}),
+            json!({"model":"m","messages":[{"role":"user","name":"bad name!","content":"hi"}]}),
+            json!({"model":"m","messages":[
+                {"role":"assistant","content":"","tool_calls":[
+                    {"id":"call.1","type":"function","function":{"name":"a","arguments":"{}"}},
+                    {"id":"call:1","type":"function","function":{"name":"b","arguments":"{}"}}]},
+                {"role":"user","content":"hi"}]}),
+        ] {
+            let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
+            assert_eq!(e.status, 400, "{body}");
+            assert!(e.param.is_some(), "{body}");
+        }
+        let many = json!({"model":"m","messages": vec![json!({"role":"user","content":"hi"}); 10001]});
+        assert_eq!(validate_chat_request(Format::OpenAI, &many).unwrap_err().param.as_deref(), Some("messages"));
+        // Audio to Claude and svg/detail to Claude/Gemini refuse loudly.
+        let audio = json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"input_audio","input_audio":{"data":"AA==","format":"mp3"}}]}]});
+        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Claude, &audio).is_some());
+        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, &audio).is_none());
+        let svg = json!({"model":"m","messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":"data:image/svg+xml;base64,AA==","detail":"high"}}]}]});
+        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Claude, &svg).is_some());
+        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, &svg).is_some());
+        let schema = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":
+                {"type":"object","additionalProperties":false}}}]});
+        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, &schema).is_some());
     }
 }

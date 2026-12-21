@@ -1966,8 +1966,8 @@ async fn opencode_free_lane_learns_the_egress_scope_and_stops_probing() {
         body["error"]["message"]
             .as_str()
             .unwrap_or("")
-            .contains("attempts: 2"),
-        "terminal count includes the sibling retry, not just the candidate: {body}"
+            .!contains("attempts:"),
+        "combo internals must not leak to clients: {body}"
     );
     assert_eq!(body["error"]["type"], "rate_limit_error", "{body}");
 
@@ -3656,7 +3656,7 @@ async fn cooled_provider_is_probed_instead_of_reporting_zero_attempts() {
     .await;
     assert!(first.status().is_server_error(), "expected upstream failure, got {}", first.status());
     let first_body = first.text().await.unwrap();
-    assert!(first_body.contains("attempts: 1"), "first failure body: {first_body}");
+    assert!(!first_body.contains("attempts:"), "first failure body: {first_body}");
 
     // Second request while the cooldown is still active: the provider must be
     // probed again (attempts: 1), never skipped wholesale (attempts: 0).
@@ -3668,10 +3668,9 @@ async fn cooled_provider_is_probed_instead_of_reporting_zero_attempts() {
     .await;
     let second_body = second.text().await.unwrap();
     assert!(
-        !second_body.contains("attempts: 0"),
-        "cooled provider was skipped without a probe: {second_body}"
+        !second_body.contains("attempts:"),
+        "combo internals leaked: {second_body}"
     );
-    assert!(second_body.contains("attempts: 1"), "second failure body: {second_body}");
     assert!(
         ALPHA_HITS.load(Ordering::SeqCst) > before + 1,
         "alpha was not re-probed while cooling down"
@@ -3808,7 +3807,7 @@ async fn unknown_model_404() {
     let r = post_json(
         &format!("{gw}/v1/chat/completions"),
         Some("test-key"),
-        json!({"model": "no-such-provider/xyz", "messages": []}),
+        json!({"model": "no-such-provider/xyz", "messages": [{"role": "user", "content": "hi"}]}),
     )
     .await;
     // unknown prefix → treated as bare model; nobody advertises → 404 model_not_found
@@ -4354,9 +4353,11 @@ async fn multimodal_passthrough_endpoints() {
     let v = r.json::<Value>().await.unwrap();
     assert_eq!(v["text"], "MOCK-TRANSCRIBED");
 
-    // 2b) multipart provider extracted from the form field
+    // 2b) multipart provider extracted from the form field, and the
+    // routing id rewritten to the native model id (transcriptions
+    // previously forwarded the routing id verbatim).
     let last = seen.lock().unwrap().clone().unwrap();
-    assert_eq!(last["_multipart_model"], "openai-compatible-beta/whisper-1");
+    assert_eq!(last["_multipart_model"], "whisper-1");
     assert!(last["_content_type"].as_str().unwrap().starts_with("multipart/form-data"));
 
     // 3) batches: create + get (provider via header)

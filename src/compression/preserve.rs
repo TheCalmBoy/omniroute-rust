@@ -27,7 +27,11 @@ static UNIFIED_DIFF: Lazy<Regex> = Lazy::new(|| {
     )
     .unwrap()
 });
-static FENCED_CODE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)```[\s\S]*?```|~~~[\s\S]*?~~~").unwrap());
+static FENCED_CODE: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?s)````[\s\S]*?````|```[\s\S]*?```|~~~[\s\S]*?~~~|```[\s\S]*$|~~~[\s\S]*$")
+        .unwrap()
+});
+static QUOTED: Lazy<Regex> = Lazy::new(|| Regex::new(r#""(?:[^"\\\n]|\\.){2,}""#).unwrap());
 static INLINE_CODE: Lazy<Regex> = Lazy::new(|| Regex::new(r"`[^`\n]+`").unwrap());
 static URL: Lazy<Regex> = Lazy::new(|| Regex::new(r"https?://\S+").unwrap());
 static FILE_PATH: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\s)(?:\.{0,2}/[\w@./\-\\]+|[A-Za-z]:\\[\w.\\\-]+)").unwrap());
@@ -65,6 +69,7 @@ pub fn extract_preserved_blocks(text: &str, _extra_patterns: &[Regex]) -> (Strin
         // and tombstoning only those would tear the patch apart.
         (&*UNIFIED_DIFF, "diff"),
         (&*FENCED_CODE, "fence"),
+        (&*QUOTED, "quoted"),
         (&*INLINE_CODE, "inline"),
         (&*URL, "url"),
         (&*FILE_PATH, "path"),
@@ -112,6 +117,7 @@ pub fn has_protected_structure(text: &str) -> bool {
     }
     UNIFIED_DIFF.is_match(text).unwrap_or(false)
         || FENCED_CODE.is_match(text).unwrap_or(false)
+        || QUOTED.is_match(text).unwrap_or(false)
         || INLINE_CODE.is_match(text).unwrap_or(false)
         || URL.is_match(text).unwrap_or(false)
         || FILE_PATH.is_match(text).unwrap_or(false)

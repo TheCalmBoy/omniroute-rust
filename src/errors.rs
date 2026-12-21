@@ -19,6 +19,7 @@ pub fn error_type_for(status: u16) -> (&'static str, &'static str) {
         422 => ("invalid_request_error", "unprocessable_entity"),
         429 => ("rate_limit_error", "rate_limit_exceeded"),
         499 => ("invalid_request_error", "client_disconnected"),
+        501 => ("server_error", "not_implemented"),
         500 => ("server_error", "internal_error"),
         502 => ("server_error", "bad_gateway"),
         503 => ("server_error", "service_unavailable"),
@@ -38,6 +39,7 @@ pub fn default_error_message(status: u16) -> &'static str {
         413 => "Request body exceeds the maximum context length accepted by this endpoint.",
         429 => "Rate limit exceeded, please retry later.",
         499 => "Client disconnected before the response completed.",
+        501 => "This feature is not implemented.",
         500 => "Internal server error.",
         502 => "Bad gateway: upstream returned an invalid response.",
         503 => "Service unavailable: upstream is temporarily down.",
@@ -57,6 +59,17 @@ pub struct ApiError {
     /// (Retry-After / x-ratelimit-* / Gemini body), when present. Carried
     /// for cooldown/estimation; never rendered to clients.
     pub rate_limit: Option<crate::router::ratelimit::RateLimitSignal>,
+    /// Request parameter this error blames (`n`, `temperature`, ...),
+    /// rendered as the OpenAI error `param` field. Unsupported-parameter
+    /// refusals must name the parameter, never drop it silently.
+    pub param: Option<String>,
+    /// Gateway-generated correlation id, rendered in the body and as
+    /// `x-request-id` so a client report can be matched to gateway logs.
+    pub request_id: String,
+    /// Upstream's own request id when it supplied one (never a credential).
+    pub upstream_request_id: Option<String>,
+    /// Bounded, secret-scrubbed structured detail from the upstream.
+    pub details: Option<Value>,
 }
 
 impl ApiError {
@@ -68,7 +81,29 @@ impl ApiError {
             etype: etype.to_string(),
             code: code.to_string(),
             rate_limit: None,
+            param: None,
+            request_id: new_request_id(),
+            upstream_request_id: None,
+            details: None,
         }
+    }
+
+    /// 400 naming the offending/unsupported request parameter.
+    pub fn invalid_param(param: &str, message: impl Into<String>) -> Self {
+        let mut e = Self::new(400, message);
+        e.code = "invalid_parameter".into();
+        e.param = Some(param.to_string());
+        e
+    }
+
+    pub fn unsupported_param(param: &str, lane: &str) -> Self {
+        let mut e = Self::new(
+            400,
+            format!("parameter '{param}' is not supported on the {lane} lane; remove it or choose a model that supports it"),
+        );
+        e.code = "unsupported_parameter".into();
+        e.param = Some(param.to_string());
+        e
     }
 
     /// A restricted API key asked for a model/combm outside its allow list.
@@ -86,6 +121,10 @@ impl ApiError {
             etype: "permission_error".into(),
             code: "model_not_allowed".into(),
             rate_limit: None,
+            param: None,
+            request_id: new_request_id(),
+            upstream_request_id: None,
+            details: None,
         }
     }
 
@@ -96,19 +135,45 @@ impl ApiError {
     /// client with context compaction (the DSH harness, Claude Code, ...)
     /// compacts the conversation and retries instead of giving up.
     pub fn request_too_large(limit_bytes: usize, declared_bytes: Option<usize>) -> Self {
+        Self::request_too_large_for(limit_bytes, declared_bytes, true)
+    }
+
+    /// `context_bound` is true only on chat-family routes, where naming a
+    /// context bound lets compaction-owning clients shrink and retry. On
+    /// aux routes (embeddings, files, ...) the same code was a lie.
+    pub fn request_too_large_for(
+        limit_bytes: usize,
+        declared_bytes: Option<usize>,
+        context_bound: bool,
+    ) -> Self {
         let got = declared_bytes
             .map(|n| format!("{n} bytes"))
             .unwrap_or_else(|| "unknown size".to_string());
         Self {
             status: 413,
-            message: format!(
-                "Request body exceeds the maximum context length accepted by this gateway \
-                 (limit {limit_bytes} bytes, request {got}). Compact the conversation context \
-                 and retry, or raise OMNIROUTE_MAX_BODY_BYTES."
-            ),
+            message: if context_bound {
+                format!(
+                    "Request body exceeds the maximum context length accepted by this gateway \
+                     (limit {limit_bytes} bytes, request {got}). Compact the conversation context \
+                     and retry, or raise OMNIROUTE_MAX_BODY_BYTES."
+                )
+            } else {
+                format!(
+                    "Request body exceeds the maximum size accepted by this gateway \
+                     (limit {limit_bytes} bytes, request {got})."
+                )
+            },
             etype: "invalid_request_error".into(),
-            code: "context_length_exceeded".into(),
+            code: if context_bound {
+                "context_length_exceeded".into()
+            } else {
+                "payload_too_large".into()
+            },
             rate_limit: None,
+            param: None,
+            request_id: new_request_id(),
+            upstream_request_id: None,
+            details: None,
         }
     }
 
@@ -128,6 +193,10 @@ impl ApiError {
             etype: "invalid_request_error".into(),
             code: "context_length_exceeded".into(),
             rate_limit: None,
+            param: None,
+            request_id: new_request_id(),
+            upstream_request_id: None,
+            details: None,
         }
     }
 
@@ -158,6 +227,10 @@ impl ApiError {
             etype: "service_unavailable".into(),
             code: "free_lane_unavailable".into(),
             rate_limit: None,
+            param: None,
+            request_id: new_request_id(),
+            upstream_request_id: None,
+            details: None,
         }
     }
 
@@ -168,6 +241,10 @@ impl ApiError {
             etype: "not_found".into(),
             code: "unknown_route".into(),
             rate_limit: None,
+            param: None,
+            request_id: new_request_id(),
+            upstream_request_id: None,
+            details: None,
         }
     }
 
@@ -182,6 +259,10 @@ impl ApiError {
             etype: "invalid_request_error".into(),
             code: "unsupported_modality".into(),
             rate_limit: None,
+            param: None,
+            request_id: new_request_id(),
+            upstream_request_id: None,
+            details: None,
         }
     }
 
@@ -195,6 +276,10 @@ impl ApiError {
             etype: "server_error".into(),
             code: "combo_schedule_inactive".into(),
             rate_limit: None,
+            param: None,
+            request_id: new_request_id(),
+            upstream_request_id: None,
+            details: None,
         }
     }
 
@@ -216,14 +301,22 @@ impl ApiError {
     /// anything past a bounded length) is stripped here, once, for every
     /// network/read error site.
     pub fn network_error(detail: impl fmt::Display) -> Self {
-        Self::new(502, format!("network error: {}", sanitize_transport_detail(&detail.to_string())))
+        let detail = detail.to_string();
+        if is_timeout_detail(&detail) {
+            return Self::new(504, "gateway timeout: upstream did not respond in time");
+        }
+        Self::new(502, format!("network error: {}", sanitize_transport_detail(&detail)))
     }
 
     /// Upstream body read failure; same URL-stripping as `network_error`.
     pub fn upstream_read_error(detail: impl fmt::Display) -> Self {
+        let detail = detail.to_string();
+        if is_timeout_detail(&detail) {
+            return Self::new(504, "gateway timeout: upstream did not respond in time");
+        }
         Self::new(
             502,
-            format!("upstream read error: {}", sanitize_transport_detail(&detail.to_string())),
+            format!("upstream read error: {}", sanitize_transport_detail(&detail)),
         )
     }
 
@@ -232,8 +325,11 @@ impl ApiError {
             "error": {
                 "message": self.message,
                 "type": self.etype,
-                "param": Value::Null,
+                "param": self.param.clone().map(Value::String).unwrap_or(Value::Null),
                 "code": self.code,
+                "request_id": self.request_id,
+                "upstream_request_id": self.upstream_request_id,
+                "details": self.details,
             }
         })
     }
@@ -255,6 +351,8 @@ impl ApiError {
                     "type": anthropic_error_type(self.status, &self.etype),
                     "message": self.message,
                     "code": self.code,
+                    "param": self.param.clone().map(Value::String).unwrap_or(Value::Null),
+                    "request_id": self.request_id,
                 }
             }),
             Format::Gemini => json!({
@@ -262,6 +360,8 @@ impl ApiError {
                     "code": self.status,
                     "message": self.message,
                     "status": google_error_status(self.status),
+                    "param": self.param.clone().map(Value::String).unwrap_or(Value::Null),
+                    "request_id": self.request_id,
                 }
             }),
             _ => self.to_json(),
@@ -278,8 +378,32 @@ impl ApiError {
             .body(axum::body::Body::from(self.to_json_for(format).to_string()))
             .unwrap();
         resp.headers_mut().insert("x-accel-buffering", "no".parse().unwrap());
+        if let Ok(v) = axum::http::HeaderValue::from_str(&self.request_id) {
+            resp.headers_mut().insert("x-request-id", v);
+        }
+        if let Some(ms) = self
+            .rate_limit
+            .as_ref()
+            .and_then(|r| r.retry_after_ms)
+            .filter(|ms| *ms > 0)
+        {
+            let secs = ms.div_ceil(1000).max(1);
+            if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+                resp.headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, v);
+            }
+        }
         resp
     }
+}
+
+pub fn new_request_id() -> String {
+    format!("req_{}", uuid::Uuid::new_v4().simple())
+}
+
+fn is_timeout_detail(detail: &str) -> bool {
+    let d = detail.to_ascii_lowercase();
+    d.contains("timed out") || d.contains("timeout") || d.contains("deadline exceeded")
 }
 
 /// Anthropic's error-type vocabulary, by status. An upstream/gateway type
@@ -425,7 +549,7 @@ pub enum FailureKind {
 impl FailureKind {
     pub fn from_status(status: u16) -> Self {
         match status {
-            400 => FailureKind::Client,
+            400 | 409 | 422 => FailureKind::Client,
             401 | 403 => FailureKind::Auth,
             402 => FailureKind::Payment,
             404 => FailureKind::NotFound,
@@ -976,5 +1100,27 @@ mod tests {
         assert_eq!(e.status, 404);
         assert_eq!(e.etype, "not_found");
         assert_eq!(e.code, "unknown_route");
+    }
+
+    #[test]
+    fn roxy1_unsupported_param_renders_param_and_422_is_client() {
+        let e = ApiError::unsupported_param("seed", "Anthropic");
+        assert_eq!(e.status, 400);
+        let body = e.to_json();
+        assert_eq!(body["error"]["param"], "seed");
+        assert_eq!(FailureKind::from_status(422), FailureKind::Client);
+    }
+
+    #[test]
+    fn roxy1_error_envelope_request_id_timeout_and_aux_413() {
+        let e = ApiError::new(422, "bad shape");
+        let v = e.to_json();
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["request_id"].as_str().unwrap().starts_with("req_"));
+        assert_eq!(ApiError::network_error("operation timed out").status, 504);
+        assert_eq!(ApiError::upstream_read_error("read timeout").code, "gateway_timeout");
+        let aux = ApiError::request_too_large_for(10, Some(11), false);
+        assert_eq!(aux.code, "payload_too_large");
+        assert!(!aux.message.contains("context"));
     }
 }

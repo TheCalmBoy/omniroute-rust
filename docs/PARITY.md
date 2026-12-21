@@ -19,7 +19,7 @@ gateway core**. Item-by-item comparison below; 中文版见 [docs/zh/PARITY.md](
 | `POST /v1/images/{generations,edits,upscale}` | ✅ | ✅ | single-provider passthrough (`provider/model` prefix or `x-omniroute-provider` header); no IMAGE_PROVIDERS registry |
 | `POST /v1/audio/{transcriptions,translations,speech}`, `/v1/speech-to-text`, `/v1/text-to-speech` | ✅ | ✅ | **raw passthrough**: client body + content-type forwarded verbatim (multipart supported; provider from the `model` form field or header) |
 | `POST /v1/videos`, `/v1/videos/generations`, `/v1/music/generations`, `/v1/ocr`, `/v1/files` | ✅ | ✅ | passthrough (ocr/files accept multipart) |
-| `POST /v1/search` | ✅ | ✅ | normalized search (Tavily/Exa/Brave/Serper, `search/auto` failover); see [search-oauth.md](search-oauth.md) |
+| `POST /v1/search` | ✅ | ✅ | normalized search (Tavily/Exa/Brave/Serper/Firecrawl/Jina/TinyFish, `search/auto` failover); see [search-oauth.md](search-oauth.md) |
 | `POST /mcp`, `omniroute mcp` | ✅ | ✅ | read-only MCP (JSON-RPC over HTTP + stdio, management-gated HTTP); tools list_models/list_combos/usage_summary/health/selection_stats/quota_learned |
 | `POST /v1/batches`, `GET /v1/batches`, `GET /v1/batches/{id}` | ✅ | ✅ | batches have no model field → provider via `x-omniroute-provider` header |
 | `GET /healthz /readyz /livez /api/health(/ping)` | ✅ | ✅ | same shapes (`ok\n` / JSON) |
@@ -237,19 +237,19 @@ such as opencode-go select the wire format per known model.
   `--output json|table/--api-key/--base-url` flags (`--port` is
   per-subcommand, not global). pidfile start/stop logic mirrors the original `processSupervisor`.
 
-## 9. Web dashboard / PWA / Tauri desktop shell
+## 9. Web dashboard / PWA / Electron desktop shell
 
 The original's dashboard is a Next.js app (`src/app/(dashboard)`) wrapped by
 an Electron shell (`electron/main.js`: spawn server → wait `/healthz` →
 BrowserWindow + system tray + auto-updater). The Rust version replaces the
 Next.js runtime with an **embedded web dashboard served by the gateway
-itself** (no Node needed), plus a Tauri desktop shell:
+itself** (no Node needed), plus a parity Electron wrapper:
 
 | Surface | Original | Rust |
 |---|---|---|
 | Dashboard UI | Next.js React app (dashboard settings/analytics/logs pages) | ✅ embedded single-page app at `/dashboard` (Preact, no build step): sidebar mirrors `sections.ts` 1:1 (10 sections, 8 groups, 94 items in original order), 76 pages (34 data-backed + 42 honest stubs, see §9), every page full content width; `/` redirects to `/dashboard` |
 | PWA | installable dashboard | ✅ `manifest.webmanifest` (standalone) + service worker (`/dashboard/sw.js`, network-first, never caches `/v1/*` API) |
-| Desktop shell | Electron `electron/main.js` + tray + auto-updater + login/remote mode | ✅ Tauri `src-tauri/` (spawn gateway on loopback → `/healthz` readiness → window; tray open/restart/quit; close-hides-to-tray; crash restart; single-instance lock). Divergence: no auto-updater / remote login / credential inspection |
+| Electron shell | `electron/main.js` + tray + auto-updater + login/remote mode | ✅ `electron/` (spawn gateway → `/healthz` readiness → window; tray open/restart/quit; close-hides-to-tray; crash restart parity with ServerSupervisor; single-instance lock). Divergence: no auto-updater / remote login / credential inspection |
 | Request history | SQLite request-history DB | ✅ in-memory bounded ring buffer (last 500 requests) + `GET /v1/logs` |
 | Runtime stats | dashboard analytics | ✅ `GET /v1/stats` (uptime, request/failure counters, process RSS via /proc) |
 | Compression management UI | compression settings pages | ✅ runtime-editable compression config: `GET/POST /v1/compression` (validated) + dashboard editor; boot values still come from toml/env |

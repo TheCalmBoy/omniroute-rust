@@ -34,7 +34,8 @@ pub(crate) fn clamped_param(v: Option<&Value>, lo: f64, hi: f64) -> Option<Value
 /// stays valid and the payload is not silently lost.
 pub(crate) fn tool_arguments_object(arguments: Option<&Value>) -> Value {
     let parsed = match arguments {
-        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(json!({})),
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+            .unwrap_or_else(|_| json!({"_raw": s})),
         Some(v) => v.clone(),
         None => json!({}),
     };
@@ -82,6 +83,35 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
     }
     if let Some(p) = clamped_param(body.get("top_p"), 0.0, 1.0) {
         out["top_p"] = p;
+    }
+    if let Some(k) = body.get("top_k").and_then(Value::as_i64).filter(|k| *k > 0) {
+        out["top_k"] = json!(k);
+    }
+    if let Some(v) = body.get("service_tier") {
+        if !v.is_null() {
+            out["service_tier"] = v.clone();
+        }
+    }
+    // Structured output: Anthropic spells it output_config.format,
+    // OpenAI response_format. Dropping it made a schema-constrained
+    // request free-form on this lane.
+    if let Some(format) = body.pointer("/output_config/format") {
+        match format.get("type").and_then(Value::as_str) {
+            Some("json_schema") => {
+                out["response_format"] = json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": format.get("name").cloned().unwrap_or(json!("response")),
+                        "schema": format.get("schema").cloned().unwrap_or(json!({"type": "object"})),
+                        "strict": format.get("strict").cloned().unwrap_or(json!(true)),
+                    }
+                });
+            }
+            Some("json_object") => {
+                out["response_format"] = json!({"type": "json_object"});
+            }
+            _ => {}
+        }
     }
     for key in ["stop", "user", "metadata", "stream"] {
         if let Some(v) = body.get(key) {
@@ -151,6 +181,17 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
         let oai_tools: Vec<Value> = tools
             .iter()
             .filter_map(|t| {
+                // Server/built-in tools (web_search_20250305, ...) carry a
+                // versioned `type` and no input_schema. Rewriting one as a
+                // schema-less custom function both loses the capability
+                // and produces an invalid tool; forward it verbatim so a
+                // lane that supports it keeps it and one that does not
+                // rejects it loudly instead of silently degrading.
+                if let Some(ty) = t.get("type").and_then(Value::as_str) {
+                    if ty != "custom" && ty != "function" {
+                        return Some(t.clone());
+                    }
+                }
                 let name = t.get("name")?.as_str()?;
                 let mut f = json!({"name": name});
                 if let Some(d) = t.get("description") {
@@ -159,7 +200,14 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
                 if let Some(s) = t.get("input_schema") {
                     f["parameters"] = crate::translate::helpers::coerce_tool_schema(s);
                 }
-                Some(json!({"type": "function", "function": f}))
+                if let Some(strict) = t.get("strict") {
+                    f["strict"] = strict.clone();
+                }
+                let mut tool = json!({"type": "function", "function": f});
+                if let Some(cc) = t.get("cache_control") {
+                    tool["cache_control"] = cc.clone();
+                }
+                Some(tool)
             })
             .collect();
         if !oai_tools.is_empty() {
@@ -353,12 +401,17 @@ fn claude_image_source_to_url(src: &Value) -> Value {
             let data = src.get("data").and_then(|d| d.as_str()).unwrap_or("");
             json!({"url": format!("data:{media};base64,{data}")})
         }
+        "file" => json!({"url": "", "file_id": src.get("file_id").cloned().unwrap_or(json!(""))}),
         _ => json!({"url": src.get("url").cloned().unwrap_or(json!(""))}),
     }
 }
 
 fn claude_document_to_openai_part(block: &Value) -> Value {
     let source = block.get("source").cloned().unwrap_or(json!({}));
+    let title = block
+        .get("title")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty());
     match source.get("type").and_then(Value::as_str).unwrap_or("url") {
         "base64" => {
             let media = source
@@ -366,10 +419,28 @@ fn claude_document_to_openai_part(block: &Value) -> Value {
                 .and_then(Value::as_str)
                 .unwrap_or("application/pdf");
             let data = source.get("data").and_then(Value::as_str).unwrap_or("");
-            json!({"type": "file", "file": {"filename": "document.pdf", "file_data": format!("data:{media};base64,{data}")}})
+            let filename = title.unwrap_or(if media == "application/pdf" {
+                "document.pdf"
+            } else {
+                "document"
+            });
+            json!({"type": "file", "file": {"filename": filename, "file_data": format!("data:{media};base64,{data}")}})
+        }
+        // Plain-text document: the text IS the content; an empty
+        // file_url silently deleted it.
+        "text" => {
+            let data = source.get("data").and_then(Value::as_str).unwrap_or("");
+            let text = match title {
+                Some(t) => format!("[document: {t}]\n{data}"),
+                None => data.to_string(),
+            };
+            json!({"type": "text", "text": text})
+        }
+        "file" => {
+            json!({"type": "file", "file": {"filename": title.unwrap_or("document"), "file_id": source.get("file_id").cloned().unwrap_or(json!(""))}})
         }
         _ => {
-            json!({"type": "file", "file": {"filename": "document.pdf", "file_url": source.get("url").cloned().unwrap_or(json!(""))}})
+            json!({"type": "file", "file": {"filename": title.unwrap_or("document.pdf"), "file_url": source.get("url").cloned().unwrap_or(json!(""))}})
         }
     }
 }
@@ -389,6 +460,9 @@ fn openai_file_to_claude_block(part: &Value) -> Option<Value> {
                 }));
             }
         }
+    }
+    if let Some(file_id) = file.get("file_id").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+        return Some(json!({"type": "document", "source": {"type": "file", "file_id": file_id}}));
     }
     let url = file
         .get("file_url")
@@ -449,11 +523,7 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
             blocks.push(json!({"type": "text", "text": text}));
         }
     } else if let Some(parts) = message.get("content").and_then(|c| c.as_array()) {
-        for p in parts {
-            if p.get("type").and_then(|t| t.as_str()) == Some("text") {
-                blocks.push(json!({"type": "text", "text": p["text"].clone()}));
-            }
-        }
+        blocks.extend(openai_parts_to_claude_blocks(parts));
     }
     if let Some(tcs) = message.get("tool_calls").and_then(|t| t.as_array()) {
         for tc in tcs {
@@ -525,7 +595,7 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
         "model": model,
         "content": blocks,
         "stop_reason": stop_reason,
-        "stop_sequence": Value::Null,
+        "stop_sequence": choice.get("stop_sequence").cloned().unwrap_or(Value::Null),
         "usage": claude_usage
     })
 }
@@ -536,7 +606,7 @@ pub fn finish_reason_to_claude_stop(finish: &str) -> &'static str {
         "length" => "max_tokens",
         "tool_calls" | "function_call" => "tool_use",
         "content_filter" => "refusal",
-        _ => "end_turn",
+        _ => "refusal",
     }
 }
 
@@ -548,7 +618,7 @@ pub fn claude_stop_to_finish_reason(stop: &str) -> &'static str {
         "max_tokens" | "model_context_window_exceeded" => "length",
         "tool_use" => "tool_calls",
         "refusal" => "content_filter",
-        _ => "stop",
+        _ => "content_filter",
     }
 }
 
@@ -566,7 +636,11 @@ fn openai_parts_to_claude_blocks(parts: &[Value]) -> Vec<Value> {
             "text" | "input_text" | "output_text" => {
                 if let Some(text) = p.get("text").and_then(Value::as_str) {
                     if !text.is_empty() {
-                        blocks.push(json!({"type": "text", "text": text}));
+                        let mut block = json!({"type": "text", "text": text});
+                        if let Some(cc) = p.get("cache_control") {
+                            block["cache_control"] = cc.clone();
+                        }
+                        blocks.push(block);
                     }
                 }
             }
@@ -577,7 +651,11 @@ fn openai_parts_to_claude_blocks(parts: &[Value]) -> Vec<Value> {
                     .and_then(|u| u.as_str())
                     .unwrap_or("");
                 if !url.is_empty() {
-                    blocks.push(openai_image_to_claude_block(url));
+                    let mut block = openai_image_to_claude_block(url);
+                    if let Some(cc) = p.get("cache_control") {
+                        block["cache_control"] = cc.clone();
+                    }
+                    blocks.push(block);
                 }
             }
             "input_image" => {
@@ -586,11 +664,18 @@ fn openai_parts_to_claude_blocks(parts: &[Value]) -> Vec<Value> {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 if !url.is_empty() {
-                    blocks.push(openai_image_to_claude_block(url));
+                    let mut block = openai_image_to_claude_block(url);
+                    if let Some(cc) = p.get("cache_control") {
+                        block["cache_control"] = cc.clone();
+                    }
+                    blocks.push(block);
                 }
             }
             "file" | "input_file" => {
-                if let Some(block) = openai_file_to_claude_block(p) {
+                if let Some(mut block) = openai_file_to_claude_block(p) {
+                    if let Some(cc) = p.get("cache_control") {
+                        block["cache_control"] = cc.clone();
+                    }
                     blocks.push(block);
                 }
             }
@@ -727,11 +812,13 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
         .max(1);
     // thinkingBudget.ts:78-104 — if the squeezed budget leaves no room for
     // reasoning, drop `thinking` entirely and keep the caller's cap.
+    // Anthropic requires budget_tokens < max_tokens (strictly) and
+    // >= 1024; budget == cap is a guaranteed upstream 400.
     let drop_thinking = out
         .get("thinking")
         .filter(|t| t.get("type").and_then(Value::as_str) == Some("enabled"))
         .and_then(|t| t.get("budget_tokens").and_then(Value::as_i64))
-        .is_some_and(|budget| budget.min(cap) < 1024);
+        .is_some_and(|budget| budget.min(cap.saturating_sub(1)) < 1024);
     if drop_thinking {
         if let Some(map) = out.as_object_mut() {
             map.remove("thinking");
@@ -739,23 +826,56 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
     } else if let Some(thinking) = out.get_mut("thinking") {
         if thinking.get("type").and_then(Value::as_str) == Some("enabled") {
             if let Some(budget) = thinking.get("budget_tokens").and_then(Value::as_i64) {
-                thinking["budget_tokens"] = json!(budget.min(cap));
+                thinking["budget_tokens"] = json!(budget.min(cap.saturating_sub(1)));
             }
         }
     }
 
     let mut system_parts: Vec<String> = Vec::new();
+    let mut system_blocks: Vec<Value> = Vec::new();
+    let has_both_instruction_roles = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            let has = |r: &str| arr.iter().any(|m| m.get("role").and_then(Value::as_str) == Some(r));
+            has("system") && has("developer")
+        });
     let mut messages: Vec<Value> = Vec::new();
     if let Some(arr) = body.get("messages").and_then(|m| m.as_array()) {
         for msg in arr {
             let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("user");
             match role {
                 "system" | "developer" => {
+                    // Preserve cache_control breakpoints: flattening the
+                    // system prompt to a string dropped every prompt-cache
+                    // marker an OpenAI-shaped client placed on it.
+                    if let Some(parts) = msg.get("content").and_then(Value::as_array) {
+                        for part in parts {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                if !text.is_empty() {
+                                    let mut block = json!({"type": "text", "text": text});
+                                    if let Some(cc) = part.get("cache_control") {
+                                        block["cache_control"] = cc.clone();
+                                    }
+                                    system_blocks.push(block);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cc) = msg.get("cache_control") {
+                        if let Some(last) = system_blocks.last_mut() {
+                            last["cache_control"] = cc.clone();
+                        }
+                    }
                     let text = flatten_content(
                         &msg.get("content").cloned().unwrap_or(json!("")),
                     );
                     if !text.is_empty() {
-                        system_parts.push(text);
+                        if has_both_instruction_roles && role == "developer" {
+                            system_parts.push(format!("[developer]\n{text}"));
+                        } else {
+                            system_parts.push(text);
+                        }
                     }
                 }
                 "tool" | "function" => {
@@ -778,13 +898,54 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                         }
                         other => other.clone(),
                     };
-                    messages.push(json!({
-                        "role": "user",
-                        "content": [{"type": "tool_result", "tool_use_id": claude_wire_tool_id(call_id.as_deref()), "content": content}],
-                    }));
+                    let mut block = json!({"type": "tool_result", "tool_use_id": claude_wire_tool_id(call_id.as_deref()), "content": content});
+                    if msg.get("is_error").and_then(Value::as_bool) == Some(true) {
+                        block["is_error"] = json!(true);
+                    }
+                    // Anthropic requires every tool_result for one
+                    // assistant turn in a SINGLE user message; splitting
+                    // parallel results across consecutive user messages
+                    // is rejected by the real API.
+                    let coalesce = messages.last().is_some_and(|m| {
+                        m.get("role").and_then(Value::as_str) == Some("user")
+                            && m.get("content")
+                                .and_then(Value::as_array)
+                                .is_some_and(|blocks| {
+                                    !blocks.is_empty()
+                                        && blocks.iter().all(|b| {
+                                            b.get("type").and_then(Value::as_str)
+                                                == Some("tool_result")
+                                        })
+                                })
+                    });
+                    if coalesce {
+                        if let Some(blocks) = messages
+                            .last_mut()
+                            .and_then(|m| m.get_mut("content"))
+                            .and_then(Value::as_array_mut)
+                        {
+                            blocks.push(block);
+                        }
+                    } else {
+                        messages.push(json!({
+                            "role": "user",
+                            "content": [block],
+                        }));
+                    }
                 }
                 "assistant" => {
                     let mut blocks: Vec<Value> = Vec::new();
+                    if let Some(reasoning) = msg
+                        .get("reasoning_content")
+                        .or_else(|| msg.get("reasoning"))
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.is_empty())
+                    {
+                        blocks.push(json!({"type": "thinking", "thinking": reasoning}));
+                    }
+                    if let Some(name) = msg.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                        blocks.push(json!({"type": "text", "text": format!("[{name}]")}));
+                    }
                     match msg.get("content") {
                         Some(Value::String(s)) if !s.is_empty() => {
                             blocks.push(json!({"type": "text", "text": s}))
@@ -839,9 +1000,18 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                     }
                 }
                 _ => match msg.get("content") {
-                    Some(Value::String(s)) => messages.push(json!({"role": "user", "content": s})),
+                    Some(Value::String(s)) => {
+                        let text = match msg.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                            Some(name) => format!("[{name}] {s}"),
+                            None => s.clone(),
+                        };
+                        messages.push(json!({"role": "user", "content": text}))
+                    }
                     Some(Value::Array(parts)) => {
-                        let blocks = openai_parts_to_claude_blocks(parts);
+                        let mut blocks = openai_parts_to_claude_blocks(parts);
+                        if let Some(name) = msg.get("name").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                            blocks.insert(0, json!({"type": "text", "text": format!("[{name}]")}));
+                        }
                         if !blocks.is_empty() {
                             messages.push(json!({"role": "user", "content": blocks}));
                         }
@@ -853,7 +1023,9 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
             }
         }
     }
-    if !system_parts.is_empty() {
+    if system_blocks.iter().any(|b| b.get("cache_control").is_some()) {
+        out["system"] = Value::Array(system_blocks);
+    } else if !system_parts.is_empty() {
         out["system"] = Value::String(system_parts.join("\n"));
     }
     out["messages"] = Value::Array(messages);
@@ -862,10 +1034,14 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
         let cl_tools: Vec<Value> = tools
             .iter()
             .filter_map(|t| {
-                // A tool that is not in the nested `function` form (a custom
-                // or vendor-typed tool) used to be dropped by this `?`, so the
-                // model was offered one tool fewer than the client declared —
-                // silently, on this lane only.
+                // Typed server/built-in tools (web_search, ...) forward
+                // verbatim; mangling one into a schema-less custom tool
+                // is an upstream 400 and loses the capability.
+                if let Some(ty) = t.get("type").and_then(Value::as_str) {
+                    if ty != "function" && ty != "custom" && t.get("function").is_none() {
+                        return Some(t.clone());
+                    }
+                }
                 let f = t.get("function").unwrap_or(t);
                 let name = f.get("name")?.as_str()?;
                 let mut c = json!({"name": name});
@@ -874,6 +1050,12 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                 }
                 if let Some(p) = f.get("parameters").or_else(|| f.get("input_schema")) {
                     c["input_schema"] = crate::translate::helpers::coerce_tool_schema(p);
+                }
+                if let Some(strict) = f.get("strict").or_else(|| t.get("strict")) {
+                    c["strict"] = strict.clone();
+                }
+                if let Some(cc) = t.get("cache_control").or_else(|| f.get("cache_control")) {
+                    c["cache_control"] = cc.clone();
                 }
                 Some(c)
             })
@@ -893,8 +1075,46 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
                 _ => out["tool_choice"] = json!({"type": "auto"}),
             },
             Value::Object(_) => {
-                let name = tc.pointer("/function/name").cloned().unwrap_or(json!(""));
-                out["tool_choice"] = json!({"type": "tool", "name": name});
+                // Every spelling clients emit: nested
+                // {type:function,function:{name}}, flat Responses
+                // {type:function,name}, Anthropic {type:tool,name},
+                // {type:auto|any|none}, {type:allowed_tools,tools:[...]}.
+                // Reading only /function/name produced name:"" for the
+                // flat forms — a guaranteed upstream rejection.
+                let ty = tc.get("type").and_then(Value::as_str).unwrap_or("");
+                let name = tc
+                    .pointer("/function/name")
+                    .or_else(|| tc.get("name"))
+                    .and_then(Value::as_str)
+                    .filter(|n| !n.is_empty());
+                out["tool_choice"] = match (ty, name) {
+                    ("auto", _) => json!({"type": "auto"}),
+                    ("any" | "required", _) => json!({"type": "any"}),
+                    ("none", _) => json!({"type": "none"}),
+                    ("allowed_tools", _) => {
+                        let names: Vec<Value> = tc
+                            .get("tools")
+                            .and_then(Value::as_array)
+                            .map(|tools| {
+                                tools
+                                    .iter()
+                                    .filter_map(|t| {
+                                        t.get("name")
+                                            .or_else(|| t.pointer("/function/name"))
+                                            .cloned()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if names.len() == 1 {
+                            json!({"type": "tool", "name": names[0]})
+                        } else {
+                            json!({"type": "any"})
+                        }
+                    }
+                    (_, Some(name)) => json!({"type": "tool", "name": name}),
+                    _ => json!({"type": "auto"}),
+                };
             }
             _ => {}
         }
@@ -909,6 +1129,38 @@ pub fn openai_request_to_claude(body: &Value) -> Value {
         tc["disable_parallel_tool_use"] = json!(true);
         out["tool_choice"] = tc;
     }
+    // Structured output + output_config: map response_format onto
+    // Anthropic's output_config.format; an explicit output_config in
+    // the body wins verbatim. Dropping both turned a schema-bound
+    // request into free-form prose with a 200.
+    if let Some(oc) = body.get("output_config") {
+        if oc.is_object() {
+            out["output_config"] = oc.clone();
+        }
+    } else if let Some(format) = body.get("response_format") {
+        match format.get("type").and_then(Value::as_str) {
+            Some("json_schema") => {
+                let schema = format
+                    .pointer("/json_schema/schema")
+                    .cloned()
+                    .unwrap_or(json!({"type": "object"}));
+                out["output_config"] = json!({
+                    "format": {"type": "json_schema", "schema": schema}
+                });
+            }
+            Some("json_object") => {
+                out["output_config"] = json!({
+                    "format": {"type": "json_schema", "schema": {"type": "object"}}
+                });
+            }
+            _ => {}
+        }
+    }
+    if let Some(v) = body.get("service_tier") {
+        if !v.is_null() {
+            out["service_tier"] = v.clone();
+        }
+    }
     out
 }
 
@@ -918,6 +1170,7 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
     let mut text_parts: Vec<String> = Vec::new();
     let mut reasoning_parts: Vec<String> = Vec::new();
     let mut tool_calls: Vec<Value> = Vec::new();
+    let mut media_parts: Vec<Value> = Vec::new();
     if let Some(blocks) = cl.get("content").and_then(|c| c.as_array()) {
         for b in blocks {
             match b.get("type").and_then(|t| t.as_str()) {
@@ -935,7 +1188,8 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
                 ),
                 Some("tool_use") => {
                     tool_calls.push(json!({
-                        "id": b.get("id").cloned().unwrap_or(json!("call_0")),
+                        "id": b.get("id").cloned().filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                            .unwrap_or_else(|| json!(format!("call_{}", uuid::Uuid::new_v4().simple()))),
                         "type": "function",
                         "function": {
                             "name": b.get("name").cloned().unwrap_or(json!("")),
@@ -943,6 +1197,11 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
                         }
                     }));
                 }
+                Some("image") => media_parts.push(json!({
+                    "type": "image_url",
+                    "image_url": claude_image_source_to_url(&b["source"]),
+                })),
+                Some("document") => media_parts.push(claude_document_to_openai_part(b)),
                 _ => {}
             }
         }
@@ -955,7 +1214,14 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
     }
     let has_tool_calls = !tool_calls.is_empty();
     let mut message = json!({"role": "assistant"});
-    if !text_parts.is_empty() {
+    if !media_parts.is_empty() {
+        let mut parts: Vec<Value> = Vec::new();
+        if !text_parts.is_empty() {
+            parts.push(json!({"type": "text", "text": text_parts.join("")}));
+        }
+        parts.extend(media_parts);
+        message["content"] = Value::Array(parts);
+    } else if !text_parts.is_empty() {
         message["content"] = Value::String(text_parts.join(""));
     } else if has_tool_calls {
         // OpenAI's shape for a pure tool-call turn is content: null; a
@@ -972,6 +1238,19 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
         .get("stop_reason")
         .and_then(|s| s.as_str())
         .unwrap_or("end_turn");
+    if stop == "refusal" {
+        // OpenAI clients key on message.refusal; content_filter alone
+        // with empty content reads as a broken empty completion.
+        let refusal = if text_parts.is_empty() {
+            "The model refused to respond.".to_string()
+        } else {
+            text_parts.join("")
+        };
+        message["refusal"] = Value::String(refusal);
+        if message.get("content").is_none() {
+            message["content"] = Value::Null;
+        }
+    }
     let finish = if has_tool_calls && stop == "end_turn" {
         "tool_calls"
     } else {
@@ -1282,8 +1561,8 @@ mod thinking_budget_tests {
     use super::openai_request_to_claude;
     use serde_json::json;
 
-    /// X4: Anthropic refuses a body whose `thinking.budget_tokens` exceeds
-    /// `max_tokens`, so the budget must be clamped to the request's cap.
+    /// X4: Anthropic refuses a body whose `thinking.budget_tokens` is
+    /// greater than or equal to `max_tokens`, so clamp strictly below.
     #[test]
     fn the_thinking_budget_never_exceeds_max_tokens() {
         let body = json!({
@@ -1294,8 +1573,8 @@ mod thinking_budget_tests {
         let out = openai_request_to_claude(&body);
         assert_eq!(out["max_tokens"], 4096);
         assert_eq!(
-            out["thinking"]["budget_tokens"], 4096,
-            "a budget above the cap would be rejected: {out}"
+            out["thinking"]["budget_tokens"], 4095,
+            "a budget at or above the cap would be rejected: {out}"
         );
     }
 
@@ -1574,4 +1853,56 @@ mod api_compat_edge_tests {
         );
         assert_eq!(claude_stop_to_finish_reason("pause_turn"), "stop");
     }
+
+    #[test]
+    fn roxy1_structured_output_and_tool_choice_and_parallel_results() {
+        let oai = json!({
+            "model": "m", "max_tokens": 100,
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                    {"id": "call_2", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "one"},
+                {"role": "tool", "tool_call_id": "call_2", "content": "two", "is_error": true}
+            ],
+            "tools": [{"type": "function", "function": {"name": "a", "parameters": {"type": "object"}}}],
+            "tool_choice": {"type": "function", "name": "a"},
+            "response_format": {"type": "json_schema",
+                "json_schema": {"name": "out", "schema": {"type": "object"}}}
+        });
+        let cl = openai_request_to_claude(&oai);
+        assert_eq!(cl["tool_choice"], json!({"type": "tool", "name": "a"}));
+        assert_eq!(cl["output_config"]["format"]["type"], "json_schema");
+        let msgs = cl["messages"].as_array().unwrap();
+        let results: Vec<_> = msgs.iter().filter(|m| {
+            m["content"].as_array().is_some_and(|c| {
+                c.iter().any(|b| b["type"] == "tool_result")
+            })
+        }).collect();
+        assert_eq!(results.len(), 1, "parallel results coalesced: {msgs:?}");
+        assert_eq!(results[0]["content"].as_array().unwrap().len(), 2);
+        assert_eq!(results[0]["content"][1]["is_error"], true);
+
+        let cl = json!({
+            "model": "m", "max_tokens": 100,
+            "messages": [{"role": "user", "content": "hi"}],
+            "output_config": {"format": {"type": "json_schema", "schema": {"type": "object"}}},
+            "top_k": 3
+        });
+        let oai = claude_request_to_openai(&cl);
+        assert_eq!(oai["response_format"]["type"], "json_schema");
+        assert_eq!(oai["top_k"], 3);
+    }
+
+    #[test]
+    fn roxy1_claude_refusal_sets_openai_refusal() {
+        let cl = json!({"id": "msg_1", "stop_reason": "refusal", "content": [],
+            "usage": {"input_tokens": 1, "output_tokens": 0}});
+        let oai = claude_response_to_openai(&cl, "m");
+        assert_eq!(oai["choices"][0]["finish_reason"], "content_filter");
+        assert!(oai["choices"][0]["message"]["refusal"].is_string());
+    }
+
 }

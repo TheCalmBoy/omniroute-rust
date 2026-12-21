@@ -13,6 +13,24 @@ use axum::extract::{FromRequest, Request};
 use axum::http::{header::CONTENT_LENGTH, StatusCode};
 use axum::response::{IntoResponse, Response};
 
+/// Parse a JSON request body: a UTF-8 BOM is tolerated (several
+/// Windows-era clients emit one), everything else malformed — lone
+/// surrogates included — is a graceful 400 naming `body`, never a
+/// forwarded-upstream 502.
+pub fn parse_json_body(bytes: &[u8]) -> Result<serde_json::Value, ApiError> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    serde_json::from_slice(bytes).map_err(|e| {
+        ApiError::invalid_param(
+            "body",
+            format!(
+                "invalid JSON body at line {} column {}",
+                e.line(),
+                e.column()
+            ),
+        )
+    })
+}
+
 /// Request body cap, mirrored into request extensions by the router so the
 /// rejection path can report the configured limit.
 #[derive(Debug, Clone, Copy)]
@@ -37,13 +55,19 @@ where
         // The rejection renders before any handler runs, so the inbound
         // shape comes from the path: Anthropic clients get Anthropic's
         // envelope even for an over-limit body.
-        let format = crate::format::detect_format_from_endpoint(req.uri().path());
+        let path = req.uri().path().to_string();
+        let format = crate::format::detect_format_from_endpoint(&path);
+        let context_bound = matches!(
+            path.as_str(),
+            "/v1/chat/completions" | "/v1/completions" | "/v1/messages"
+                | "/v1/messages/count_tokens" | "/v1/responses"
+        );
         match Bytes::from_request(req, state).await {
             Ok(bytes) => Ok(Self(bytes)),
             Err(rejection) => {
                 if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
                     let limit = limit.unwrap_or(crate::config::DEFAULT_MAX_BODY_BYTES);
-                    return Err(ApiError::request_too_large(limit, declared).into_response_for(format));
+                    return Err(ApiError::request_too_large_for(limit, declared, context_bound).into_response_for(format));
                 }
                 Err((rejection.status(), rejection.body_text()).into_response())
             }
