@@ -108,12 +108,12 @@ async fn passthrough_and_search_are_quota_charged_logged_and_paired() {
     // last-written key on the first connection's exit).
     for (base, key) in [(format!("{mock}/first"), "key-first"), (format!("{mock}/second"), "key-second")] {
         let r = auth(client.post(format!("{gw}/v1/provider-connections")))
-            .json(&json!({"provider": "openai-compatible-mock", "baseUrl": base, "apiKey": key}))
+            .json(&json!({"provider": "openai-compatible-mock", "baseUrl": base, "allowInternal": true, "apiKey": key}))
             .send().await.unwrap();
         assert_eq!(r.status(), 201);
     }
     let r = auth(client.post(format!("{gw}/v1/provider-connections")))
-        .json(&json!({"provider": "tavily", "baseUrl": format!("{mock}/tavily"), "apiKey": "k-tavily"}))
+        .json(&json!({"provider": "tavily", "baseUrl": format!("{mock}/tavily"), "allowInternal": true, "apiKey": "k-tavily"}))
         .send().await.unwrap();
     assert_eq!(r.status(), 201);
 
@@ -201,7 +201,7 @@ async fn header_pinned_provider_keeps_native_slash_model_verbatim() {
     let r = client
         .post(format!("{gw}/v1/provider-connections"))
         .bearer_auth("test-key")
-        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/first"), "apiKey": "key-first"}))
+        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/first"), "allowInternal": true, "apiKey": "key-first"}))
         .send().await.unwrap();
     assert_eq!(r.status(), 201);
 
@@ -255,7 +255,7 @@ async fn config_credential_keeps_pinned_proxy_exit() {
     let r = client
         .post(format!("{gw}/v1/provider-connections"))
         .bearer_auth("test-key")
-        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/conn"), "proxyUrl": "http://127.0.0.1:1"}))
+        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/conn"), "allowInternal": true, "proxyUrl": "http://127.0.0.1:1"}))
         .send().await.unwrap();
     assert_eq!(r.status(), 201);
 
@@ -288,7 +288,7 @@ async fn no_log_key_leaves_no_passthrough_log_row() {
     let r = client
         .post(format!("{gw}/v1/provider-connections"))
         .bearer_auth("test-key")
-        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/first"), "apiKey": "key-first"}))
+        .json(&json!({"provider": "openai-compatible-mock", "baseUrl": format!("{mock}/first"), "allowInternal": true, "apiKey": "key-first"}))
         .send().await.unwrap();
     assert_eq!(r.status(), 201);
 

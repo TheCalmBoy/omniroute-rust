@@ -108,6 +108,7 @@ impl Gateway {
                     "name": id,
                     "api_key": "sk-test",
                     "baseUrl": "http://127.0.0.1:9/v1",
+                    "allowInternal": true,
                     "enabled": enabled,
                 })),
             )

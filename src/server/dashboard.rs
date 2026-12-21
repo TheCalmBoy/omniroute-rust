@@ -2625,6 +2625,21 @@ pub async fn provider_connections_import(
                     );
                     crate::server::admin::inherit_sibling_endpoint(&state, &mut conn);
                 }
+                // Same default as single create: an entry without the
+                // flag is PublicOnly when new (sibling inheritance
+                // above may already have stamped the opt-in) and keeps
+                // the stored opt-in when the id is known. Without this
+                // an imported internal base was grandfathered as if it
+                // were a legacy stored record.
+                if conn.allow_internal.is_none() {
+                    conn.allow_internal = Some(
+                        state
+                            .provider_connections
+                            .get(&conn.id)
+                            .map(|c| c.allow_internal_effective())
+                            .unwrap_or(false),
+                    );
+                }
                 // Priority is local operator state stamped by reorder:
                 // keep this gateway's rank for a known id, never import one.
                 conn.priority = state

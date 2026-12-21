@@ -1225,7 +1225,7 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                 if let Some(token_url) = row.oauth.token_url() {
                     crate::server::providers_admin::validate_base_url(
                         token_url,
-                        crate::server::providers_admin::SsrfPolicy::PublicOnly,
+                        row.ssrf_policy(),
                     )
                     .map_err(|e| format!("invalid provider connections document: {e}"))?;
                 }

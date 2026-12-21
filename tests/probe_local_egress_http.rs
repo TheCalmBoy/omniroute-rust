@@ -193,6 +193,7 @@ async fn probe_of_local_upstream_is_reachable_and_leaves_through_assigned_proxy(
             "name": "alpha-local",
             "api_key": "sk-test",
             "base_url": format!("{upstream}/v1"),
+            "allowInternal": true,
             "models": ["m-fast"],
         })),
     )

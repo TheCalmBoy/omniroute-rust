@@ -1349,8 +1349,19 @@ pub async fn provider_connections_create(
                         }),
             );
         }
-    } else if let Some(explicit) = requested_hidden {
-        conn.hidden_models = explicit;
+    } else {
+        if let Some(explicit) = requested_hidden {
+            conn.hidden_models = explicit;
+        }
+        // Upserting an existing id without the flag keeps that
+        // connection's previous opt-in; it must not grandfather a
+        // newly internal base the way a legacy stored record does.
+        if conn.allow_internal.is_none() {
+            conn.allow_internal = state
+                .provider_connections
+                .get(&conn.id)
+                .map(|c| c.allow_internal_effective());
+        }
     }
     if let Some(base) = conn.base_url.clone() {
         if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
@@ -1488,6 +1499,12 @@ pub async fn provider_connections_update(
         .and_then(|x| x.as_bool())
     {
         conn.allow_internal = Some(v);
+    } else if body.get("baseUrl").is_some() || body.get("base_url").is_some() {
+        // Moving the base without naming the flag keeps the previous
+        // opt-in: a public connection cannot patch itself onto an
+        // internal host by legacy grandfathering, and a legacy
+        // internal connection keeps working.
+        conn.allow_internal = Some(before.allow_internal_effective());
     }
     if let Some(kind) = body
         .get("custom_kind")
@@ -5332,6 +5349,7 @@ mod tests {
                 "provider": provider,
                 "name": provider,
                 "base_url": "http://127.0.0.1:9/v1",
+                "allowInternal": true,
                 "enabled": true,
             }))
             .unwrap();

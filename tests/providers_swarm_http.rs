@@ -87,6 +87,7 @@ impl Gateway {
                     "name": id,
                     "api_key": "sk-test",
                     "base_url": "http://127.0.0.1:9/v1",
+                    "allowInternal": true,
                     "models": ["alpha-1"],
                     "enabled": true,
                 })),
@@ -151,7 +152,7 @@ async fn patch_accepts_camel_aliases_and_blank_api_type_clears() {
             reqwest::Method::PATCH,
             "/v1/provider-connections/conn-a",
             &token,
-            Some(json!({ "apiKey": "sk-rotated", "apiType": "responses", "base_url": "http://127.0.0.1:10/v1" })),
+            Some(json!({ "apiKey": "sk-rotated", "apiType": "responses", "base_url": "http://127.0.0.1:10/v1", "allowInternal": true })),
         )
         .await;
     assert_eq!(status, 200, "{body}");
@@ -196,6 +197,7 @@ async fn concurrent_account_creates_all_survive() {
                     "name": format!("acct {i}"),
                     "api_key": "sk-test",
                     "base_url": "http://127.0.0.1:9/v1",
+                    "allowInternal": true,
                     "models": ["alpha-1"],
                     "enabled": true,
                 }))
