@@ -1530,7 +1530,7 @@ mod backup_tests {
     }]"#;
 
     const AUTH_JSON: &str = r#"{
-        "password_sha256": "deadbeefdeadbeef", "salt": "cafebabecafebabe", "created_at_ms": 1
+        "password_sha256": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "salt": "cafebabecafebabe", "created_at_ms": 1
     }"#;
 
     #[test]

@@ -31,7 +31,7 @@ use std::sync::Arc;
 /// The whole editable settings document. Every field is `serde(default)` so a
 /// file written by an older build — or one missing a group entirely — loads
 /// cleanly and migrates in place on the next write.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Document schema stamp; written on every save.
@@ -76,6 +76,25 @@ pub const LIVE_GROUPS: [&str; 6] = [
 
 fn default_settings_schema_version() -> u32 {
     1
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            schema_version: default_settings_schema_version(),
+            compression_defaults: CompressionDefaults::default(),
+            prompt_cache: PromptCache::default(),
+            proxy_defaults: ProxyDefaults::default(),
+            provider_defaults: ProviderDefaults::default(),
+            ui: UiPreferences::default(),
+            log_retention: LogRetention::default(),
+            runtime_limits: RuntimeLimits::default(),
+            security: SecuritySettings::default(),
+            selection: crate::router::selection::SelectionConfig::default(),
+            updated_at_ms: 0,
+            live_groups: Vec::new(),
+        }
+    }
 }
 
 impl Settings {

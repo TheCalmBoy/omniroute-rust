@@ -7595,9 +7595,9 @@ fn stream_response_pump(
                     }
                 }
                 Some(Err(e)) => {
-                    // Mid-stream drop: SSE error frame + [DONE] via the
-                    // failure tail. Aborting the body (curl 18) gave the
-                    // client no parseable signal at all.
+                    // Mid-stream drop: SSE error frame via the failure
+                    // tail, no clean [DONE] close. Aborting the body
+                    // (curl 18) gave the client no parseable signal.
                     failure = Some((
                         "upstream_stream_error",
                         format!("upstream stream interrupted: {}", e.kind()),
@@ -7616,9 +7616,6 @@ fn stream_response_pump(
             );
             upstream_status = 502;
             let _ = send_downstream(&tx, down.error_frame(code, &message), disconnect_grace).await;
-            if matches!(down, InboundSink::Openai | InboundSink::Completions) {
-                let _ = send_downstream(&tx, frame_data(DONE_MARKER), disconnect_grace).await;
-            }
             if usage.prompt == 0 && usage.completion == 0 && saw_output {
                 usage.prompt = prompt_estimate;
                 usage.completion =
@@ -7678,9 +7675,6 @@ fn stream_response_pump(
             );
             upstream_status = 504;
             let _ = send_downstream(&tx, down.error_frame(code, message), disconnect_grace).await;
-            if matches!(down, InboundSink::Openai | InboundSink::Completions) {
-                let _ = send_downstream(&tx, frame_data(DONE_MARKER), disconnect_grace).await;
-            }
             if usage.prompt == 0 && usage.completion == 0 && saw_output {
                 usage.prompt = prompt_estimate;
                 usage.completion =
