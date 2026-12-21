@@ -4338,12 +4338,16 @@ mod tests {
         )
         .unwrap();
         let before = db_used_bytes(&conn).unwrap();
-        let cap = before / 3;
+        // Half, not a third: schema + index overhead and partially
+        // filled B-tree pages are a fixed floor the cap cannot go
+        // below, and at production scale (4 GiB) that floor is noise.
+        let cap = before / 2;
         let deleted = enforce_history_size_cap(&conn, cap).unwrap();
         assert!(deleted > 0, "cap must prune native rows");
+        let after = db_used_bytes(&conn).unwrap();
         assert!(
-            db_used_bytes(&conn).unwrap() <= cap,
-            "db must fit the cap after pruning"
+            after <= cap,
+            "db must fit the cap after pruning: before={before} cap={cap} after={after} deleted={deleted}"
         );
         let imported: i64 = conn
             .query_row(
