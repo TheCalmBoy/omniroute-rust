@@ -488,12 +488,21 @@ window.__backendUi = (() => {
         partial.default_combo = prefs.default_combo;
       }
       if (prefs.locale && isDefault.locale(ui.locale)) {
-        partial.locale = /^zh/i.test(prefs.locale) ? 'zh' : 'en';
+        const want = /^zh/i.test(prefs.locale) ? 'zh' : 'en';
+        if (want !== (ui.locale || 'en')) partial.locale = want;
       }
     }
     const locale = storeGet('omniroute_locale');
     if (locale && !partial.locale && isDefault.locale(ui.locale)) {
-      partial.locale = /^zh/i.test(locale) ? 'zh' : 'en';
+      // The boot cache is kept forever, so migrating 'en' onto a gateway
+      // already at 'en' re-PATCHed (and re-audited) on every page load.
+      const want = /^zh/i.test(locale) ? 'zh' : 'en';
+      if (want !== (ui.locale || 'en')) partial.locale = want;
+    }
+    // Never PATCH a value the gateway already holds: a no-op write still
+    // lands in the audit log as if the operator changed something.
+    for (const k of Object.keys(partial)) {
+      if (JSON.stringify(partial[k]) === JSON.stringify(ui[k])) delete partial[k];
     }
     let result = ui;
     if (Object.keys(partial).length) {
@@ -521,7 +530,12 @@ window.__backendUi = (() => {
   // cannot skip it, and serializes against every other write.
   const patch = (partial) => enqueue(async () => {
     if (!cache) await load();
-    return patchRaw(partial);
+    const changed = {};
+    for (const k of Object.keys(partial || {})) {
+      if (JSON.stringify(partial[k]) !== JSON.stringify(cache[k])) changed[k] = partial[k];
+    }
+    if (!Object.keys(changed).length) return cache;
+    return patchRaw(changed);
   });
   // Full-list fields (pins / hidden / presets) must never be written
   // from a stale cache: another tab may have changed the list since
@@ -704,7 +718,7 @@ function buildSidebar(filter) {
       const l = label(it.k, it.label);
       const sub = subLabel(it.k, it.sub) || it.sub;
       const icon = it.icon ? `<span class="material-symbols-outlined" style="color:${iconAccent(it.id)}">${esc(it.icon)}</span>` : '';
-      a.innerHTML = icon + `<span class="txt"><div>${esc(l)}</div>` + (it.href ? '' : `<span>${esc(sub)}</span>`) + '</span>';
+      a.innerHTML = icon + `<span class="txt"><div>${esc(l)}</div>` + (it.href ? '' : `<span title="${esc(sub)}">${esc(sub)}</span>`) + '</span>';
       if (!it.href) {
         if (CURRENT_ITEM ? it.id === CURRENT_ITEM : it.p === CURRENT_PAGE) {
           a.classList.add('active');
@@ -1172,11 +1186,16 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
     for (const sec of NAV) for (const it of sec.items) if (it.p === id) return sec;
     return null;
   })();
-  const crumb = `<div class="breadcrumb"><a href="/home">${esc(T('sidebar.home') || 'Home')}</a>
-    <span class="material-symbols-outlined" style="font-size:14px">chevron_right</span>
-    <span>${esc((sectionOf && sectionOf.title) ? label(sectionOf.k, sectionOf.title) : '')}</span>
-    <span class="material-symbols-outlined" style="font-size:14px">chevron_right</span>
-    <b>${esc(it ? label(it.k, it.label) : p.title)}</b></div>`;
+  const crumbHome = T('sidebar.home') || 'Home';
+  const crumbItem = it ? label(it.k, it.label) : p.title;
+  const crumbSection = (sectionOf && sectionOf.title) ? label(sectionOf.k, sectionOf.title) : '';
+  const crumbParts = [crumbHome,
+    ...(crumbSection && crumbSection !== crumbHome && crumbSection !== crumbItem ? [crumbSection] : []),
+    ...(crumbItem !== crumbHome ? [crumbItem] : [])];
+  const crumb = '<div class="breadcrumb">' + crumbParts.map((part, i) =>
+    (i ? '<span class="material-symbols-outlined" style="font-size:14px">chevron_right</span>' : '')
+    + (i === 0 ? `<a href="/home">${esc(part)}</a>`
+      : i === crumbParts.length - 1 ? `<b>${esc(part)}</b>` : `<span>${esc(part)}</span>`)).join('') + '</div>';
   // Error boundary around body() too: a throwing body used to leave the
   // previous page sitting under the new title. Host-tab bodies call the
   // sub-page body() inside this same expression, so they are covered.
@@ -1270,9 +1289,17 @@ PAGES.notfound = {
         : `No dashboard page at <code>${esc(path)}</code>. The link may be mistyped or from an older version.`}</div>
       <p style="margin:var(--sp-3) 0 0;display:flex;gap:var(--sp-2);flex-wrap:wrap">
         ${changelog ? '<a class="ui-btn primary" href="https://github.com/TheCalmBoy/omniroute-rust/releases" target="_blank" rel="noopener noreferrer">Open release notes</a>' : ''}
+        <button type="button" class="ui-btn ghost" data-notfound-back>Back</button>
         <button type="button" class="ui-btn${changelog ? ' ghost' : ' primary'}" data-goto="home">Go to Home</button>
       </p></div></div>`;
   },
+};
+PAGES.notfound.after = () => {
+  const back = document.querySelector('[data-notfound-back]');
+  if (back) back.addEventListener('click', () => {
+    if (history.length > 1) history.back();
+    else setPage('home', { push: true });
+  });
 };
 PAGES.home = {
   title: 'Home',
@@ -4465,18 +4492,31 @@ PAGES.playground = {
       models = arr(obj(v).data).map(obj).filter((m) => m.id);
       modelSel.innerHTML = models.map((m) => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('')
         || `<option value="">${esc(gw('noModels', 'no models'))}</option>`;
-      // Dashboard preference: pre-select the default combo when it exists.
+      // Default pick: the operator's default combo first, then any combo,
+      // then a free-lane model, then the first model that does not look
+      // like a test/mock fixture. Alphabetical-first used to land on
+      // mock-400, so the first Send always errored.
+      let pickNote = '';
       try {
         const prefs = await window.__backendUi.load().catch(() => null);
         const wanted = prefs && prefs.default_combo;
-        if (wanted && models.some((m) => m.id === wanted)) modelSel.value = wanted;
+        const mockish = (m) => /(^|[-_/])(mock|test|echo|error|400|500)([-_/]|$)/i.test(m.id);
+        const pick = (wanted && models.find((m) => m.id === wanted))
+          || models.find((m) => m.isCombo)
+          || models.find((m) => (m.free || m.freeLane) && !mockish(m))
+          || models.find((m) => !mockish(m))
+          || models[0];
+        if (pick) {
+          modelSel.value = pick.id;
+          pickNote = pick.isCombo ? 'default: combo' : (pick.free || pick.freeLane) ? 'default: free lane' : '';
+        }
       } catch (e) {}
       drawCaps();
       modelSel.disabled = !models.length;
       drawCaps();
       syncSend();
       $('pg-summary').textContent = models.length
-        ? `${models.length} ${gw('model', 'model')}${models.length === 1 ? '' : 's'}`
+        ? `${models.length} ${gw('model', 'model')}${models.length === 1 ? '' : 's'}${pickNote ? ' · ' + pickNote : ''}`
         : '—';
       state.innerHTML = models.length ? '' : (prim
         ? prim.stateEmpty('science', gw('noModels', 'no models') + ' — connect a provider first.')

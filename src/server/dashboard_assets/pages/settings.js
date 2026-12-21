@@ -970,8 +970,8 @@ main#page:has(#st-page) { overflow-x: visible; }
               title=${fmtExact(d.stats.failures)} tone=${failRate > 5 ? 'err' : null}
               sub=${failRate == null ? 'no requests yet' : fmtPct(failRate, 2) + ' of requests'} />
             <${Kpi} icon="memory" label="Gateway RSS" value=${fmtKb(d.stats.memory_kb)} sub="memory in use" />
-            <${Kpi} icon="dns" label="Providers" value=${fmtExact(d.stats.providers_with_keys)} sub="with keys" />
-            <${Kpi} icon="model_training" label="Models" value=${fmtExact(d.stats.models)} sub="across providers" />
+            <${Kpi} icon="dns" label="Providers with keys" value=${fmtExact(d.stats.providers_with_keys)} sub="configured, keyed" />
+            <${Kpi} icon="model_training" label="Routable models" value=${fmtExact(d.stats.models)} sub="model ids across providers" />
           </div>
           ${d.stats.routes || d.stats.circuits ? html`
             <div class="sys-grid">
@@ -1399,6 +1399,8 @@ main#page:has(#st-page) { overflow-x: visible; }
           ${(d.partErrors || []).map((m) => html`<${PartError} key=${m} message=${m} onRetry=${load.reload} />`)}
           ${d.me.using_default_password ? html`<div class="ui-error" role="alert">
             <span>The default admin password is still active. Change it below.</span></div>` : null}
+          ${d.settings.api_auth === 'open' ? html`<div class="ui-error" role="alert">
+            <span>Inference is open: anyone who can reach this gateway can call models without a key. Create an API key to require one.</span></div>` : null}
           <div class="sys-grid">
             <${Card} title="Admin password">
               <form class="sys-form" onSubmit=${(e) => { e.preventDefault(); change(); }}>
@@ -1426,13 +1428,12 @@ main#page:has(#st-page) { overflow-x: visible; }
             <//>
             <${Card} title="Authentication">
               <${Facts} rows=${[
-                ['Authenticated', d.me.authenticated == null ? '—' : d.me.authenticated ? 'yes' : 'no'],
-                ['Session method', d.me.method],
-                ['Login required', d.me.login_required == null ? '—' : d.me.login_required ? 'yes' : 'no'],
+                ['You are signed in', d.me.authenticated == null ? 'unknown' : d.me.authenticated ? 'yes' : 'no'],
+                ['Signed in via', d.me.method === 'session' ? 'dashboard session' : d.me.method === 'api-key' ? 'admin API key' : d.me.method === 'open' ? 'no credential presented' : d.me.method],
                 ['Default password', d.me.using_default_password == null ? '—'
                   : d.me.using_default_password ? 'still active' : 'changed'],
                 ['Inference auth', d.settings.api_auth === 'key-required' ? 'API key required'
-                  : d.settings.api_auth === 'open' ? 'open (no key)' : d.settings.api_auth],
+                  : d.settings.api_auth === 'open' ? 'open — no key needed until you create one' : d.settings.api_auth],
               ]} />
             <//>
           </div>
@@ -3147,7 +3148,7 @@ main#page:has(#st-page) { overflow-x: visible; }
         const x = obj(c);
         return (x.position ? x.position + '. ' : '') + (x.provider || '?') + (x.model ? '/' + x.model : '');
       }).join(' → ') || 'direct';
-      return html`<${Shell} title="Route tracing"
+      return html`<${Shell} title="Radar · route tracing"
         sub="Recent requests with the candidate chain resolved for them"
         actions=${html`<${Button} variant="primary" icon="refresh" onClick=${load.reload}>Refresh<//>`}>
         <${Toolbar} label="Route trace controls" standalone wrap>
@@ -3258,5 +3259,5 @@ main#page:has(#st-page) { overflow-x: visible; }
   reg('embeddedservices', page('embeddedservices', 'Embedded Services'));
   reg('freetiers', page('freetiers', 'Free Tiers'));
   reg('quotashare', page('quotashare', 'Quota Share'));
-  reg('routingtrace', page('routingtrace', 'Route Tracing'));
+  reg('routingtrace', page('routingtrace', 'Radar · route tracing'));
 })();
