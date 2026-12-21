@@ -129,3 +129,5 @@ four is a follow-up if they ever regress.
 Final on current main (CI run 50529560939): all p95 <=35ms,
 logs p95 8ms, cache/health 7ms, chat 10-12ms, RSS warm 75 /
 peak 143 / settled 124MB, test suite green, PR mergeable clean.
+
+- 2026-12-22: integration head ae17585 perf job hit 20m timeout and macos queued-cancelled; retriggering CI once to distinguish flake from regression.
