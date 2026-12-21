@@ -95,7 +95,11 @@ const errorDetailFrom = (j, status) => {
   const o = obj(j);
   const detail = obj(o.error).message || o.detail || o.message || (typeof o.error === 'string' ? o.error : '');
   const clean = plainErrorText(detail);
-  return clean ? `${clean} (HTTP ${status})` : `HTTP ${status}`;
+  // Strict-DTO 400s name the offending field; keep it verbatim even
+  // when it arrives beside (not inside) the message.
+  const field = obj(o.error).field || obj(o.error).param || o.field || o.param || '';
+  const named = field && !clean.includes(String(field)) ? ` [field: ${field}]` : '';
+  return clean ? `${clean}${named} (HTTP ${status})` : field ? `Invalid field: ${field} (HTTP ${status})` : `HTTP ${status}`;
 };
 // Like api(), but preserves the server's error detail. api() throws only
 // "path: HTTP n", which discards exactly the reason an operator needs.
@@ -3084,7 +3088,8 @@ PAGES.storage = {
                   if (tr.dataset.redacted !== '1' && !(await confirmAction(sw('download', 'Download'),
                     'This snapshot contains live secrets and history. Download it only to a place you trust.',
                     sw('download', 'Download')))) return;
-                  const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id), { headers: authHeader() });
+                  const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id)
+                    + (tr.dataset.redacted === '1' ? '?redacted=1' : '?full=1'), { headers: authHeader() });
                   const blob = await r.blob();
                   const a = document.createElement('a');
                   a.href = URL.createObjectURL(blob);
@@ -3209,7 +3214,7 @@ PAGES.storage = {
         const wanted = new Set(effective.map((box) => box.dataset.exportDoc));
         const url = '/v1/backup/export?documents='
           + encodeURIComponent([...wanted].join(','))
-          + (secretDocs.length ? '&full=1' : '');
+          + (secretDocs.length ? '&full=1' : '&redacted=1');
         const r = await fetchChecked(url, { headers: authHeader() });
         const backup = await r.json();
         if (!backup || !Array.isArray(backup.files)) throw new Error('Export returned an unexpected shape.');
@@ -4820,7 +4825,23 @@ async function bootAuth() {
     LANGSGLOBAL = await hw.json();
   } catch {}
   // login handlers
+  let loginLockUntil = 0;
+  let loginLockTimer = null;
+  const paintLoginLock = () => {
+    const left = Math.max(0, Math.ceil((loginLockUntil - Date.now()) / 1000));
+    $('login-btn').disabled = left > 0;
+    $('login-password').disabled = left > 0;
+    if (left > 0) {
+      $('login-error').textContent = 'Too many failed attempts — try again in ' + left + 's.';
+      if (!loginLockTimer) loginLockTimer = setInterval(paintLoginLock, 500);
+    } else if (loginLockTimer) {
+      clearInterval(loginLockTimer); loginLockTimer = null;
+      $('login-error').textContent = '';
+    }
+  };
   $('login-btn').addEventListener('click', async () => {
+    if (Date.now() < loginLockUntil || $('login-btn').disabled) return;
+    $('login-btn').disabled = true;
     try {
       const r = await fetch('/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password: $('login-password').value }) });
       if (r.ok) {
@@ -4829,19 +4850,26 @@ async function bootAuth() {
         if (window.__apiCache) window.__apiCache.clear();
         $('login-error').textContent = '';
         showLogin(false);
-        // The boot load ran before auth and 401'd on a login-required
-        // gateway; reload now so pins/hidden/presets actually arrive,
-        // and apply the gateway's language if it differs.
         const ui = await window.__backendUi.reload().catch(() => null);
         const gatewayLang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
         if (gatewayLang && gatewayLang !== storeGet('omniroute_locale')) {
           CURRENT_PAGE = pageFromPath() || 'home';
           await setLang(gatewayLang, { patch: false });
         }
-        // Land on the page the URL asked for, not always Home.
         setPage(pageFromPath() || 'home', { sync: false });
+      } else if (r.status === 429) {
+        let wait = Number(r.headers.get('retry-after'));
+        if (!Number.isFinite(wait) || wait <= 0) {
+          const v = await r.json().catch(() => null);
+          wait = Number(v && (v.retryAfterSeconds ?? v.retry_after_seconds ?? v.retryAfter ?? v.retry_after));
+          if (wait > 10000) wait = Math.ceil(wait / 1000); // ms-shaped value
+        }
+        if (!Number.isFinite(wait) || wait <= 0) wait = 60;
+        loginLockUntil = Date.now() + wait * 1000;
+        paintLoginLock();
       } else $('login-error').textContent = r.status === 401 ? 'invalid password' : 'HTTP ' + r.status;
     } catch (e) { $('login-error').textContent = String(e); }
+    finally { if (Date.now() >= loginLockUntil) $('login-btn').disabled = false; }
   });
   $('login-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('login-btn').click(); });
   $('logout').classList.add('hidden');

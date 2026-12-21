@@ -2285,6 +2285,7 @@
                 ${hasVerdict(c) ? testBadge(c)
                   : html`<${Badge} tone=${st.tone} dot>${st.label}<//>${testBadge(c)}`}
                 ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
+                ${(c.freeLaneAccount || c.free_lane_account) && html`<${Badge}>free-lane account<//>`}
                 ${cProxy(c) ? html`<${Badge} title="Proxy for this account (masked; full value in Edit)">proxy: ${maskProxy(cProxy(c))}<//>`
                   : proxySel && proxySel.value ? html`<${Badge} title="No proxy on this account — the provider assignment applies">proxy: provider assignment<//>`
                   : html`<${Badge} title="No proxy on this account or provider — the global chain applies if it is on">proxy: none on account<//>`}
@@ -2332,6 +2333,7 @@
             : st.tone === 'err' ? 'err' : st.tone === 'warn' ? 'warn' : '';
           const dotCls = statusTone;
           const badges = [testBadge(c), pinBadge(c),
+            (c.freeLaneAccount || c.free_lane_account) ? html`<${Badge}>free-lane account<//>` : null,
             c.last_error && st.k === 'ok' && !hasVerdict(c)
               ? html`<${Badge} tone="err" title=${c.last_error}>last error<//>` : null];
           const sub = [maskKey(c) || (oauthOf(c) ? 'OAuth' : 'no key'),
@@ -3500,7 +3502,8 @@
           name: c ? (c.name || '') : '',
           key:'', base: c ? cBase(c) : '', apitype: c ? (c.apiType || c.api_type || '') : '',
           models: c ? cModels(c).join(', ') : '', proxy:'', proxyClear:false,
-          allowInternal: !!(c && (c.allowInternal || c.allow_internal)) });
+          allowInternal: !!(c && (c.allowInternal || c.allow_internal)),
+          freeLaneAccount: !!(c && (c.freeLaneAccount || c.free_lane_account)) });
         const set = (k, v) => setF((s) => ({ ...s, [k]:v }));
         const providerOptions = (() => {
           const opts = data.catalog.slice();
@@ -3538,6 +3541,7 @@
             if (models.join('\n') !== cModels(c).join('\n')) body.models = models;
             if (f.proxyClear) body.proxy_url = null; else if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
             if (f.allowInternal !== !!(c.allowInternal || c.allow_internal)) body.allowInternal = f.allowInternal;
+            if (f.freeLaneAccount !== !!(c.freeLaneAccount || c.free_lane_account)) body.freeLaneAccount = f.freeLaneAccount;
             if (!Object.keys(body).length) { say('Nothing changed'); setDrawer(null); return; }
             await patchConn(c.id, body); say('Account saved');
           } else {
@@ -3572,6 +3576,7 @@
             if (f.apitype.trim()) body.api_type = f.apitype.trim();
             if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
             if (f.allowInternal) body.allowInternal = true;
+            if (f.freeLaneAccount) body.freeLaneAccount = true;
             await api('/v1/provider-connections', { method:'POST',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
             say('Account saved');
@@ -3627,6 +3632,9 @@
               <label class="pv2-check"><input type="checkbox" checked=${f.allowInternal}
                 onChange=${(e) => set('allowInternal', e.currentTarget.checked)} />
                 Allow internal address — this account's base URL is on your own network (e.g. a local gateway). Leave off for public providers.</label>
+              <label class="pv2-check"><input type="checkbox" checked=${f.freeLaneAccount}
+                onChange=${(e) => set('freeLaneAccount', e.currentTarget.checked)} />
+                Free-lane account — only tick this for a free account. Free-lane client behaviour then applies to this account; leave it off for paid keys.</label>
             </div></fieldset>
             <details class="pv2-adv"><summary>Advanced account overrides — base URL, API type, models</summary>
               <div class="pv2-stack" style="margin-top:var(--sp-3)">

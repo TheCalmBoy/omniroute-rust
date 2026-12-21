@@ -59,3 +59,33 @@ fn dead_locales_and_electron_are_gone() {
     names.sort();
     assert_eq!(names, vec!["en.json".to_string(), "zh-CN.json".to_string()]);
 }
+
+const SETTINGS_JS: &str = include_str!("../src/server/dashboard_assets/pages/settings.js");
+const QUOTA_JS: &str = include_str!("../src/server/dashboard_assets/pages/quota.js");
+
+#[test]
+fn contract_items_2_to_7_ui() {
+    // 2 freeLaneAccount toggle, default off, sent only as the contract name.
+    assert!(PROVIDERS_JS.contains("Free-lane account"));
+    assert!(PROVIDERS_JS.contains("body.freeLaneAccount = f.freeLaneAccount"));
+    assert!(PROVIDERS_JS.contains("if (f.freeLaneAccount) body.freeLaneAccount = true"));
+    // 3 reset-all sends exactly {all:true}; counts surfaced, never fake 0.
+    assert!(SETTINGS_JS.contains("reset({ all: true }"));
+    assert!(SETTINGS_JS.contains("gateway returned no count"));
+    assert!(QUOTA_JS.contains("gateway returned no count"));
+    // 4 snapshot/export flags: redacted default, full only with secrets.
+    assert!(APP_JS.contains("&redacted=1"));
+    assert!(APP_JS.contains("?redacted=1"));
+    assert!(APP_JS.contains("?full=1"));
+    // 5 strict-DTO field name kept verbatim beside the message.
+    assert!(APP_JS.contains("[field: ${field}]"));
+    // 6 login lockout 429 disables submit with a countdown.
+    assert!(APP_JS.contains("r.status === 429"));
+    assert!(APP_JS.contains("loginLockUntil"));
+    assert!(APP_JS.contains("Too many failed attempts"));
+    // 7 audit actor/ip columns, empty stays an em-dash.
+    assert!(SETTINGS_JS.contains("{ key: 'actor', label: 'Actor' }"));
+    assert!(SETTINGS_JS.contains("{ key: 'ip', label: 'IP' }"));
+    assert!(SETTINGS_JS.contains("r.actor || '—'"));
+    assert!(!SETTINGS_JS.contains("Actor/IP are not recorded"));
+}

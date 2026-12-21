@@ -748,8 +748,10 @@
       const reset = async (scope, label, btn) => {
         if (!window.uiArmConfirm(btn, 'Confirm reset')) return;
         setBusy(label);
-        try { const r = await post('/v1/resilience/reset', scope);
-          toast('Cooldowns cleared for ' + label + ' (' + fmtExact(obj(r).cleared) + ' entries)');
+        try { const r = obj(await post('/v1/resilience/reset', scope));
+          const n = r.cleared ?? r.reset ?? r.count ?? r.resetCount;
+          toast(n == null ? 'Cooldown reset completed for ' + label + ' (gateway returned no count)'
+            : 'Cooldowns cleared for ' + label + ' (' + fmtExact(n) + ' entries)');
           load.reload();
         } catch (e) { toast((e && e.message) || 'Reset failed', false); }
         setBusy('');
@@ -803,7 +805,7 @@
           <div class="sys-grid">
             <${Card} title="Account cooldowns"
               actions=${html`<${Button} variant="ghost" sm disabled=${!!busy}
-                onClick=${(e) => reset({}, 'everything', e.currentTarget)}>Reset all<//>`}>
+                onClick=${(e) => reset({ all: true }, 'everything', e.currentTarget)}>Reset all<//>`}>
               <${DataTable} caption="Account cooldowns" wrapLabel="Account cooldowns, scrollable"
                 cols=${[{ key: 'provider', label: 'Provider' }, { key: 'left', label: 'Cooldown', align: 'right' },
                   { key: 'breaker', label: 'Breaker', align: 'right' }, { key: 'backoff', label: 'Backoff', align: 'right' },
@@ -1469,8 +1471,8 @@
         from: total ? page * PAGE + 1 : 0,
         to: Math.min(total, page * PAGE + rows.length), total };
       const download = () => {
-        const csv = 'time,action,detail,ok\n' + rows.map((a) =>
-          [new Date(N(a.ts_ms)).toISOString(), a.action, a.detail, a.ok]
+        const csv = 'time,action,actor,ip,detail,ok\n' + rows.map((a) =>
+          [new Date(N(a.ts_ms)).toISOString(), a.action, a.actor, a.ip, a.detail, a.ok]
             .map((v) => { const t = String(v ?? ''); return '"' + (/^[=+\-@\t\r]/.test(t) ? "'" + t : t).replace(/"/g, '""') + '"'; }).join(',')).join('\n');
         const a = document.createElement('a');
         a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
@@ -1519,6 +1521,7 @@
           <${Card} title="Management actions" sub="Newest first, as returned by /v1/audit">
             <${DataTable} caption="Audit log" wrapLabel="Audit log, scrollable"
               cols=${[{ key: 'ts', label: 'Time' }, { key: 'action', label: 'Action' },
+                { key: 'actor', label: 'Actor' }, { key: 'ip', label: 'IP' },
                 { key: 'detail', label: 'Detail' }, { key: 'ok', label: 'Result' }]}
               rows=${rows} rowKey=${(r, i) => (r.ts_ms || '') + '-' + (r.action || '') + '-' + i}
               empty=${html`<${Empty} icon="policy" title="Nothing matches"
@@ -1526,12 +1529,14 @@
                   ? 'No entries match these filters.' : 'No management actions recorded yet.'} />`}
               render=${(r, c) => c.key === 'ts' ? when(r.ts_ms)
                 : c.key === 'action' ? html`<b>${r.action || '—'}</b>`
+                : c.key === 'actor' ? (r.actor || '—')
+                : c.key === 'ip' ? html`<span class="lb-mono">${r.ip || '—'}</span>`
                 : c.key === 'detail' ? html`<span class="lb-detail">${r.detail || '—'}</span>`
                 : html`<${Badge} status=${r.ok ? 'ok' : 'error'} dot>${r.ok ? 'ok' : 'denied'}<//>`} />
             <${Pager} paged=${paged} label="Audit log pages" />
           <//>
           <p class="lb-note">${server
-            ? 'Action list grows from pages you have viewed — the gateway returns no action facet. Actor/IP are not recorded in audit entries.'
+            ? 'Action list grows from pages you have viewed — the gateway returns no action facet.'
             : 'Older gateway: filters and paging need the newer /v1/audit; showing one sample page.'}</p>`}
       <//>`;
     }

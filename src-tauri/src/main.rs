@@ -493,7 +493,7 @@ fn main() {
                 .min_inner_size(900.0, 600.0)
                 .background_color(tauri::window::Color(20, 18, 16, 255))
                 .visible(!hidden)
-                .on_navigation(|url| {
+                .on_navigation(move |url| {
                     // Dashboard + splash stay in-window; everything else
                     // goes to the system browser.
                     let host = url.host_str().unwrap_or("");
