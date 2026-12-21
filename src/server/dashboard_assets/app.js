@@ -1288,8 +1288,9 @@ const LIMIT_FIELDS = [
 ];
 // 0 = Sunday .. 6 = Saturday, the engine's anchorWeekday.
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-// Backend success_rate is percent (0-100); some payloads carry a 0-1 fraction.
-const pctLabel = (v) => { const n = Number(v) || 0; return (n > 0 && n <= 1 ? n * 100 : n).toFixed(1).replace(/\.0$/, '') + '%'; };
+// Backend success_rate is already percent (0-100) — never rescale it:
+// 1 means 1%, not 100%.
+const pctLabel = (v) => { const n = Number(v) || 0; return n.toFixed(1).replace(/\.0$/, '') + '%'; };
 const compactNum = (v) => { const n = Number(v) || 0;
   return Math.abs(n) >= 1000 ? n.toLocaleString('en-US', { notation: 'compact', maximumFractionDigits: 1 }) : String(n); };
 

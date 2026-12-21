@@ -2723,7 +2723,7 @@
               <dt>Capabilities</dt><dd>${tagsOf(p).map((k) => KIND[k] || k).join(' · ') || '—'}</dd>
               <dt>Base URL</dt><dd>${(needsBaseOf(p) ? g.conns.map(cBase).find(Boolean) : (p.baseUrl || g.conns.map(cBase).find(Boolean)))
                 ? html`<span class="ui-mono">${needsBaseOf(p) ? g.conns.map(cBase).find(Boolean) : (p.baseUrl || g.conns.map(cBase).find(Boolean))}</span>${needsBaseOf(p) || !p.baseUrl ? html` <span class="ui-small ui-muted">(from an account)</span>` : ''}`
-                : needsBaseOf(p) ? html`<span class="ui-small" style="color:var(--ui-warn)">Not set — this local gateway needs its base URL (e.g. http://127.0.0.1:20128/v1). Add it on the account below.</span>`
+                : needsBaseOf(p) ? html`<span class="ui-small" style="color:var(--ui-warn)">Not set — this local gateway needs its base URL (e.g. ${'http://127.0.0.1:<port>/v1'}). Add it on the account below.</span>`
                 : html`<span class="ui-small ui-muted">Not in catalog. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
               <dt>Models</dt><dd>${modelNames.size} known (${models.length} catalogue)</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
@@ -3057,7 +3057,7 @@
         const needsBaseB = needsBaseOf(provMetaB);
         const go = async () => {
           if (needsBaseB && !bulkBase.trim() && !(donor && cBase(donor))) {
-            setOut({ text:'This local gateway needs its base URL first — e.g. http://127.0.0.1:20128/v1. Nothing was added.', errs:[] }); return; }
+            setOut({ text:'This local gateway needs its base URL first — e.g. http://127.0.0.1:<port>/v1. Nothing was added.', errs:[] }); return; }
           if (!unique.length && !keyOptionalOf(provMetaB)) { setOut({ text:'Paste at least one key.', errs:[] }); return; }
           // Continue numbering after existing "<prefix> N" accounts so a
           // second batch does not restart at 1 and collide by name.
@@ -3102,7 +3102,7 @@
           ${needsBaseB && html`<${Field} id="pv2-batch-base" label="Base URL (required — local gateway)"
               help=${'Where this gateway actually runs. ' + (provMetaB.baseUrl ? 'Catalog example: ' + provMetaB.baseUrl + '.' : 'Use the address it listens on.')}>
               <input class="ui-input" id="pv2-batch-base" spellcheck="false"
-                placeholder=${provMetaB.baseUrl || 'http://127.0.0.1:20128/v1'} value=${bulkBase}
+                placeholder=${provMetaB.baseUrl || 'http://127.0.0.1:<port>/v1'} value=${bulkBase}
                 onInput=${(e) => setBulkBase(e.currentTarget.value)} /><//>`}
           ${!needsBaseB && provMetaB.isLocal && provMetaB.baseUrl && html`<p class="ui-small ui-muted" style="margin:0">Uses the default base URL <span class="ui-mono">${provMetaB.baseUrl}</span> — no need to type it. Override per account after adding if yours runs elsewhere.</p>`}
           <${Field} id="pv2-batch-keys" label=${'Batch add accounts \u2014 one API key per line' + (keyOptionalOf(provMetaB) ? ' (key optional)' : '')}
@@ -3551,7 +3551,7 @@
             if (needsBaseOf(provMeta) && !f.base.trim()) {
               const grp0 = groups.find((g) => g.id === provider);
               const donor0 = grp0 && (grp0.conns.find(isSetupConn) || grp0.conns.find((x) => cBase(x)));
-              if (!donor0) throw new Error('This local gateway needs its base URL first — e.g. http://127.0.0.1:20128/v1. Nothing was saved.'); }
+              if (!donor0) throw new Error('This local gateway needs its base URL first — e.g. http://127.0.0.1:<port>/v1. Nothing was saved.'); }
             if (!f.key.trim() && !keyOptionalOf(provMeta) && !isOauthProv(provMeta) && !isCookieProv(provMeta)
                 && provMeta.auth !== 'none' && provMeta.category !== 'noauth'
                 && window.uiConfirmDialog
@@ -3622,7 +3622,7 @@
               ${needsBaseOf(meta(f.provider)) && html`<${Field} id="pv2-base" label="Base URL (required — local gateway)"
                   help=${'Where this gateway actually runs. ' + (meta(f.provider).baseUrl ? 'Catalog example: ' + meta(f.provider).baseUrl + '.' : 'Use the address it listens on.')}>
                   <input class="ui-input" id="pv2-base" value=${f.base} spellcheck="false"
-                    placeholder=${meta(f.provider).baseUrl || 'http://127.0.0.1:20128/v1'}
+                    placeholder=${meta(f.provider).baseUrl || 'http://127.0.0.1:<port>/v1'}
                     onInput=${(e) => set('base', e.currentTarget.value)} /><//>`}
               <${Field} id="pv2-key" label=${keyOptionalOf(meta(f.provider)) ? 'API key (optional)' : 'API key'}
                 help=${keyOptionalOf(meta(f.provider)) ? 'This local gateway needs no key. Leave blank unless you set one on it.' : 'Shown masked after saving.'}>

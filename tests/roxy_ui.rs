@@ -89,3 +89,22 @@ fn contract_items_2_to_7_ui() {
     assert!(SETTINGS_JS.contains("r.actor || '—'"));
     assert!(!SETTINGS_JS.contains("Actor/IP are not recorded"));
 }
+
+const COMBOS_JS: &str = include_str!("../src/server/dashboard_assets/pages/combos.js");
+
+#[test]
+fn roxy3_pct_port_and_strategy_honesty() {
+    // success_rate is already 0-100 percent: 1 must render "1%", not "100%".
+    assert!(APP_JS.contains("const pctLabel = (v) => { const n = Number(v) || 0; return n.toFixed(1)"));
+    assert!(!APP_JS.contains("n <= 1 ? n * 100"));
+    // No invented local-gateway example port.
+    assert!(!PROVIDERS_JS.contains("127.0.0.1:20128"));
+    assert!(PROVIDERS_JS.contains("127.0.0.1:<port>/v1"));
+    // Editing/remapping preserves a saved fill-first/auto/alias spelling.
+    assert!(COMBOS_JS.contains("strategy: savedStrategy(existing && existing.strategy)"));
+    assert!(COMBOS_JS.contains("strategy: savedStrategy(parent.strategy)"));
+    assert!(COMBOS_JS.contains("'fill-first', 'auto'"));
+    assert!(COMBOS_JS.contains("(existing)"));
+    assert!(!COMBOS_JS.contains("canonicalStrategy(existing"));
+    assert!(!COMBOS_JS.contains("canonicalStrategy(parent"));
+}
