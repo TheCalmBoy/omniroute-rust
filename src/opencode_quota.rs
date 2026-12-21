@@ -862,14 +862,14 @@ pub async fn refresh_all_credentials(
     // Results are re-ordered to target order before installing, so
     // gate tie-breaking matches the sequential behaviour.
     use futures::StreamExt as _;
-    let mut outcomes: Vec<(usize, Usage)> = futures::stream::iter(targets.iter().enumerate())
-        .map(|(index, target): (usize, &CredentialTarget)| async move {
+    let mut outcomes: Vec<(usize, Usage)> = futures::stream::iter(targets.iter().cloned().enumerate())
+        .map(|(index, target)| async move {
             let outcome = match target.probe {
                 // The OpenCode lane keeps its byte-identical request; the
                 // lane is fingerprint-sensitive and must not gain a
                 // different user-agent.
-                None => fetch(state, target).await,
-                Some(_probe) => fetch_probe(state, target).await,
+                None => fetch(state, &target).await,
+                Some(_probe) => fetch_probe(state, &target).await,
             };
             let usage = match outcome {
                 Ok(usage) => usage,

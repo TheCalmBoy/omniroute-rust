@@ -1497,6 +1497,7 @@ pub async fn provider_connections_update(
     }
     if let Some(account) = body.get("account_id").or_else(|| body.get("accountId")) {
         conn.account_id = account.as_str().map(str::to_string);
+    }
     if let Some(f) = body
         .get("free_lane_account")
         .or_else(|| body.get("freeLaneAccount"))
