@@ -75,12 +75,15 @@
 .pq-bar.unknown > span { width: 100%; background: repeating-linear-gradient(45deg, color-mix(in srgb, var(--color-text-muted) 45%, transparent) 0 5px, transparent 5px 10px); }
 .pq-pct { text-align: right; font-weight: 800; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .pq-pct.critical { color: var(--ui-err); } .pq-pct.warning { color: var(--ui-warn); }
-.pq-pct small { display: block; font-size: 7.5px; font-weight: 600; color: var(--color-text-muted); letter-spacing: .02em; }
+.pq-pct small { display: block; font-size: 9.5px; font-weight: 600; color: var(--color-text-muted); letter-spacing: .02em; }
 .pq-foot { color: var(--color-text-muted); font-size: 11.5px; margin: 2px 0 0; }
 .pq-unknown { border: 1px dashed var(--color-border); border-radius: 11px; padding: 12px 14px; display: grid; gap: 10px; }
 .pq-unknown-head { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .pq-unknown-head .ui-btn { margin-left: auto; }
 .pq-unknown-grid { columns: 3; column-gap: 10px; }
+.pq-unknown-list { display: grid; }
+.pq-unknown-row { display: flex; gap: 10px; align-items: center; min-width: 0; padding: 7px 2px; border-top: 1px solid var(--table-cell-border, var(--color-border)); }
+.pq-unknown-row .pq-acts { margin-left: auto; }
 .pq-sumbox { border: 1px solid var(--color-border); border-radius: 9px; padding: 4px 12px; }
 .pq-acct { padding: 8px 2px; border-bottom: 1px solid var(--table-cell-border, var(--color-border)); display: grid; gap: 2px; min-width: 0; }
 .pq-acct-head { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; min-width: 0; }
@@ -1167,7 +1170,11 @@
       .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}"><span class="ui-dot ${SEV_CLS[k] || ''}"></span>${counts[k]} ${k}</span>`).join('');
     const freshest = Math.max(0, ...g.rows.map((r) => Number(r.fetchedAtMs) || 0));
     const reporting = countRows.filter(acctReporting).length;
-    const meta = [countRows.length + ' account' + (countRows.length === 1 ? '' : 's'),
+    const slug = g.provider.replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '');
+    const syntheticOnly = !realRows.length && g.rows.some((r) => r.synthetic);
+    const meta = [syntheticOnly ? 'built-in lane — not a configured provider' : null,
+      slug !== g.provider ? g.provider : null,
+      countRows.length + ' account' + (countRows.length === 1 ? '' : 's'),
       reporting && reporting !== countRows.length ? reporting + ' reporting' : null,
       countRows.length - reporting ? (countRows.length - reporting) + ' no reading' : null,
       g.flightKnown && g.flight ? g.flight + ' in flight' : null,
@@ -1183,8 +1190,8 @@
         </span>`;
     return `<section class="pq-tile ${esc(g.sev)}" aria-label="${esc(g.provider)} quota">
       <div class="pq-tile-head">
-        <span class="pq-provider-mark" aria-hidden="true">${esc(g.provider.slice(0, 2))}</span>
-        <span style="min-width:0"><h3>${esc(g.provider)}</h3>
+        <span class="pq-provider-mark" aria-hidden="true">${esc(slug.slice(0, 2))}</span>
+        <span style="min-width:0"><h3 title="${esc(g.provider)}">${esc(slug)}</h3>
           <span class="pq-meta">${esc(meta)}</span></span>
         ${acts}
       </div>
@@ -1249,7 +1256,14 @@
         <div class="pq-unknown-head"><b>No quota reported</b>
           <span class="ui-muted ui-small">${unknown.length} provider${unknown.length === 1 ? '' : 's'} · ${unknownAccts} account${unknownAccts === 1 ? '' : 's'}</span>
           ${forceUnknown ? '' : `<button class="ui-btn ghost sm" data-act="unknown-toggle" aria-expanded="${unknownOpen}">${unknownOpen ? 'Collapse' : 'Show providers'}</button>`}</div>
-        ${unknownOpen ? `<div class="pq-unknown-grid">${unknown.map(({ g, rows }) => providerHtml(g, rows)).join('')}</div>` : ''}
+        ${unknownOpen ? `<div class="pq-unknown-list">${unknown.map(({ g, rows }) => {
+          const slug = g.provider.replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '');
+          const n = rows.filter((r) => !r.synthetic).length || rows.length;
+          return `<div class="pq-unknown-row"><span class="pq-provider-mark" aria-hidden="true">${esc(slug.slice(0, 2))}</span>
+            <span style="min-width:0"><b title="${esc(g.provider)}">${esc(slug)}</b>
+            <span class="pq-meta">${slug !== g.provider ? esc(g.provider) + ' · ' : ''}${n} account${n === 1 ? '' : 's'} · no quota reading reported</span></span>
+            <span class="pq-acts"><button class="ui-btn ghost sm" data-act="accounts" data-group="${esc(g.provider)}">Accounts</button></span></div>`;
+        }).join('')}</div>` : ''}
       </section>` : '';
     state.visibleRows = {};
     for (const { g, rows } of visibleGroups) state.visibleRows[g.provider] = rows;
@@ -1490,7 +1504,7 @@
       <p class="pq-foot">The card shows the sum only. Per-account numbers live here, one line each.</p>`;
     const foot = `<button class="ui-btn ghost" data-act="close">Close</button>
       <button class="ui-btn primary" data-act="open-provider" data-p="${esc(g.provider)}">Open provider accounts</button>`;
-    openDrawer({ title: g.provider + ' — accounts', body, foot });
+    openDrawer({ title: g.provider.replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '') + ' — accounts', body, foot });
   }
 
   function openQuotaDrawer(a) {

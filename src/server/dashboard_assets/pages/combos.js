@@ -347,7 +347,17 @@
     const total = states.length || (Array.isArray(h.members) ? h.members.length : 0);
     const reach = states.filter((s) => s && s.reachable).length;
     if (!total) return { kind: 'unknown', label: 'No targets', reach: 0, total: 0 };
-    if (reach === total) return { kind: 'ok', label: 'Healthy', reach, total };
+    if (reach === total) {
+      // Reachable only means the provider circuit is closed — an
+      // always-500 target is reachable and still never serves. Green is
+      // earned by recent success, not by reachability alone.
+      const reqs = Number(h.requests) || 0;
+      const rate = h.success_rate == null ? null : Number(h.success_rate);
+      if (reqs > 0 && rate != null && rate < 90) {
+        return { kind: 'warn', label: 'Reachable · failing', reach, total };
+      }
+      return { kind: 'ok', label: 'Reachable', reach, total };
+    }
     if (reach === 0) return { kind: 'err', label: 'Down', reach, total };
     return { kind: 'warn', label: 'Degraded', reach, total };
   }
@@ -391,7 +401,7 @@
       .cb-health-bar.err span { background: var(--ui-err); }
       .cb-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--sp-2); }
       .cb-stat { min-width: 0; }
-      .cb-stat span { display: block; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); }
+      .cb-stat span { display: block; font-size: 11px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); }
       .cb-stat b { display: block; margin-top: 2px; font-size: var(--fs-3); font-variant-numeric: tabular-nums;
         overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .cb-card-foot { display: flex; align-items: center; gap: 4px; margin-top: auto; padding-top: var(--sp-2);
@@ -2048,7 +2058,7 @@
         : b.dataset.f === 'healthy' ? kinds.filter((k) => k === 'ok').length
         : b.dataset.f === 'degraded' ? kinds.filter((k) => k === 'warn' || k === 'err').length
         : kinds.filter((k) => k === 'unknown' || k === 'off').length;
-      const label = { all: 'All', healthy: 'Healthy', degraded: 'Degraded', other: 'Other' }[b.dataset.f] || b.dataset.f;
+      const label = { all: 'All', healthy: 'Reachable', degraded: 'Degraded', other: 'Other' }[b.dataset.f] || b.dataset.f;
       if (b.dataset.f === 'other') b.title = 'Disabled, untracked, or no resolved targets';
       b.textContent = C.status === 'ready' ? `${label} (${n})` : label;
     });
@@ -2073,7 +2083,7 @@
             <label class="ui-search">${ICON('search')}<input id="cb-q" type="search" placeholder="Search combos" aria-label="Search combos" autocomplete="off"></label>
             <div class="ui-seg" role="group" aria-label="Filter combos by health" id="cb-filter">
               <button type="button" data-f="all" aria-pressed="true">All</button>
-              <button type="button" data-f="healthy" aria-pressed="false">Healthy</button>
+              <button type="button" data-f="healthy" aria-pressed="false">Reachable</button>
               <button type="button" data-f="degraded" aria-pressed="false">Degraded</button>
               <button type="button" data-f="other" aria-pressed="false" title="Disabled, untracked, or no resolved targets">Other</button>
             </div>

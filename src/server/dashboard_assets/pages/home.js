@@ -722,7 +722,7 @@ function Overview() {
           onClick=${go('/dashboard/providers')}>Manage</${Button}>`}
         footer=${healthRows.length > 6
           ? html`<div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
-              <span>showing ${visibleProviders.length} of ${healthRows.length} providers, worst first</span>
+              <span>showing ${visibleProviders.length} of ${healthRows.length} configured providers with health rows, worst first</span>
               <${Button} variant="ghost" sm icon=${showAllProviders ? 'expand_less' : 'expand_more'}
                 onClick=${() => setShowAllProviders((v) => !v)}>
                 ${showAllProviders ? 'Show less' : 'Show all'}
