@@ -122,6 +122,13 @@ body::before {
 .small { font-size: 12px; }
 .spacer { flex: 1; }
 a { color: var(--color-accent); text-decoration: none; }
+/* Links inside running text need a non-colour cue: accent vs surrounding
+   muted text is as low as 1.08:1 (light copper), so hue alone cannot
+   identify them. Nav, button-links and chips keep the clean look. */
+main#page :where(p, li, td, dd, .ui-help, .obs-note, .ui-phead-sub, .ft-brief) a:not(.ui-btn):not(.ui-chip):not(.ui-badge) {
+  text-decoration: underline; text-underline-offset: 2px;
+}
+.breadcrumb a { text-decoration: underline; text-underline-offset: 2px; }
 
 #app { display: flex; min-height: 100vh; }
 /* sidebar — width and surface color per globals.css */
@@ -244,7 +251,7 @@ h2 {
   margin: 22px 0 8px;
 }
 /* cards */
-.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); gap: 12px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(158px, 100%), 1fr)); gap: 12px; }
 .card {
   background: var(--color-card);
   border: 1px solid var(--color-border);
@@ -297,7 +304,7 @@ input, select, textarea {
   font: inherit;
   font-size: 13px;
 }
-input[type="text"], input[type="number"], input[type="password"], select { width: 280px; }
+input[type="text"], input[type="number"], input[type="password"], select { width: min(280px, 100%); }
 input:focus, select:focus { outline: none; border-color: var(--color-accent); box-shadow: 0 0 0 3px var(--ci-color-accent-surface-subtle); }
 button.save {
   background: var(--color-primary);
@@ -311,6 +318,7 @@ button.save {
   font-weight: 500;
 }
 button.save:hover { background: var(--color-primary-hover); }
+button.save:active { background: var(--color-primary-active); color: var(--color-primary-active-ink, var(--color-primary-ink)); }
 button.mini {
   background: var(--color-bg-alt);
   color: var(--color-text-main);
@@ -454,6 +462,7 @@ html[data-theme="light"] {
      aliases must be redefined too, or links/tags keep the pale dark-theme
      copper (#e5ac82, ~2:1 on white). */
   --color-primary: #8f5d33;
+  --accent-rgb: 143, 93, 51;
   --color-primary-hover: #764a1e;
   --color-primary-active: #5f3a16;
   --color-primary-ink: #ffffff;
@@ -479,15 +488,19 @@ html[data-accent="red"] {
   --accent-rgb: 229, 77, 94;
   --color-primary: #e54d5e;
   --color-primary-hover: #f06a7a;
-  --color-primary-active: #c93a4b;
-  /* white ink on this red is 3.78:1; dark ink is 4.90:1 (6.22:1 on hover) */
+  --color-primary-active: #b02e3e;
+  /* Ink on this red, all states: dark ink 4.90:1 normal, 6.22:1 hover;
+     active darkens past dark-ink range (3.70:1 on the old #c93a4b), so
+     active alone takes white ink: 6.35:1 on #b02e3e. */
   --color-primary-ink: #1a1208;
+  --color-primary-active-ink: #ffffff;
   --ci-color-accent-surface-subtle: rgba(229, 77, 94, 0.14);
   --color-accent: #e54d5e;
   --color-accent-hover: #f06a7a;
   --color-accent-light: #f08a96;
 }
 html[data-theme="light"][data-accent="red"] {
+  --accent-rgb: 180, 35, 52;
   --color-primary: #b42334;
   --color-primary-hover: #96202e;
   --color-primary-active: #7c1a26;
@@ -676,7 +689,7 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .topology-core span { font-size: 17px; }
 .topology-core > span:last-child { color: var(--color-text-muted); font-size: 11px; }
 .topology-links {
-  position: relative; display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  position: relative; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(145px, 100%), 1fr));
   gap: 9px; padding-top: 4px;
 }
 .topology-links::before {
@@ -753,7 +766,7 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
   border-radius: var(--radius); padding: 16px 18px; margin-top: 8px;
 }
 .sub-head .material-symbols-outlined { font-size: 16px; color: var(--color-text-muted); }
-.card-grid.compact { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px; }
+.card-grid.compact { grid-template-columns: repeat(auto-fill, minmax(min(180px, 100%), 1fr)); gap: 8px; }
 .pcard.enabled { border-color: rgba(var(--accent-rgb), 0.55); }
 .plogo { width: 30px; height: 30px; border-radius: 8px; display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
 .plogo .material-symbols-outlined { font-size: 17px; }
@@ -784,7 +797,7 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
 .tabbar .material-symbols-outlined { font-size: 16px; }
 .kpi { background: var(--color-card); border: 1px solid var(--color-border); border-radius: var(--radius); padding: 14px 16px; }
 .kpi-value.warn { color: var(--warn); }
-.metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px 18px; }
+.metric-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(170px, 100%), 1fr)); gap: 10px 18px; }
 .metric-grid > div { display: flex; flex-direction: column; gap: 1px; }
 .metric-grid b { font-size: 13.5px; font-weight: 600; }
 .heatmap { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 6px; }
@@ -816,7 +829,7 @@ html[data-theme="light"] #login-screen, html[data-theme="light"] #modal { backgr
   cursor: pointer;
 }
 .combo-step-actions .icon-btn:hover:not([disabled]) { background: var(--color-surface); color: var(--color-text-main); }
-.combo-step-actions .icon-btn[disabled] { opacity: 0.4; cursor: not-allowed; }
+.combo-step-actions .icon-btn[disabled] { opacity: 1; color: var(--color-text-muted); border-style: dashed; cursor: not-allowed; }
 .combo-step-actions .icon-btn.danger { color: var(--bad); border-color: rgba(239, 68, 68, 0.35); }
 .combo-step-actions .icon-btn.danger:hover { background: rgba(239, 68, 68, 0.12); }
 /* ── quota page ── */
@@ -832,8 +845,8 @@ html[data-theme="light"] .kpi.crit .kpi-value { color: var(--bad); }
 .status-pill.warning i { background: var(--warn); }
 .status-pill.critical i { background: var(--bad); }
 .quota-foot .row-actions { margin-left: auto; }
-.chip.dim { opacity: 0.45; }
-.card-grid4.compact { grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+.chip.dim { opacity: 0.75; }
+.card-grid4.compact { grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 8px; }
 .pcard2.connected { border-color: rgba(34, 197, 94, 0.55); }
 .pcard2.risky:not(.connected) { border-color: rgba(239, 68, 68, 0.35); }
 .pcard2.connected .add-badge { color: var(--ok); }
@@ -1169,3 +1182,18 @@ html[data-theme="light"] .ch-page .s-err { color: var(--bad); }
 .ft-page .ui-switch input{width:38px;height:22px;flex:0 0 38px;padding:0;margin:0}
 .ft-page .ui-card-head .ui-actions{margin-left:auto}
 .ft-page label.ui-switch>input#ft-enabled{width:38px;height:22px;flex:0 0 38px}
+
+/* ── narrow topbar / page padding (roxy3 a11y) ──────────────────────────
+   At 320px the topbar children (toggle, page icon, quick-nav + Ctrl+K,
+   health dot, density, theme, power, logout) left ~3px for the title.
+   Secondary actions duplicate the sidebar/settings, so they yield first;
+   toggle, quick-nav (icon only), theme and logout stay. */
+@media (max-width: 480px) {
+  body #topbar #health-dot,
+  body #topbar #shell-density,
+  body #topbar #power-btn,
+  body #topbar #quick-nav kbd,
+  body #topbar .page-icon { display: none; }
+  body #topbar .quick-nav { padding: 5px 7px; }
+  body main#page { padding: 12px 10px 32px; }
+}

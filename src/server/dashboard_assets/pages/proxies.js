@@ -51,13 +51,14 @@
 .px-sv.ok { color: var(--ui-ok); } .px-sv.err { color: var(--ui-err); } .px-sv.accent { color: var(--color-primary); }
 .px-batch { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; padding: 8px 12px; border-color: color-mix(in srgb, var(--color-primary) 45%, transparent); }
 .px-batch-n { font-weight: 750; color: var(--color-primary); font-size: var(--fs-2); white-space: nowrap; }
-.px-head, .px-row { display: grid; grid-template-columns: 30px minmax(200px,1.5fr) minmax(180px,1.3fr) 140px 220px 92px 152px; gap: 12px; align-items: center; padding: 0 14px; }
+.px-head, .px-row { display: grid; grid-template-columns: 30px minmax(170px,1.5fr) minmax(150px,1.3fr) 128px 200px 84px 144px; gap: 12px; align-items: center; padding: 0 14px; }
 .px-head { min-height: 34px; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: var(--color-text-muted); border-bottom: 1px solid var(--table-cell-border); font-weight: 700; }
 .px-row { min-height: 56px; border-bottom: 1px solid var(--table-cell-border); padding-top: 7px; padding-bottom: 7px; }
 .px-row:last-child { border-bottom: 0; }
 .px-row:hover { background: var(--table-row-hover); }
 .px-row.sel { background: var(--color-bg-alt); box-shadow: inset 2px 0 var(--color-primary); }
-.px-row.disabled { opacity: .55; filter: grayscale(.7); }
+.px-row.disabled { opacity: .8; filter: grayscale(.7); }
+.px-row.disabled:hover, .px-row.disabled:focus-within { opacity: .95; filter: grayscale(.2); }
 .px-row > * { min-width: 0; }
 .px-nm { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .px-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; background: var(--color-text-muted); }
@@ -83,7 +84,7 @@
 .px-pwarn small { display: block; color: var(--color-text-muted); font-weight: 400; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .px-when { color: var(--color-text-muted); font-size: var(--fs-2); white-space: nowrap; }
 .px-acts { display: flex; justify-content: flex-end; align-items: center; gap: 2px; }
-.px-acts .ui-switch input { width: 34px; height: 19px; flex: none; }
+/* switch keeps the shared 38x22 track (coarse pointers grow it in ui.css) */
 .px-empty-actions { display: flex; gap: var(--sp-2); justify-content: center; margin-top: var(--sp-1); }
 .px-assign-empty { padding: var(--sp-3) var(--sp-4); }
 .px-assign-note { padding: var(--sp-2) var(--sp-4) var(--sp-3); }
@@ -104,9 +105,15 @@
 .px-test-head b { font-size: var(--fs-3); }
 .px-test-bar { height: 8px; border-radius: 999px; background: rgba(127,127,127,.25); overflow: hidden; }
 .px-test-bar > span { display: block; height: 100%; background: var(--color-primary); transition: width .2s ease; }
-@media (max-width: 1180px) {
-  .px-head, .px-row { grid-template-columns: 30px minmax(180px,1.4fr) minmax(160px,1.2fr) 210px 152px; }
+@media (max-width: 1320px) {
+  .px-head, .px-row { grid-template-columns: 30px minmax(160px,1.4fr) minmax(140px,1.2fr) 200px 144px; }
   .px-used, .px-when, .px-head-used, .px-head-when { display: none; }
+}
+@media (max-width: 1040px) {
+  .px-head { display: none; }
+  .px-row { grid-template-columns: 24px minmax(0,1fr) auto; grid-template-areas: "cb nm acts" "cb addr addr" "cb ping ping"; row-gap: 4px; }
+  .px-cb { grid-area: cb; align-self: start; padding-top: 2px; } .px-nm { grid-area: nm; flex-wrap: wrap; } .px-addr { grid-area: addr; }
+  .px-ping { grid-area: ping; } .px-acts { grid-area: acts; }
 }
 @media (max-width: 760px) {
   .px-topbar { flex-direction: column; }
@@ -121,6 +128,9 @@
 }
 @media (max-width: 560px) {
   .ui-phead-actions .ui-btn span:not(.material-symbols-outlined) { display: none; }
+  /* three summary cells clip their labels at 320px; two per row fits */
+  .px-sumcell { flex: 1 1 40%; }
+  .px-sl { white-space: normal; }
 }
 `;
 
@@ -898,55 +908,108 @@
     });
   }
 
-  // ── drawer (same scrim shape as providers.js; local copy) ─────────────────
+  // ── drawer ───────────────────────────────────────────────────────────────
+  // Registered in the shared overlay stack and closed on SPA navigation:
+  // the scrim is body-appended, so without this it orphaned over the next
+  // page and Escape (which required #px-page) could no longer close it.
   const drawerActs = {};
   let lastFocus = null;
+  let drawerOverlay = null;
+  let drawerAbort = null;
+  let drawerPrevOverflow = '';
 
-  function closeDrawer() {
+  function drawerFocusables(root) {
+    const items = Array.from(root.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]),'
+      + ' textarea:not([disabled]), summary, [contenteditable="true"], [tabindex]:not([tabindex="-1"])'))
+      .filter((el) => !el.hidden && !el.closest('[aria-hidden="true"]')
+        && el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+    // A radio group is one sequential stop, not one per input.
+    const seenRadio = new Set();
+    return items.filter((el) => {
+      if (el.type !== 'radio' || !el.name) return true;
+      if (seenRadio.has(el.name)) return el.checked;
+      seenRadio.add(el.name);
+      return true;
+    });
+  }
+
+  function closeDrawer(opts) {
     const scrim = document.getElementById('px-scrim');
+    const wasOpen = !!scrim;
     if (scrim && scrim.parentNode) scrim.parentNode.removeChild(scrim);
-    if (lastFocus && lastFocus.focus) { try { lastFocus.focus(); } catch (e) { /* gone */ } }
+    if (drawerAbort) { drawerAbort.abort(); drawerAbort = null; }
+    if (drawerOverlay) { drawerOverlay.release(); drawerOverlay = null; }
+    if (wasOpen) document.documentElement.style.overflow = drawerPrevOverflow || '';
+    if (window.uiCloseSelects) window.uiCloseSelects();
+    const restore = !opts || opts.restoreFocus !== false;
+    const opener = lastFocus;
     lastFocus = null;
+    if (!wasOpen || !restore) return;
+    if (opener && opener.isConnected && opener.getClientRects().length) {
+      try { opener.focus(); return; } catch (e) { /* fall through */ }
+    }
+    const fallback = document.querySelector('#page h1, #page h2') || document.getElementById('page');
+    if (fallback) {
+      if (!fallback.hasAttribute('tabindex')) fallback.setAttribute('tabindex', '-1');
+      try { fallback.focus(); } catch (e) { /* gone */ }
+    }
   }
 
   function openDrawer(opts) {
-    closeDrawer();
+    closeDrawer({ restoreFocus: false });
     lastFocus = document.activeElement;
     const scrim = document.createElement('div');
     scrim.className = 'ui-scrim';
     scrim.id = 'px-scrim';
-    scrim.innerHTML = `<div class="ui-drawer" role="dialog" aria-modal="true" aria-label="${esc(opts.title)}">
-      <div class="ui-drawer-head"><h2>${esc(opts.title)}</h2>
+    scrim.innerHTML = `<div class="ui-drawer" role="dialog" aria-modal="true" aria-labelledby="px-drawer-title" tabindex="-1">
+      <div class="ui-drawer-head"><h2 id="px-drawer-title">${esc(opts.title)}</h2>
         <button class="ui-iconbtn" data-act="close" title="Close" aria-label="Close dialog" style="margin-left:auto">${icon('close')}</button>
       </div>
       <div class="ui-drawer-body" id="px-drawer-body">${opts.body || ''}</div>
       ${opts.foot ? `<div class="ui-drawer-foot">${opts.foot}</div>` : ''}
     </div>`;
     document.body.appendChild(scrim);
-    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) closeDrawer(); });
+    drawerOverlay = window.uiOverlay ? window.uiOverlay.push(scrim, 'drawer') : null;
+    drawerPrevOverflow = document.documentElement.style.overflow;
+    document.documentElement.style.overflow = 'hidden';
+    drawerAbort = new AbortController();
+    const ac = drawerAbort.signal;
+    // SPA navigation runs page cleanups before wiping #page; a body-appended
+    // scrim must close there (without stealing focus from the new page).
+    (window.__pageCleanups = window.__pageCleanups || []).push(() => {
+      if (document.getElementById('px-scrim') === scrim) closeDrawer({ restoreFocus: false });
+    });
+    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) closeDrawer(); }, { signal: ac });
     scrim.addEventListener('click', (e) => {
       const el = e.target.closest && e.target.closest('[data-act]');
       if (!el || !scrim.contains(el)) return;
       const fn = drawerActs[el.dataset.act];
       if (fn) { e.preventDefault(); fn(el, scrim); }
-    });
-    scrim.addEventListener('keydown', (e) => {
+    }, { signal: ac });
+    document.addEventListener('keydown', (e) => {
+      if (drawerOverlay && !drawerOverlay.isTop()) return;
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeDrawer(); return; }
       if (e.key !== 'Tab') return;
-      const focusable = Array.from(scrim.querySelectorAll('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'))
-        .filter((el) => !el.hidden && el.offsetParent !== null);
-      if (!focusable.length) return;
+      const focusable = drawerFocusables(scrim);
+      if (!focusable.length) { e.preventDefault(); scrim.querySelector('.ui-drawer').focus(); return; }
       const firstEl = focusable[0];
       const lastEl = focusable[focusable.length - 1];
-      if (e.shiftKey && document.activeElement === firstEl) { e.preventDefault(); lastEl.focus(); }
-      else if (!e.shiftKey && document.activeElement === lastEl) { e.preventDefault(); firstEl.focus(); }
-    });
+      if (e.shiftKey && (document.activeElement === firstEl || !scrim.contains(document.activeElement))) {
+        e.preventDefault(); lastEl.focus();
+      } else if (!e.shiftKey && (document.activeElement === lastEl || !scrim.contains(document.activeElement))) {
+        e.preventDefault(); firstEl.focus();
+      }
+    }, { signal: ac, capture: true });
     scrim.addEventListener('change', (e) => {
       const el = e.target;
       if (el && el.id === 'px-d-kind') syncKindFields(scrim);
-    });
-    const first = scrim.querySelector('.ui-drawer-body input, .ui-drawer-body select, .ui-drawer-body textarea');
-    if (first) setTimeout(() => { try { first.focus(); } catch (e) { /* noop */ } }, 30);
+    }, { signal: ac });
     if (opts.mount) opts.mount(scrim);
+    const first = scrim.querySelector('.ui-drawer-body input, .ui-drawer-body select, .ui-drawer-body textarea')
+      || drawerFocusables(scrim).find((el) => el.dataset.act !== 'close')
+      || scrim.querySelector('.ui-drawer');
+    try { first.focus(); } catch (e) { /* noop */ }
     return scrim;
   }
 
@@ -1655,17 +1718,11 @@
     });
   }
 
-  document.addEventListener('keydown', (e) => {
-    if (e.key !== 'Escape') return;
-    if (!document.getElementById('px-page')) return;
-    if (document.getElementById('px-scrim')) closeDrawer();
-  });
-
   // ── page module ───────────────────────────────────────────────────────────
   const page = {
     title: 'Proxies',
     body() {
-      closeDrawer();
+      closeDrawer({ restoreFocus: false });
       const filterBtn = (id, label) =>
         `<button data-act="filter" data-filter="${esc(id)}" aria-pressed="${state.filter === id ? 'true' : 'false'}">${esc(label)}</button>`;
       return `<div class="ui-page" id="px-page">

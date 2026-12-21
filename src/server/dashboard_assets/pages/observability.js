@@ -51,7 +51,7 @@
 .lg-qchip .n { font-size: var(--fs-1); font-variant-numeric: tabular-nums; opacity: .75; }
 .lg-qchip:hover:not(:disabled) { color: var(--color-text-main); border-color: var(--color-text-muted); }
 .lg-qchip[aria-pressed="true"] { color: var(--color-primary); border-color: color-mix(in srgb, var(--color-primary) 55%, transparent); background: color-mix(in srgb, var(--color-primary) 12%, transparent); font-weight: 600; }
-.lg-qchip:disabled { opacity: .45; cursor: not-allowed; }
+.lg-qchip:disabled { opacity: 1; color: var(--color-text-muted); border-style: dashed; cursor: not-allowed; }
 .lg-qchip:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2px; }
 .lg-qmore { background: none; border: 0; color: var(--color-text-muted); font: inherit; font-size: var(--fs-2); cursor: pointer; padding: 2px 4px; text-decoration: underline; text-underline-offset: 3px; }
 .lg-qmore:hover { color: var(--color-primary); }
@@ -62,8 +62,7 @@
 .lg-live[aria-pressed="true"] .lg-live-dot { background: var(--color-primary); box-shadow: 0 0 0 3px var(--ci-color-accent-surface-subtle); }
 .lg-counters { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .lg-counters .ok { color: var(--ui-ok); }
-.lg-counters .err { color: #f87171; font-weight: 600; }
-html[data-theme="light"] .lg-counters .err { color: var(--ui-err); }
+.lg-counters .err { color: var(--ui-err); font-weight: 600; }
 .lg-export-fmt { height: 30px; }
 .lg-fmt { display: inline-flex; align-items: center; gap: 6px; }
 .lg-filter-wrap .ui-popover { left: auto; right: 0; }
@@ -96,12 +95,11 @@ html[data-theme="light"] .lg-counters .err { color: var(--ui-err); }
 .lg-pill { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 7px; border-radius:999px; font-size:11px; font-weight:650; border:1px solid var(--color-border); background:var(--color-bg-alt); color:var(--color-text-muted); max-width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; vertical-align:middle; }
 .lg-pill.ok { color:var(--ui-ok); border-color:color-mix(in srgb,var(--ui-ok) 45%,transparent); background:color-mix(in srgb,var(--ui-ok) 10%,transparent); }
 .lg-pill.warn { color:var(--ui-warn); border-color:color-mix(in srgb,var(--ui-warn) 45%,transparent); background:color-mix(in srgb,var(--ui-warn) 10%,transparent); }
-.lg-pill.err { color:#f87171; border-color:color-mix(in srgb,#f87171 50%,transparent); background:color-mix(in srgb,#f87171 12%,transparent); }
-html[data-theme="light"] .lg-pill.err { color:var(--ui-err); }
+.lg-pill.err { color:var(--ui-err); border-color:color-mix(in srgb,var(--ui-err) 50%,transparent); background:color-mix(in srgb,var(--ui-err) 12%,transparent); }
 .lg-pill.cache { color:var(--ui-info); border-color:color-mix(in srgb,var(--ui-info) 40%,transparent); }
 .lg-pill.saved { color:var(--color-primary); border-color:color-mix(in srgb,var(--color-primary) 40%,transparent); }
 .lg-prov-dot { width:7px; height:7px; border-radius:999px; flex:0 0 auto; }
-.lg-lat-fast { color:var(--ui-ok); } .lg-lat-mid { color:#e8b36a; } .lg-lat-slow { color:#f87171; font-weight:600; }
+.lg-lat-fast { color:var(--ui-ok); } .lg-lat-mid { color:var(--ui-warn); } .lg-lat-slow { color:var(--ui-err); font-weight:600; }
 .lg-dtabs { display:flex; gap:2px; flex-wrap:wrap; border-bottom:1px solid var(--color-border); margin-bottom:var(--sp-3); }
 .lg-dtabs [role="tab"] { appearance:none; background:none; border:0; border-bottom:2px solid transparent; color:var(--color-text-muted); font:inherit; font-size:var(--fs-2); font-weight:600; padding:6px 10px; cursor:pointer; min-height:32px; }
 .lg-dtabs [role="tab"][aria-selected="true"] { color:var(--color-primary); border-bottom-color:var(--color-primary); }
@@ -109,7 +107,7 @@ html[data-theme="light"] .lg-pill.err { color:var(--ui-err); }
 .lg-related button { display:flex; gap:8px; align-items:center; text-align:left; background:var(--color-bg-alt); border:1px solid var(--color-border); border-radius:var(--r-1); padding:6px 8px; cursor:pointer; color:inherit; font:inherit; font-size:var(--fs-2); min-width:0; }
 .lg-related button:hover { border-color:var(--color-primary); }
 .lg-exp-grid { display:grid; grid-template-columns:1fr 1fr; gap:var(--sp-3); }
-.lg-exp-cols { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr)); gap:4px; }
+.lg-exp-cols { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(130px,100%),1fr)); gap:4px; }
 @media(max-width:640px){.lg-exp-grid{grid-template-columns:1fr}}
 .lg-foot { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: 6px var(--sp-4); border-top: 1px solid var(--table-cell-border); font-size: var(--fs-1); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
 .lg-foot .sp { margin-left: auto; }
@@ -117,7 +115,7 @@ html[data-theme="light"] .lg-pill.err { color:var(--ui-err); }
 .lg-filters { display: flex; flex-direction: column; gap: var(--sp-3); }
 .lg-filters .ui-search { min-width: 0; width: 100%; }
 .lg-facet-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-3) var(--sp-4); }
-.lg-facet-search { width: 100%; min-height: 28px !important; padding: 2px 8px !important; font-size: var(--fs-2) !important; margin-bottom: var(--sp-2); }
+.lg-facet-search { width: 100%; min-height: 28px; padding: 2px 8px; font-size: var(--fs-2); margin-bottom: var(--sp-2); }
 .lg-facet h3 { margin: 0 0 var(--sp-2); font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); font-weight: 650; }
 .lg-facet-list { display: flex; flex-direction: column; gap: 1px; max-height: 168px; overflow: auto; }
 .lg-check { display: flex; align-items: center; gap: 7px; padding: 3px 4px; border-radius: 4px; font-size: var(--fs-2); cursor: pointer; min-height: 24px; }
@@ -167,8 +165,7 @@ html[data-theme="light"] .lg-pill.err { color:var(--ui-err); }
 .ua-section { display:flex; flex-direction:column; gap:var(--sp-3); min-width:0; }
 .ua-section h1 { font-size:var(--fs-5); margin:0; }
 .ua-section table { width:100%; }
-.ua-section .s-err { color:#f87171; }
-html[data-theme="light"] .ua-section .s-err { color:var(--ui-err); }
+.ua-section .s-err { color:var(--ui-err); }
 @media (max-width:760px){ .ua-tabs [role="tab"]{ padding:8px; font-size:var(--fs-2);} }
 
 /* ── usage: KPI + chart + table ─────────────────────────────────────────── */
@@ -257,7 +254,7 @@ html[data-theme="light"] .ua-section .s-err { color:var(--ui-err); }
 .ua-last { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .ua-last small { display: block; color: var(--color-text-muted); font-size: var(--fs-1); }
 @media (max-width: 560px) { .ua-week .wn { display: none; } }
-.ua-err-num { color: color-mix(in srgb, var(--ui-err) 55%, white); font-weight: 600; }
+.ua-err-num { color: var(--ui-err); font-weight: 600; }
 .ua-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: hidden; }
 @media (max-width: 900px) { .ua-two { grid-template-columns: minmax(0, 1fr); } }
@@ -981,11 +978,31 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
            (r.requester && x.requester === r.requester))).slice(0, 12);
         const tabs = [['overview','Overview'],
           ['payload','Payload'],['related','Related (' + related.length + ')']];
+        const onDetailTabKey = (e, k) => {
+          const ids = tabs.map(([id]) => id);
+          const i = ids.indexOf(k);
+          let next = null;
+          if (e.key === 'ArrowRight') next = ids[(i + 1) % ids.length];
+          else if (e.key === 'ArrowLeft') next = ids[(i - 1 + ids.length) % ids.length];
+          else if (e.key === 'Home') next = ids[0];
+          else if (e.key === 'End') next = ids[ids.length - 1];
+          if (!next) return;
+          e.preventDefault();
+          setDetailTab(next);
+          requestAnimationFrame(() => {
+            const el = document.getElementById('lg-dtab-' + next);
+            if (el) el.focus();
+          });
+        };
         const tabBar = html`<div class="lg-dtabs" role="tablist" aria-label="Request detail sections">
-          ${tabs.map(([k,label]) => html`<button type="button" role="tab" key=${k}
-            aria-selected=${String(detailTab === k)} onClick=${() => setDetailTab(k)}>${label}</button>`)}
+          ${tabs.map(([k,label]) => html`<button type="button" role="tab" key=${k} id=${'lg-dtab-' + k}
+            aria-selected=${String(detailTab === k)} aria-controls="lg-dpanel"
+            tabindex=${detailTab === k ? '0' : '-1'}
+            onClick=${() => setDetailTab(k)} onKeyDown=${(e) => onDetailTabKey(e, k)}>${label}</button>`)}
         </div>`;
-        if (detailTab === 'payload') return html`${tabBar}
+        const panel = (content) => html`<div role="tabpanel" id="lg-dpanel" tabindex="0"
+          aria-labelledby=${'lg-dtab-' + detailTab}>${content}</div>`;
+        if (detailTab === 'payload') return html`${tabBar}${panel(html`
           <div class="obs-json">
             <div class="obs-sec-h">Request JSON
               <${IconButton} icon="content_copy" title="Copy request"
@@ -1002,8 +1019,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             <${Button} icon="content_copy"
               onClick=${() => copyText(JSON.stringify({ request: req, response: res }, null, 2))}>
               Copy as JSON</${Button}>
-          </div>`;
-        if (detailTab === 'related') return html`${tabBar}
+          </div>`)})}`;
+        if (detailTab === 'related') return html`${tabBar}${panel(html`
           ${related.length ? html`<div class="lg-related">${related.map((x) => html`
             <button type="button" key=${keyOf(x)} onClick=${() => { setSel(keyOf(x)); setDetailTab('overview'); }}>
               <span class=${'lg-pill ' + chipCls(N(x.status))}>${N(x.status)}</span>
@@ -1012,8 +1029,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${modelOf(x)}</span>
               <span class="ui-spacer"></span><span>${nMs(x.latency_ms)}</span>
             </button>`)}</div>`
-          : html`<div class="obs-note">No related requests on this page — same model, provider or API key.</div>`}`;
-        return html`${tabBar}
+          : html`<div class="obs-note">No related requests on this page — same model, provider or API key.</div>`}`)}`;
+        return html`${tabBar}${panel(html`
           <div class="obs-kv">
             ${kv('Status', html`<span class=${'lg-pill ' + chipCls(st)}>${st} ${STATUS_TEXT[st] || ''}</span>`)}
             ${kv('When', localStampOf(r.ts_ms) + ' · ' + agoOf(r.ts_ms))}
@@ -1067,7 +1084,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             <${Button} variant="ghost" icon="account_circle"
               onClick=${() => { resetPage(); setFilters((f) => ({ ...f, account: [accountOf(r)] })); setSel(null); }}>
               Filter to account</${Button}>
-          </div>`;
+          </div>`)})}`;
       })() : null;
 
       return html`
@@ -1195,7 +1212,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                           onClick=${load}>Refresh</${Button}>`} /></div>`
                     : html`
                       <div class="lg-table-wrap" ref=${wrapRef} tabindex="0" role="region"
-                        aria-label="Request log, scrollable">
+                        aria-label="Request log, scrollable. Arrow keys move between rows, Enter opens the request detail.">
                         <table class="ui-tbl dense lg-tbl">
                           <caption class="sr-only">Request log</caption>
                           <thead><tr>
@@ -1217,8 +1234,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                               return html`
                                 <tr key=${keyOf(r) + ':' + i} data-i=${i}
                                   aria-current=${isSel ? 'true' : null}
-                                  aria-label=${`${localClockOf(r.ts_ms)} status ${st} ${providerOf(r)} ${modelOf(r)}`}
-                                  tabindex=${isSel || (i === 0 && !sel) ? '0' : '-1'}
+                                  tabindex=${isSel || (i === 0 && !shown.some((x) => keyOf(x) === sel)) ? '0' : '-1'}
                                   onClick=${() => setSel(keyOf(r))}
                                   onKeyDown=${(e) => onRowKey(e, i)}>
                                   <td class="t" title=${localStampOf(r.ts_ms)}>${localClockOf(r.ts_ms)}</td>
@@ -2269,6 +2285,8 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
     });
     const body = document.getElementById('ua-body');
     const section = document.getElementById('ua-section');
+    if (body) body.setAttribute('aria-labelledby', 'ua-tab-overview');
+    if (section) section.setAttribute('aria-labelledby', 'ua-tab-' + (tab === 'overview' ? 'providers' : tab));
     const actions = document.getElementById('ua-actions');
     if (body) body.hidden = tab !== 'overview';
     if (section) section.hidden = tab === 'overview';
@@ -2304,10 +2322,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
           </div>
         </div>
         <div class="ua-tabs" id="ua-tabs" role="tablist" aria-label="Analytics sections">
-          ${UA_TABS.map(([id, label]) => `<button type="button" role="tab" id="ua-tab-${id}" data-tab="${id}" aria-selected="${U.tab === id}" tabindex="${U.tab === id ? 0 : -1}">${label}</button>`).join('')}
+          ${UA_TABS.map(([id, label]) => `<button type="button" role="tab" id="ua-tab-${id}" data-tab="${id}" aria-selected="${U.tab === id}" aria-controls="${id === 'overview' ? 'ua-body' : 'ua-section'}" tabindex="${U.tab === id ? 0 : -1}">${label}</button>`).join('')}
         </div>
         <div class="ua-body" id="ua-body" role="tabpanel" aria-labelledby="ua-tab-overview"></div>
-        <div class="ua-section" id="ua-section" role="tabpanel" hidden></div>
+        <div class="ua-section" id="ua-section" role="tabpanel" aria-labelledby="ua-tab-providers" hidden></div>
       </div>`;
     },
     async after() {
