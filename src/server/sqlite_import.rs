@@ -775,7 +775,7 @@ fn table_rows(conn: &rusqlite::Connection, table: &str) -> Result<Option<Vec<Row
     let mut stmt = conn
         .prepare(&format!("SELECT * FROM \"{table}\" LIMIT {}", MAX_ROWS + 1))
         .map_err(|e| ImportError::bad(format!("could not read table {table}: {e}")))?;
-    let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+    let columns: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
     let mut rows = Vec::new();
     let mut query = stmt
         .query([])
