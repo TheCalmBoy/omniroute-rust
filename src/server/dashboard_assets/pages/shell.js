@@ -29,6 +29,13 @@
 //     persisted; touches --ui-row-h and .ui-tbl padding only.
 //  6. Focus + contrast pass on shell elements: --color-primary :focus-visible
 //     ring, decorative icons hidden from AT, health dot aria-label.
+//  7. Language picker: the topbar trigger is a real <button> (index.html);
+//     a capture-phase click opens this file's dialog (real buttons, focus
+//     trap/return, Escape, scrim) instead of app.js's legacy #modal rows.
+//     The legacy modal itself stays app.js/slice-A territory; it is never
+//     opened for language while this interception is in place.
+//  8. Unsaved-changes confirm dialog (window.__omniConfirmLeave) shared by
+//     the settings dirty guard and palette/language navigation.
 //
 // Every innerHTML write below is either a literal template in this file or an
 // esc()-escaped interpolation of NAV metadata (labels, icons, ids) that app.js
@@ -205,6 +212,43 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
 #quick-nav kbd { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .04em; }
 #shell-density .material-symbols-outlined { font-size: 18px; }
 
+/* ── 9b. language button + shell dialogs ─────────────────────────────────── */
+#lang-selector {
+  background: transparent; color: inherit; font: inherit; cursor: pointer;
+  min-height: 32px; flex: 0 0 auto;
+}
+.shell-lang-scrim, .shell-confirm-scrim {
+  position: fixed; inset: 0; z-index: 90; display: none;
+  align-items: center; justify-content: center; padding: 16px;
+  background: rgba(5, 7, 11, .62);
+}
+.shell-lang-scrim.open, .shell-confirm-scrim.open { display: flex; }
+.shell-lang, .shell-confirm {
+  width: min(380px, 100%); max-height: calc(100vh - 32px); overflow: auto;
+  background: var(--color-card, var(--color-surface)); color: var(--color-text-main);
+  border: 1px solid var(--color-border); border-radius: 14px; padding: 16px;
+  box-shadow: 0 18px 50px rgba(0,0,0,.45);
+}
+.shell-lang-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.shell-lang-head h2 { margin: 0; font-size: 15px; text-transform: none; letter-spacing: 0; color: inherit; }
+.shell-lang-close { margin-left: auto; }
+.shell-lang-list { display: grid; gap: 4px; }
+.shell-lang-opt {
+  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
+  padding: 10px 12px; min-height: 44px; border: 1px solid transparent; border-radius: 10px;
+  background: transparent; color: inherit; font: inherit; cursor: pointer;
+}
+.shell-lang-opt:hover { background: rgba(255,255,255,.05); }
+.shell-lang-opt[aria-current="true"] { border-color: var(--color-primary); }
+.shell-lang-opt .shell-lang-en { margin-left: auto; color: var(--color-text-muted); font-size: 12px; }
+.shell-lang-opt .shell-lang-check { color: var(--color-primary); font-size: 18px; }
+.shell-lang-error { color: var(--ui-err, #ef4444); font-size: 12.5px; }
+.shell-confirm p { margin: 0 0 16px; font-size: 13px; line-height: 1.55; }
+.shell-confirm-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+:is(.shell-lang, .shell-confirm) :is(button, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-primary); outline-offset: 2px;
+}
+
 /* ── 10. intermediate widths: topbar must shrink, not overflow ───────────── */
 /* Between the mobile breakpoint and ~1100px the full topbar (quick-nav label,
    language selector, page subtitle) is wider than the space left beside the
@@ -218,7 +262,8 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
   #topbar #quick-nav-label { display: none; }
 }
 @media (max-width: 900px) and (min-width: 761px) {
-  #lang-selector { display: none !important; }
+  /* Language stays reachable at tablet widths: compact, never removed. */
+  #lang-selector { padding: 4px 7px; gap: 4px; }
   #topbar .page-sub { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -257,7 +302,10 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
   #topbar .spacer { display: none; }
   #topbar .quick-nav { flex: 0 0 auto; min-width: 0; padding: 5px 7px; gap: 5px; }
   #topbar .quick-nav #quick-nav-label { display: none; }
-  #lang-selector { display: none !important; }
+  /* Language stays reachable on mobile. Density and power duplicate
+     sidebar/settings controls, so they yield the space instead. */
+  #lang-selector { padding: 3px 6px; gap: 3px; min-height: 28px; }
+  #shell-density, #power-btn { display: none !important; }
   main#page { padding: 16px 14px 32px; }
   .shell-pal-scrim { padding: 8px; }
   .shell-pal { max-height: calc(100vh - 16px); width: 100%; }
@@ -845,10 +893,15 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     }
   }
 
-  function activate(i) {
+  async function activate(i) {
     const entry = palState.rows[i];
     if (!entry) return;
     closePalette();
+    if (typeof window.__omniSettingsDirty === 'function' && window.__omniSettingsDirty()) {
+      const leave = await confirmLeave(
+        'You have unsaved settings changes. Leave without saving them?');
+      if (!leave) return;
+    }
     if (typeof setPage !== 'function' || typeof PAGES === 'undefined' || !PAGES[entry.page]) return;
     setPage(entry.page, { itemId: entry.id, push: true });
   }
@@ -902,6 +955,257 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     const back = palState.returnFocus;
     palState.returnFocus = null;
     if (back && back.focus && D.contains(back)) back.focus({ preventScroll: true });
+  }
+
+  // ── language picker + unsaved-changes confirm ───────────────────────────
+  // app.js owns loadPack/buildSidebar/setPage and the legacy #modal; this
+  // dialog reuses those globals and never opens the legacy modal. If a
+  // global is missing (partial boot), choosing still stores the locale
+  // and reloads rather than pretending it applied.
+  let langScrim = null;
+  let langState = { returnFocus: null, overlay: null, langs: null, busy: false };
+  let confirmScrim = null;
+  let confirmResolve = null;
+  let confirmReturnFocus = null;
+
+  function syncLangLabel() {
+    const btn = D.getElementById('lang-selector');
+    const label = D.getElementById('lang-label');
+    if (!btn || !label) return;
+    const code = (label.textContent || 'EN').trim();
+    const name = code.toUpperCase().startsWith('ZH') ? '中文 (Chinese)' : 'English';
+    const want = 'Language: ' + name + '. Change language';
+    if (btn.getAttribute('aria-label') !== want) btn.setAttribute('aria-label', want);
+  }
+
+  function trapTab(e, rootEl) {
+    const items = [...rootEl.querySelectorAll('button:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+      .filter((el) => el.offsetParent !== null || el === D.activeElement);
+    if (!items.length) { e.preventDefault(); return; }
+    const first = items[0]; const last = items[items.length - 1];
+    if (e.shiftKey && (D.activeElement === first || !rootEl.contains(D.activeElement))) {
+      e.preventDefault(); last.focus({ preventScroll: true });
+    } else if (!e.shiftKey && (D.activeElement === last || !rootEl.contains(D.activeElement))) {
+      e.preventDefault(); first.focus({ preventScroll: true });
+    }
+  }
+
+  function ensureConfirm() {
+    if (confirmScrim) return confirmScrim;
+    const scrim = D.createElement('div');
+    scrim.className = 'shell-confirm-scrim';
+    scrim.innerHTML = `
+      <div class="shell-confirm" role="alertdialog" aria-modal="true"
+           aria-labelledby="shell-confirm-title" aria-describedby="shell-confirm-text">
+        <div class="shell-lang-head"><h2 id="shell-confirm-title">Unsaved changes</h2></div>
+        <p id="shell-confirm-text"></p>
+        <div class="shell-confirm-actions">
+          <button type="button" class="ui-btn ghost" data-confirm="stay">Stay and keep editing</button>
+          <button type="button" class="ui-btn" data-confirm="leave">Leave without saving</button>
+        </div>
+      </div>`;
+    D.body.appendChild(scrim);
+    scrim.addEventListener('click', (e) => {
+      const b = e.target.closest && e.target.closest('[data-confirm]');
+      if (b) closeConfirm(b.dataset.confirm === 'leave');
+      else if (e.target === scrim) closeConfirm(false);
+    });
+    scrim.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeConfirm(false); }
+      else if (e.key === 'Tab') trapTab(e, scrim);
+    });
+    D.addEventListener('focusin', (e) => {
+      if (!confirmScrim || !confirmScrim.classList.contains('open')) return;
+      if (!confirmScrim.contains(e.target)) {
+        const stay = confirmScrim.querySelector('[data-confirm="stay"]');
+        if (stay) stay.focus({ preventScroll: true });
+      }
+    });
+    confirmScrim = scrim;
+    return scrim;
+  }
+  function closeConfirm(answer) {
+    if (!confirmScrim || !confirmScrim.classList.contains('open')) return;
+    confirmScrim.classList.remove('open');
+    D.body.style.overflow = '';
+    const resolve = confirmResolve; confirmResolve = null;
+    const back = confirmReturnFocus; confirmReturnFocus = null;
+    if (back && back.focus && D.contains(back)) back.focus({ preventScroll: true });
+    if (resolve) resolve(!!answer);
+  }
+  // Resolves true only when the operator explicitly chooses to leave.
+  // Cancel is first in Tab order and receives initial focus.
+  function confirmLeave(message) {
+    ensureConfirm();
+    if (confirmResolve) return Promise.resolve(false);
+    confirmScrim.querySelector('#shell-confirm-text').textContent = message
+      || 'You have unsaved changes. Leave without saving them?';
+    confirmReturnFocus = D.activeElement;
+    confirmScrim.classList.add('open');
+    D.body.style.overflow = 'hidden';
+    const stay = confirmScrim.querySelector('[data-confirm="stay"]');
+    if (stay) stay.focus({ preventScroll: true });
+    return new Promise((resolve) => { confirmResolve = resolve; });
+  }
+  window.__omniConfirmLeave = confirmLeave;
+
+  function ensureLang() {
+    if (langScrim) return langScrim;
+    const scrim = D.createElement('div');
+    scrim.className = 'shell-lang-scrim';
+    scrim.innerHTML = `
+      <div class="shell-lang" id="shell-lang-dialog" role="dialog" aria-modal="true" aria-labelledby="shell-lang-title">
+        <div class="shell-lang-head">
+          <h2 id="shell-lang-title">Language</h2>
+          <button type="button" class="icon-btn shell-lang-close" aria-label="Close language picker">
+            <span class="material-symbols-outlined" aria-hidden="true">close</span>
+          </button>
+        </div>
+        <div class="shell-lang-list" role="group" aria-label="Languages"></div>
+      </div>`;
+    D.body.appendChild(scrim);
+    scrim.querySelector('.shell-lang-close').addEventListener('click', closeLang);
+    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) closeLang(); });
+    scrim.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeLang(); return; }
+      if (e.key === 'Tab') { trapTab(e, scrim); return; }
+      if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+        const opts = [...scrim.querySelectorAll('.shell-lang-opt:not([disabled])')];
+        if (!opts.length) return;
+        e.preventDefault();
+        const i = opts.indexOf(D.activeElement);
+        const next = e.key === 'Home' ? opts[0]
+          : e.key === 'End' ? opts[opts.length - 1]
+          : opts[(i + (e.key === 'ArrowDown' ? 1 : -1) + opts.length) % opts.length];
+        if (next) next.focus({ preventScroll: true });
+      }
+    });
+    D.addEventListener('focusin', (e) => {
+      if (!langScrim || !langScrim.classList.contains('open')) return;
+      if (confirmScrim && confirmScrim.classList.contains('open')) return;
+      if (!langScrim.contains(e.target)) {
+        const cur = langScrim.querySelector('.shell-lang-opt[aria-current="true"]')
+          || langScrim.querySelector('.shell-lang-opt, .shell-lang-close');
+        if (cur) cur.focus({ preventScroll: true });
+      }
+    });
+    langScrim = scrim;
+    return scrim;
+  }
+
+  async function openLang() {
+    if (loginVisible() || (window.uiOverlay && window.uiOverlay.depth() > 0
+        && !(langScrim && langScrim.classList.contains('open')))) return;
+    ensureLang();
+    if (langScrim.classList.contains('open')) return;
+    langState.returnFocus = D.activeElement;
+    langState.overlay = window.uiOverlay ? window.uiOverlay.push(langScrim, 'language') : null;
+    langScrim.classList.add('open');
+    D.body.style.overflow = 'hidden';
+    const btn = D.getElementById('lang-selector');
+    if (btn) btn.setAttribute('aria-expanded', 'true');
+    const list = langScrim.querySelector('.shell-lang-list');
+    list.innerHTML = '<p class="shell-lang-error" role="status" style="color:var(--color-text-muted)">Loading languages…</p>';
+    langScrim.querySelector('.shell-lang-close').focus({ preventScroll: true });
+    try {
+      if (!langState.langs) {
+        const r = await fetch('/dashboard/languages.json');
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const data = await r.json();
+        langState.langs = Array.isArray(data) ? data : [];
+      }
+    } catch (err) {
+      list.innerHTML = '';
+      const p = D.createElement('p');
+      p.className = 'shell-lang-error'; p.setAttribute('role', 'alert');
+      p.textContent = 'Could not load the language list. Close this and try again, '
+        + 'or use Settings → Appearance.';
+      list.appendChild(p);
+      return;
+    }
+    if (!langScrim.classList.contains('open')) return;
+    const current = LS.get('omniroute_locale', '')
+      || D.documentElement.lang || 'en';
+    list.innerHTML = '';
+    for (const l of langState.langs) {
+      if (!l || !l.code) continue;
+      const b = D.createElement('button');
+      b.type = 'button'; b.className = 'shell-lang-opt'; b.dataset.lang = l.code;
+      const isCur = l.code === current
+        || (/^zh/i.test(l.code) && /^zh/i.test(current));
+      if (isCur) b.setAttribute('aria-current', 'true');
+      b.innerHTML = '<span aria-hidden="true">' + esc(l.flag || '') + '</span>'
+        + '<b>' + esc(l.native || l.name || l.code) + '</b>'
+        + '<span class="shell-lang-en">' + esc(l.english || '') + '</span>'
+        + (isCur ? '<span class="material-symbols-outlined shell-lang-check" aria-hidden="true">check</span>' : '');
+      b.addEventListener('click', () => chooseLang(l));
+      list.appendChild(b);
+    }
+    if (!list.children.length) {
+      list.innerHTML = '<p class="shell-lang-error" role="alert">No languages are available.</p>';
+      return;
+    }
+    const cur = list.querySelector('[aria-current="true"]') || list.querySelector('.shell-lang-opt');
+    if (cur) cur.focus({ preventScroll: true });
+  }
+
+  function closeLang() {
+    if (!langScrim || !langScrim.classList.contains('open')) return;
+    if (langState.overlay) { langState.overlay.release(); langState.overlay = null; }
+    langScrim.classList.remove('open');
+    D.body.style.overflow = '';
+    const btn = D.getElementById('lang-selector');
+    if (btn) btn.setAttribute('aria-expanded', 'false');
+    const back = langState.returnFocus; langState.returnFocus = null;
+    const target = (back && D.contains(back)) ? back : btn;
+    if (target && target.focus) target.focus({ preventScroll: true });
+  }
+
+  async function chooseLang(lang) {
+    if (langState.busy || !lang || !lang.code) return;
+    // Changing language re-renders the current page; a dirty settings
+    // draft (security especially) would be lost in that remount.
+    if (typeof window.__omniSettingsDirty === 'function' && window.__omniSettingsDirty()) {
+      const leave = await confirmLeave(
+        'You have unsaved settings changes. Changing language reloads this page '
+        + 'and would lose them. Change language anyway?');
+      if (!leave) return;
+    }
+    langState.busy = true;
+    const code = lang.code;
+    closeLang();
+    try {
+      if (typeof loadPack === 'function') await loadPack(code);
+      LS.set('omniroute_locale', code);
+      if (window.__backendUi) {
+        window.__backendUi.patch({ locale: /^zh/i.test(code) ? 'zh' : 'en' })
+          .catch(() => { if (typeof toast === 'function') toast('Language changed here, but saving it on the gateway failed', false); });
+      }
+      D.cookie = 'omniroute_locale=' + code + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
+      D.documentElement.lang = code;
+      D.documentElement.dir = ['ar', 'fa', 'he', 'ur'].includes(code) ? 'rtl' : 'ltr';
+      const flag = D.getElementById('lang-flag');
+      const label = D.getElementById('lang-label');
+      if (flag) flag.textContent = lang.flag || '🌐';
+      if (label) label.textContent = String(lang.code || code).toUpperCase();
+      syncLangLabel();
+      try {
+        if (typeof T === 'function') {
+          const setText = (id, key, fb) => { const el = D.getElementById(id); if (el) el.textContent = T(key) || fb; };
+          setText('svc-restart-label', 'sidebar.restart', 'Restart');
+          setText('svc-stop-label', 'sidebar.shutdown', 'Stop');
+          setText('quick-nav-label', 'common.quickNavigation', 'Quick navigation');
+          const nav = D.getElementById('nav-search');
+          if (nav) nav.placeholder = T('common.search') || 'Search';
+        }
+      } catch (e) {}
+      const nav = D.getElementById('nav-search');
+      if (typeof buildSidebar === 'function') buildSidebar(nav ? nav.value : '');
+      if (typeof setPage === 'function'
+          && typeof CURRENT_PAGE === 'string' && CURRENT_PAGE) {
+        setPage(CURRENT_PAGE);
+      }
+    } finally { langState.busy = false; }
   }
 
   // ── density ──────────────────────────────────────────────────────────────
@@ -1040,6 +1344,8 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
         return;
       }
       if (k === 'Escape') {
+        if (confirmScrim && confirmScrim.classList.contains('open')) return; // dialog owns it
+        if (langScrim && langScrim.classList.contains('open')) return; // dialog owns it
         if (pal && pal.classList.contains('open')) { e.preventDefault(); e.stopPropagation(); closePalette(); return; }
         // Only the top overlay answers Escape: a modal over the drawer
         // closes first, the drawer on the next press.
@@ -1085,6 +1391,14 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
         e.preventDefault();
         e.stopPropagation();
         openPalette();
+        return;
+      }
+      if (t.closest('#lang-selector')) {
+        // Capture phase: app.js's bubble handler would open the legacy
+        // #modal with click-only rows. This dialog replaces that path.
+        e.preventDefault();
+        e.stopPropagation();
+        openLang();
       }
     }, true);
   }
@@ -1098,7 +1412,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     pending = true;
     window.setTimeout(() => {
       pending = false;
-      try { decorateSidebar(); decoratePage(); syncHealthDot(); } catch (err) { console.error('shell decoration failed', err); }
+      try { decorateSidebar(); decoratePage(); syncHealthDot(); syncLangLabel(); } catch (err) { console.error('shell decoration failed', err); }
     }, 0);
   }
 
@@ -1126,6 +1440,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     decorateSidebar();
     decoratePage();
     syncHealthDot();
+    syncLangLabel();
   }
 
   if (D.readyState === 'loading') D.addEventListener('DOMContentLoaded', boot);
@@ -1137,6 +1452,9 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
     decorate: () => { decorateSidebar(); decoratePage(); },
     openPalette,
     closePalette,
+    openLang,
+    closeLang,
+    confirmLeave,
     setDensity: (m) => applyDensity(m, true),
     pinnedIds,
   };
