@@ -721,17 +721,53 @@ fn redact_api_keys(text: &str) -> Result<String, String> {
 
 fn redact_dashboard_auth(text: &str) -> Result<String, String> {
     let mut value = parse_redactable(text)?;
-    let object = value.as_object_mut().ok_or_else(|| {
+    let object = value.as_object().ok_or_else(|| {
         "dashboard auth document is not an object; cannot redact safely".to_string()
     })?;
+    // Fail closed on misshapen known fields, as the old masking did:
+    // a non-string hash/salt/kdf means the live record is corrupt and
+    // a redacted export must not silently paper over it.
     for field in ["password_sha256", "salt", "kdf"] {
-        mask_string_field(object, field)?;
+        match object.get(field) {
+            None | Some(serde_json::Value::Null) | Some(serde_json::Value::String(_)) => {}
+            Some(_) => {
+                return Err(format!(
+                    "field {field} is not a string; cannot redact safely"
+                ))
+            }
+        }
     }
-    // Non-string KDF metadata: drop it rather than mask (a masked
-    // iteration count / default flag would not parse on restore).
+    // Mask unknown/future credential-shaped fields first; the known
+    // fields are overwritten with shape-valid placeholders below, so
+    // this pass must not run afterwards and re-mask them.
+    redact_credential_shaped(&mut value);
+    let object = value.as_object_mut().expect("checked object above");
+    // The placeholders must satisfy the strict auth validator, or an
+    // allow_redacted restore of our own redacted snapshot is refused:
+    // a "ab****" mask is not a sha256 hex digest and a masked kdf name
+    // is an unknown kdf. An all-zero hash is a valid digest shape with
+    // no known password, so the restored record fails closed (login
+    // impossible until reset-password) instead of weakening validation.
+    object.insert(
+        "password_sha256".to_string(),
+        serde_json::json!("0".repeat(64)),
+    );
+    // Keep the masked salt ("ca****"): it is shape-valid as-is and its
+    // mask marker is what flags a mode-flipped redacted backup as
+    // carrying masked secrets. Guarantee one exists.
+    let salt_masked = object
+        .get("salt")
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| s.contains("****"));
+    if !salt_masked {
+        object.insert("salt".to_string(), serde_json::json!("****"));
+    }
+    // KDF metadata: drop it rather than mask (a masked kdf name is an
+    // unknown kdf, and a masked iteration count / default flag would
+    // not parse on restore). The placeholder reads as a legacy record.
+    object.remove("kdf");
     object.remove("kdf_iterations");
     object.remove("default_password");
-    redact_credential_shaped(&mut value);
     finish_redaction(&value)
 }
 
@@ -2037,6 +2073,50 @@ mod backup_tests {
         let mut weird = backup_with(vec![]);
         weird.mode = "partial".into();
         assert!(validate_backup(&weird, true).is_err());
+    }
+
+    #[test]
+    fn redacted_dashboard_auth_restores_only_with_the_flag() {
+        // A PBKDF2 record: masking the hash ("ab****") or the kdf name
+        // would produce a document the strict auth validator refuses,
+        // so an allow_redacted restore of our own redacted snapshot
+        // could never succeed. The redactor must emit shape-valid
+        // placeholders instead of weakening that validator.
+        let auth = r#"{
+            "password_sha256": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            "salt": "cafebabecafebabe", "created_at_ms": 1,
+            "kdf": "pbkdf2-hmac-sha256", "kdf_iterations": 600000
+        }"#;
+        let dir = data_dir_with(&[("dashboard-auth.json", auth)]);
+        let redacted = export(dir.path(), true).unwrap();
+        let doc = redacted
+            .file("dashboard-auth.json")
+            .unwrap()
+            .json
+            .as_deref()
+            .unwrap();
+        assert!(!doc.contains("deadbeef"), "real hash leaked: {doc}");
+        assert!(!doc.contains("cafebabe"), "real salt leaked: {doc}");
+        let rec: crate::server::security::DashboardAuth =
+            serde_json::from_str(doc).unwrap();
+        rec.validate().unwrap();
+
+        // Without the flag the redacted backup is refused, even with
+        // the mode flipped to "full" (the masked salt gives it away).
+        assert!(validate_backup(&redacted, false).is_err());
+        let mut flipped = redacted.clone();
+        flipped.mode = "full".into();
+        assert!(validate_backup(&flipped, false).is_err());
+
+        // With the flag it restores the placeholder record.
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &redacted, true).unwrap();
+        let restored = std::fs::read_to_string(target.path().join("dashboard-auth.json"))
+            .unwrap();
+        let rec: crate::server::security::DashboardAuth =
+            serde_json::from_str(&restored).unwrap();
+        rec.validate().unwrap();
+        assert_eq!(rec.password_sha256, "0".repeat(64));
     }
 
     #[test]
