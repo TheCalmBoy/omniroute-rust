@@ -1499,18 +1499,6 @@ impl SmartRateLimiter {
         (block, score)
     }
 
-    /// Release a probe claim that never dispatched (quota denial
-    /// after the claim must not burn the half-open slot).
-    pub fn release_probe(&self, provider: &str, model: &str, account: &str) {
-        let mut inner = self.lock();
-        if let Some(c) = inner
-            .cooldowns
-            .get_mut(&(provider.to_string(), model.to_string(), account.to_string()))
-        {
-            c.probe_until_ms = 0;
-        }
-    }
-
     /// Pacing verdict for dispatching on this key+model now.
     /// `user_limit` resolves operator-configured caps per dimension;
     /// estimates never raise them. Returns `Some(retry_after_ms)` when

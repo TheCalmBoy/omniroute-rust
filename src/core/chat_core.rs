@@ -1516,7 +1516,8 @@ fn normalize_empty_tool_choice(body: &mut Value) {
                 tc.get("type").and_then(Value::as_str).unwrap_or(""),
                 "function" | "tool"
             ) && tc
-                .pointer("/function/name")
+                .get("function")
+                .and_then(|f| f.get("name"))
                 .or_else(|| tc.get("name"))
                 .and_then(Value::as_str)
                 .is_none_or(|n| n.is_empty())
@@ -6173,6 +6174,10 @@ async fn try_candidate(
                 .as_ref()
                 .and_then(|a| a.proxy_url.as_deref())
                 .is_some_and(|url| !url.trim().is_empty()));
+    let conn_id = account
+        .as_ref()
+        .map(|a| a.connection_id.clone())
+        .unwrap_or_default();
     let dispatched = if crate::oauth::is_subscription_provider(&cand.provider) {
         let Some(account) = &account else {
             return TryResult::Next(ApiError::new(401, "Add an OAuth account for this subscription provider"));
@@ -6193,10 +6198,6 @@ async fn try_candidate(
         // be dialled has to fail closed here, not silently fall back to this
         // host's address. `exit_for_egress` also rewrites headers for the relays
         // it owns, so its returned vector is the one that goes on the wire.
-        let conn_id = account
-            .as_ref()
-            .map(|a| a.connection_id.clone())
-            .unwrap_or_default();
         // The free-lane planner may expand one credential over several proxy
         // exits; that exit is this attempt's pin and wins over the account's
         // own proxy_url (which the planner already folded into the egress).
@@ -7074,9 +7075,9 @@ fn reply_text_of(value: &Value) -> String {
                 append_reply_text(&mut out, obj.get("refusal"));
                 // Transcript only: audio `data` is base64 payload, not
                 // reply text, and would inflate the usage estimate.
-                append_reply_text(&mut out, obj.pointer("/audio/transcript"));
-                append_reply_text(&mut out, obj.pointer("/function_call/name"));
-                append_reply_text(&mut out, obj.pointer("/function_call/arguments"));
+                append_reply_text(&mut out, obj.get("audio").and_then(|a| a.get("transcript")));
+                append_reply_text(&mut out, obj.get("function_call").and_then(|f| f.get("name")));
+                append_reply_text(&mut out, obj.get("function_call").and_then(|f| f.get("arguments")));
                 if let Some(tcs) = obj.get("tool_calls").and_then(|t| t.as_array()) {
                     for tc in tcs {
                         append_reply_text(&mut out, tc.pointer("/function/name"));

@@ -731,6 +731,18 @@ struct PersistedCounter {
     anchor_ms: u64,
     span: usize,
     month_anchor_day: Option<u32>,
+    // Shape identity beyond the window grid. Absent in files written
+    // before these fields existed: unit/rate default to the historic
+    // tokens meaning and metric is derived from the limit name, so a
+    // default-unit counter restores matching its live shape while a
+    // converted-unit counter mismatches and resets instead of being
+    // reinterpreted in the wrong units.
+    #[serde(default)]
+    unit: QuotaUnit,
+    #[serde(default)]
+    rate_bits: u64,
+    #[serde(default)]
+    requests_metric: Option<bool>,
     buckets: Vec<(i64, u64)>,
 }
 
@@ -880,6 +892,14 @@ impl QuotaTracker {
                     anchor_ms: counter.anchor_ms,
                     span: counter.span.clamp(1, 1024),
                     month_anchor_day: counter.month_anchor_day,
+                    unit: counter.unit,
+                    rate_bits: counter.rate_bits,
+                    metric: match counter.requests_metric {
+                        Some(true) => Metric::Requests,
+                        Some(false) => Metric::Tokens,
+                        None if static_name.starts_with('r') => Metric::Requests,
+                        None => Metric::Tokens,
+                    },
                 };
                 let probe = Counter::with_ring(shape, Ring::with_len(shape.span));
                 let current = probe.key(now);
@@ -956,6 +976,11 @@ impl QuotaTracker {
                                                 anchor_ms: counter.shape.anchor_ms,
                                                 span: counter.shape.span,
                                                 month_anchor_day: counter.shape.month_anchor_day,
+                                                unit: counter.shape.unit,
+                                                rate_bits: counter.shape.rate_bits,
+                                                requests_metric: Some(
+                                                    counter.shape.metric == Metric::Requests,
+                                                ),
                                                 buckets: counter
                                                     .ring
                                                     .buckets
@@ -3140,6 +3165,9 @@ mod tests {
             anchor_ms: 0,
             span: 601,
             month_anchor_day: None,
+            unit: QuotaUnit::Tokens,
+            rate_bits: 0,
+            metric: Metric::Tokens,
         };
         let mut counter = Counter::with_ring(shape, Ring::with_len(shape.span));
         let brute = |counter: &Counter, now_ms: u64| {

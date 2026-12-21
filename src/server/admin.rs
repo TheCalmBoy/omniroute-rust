@@ -3797,7 +3797,7 @@ pub async fn provider_connections_test(
         let (ok, latency, detail) =
             probe_connection_with_model(&state, &conn, model_override).await;
         let status = status_from_detail(&detail);
-        (ok, latency, detail, status, Some(probed_model))
+        (ok, latency, detail, status, probed_model)
     };
     // Per-model tests pass recordVerdict:false — a model verdict
     // must not brand the account (last finisher wins the chip).
