@@ -5,17 +5,26 @@ const INDEX_HTML: &str = include_str!("../src/server/dashboard_assets/index.html
 fn duplicate_settings_are_removed_not_linked() {
     for gone in [
         "Default egress proxy",
-        "egress_proxy_url",
         "Preserve system prompt",
         "preserve_system_prompt",
-        "Sticky session window",
-        "sticky_session_window_seconds",
         "Open Compression",
         "Effective modes",
         "enforced on save",
     ] {
         assert!(!SETTINGS_JS.contains(gone), "duplicate copy remains: {gone}");
     }
+    // Sticky session window and egress proxy have no other UI home, so
+    // Settings is their single home: exactly one field definition each.
+    assert_eq!(
+        SETTINGS_JS
+            .matches("{ key: 'sticky_session_window_seconds'")
+            .count(),
+        1
+    );
+    assert_eq!(
+        SETTINGS_JS.matches("{ key: 'egress_proxy_url'").count(),
+        1
+    );
     // API auth status lives on Security only.
     assert_eq!(SETTINGS_JS.matches("Inference auth").count(), 1);
     // Theme and language live in Appearance, with a system option.
