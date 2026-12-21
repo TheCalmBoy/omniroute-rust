@@ -682,6 +682,13 @@ pub async fn model_catalog_refresh(State(state): State<Arc<AppState>>, headers: 
     let client = crate::model_catalog::client_for(&state.config.model_catalog_url);
     match crate::model_catalog::refresh(&client, &state.config.model_catalog_url, &state.config.data_dir).await {
         Ok((rows, fetched_at)) => {
+            // Capabilities just changed; the 2s /v1/models body cache
+            // must not keep serving pre-refresh limits/modalities.
+            state
+                .dashboard_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|key, _| !key.starts_with("models:"));
             state.audit("model_catalog.refresh", format!("rows={rows}"), true);
             (
                 axum::http::StatusCode::OK,

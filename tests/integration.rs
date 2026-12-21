@@ -2656,18 +2656,37 @@ fn last_mock_path(seen: &Seen) -> String {
 /// Models.dev-shaped payload served by a local mock, so the catalog refresh
 /// path is exercised without network access.
 async fn spawn_catalog_upstream() -> String {
+    // The refresh sanity gate keeps the last good catalog when a feed
+    // collapses below half its rows (floor 50), so the mock feed must
+    // carry a plausible row count, priced like the real one.
+    let mut filler = serde_json::Map::new();
+    for i in 0..200 {
+        filler.insert(
+            format!("filler-model-{i}"),
+            json!({
+                "limit": {"context": 128000, "input": 128000, "output": 4096},
+                "modalities": {"input": ["text"]},
+                "reasoning": false,
+                "cost": {"input": 1.0, "output": 2.0}
+            }),
+        );
+    }
+    let payload = json!({
+        "openai-compatible-alpha": {"models": {
+            "catalog-model": {
+                "limit": {"context": 999000, "input": 999000, "output": 4096},
+                "modalities": {"input": ["text", "image"]},
+                "reasoning": true,
+                "cost": {"input": 1.0, "output": 2.0}
+            }
+        }},
+        "catalog-filler": {"models": filler}
+    });
     let app = axum::Router::new().route(
         "/api.json",
-        axum::routing::get(|| async {
-            axum::Json(json!({
-                "openai-compatible-alpha": {"models": {
-                    "catalog-model": {
-                        "limit": {"context": 999000, "input": 999000, "output": 4096},
-                        "modalities": {"input": ["text", "image"]},
-                        "reasoning": true
-                    }
-                }}
-            }))
+        axum::routing::get(move || {
+            let payload = payload.clone();
+            async move { axum::Json(payload) }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3909,7 +3928,11 @@ async fn compression_via_request_header() {
             "model": "openai-compatible-beta/mock-model",
             "messages": [
                 {"role": "user", "content": "check the build output"},
-                {"role": "tool", "content": tool_output}
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call-build", "type": "function",
+                     "function": {"name": "build", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call-build", "content": tool_output}
             ]
         }))
         .send()
@@ -3923,7 +3946,7 @@ async fn compression_via_request_header() {
 
     // upstream saw the compressed tool result
     let last = seen.lock().unwrap().clone().unwrap();
-    let tool_content = last["messages"][1]["content"].as_str().unwrap();
+    let tool_content = last["messages"][2]["content"].as_str().unwrap();
     assert!(tool_content.contains("elided"), "tool result capped: {}", tool_content.len());
     assert!(!tool_content.contains("build output line 300"));
 }
@@ -4016,14 +4039,24 @@ async fn compression_modes_report_real_body_savings() {
         ),
         (
             "rtk",
-            json!({"messages": [{"role": "tool", "content": long_log}]}),
+            json!({"messages": [
+                {"role": "user", "content": "check the build output"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call-build", "type": "function",
+                     "function": {"name": "build", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call-build", "content": long_log}
+            ]}),
         ),
         (
             "lrc",
             json!({"messages": [
                 {"role": "user", "content": "inspect the tool output"},
-                {"role": "assistant", "content": "running it now"},
-                {"role": "tool", "content": long_log},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call-build", "type": "function",
+                     "function": {"name": "build", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call-build", "content": long_log},
                 {"role": "assistant", "content": "first pass done"},
                 {"role": "user", "content": "continue"},
                 {"role": "assistant", "content": "second pass"},
@@ -4684,8 +4717,10 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert!(model_ids.contains(&"my-chain") && model_ids.contains(&"coding-free"));
     assert!(model_ids.contains(&"auto/best-coding"));
     let my_chain = models["data"].as_array().unwrap().iter().find(|m| m["id"] == "my-chain").unwrap();
-    assert_eq!(my_chain["supportsVision"], true, "compatible combo advertises image input");
-    assert!(my_chain["modalities"].as_array().unwrap().iter().any(|m| m == "image"));
+    // mock-model has no catalog/discovery/override source, so vision is
+    // honestly unknown (null), never guessed from the provider family.
+    assert_eq!(my_chain["supportsVision"], Value::Null, "unknown vision renders null");
+    assert_eq!(my_chain["modalities"], json!(["text"]));
     let _ = client
         .delete(format!("{gw}/v1/api-keys/{probe_key_id}"))
         .header("authorization", format!("Bearer {token}"))

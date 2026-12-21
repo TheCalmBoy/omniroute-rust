@@ -2153,16 +2153,30 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 if account.is_some() {
                     tried_keys.push(circuit_key.clone());
                 }
-                let Some(_in_flight) =
-                    state.circuits.try_begin_request_guard(&circuit_key)
-                else {
-                    // At the concurrency cap: try the next sibling instead
-                    // of piling past the limit.
-                    accounts_left = accounts_left.saturating_sub(1);
-                    if accounts_left == 0 {
-                        break AttemptOutcome::Undispatchable;
+                // At the concurrency cap: try the next sibling first; with
+                // no sibling left, queue for a slot (bounded by the same
+                // queue window as quota admission) instead of failing a
+                // request that a moment's wait would serve — e.g. a burst
+                // sharing one OAuth account while its token refreshes.
+                let _in_flight = {
+                    let mut guard = state.circuits.try_begin_request_guard(&circuit_key);
+                    if guard.is_none() {
+                        accounts_left = accounts_left.saturating_sub(1);
+                        if accounts_left > 0 {
+                            continue;
+                        }
+                        let wait_deadline = Instant::now()
+                            + Duration::from_millis(queue_wait_ms);
+                        while guard.is_none() && Instant::now() < wait_deadline {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            guard =
+                                state.circuits.try_begin_request_guard(&circuit_key);
+                        }
                     }
-                    continue;
+                    match guard {
+                        Some(guard) => guard,
+                        None => break AttemptOutcome::Undispatchable,
+                    }
                 };
                 let result = {
                     let out = try_candidate(

@@ -1615,15 +1615,23 @@ impl AppState {
                 }
             }
         }
-        let mut pools = self
-            .account_pools
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        if accounts.is_empty() {
-            pools.remove(provider);
-        } else {
-            pools.insert(provider.to_string(), accounts);
+        {
+            let mut pools = self
+                .account_pools
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if accounts.is_empty() {
+                pools.remove(provider);
+            } else {
+                pools.insert(provider.to_string(), accounts);
+            }
         }
+        // The pool roster feeds /v1/models; its 2s serialized-body cache
+        // must not keep listing a deleted provider (or hide a new one).
+        self.dashboard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| !key.starts_with("models:"));
     }
 
     /// All accounts of a provider, in stable order (empty when the provider is
