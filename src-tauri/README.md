@@ -31,8 +31,9 @@ value is reported in the tray and on stderr, not silently ignored.
 cd packaging/arch/gui && makepkg -si
 ```
 
-Depends on `omniroute-rust-bin` at the exact same version (shell and
-gateway ship as a pair), `webkit2gtk-4.1`, `gtk3`,
+Depends on `omniroute-rust-bin` at this version or newer (shell and
+gateway ship as a pair; CI asserts the version sites match, and a
+mismatched gateway is a tray warning), `webkit2gtk-4.1`, `gtk3`,
 `libayatana-appindicator` (tray). CI also builds `omniroute-rust-gui`
 alongside the gateway package on version tags / manual workflow runs and
 attaches it to the GitHub release when the GUI build succeeds.

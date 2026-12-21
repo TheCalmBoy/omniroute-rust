@@ -226,13 +226,28 @@ fn gateway_binary() -> Result<PathBuf, String> {
 /// a generic DATA_DIR exported for the TypeScript gateway cannot
 /// redirect this gateway into the TS install).
 fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("OMNIROUTE_DATA_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(d);
+    let dir = if let Some(d) = std::env::var_os("OMNIROUTE_DATA_DIR").filter(|d| !d.is_empty()) {
+        PathBuf::from(d)
+    } else if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        PathBuf::from(home).join(".omniroute-rust")
+    } else {
+        std::env::temp_dir().join("omniroute-rust")
+    };
+    // A relative OMNIROUTE_DATA_DIR is relative to the shell's cwd.
+    // Absolutize here: spawn_gateway pins the same value as the
+    // child's cwd and OMNIROUTE_DATA_DIR, and a relative value would
+    // resolve against that new cwd and double-nest (<dir>/<dir>).
+    absolutize(&dir, std::env::current_dir().ok().as_deref())
+}
+
+fn absolutize(path: &Path, cwd: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
     }
-    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(home).join(".omniroute-rust");
+    match cwd {
+        Some(cwd) => cwd.join(path),
+        None => path.to_path_buf(),
     }
-    std::env::temp_dir().join("omniroute-rust")
 }
 
 fn gateway_log_path() -> PathBuf {
@@ -482,6 +497,10 @@ struct Inner {
     /// One budget for crashes, spawn failures and wedged starts.
     failures: Vec<Instant>,
     capped: bool,
+    /// When the spawned child was last seen NOT answering: set at
+    /// spawn, reset on every healthy probe. The wedged-start
+    /// deadline measures from here, so one slow probe after a long
+    /// healthy run cannot kill a working gateway.
     child_since: Option<Instant>,
     startup_warned: bool,
     /// Tray notice (e.g. external-restart explanation) that the
@@ -501,6 +520,17 @@ impl Inner {
             self.capped = true;
         }
         action
+    }
+
+    /// A healthy probe restarts the wedged-start clock: the deadline
+    /// is "not answering for STARTUP_DEADLINE", not "alive that
+    /// long". Only for a child we spawned — an adopted gateway has
+    /// no wedged-start deadline to reset.
+    fn note_healthy(&mut self) {
+        if self.child.is_some() {
+            self.child_since = Some(Instant::now());
+            self.startup_warned = false;
+        }
     }
 }
 
@@ -609,6 +639,10 @@ impl Supervisor {
         let bin = gateway_binary()?;
         let dir = data_dir();
         let _ = std::fs::create_dir_all(&dir);
+        // Pin the canonical absolute path as both cwd and
+        // OMNIROUTE_DATA_DIR: a relative (or symlinked) value would
+        // resolve differently inside the child than here.
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         let mut cmd = Command::new(&bin);
         // Force loopback: a stray HOST=0.0.0.0 in the desktop session
         // or .env must not LAN-expose the GUI-spawned gateway. An
@@ -791,6 +825,7 @@ fn supervise(
         {
             let navigate = {
                 let mut inner = sup.inner.lock().unwrap();
+                inner.note_healthy();
                 // A gateway answering again (started externally)
                 // supersedes a latched clean stop.
                 inner.stopped_cleanly = false;
@@ -1376,6 +1411,41 @@ mod tests {
         }
         assert_eq!(inner.record_failure(), ExitAction::CrashCap);
         assert!(inner.capped);
+    }
+
+    #[test]
+    fn relative_data_dir_absolutizes_against_shell_cwd() {
+        let cwd = Path::new("/home/op");
+        assert_eq!(
+            absolutize(Path::new("gw-data"), Some(cwd)),
+            PathBuf::from("/home/op/gw-data")
+        );
+        assert_eq!(
+            absolutize(Path::new("/srv/gw"), Some(cwd)),
+            PathBuf::from("/srv/gw")
+        );
+        assert_eq!(absolutize(Path::new("gw-data"), None), PathBuf::from("gw-data"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn healthy_probe_resets_wedged_start_clock() {
+        let sup = Supervisor::new(DEFAULT_PORT, "starting".into());
+        let mut inner = sup.inner.lock().unwrap();
+        // Long-healthy child: spawn time far past the deadline.
+        inner.child = Some(Command::new("true").spawn().unwrap());
+        inner.child_since = Some(Instant::now() - STARTUP_DEADLINE - Duration::from_secs(3600));
+        inner.startup_warned = true;
+        inner.note_healthy();
+        // One Down probe right after must not read as wedged.
+        assert!(inner.child_since.unwrap().elapsed() < STARTUP_WARN);
+        assert!(!inner.startup_warned);
+        let mut child = inner.child.take().unwrap();
+        let _ = child.wait();
+        // Adopted external gateway: no child, clock untouched.
+        inner.child_since = None;
+        inner.note_healthy();
+        assert_eq!(inner.child_since, None);
     }
 
     #[test]
