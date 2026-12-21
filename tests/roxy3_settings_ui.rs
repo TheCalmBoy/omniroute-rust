@@ -105,3 +105,13 @@ fn secondary_failures_are_named_not_empty() {
     assert!(!SETTINGS_JS.contains("api('/v1/stats').catch(() => null)"));
     assert!(!SETTINGS_JS.contains("api('/v1/security/secret-redaction').catch(() => null)"));
 }
+
+#[test]
+fn default_combo_matches_combo_names_not_managed_ids() {
+    // Config combos arrive from /v1/combos/managed as
+    // {id: "config:<name>", name: "<name>"}; the playground matches
+    // default_combo against plain model ids (the name), so the
+    // datalist and save validation must prefer name over id.
+    assert!(SETTINGS_JS.contains("(c.name || c.id)"));
+    assert!(!SETTINGS_JS.contains("(c.id || c.name)"));
+}
