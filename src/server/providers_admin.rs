@@ -366,11 +366,16 @@ pub struct ConnectionExtras {
     /// `None` = inherit the global `request_timeout_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeoutMs")]
     pub timeout_ms: Option<u64>,
+    /// Last model a key/message probe proved this account can serve.
+    /// Test-key tries it first: a public models listing is not account
+    /// access, and a past success is the strongest candidate signal.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "probeModel")]
+    pub probe_model: Option<String>,
 }
 
 impl ConnectionExtras {
     pub fn is_empty(&self) -> bool {
-        self.headers.is_empty() && self.timeout_ms.is_none()
+        self.headers.is_empty() && self.timeout_ms.is_none() && self.probe_model.is_none()
     }
 
     /// Sanitize in place, dropping any header that fails the injection guard.
@@ -394,6 +399,10 @@ impl ConnectionExtras {
             })
             .collect();
         self.timeout_ms = self.timeout_ms.filter(|t| *t > 0);
+        self.probe_model = self
+            .probe_model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
         self
     }
 }
@@ -410,6 +419,7 @@ pub fn parse_extras(body: &[u8]) -> Result<ConnectionExtras, String> {
         return Ok(ConnectionExtras {
             headers,
             timeout_ms: None,
+        probe_model: None,
         });
     }
     serde_json::from_value(value).map_err(|e| format!("invalid body: {e}"))
@@ -1448,6 +1458,23 @@ impl ProviderConnectionStore {
         Ok(())
     }
 
+    /// Insert only if the id is unused, atomically under the mutation
+    /// lock. `Ok(false)` = duplicate id; the stored row is untouched.
+    /// Create uses this so a double-submit/import collision 409s
+    /// instead of silently clobbering the existing account.
+    pub fn insert_new(&self, conn: ProviderConnection) -> Result<bool, String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        if connections.iter().any(|x| x.id == conn.id) {
+            return Ok(false);
+        }
+        let mut snapshot = connections.clone();
+        snapshot.push(conn);
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        Ok(true)
+    }
+
     /// Batch upsert with one persist: distribute over hundreds of
     /// accounts must not clone + rewrite the whole store per account.
     /// All-or-nothing — a persist failure changes nothing.
@@ -1625,8 +1652,9 @@ pub async fn test_connection(
     let mut verdict = if is_search {
         match state.registry.get(&conn.provider) {
             Some(entry) => {
-                let (ok, latency, detail, _status) =
-                    crate::server::admin::test_key_connection(state, conn, &entry).await;
+                let (ok, latency, detail, _status, _verdict, _model) =
+                    crate::server::admin::test_key_connection(state, conn, &entry, false)
+                        .await;
                 if ok {
                     ConnectionTestVerdict::ok(latency, 0, Vec::new())
                 } else if detail.contains("key not proven") && want_chat {
@@ -1767,7 +1795,7 @@ pub async fn provider_connection_extras_put(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
-    let extras = match parse_extras(&body) {
+    let mut extras = match parse_extras(&body) {
         Ok(e) => e,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
@@ -1798,6 +1826,9 @@ pub async fn provider_connection_extras_put(
             return e.into();
         }
     }
+    // The probe-model cache is gateway-written state, not part of the
+    // replace-all headers/timeout contract: a PUT must not wipe it.
+    extras.probe_model = state.provider_connections.extras(&id).probe_model;
     let header_count = extras.headers.len();
     let timeout_ms = extras.timeout_ms;
     if let Err(e) = state.provider_connections.set_extras(&id, extras) {
@@ -1937,6 +1968,7 @@ mod header_guard_tests {
                 },
             ],
             timeout_ms: None,
+            probe_model: None,
         };
         // The JSON view: names verbatim, values unrecoverable, blanks stay blank.
         let masked = mask_headers(&extras.headers);
@@ -2066,6 +2098,7 @@ mod header_guard_tests {
                     value: "acme-secret-token".into(),
                 }],
                 timeout_ms: Some(45_000),
+                probe_model: None,
             },
         )
         .unwrap();
@@ -2122,6 +2155,7 @@ mod header_guard_tests {
                 value: "acme-secret-token".into(),
             }],
             timeout_ms: None,
+            probe_model: None,
         };
         store.set_extras("conn-1", real.clone()).unwrap();
         let mut masked = real.clone();
@@ -2158,6 +2192,7 @@ mod timeout_tests {
         ConnectionExtras {
             headers: Vec::new(),
             timeout_ms,
+            probe_model: None,
         }
     }
 

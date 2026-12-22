@@ -671,8 +671,38 @@ pub fn normalize_openrouter_tool_schemas(provider: &str, mut body: Value) -> Val
     body
 }
 
+/// Wire format a JSON response body actually carries, when the shape
+/// is unambiguous. A cc/anthropic endpoint answering Anthropic JSON
+/// while the attempt was labelled OpenAI (stray apiType, listing
+/// format tag) used to be read as an OpenAI completion: empty content,
+/// 0/0 usage, delivered as success. The body is the evidence; the
+/// label is not.
+fn sniff_response_format(resp: &Value) -> Option<ProvFormat> {
+    if resp.get("choices").is_some_and(Value::is_array) {
+        return Some(ProvFormat::OpenAI);
+    }
+    if resp.get("candidates").is_some_and(Value::is_array) {
+        return Some(ProvFormat::Gemini);
+    }
+    if resp.get("content").is_some_and(Value::is_array)
+        && (resp.get("stop_reason").is_some()
+            || resp.get("type").and_then(Value::as_str) == Some("message")
+            || resp.pointer("/usage/input_tokens").is_some())
+    {
+        return Some(ProvFormat::Claude);
+    }
+    if resp.get("output").is_some_and(Value::is_array)
+        && (resp.get("object").and_then(Value::as_str) == Some("response")
+            || resp.get("status").is_some())
+    {
+        return Some(ProvFormat::OpenAIResponses);
+    }
+    None
+}
+
 /// Translate an upstream JSON response back into the inbound format.
 fn translate_json_response(from: ProvFormat, to: Format, resp: &Value, model: &str) -> Value {
+    let from = sniff_response_format(resp).unwrap_or(from);
     if from == ProvFormat::OpenAIResponses && to == Format::OpenAIResponses {
         return resp.clone();
     }
@@ -8018,6 +8048,23 @@ impl UpstreamSource {
     }
 
     fn translate(&mut self, ev: &SseEvent, model: &str) -> Vec<Value> {
+        // Shape beats label on streams too: Anthropic SSE events under
+        // an OpenAI wire label (cc endpoint, stray apiType) carry no
+        // `choices`, so the OpenAI passthrough delivered an empty
+        // stream with 0/0 usage. Switch translators on first sight.
+        let data = ev.data.trim();
+        if matches!(self, UpstreamSource::Openai)
+            && (data.contains("\"message_start\"")
+                || data.contains("\"content_block_delta\"")
+                || data.contains("\"content_block_start\""))
+        {
+            *self = UpstreamSource::Claude(ClaudeToOpenaiStream::new());
+        } else if matches!(self, UpstreamSource::Claude(_))
+            && data.contains("\"choices\"")
+            && !data.contains("\"content_block\"")
+        {
+            *self = UpstreamSource::Openai;
+        }
         match self {
             UpstreamSource::Openai => {
                 if ev.data.trim() == DONE_MARKER {
@@ -9382,6 +9429,35 @@ pub fn sse_response(frames: Vec<Bytes>) -> axum::response::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anthropic_body_under_openai_wire_label_keeps_content_and_usage() {
+        // cc endpoint answering Anthropic JSON while the attempt was
+        // labelled OpenAI: shape beats label.
+        let resp = json!({
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "model": "claude-x",
+            "content": [{"type": "text", "text": "hello from cc"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 120, "output_tokens": 30}
+        });
+        let out = translate_json_response(
+            ProvFormat::OpenAI,
+            Format::OpenAI,
+            &resp,
+            "claude-x",
+        );
+        assert_eq!(
+            out.pointer("/choices/0/message/content")
+                .and_then(Value::as_str),
+            Some("hello from cc")
+        );
+        assert_eq!(out.pointer("/usage/prompt_tokens").and_then(Value::as_u64), Some(120));
+        assert_eq!(
+            out.pointer("/usage/completion_tokens").and_then(Value::as_u64),
+            Some(30)
+        );
+    }
 
     #[test]
     fn candidate_output_reservation_clamps_to_candidate_ceiling() {

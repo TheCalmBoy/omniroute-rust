@@ -1391,6 +1391,7 @@ fn map_connections(
                         ConnectionExtras {
                             headers,
                             timeout_ms: None,
+                        probe_model: None,
                         },
                     );
                 }

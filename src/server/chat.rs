@@ -880,6 +880,34 @@ fn gemini_embedding_response(body: &Value, model: &str, batch: bool) -> Option<V
     Some(out)
 }
 
+
+/// OpenAI embeddings response shape: `data[]` of numeric vectors (or
+/// base64 strings when the client asked for that encoding). A chat
+/// completion answering an embeddings call used to pass through as a
+/// 200 embeddings response; shape is checked before delivery.
+fn valid_embeddings_response(body: &Value) -> bool {
+    let Some(data) = body.get("data").and_then(Value::as_array) else {
+        return false;
+    };
+    !data.is_empty()
+        && data.iter().all(|item| {
+            let vector_ok = match item.get("embedding") {
+                Some(Value::Array(values)) => {
+                    !values.is_empty()
+                        && values
+                            .iter()
+                            .all(|v| v.as_f64().is_some_and(f64::is_finite))
+                }
+                Some(Value::String(encoded)) => !encoded.trim().is_empty(),
+                _ => false,
+            };
+            vector_ok
+                && item
+                    .get("index")
+                    .is_none_or(|index| index.as_u64().is_some())
+        })
+}
+
 /// Required-field validation for aux surfaces, naming the parameter.
 /// Embeddings with no input used to embed "" with a 200.
 fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
@@ -3449,7 +3477,7 @@ async fn forward_passthrough_attempt(
                         .map(|v| (name.to_string(), v.to_string()))
                 })
                 .collect();
-            if let Some((model, batch)) = &gemini_embedding_model {
+            if gemini_embedding_model.is_some() || sub == "embeddings" {
                 if status.is_success() {
                     let idle = std::time::Duration::from_millis(
                         state.effective_timeouts().stream_idle_ms.max(1),
@@ -3473,12 +3501,30 @@ async fn forward_passthrough_attempt(
                     return match collected {
                         Ok(Ok(raw)) => {
                             guard.observe(&raw);
-                            guard.finish();
                             let parsed: Option<Value> =
                                 serde_json::from_slice(&raw).ok();
-                            let transformed = parsed
-                                .as_ref()
-                                .and_then(|v| gemini_embedding_response(v, model, *batch));
+                            let transformed = match (&gemini_embedding_model, &parsed) {
+                                (Some((model, batch)), Some(v)) => {
+                                    gemini_embedding_response(v, model, *batch)
+                                }
+                                (None, Some(v)) if valid_embeddings_response(v) => {
+                                    Some(v.clone())
+                                }
+                                _ => None,
+                            };
+                            let Some(transformed) = transformed.filter(|v| {
+                                valid_embeddings_response(v)
+                            }) else {
+                                guard.status = 502;
+                                guard.finish();
+                                let mut error = ApiError::new(
+                                    502,
+                                    "upstream returned an invalid embeddings response shape",
+                                );
+                                error.code = "upstream_invalid_response".to_string();
+                                return error.into_response();
+                            };
+                            guard.finish();
                             let mut builder = axum::http::Response::builder()
                                 .status(status)
                                 .header("content-type", "application/json");
@@ -3486,13 +3532,7 @@ async fn forward_passthrough_attempt(
                                 builder = builder.header(name, value);
                             }
                             builder
-                                .body(axum::body::Body::from(
-                                    transformed
-                                        .map(|v| v.to_string())
-                                        .unwrap_or_else(|| {
-                                            String::from_utf8_lossy(&raw).into_owned()
-                                        }),
-                                ))
+                                .body(axum::body::Body::from(transformed.to_string()))
                                 .unwrap()
                         }
                         _ => {
@@ -3605,6 +3645,26 @@ async fn forward_passthrough_attempt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embeddings_shape_validation_rejects_chat_completion() {
+        assert!(super::valid_embeddings_response(&serde_json::json!({
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}]
+        })));
+        assert!(super::valid_embeddings_response(&serde_json::json!({
+            "data": [{"index": 0, "embedding": "aGVsbG8="}]
+        })));
+        assert!(!super::valid_embeddings_response(&serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        })));
+        assert!(!super::valid_embeddings_response(&serde_json::json!({
+            "data": []
+        })));
+        assert!(!super::valid_embeddings_response(&serde_json::json!({
+            "data": [{"index": 0, "embedding": []}]
+        })));
+    }
     use super::{
         aux_url, extract_json_object_after, extract_multipart_model,
         gemini_embedding_response, gemini_embedding_transform, multipart_field_count,

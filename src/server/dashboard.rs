@@ -2269,6 +2269,8 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
             let kind = match custom_kind {
                 Some(crate::registry::CustomProviderKind::ClaudeCode) => "claudeCode",
                 Some(crate::registry::CustomProviderKind::Anthropic) => "anthropic",
+                Some(crate::registry::CustomProviderKind::Gemini) => "gemini",
+                Some(crate::registry::CustomProviderKind::Responses) => "responses",
                 _ => "openai",
             };
             let mut node_models = if c.enabled {
@@ -2682,11 +2684,30 @@ pub async fn provider_connections_import(
         .unwrap_or_default();
     let mut imported = 0usize;
     let mut errors = Vec::new();
+    // Duplicate ids inside one payload: the second entry must not
+    // silently overwrite the first while both count as imported.
+    // (An id already in the store is restore/upsert semantics.)
+    let mut seen_ids = std::collections::HashSet::new();
     for (i, item) in list.iter().enumerate() {
         match serde_json::from_value::<crate::server::providers_admin::ProviderConnection>(item.clone()) {
             Ok(mut conn) => {
                 if conn.provider.is_empty() {
                     errors.push(serde_json::json!({"index": i, "error": "missing provider"}));
+                    continue;
+                }
+                if let Some(oauth) = item.get("oauth") {
+                    if let Err(e) =
+                        crate::server::admin::validate_oauth_write_shape(oauth)
+                    {
+                        errors.push(serde_json::json!({"index": i, "error": e}));
+                        continue;
+                    }
+                }
+                if !conn.id.is_empty() && !seen_ids.insert(conn.id.clone()) {
+                    errors.push(serde_json::json!({
+                        "index": i,
+                        "error": format!("duplicate connection id '{}' in import payload", conn.id),
+                    }));
                     continue;
                 }
                 if conn.name.is_empty() {
