@@ -6712,7 +6712,7 @@ async fn try_candidate(
                     req.model_str.clone(),
                     cand.combo.clone(),
                     account_label.clone(),
-                    req_prompt_estimate(&req),
+                    req_prompt_estimate(req),
                     ctx.started,
                     ctx.tokens_saved + post_tx.tokens_saved,
                     ctx.compressed || post_tx.tokens_saved > 0,
@@ -6764,7 +6764,7 @@ async fn try_candidate(
                     }
                     let mut u = crate::state::usage_from_value(&full);
                     if u.is_zero() {
-                        u = synthesized_usage(req_prompt_estimate(&req), &reply_text_of(&full));
+                        u = synthesized_usage(req_prompt_estimate(req), &reply_text_of(&full));
                         tracing::warn!(
                             prompt = u.prompt,
                             completion = u.completion,
@@ -6824,7 +6824,7 @@ async fn try_candidate(
             {
                 let mut u = crate::state::usage_from_value(&upstream_json);
                 if u.is_zero() {
-                    u = synthesized_usage(req_prompt_estimate(&req), &reply_text_of(&upstream_json));
+                    u = synthesized_usage(req_prompt_estimate(req), &reply_text_of(&upstream_json));
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, stream = true,
                         prompt = u.prompt, completion = u.completion,
@@ -6844,7 +6844,7 @@ async fn try_candidate(
                 normalize_usage_numbers(&mut reply);
                 let mut u = crate::state::usage_from_value(&upstream_json);
                 if u.is_zero() {
-                    u = synthesized_usage(req_prompt_estimate(&req), &reply_text_of(&upstream_json));
+                    u = synthesized_usage(req_prompt_estimate(req), &reply_text_of(&upstream_json));
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, stream = false,
                         prompt = u.prompt, completion = u.completion,

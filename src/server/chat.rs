@@ -755,6 +755,7 @@ fn scope_allows(
 
 /// OpenAI embeddings request -> Gemini embedContent/batchEmbedContents.
 /// Returns (sub-path, body, native model, is_batch).
+#[allow(clippy::result_large_err)]
 fn gemini_embedding_transform(
     bytes: &[u8],
 ) -> Result<(String, Bytes, String, bool), ApiError> {

@@ -322,13 +322,12 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                     .map(|(_, body)| body);
                 let gz = match cached_gzip {
                     Some(gz) => Some(gz),
-                    None => gzip_models_body(&body).map(|gz| {
+                    None => gzip_models_body(&body).inspect(|gz| {
                         state
                             .dashboard_cache
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(gzip_key, (std::time::Instant::now(), gz.clone()));
-                        gz
                     }),
                 };
                 if let Some(gz) = gz {

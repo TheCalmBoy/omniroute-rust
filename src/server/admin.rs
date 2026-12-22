@@ -1315,6 +1315,7 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
 /// connection — requires an operator session or the master key, the
 /// same tier as minting keys. Editing an already-armed connection
 /// without changing that state stays allowed.
+#[allow(clippy::result_large_err)]
 pub(crate) fn internal_arming_gate(
     state: &Arc<AppState>,
     headers: &HeaderMap,

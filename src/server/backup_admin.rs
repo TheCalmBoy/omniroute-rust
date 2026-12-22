@@ -848,6 +848,7 @@ fn reload_after_restore(state: &Arc<AppState>) {
 /// documents only — history.db is stripped so the snapshot stays
 /// small; it lives in the operator-only snapshot store at 0600.
 /// Failure refuses the restore: no snapshot, no overwrite.
+#[allow(clippy::result_large_err)]
 fn pre_restore_snapshot(state: &Arc<AppState>) -> Result<String, ApiError> {
     let mut backup = backup::export(&state.config.data_dir, false).map_err(|e| {
         ApiError::new(500, format!("pre-restore snapshot failed, restore refused: {e}"))

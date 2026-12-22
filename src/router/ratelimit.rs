@@ -983,7 +983,6 @@ impl SmartRateLimiter {
                 if events[mid].at_ms <= cutoff && now_ms >= dim.window_ms() {
                     lo = mid + 1;
                 } else if now_ms < dim.window_ms() {
-                    hi = 0;
                     break;
                 } else {
                     hi = mid;
