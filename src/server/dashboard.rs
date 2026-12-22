@@ -2431,9 +2431,12 @@ pub async fn providers_test_batch(
     }
     let mut results = Vec::new();
     for conn in targets.iter().take(200) {
-        let (ok, latency, detail) = crate::server::admin::probe_connection(&state, conn).await;
+        let (ok, latency, detail, verdict) =
+            crate::server::admin::probe_connection(&state, conn).await;
         if let Some(entry) = state.registry.get(&conn.provider) {
-            crate::server::admin::record_probe_verdict(&state, conn, ok, &detail, entry.auth_type);
+            crate::server::admin::record_test_verdict(
+                &state, conn, ok, &detail, verdict, entry.auth_type,
+            );
         }
         let dtype = if ok {
             serde_json::Value::Null
@@ -2455,7 +2458,8 @@ pub async fn providers_test_batch(
             "connectionId": conn.id,
             "connectionName": if conn.name.is_empty() { conn.provider.clone() } else { conn.name.clone() },
             "valid": ok,
-            "failureClass": if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
+            "verdict": verdict,
+            "failureClass": if verdict == "valid_quota" { serde_json::json!("rate_limited") } else if verdict == "inconclusive" { serde_json::json!("not_proven") } else if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
             "latencyMs": latency,
             "error": if ok { serde_json::Value::Null } else { serde_json::Value::String(detail.clone()) },
             "diagnosis": dtype,
@@ -2643,13 +2647,16 @@ pub async fn provider_connections_test_all(
         if !conn.enabled {
             continue;
         }
-        let (ok, latency, detail) = crate::server::admin::probe_connection(&state, &conn).await;
+        let (ok, latency, detail, verdict) =
+            crate::server::admin::probe_connection(&state, &conn).await;
         if let Some(entry) = state.registry.get(&conn.provider) {
-            crate::server::admin::record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
+            crate::server::admin::record_test_verdict(
+                &state, &conn, ok, &detail, verdict, entry.auth_type,
+            );
         }
         results.push(serde_json::json!({
-            "id": conn.id, "provider": conn.provider, "ok": ok,
-            "failureClass": if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
+            "id": conn.id, "provider": conn.provider, "ok": ok, "verdict": verdict,
+            "failureClass": if verdict == "valid_quota" { serde_json::json!("rate_limited") } else if verdict == "inconclusive" { serde_json::json!("not_proven") } else if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
             "latency_ms": latency, "detail": detail,
         }));
     }

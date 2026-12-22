@@ -3507,13 +3507,17 @@ pub(crate) fn parse_models_list_with_metadata(
 pub async fn probe_connection(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
-) -> (bool, u64, String) {
+) -> (bool, u64, String, &'static str) {
     let Some(entry) = state.registry.get(&conn.provider) else {
-        return (false, 0, format!("unknown provider '{}'", conn.provider));
+        return (
+            false,
+            0,
+            format!("unknown provider '{}'; key not proven", conn.provider),
+            "inconclusive",
+        );
     };
-    let (ok, latency, detail, _status, _verdict, _model) =
-        test_key_connection(state, conn, &entry, false).await;
-    (ok, latency, detail)
+    let outcome = test_key_connection(state, conn, &entry).await;
+    (outcome.ok, outcome.latency_ms, outcome.detail, outcome.verdict)
 }
 
 fn probe_wire_entry(
@@ -3539,22 +3543,30 @@ fn probe_wire_entry(
 /// probe then reports a broken connection that is in fact healthy.
 const PROBE_MAX_TOKENS: u32 = 256;
 
-fn probe_body(format: crate::registry::ProviderFormat, model: &str) -> Value {
+/// Token budget for the split-button "Test with message" (Pedro
+/// 2026-12-22): exactly one output token on the model the operator
+/// picked. The direct upstream answer is judged on status/shape, so
+/// a reasoning model spending that token on hidden thinking still
+/// proves the key on a 2xx; generic probe surfaces keep
+/// `PROBE_MAX_TOKENS` above.
+pub(crate) const MESSAGE_TEST_MAX_TOKENS: u32 = 1;
+
+fn probe_body(format: crate::registry::ProviderFormat, model: &str, max_tokens: u32) -> Value {
     match format {
         crate::registry::ProviderFormat::Claude => json!({
-            "model": model, "stream": false, "max_tokens": PROBE_MAX_TOKENS,
+            "model": model, "stream": false, "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": "ping"}]
         }),
         crate::registry::ProviderFormat::Gemini => json!({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-            "generationConfig": {"maxOutputTokens": PROBE_MAX_TOKENS}
+            "generationConfig": {"maxOutputTokens": max_tokens}
         }),
         crate::registry::ProviderFormat::OpenAIResponses => json!({
-            "model": model, "stream": false, "max_output_tokens": PROBE_MAX_TOKENS,
+            "model": model, "stream": false, "max_output_tokens": max_tokens,
             "input": "ping"
         }),
         crate::registry::ProviderFormat::OpenAI => json!({
-            "model": model, "stream": false, "max_tokens": PROBE_MAX_TOKENS,
+            "model": model, "stream": false, "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": "ping"}]
         }),
     }
@@ -3586,12 +3598,24 @@ async fn dispatch_probe(
         .await
 }
 
-/// Probe one connection with a 1-token chat ping, optionally pinned to a
+/// Probe one connection with a chat ping, optionally pinned to a
 /// specific model (parity: the original's per-model Test button).
 pub async fn probe_connection_with_model(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
     model_override: Option<String>,
+) -> (bool, u64, String) {
+    probe_connection_with_model_budget(state, conn, model_override, PROBE_MAX_TOKENS).await
+}
+
+/// Same probe with an explicit output-token budget. The test
+/// endpoint's `mode:"message"` passes `MESSAGE_TEST_MAX_TOKENS` (1);
+/// other probe surfaces keep the roomier generic budget.
+pub async fn probe_connection_with_model_budget(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    model_override: Option<String>,
+    max_tokens: u32,
 ) -> (bool, u64, String) {
     let entry = match state.registry.get(&conn.provider) {
         Some(e) => e,
@@ -3647,7 +3671,7 @@ pub async fn probe_connection_with_model(
         }
     };
     let (wire_entry, wire_format) = probe_wire_entry(state, &conn.provider, &model, &entry);
-    let mut body = probe_body(wire_format, &model);
+    let mut body = probe_body(wire_format, &model, max_tokens);
     // The anonymous Zen lane answers only a streaming, agent-shaped body with
     // a canonical `ses_*` session. A probe that skips that contract gets
     // `403 FreeTierError`, a false alarm about the operator's connection.
@@ -3924,22 +3948,29 @@ pub(crate) fn record_probe_verdict(
     }
 }
 
-/// Curated key-probe strategy for popular providers. Providers with a
-/// real account/key/balance endpoint error there on a bad key, so that
-/// endpoint is the verdict and no model probe burns inference. The
-/// generic fallback (public models listing, e.g. groq/together) sends
-/// minimal probe requests to candidate models instead.
-fn key_probe_strategy(provider: &str, has_account_endpoint: bool) -> &'static str {
-    const ACCOUNT_ENDPOINT: &[&str] = &[
-        "openrouter", "deepseek", "moonshot", "siliconflow", "novita",
-        "hyperbolic", "venice", "chutes", "aimlapi", "vercel-ai-gateway",
-        "inference-net", "stepfun", "xiaomi-mimo", "xiaomi-mimo-token-plan",
-        "opencode", "opencode-zen", "opencode-go",
-    ];
-    if has_account_endpoint && ACCOUNT_ENDPOINT.contains(&provider) {
-        "account_endpoint"
-    } else {
-        "model_probe"
+/// Record a split-button/batch verdict on account health.
+/// `valid_quota` records the probe without clearing the standing
+/// cooldown/breaker (key valid, quota is not); `inconclusive`
+/// records nothing (a 404 or public listing says nothing about
+/// health); proven/key_bad go through `record_probe_verdict`.
+pub(crate) fn record_test_verdict(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    ok: bool,
+    detail: &str,
+    verdict: &str,
+    auth_type: crate::registry::AuthType,
+) {
+    match verdict {
+        "valid_quota" => {
+            state.circuits.record_probe(
+                &format!("{}#{}", conn.provider, conn.id),
+                false,
+                detail,
+            );
+        }
+        "inconclusive" => {}
+        _ => record_probe_verdict(state, conn, ok, detail, auth_type),
     }
 }
 
@@ -3959,40 +3990,78 @@ fn probe_candidate_rank(model: &str) -> u8 {
     }
 }
 
-/// Candidate models for a key probe, in Pedro's order: this account's
-/// past-success model first, then catalog free/cheapest, then the
-/// account's own list and the live listing (free/cheap first within
-/// the listing). A public listing is not account access, so listing
-/// order alone never convicts or proves.
-fn key_probe_candidates(
+/// One model the split-button picker can offer for "Test with
+/// message", cheapest/free first. `free` is only claimed where the
+/// catalog says keyless/permanent (or the id itself says `:free`);
+/// credits/trial models are cheap to test but not labelled free.
+#[derive(Clone, Debug)]
+pub(crate) struct MessageTestCandidate {
+    pub model: String,
+    pub free: bool,
+    pub source: &'static str,
+}
+
+pub(crate) fn message_candidates_json(candidates: &[MessageTestCandidate]) -> Value {
+    json!(candidates
+        .iter()
+        .map(|c| json!({"model": c.model, "free": c.free, "source": c.source}))
+        .collect::<Vec<_>>())
+}
+
+/// Picker candidates for "Test with message" (Pedro 2026-12-22):
+/// catalog free/cheapest first — that head is the picker's default —
+/// then this account's past-success model, its own/synced/registry
+/// models, the live listing when a key test just fetched one, and
+/// finally the rest of the catalog. Hidden, retired and non-chat
+/// ids never appear. Capped: the picker also has the full model
+/// list, this is the ordered suggestion seam.
+fn message_test_candidates(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
     entry: &crate::registry::RegistryEntry,
     live_listing: &[String],
-) -> Vec<String> {
+) -> Vec<MessageTestCandidate> {
+    const CAP: usize = 50;
     let usable = |model: &str| {
         !model.trim().is_empty()
             && !is_retired_probe_model(&conn.provider, model)
             && !conn.hidden_models.iter().any(|hidden| hidden == model)
             && !is_nonchat_probe_model(model)
     };
-    let mut out: Vec<String> = Vec::new();
-    let push = |model: &str, out: &mut Vec<String>| {
-        if usable(model) && !out.iter().any(|seen| seen == model) {
-            out.push(model.to_string());
+    let mut out: Vec<MessageTestCandidate> = Vec::new();
+    let push = |model: &str, free: bool, source: &'static str, out: &mut Vec<MessageTestCandidate>| {
+        if out.len() < CAP && usable(model) && !out.iter().any(|seen| seen.model == model) {
+            let lower = model.to_ascii_lowercase();
+            let free = free
+                || lower.contains(":free")
+                || lower.ends_with("-free")
+                || lower.contains("/free");
+            out.push(MessageTestCandidate {
+                model: model.to_string(),
+                free,
+                source,
+            });
         }
     };
-    if let Some(cached) = state.provider_connections.extras(&conn.id).probe_model {
-        push(&cached, &mut out);
-    }
-    // Catalog free/cheapest: keyless/permanent active models first,
-    // then credits/trial, cheap-name hints first within each band.
+    // Catalog bands: 0 keyless/permanent (free), 1 credits/trial,
+    // 2 everything else active. Bands 0-1 lead; band 2 trails the
+    // account's own models so a big paid catalog cannot crowd them
+    // out of the cap.
+    let mut catalog: Vec<(u8, u8, usize, String)> = Vec::new();
+    // A legacy compatible-family id names its catalog provider
+    // (`openai-compatible-openrouter` -> `openrouter`); anything
+    // else must match exactly, never by slug collision.
+    let catalog_id = if crate::registry::legacy_custom_kind(&conn.provider).is_some() {
+        crate::registry::short_provider_slug(&conn.provider)
+    } else {
+        conn.provider.as_str()
+    };
     if let Some(provider) = crate::free_catalog::baseline()
         .providers
         .iter()
-        .find(|p| p.id == conn.provider)
+        .find(|p| p.id == catalog_id)
     {
-        let mut catalog: Vec<(u8, u8, usize, &str)> = provider
+        catalog = provider
             .models
             .iter()
             .filter(|m| m.status == "active")
@@ -4003,19 +4072,27 @@ fn key_probe_candidates(
                     Some("credits") | Some("trial") => 1,
                     _ => 2,
                 };
-                (band, probe_candidate_rank(&m.id), index, m.id.as_str())
+                (band, probe_candidate_rank(&m.id), index, m.id.clone())
             })
             .collect();
         catalog.sort();
-        for (_, _, _, model) in catalog {
-            push(model, &mut out);
-        }
     }
-    for model in &entry.default_models {
-        push(model, &mut out);
+    for (band, _, _, model) in catalog.iter().filter(|(band, ..)| *band < 2) {
+        push(model, *band == 0, "catalog", &mut out);
+    }
+    if let Some(cached) = state.provider_connections.extras(&conn.id).probe_model {
+        push(&cached, false, "past_success", &mut out);
     }
     for model in &conn.model_list {
-        push(model, &mut out);
+        push(model, false, "connection", &mut out);
+    }
+    for model in &conn.synced_models {
+        push(model, false, "synced", &mut out);
+    }
+    for model in &entry.default_models {
+        if !crate::free_catalog::baseline_discontinued(&entry.id, model) {
+            push(model, false, "registry", &mut out);
+        }
     }
     let mut listing: Vec<(u8, usize, &str)> = live_listing
         .iter()
@@ -4024,7 +4101,10 @@ fn key_probe_candidates(
         .collect();
     listing.sort();
     for (_, _, model) in listing {
-        push(model, &mut out);
+        push(model, false, "listing", &mut out);
+    }
+    for (_, _, _, model) in catalog.iter().filter(|(band, ..)| *band == 2) {
+        push(model, false, "catalog", &mut out);
     }
     out
 }
@@ -4037,9 +4117,11 @@ enum KeyProbeAttempt {
     Inconclusive,
 }
 
-/// Classify one minimal-probe attempt. Positive proof only: a 404 is
-/// a stale/no-access model and never convicts the key; the only
-/// negative verdict is a 401/403 auth rejection.
+/// Classify one test attempt (account endpoint, models listing, or
+/// the single message). Positive proof only: a 404 is a stale/
+/// no-access model and never convicts the key; the only negative
+/// verdict is a 401/403 auth rejection, and a 429/402 (or a
+/// quota-worded 403) means the key was recognised but limited.
 fn classify_key_probe_attempt(
     ok: bool,
     status: Option<u16>,
@@ -4080,55 +4162,85 @@ fn classify_key_probe_attempt(
     }
 }
 
-/// Test key (Pedro 2026-12-22): distinct verdicts — `proven`,
-/// `key_bad`, `valid_quota`, `inconclusive`. Curated providers prove
-/// via their account/key endpoint with no inference; the generic
-/// fallback sends minimal probe requests to candidate models
-/// (past-success, then catalog free/cheapest, then list) when the
-/// listing cannot prove the key. `allow_inference` is false for
-/// test-all/batch so testing every account never spends completions.
-/// Returns (ok, latency_ms, detail, http_status, verdict, model).
+/// Verdict for the single "Test with message" attempt. `TryNext`
+/// (404/400/model-permission/5xx/network) collapses to
+/// `inconclusive`: it says something about that model or the
+/// moment, never that the key is bad.
+fn message_test_verdict(ok: bool, status: Option<u16>, detail: &str) -> &'static str {
+    match classify_key_probe_attempt(ok, status, detail) {
+        KeyProbeAttempt::Proven => "proven",
+        KeyProbeAttempt::KeyBad => "key_bad",
+        KeyProbeAttempt::ValidQuota => "valid_quota",
+        KeyProbeAttempt::TryNext | KeyProbeAttempt::Inconclusive => "inconclusive",
+    }
+}
+
+/// Outcome of a no-message key test. `candidates` is the picker
+/// seam for a follow-up "Test with message": ordered
+/// cheapest/free first, head = default suggestion.
+pub(crate) struct TestKeyOutcome {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub detail: String,
+    pub status: Option<u16>,
+    pub verdict: &'static str,
+    pub candidates: Vec<MessageTestCandidate>,
+}
+
+/// Test key (Pedro 2026-12-22 split button): NO message is ever
+/// sent. Distinct verdicts — `proven`, `key_bad`, `valid_quota`,
+/// `inconclusive` — and `proven` only where an endpoint actually
+/// proves the key: a curated account/key endpoint answering with a
+/// parseable usage/balance payload, or a models listing that
+/// answers differently with the key than without it (auth-gated,
+/// or unlocking extra models). A public listing, an empty/malformed
+/// listing, a 5xx or a network error proves nothing either way and
+/// stays `inconclusive`; 401/403 auth rejections are `key_bad`,
+/// 429/402 are `valid_quota`. Batch/test-all run this same path,
+/// so testing every account never spends a completion.
 pub(crate) async fn test_key_connection(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
     entry: &crate::registry::RegistryEntry,
-    allow_inference: bool,
-) -> (bool, u64, String, Option<u16>, &'static str, Option<String>) {
+) -> TestKeyOutcome {
     let started = std::time::Instant::now();
     let elapsed = || started.elapsed().as_millis() as u64;
+    let candidates = |live: &[String]| message_test_candidates(state, conn, entry, live);
     let (key, base) = connection_probe_creds(state, conn);
     if key.is_none() && matches!(entry.auth_type, crate::registry::AuthType::ApiKey) {
-        return (
-            false,
-            0,
-            "no API key stored on this account".into(),
-            None,
-            "key_bad",
-            None,
-        );
+        return TestKeyOutcome {
+            ok: false,
+            latency_ms: 0,
+            detail: "no API key stored on this account".into(),
+            status: None,
+            verdict: "key_bad",
+            candidates: candidates(&[]),
+        };
     }
     let Some(base) = base else {
-        return (
-            false,
-            0,
-            format!(
-                "no upstream base for '{}' (Cloudflare needs an account id in the base URL or accountId)",
+        return TestKeyOutcome {
+            ok: false,
+            latency_ms: 0,
+            detail: format!(
+                "no upstream base for '{}' (Cloudflare needs an account id in the base URL or accountId); key not proven",
                 conn.provider
             ),
-            None,
-            "inconclusive",
-            None,
-        );
+            status: None,
+            verdict: "inconclusive",
+            candidates: candidates(&[]),
+        };
     };
     let account_probe = crate::usage_probe::probe_for_host(&conn.provider, Some(&base));
-    let strategy = key_probe_strategy(&conn.provider, account_probe.is_some());
-    // Account/key endpoint first: it proves the key and reads quota.
-    let mut quota_error: Option<(bool, u64, String, Option<u16>)> = None;
+    // Account/key endpoint first where wired: it proves the key and
+    // reads quota. Every URL is tried before a negative verdict, so
+    // one stale path cannot convict a key another path accepts.
+    let mut quota_error: Option<(String, Option<u16>)> = None;
     if let Some(probe) = account_probe {
         let urls = probe.usage_urls(&base);
-        let mut last: (bool, u64, String, Option<u16>) =
-            (false, 0, "quota endpoint unreachable".into(), None);
-        let mut auth_verdict: Option<(bool, u64, String, Option<u16>)> = None;
+        let mut last: (String, Option<u16>) =
+            ("quota endpoint unreachable".into(), None);
+        let mut auth_verdict: Option<(String, Option<u16>)> = None;
+        let mut quota_verdict: Option<(String, Option<u16>)> = None;
         for url in &urls {
             let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
                 &state.config,
@@ -4141,7 +4253,16 @@ pub(crate) async fn test_key_connection(
                 Some(base.clone()),
             ) {
                 Ok(v) => v,
-                Err(e) => return (false, 0, e.message, None, "inconclusive", None),
+                Err(e) => {
+                    return TestKeyOutcome {
+                        ok: false,
+                        latency_ms: elapsed(),
+                        detail: format!("{}; key not proven", e.message),
+                        status: None,
+                        verdict: "inconclusive",
+                        candidates: candidates(&[]),
+                    }
+                }
             };
             match crate::upstream::subscription::dispatch(
                 state,
@@ -4159,7 +4280,6 @@ pub(crate) async fn test_key_connection(
             {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let latency = elapsed();
                     if (200..300).contains(&status) {
                         let text = resp
                             .text_capped(crate::upstream::executor::MAX_SUCCESS_BODY_BYTES)
@@ -4178,19 +4298,18 @@ pub(crate) async fn test_key_connection(
                                 }
                             });
                         if parsed.is_some() {
-                            return (
-                                true,
-                                latency,
-                                "key ok · account endpoint answered (no inference)"
-                                    .into(),
-                                Some(status),
-                                "proven",
-                                None,
-                            );
+                            return TestKeyOutcome {
+                                ok: true,
+                                latency_ms: elapsed(),
+                                detail:
+                                    "key ok · account endpoint answered (no message sent)"
+                                        .into(),
+                                status: Some(status),
+                                verdict: "proven",
+                                candidates: candidates(&[]),
+                            };
                         }
                         last = (
-                            false,
-                            latency,
                             format!(
                                 "HTTP {status}: quota payload carried no usage/balance; key not proven"
                             ),
@@ -4200,247 +4319,198 @@ pub(crate) async fn test_key_connection(
                     }
                     let text = resp.error_text().await.unwrap_or_default();
                     last = (
-                        false,
-                        latency,
                         format!(
                             "HTTP {status}: {}",
                             text.chars().take(2000).collect::<String>()
                         ),
                         Some(status),
                     );
-                    if auth_verdict.is_none()
-                        && matches!(status, 401 | 402 | 403)
-                        && classify_test_failure(Some(status), &last.2) == "permanent"
-                    {
-                        auth_verdict = Some(last.clone());
+                    match classify_key_probe_attempt(false, Some(status), &last.0) {
+                        KeyProbeAttempt::KeyBad => {
+                            auth_verdict.get_or_insert_with(|| last.clone());
+                        }
+                        KeyProbeAttempt::ValidQuota => {
+                            quota_verdict.get_or_insert_with(|| last.clone());
+                        }
+                        _ => {}
                     }
                 }
                 Err(e) => {
-                    last = (false, elapsed(), e.message, None);
+                    last = (e.message, None);
                 }
             }
         }
-        if let Some((ok, latency, detail, status)) = auth_verdict {
-            let verdict = if status == Some(402) {
-                "valid_quota"
-            } else {
-                "key_bad"
+        // A quota answer proves the key was recognised, so it
+        // outranks an auth rejection from a sibling URL.
+        if let Some((detail, status)) = quota_verdict {
+            return TestKeyOutcome {
+                ok: true,
+                latency_ms: elapsed(),
+                detail,
+                status,
+                verdict: "valid_quota",
+                candidates: candidates(&[]),
             };
-            return (ok || verdict == "valid_quota", latency, detail, status, verdict, None);
+        }
+        if let Some((detail, status)) = auth_verdict {
+            return TestKeyOutcome {
+                ok: false,
+                latency_ms: elapsed(),
+                detail,
+                status,
+                verdict: "key_bad",
+                candidates: candidates(&[]),
+            };
         }
         quota_error = Some(last);
-        if strategy == "account_endpoint" {
-            // Curated: the account endpoint is the key verdict; a
-            // model probe adds cost, not evidence.
-            let (_, latency, detail, status) = quota_error.take().unwrap();
-            return (false, latency, detail, status, "inconclusive", None);
-        }
     }
+    // Models-listing differential: the listing only proves the key
+    // when the key changes the answer.
     let mut live_listing: Vec<String> = Vec::new();
     let mut listing_note: Option<(String, Option<u16>)> = None;
     if models_listing_url(conn, &base).is_some() {
-        let has_key = key.is_some();
         match fetch_models_listing(state, conn, entry, &base, key.clone()).await {
             Ok((models, _)) if models.is_empty() => {
                 listing_note = Some((
-                    "models listing answered with no models".into(),
+                    "models listing answered with no models (empty or unrecognised shape)"
+                        .into(),
                     Some(200),
                 ));
             }
             Ok((models, _)) => {
                 live_listing = models;
-                if has_key {
-                    if let Ok((public, _)) =
-                        fetch_models_listing(state, conn, entry, &base, None).await
-                    {
-                        if public.is_empty() {
-                            return (
-                                true,
-                                elapsed(),
+                if key.is_some() {
+                    match fetch_models_listing(state, conn, entry, &base, None).await {
+                        Ok((public, _)) => {
+                            let extra = live_listing
+                                .iter()
+                                .filter(|m| !public.contains(m))
+                                .count();
+                            if extra > 0 {
+                                return TestKeyOutcome {
+                                    ok: true,
+                                    latency_ms: elapsed(),
+                                    detail: format!(
+                                        "key ok · listing unlocks {extra} model(s) the public listing does not name (no message sent)"
+                                    ),
+                                    status: Some(200),
+                                    verdict: "proven",
+                                    candidates: candidates(&live_listing),
+                                };
+                            }
+                            listing_note = Some((
                                 format!(
-                                    "key ok · {} models listed only with the key (no inference)",
-                                    live_listing.len()
+                                    "models listing is public ({} models without a key)",
+                                    public.len()
                                 ),
                                 Some(200),
-                                "proven",
-                                None,
-                            );
+                            ));
                         }
-                    } else {
-                        return (
-                            true,
-                            elapsed(),
-                            format!(
-                                "key ok · {} models listed (no inference)",
-                                live_listing.len()
-                            ),
-                            Some(200),
-                            "proven",
-                            None,
-                        );
+                        Err((Some(401) | Some(403), _)) => {
+                            return TestKeyOutcome {
+                                ok: true,
+                                latency_ms: elapsed(),
+                                detail: format!(
+                                    "key ok · {} models listed only with the key (no message sent)",
+                                    live_listing.len()
+                                ),
+                                status: Some(200),
+                                verdict: "proven",
+                                candidates: candidates(&live_listing),
+                            };
+                        }
+                        Err((status, _)) => {
+                            // The comparison itself failed (5xx,
+                            // network, 404): a keyed listing alone
+                            // does not prove the key was checked.
+                            listing_note = Some((
+                                format!(
+                                    "models listed with the key, but the no-key comparison failed{}; listing alone does not prove the key",
+                                    status
+                                        .map(|s| format!(" (HTTP {s})"))
+                                        .unwrap_or_default()
+                                ),
+                                Some(200),
+                            ));
+                        }
                     }
+                } else {
+                    listing_note = Some((
+                        format!(
+                            "models listing answered ({} models) without a stored key to prove",
+                            live_listing.len()
+                        ),
+                        Some(200),
+                    ));
                 }
-                listing_note = Some((
-                    format!(
-                        "models listing is public ({} models without a key)",
-                        live_listing.len()
-                    ),
-                    Some(200),
-                ));
             }
             Err((status, detail)) => {
-                if matches!(status, Some(401) | Some(403))
-                    && classify_test_failure(status, &detail) == "permanent"
-                {
-                    return (false, elapsed(), detail, status, "key_bad", None);
+                match classify_key_probe_attempt(false, status, &detail) {
+                    KeyProbeAttempt::KeyBad => {
+                        return TestKeyOutcome {
+                            ok: false,
+                            latency_ms: elapsed(),
+                            detail,
+                            status,
+                            verdict: "key_bad",
+                            candidates: candidates(&[]),
+                        };
+                    }
+                    KeyProbeAttempt::ValidQuota => {
+                        return TestKeyOutcome {
+                            ok: true,
+                            latency_ms: elapsed(),
+                            detail,
+                            status,
+                            verdict: "valid_quota",
+                            candidates: candidates(&[]),
+                        };
+                    }
+                    _ => {
+                        listing_note = Some((
+                            if matches!(status, Some(404) | Some(405)) {
+                                format!("{detail} — models listing not supported here")
+                            } else {
+                                detail
+                            },
+                            status,
+                        ));
+                    }
                 }
-                listing_note = Some((
-                    if matches!(status, Some(404) | Some(405)) {
-                        format!("{detail} — models listing not supported here")
-                    } else {
-                        detail
-                    },
-                    status,
-                ));
             }
         }
     }
     if listing_note.is_none() {
-        if let Some((_, _, detail, status)) = quota_error.take() {
-            listing_note = Some((detail, status));
-        }
+        listing_note = quota_error.take();
     }
-    if !allow_inference {
-        let (note, status) = listing_note.unwrap_or_else(|| {
+    let (note, status) = listing_note.unwrap_or_else(|| {
+        if crate::search::SearchKind::resolve(
+            conn.search_provider.as_deref(),
+            &conn.provider,
+            conn.base_url.as_deref(),
+        )
+        .is_some()
+        {
             (
-                "no auth/quota/models endpoint for this provider".into(),
+                "search/fetch provider has no account or models endpoint to check a key against"
+                    .into(),
                 None,
             )
-        });
-        return (
-            false,
-            elapsed(),
-            format!("{note}; key not proven"),
-            status,
-            "inconclusive",
-            None,
-        );
-    }
-    // Generic fallback: minimal probe requests, candidate order
-    // past-success > catalog free/cheapest > list. Search/fetch
-    // providers have no chat wire to probe.
-    if crate::search::SearchKind::resolve(
-        conn.search_provider.as_deref(),
-        &conn.provider,
-        conn.base_url.as_deref(),
-    )
-    .is_some()
-    {
-        let (note, status) = listing_note.unwrap_or_else(|| {
+        } else {
             (
-                "no auth/quota/models endpoint for this provider".into(),
+                "no account or models endpoint for this provider".into(),
                 None,
             )
-        });
-        return (
-            false,
-            elapsed(),
-            format!("{note}; key not proven — use Test message"),
-            status,
-            "inconclusive",
-            None,
-        );
-    }
-    let candidates = key_probe_candidates(state, conn, entry, &live_listing);
-    if candidates.is_empty() {
-        let (note, status) = listing_note.unwrap_or_else(|| {
-            ("no candidate model to probe".into(), None)
-        });
-        return (
-            false,
-            elapsed(),
-            format!("{note}; key not proven — no candidate model for a minimal probe request"),
-            status,
-            "inconclusive",
-            None,
-        );
-    }
-    let mut last_detail = String::new();
-    let mut last_status: Option<u16> = None;
-    let mut attempts = 0usize;
-    for model in candidates.iter().take(5) {
-        attempts += 1;
-        let (ok, _latency, detail) =
-            probe_connection_with_model(state, conn, Some(model.clone())).await;
-        let status = status_from_detail(&detail);
-        match classify_key_probe_attempt(ok, status, &detail) {
-            KeyProbeAttempt::Proven => {
-                let mut extras = state.provider_connections.extras(&conn.id);
-                extras.probe_model = Some(model.clone());
-                let _ = state.provider_connections.set_extras(&conn.id, extras);
-                return (
-                    true,
-                    elapsed(),
-                    format!(
-                        "key proven · minimal probe request to {model} succeeded"
-                    ),
-                    Some(200),
-                    "proven",
-                    Some(model.clone()),
-                );
-            }
-            KeyProbeAttempt::KeyBad => {
-                return (
-                    false,
-                    elapsed(),
-                    format!(
-                        "key rejected · minimal probe request to {model}: {detail}"
-                    ),
-                    status,
-                    "key_bad",
-                    Some(model.clone()),
-                );
-            }
-            KeyProbeAttempt::ValidQuota => {
-                return (
-                    true,
-                    elapsed(),
-                    format!(
-                        "key valid but quota/billing limited · minimal probe request to {model}: {detail}"
-                    ),
-                    status,
-                    "valid_quota",
-                    Some(model.clone()),
-                );
-            }
-            KeyProbeAttempt::Inconclusive => {
-                return (
-                    false,
-                    elapsed(),
-                    format!(
-                        "key not proven · minimal probe request to {model} was inconclusive: {detail}"
-                    ),
-                    status,
-                    "inconclusive",
-                    Some(model.clone()),
-                );
-            }
-            KeyProbeAttempt::TryNext => {
-                last_detail = detail;
-                last_status = status;
-            }
         }
+    });
+    TestKeyOutcome {
+        ok: false,
+        latency_ms: elapsed(),
+        detail: format!("{note}; key not proven — use Test with message to prove it"),
+        status,
+        verdict: "inconclusive",
+        candidates: candidates(&live_listing),
     }
-    (
-        false,
-        elapsed(),
-        format!(
-            "key not proven · minimal probe requests to {attempts} candidate model(s) were inconclusive (last: {last_detail}); a 404 means a stale or no-access model, not a bad key"
-        ),
-        last_status,
-        "inconclusive",
-        candidates.into_iter().next(),
-    )
 }
 
 /// Test message for a search/fetch connection: one minimal search
@@ -4505,13 +4575,30 @@ async fn probe_search_connection(
     }
 }
 
-/// `POST /v1/provider-connections/{id}/test` — body
-/// `{mode: "key"|"message", model?}`. Test key proves via the
-/// account endpoint where curated, else minimal probe requests;
-/// Test message sends one real
-/// request (chat, or a minimal search for search providers). A pinned
-/// `model` implies message; no mode and no model defaults to key, so
-/// batch test-all no longer spends inference on every account.
+/// `POST /v1/provider-connections/{id}/test` — split-button backend
+/// (Pedro 2026-12-22). Body `{mode: "key"|"message", model?,
+/// recordVerdict?}`:
+///
+/// * `mode:"key"` (the button) sends NO message: curated account
+///   endpoint where wired, else models-listing differential/shape
+///   checks. `model` with this mode is a 400, never silently a
+///   message.
+/// * `mode:"message"` (the dropdown) sends exactly one 1-token
+///   message to `model` — the model the operator picked. Without
+///   `model` it uses `defaultMessageModel` (cheapest free
+///   candidate) so older callers keep working; the picker sends
+///   its choice explicitly. Search providers send one minimal
+///   search instead and ignore `model`.
+///
+/// A pinned `model` without a mode implies message; no mode and no
+/// model defaults to key. Every response carries the picker seam:
+/// `messageCandidates` (`[{model, free, source}]`, cheapest/free
+/// first, capped at 50) and `defaultMessageModel` (its head, or
+/// null). The same fields ride `GET .../{id}/models` so the picker
+/// can populate before any test runs. Verdicts: `proven` /
+/// `key_bad` (401/403 auth) / `valid_quota` (429/402) /
+/// `inconclusive` (everything else, 404 included — a stale model
+/// never convicts the key).
 pub async fn provider_connections_test(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -4546,6 +4633,13 @@ pub async fn provider_connections_test(
         None if model_override.is_some() => "message",
         None => "key",
     };
+    if mode == "key" && model_override.is_some() {
+        return crate::errors::ApiError::new(
+            400,
+            "model is only valid with mode \"message\"; mode \"key\" sends no message",
+        )
+        .into();
+    }
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
             404,
@@ -4553,10 +4647,17 @@ pub async fn provider_connections_test(
         )
         .into();
     };
-    let (ok, latency, detail, status, probed_model, verdict) = if mode == "key" {
-        let (ok, latency, detail, status, verdict, model) =
-            test_key_connection(&state, &conn, &entry, true).await;
-        (ok, latency, detail, status, model, verdict)
+    let (ok, latency, detail, status, probed_model, verdict, candidates) = if mode == "key" {
+        let outcome = test_key_connection(&state, &conn, &entry).await;
+        (
+            outcome.ok,
+            outcome.latency_ms,
+            outcome.detail,
+            outcome.status,
+            None,
+            outcome.verdict,
+            outcome.candidates,
+        )
     } else if let Some(kind) = crate::search::SearchKind::resolve(
         conn.search_provider.as_deref(),
         &conn.provider,
@@ -4564,59 +4665,76 @@ pub async fn provider_connections_test(
     ) {
         let (ok, latency, detail, status) =
             probe_search_connection(&state, &conn, kind).await;
+        let verdict = message_test_verdict(ok, status, &detail);
         (
-            ok,
+            ok || verdict == "valid_quota",
             latency,
             detail,
             status,
             Some("search".to_string()),
-            if ok { "proven" } else { "inconclusive" },
+            verdict,
+            Vec::new(),
         )
     } else {
+        let candidates = message_test_candidates(&state, &conn, &entry, &[]);
         let probed_model = model_override
             .clone()
-            .or_else(|| probe_model(&conn, &entry));
-        let (ok, latency, detail) =
-            probe_connection_with_model(&state, &conn, model_override).await;
-        let status = status_from_detail(&detail);
-        if ok {
-            if let Some(model) = &probed_model {
-                let mut extras = state.provider_connections.extras(&conn.id);
-                extras.probe_model = Some(model.clone());
-                let _ = state.provider_connections.set_extras(&conn.id, extras);
+            .or_else(|| candidates.first().map(|c| c.model.clone()));
+        match probed_model.clone() {
+            None => (
+                false,
+                0,
+                "no candidate model for a test message; pick a model explicitly — key not proven"
+                    .to_string(),
+                None,
+                None,
+                "inconclusive",
+                candidates,
+            ),
+            Some(model) => {
+                let (ok, latency, detail) = probe_connection_with_model_budget(
+                    &state,
+                    &conn,
+                    Some(model.clone()),
+                    MESSAGE_TEST_MAX_TOKENS,
+                )
+                .await;
+                let status = status_from_detail(&detail);
+                let verdict = message_test_verdict(ok, status, &detail);
+                if verdict == "proven" {
+                    let mut extras = state.provider_connections.extras(&conn.id);
+                    extras.probe_model = Some(model.clone());
+                    let _ = state.provider_connections.set_extras(&conn.id, extras);
+                }
+                (
+                    ok || verdict == "valid_quota",
+                    latency,
+                    detail,
+                    status,
+                    Some(model),
+                    verdict,
+                    candidates,
+                )
             }
         }
-        (
-            ok,
-            latency,
-            detail,
-            status,
-            probed_model,
-            if ok { "proven" } else { "inconclusive" },
-        )
     };
     // Per-model tests pass recordVerdict:false — a model verdict
     // must not brand the account (last finisher wins the chip).
+    // Inconclusive never records: a 404/public listing says nothing
+    // about the account's health.
     if test_body.get("recordVerdict").and_then(|v| v.as_bool()) != Some(false) {
-        if verdict == "valid_quota" {
-            // Key is valid, quota is not: record the probe without
-            // clearing the standing cooldown/breaker.
-            state.circuits.record_probe(
-                &format!("{}#{}", conn.provider, conn.id),
-                false,
-                &detail,
-            );
-        } else {
-            record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
-        }
+        record_test_verdict(&state, &conn, ok, &detail, verdict, entry.auth_type);
     }
     let failure_class = if verdict == "valid_quota" {
         json!("rate_limited")
+    } else if verdict == "inconclusive" {
+        json!("not_proven")
     } else if ok {
         Value::Null
     } else {
         json!(classify_test_failure(status, &detail))
     };
+    let default_message_model = candidates.first().map(|c| c.model.clone());
     // Classify on the full detail; display a bounded copy.
     let detail: String = detail.chars().take(300).collect();
     (
@@ -4631,11 +4749,12 @@ pub async fn provider_connections_test(
             "httpStatus": status,
             "failureClass": failure_class,
             "verdict": verdict,
+            "messageCandidates": message_candidates_json(&candidates),
+            "defaultMessageModel": default_message_model,
         })),
     )
         .into_response()
 }
-
 
 /// Fetch and parse one connection's models listing through its egress
 /// exit. Cloudflare's catalogue paginates (`result_info.total_pages`);
@@ -5021,6 +5140,15 @@ fn connection_models_view(
             "capabilities": capability,
         }));
     }
+    // Split-button picker seam: ordered cheapest/free-first
+    // suggestions for "Test with message" plus the default, so the
+    // dropdown can populate without running a test first.
+    let candidates = state
+        .registry
+        .get(&conn.provider)
+        .map(|entry| message_test_candidates(state, conn, &entry, &[]))
+        .unwrap_or_default();
+    let default_message_model = candidates.first().map(|c| c.model.clone());
     serde_json::json!({
         "id": conn.id, "provider": conn.provider,
         "manual": conn.model_list, "synced": conn.synced_models,
@@ -5029,6 +5157,8 @@ fn connection_models_view(
         "hidden": conn.hidden_models, "effective": effective,
         "capabilities": capabilities,
         "cards": cards,
+        "messageCandidates": message_candidates_json(&candidates),
+        "defaultMessageModel": default_message_model,
     })
 }
 
@@ -5812,15 +5942,50 @@ mod tests {
     }
 
     #[test]
-    fn key_probe_strategy_curates_account_endpoint_providers() {
-        assert_eq!(key_probe_strategy("openrouter", true), "account_endpoint");
-        assert_eq!(key_probe_strategy("deepseek", true), "account_endpoint");
-        // Custom base: account endpoint not wired for this host, so
-        // the generic model probe decides.
-        assert_eq!(key_probe_strategy("openrouter", false), "model_probe");
-        assert_eq!(key_probe_strategy("groq", false), "model_probe");
+    fn probe_candidate_rank_orders_free_then_cheap() {
         assert!(probe_candidate_rank("vendor/model:free") < probe_candidate_rank("vendor/model-flash"));
         assert!(probe_candidate_rank("vendor/model-flash") < probe_candidate_rank("vendor/model"));
+    }
+
+    #[test]
+    fn message_test_verdict_never_convicts_on_model_errors() {
+        // Split button: one 1-token message, verdicts distinct.
+        assert_eq!(message_test_verdict(true, Some(200), "connection ok"), "proven");
+        assert_eq!(
+            message_test_verdict(false, Some(401), "HTTP 401: bad key"),
+            "key_bad"
+        );
+        assert_eq!(
+            message_test_verdict(false, Some(403), "HTTP 403: invalid api key"),
+            "key_bad"
+        );
+        assert_eq!(
+            message_test_verdict(false, Some(429), "HTTP 429: slow down"),
+            "valid_quota"
+        );
+        assert_eq!(
+            message_test_verdict(false, Some(402), "HTTP 402: no credits"),
+            "valid_quota"
+        );
+        // 404/400/model-permission/egress/5xx/network: inconclusive.
+        for (status, detail) in [
+            (Some(404), "HTTP 404: model not found"),
+            (Some(400), "HTTP 400: max_tokens too small"),
+            (Some(403), "HTTP 403: model not available for this account"),
+            (Some(403), "HTTP 403: denied by security policy"),
+            (Some(503), "HTTP 503: upstream down"),
+            (None, "network error"),
+        ] {
+            assert_eq!(
+                message_test_verdict(false, status, detail),
+                "inconclusive",
+                "{detail}"
+            );
+        }
+        assert_eq!(
+            message_test_verdict(false, Some(403), "HTTP 403: quota exceeded"),
+            "valid_quota"
+        );
     }
 
     #[test]
@@ -5987,6 +6152,20 @@ mod tests {
         assert!(caps.get("supportsTools").is_some(), "{caps}");
         assert!(caps.get("supportsStructuredOutput").is_some(), "{caps}");
         assert_eq!(cards.len(), 4);
+        // Picker seam: cheapest/free first, head is the default,
+        // hidden models never offered, capped suggestion list.
+        let candidates = view["messageCandidates"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{view}");
+        assert!(candidates.len() <= 50);
+        assert_eq!(view["defaultMessageModel"], candidates[0]["model"]);
+        assert_eq!(candidates[0]["free"], true, "default is a free model: {candidates:?}");
+        assert!(
+            candidates.iter().all(|c| c["model"] != "manual-only"),
+            "hidden model must not be a picker candidate"
+        );
+        assert!(candidates
+            .iter()
+            .all(|c| c.get("model").is_some() && c.get("free").is_some() && c.get("source").is_some()));
     }
 
     #[test]
@@ -6403,37 +6582,42 @@ mod tests {
         );
     }
 
-    /// The probe must not starve a reasoning model: at `max_tokens: 1` the whole
-    /// allowance goes to hidden thinking, the answer comes back empty, and an
-    /// upstream gateway that treats empty answers as failed candidates reports
-    /// `502` for a connection that is actually healthy.
+    /// The generic probe must not starve a reasoning model: at
+    /// `max_tokens: 1` the whole allowance goes to hidden thinking,
+    /// the answer comes back empty, and an upstream gateway that
+    /// treats empty answers as failed candidates reports `502` for
+    /// a connection that is actually healthy. The split-button
+    /// message test is the deliberate exception: Pedro asked for
+    /// exactly one token there, judged on the direct status.
     #[test]
-    fn probe_body_allows_a_reasoning_model_to_answer() {
+    fn probe_body_budgets_generic_roomy_message_one_token() {
+        let budget = |body: &Value| {
+            body.get("max_tokens")
+                .or_else(|| body.get("max_output_tokens"))
+                .and_then(|t| t.as_u64())
+                .or_else(|| {
+                    body.pointer("/generationConfig/maxOutputTokens")
+                        .and_then(|t| t.as_u64())
+                })
+                .unwrap_or(0)
+        };
         for format in [
             crate::registry::ProviderFormat::OpenAI,
             crate::registry::ProviderFormat::Claude,
             crate::registry::ProviderFormat::OpenAIResponses,
+            crate::registry::ProviderFormat::Gemini,
         ] {
-            let body = probe_body(format, "m");
-            let used = body
-                .get("max_tokens")
-                .or_else(|| body.get("max_output_tokens"))
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
             assert!(
-                used >= 64,
-                "probe budget must leave room for reasoning, got {used} for {format:?}"
+                budget(&probe_body(format, "m", PROBE_MAX_TOKENS)) >= 64,
+                "generic probe budget must leave room for reasoning ({format:?})"
+            );
+            assert_eq!(
+                budget(&probe_body(format, "m", MESSAGE_TEST_MAX_TOKENS)),
+                1,
+                "message test is exactly one token ({format:?})"
             );
         }
-        let gemini = probe_body(crate::registry::ProviderFormat::Gemini, "m");
-        let used = gemini
-            .pointer("/generationConfig/maxOutputTokens")
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0);
-        assert!(
-            used >= 64,
-            "gemini probe budget must leave room, got {used}"
-        );
+        assert_eq!(MESSAGE_TEST_MAX_TOKENS, 1);
     }
 
     fn probe_conn(proxy_url: Option<&str>) -> ProviderConnection {

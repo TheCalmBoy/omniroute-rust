@@ -1652,9 +1652,9 @@ pub async fn test_connection(
     let mut verdict = if is_search {
         match state.registry.get(&conn.provider) {
             Some(entry) => {
-                let (ok, latency, detail, _status, _verdict, _model) =
-                    crate::server::admin::test_key_connection(state, conn, &entry, false)
-                        .await;
+                let outcome =
+                    crate::server::admin::test_key_connection(state, conn, &entry).await;
+                let (ok, latency, detail) = (outcome.ok, outcome.latency_ms, outcome.detail);
                 if ok {
                     ConnectionTestVerdict::ok(latency, 0, Vec::new())
                 } else if detail.contains("key not proven") && want_chat {

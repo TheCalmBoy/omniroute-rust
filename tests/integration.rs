@@ -36,6 +36,16 @@ async fn openai_chat(
     let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("?").to_string();
     // One id stands for an upstream that refuses the prompt as too large; no
     // other test requests it, so the shared mock stays deterministic.
+    if model == "missing-model" {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": {
+                "message": "model not found",
+                "type": "invalid_request_error"
+            }})),
+        )
+            .into_response();
+    }
     if model == "refusal-model" {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -5398,6 +5408,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
 
     // test connection → ok. No body defaults to Test key: auth/models
     // only, no inference (Pedro: Test key must not send a model request).
+    *seen.lock().unwrap() = None;
     let r = client
         .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
         .header("authorization", format!("Bearer {token}"))
@@ -5407,6 +5418,46 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert_eq!(v["ok"], false, "public listing does not prove the key: {v}");
     assert_eq!(v["failureClass"], "not_proven");
     assert_eq!(v["mode"], "key");
+    assert_eq!(v["verdict"], "inconclusive", "{v}");
+    assert!(v["model"].is_null(), "key mode probes no model: {v}");
+    assert!(
+        seen.lock().unwrap().is_none(),
+        "key mode must not send a chat message upstream"
+    );
+    // Picker seam rides the key response: candidates + default head.
+    let candidates = v["messageCandidates"].as_array().unwrap();
+    assert!(!candidates.is_empty(), "{v}");
+    assert_eq!(v["defaultMessageModel"], candidates[0]["model"]);
+    // A model with mode key is a contract error, never a silent message.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "key", "model": "mock-model"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    // Test with message: exactly one token to the picked model.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "message", "model": "mock-model"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["mode"], "message");
+    assert_eq!(v["verdict"], "proven", "{v}");
+    assert_eq!(v["model"], "mock-model");
+    let sent = seen.lock().unwrap().clone().unwrap();
+    assert_eq!(sent["model"], "mock-model");
+    assert_eq!(sent["max_tokens"], 1, "message test is one token: {sent}");
+    // The models view carries the same picker seam before any test.
+    let v = client
+        .get(format!("{gw}/v1/provider-connections/{pconn_id}/models"))
+        .header("authorization", format!("Bearer {token}"))
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    let candidates = v["messageCandidates"].as_array().unwrap();
+    assert!(!candidates.is_empty(), "{v}");
+    assert_eq!(v["defaultMessageModel"], candidates[0]["model"]);
 
     // batch test: mode=all probes the live connection with the original shape
     let r = client
@@ -5461,8 +5512,34 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             .header("authorization", format!("Bearer {token}"))
             .send().await.unwrap();
         assert_eq!(r.status(), 200);
-        assert_eq!(r.json::<Value>().await.unwrap()["ok"], want_ok, "probe uses the saved key");
+        let v = r.json::<Value>().await.unwrap();
+        assert_eq!(v["ok"], want_ok, "probe uses the saved key: {v}");
+        assert_eq!(
+            v["verdict"],
+            if want_ok { "proven" } else { "key_bad" },
+            "auth-gated listing proves, 401 convicts: {v}"
+        );
     }
+    // Message test: a 401 convicts the key, a 404 model never does.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/ac-wrong/test"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "message", "model": "mock-model"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["verdict"], "key_bad", "message 401 convicts the key: {v}");
+    assert_eq!(v["ok"], false);
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "message", "model": "missing-model"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["verdict"], "inconclusive", "message 404 never convicts: {v}");
+    assert_eq!(v["failureClass"], "not_proven");
+    assert_eq!(v["ok"], false);
     // chat through the saved connection sends its key upstream (k-live accepted)
     let r = client
         .post(format!("{gw}/v1/chat/completions"))
