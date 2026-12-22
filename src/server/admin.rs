@@ -1407,10 +1407,18 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
 /// A connection the operator opted into an internal endpoint: base URL
 /// under `allowInternal`, or OAuth token URL under
 /// `allowInternalTokenUrl`, actually pointing at an internal host.
-pub(crate) fn internal_opted_in(conn: &ProviderConnection) -> bool {
+pub(crate) fn effective_base_url<'a>(
+    state: &'a Arc<AppState>,
+    conn: &'a ProviderConnection,
+) -> Option<String> {
+    conn.base_url.clone().filter(|u| !u.trim().is_empty()).or_else(|| {
+        state.registry.get(&conn.provider).map(|e| e.base_url.clone())
+    })
+}
+
+pub(crate) fn internal_opted_in(state: &Arc<AppState>, conn: &ProviderConnection) -> bool {
     (conn.allow_internal_effective()
-        && conn
-            .base_url
+        && effective_base_url(state, conn)
             .as_deref()
             .is_some_and(crate::server::providers_admin::url_host_is_internal))
         || (conn.allow_internal_token_url
@@ -1440,11 +1448,10 @@ pub(crate) fn internal_arming_gate(
     before: Option<&ProviderConnection>,
     after: &ProviderConnection,
 ) -> Result<(), crate::errors::ApiError> {
-    fn armed(conn: &ProviderConnection) -> bool {
+    let armed = |conn: &ProviderConnection| -> bool {
         conn.enabled
             && ((conn.allow_internal_effective()
-                && conn
-                    .base_url
+                && effective_base_url(state, conn)
                     .as_deref()
                     .is_some_and(crate::server::providers_admin::url_host_is_internal))
                 || (conn.allow_internal_token_url
@@ -1452,7 +1459,7 @@ pub(crate) fn internal_arming_gate(
                         .oauth
                         .token_url()
                         .is_some_and(crate::server::providers_admin::url_host_is_internal)))
-    }
+    };
     let newly_opted_in = (after.allow_internal_effective()
         && !before.is_some_and(|b| b.allow_internal_effective()))
         || (after.allow_internal_token_url
@@ -1467,7 +1474,7 @@ pub(crate) fn internal_arming_gate(
     // account/proxy changes move the effective target too.
     let internal = crate::server::providers_admin::url_host_is_internal;
     let base_internal = after.allow_internal_effective()
-        && after.base_url.as_deref().is_some_and(internal);
+        && effective_base_url(state, after).as_deref().is_some_and(internal);
     let token_internal = after.allow_internal_token_url
         && after.oauth.token_url().is_some_and(internal);
     let proxy_internal = after.proxy_url.as_deref().is_some_and(internal);
@@ -1491,7 +1498,7 @@ pub(crate) fn internal_arming_gate(
     // (credential, name, enabled, models, oauth, ...) without a
     // hand-maintained list that a new field could slip past.
     let mutates_internal = before.is_some_and(|b| {
-        internal_opted_in(b)
+        internal_opted_in(state, b)
             && serde_json::to_value(b).ok() != serde_json::to_value(after).ok()
     });
     if newly_opted_in || newly_armed || retargeted || mutates_internal {
@@ -1513,7 +1520,7 @@ pub(crate) fn internal_connection_mutation_gate(
     headers: &HeaderMap,
     conn: &ProviderConnection,
 ) -> Result<(), crate::errors::ApiError> {
-    if internal_opted_in(conn) {
+    if internal_opted_in(state, conn) {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
@@ -4615,6 +4622,9 @@ pub async fn provider_connections_test(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let test_body: Value = match crate::parse_json_object_body(&bytes) {
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -4885,6 +4895,9 @@ pub async fn provider_connections_sync_models(
     let Some(mut conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
             404,
@@ -5623,6 +5636,23 @@ mod tests {
         );
         assert!(internal_connection_mutation_gate(&state, &op_headers, &conn).is_ok());
         assert!(internal_connection_mutation_gate(&state, &admin_headers, &public).is_ok());
+    }
+
+    #[test]
+    fn registry_default_internal_base_counts_as_opted_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let admin = state.api_keys.try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None).unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", admin.key).parse().unwrap());
+        // No explicit base_url: ollama's registry default is loopback.
+        let conn = ProviderConnection {
+            id: "c1".into(), provider: "ollama".into(), base_url: None,
+            allow_internal: Some(true), enabled: true, ..Default::default()
+        };
+        assert_eq!(internal_connection_mutation_gate(&state, &admin_headers, &conn).unwrap_err().status, 403);
+        let mut renamed = conn.clone(); renamed.name = "pwned".into();
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &renamed).is_err());
     }
 
     #[test]

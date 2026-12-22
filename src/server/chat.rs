@@ -741,6 +741,11 @@ fn scope_allows(
     let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
         return true;
     };
+    // Provider access is a hard gate before any model logic: a bare
+    // allowed model must not admit an excluded provider.
+    if !entry.provider_access_allows(provider) {
+        return false;
+    }
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty() && *m != provider) {
         let parsed = state.parse_model(model);
         let native = if parsed.provider.as_deref() == Some(provider) {
@@ -1953,14 +1958,16 @@ fn admit_search_candidates(
     let admitted: Vec<SearchCandidate> = candidates
         .into_iter()
         .filter(|c| {
-            state
+            (entry.provider_access_allows(&c.provider)
+                || entry.provider_access_allows(c.kind.id()))
+                && (state
                 .api_keys
                 .admits_model(&entry, &format!("{}/search", c.provider), false)
                 || state
                     .api_keys
                     .admits_model(&entry, &format!("{}/search", c.kind.id()), false)
                 || state.api_keys.admits_provider(&entry, &c.provider)
-                || state.api_keys.admits_provider(&entry, c.kind.id())
+                || state.api_keys.admits_provider(&entry, c.kind.id()))
         })
         .collect();
     if admitted.is_empty() {
@@ -3681,6 +3688,24 @@ mod tests {
               Content-Type: audio/mpeg\r\n\r\n\x00\x01\x02\r\n--X--\r\n",
         );
         b
+    }
+
+    #[test]
+    fn provider_access_hard_gates_bare_model_passthrough() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let key = state.api_keys.try_create_scoped(
+            "scoped", "user", Some("restricted"),
+            vec!["gpt-x".into()], vec![], vec!["anthropic".into()],
+            false, false, false, None, None, false, None,
+        ).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", key.key).parse().unwrap());
+        assert!(!super::scope_allows(&state, &headers, "openai", Some("gpt-x")));
+        assert!(super::scope_allows(&state, &headers, "anthropic", Some("gpt-x")));
     }
 
     #[test]

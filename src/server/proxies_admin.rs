@@ -2194,6 +2194,30 @@ fn id_list(body: &serde_json::Value, keys: &[&str]) -> Result<Option<Vec<String>
     Ok(None)
 }
 
+/// Assigning an internal-dial pool proxy is operator-tier, same as
+/// creating one: an admin key must not route traffic through an
+/// internal exit the operator merely stored.
+#[allow(clippy::result_large_err)]
+fn pool_assignment_gate(
+    state: &Arc<crate::server::AppState>,
+    headers: &axum::http::HeaderMap,
+    proxy_id: Option<&str>,
+    current: Option<&str>,
+) -> Result<(), crate::errors::ApiError> {
+    let Some(id) = proxy_id else { return Ok(()) };
+    if current == Some(id) {
+        return Ok(());
+    }
+    if let Some(proxy) = state.proxies.get(id) {
+        let dial = proxy.dial_url().unwrap_or_else(|_| proxy.url.clone());
+        crate::server::admin::internal_dial_gate(
+            state, headers, true, Some(&dial),
+            "assigning an internal pool proxy",
+        )?;
+    }
+    Ok(())
+}
+
 /// `POST /v1/proxies/distribute` — assign stored proxies to accounts by id,
 /// server-side.
 ///
@@ -2273,6 +2297,14 @@ pub async fn proxies_distribute(
     }
     if connections.is_empty() {
         return bad_request("connection_ids or provider is required");
+    }
+    for conn in &connections {
+        if let Err(e) =
+            crate::server::admin::internal_connection_mutation_gate(&state, &headers, conn)
+        {
+            state.audit("proxy.distribute", "internal connection refused for admin key", false);
+            return e.into();
+        }
     }
     // Resolve proxies by id, or the enabled tunnel pool when omitted.
     let proxy_ids = match id_list(&body, &["proxy_ids", "proxyIds"]) {
@@ -2354,6 +2386,21 @@ pub async fn proxies_distribute(
         .map(|conn| (conn.id.clone(), conn.provider.clone()))
         .collect();
     let plan = plan_distribute(&targets, &proxies, rotate);
+    for assignment in &plan {
+        let current = connections
+            .iter()
+            .find(|c| c.id == assignment.connection_id)
+            .and_then(|c| c.proxy_url.as_deref());
+        if current != Some(assignment.dial_url.as_str()) {
+            if let Err(e) = crate::server::admin::internal_dial_gate(
+                &state, &headers, true, Some(&assignment.dial_url),
+                "assigning an internal pool proxy",
+            ) {
+                state.audit("proxy.distribute", "internal proxy refused for admin key", false);
+                return e.into();
+            }
+        }
+    }
     // Apply in one batch persist: per-account upsert clones and
     // rewrites the whole connection store each time, which at import
     // scale reads as a hang. Batch is all-or-nothing by construction.
@@ -2540,9 +2587,9 @@ pub async fn proxies_test(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
-    if state.proxies.get(&id).is_none() {
+    let Some(proxy_record) = state.proxies.get(&id) else {
         return not_found(format!("proxy '{id}' not found"));
-    }
+    };
     let request: serde_json::Value = match crate::parse_json_object_body(&body) {
         Ok(request) => request,
         Err(e) => return bad_request(e),
@@ -2557,6 +2604,16 @@ pub async fn proxies_test(
     match reqwest::Url::parse(&probe_url) {
         Ok(url) if matches!(url.scheme(), "http" | "https") => {}
         _ => return bad_request("probe url must be http(s)"),
+    }
+    // Dialing an internal proxy, or probing an internal target
+    // through any proxy, is operator-tier egress.
+    let dial = proxy_record.dial_url().unwrap_or_else(|_| proxy_record.url.clone());
+    for target in [&dial, &probe_url] {
+        if let Err(e) = crate::server::admin::internal_dial_gate(
+            &state, &headers, true, Some(target), "testing an internal pool proxy",
+        ) {
+            return e.into();
+        }
     }
     match state
         .proxies
@@ -2603,6 +2660,13 @@ pub async fn upstream_put(
         Ok(chain) => chain,
         Err(error) => return bad_request(format!("invalid upstream chain: {error}")),
     };
+    if chain.enabled {
+        let current = state.proxies.upstream();
+        let cur = if current.enabled { current.proxy_id.as_deref() } else { None };
+        if let Err(e) = pool_assignment_gate(&state, &headers, chain.proxy_id.as_deref(), cur) {
+            return e.into();
+        }
+    }
     let detail = format!(
         "enabled={} proxy_id={}",
         chain.enabled,
@@ -2671,6 +2735,12 @@ pub async fn provider_proxy_put(
             None => return bad_request("proxy_id must be a string or null"),
         },
     };
+    if let Err(e) = pool_assignment_gate(
+        &state, &headers, proxy_id.as_deref(),
+        state.proxies.provider_proxy(&provider).as_deref(),
+    ) {
+        return e.into();
+    }
     match state
         .proxies
         .set_provider_proxy(&provider, proxy_id.as_deref())
@@ -2744,6 +2814,19 @@ pub async fn account_proxy_put(
             None => return bad_request("proxy_id must be a string or null"),
         },
     };
+    if let Some(conn) = state.provider_connections.get(&connection_id) {
+        if let Err(e) =
+            crate::server::admin::internal_connection_mutation_gate(&state, &headers, &conn)
+        {
+            return e.into();
+        }
+    }
+    if let Err(e) = pool_assignment_gate(
+        &state, &headers, proxy_id.as_deref(),
+        state.proxies.account_proxy(&connection_id).as_deref(),
+    ) {
+        return e.into();
+    }
     match state
         .proxies
         .set_account_proxy(&connection_id, proxy_id.as_deref())
