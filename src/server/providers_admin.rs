@@ -1764,9 +1764,9 @@ pub async fn provider_connection_extras_put(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    if state.provider_connections.get(&id).is_none() {
+    let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
-    }
+    };
     let extras = match parse_extras(&body) {
         Ok(e) => e,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -1776,6 +1776,23 @@ pub async fn provider_connection_extras_put(
     }
     if let Err(e) = reject_masked_header_values(&extras.headers) {
         return crate::errors::ApiError::new(400, e).into();
+    }
+    // Custom headers change internal request semantics (Host/auth):
+    // changing them on an opted-in internal connection is operator-tier.
+    let internal_conn = (conn.allow_internal_effective()
+        && conn.base_url.as_deref().is_some_and(url_host_is_internal))
+        || (conn.allow_internal_token_url
+            && conn.oauth.token_url().is_some_and(url_host_is_internal));
+    if internal_conn
+        && extras.headers != state.provider_connections.extras(&id).headers
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "changing headers on an internal provider endpoint",
+        ) {
+            return e.into();
+        }
     }
     let header_count = extras.headers.len();
     let timeout_ms = extras.timeout_ms;

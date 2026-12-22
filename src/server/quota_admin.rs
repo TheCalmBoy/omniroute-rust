@@ -330,6 +330,7 @@ fn usage_rows(
                         "limitLower": Value::Null,
                         "limitUpper": Value::Null,
                         "confidence": Value::Null,
+                        "samples": Value::Null,
                         "learned": false,
                         "source": "local",
                     }))
@@ -337,15 +338,14 @@ fn usage_rows(
             }
             None => Vec::new(),
         };
-        // Learned windows: only a real stated ceiling (limitUpper)
-        // becomes a limit window — a usage floor presented as `limit`
-        // fabricated 12 limits from 10 requests. Contract fields
-        // (limitUpper incl. null, confidence, learned flag) survive
-        // the merge: when a local budget already covers the binding
-        // window, the learned fields merge into that one row instead
-        // of a duplicate row or a silent drop.
+        // Learned/observed windows: a stated ceiling (limitUpper) or
+        // a proven floor (limitLower number, limitUpper null) both
+        // reach the UI; seen-usage-only (limitLower null) does not —
+        // that fabricated limits from bare usage. Floor rows carry
+        // limit/remaining/pct null, source "observed", learned false.
+        // Contract frozen for dashboard E slice.
         for window in &observed {
-            if window["learned"] != true {
+            if !window["limitLower"].is_number() {
                 continue;
             }
             if let Some(existing) = windows
@@ -356,13 +356,25 @@ fn usage_rows(
                     object.insert("limitLower".into(), window["limitLower"].clone());
                     object.insert("limitUpper".into(), window["limitUpper"].clone());
                     object.insert("confidence".into(), window["confidence"].clone());
-                    object.insert("learned".into(), json!(true));
+                    object.insert("samples".into(), window["samples"].clone());
+                    if window["learned"] == true {
+                        object.insert("learned".into(), json!(true));
+                    }
                 }
                 continue;
             }
+            let kind = match window["name"].as_str() {
+                Some("rps" | "tps") => "per second",
+                Some("rpm" | "tpm") => "per minute",
+                Some("rph" | "tph") => "per hour",
+                Some("rpd" | "tpd") => "daily",
+                Some("rpw" | "tpw") => "weekly",
+                Some("rp_month" | "tp_month") => "monthly",
+                _ => "observed",
+            };
             windows.push(json!({
                 "name": window["name"],
-                "kind": "learned",
+                "kind": kind,
                 "unit": window["unit"],
                 "used": window["used"],
                 "limit": window["limitUpper"],
@@ -371,14 +383,17 @@ fn usage_rows(
                 "remaining": Value::Null,
                 "remainingPercent": Value::Null,
                 "confidence": window["confidence"],
-                "learned": true,
-                "source": "learned",
+                "samples": window["samples"],
+                "learned": window["learned"],
+                "source": window["source"],
             }));
         }
         let quota_status = if windows.iter().any(|w| w["source"] == "local") {
             "local"
-        } else if !windows.is_empty() {
+        } else if windows.iter().any(|w| w["learned"] == true) {
             "learned"
+        } else if !windows.is_empty() {
+            "observed"
         } else {
             "unknown"
         };
@@ -1724,6 +1739,28 @@ mod tests {
         assert_eq!(rows[0]["windows"][0]["used"], 1.0);
         assert_eq!(rows[0]["windows"][0]["remaining"], 0.0);
         assert!(rows[0]["retry_after_ms"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn usage_rows_surface_floor_only_observed_windows() {
+        let tracker = QuotaTracker::new(QuotaLimits::default());
+        let limiter = crate::router::ratelimit::SmartRateLimiter::new(None);
+        let now = 1_750_000_000_000u64;
+        for i in 0..5 {
+            limiter.record_success("openai", "m", "conn-1", 10, None, now + i);
+        }
+        let mut index = BTreeMap::new();
+        index.insert("conn-1".to_string(), ("openai".to_string(), "one".to_string()));
+        let rows = usage_rows(&tracker, &limiter, &index, now + 10);
+        let windows = rows[0]["windows"].as_array().unwrap();
+        let rpm = windows.iter().find(|w| w["name"] == "rpm").expect("floor window reaches UI");
+        assert!(rpm["limitLower"].as_u64().unwrap() >= 5, "{rpm}");
+        assert!(rpm["limit"].is_null() && rpm["limitUpper"].is_null(), "{rpm}");
+        assert!(rpm["remaining"].is_null() && rpm["remainingPercent"].is_null(), "{rpm}");
+        assert_eq!(rpm["learned"], false, "{rpm}");
+        assert_eq!(rpm["source"], "observed", "{rpm}");
+        assert_eq!(rpm["kind"], "per minute", "{rpm}");
+        assert_eq!(rows[0]["quotaStatus"], "observed", "{}", rows[0]);
     }
 
     async fn body_json(response: Response) -> (StatusCode, Value) {

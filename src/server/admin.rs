@@ -1346,17 +1346,36 @@ pub(crate) fn internal_arming_gate(
     // An already-armed connection retargeted at a different endpoint
     // arms that new target: no opt-in/armed transition fires, so the
     // endpoint identity itself must be compared.
-    let retargeted = armed(after)
-        && before.is_some_and(|b| {
-            b.base_url != after.base_url
+    // Per-dimension, regardless of `enabled`: a disabled retarget is
+    // still dialled by probe/test/sync, which do not check enabled.
+    // Full endpoint-identity tuple: provider/kind/api-type/search/
+    // account/proxy changes move the effective target too.
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    let base_internal = after.allow_internal_effective()
+        && after.base_url.as_deref().is_some_and(internal);
+    let token_internal = after.allow_internal_token_url
+        && after.oauth.token_url().is_some_and(internal);
+    let proxy_internal = after.proxy_url.as_deref().is_some_and(internal);
+    let retargeted = before.is_some_and(|b| {
+        (base_internal
+            && (b.base_url != after.base_url
                 || b.chat_path != after.chat_path
-                || b.oauth.token_url() != after.oauth.token_url()
-        });
+                || b.provider != after.provider
+                || b.custom_kind != after.custom_kind
+                || b.api_type != after.api_type
+                || b.force_responses_upstream != after.force_responses_upstream
+                || b.search_provider != after.search_provider
+                || b.account_id != after.account_id))
+            || (token_internal
+                && (b.oauth.token_url() != after.oauth.token_url()
+                    || b.provider != after.provider))
+            || (proxy_internal && b.proxy_url != after.proxy_url)
+    }) || (before.is_none() && proxy_internal);
     if newly_opted_in || newly_armed || retargeted {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
-            "allowing an internal provider endpoint (allowInternal)",
+            "allowing or retargeting an internal provider endpoint",
         )?;
     }
     Ok(())
@@ -4651,6 +4670,21 @@ mod tests {
             internal_arming_gate(&state, &op_headers, Some(&token_conn), &token_retargeted)
                 .is_ok()
         );
+        // Disabled retarget still gates: probe/test/sync dial it.
+        let mut disabled_retarget = retargeted.clone();
+        disabled_retarget.enabled = false;
+        assert!(
+            internal_arming_gate(&state, &admin_headers, Some(&conn), &disabled_retarget)
+                .is_err()
+        );
+        // Endpoint-identity flips and internal proxy retarget gate too.
+        let mut reflipped = conn.clone();
+        reflipped.api_type = Some("anthropic".into());
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &reflipped).is_err());
+        let mut proxied = conn.clone();
+        proxied.proxy_url = Some("http://127.0.0.1:3128".into());
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &proxied).is_err());
+        assert!(internal_arming_gate(&state, &op_headers, Some(&conn), &proxied).is_ok());
         conn.allow_internal = Some(false);
         assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_ok());
     }
