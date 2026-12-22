@@ -2501,7 +2501,8 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         model_catalog_ttl_hours: 24,
         model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
         free_catalog_sync_url: omniroute_rust::free_catalog_sync::MNFST_DATA_URL.to_string(),
-        opencode_free_enabled: None,
+        // Integration fixtures exercise the lane against mocks: opt in.
+        opencode_free_enabled: Some(true),
         opencode_free_auto_update: false,
         opencode_free_ttl_seconds: omniroute_rust::opencode_free::DEFAULT_REFRESH_SECONDS,
         opencode_free_url: omniroute_rust::opencode_free::ZEN_BASE_URL.to_string(),
