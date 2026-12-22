@@ -2243,6 +2243,7 @@ fn proxy_affects_internal(state: &Arc<crate::server::AppState>, proxy_id: &str) 
     })
 }
 
+#[allow(clippy::result_large_err)]
 fn pool_assignment_gate(
     state: &Arc<crate::server::AppState>,
     headers: &axum::http::HeaderMap,
