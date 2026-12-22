@@ -2503,9 +2503,11 @@ mod tests {
         // then 429 RA1 (reserve = whole cap; fit RA assumed
         // used>=limit). Assumed output now caps at cap/10 and the
         // fit RA waits for room for the reserve.
-        let mut set = LimitSet::default();
-        set.rpm = Some(5);
-        set.tpm = Some(50);
+        let set = LimitSet {
+            rpm: Some(5),
+            tpm: Some(50),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 30);
         for i in 0..5 {
@@ -2518,8 +2520,10 @@ mod tests {
         }
         // Declared reserve larger than remaining: RA is the window
         // drain (~60s), never ~1s.
-        let mut set = LimitSet::default();
-        set.tpm = Some(50);
+        let set = LimitSet {
+            tpm: Some(50),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let permit = tracker.try_acquire(P, "acct", now).unwrap();
         permit.release_at(now, 10, 0);
@@ -2534,8 +2538,10 @@ mod tests {
         }
         // Reserve > whole quota, empty window: admit once, then RA
         // is the window drain for successors.
-        let mut set = LimitSet::default();
-        set.tpm = Some(50);
+        let set = LimitSet {
+            tpm: Some(50),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let permit = tracker
             .try_acquire_with_token_reserve(P, "acct", now, TokenReserve::declared(5, 100_000))

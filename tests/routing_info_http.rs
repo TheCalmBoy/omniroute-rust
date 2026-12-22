@@ -23,8 +23,7 @@ async fn spawn_mock() -> String {
     async fn beta(axum::Json(body): axum::Json<Value>) -> axum::response::Response {
         let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
         if stream {
-            let (tx, rx) =
-                tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
             let chunks = vec![
                 json!({"id":"chatcmpl-sse","object":"chat.completion.chunk","created":1,"model":"mock-model",
                        "choices":[{"index":0,"delta":{"role":"assistant","content":"HI"},"finish_reason":null}],
@@ -158,7 +157,10 @@ async fn direct_and_combo_fallback_name_the_serving_provider() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(header(&resp, "x-omniroute-serving-provider"), "openai-compatible-beta");
+    assert_eq!(
+        header(&resp, "x-omniroute-serving-provider"),
+        "openai-compatible-beta"
+    );
     assert_eq!(header(&resp, "x-omniroute-is-fallback"), "false");
     let body: Value = resp.json().await.unwrap();
     assert_eq!(
@@ -179,7 +181,10 @@ async fn direct_and_combo_fallback_name_the_serving_provider() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(header(&resp, "x-omniroute-serving-provider"), "openai-compatible-beta");
+    assert_eq!(
+        header(&resp, "x-omniroute-serving-provider"),
+        "openai-compatible-beta"
+    );
     assert_eq!(header(&resp, "x-omniroute-is-fallback"), "true");
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["routing_info"]["provider"], "openai-compatible-beta");
@@ -217,9 +222,14 @@ async fn stream_terminal_chunk_and_claude_shape_carry_routing_info_safely() {
     assert_eq!(header(&resp, "x-omniroute-is-fallback"), "true");
     let text = resp.text().await.unwrap();
     assert!(!text.contains("spoofed"), "upstream spoof relayed: {text}");
-    let routing_at = text.find("\"routing_info\"").expect("terminal routing chunk");
+    let routing_at = text
+        .find("\"routing_info\"")
+        .expect("terminal routing chunk");
     let done_at = text.find("[DONE]").expect("done marker");
-    assert!(routing_at < done_at, "routing chunk must precede [DONE]: {text}");
+    assert!(
+        routing_at < done_at,
+        "routing chunk must precede [DONE]: {text}"
+    );
     let chunk: Value = text
         .lines()
         .filter_map(|l| l.strip_prefix("data: "))
@@ -245,7 +255,10 @@ async fn stream_terminal_chunk_and_claude_shape_carry_routing_info_safely() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
-    assert_eq!(header(&resp, "x-omniroute-serving-provider"), "openai-compatible-beta");
+    assert_eq!(
+        header(&resp, "x-omniroute-serving-provider"),
+        "openai-compatible-beta"
+    );
     assert_eq!(header(&resp, "x-omniroute-is-fallback"), "true");
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["type"], "message", "{body}");
@@ -271,7 +284,10 @@ async fn stream_terminal_chunk_and_claude_shape_carry_routing_info_safely() {
     assert_eq!(header(&resp, "x-omniroute-is-fallback"), "true");
     let text = resp.text().await.unwrap();
     assert!(text.contains("message_stop"), "{text}");
-    assert!(!text.contains("routing_info"), "claude stream must stay strict: {text}");
+    assert!(
+        !text.contains("routing_info"),
+        "claude stream must stay strict: {text}"
+    );
     assert!(!text.contains("spoofed"), "{text}");
 
     // Responses non-stream: additive field on the response object.
@@ -300,7 +316,10 @@ async fn stream_terminal_chunk_and_claude_shape_carry_routing_info_safely() {
     }
     let stream_rows: Vec<_> = rows.iter().filter(|r| r.stream).collect();
     assert_eq!(stream_rows.len(), 2, "{rows:?}");
-    assert!(stream_rows.iter().all(|r| r.is_fallback == Some(true)), "{rows:?}");
+    assert!(
+        stream_rows.iter().all(|r| r.is_fallback == Some(true)),
+        "{rows:?}"
+    );
     assert!(stream_rows
         .iter()
         .all(|r| r.provider.as_deref() == Some("openai-compatible-beta")));

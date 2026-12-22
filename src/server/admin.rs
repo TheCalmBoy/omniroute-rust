@@ -494,6 +494,7 @@ fn requested_mode_is_not_restricted(body: &Value) -> bool {
 /// entries of at most 128 chars. A `provider/model` entry here would
 /// never match a provider and would silently deny everything, so it
 /// is a 400 naming the entry instead.
+#[allow(clippy::result_large_err)]
 fn validate_allowed_providers(list: &[String]) -> Result<(), crate::errors::ApiError> {
     if list.len() > 256 {
         return Err(crate::errors::ApiError::new(

@@ -1693,6 +1693,7 @@ fn unsupported_param_for_wire(
 /// re-injection to an OpenRouter candidate. Remaining `provider` keys
 /// stay in the body and keep their existing behaviour exactly; an
 /// object emptied by the extraction is removed entirely.
+#[allow(clippy::result_large_err)]
 fn extract_require_parameters(body: &mut Value) -> Result<bool, ApiError> {
     let Some(obj) = body.as_object_mut() else {
         return Ok(false);
