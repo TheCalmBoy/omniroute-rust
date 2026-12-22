@@ -276,7 +276,7 @@ async fn batch_import_inherits_custom_endpoint_and_mints_ids() {
         .json(&json!({
             "id": "conn-ew", "provider": "ew", "custom_kind": "openai",
             "name": "ew account", "api_key": "sk-first",
-            "base_url": "http://127.0.0.1:9/v1", "allowInternal": true, "models": ["m1"],
+            "base_url": "https://93.184.216.34/v1", "models": ["m1"],
             "hidden_models": ["m-hidden"], "enabled": true
         }))
         .send()
@@ -308,7 +308,7 @@ async fn batch_import_inherits_custom_endpoint_and_mints_ids() {
     for conn in &batch {
         assert!(!conn.id.is_empty());
         assert_eq!(conn.custom_kind.as_deref(), Some("openai"), "{}", conn.name);
-        assert_eq!(conn.base_url.as_deref(), Some("http://127.0.0.1:9/v1"));
+        assert_eq!(conn.base_url.as_deref(), Some("https://93.184.216.34/v1"));
         assert_eq!(conn.hidden_models, ["m-hidden".to_string()]);
     }
 
@@ -324,7 +324,7 @@ async fn batch_import_inherits_custom_endpoint_and_mints_ids() {
     for name in ["acct 1", "acct 2"] {
         let row = rows.iter().find(|r| r["name"] == name).unwrap();
         assert_eq!(row["customKind"], "openai", "{name}");
-        assert_eq!(row["baseUrl"], "http://127.0.0.1:9/v1", "{name}");
+        assert_eq!(row["baseUrl"], "https://93.184.216.34/v1", "{name}");
     }
 
     // Explicit fields in an import entry still win over inheritance.
