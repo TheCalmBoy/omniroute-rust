@@ -1056,6 +1056,42 @@ impl std::fmt::Debug for Config {
     }
 }
 
+/// Parse `OMNIROUTE_HISTORY_RETENTION_DAYS`. Invalid values warn
+/// naming the value instead of silently keeping the default window:
+/// a typo'd retention is a data-loss/retention policy the operator
+/// believes is in force when it is not (batch-2 G4 F7). Empty =
+/// unset; over-ceiling clamps with a warning.
+fn parse_history_retention_days(raw: Option<&str>) -> Option<u64> {
+    let v = raw.map(str::trim).filter(|v| !v.is_empty())?;
+    match v.parse::<u64>() {
+        Ok(0) => {
+            tracing::warn!(
+                value = v,
+                "OMNIROUTE_HISTORY_RETENTION_DAYS must be at least 1; ignoring"
+            );
+            None
+        }
+        Ok(days) => {
+            let clamped = crate::history::clamp_retention_days(days);
+            if clamped != days {
+                tracing::warn!(
+                    value = v,
+                    clamped,
+                    "OMNIROUTE_HISTORY_RETENTION_DAYS over ceiling; clamped"
+                );
+            }
+            Some(clamped)
+        }
+        Err(_) => {
+            tracing::warn!(
+                value = v,
+                "invalid OMNIROUTE_HISTORY_RETENTION_DAYS; ignoring"
+            );
+            None
+        }
+    }
+}
+
 impl Config {
     /// Load full configuration. `port_override` comes from the CLI `--port`.
     pub fn load(port_override: Option<u16>) -> anyhow::Result<Self> {
@@ -1428,10 +1464,9 @@ impl Config {
             // a `.env` layer must not silently pin the dashboard password.
             admin_password: process_env("OMNIROUTE_ADMIN_PASSWORD")
                 .filter(|v| !v.is_empty()),
-            history_retention_days: process_env("OMNIROUTE_HISTORY_RETENTION_DAYS")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|d| *d > 0)
-                .map(crate::history::clamp_retention_days),
+            history_retention_days: parse_history_retention_days(
+                process_env("OMNIROUTE_HISTORY_RETENTION_DAYS").as_deref(),
+            ),
         })
     }
 
@@ -1631,6 +1666,22 @@ pub fn known_provider_ids() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b2g4_invalid_retention_days_env_is_not_silent() {
+        assert_eq!(parse_history_retention_days(None), None);
+        assert_eq!(parse_history_retention_days(Some("")), None);
+        assert_eq!(parse_history_retention_days(Some("7")), Some(7));
+        // Reporter matrix: 0 / -3 / abc / 1.5 ignored (with warning),
+        // 99999 clamped to the documented ceiling.
+        for bad in ["0", "-3", "abc", "1.5"] {
+            assert_eq!(parse_history_retention_days(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(
+            parse_history_retention_days(Some("99999")),
+            Some(crate::history::MAX_RETENTION_DAYS)
+        );
+    }
 
     #[test]
     fn placeholder_master_keys_are_unset() {

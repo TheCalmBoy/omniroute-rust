@@ -89,15 +89,46 @@ pub fn clamp_retention_days(days: u64) -> u64 {
 /// effective cap and current size are reported in [`HistoryStats`].
 pub const DEFAULT_HISTORY_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-pub fn history_max_bytes() -> u64 {
-    match std::env::var("OMNIROUTE_HISTORY_MAX_MB") {
-        Ok(v) => match v.trim().parse::<u64>() {
-            Ok(0) => u64::MAX,
-            Ok(mb) => mb.saturating_mul(1024 * 1024),
-            Err(_) => DEFAULT_HISTORY_MAX_BYTES,
-        },
-        Err(_) => DEFAULT_HISTORY_MAX_BYTES,
+/// Parse `OMNIROUTE_HISTORY_MAX_MB`. An invalid value must never fall
+/// back silently: a typo'd cap indistinguishable from a working one
+/// only surfaces when the disk fills (batch-2 G4 F7). Empty = unset.
+/// The warning fires once per process via [`history_max_bytes`]'s
+/// cache; this pure form is what tests exercise.
+fn parse_history_max_mb(raw: Option<&str>) -> u64 {
+    let Some(v) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return DEFAULT_HISTORY_MAX_BYTES;
+    };
+    match v.parse::<u64>() {
+        Ok(0) => u64::MAX,
+        Ok(mb) => {
+            let bytes = mb.saturating_mul(1024 * 1024);
+            if bytes == u64::MAX {
+                tracing::warn!(
+                    value = v,
+                    "OMNIROUTE_HISTORY_MAX_MB overflows u64 bytes; treating as unlimited"
+                );
+            }
+            bytes
+        }
+        Err(_) => {
+            tracing::warn!(
+                value = v,
+                default_mb = DEFAULT_HISTORY_MAX_BYTES / (1024 * 1024),
+                "invalid OMNIROUTE_HISTORY_MAX_MB; using default cap"
+            );
+            DEFAULT_HISTORY_MAX_BYTES
+        }
     }
+}
+
+pub fn history_max_bytes() -> u64 {
+    // Parsed once: called per writer commit and per stats read, and
+    // the invalid-value warning must not repeat per call. Env is a
+    // boot-time knob; a changed value applies on restart.
+    static MAX_BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX_BYTES.get_or_init(|| {
+        parse_history_max_mb(std::env::var("OMNIROUTE_HISTORY_MAX_MB").ok().as_deref())
+    })
 }
 
 /// Channel depth. 8192 records is deep enough to absorb a burst of
@@ -1168,6 +1199,23 @@ impl HistoryWriter {
         let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel::<()>(1);
         if tx.try_send(Msg::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+        }
+        // The writer's TRUNCATE checkpoint reports busy (and leaves
+        // the sidecar) while any reader snapshot pins the WAL; a
+        // second attempt from the shared connection, briefly
+        // retried, is what makes clean shutdown reliably leave no
+        // WAL behind instead of sometimes leaving megabytes (G4 F6).
+        if let Some(store) = &self.store {
+            if let Ok(conn) = store.conn.lock() {
+                for attempt in 0..10 {
+                    if checkpoint_wal(&conn, true) || wal_bytes(&conn) == 0 {
+                        break;
+                    }
+                    if attempt < 9 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
         }
     }
 
@@ -2732,7 +2780,17 @@ fn prune_db(conn: &Connection, retention_days: u64) -> rusqlite::Result<u64> {
         match newest {
             Some(newest) if cutoff > newest => {
                 // Everything would be pruned: keep the newest retention
-                // window relative to the newest row instead.
+                // window relative to the newest row instead. Logged,
+                // not silent: an operator who shrank retention to
+                // reclaim disk otherwise sees nothing happen and no
+                // explanation (G4 F7). The writer re-prunes after its
+                // first post-boot write, when the anchor no longer
+                // applies, so deferred rows still go promptly.
+                tracing::info!(
+                    table,
+                    retention_days = days,
+                    "retention prune anchored to newest row (all rows older than window); full prune after next write"
+                );
                 newest - (days.max(1) as i64) * 86_400_000
             }
             _ => cutoff,
@@ -2774,9 +2832,25 @@ fn wal_bytes(conn: &Connection) -> u64 {
 
 /// Fold the WAL back into the main file. RESTART lets readers keep
 /// their snapshot; TRUNCATE (shutdown) also shrinks the file to zero.
-fn checkpoint_wal(conn: &Connection, truncate: bool) {
+/// Returns true when the checkpoint completed (not busy-blocked by
+/// a reader snapshot).
+fn checkpoint_wal(conn: &Connection, truncate: bool) -> bool {
     let mode = if truncate { "TRUNCATE" } else { "RESTART" };
-    let _ = conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |_| Ok(()));
+    conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |row| {
+        row.get::<_, i64>(0)
+    })
+    .map(|busy| busy == 0)
+    .unwrap_or(false)
+}
+
+/// On-disk footprint: allocated pages (freelist included — the disk
+/// pays for them) plus the WAL sidecar. The cap is a disk bound, so
+/// this, not used-bytes, is what must fit; used-bytes only decides
+/// whether deleting rows can help.
+fn db_footprint_bytes(conn: &Connection) -> rusqlite::Result<u64> {
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    Ok(page_count.max(0) as u64 * page_size.max(0) as u64 + wal_bytes(conn))
 }
 
 /// Used bytes of the database (allocated minus freelist pages), so
@@ -2804,7 +2878,7 @@ fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Resu
     // rows for main-file bytes that genuinely exceed the cap. If
     // readers pin the WAL and the main file already fits, stop —
     // deleting rows cannot shrink a pinned WAL.
-    if db_used_bytes(conn)? + wal_bytes(conn) > max_bytes {
+    if db_footprint_bytes(conn)? > max_bytes {
         checkpoint_wal(conn, false);
     }
     while db_used_bytes(conn)? > max_bytes {
@@ -2832,6 +2906,59 @@ fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Resu
             "history.db over size cap; oldest native rows pruned"
         );
     }
+    // Freelist pages are invisible to used-bytes but not to the disk:
+    // a pre-existing database created without incremental auto-vacuum
+    // kept a 0.58 MB freelist inside a file already over a 1 MB cap,
+    // and no amount of row deletion shrank it (G4 F6). Reclaim
+    // without deleting history first; full VACUUM only when the
+    // footprint still exceeds the cap the operator set, i.e. exactly
+    // when they asked for the bound. Never runs under the cap.
+    if db_footprint_bytes(conn)? > max_bytes {
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        checkpoint_wal(conn, true);
+        if db_footprint_bytes(conn)? > max_bytes {
+            let freelist: i64 = conn
+                .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+                .unwrap_or(0);
+            // Throttled: if a reader pins the database VACUUM
+            // fails, and retrying it per writer commit batch would
+            // burn CPU for no progress. Once a minute is plenty
+            // for a disk bound.
+            static LAST_VACUUM_MS: std::sync::OnceLock<
+                Mutex<std::collections::HashMap<String, u64>>,
+            > = std::sync::OnceLock::new();
+            let now = now_ms() as u64;
+            let db_path: String = conn
+                .query_row("PRAGMA database_list", [], |r| {
+                    r.get::<_, Option<String>>(2)
+                })
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let throttled = LAST_VACUUM_MS
+                .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .map(|mut last| {
+                    let prev = last.get(&db_path).copied().unwrap_or(0);
+                    if now.saturating_sub(prev) < 60_000 {
+                        true
+                    } else {
+                        last.insert(db_path, now);
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if freelist > 0 && !throttled {
+                tracing::warn!(
+                    max_bytes,
+                    freelist_pages = freelist,
+                    "history.db footprint over cap from freelist; vacuuming to reclaim"
+                );
+                let _ = conn.execute_batch("VACUUM;");
+                checkpoint_wal(conn, true);
+            }
+        }
+    }
     Ok(deleted)
 }
 
@@ -2854,12 +2981,35 @@ fn run_sqlite_writer(
         }
     };
     let mut last_prune_day = day_key(now_ms());
+    // Boot prune anchors to the newest row when everything is older
+    // than the window (clock-jump guard), so a shrunk retention
+    // window reclaims nothing until the daily pass. Re-prune once
+    // after the first post-boot commit: the fresh row un-anchors
+    // the cutoff and the deferred rows go then, not a day later.
+    // Arm only when the boot prune actually anchored (newest row
+    // older than the window): otherwise first-write pruning would
+    // just move the daily pass earlier for no reason.
+    let mut pruned_after_first_write = !conn.as_ref().is_some_and(|c| {
+        let days = retention_days.load(Ordering::Relaxed);
+        let anchored = |table: &str, days: u64| {
+            let newest: Option<i64> = c
+                .query_row(&format!("SELECT MAX(ts_ms) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .ok()
+                .flatten();
+            newest.is_some_and(|newest| window_cutoff_ms(days) > newest)
+        };
+        anchored("history", days)
+            || anchored("audit", AUDIT_RETENTION_DAYS.max(clamp_retention_days(days)))
+    });
     let mut last_checkpoint = std::time::Instant::now();
     let mut batch: Vec<HistoryRecord> = Vec::with_capacity(FLUSH_EVERY_LINES);
 
     let commit = |conn: &mut Option<Connection>,
                   batch: &mut Vec<HistoryRecord>,
-                  counters: &Counters| {
+                  counters: &Counters,
+                  pruned_after_first_write: &mut bool| {
         if batch.is_empty() {
             return;
         }
@@ -2916,6 +3066,12 @@ fn run_sqlite_writer(
                     let _ = c.execute_batch("PRAGMA incremental_vacuum;");
                 }
             }
+            if !*pruned_after_first_write {
+                *pruned_after_first_write = true;
+                if let Ok(n) = prune_db(c, retention_days.load(Ordering::Relaxed)) {
+                    counters.pruned.fetch_add(n, Ordering::Relaxed);
+                }
+            }
             // Keep the WAL folded under sustained write load even
             // when no size cap is configured (G2 starvation).
             if wal_bytes(c) > 4 * 1024 * 1024 {
@@ -2960,7 +3116,7 @@ fn run_sqlite_writer(
                     match rx.try_recv() {
                         Ok(Msg::Record(record)) => batch.push(*record),
                         Ok(Msg::Flush(ack)) => {
-                            commit(&mut conn, &mut batch, &counters);
+                            commit(&mut conn, &mut batch, &counters, &mut pruned_after_first_write);
                             if let Some(c) = conn.as_ref() {
                                 checkpoint_wal(c, true);
                             }
@@ -2969,13 +3125,13 @@ fn run_sqlite_writer(
                         Err(_) => break,
                     }
                 }
-                commit(&mut conn, &mut batch, &counters);
+                commit(&mut conn, &mut batch, &counters, &mut pruned_after_first_write);
             }
             Ok(Msg::Flush(ack)) => {
                 // Shutdown flush also folds/truncates the WAL: process
                 // exit does not reliably drop the writer channel, so
                 // the disconnect checkpoint alone left the sidecar.
-                commit(&mut conn, &mut batch, &counters);
+                commit(&mut conn, &mut batch, &counters, &mut pruned_after_first_write);
                 if let Some(c) = conn.as_ref() {
                     checkpoint_wal(c, true);
                 }
@@ -3003,7 +3159,7 @@ fn run_sqlite_writer(
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                commit(&mut conn, &mut batch, &counters);
+                commit(&mut conn, &mut batch, &counters, &mut pruned_after_first_write);
                 // Clean shutdown must not leave a multi-MB WAL behind.
                 if let Some(c) = conn.as_ref() {
                     checkpoint_wal(c, true);
@@ -3990,6 +4146,152 @@ mod tests {
         )
         .unwrap();
         assert!(wal_bytes(&conn) > 0, "uncheckpointed WAL is counted");
+    }
+
+    #[test]
+    fn b2g4_invalid_history_max_mb_warns_and_falls_back() {
+        // Reporter matrix: abc / -5 / 0.5 / empty / huge. Empty is
+        // unset; 0 is documented unlimited; the rest must not be
+        // indistinguishable from a working cap.
+        assert_eq!(parse_history_max_mb(None), DEFAULT_HISTORY_MAX_BYTES);
+        assert_eq!(parse_history_max_mb(Some("")), DEFAULT_HISTORY_MAX_BYTES);
+        assert_eq!(parse_history_max_mb(Some("  ")), DEFAULT_HISTORY_MAX_BYTES);
+        assert_eq!(parse_history_max_mb(Some("0")), u64::MAX);
+        assert_eq!(parse_history_max_mb(Some("1")), 1024 * 1024);
+        for bad in ["abc", "-5", "0.5", "1MB"] {
+            assert_eq!(
+                parse_history_max_mb(Some(bad)),
+                DEFAULT_HISTORY_MAX_BYTES,
+                "{bad}"
+            );
+        }
+        // Huge-but-representable stays a huge cap; overflow
+        // saturates to unlimited, never wraps to a tiny cap that
+        // would prune the whole history.
+        assert_eq!(
+            parse_history_max_mb(Some("999999999999")),
+            999_999_999_999u64 * 1024 * 1024
+        );
+        assert_eq!(parse_history_max_mb(Some("99999999999999")), u64::MAX);
+    }
+
+    #[test]
+    fn b2g4_cap_reclaims_freelist_of_preexisting_db_without_deleting_rows() {
+        // Pre-existing database: created by a build/connection with
+        // auto_vacuum off, so deletions strand freelist pages inside
+        // a file over the cap (reporter: 1.21 MB file, 142 freelist
+        // pages, 1 MB cap). Reclaim must shrink the footprint to the
+        // cap while keeping every live row.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        for i in 0..40u64 {
+            w.record(&entry(now_ms(), 200, i, 1));
+        }
+        w.flush();
+        drop(w);
+        // Strand freelist: bulk-insert then delete on a raw
+        // connection with auto_vacuum forced off, mimicking the
+        // pre-existing file. History rows stay.
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA auto_vacuum = NONE;
+             CREATE TABLE filler (x TEXT);
+             INSERT INTO filler SELECT hex(randomblob(4000)) FROM pragma_page_count LIMIT 1;",
+        )
+        .unwrap();
+        for _ in 0..300 {
+            conn.execute("INSERT INTO filler VALUES (hex(randomblob(4000)))", [])
+                .unwrap();
+        }
+        conn.execute_batch("DROP TABLE filler;").unwrap();
+        let freelist: i64 = conn
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))
+            .unwrap();
+        assert!(freelist > 100, "freelist stranded: {freelist}");
+        let cap = 256 * 1024u64;
+        assert!(db_footprint_bytes(&conn).unwrap() > cap);
+        let deleted = enforce_history_size_cap(&conn, cap).unwrap();
+        assert_eq!(deleted, 0, "reclaim must not delete live history");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 40, "all rows kept");
+        assert!(
+            db_footprint_bytes(&conn).unwrap() <= cap,
+            "footprint {} must fit cap {cap}",
+            db_footprint_bytes(&conn).unwrap()
+        );
+    }
+
+    #[test]
+    fn b2g4_crash_wal_replays_and_shutdown_flush_leaves_no_wal() {
+        // Kill-9 simulation: copy db+wal while the writer connection
+        // is still open (no checkpoint, no clean close) and open the
+        // copy — committed rows must replay from the WAL intact.
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        for i in 0..10u64 {
+            w.record(&entry(now_ms(), 200, i, 1));
+        }
+        // Wait for commit without flush-checkpoint: poll stats.
+        for _ in 0..100 {
+            if w.stats().written >= 10 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(w.stats().written, 10);
+        let crash = tempfile::tempdir().unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let src = dir.path().join(format!("{DB_FILE}{suffix}"));
+            if src.exists() {
+                std::fs::copy(&src, crash.path().join(format!("{DB_FILE}{suffix}"))).unwrap();
+            }
+        }
+        let conn = Connection::open(crash.path().join(DB_FILE)).unwrap();
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 10, "WAL replay keeps committed rows");
+        drop(conn);
+        // Clean shutdown path: flush must leave no WAL bytes behind.
+        w.flush();
+        let wal = dir.path().join(format!("{DB_FILE}-wal"));
+        let wal_len = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_len, 0, "shutdown checkpoint truncates WAL");
+    }
+
+    #[test]
+    fn b2g4_retention_prunes_after_first_write_when_boot_anchored() {
+        // Reporter: all rows 40d old, restart with retention 1d,
+        // rows survived boot + chats. Boot anchor (clock-jump
+        // guard) defers; the first post-boot write must un-anchor
+        // and prune, without waiting for the daily pass.
+        let dir = tempfile::tempdir().unwrap();
+        let old = now_ms() - 40 * 86_400_000;
+        {
+            let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+            for i in 0..5u64 {
+                w.record(&entry(old, 200, i, 1));
+            }
+            w.flush();
+        }
+        // Writer thread may still hold the db briefly; start is
+        // WAL-concurrent, so restarting immediately is safe.
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 1);
+        w.record(&entry(now_ms(), 200, 99, 1));
+        w.flush();
+        let store = w.store.as_ref().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "only the fresh row survives retention=1d");
     }
 
     #[test]
