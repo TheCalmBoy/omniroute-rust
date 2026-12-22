@@ -4161,8 +4161,8 @@ async fn dashboard_shell_served() {
     // the sidebar must be built during boot (regression: it was only built by the
     // language switcher, so a fresh load rendered an empty sidebar).
     assert!(
-        js.contains("await setLang(gatewayLang || detectLocale(), { patch: false })"),
-        "boot restores locale + builds sidebar"
+        js.contains("const code = 'en'; // English-only"),
+        "boot forces English (no language selector) + builds sidebar"
     );
     assert!(js.matches("buildSidebar(").count() >= 2, "buildSidebar defined and called");
     assert!(js.contains("function showLogin"), "login overlay helper");
@@ -4226,7 +4226,7 @@ async fn dashboard_shell_served() {
     // shell chrome parity: sidebar search + service actions, topbar page header + quick nav
     for id in [
         "nav-search", "svc-restart", "svc-stop", "page-icon", "page-title", "page-sub",
-        "quick-nav", "theme-toggle", "power-btn", "lang-selector",
+        "quick-nav", "theme-toggle", "power-btn",
     ] {
         assert!(html.contains(&format!("id=\"{id}\"")), "dashboard chrome id {id}");
     }

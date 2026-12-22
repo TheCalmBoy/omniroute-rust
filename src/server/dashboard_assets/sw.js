@@ -26,9 +26,7 @@ const SHELL = [
   "/dashboard/fonts/material-symbols-outlined.woff2",
   "/dashboard/icon.svg",
   "/dashboard/manifest.webmanifest",
-  "/dashboard/languages.json",
   "/dashboard/locales/en.json",
-  "/dashboard/locales/zh-CN.json",
   "/dashboard/providers.json",
 ];
 

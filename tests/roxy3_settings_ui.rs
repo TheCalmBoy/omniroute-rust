@@ -8,27 +8,10 @@ const SETTINGS_JS: &str = include_str!("../src/server/dashboard_assets/pages/set
 const SHELL_JS: &str = include_str!("../src/server/dashboard_assets/pages/shell.js");
 
 #[test]
-fn language_trigger_is_a_real_button_and_never_hidden_by_width() {
-    assert!(INDEX_HTML.contains("<button type=\"button\" id=\"lang-selector\""));
-    assert!(INDEX_HTML.contains("aria-haspopup=\"dialog\""));
-    assert!(INDEX_HTML.contains("aria-expanded=\"false\""));
-    assert!(!INDEX_HTML.contains("<div id=\"lang-selector\""));
-    // Mobile/tablet keep the path: compact, never display:none.
-    assert!(!SHELL_JS.contains("#lang-selector { display: none"));
+fn english_only_no_language_selector() {
+    assert!(!INDEX_HTML.contains("lang-selector"));
 }
 
-#[test]
-fn language_dialog_traps_and_returns_focus_without_legacy_modal() {
-    assert!(SHELL_JS.contains("id=\"shell-lang-dialog\" role=\"dialog\" aria-modal=\"true\""));
-    assert!(SHELL_JS.contains("shell-lang-opt"));
-    assert!(SHELL_JS.contains("aria-current"));
-    assert!(SHELL_JS.contains("trapTab(e, scrim)"));
-    assert!(SHELL_JS.contains("closeLang"));
-    // Capture-phase interception replaces app.js's legacy #modal rows.
-    assert!(SHELL_JS.contains("t.closest('#lang-selector')"));
-    assert!(!SHELL_JS.contains("$('modal')"));
-    assert!(!SHELL_JS.contains("getElementById('modal')"));
-}
 
 #[test]
 fn stranded_settings_fields_are_exposed_per_backend_contract() {

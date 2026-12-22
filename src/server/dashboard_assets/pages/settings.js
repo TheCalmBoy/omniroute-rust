@@ -49,7 +49,7 @@ main#page:has(#st-page) { overflow-x: visible; }
 `;
 
   // Mirrors router::combo::STRATEGIES plus the smart aliases.
-  const STRATEGIES = ['priority', 'round-robin', 'fill-first', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'auto', 'smart', 'decision', 'cache-optimized', 'quota-weighted', 'reset-aware'];
+  const STRATEGIES = ['priority', 'round-robin', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'smart'];
   const SELECTION_MODES = ['smart', 'headroom', 'round-robin'];
   const SELECTION_LABELS = { smart: 'smart (recommended)', headroom: 'headroom — most quota left', 'round-robin': 'round-robin — rotate accounts' };
   const THINKING_MODES = ['passthrough', 'auto', 'custom', 'adaptive'];
@@ -344,7 +344,7 @@ main#page:has(#st-page) { overflow-x: visible; }
     if (state.loading) return `<div class="ui-card"><div class="ui-card-body ui-muted">Loading…</div></div>`;
     if (state.error) {
       return `<div class="ui-card"><div class="ui-card-body">
-        <div class="ui-error">${esc(state.error)}</div>
+        <div class="ui-error" role="alert">${esc(state.error)}</div>
         <button class="ui-btn ghost" data-act="retry">${icon('refresh')}Try again</button>
       </div></div>`;
     }
@@ -970,8 +970,8 @@ main#page:has(#st-page) { overflow-x: visible; }
               title=${fmtExact(d.stats.failures)} tone=${failRate > 5 ? 'err' : null}
               sub=${failRate == null ? 'no requests yet' : fmtPct(failRate, 2) + ' of requests'} />
             <${Kpi} icon="memory" label="Gateway RSS" value=${fmtKb(d.stats.memory_kb)} sub="memory in use" />
-            <${Kpi} icon="dns" label="Providers with keys" value=${fmtExact(d.stats.providers_with_keys)} sub="configured, keyed" />
-            <${Kpi} icon="model_training" label="Routable models" value=${fmtExact(d.stats.models)} sub="model ids across providers" />
+            <${Kpi} icon="dns" label="Providers with keys" value=${fmtExact(d.stats.providers_with_keys)} sub="routable: keyed, OAuth, local, keyless lane" />
+            <${Kpi} icon="model_training" label="Routable models" value=${fmtExact(d.stats.models)} sub=${'provider/model pairs, excl. auto/*' + (d.stats.catalog_models != null ? ' · ' + fmtExact(d.stats.catalog_models) + ' catalog ids' : '') + (d.stats.build_id ? ' · build ' + d.stats.build_id : '')} />
           </div>
           ${d.stats.routes || d.stats.circuits ? html`
             <div class="sys-grid">
@@ -2249,29 +2249,6 @@ main#page:has(#st-page) { overflow-x: visible; }
         catch (e) { return 'copper'; }
       });
       const [density, setDensity] = useState(document.documentElement.dataset.density || 'comfortable');
-      const [locale, setLocale] = useState(() => {
-        const ui = window.__backendUi && window.__backendUi.cache;
-        if (ui && ui.locale === 'zh') return 'zh-CN';
-        if (ui && ui.locale === 'en') return 'en';
-        try { return localStorage.getItem('omniroute_locale') || 'en'; } catch (e) { return 'en'; }
-      });
-      const [q, setQ] = useState('');
-      const [busy, setBusy] = useState(false);
-      const load = useLoad(async () => {
-        const r = await fetch('/dashboard/languages.json');
-        if (!r.ok) throw new Error('languages.json: HTTP ' + r.status);
-        return arr(await r.json()).map(obj);
-      });
-      const langs = arr(load.data);
-      // Snap a stored language code to a served pack.
-      useEffect(() => {
-        if (!langs.length || langs.some((l) => l.code === locale)) return;
-        setLocale(/^zh/i.test(locale) && langs.some((l) => l.code === 'zh-CN') ? 'zh-CN' : 'en');
-      }, [load.data]);
-      const shown = langs.filter((l) => !q.trim()
-        || ((l.code || '') + ' ' + (l.native || '') + ' ' + (l.name || '') + ' ' + (l.english || ''))
-          .toLowerCase().includes(q.trim().toLowerCase()));
-      const current = langs.find((l) => l.code === locale) || {};
       const applyTheme = (pref) => {
         const resolved = pref === 'system'
           ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
@@ -2310,33 +2287,11 @@ main#page:has(#st-page) { overflow-x: visible; }
         }
         setDensity(document.documentElement.dataset.density || next);
       };
-      async function changeLocale(code) {
-        if (!code || code === locale || busy) return;
-        setBusy(true);
-        try {
-          await loadPack(code);
-          try { localStorage.setItem('omniroute_locale', code); } catch (e) {}
-          if (window.__backendUi) window.__backendUi.patch({ locale: /^zh/i.test(code) ? 'zh' : 'en' }).catch(() => {});
-          document.cookie = 'omniroute_locale=' + code + '; Path=/dashboard; Max-Age=31536000; SameSite=Lax';
-          document.documentElement.lang = code;
-          document.documentElement.dir = ['ar', 'fa', 'he', 'ur'].includes(code) ? 'rtl' : 'ltr';
-          const lang = langs.find((l) => l.code === code) || {};
-          const flag = document.getElementById('lang-flag');
-          const label = document.getElementById('lang-label');
-          if (flag) flag.textContent = lang.flag || '🌐';
-          if (label) label.textContent = (lang.code || code).toUpperCase();
-          const nav = document.getElementById('nav-search');
-          if (typeof buildSidebar === 'function') buildSidebar(nav ? nav.value : '');
-          setLocale(code);
-          if (typeof setPage === 'function') setPage('appearance');
-        } finally { setBusy(false); }
-      }
       return html`<${Shell} title="Settings · Appearance">
         <div class="lb3-kpis">
           <${Kpi} icon="dark_mode" label="Theme" value=${theme} />
           <${Kpi} icon="palette" label="Accent" value=${accent} />
           <${Kpi} icon="density_medium" label="Row density" value=${density} />
-          <${Kpi} icon="language" label="Language" value=${(current.flag || '') + ' ' + (current.native || current.name || locale)} />
         </div>
         <div class="lb3-grid">
           <${Card} title="Display">
@@ -2358,25 +2313,6 @@ main#page:has(#st-page) { overflow-x: visible; }
                   <option value="comfortable">Comfortable</option><option value="compact">Compact</option>
                 </select><//>
             </div>
-          <//>
-          <${Card} title="Language">
-            ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
-            : load.loading && !load.data ? html`<${Skeleton} rows=${4} label="Loading languages" />`
-            : html`<div class="lb3-form">
-                <div class="lb3-search"><${Search} id="lb3-lang-q" label="Search languages"
-                  placeholder="Search languages…" value=${q} onInput=${setQ} /></div>
-                <${Field} id="lb3-locale" label="Language">
-                  <select class="ui-select" id="lb3-locale" value=${locale} disabled=${busy || null}
-                    onChange=${(e) => changeLocale(e.currentTarget.value)}>
-                    ${shown.length ? shown.map((l) => html`<option key=${l.code} value=${l.code}>
-                      ${(l.flag || '') + ' ' + (l.native || l.name || l.code)}</option>`)
-                    : html`<option value=${locale}>No languages match</option>`}
-                  </select><//>
-                ${!shown.length ? html`<${Empty} icon="language" title="No languages match"
-                  text="Clear the search."
-                  action=${html`<${Button} variant="ghost" onClick=${() => setQ('')}>Clear search<//>`} />` : null}
-                <p class="lb3-note">Current: <code>${locale}</code>${current.english ? ' · ' + current.english : ''}</p>
-              </div>`}
           <//>
         </div>
         <${Card} title="About">

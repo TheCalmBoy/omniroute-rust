@@ -1558,7 +1558,7 @@
                 ${p.deprecated && html`<${Badge} tone="warn">deprecated<//>`}
                 ${authLabel && html`<${Badge}>${authLabel}<//>`}
                 ${p.category && p.category !== 'apikey' && html`<${Badge}>${p.category}<//>`}</div>
-              <div class="pv2-foot"><span class="ui-small ui-muted">${arr(p.models).length || '—'} models</span>
+              <div class="pv2-foot"><span class="ui-small ui-muted" title=${p.seedClassification || ''}>${arr(p.models).length || '—'} models${p.seedLabel ? ' · ' + p.seedLabel : ''}</span>
                 <${Button} variant="ghost" sm onClick=${open}>${direct
                   ? (p.deprecated ? 'Add key (deprecated)' : 'Add key') : 'Open'}<//></div></article>`; })}</div>
             ${av.length > addShow && html`<div class="pv2-showmore"><${Button} variant="ghost" sm
@@ -2764,7 +2764,7 @@
                 ? html`<span class="ui-mono">${needsBaseOf(p) ? g.conns.map(cBase).find(Boolean) : (p.baseUrl || g.conns.map(cBase).find(Boolean))}</span>${needsBaseOf(p) || !p.baseUrl ? html` <span class="ui-small ui-muted">(from an account)</span>` : ''}`
                 : needsBaseOf(p) ? html`<span class="ui-small" style="color:var(--ui-warn)">Not set — this local gateway needs its base URL (e.g. ${'http://127.0.0.1:<port>/v1'}). Add it on the account below.</span>`
                 : html`<span class="ui-small ui-muted">Not in catalog. Set a base URL override on the account if requests cannot resolve.</span>`}</dd>
-              <dt>Models</dt><dd>${modelNames.size} known (${models.length} catalogue)</dd>
+              <dt>Models</dt><dd>${modelNames.size} known (${models.length} catalogue)${p.seedLabel ? ' · ' + p.seedLabel : ''}</dd>
               ${p.auth && html`<dt>Auth</dt><dd>${p.auth}</dd>`}
               ${website && html`<dt>Website</dt><dd><a href=${website} target="_blank" rel="noreferrer">${website}</a></dd>`}
               ${p.freeNote && html`<dt>Free tier</dt><dd>${p.freeNote}</dd>`}
@@ -3823,7 +3823,7 @@
           ${v && html`<div class="pv2-verdict" role="status">
             <div><${Badge} tone=${v.reachable ? 'ok' : 'err'} dot>${v.reachable ? 'reachable' : 'unreachable'}<//>
               <span class="ui-muted"> ${num(v.latency_ms)} ms · ${num(v.model_count)} models</span></div>
-            ${v.error && html`<div class="ui-error">${v.error}</div>`}
+            ${v.error && html`<div class="ui-error" role="alert">${v.error}</div>`}
             ${arr(v.sample_models).length ? html`<div class="ui-mono ui-small">${arr(v.sample_models).join(', ')}</div>` : null}
             ${v.chat && html`<div>Chat probe: <${Badge} tone=${v.chat.ok ? 'ok' : 'err'} dot>${v.chat.ok ? 'ok' : 'failed'}<//>
               <span class="ui-mono ui-small"> ${v.chat.model || ''}</span>
