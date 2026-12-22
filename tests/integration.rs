@@ -1284,7 +1284,7 @@ async fn auto_free_combo_routes_to_discovered_free_models_only() {
         .filter_map(|m| m["id"].as_str())
         .collect();
     assert!(ids.contains(&"auto/free"), "catalog: {ids:?}");
-    assert!(ids.contains(&"auto/best-free"), "catalog: {ids:?}");
+    assert!(!ids.contains(&"auto/best-free"), "legacy auto ids collapsed: {ids:?}");
 
     // A request to auto/free lands on the free-lane model, non-streaming.
     let resp = post_json(
@@ -5764,7 +5764,7 @@ async fn over_context_window_is_not_model_not_found() {
     let e = resp.json::<Value>().await.unwrap();
     assert_eq!(e["error"]["code"], "context_length_exceeded");
     let message = e["error"]["message"].as_str().unwrap();
-    assert!(message.contains("context window"), "{message}");
+    assert!(message.contains("maximum context length"), "{message}");
     assert!(message.contains("262144"), "{message}");
 
     // a genuinely unresolvable model keeps its 404
