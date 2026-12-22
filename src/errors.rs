@@ -203,6 +203,24 @@ impl ApiError {
         e
     }
 
+    /// A key with a provider allow list asked for a model/combo that
+    /// only routes to providers outside that list. Distinct code from
+    /// `model_not_allowed` so the operator fixes the provider list,
+    /// not the model list.
+    pub fn provider_not_allowed(key_name: &str, model: &str, allowed: &[String]) -> Self {
+        let mut e = Self::new(
+            403,
+            format!(
+                "API key '{key_name}' is restricted to provider(s) [{}]; '{model}' is not served by any of them. \
+                 Ask an administrator to widen the key's allowed providers on the API keys page.",
+                allowed.join(", ")
+            ),
+        );
+        e.etype = "permission_error".into();
+        e.code = "provider_not_allowed".into();
+        e
+    }
+
     /// Over-limit request body, rendered as a context-size error.
     ///
     /// A bare 413 reads as an unretryable bad request to agent clients, which
@@ -394,7 +412,6 @@ impl ApiError {
                     "message": self.message,
                     "code": self.code,
                     "param": self.param.clone().map(Value::String).unwrap_or(Value::Null),
-                    "request_id": self.request_id,
                 }
             }),
             Format::Gemini => json!({
@@ -1177,6 +1194,13 @@ mod tests {
         let body = e.to_json();
         assert_eq!(body["error"]["param"], "seed");
         assert_eq!(FailureKind::from_status(422), FailureKind::Client);
+    }
+
+    #[test]
+    fn r30f_claude_error_request_id_top_level_only() {
+        let v = ApiError::new(400, "x").to_json_for(Format::Claude);
+        assert!(v["request_id"].as_str().unwrap().starts_with("req_"));
+        assert!(v["error"].get("request_id").is_none(), "{v}");
     }
 
     #[test]

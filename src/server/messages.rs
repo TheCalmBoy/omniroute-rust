@@ -53,7 +53,7 @@ pub async fn messages(
         .map(str::to_string);
     let req = ChatRequest {
         inbound_format: Format::Claude,
-        api_key: crate::server::auth::bearer_of(&headers),
+        api_key: crate::server::auth::inference_key_of(&headers),
         body,
         model_str: model,
         stream,
@@ -65,6 +65,7 @@ pub async fn messages(
         compression_header,
         compression_pipeline_ran: false,
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
+        require_parameters: false,
         body_tokens: 0,
     };
     let response = handle_chat(state, req).await;
@@ -111,7 +112,13 @@ pub async fn count_tokens(
     if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
         if let Some(model) = body.get("model").and_then(|m| m.as_str()) {
             let (target, is_combo) = crate::core::chat_core::scope_target(&state, model);
-            if !state.api_keys.admits_model(&entry, &target, is_combo) {
+            let explicit_provider = state.parse_model(model).provider;
+            if !state.api_keys.admits_model_checked(
+                &entry,
+                &target,
+                is_combo,
+                explicit_provider.is_some(),
+            ) {
                 return crate::errors::ApiError::model_not_allowed(&entry.name, model)
                     .into_response_for(Format::Claude);
             }

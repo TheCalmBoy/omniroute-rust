@@ -136,6 +136,7 @@ impl PassthroughCtx {
             neurons: usage.neurons,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         });
     }
@@ -157,11 +158,12 @@ fn admit_passthrough(
     est_tokens: u64,
 ) -> Result<std::sync::Arc<crate::router::quota::Permit>, (u64, &'static str)> {
     use crate::router::quota::Verdict;
-    match state.quota.try_acquire_with_reservation(
+    match state.quota.try_acquire_with_token_reserve(
         provider,
         quota_key,
         crate::router::quota::now_ms(),
-        est_tokens,
+        // Passthrough estimate is prompt-side only; no declared output.
+        crate::router::quota::TokenReserve::declared(est_tokens, 0),
     ) {
         Ok(permit) => Ok(permit),
         Err(Verdict::Exhausted { retry_after_ms, limit }) => Err((retry_after_ms, limit)),
@@ -323,7 +325,7 @@ async fn run(
         .map(str::to_string);
     let req = ChatRequest {
         inbound_format: inbound,
-        api_key: crate::server::auth::bearer_of(&headers),
+        api_key: crate::server::auth::inference_key_of(&headers),
         body,
         model_str: model,
         stream,
@@ -336,6 +338,7 @@ async fn run(
         compression_pipeline_ran: false,
         body_tokens: 0,
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
+        require_parameters: false,
     };
     let response = handle_chat(state, req).await;
     match redaction {
@@ -753,6 +756,27 @@ fn scope_allows(
     state.api_keys.admits_provider(&entry, provider)
 }
 
+/// Honest denial for a scope check: provider-scope when the key's
+/// provider list excludes this provider, model-scope otherwise.
+fn scope_denied_error(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: &str,
+    label: &str,
+) -> crate::errors::ApiError {
+    match crate::server::auth::model_access_entry(state, headers) {
+        Some(entry) if !entry.provider_access_allows(provider) => {
+            crate::errors::ApiError::provider_not_allowed(
+                &entry.name,
+                label,
+                &entry.allowed_providers,
+            )
+        }
+        Some(entry) => crate::errors::ApiError::model_not_allowed(&entry.name, label),
+        None => crate::errors::ApiError::model_not_allowed("", label),
+    }
+}
+
 /// OpenAI embeddings request -> Gemini embedContent/batchEmbedContents.
 /// Returns (sub-path, body, native model, is_batch).
 #[allow(clippy::result_large_err)]
@@ -997,11 +1021,10 @@ async fn passthrough(
             .and_then(|b| b.get("model").and_then(|m| m.as_str()).map(str::to_string))
             .or_else(|| extract_multipart_model(&bytes, inbound_ct.as_deref()));
         if !scope_allows(&state, &headers, &provider, body_model.as_deref()) {
-            let name = crate::server::auth::model_access_entry(&state, &headers)
-                .map(|e| e.name)
-                .unwrap_or_default();
-            return crate::errors::ApiError::model_not_allowed(
-                &name,
+            return scope_denied_error(
+                &state,
+                &headers,
+                &provider,
                 body_model.as_deref().unwrap_or(&provider),
             )
             .into();
@@ -1130,7 +1153,7 @@ async fn passthrough(
             .api_keys
             .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
         {
-            return crate::errors::ApiError::model_not_allowed(&entry.name, &model).into();
+            return scope_denied_error(&state, &headers, &provider, &model).into();
         }
     }
     let (mut body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
@@ -1844,12 +1867,33 @@ fn admit_search_candidates(
     unscoped: bool,
     label: &str,
 ) -> Result<Vec<SearchCandidate>, axum::response::Response> {
-    if unscoped {
-        return Ok(candidates);
-    }
     let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
         return Ok(candidates);
     };
+    if unscoped {
+        // Naming the whole route waives the model list, never the
+        // provider list: search/auto must not fail over to a search
+        // provider this key may not use.
+        if entry.allowed_providers.is_empty() {
+            return Ok(candidates);
+        }
+        let admitted: Vec<SearchCandidate> = candidates
+            .into_iter()
+            .filter(|c| {
+                entry.provider_access_allows(&c.provider)
+                    || entry.provider_access_allows(c.kind.id())
+            })
+            .collect();
+        if admitted.is_empty() {
+            return Err(crate::errors::ApiError::provider_not_allowed(
+                &entry.name,
+                label,
+                &entry.allowed_providers,
+            )
+            .into());
+        }
+        return Ok(admitted);
+    }
     let admitted: Vec<SearchCandidate> = candidates
         .into_iter()
         .filter(|c| {
@@ -1864,9 +1908,16 @@ fn admit_search_candidates(
         })
         .collect();
     if admitted.is_empty() {
-        return Err(
-            crate::errors::ApiError::model_not_allowed(&entry.name, label).into(),
-        );
+        let e = if entry.allowed_providers.is_empty() {
+            crate::errors::ApiError::model_not_allowed(&entry.name, label)
+        } else {
+            crate::errors::ApiError::provider_not_allowed(
+                &entry.name,
+                label,
+                &entry.allowed_providers,
+            )
+        };
+        return Err(e.into());
     }
     Ok(admitted)
 }
@@ -1982,11 +2033,10 @@ async fn passthrough_search_inner(
                         return r;
                     }
                     if !scope_allows(&state, &headers, &provider, Some("search")) {
-                        let name = crate::server::auth::model_access_entry(&state, &headers)
-                            .map(|e| e.name)
-                            .unwrap_or_default();
-                        return crate::errors::ApiError::model_not_allowed(
-                            &name,
+                        return scope_denied_error(
+                            &state,
+                            &headers,
+                            &provider,
                             &format!("{provider}/search"),
                         )
                         .into();
@@ -2097,8 +2147,7 @@ async fn passthrough_search_inner(
             .api_keys
             .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
         {
-            return crate::errors::ApiError::model_not_allowed(&entry.name, &model)
-                .into();
+            return scope_denied_error(&state, &headers, &provider, &model).into();
         }
     }
     let mut candidates: Vec<SearchCandidate> = search_candidates(&state)
@@ -2151,11 +2200,10 @@ async fn passthrough_raw(
         Err(e) => return e.into(),
     };
     if !scope_allows(&state, &headers, &provider, model.as_deref()) {
-        let name = crate::server::auth::model_access_entry(&state, &headers)
-            .map(|e| e.name)
-            .unwrap_or_default();
-        return crate::errors::ApiError::model_not_allowed(
-            &name,
+        return scope_denied_error(
+            &state,
+            &headers,
+            &provider,
             model.as_deref().unwrap_or(&provider),
         )
         .into();
@@ -2437,10 +2485,7 @@ async fn passthrough_provider_path_body(
         }
     };
     if !scope_allows(&state, &headers, &provider, None) {
-        let name = crate::server::auth::model_access_entry(&state, &headers)
-            .map(|e| e.name)
-            .unwrap_or_default();
-        return crate::errors::ApiError::model_not_allowed(&name, &provider).into();
+        return scope_denied_error(&state, &headers, &provider, &provider).into();
     }
     let full_sub = match query.filter(|q| !q.is_empty()) {
         Some(q) => format!("{sub}?{q}"),

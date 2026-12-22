@@ -2,9 +2,10 @@
 //! classes: PUBLIC / CLIENT_API / MANAGEMENT).
 //!
 //! - PUBLIC (health etc.) — never here, routes are unprotected upstream.
-//! - INFERENCE (`/v1/chat|completions|messages|responses|...`): a Bearer key
-//!   (static `OMNIROUTE_API_KEY` or a dashboard-issued API key) or an
-//!   operator session is always required. A fresh install with no key
+//! - INFERENCE (`/v1/chat|completions|messages|responses|...`): an API key
+//!   (static `OMNIROUTE_API_KEY` or a dashboard-issued API key) presented as
+//!   `Authorization: Bearer <key>` or Anthropic-native `x-api-key: <key>`, or
+//!   an operator session, is always required. A fresh install with no key
 //!   refuses inference with a clear error; the loopback dashboard/login
 //!   still works so the operator can create the first key.
 //! - MANAGEMENT (provider admin, logs, stats, settings, key CRUD):
@@ -15,10 +16,34 @@ use crate::state::AppState;
 use axum::http::HeaderMap;
 use std::sync::Arc;
 
-/// The raw `Authorization: Bearer <key>` value, exposed so request handlers can
-/// hand the key into the dispatch funnel for per-key model scoping.
+/// The raw `Authorization: Bearer <key>` value.
 pub fn bearer_of(headers: &HeaderMap) -> Option<String> {
     bearer(headers)
+}
+
+/// The inference API key a request presented, whichever accepted header
+/// carried it. Auth matrix (inference routes only — management/dashboard
+/// never accept `x-api-key`, so an admin key in that header gains nothing):
+///
+/// - `Authorization: Bearer <key>` (non-session) takes precedence;
+///   `x-api-key` is consulted only when no such Bearer is present. A
+///   client sending both is judged by the Bearer alone: valid Bearer +
+///   stale `x-api-key` admits, invalid Bearer + valid `x-api-key`
+///   rejects. One credential decides, never a merge of two.
+/// - A `sess_*` Bearer is a dashboard session, not an API key, so an
+///   `x-api-key` riding beside it still resolves (and scopes) as the key.
+/// - Empty/whitespace `x-api-key` is no credential, like an empty Bearer.
+pub fn inference_key_of(headers: &HeaderMap) -> Option<String> {
+    if let Some(b) = bearer(headers) {
+        if !b.starts_with("sess_") {
+            return Some(b);
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -49,7 +74,7 @@ fn operator_session(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
 /// key, not to "dashboard operator". `None` when access is open (nothing
 /// configured) or when the credential does not resolve.
 pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
-    if let Some(key) = bearer(headers) {
+    if let Some(key) = inference_key_of(headers) {
         if let Some(entry) = state.api_keys.by_key(&key) {
             if entry.is_active_at(crate::server::security::now_ms()) {
                 let name = entry.name.trim();
@@ -74,7 +99,7 @@ pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option
 /// `inference_requester` resolves its display name, so the log row's
 /// requester and its spend attribution can never disagree.
 pub fn inference_api_key_id(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
-    let key = bearer(headers)?;
+    let key = inference_key_of(headers)?;
     state
         .api_keys
         .by_key(&key)
@@ -88,7 +113,7 @@ pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
     if operator_session(state, headers) {
         return true;
     }
-    if let Some(b) = bearer(headers) {
+    if let Some(b) = inference_key_of(headers) {
         if state.api_keys.matches_enabled(&b) {
             state.api_keys.touch(&b);
             return true;
@@ -196,15 +221,21 @@ pub fn effectively_loopback(
 
 /// Model-access verdict for an inference request.
 ///
-/// `None` = unrestricted (no key match, master key, admin role or `all` mode);
-/// `Some(entry)` = the matched dashboard key, whose allow lists gate the model.
+/// `None` = unrestricted (no key match, master key, or a key with no
+/// model restriction and no provider list);
+/// `Some(entry)` = the matched dashboard key, whose allow lists gate the
+/// request. A non-empty `allowed_providers` scopes the key even in
+/// `all` mode and even for admin role: an explicitly set provider list
+/// is never inert.
 pub fn model_access_entry(state: &Arc<AppState>, headers: &HeaderMap) -> Option<crate::server::security::ApiKeyEntry> {
-    let key = bearer(headers)?;
+    let key = inference_key_of(headers)?;
     let entry = state.api_keys.by_key(&key)?;
     if !entry.is_active_at(crate::server::security::now_ms()) {
         return None;
     }
-    if entry.role == "admin" || entry.model_access_mode == "all" {
+    if entry.allowed_providers.is_empty()
+        && (entry.role == "admin" || entry.model_access_mode == "all")
+    {
         return None;
     }
     Some(entry)
@@ -218,7 +249,7 @@ pub fn spend_limit_error(
     state: &Arc<AppState>,
     headers: &HeaderMap,
 ) -> Option<crate::errors::ApiError> {
-    let key = bearer(headers)?;
+    let key = inference_key_of(headers)?;
     let entry = state.api_keys.by_key(&key)?;
     if !entry.is_active_at(crate::server::security::now_ms()) {
         return None;
@@ -364,7 +395,7 @@ pub fn require_not_admin_key(
 pub fn require(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), crate::errors::ApiError> {
     if inference_allowed(state, headers) {
         Ok(())
-    } else if bearer(headers).is_none()
+    } else if inference_key_of(headers).is_none()
         && state.config.api_key.is_none()
         && !state.api_keys.ever_configured()
     {
@@ -373,7 +404,10 @@ pub fn require(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), crate::
             "no API key configured: inference requires an API key — create one on the dashboard API keys page (loopback login still works) or set OMNIROUTE_API_KEY to a real random key (16+ chars) and restart",
         ))
     } else {
-        Err(crate::errors::ApiError::new(401, "invalid or missing API key"))
+        Err(crate::errors::ApiError::new(
+            401,
+            "invalid or missing API key: send it as 'Authorization: Bearer <key>' or 'x-api-key: <key>'",
+        ))
     }
 }
 
@@ -588,5 +622,124 @@ mod roxy3_tests {
             Some("dashboard operator")
         );
         assert_eq!(inference_api_key_id(&state, &session_only), None);
+    }
+
+    #[test]
+    fn x_api_key_is_an_inference_alias_never_a_management_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let user = state
+            .api_keys
+            .try_create("anthropic-client", "user", Some("restricted"), vec!["only-this".into()], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let with = |bearer: Option<&str>, x: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(b) = bearer {
+                headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {b}").parse().unwrap());
+            }
+            if let Some(x) = x {
+                headers.insert("x-api-key", x.parse().unwrap());
+            }
+            headers
+        };
+        // Anthropic-native presentation admits, attributes and scopes
+        // exactly like Bearer.
+        let h = with(None, Some(&user.key));
+        assert!(inference_allowed(&state, &h));
+        assert!(require(&state, &h).is_ok());
+        assert_eq!(inference_requester(&state, &h).as_deref(), Some("anthropic-client"));
+        assert_eq!(inference_api_key_id(&state, &h).as_deref(), Some(user.id.as_str()));
+        assert_eq!(model_access_entry(&state, &h).map(|e| e.id), Some(user.id.clone()));
+        // Wrong x-api-key rejects and the 401 names both accepted headers.
+        let err = require(&state, &with(None, Some("sk-wrong"))).unwrap_err();
+        assert_eq!(err.status, 401);
+        assert!(err.message.contains("Authorization: Bearer"), "{}", err.message);
+        assert!(err.message.contains("x-api-key"), "{}", err.message);
+        // Precedence: a non-session Bearer decides alone, either way.
+        assert!(inference_allowed(&state, &with(Some(&user.key), Some("sk-wrong"))));
+        assert!(!inference_allowed(&state, &with(Some("sk-wrong"), Some(&user.key))));
+        // A session Bearer does not shadow the key beside it.
+        let token = state.auth.login("CHANGEME").unwrap();
+        assert_eq!(
+            inference_key_of(&with(Some(&token), Some(&user.key))).as_deref(),
+            Some(user.key.as_str())
+        );
+        // Empty x-api-key is no credential.
+        assert_eq!(inference_key_of(&with(None, Some("  "))), None);
+        // Inference only: even an admin key in x-api-key gains no
+        // management access, while the same key as Bearer does.
+        assert!(management_allowed(&state, &with(None, Some(&admin.key))).is_err());
+        assert!(management_allowed(&state, &with(Some(&admin.key), None)).is_ok());
+        assert!(!is_admin_key_credential(&state, &with(None, Some(&admin.key))));
+    }
+
+    #[test]
+    fn x_api_key_entry_carries_provider_and_model_scope() {
+        // Integration seam (A x-api-key x G1 per-key provider access): a
+        // provider-scoped key presented Anthropic-style must resolve to
+        // the same scoped entry Bearer presentation yields, or the
+        // provider/model gates downstream would see an unscoped request.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let scoped = state
+            .api_keys
+            .try_create_scoped(
+                "scoped-client",
+                "user",
+                Some("restricted"),
+                vec!["only-this".into()],
+                vec![],
+                vec!["alpha".into()],
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        // Provider list alone scopes even an `all`-mode key.
+        let provider_only = state
+            .api_keys
+            .try_create_scoped(
+                "provider-only",
+                "user",
+                None,
+                vec![],
+                vec![],
+                vec!["beta".into()],
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        let via_x = |key: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-api-key", key.parse().unwrap());
+            headers
+        };
+        let entry = model_access_entry(&state, &via_x(&scoped.key))
+            .expect("x-api-key presentation must resolve the scoped entry");
+        assert_eq!(entry.id, scoped.id);
+        assert_eq!(entry.allowed_providers, vec!["alpha".to_string()]);
+        assert_eq!(entry.allowed_models, vec!["only-this".to_string()]);
+        let entry = model_access_entry(&state, &via_x(&provider_only.key))
+            .expect("provider list scopes an all-mode key via x-api-key too");
+        assert_eq!(entry.allowed_providers, vec!["beta".to_string()]);
     }
 }

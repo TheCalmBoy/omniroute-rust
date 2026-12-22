@@ -53,6 +53,15 @@ pub struct ApiKeyEntry {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub allowed_combos: Vec<String>,
+    /// Per-key provider access (Bifrost-style deny-by-default when set):
+    /// empty = every provider (back-compat for pre-existing keys);
+    /// non-empty = only these provider ids may serve this key, whatever
+    /// model/combo was named. Independent of `model_access_mode`: with
+    /// mode "all" it restricts providers only; with "restricted" both
+    /// scopes must admit (intersection). Enforced even for admin-role
+    /// keys — an explicitly set list is never inert scope.
+    #[serde(default)]
+    pub allowed_providers: Vec<String>,
     #[serde(default, alias = "role")]
     pub role: String,
     #[serde(default = "default_key_enabled")]
@@ -117,6 +126,22 @@ impl ApiKeyEntry {
             && !self.is_expired_at(now)
             && !self.key.contains("****")
             && !self.key.contains("\u{2022}\u{2022}")
+    }
+
+    /// Provider-access verdict for one candidate/provider id. Empty
+    /// list admits all; a non-empty list is deny-by-default. Matching
+    /// is case-insensitive, tolerates a trailing `/*` or `/` on the
+    /// stored entry, treats `*` as all, and treats the free-lane
+    /// spellings (`opencode` / `opencode-zen`) as one provider.
+    pub fn provider_access_allows(&self, provider: &str) -> bool {
+        if self.allowed_providers.is_empty() {
+            return true;
+        }
+        let wanted = canonical_provider_id(provider);
+        self.allowed_providers.iter().any(|allowed| {
+            let allowed = allowed.trim();
+            allowed == "*" || canonical_provider_id(allowed) == wanted
+        })
     }
 
     fn roll_spend_windows(&mut self, now_ms: u128) {
@@ -976,6 +1001,42 @@ struct PersistState {
 /// at most one window of counts, never a key.
 const TOUCH_PERSIST_INTERVAL_MS: u64 = 30_000;
 
+/// Canonical form of a provider id for allow-list matching: trimmed,
+/// lowercased, trailing `/*`/`/` stripped, free-lane alias folded to
+/// the canonical lane provider.
+pub fn canonical_provider_id(provider: &str) -> String {
+    let p = provider.trim().to_ascii_lowercase();
+    let p = p
+        .strip_suffix("/*")
+        .or_else(|| p.strip_suffix('/'))
+        .unwrap_or(&p)
+        .to_string();
+    if crate::opencode_free::is_free_lane_provider(&p) {
+        crate::opencode_free::CANONICAL_LANE_PROVIDER.to_string()
+    } else {
+        p
+    }
+}
+
+/// Normalize a provider allow list for storage: canonical ids, sorted,
+/// deduped, empties dropped. `*` is kept verbatim (admits all).
+pub fn normalize_allowed_providers(list: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .iter()
+        .map(|p| {
+            if p.trim() == "*" {
+                "*".to_string()
+            } else {
+                canonical_provider_id(p)
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// The free lane answers to two provider names for the same upstream and
 /// catalogue (`opencode` and `opencode-zen`). An allow entry may name either
 /// spelling, so matching compares the canonical one — otherwise a key could
@@ -1099,6 +1160,11 @@ impl ApiKeyStore {
         }
         let mut normalized = false;
         for entry in keys.iter_mut() {
+            let providers = normalize_allowed_providers(entry.allowed_providers.clone());
+            if providers != entry.allowed_providers {
+                entry.allowed_providers = providers;
+                normalized = true;
+            }
             if entry.model_access_mode.is_empty() {
                 // Pre-scoping legacy record: missing mode means "all".
                 entry.model_access_mode = "all".to_string();
@@ -1153,6 +1219,8 @@ impl ApiKeyStore {
             Ok(text) => {
                 if let Ok(mut keys) = serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
                     for entry in keys.iter_mut() {
+                        entry.allowed_providers =
+                            normalize_allowed_providers(entry.allowed_providers.clone());
                         if entry.model_access_mode.is_empty() {
                             entry.model_access_mode = "all".to_string();
                         } else if entry.model_access_mode != "all"
@@ -1330,6 +1398,41 @@ impl ApiKeyStore {
         allowed_combos: Vec<String>,
         no_log: bool,
         allow_usage_command: bool,
+        usage_limit_enabled: bool,
+        daily_usage_limit_usd: Option<f64>,
+        weekly_usage_limit_usd: Option<f64>,
+        chaos_mode_enabled: bool,
+        expires_at_ms: Option<u128>,
+    ) -> Result<ApiKeyEntry, String> {
+        self.try_create_scoped(
+            name,
+            role,
+            model_access_mode,
+            allowed_models,
+            allowed_combos,
+            Vec::new(),
+            no_log,
+            allow_usage_command,
+            usage_limit_enabled,
+            daily_usage_limit_usd,
+            weekly_usage_limit_usd,
+            chaos_mode_enabled,
+            expires_at_ms,
+        )
+    }
+
+    /// [`Self::try_create`] plus a provider allow list (empty = all).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_create_scoped(
+        &self,
+        name: &str,
+        role: &str,
+        model_access_mode: Option<&str>,
+        allowed_models: Vec<String>,
+        allowed_combos: Vec<String>,
+        allowed_providers: Vec<String>,
+        no_log: bool,
+        allow_usage_command: bool,
         _usage_limit_enabled: bool,
         daily_usage_limit_usd: Option<f64>,
         weekly_usage_limit_usd: Option<f64>,
@@ -1343,6 +1446,7 @@ impl ApiKeyStore {
             model_access_mode: model_access_mode.unwrap_or("all").into(),
             allowed_models,
             allowed_combos,
+            allowed_providers: normalize_allowed_providers(allowed_providers),
             role: if role == "admin" { "admin".into() } else { "default".into() },
             enabled: true,
             no_log,
@@ -1517,6 +1621,19 @@ impl ApiKeyStore {
                 .collect();
             entry.allowed_combos.sort();
             entry.allowed_combos.dedup();
+        }
+        // Provider access is independent of model_access_mode: switching
+        // the mode to "all" above clears the model/combo lists but must
+        // not silently drop a provider restriction. Only an explicit
+        // empty list here re-opens every provider.
+        if let Some(providers) = patch.get("allowed_providers").and_then(|v| v.as_array()) {
+            entry.allowed_providers = normalize_allowed_providers(
+                providers
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::to_string)
+                    .collect(),
+            );
         }
         // Privacy / spend fields (camelCase parity with create). A null
         // limit clears it. An explicit usageLimitEnabled toggle is
@@ -1729,6 +1846,32 @@ impl ApiKeyStore {
     /// the id, a `provider/model` entry must match exactly, and combo names are
     /// checked separately against `allowed_combos`.
     pub fn admits_model(&self, entry: &ApiKeyEntry, model: &str, is_combo: bool) -> bool {
+        self.admits_model_checked(entry, model, is_combo, true)
+    }
+
+    /// `check_provider_prefix=false` for a bare id that merely contains
+    /// a slash (`meta-llama/llama-3` served by some other provider):
+    /// its first segment is a model namespace, not the serving
+    /// provider, so only routing's candidate filter may judge it.
+    pub fn admits_model_checked(
+        &self,
+        entry: &ApiKeyEntry,
+        model: &str,
+        is_combo: bool,
+        check_provider_prefix: bool,
+    ) -> bool {
+        // Provider access first: an explicit `provider/model` naming a
+        // provider outside the key's list is refused whatever the model
+        // scope says (including mode "all" and admin role). Combos and
+        // bare ids carry no provider here — routing filters their
+        // candidates by provider instead.
+        if !is_combo && check_provider_prefix {
+            if let Some((provider, _)) = model.split_once('/') {
+                if !provider.is_empty() && !entry.provider_access_allows(provider) {
+                    return false;
+                }
+            }
+        }
         // Fail closed: an unknown or empty mode must not read as "all".
         // (`all` and `restricted` are the only values create/update produce,
         // but hand-edited or older files can carry anything.) Admins bypass
@@ -1777,6 +1920,12 @@ impl ApiKeyStore {
     /// a bare entry (which matches every provider carrying that id, and here
     /// that provider carries nothing yet, so it must not veto).
     pub fn admits_provider(&self, entry: &ApiKeyEntry, provider: &str) -> bool {
+        // Provider list is a hard gate even for admin / mode "all";
+        // inside it, the model scope still decides provider-wide access
+        // (a restricted key naming one model does not gain the provider).
+        if !entry.provider_access_allows(provider) {
+            return false;
+        }
         if entry.role == "admin" || entry.model_access_mode == "all" {
             return true;
         }
@@ -1950,6 +2099,92 @@ mod auth_tests {
         );
         assert!(store.admits_model(&created, "anything/any-model", false));
         assert!(store.admits_model(&created, "any-combo", true));
+    }
+
+    #[test]
+    fn provider_access_empty_is_all_nonempty_is_deny_by_default() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        // Back-compat: a key with no provider list reaches every provider.
+        let open = store.create(
+            "open", "default", Some("all"), vec![], vec![],
+            false, false, false, None, None, false, None,
+        );
+        assert!(open.provider_access_allows("openai"));
+        assert!(store.admits_model(&open, "openai/gpt-x", false));
+        assert!(store.admits_provider(&open, "openai"));
+
+        // Non-empty list, mode "all": only the listed providers, even
+        // though every model is otherwise allowed.
+        let scoped = store
+            .try_create_scoped(
+                "scoped", "default", Some("all"), vec![], vec![],
+                vec!["OpenAI".into(), "opencode-zen/*".into()],
+                false, false, false, None, None, false, None,
+            )
+            .unwrap();
+        assert_eq!(scoped.allowed_providers, vec!["openai", "opencode"]);
+        assert!(store.admits_model(&scoped, "openai/gpt-x", false));
+        assert!(!store.admits_model(&scoped, "anthropic/claude-x", false));
+        assert!(store.admits_provider(&scoped, "openai"));
+        assert!(!store.admits_provider(&scoped, "anthropic"));
+        // Free-lane spellings are one provider.
+        assert!(scoped.provider_access_allows("opencode"));
+        assert!(scoped.provider_access_allows("opencode-zen"));
+        // Bare/combo targets carry no provider: routing filters them.
+        assert!(store.admits_model(&scoped, "some-combo", true));
+        assert!(store.admits_model(&scoped, "bare-model", false));
+
+        // Intersection with a restricted model list: the provider list
+        // does not grant unlisted models of an allowed provider, and
+        // the model list does not grant a disallowed provider.
+        let both = store
+            .try_create_scoped(
+                "both", "default", Some("restricted"),
+                vec!["openai/gpt-x".into(), "anthropic/claude-x".into()],
+                vec!["coding".into()],
+                vec!["openai".into()],
+                false, false, false, None, None, false, None,
+            )
+            .unwrap();
+        assert!(store.admits_model(&both, "openai/gpt-x", false));
+        assert!(!store.admits_model(&both, "openai/gpt-y", false));
+        assert!(!store.admits_model(&both, "anthropic/claude-x", false));
+        assert!(!store.admits_provider(&both, "openai"), "one model is not the provider");
+
+        // An explicitly set list binds admin keys too (never inert).
+        let admin = store
+            .try_create_scoped(
+                "admin", "admin", Some("all"), vec![], vec![],
+                vec!["openai".into()],
+                false, false, false, None, None, false, None,
+            )
+            .unwrap();
+        assert!(!store.admits_model(&admin, "anthropic/claude-x", false));
+        assert!(!store.admits_provider(&admin, "anthropic"));
+
+        // Persistence + mode switch: "all" clears model lists, never
+        // the provider list; only an explicit empty list re-opens.
+        let reloaded = ApiKeyStore::new(dir.path());
+        assert_eq!(
+            reloaded.by_key(&scoped.key).unwrap().allowed_providers,
+            vec!["openai", "opencode"]
+        );
+        let patched = store
+            .update_fields(
+                &both.id,
+                &serde_json::json!({"model_access_mode": "all"}),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(patched.allowed_models.is_empty());
+        assert_eq!(patched.allowed_providers, vec!["openai"]);
+        let cleared = store
+            .update_fields(&both.id, &serde_json::json!({"allowed_providers": []}))
+            .unwrap()
+            .unwrap();
+        assert!(cleared.allowed_providers.is_empty());
+        assert!(cleared.provider_access_allows("anthropic"));
     }
 
     #[test]

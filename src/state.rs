@@ -179,6 +179,15 @@ pub struct RequestLogEntry {
     /// Why this account was selected (smart-selection reason code).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<String>,
+    /// Whether the serving attempt was a fallback: an earlier candidate
+    /// in the chain was skipped, gated or failed, a sibling account or
+    /// free-lane credential rotated in, or the same candidate was
+    /// retried/probed before this attempt served. `None` = unknown
+    /// (legacy/imported rows, passthrough surfaces, nothing served) —
+    /// never rendered as `false`. Serialized in `/v1/logs` rows only
+    /// when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_fallback: Option<bool>,
     /// Inbound correlation id (`x-request-id` / minted `req_...`):
     /// the same value the client saw in the response header/error
     /// body and the access log line. Empty on imported/legacy rows.
@@ -2542,6 +2551,7 @@ mod tests {
                 completion_tokens: 0,
                 stream: false,
                 selection_reason: None,
+                is_fallback: None,
 
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
@@ -2592,6 +2602,7 @@ mod tests {
             completion_tokens: 0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
@@ -3030,6 +3041,7 @@ mod tests {
             completion_tokens: 1,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
 
             cache_read_tokens: 0,
             cache_write_tokens: 0,
@@ -3075,6 +3087,7 @@ mod tests {
             completion_tokens: 0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
 
             cache_read_tokens: 0,
             cache_write_tokens: 0,
@@ -3400,6 +3413,7 @@ mod tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         };
         state.log_request(entry(Some(key.id.clone())));

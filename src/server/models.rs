@@ -185,6 +185,22 @@ fn presented_input(caps: &crate::registry::ModelCapabilities) -> Vec<String> {
         .collect()
 }
 
+/// Serialize one `/v1/models` row dropping top-level null-valued
+/// keys: unknown tri-state fields were ~15 `"key":null` pairs per row
+/// (~700 B/model at 500 connections). Absent and null read the same
+/// to JSON consumers (`m.contextLength ?? m.contextWindow`); nested
+/// nulls (reasoningEfforts.off) are meaningful and kept.
+fn model_row_json(row: Value) -> String {
+    let row = match row {
+        Value::Object(mut map) => {
+            map.retain(|_, v| !v.is_null());
+            Value::Object(map)
+        }
+        other => other,
+    };
+    serde_json::to_string(&row).unwrap_or_default()
+}
+
 fn models_etag(bytes: &[u8]) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -294,8 +310,8 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     let access = crate::server::auth::model_access_entry(&state, &headers);
     let cache_key = match &access {
         Some(entry) => format!(
-            "models:{}|{:?}|{:?}",
-            entry.id, entry.allowed_models, entry.allowed_combos
+            "models:{}|{:?}|{:?}|{:?}",
+            entry.id, entry.allowed_models, entry.allowed_combos, entry.allowed_providers
         ),
         None => "models:all".to_string(),
     };
@@ -404,7 +420,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             } else {
                 format!("{prefix}/{m}")
             };
-            data.push(serde_json::to_string(&json!({
+            data.push(model_row_json(json!({
                 "id": full,
                 "object": "model",
                 "created": gateway_started_secs(),
@@ -437,7 +453,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "kind": caps.kind,
                 "free": free,
                 "freeLane": free_lane,
-            })).unwrap_or_default());
+            })));
         }
     };
     // One state-aware source of truth: this includes static config plus
@@ -553,6 +569,17 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             if candidates.is_empty() {
                 continue;
             }
+            // A combo whose every candidate sits on a provider outside
+            // this key's list would 403 at call time; don't list it.
+            if let Some(entry) = &access {
+                if !entry.allowed_providers.is_empty()
+                    && !candidates
+                        .iter()
+                        .any(|c| entry.provider_access_allows(&c.provider))
+                {
+                    continue;
+                }
+            }
             let caps = candidates_capabilities(&state, &candidates);
             let context_length = caps.iter().filter(|c| c.context_known).map(|c| c.context_window).max();
             let combo_vision = combo_tri_state(&caps, |c| {
@@ -571,7 +598,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             if combo_vision == Some(true) { input.push("image".into()); }
             if combo_pdf == Some(true) { input.push("pdf".into()); }
             let max_tokens = caps.iter().filter(|c| c.output_known).map(|c| c.max_output_tokens).max();
-            data.push(serde_json::to_string(&json!({
+            data.push(model_row_json(json!({
                 "id": name,
                 "object": "model",
                 "created": gateway_started_secs(),
@@ -598,7 +625,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "supportsStructuredOutput": combo_tri_state(&caps, |c| c.supports_structured_output),
                 "supports_structured_output": combo_tri_state(&caps, |c| c.supports_structured_output),
                 "isCombo": true,
-            })).unwrap_or_default());
+            })));
         }
     }
     let bytes = bytes::Bytes::from(format!(
@@ -1427,26 +1454,32 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
     }
 
     // Connected providers with no probe family: learned/header
-    // windows or explicit unknown, never absent-as-zero.
+    // windows or explicit unknown, never absent-as-zero. One row
+    // PER CONNECTION with account-scoped windows: a single
+    // provider-total row labelled with the first connection
+    // triple-counted multi-account providers (pm1 used=12 for
+    // 2+3+7 across three accounts).
     {
         let mut rows: Vec<Value> = Vec::new();
         for conn in state.provider_connections.all_unmasked() {
             if !conn.enabled || probed_providers.contains(&conn.provider) {
                 continue;
             }
-            if rows.iter().any(|r| r["providers"][0] == conn.provider) {
-                continue;
-            }
-            let windows = state
-                .ratelimit
-                .observed_windows(&conn.provider, now_ms() as u64);
+            let windows = state.ratelimit.observed_windows_for_account(
+                &conn.provider,
+                &conn.id,
+                now_ms() as u64,
+            );
             let learned = windows.iter().any(|w| w["learned"] == true);
+            let observed = windows.iter().any(|w| w["limitLower"].is_number());
             rows.push(json!({
                 "credential": Value::Null,
+                "connectionId": conn.id,
+                "provider": conn.provider,
                 "accounts": [{"account": if conn.name.is_empty() { conn.id.clone() } else { conn.name.clone() }, "connectionId": conn.id, "provider": conn.provider}],
                 "providers": [conn.provider],
                 "providerCount": 1,
-                "source": if learned { "learned" } else { "unknown" },
+                "source": if learned { "learned" } else if observed { "observed" } else { "unknown" },
                 "error": "",
                 "windows": windows,
                 "shape": "learned",
@@ -2172,6 +2205,23 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn r30f_model_row_drops_top_level_nulls_only() {
+        use super::{json, model_row_json, Value};
+        let row = model_row_json(json!({
+            "id": "p/m", "object": "model", "contextLength": null,
+            "maxOutputTokens": null, "kind": null, "free": false,
+            "reasoningEfforts": {"off": null, "low": "low"}
+        }));
+        let v: Value = serde_json::from_str(&row).unwrap();
+        assert!(v.get("contextLength").is_none());
+        assert!(v.get("kind").is_none());
+        assert_eq!(v["free"], false);
+        assert!(v["reasoningEfforts"].get("off").is_some(), "nested null kept");
+        // Oracle: the three dropped null pairs are exactly their bytes.
+        assert!(!row.contains("null,\"maxOutputTokens\"") && row.len() < 120, "{row}");
+    }
     use super::{
         account_quota_windows, budget_credential_label, context_length_for, models_etag,
         models_response, next_utc_midnight_ms, CompressionUpdate,

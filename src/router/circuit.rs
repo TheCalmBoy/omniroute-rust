@@ -201,11 +201,15 @@ impl Default for CircuitStore {
     }
 }
 
-/// Clamp an upstream Retry-After into the honoured range: a 0/past value
-/// must not mean "no cooldown" and a 30-day body value must not park an
-/// account for a month. Direction from the bug report: 1s..15min.
+/// Clamp an upstream Retry-After into the honoured range: a 0/past
+/// value must not mean "no cooldown". The upper bound is the same
+/// month belt the rate-limit signal applies; callers pass the
+/// dimension-capped cooldown (minute bucket = minute, daily = day,
+/// unstated = 900s anti-brick), so a second 900s clamp here made
+/// the repeat-while-cooling answer contradict the first response
+/// (daily RA86400, then RA900 while cooling).
 pub fn clamp_retry_after(retry_after: Duration) -> Duration {
-    retry_after.clamp(Duration::from_secs(1), Duration::from_secs(15 * 60))
+    retry_after.clamp(Duration::from_secs(1), Duration::from_secs(31 * 86_400))
 }
 
 /// Backoff with full jitter in [base/2, base]: concurrent victims of
@@ -1554,9 +1558,16 @@ mod breaker_recovery_tests {
     #[test]
     fn retry_after_is_clamped_and_cooldown_only_extends() {
         assert_eq!(clamp_retry_after(Duration::ZERO), Duration::from_secs(1));
+        // Dimension-capped daily RA is honoured in full so the
+        // cooling answer matches the first response (no RA900
+        // second clock); only the month belt remains.
         assert_eq!(
-            clamp_retry_after(Duration::from_secs(30 * 86_400)),
-            Duration::from_secs(900)
+            clamp_retry_after(Duration::from_secs(86_400)),
+            Duration::from_secs(86_400)
+        );
+        assert_eq!(
+            clamp_retry_after(Duration::from_secs(60 * 86_400)),
+            Duration::from_secs(31 * 86_400)
         );
         let store = CircuitStore::new();
         store.record_failure_with_retry_after(

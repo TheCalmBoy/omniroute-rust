@@ -8,6 +8,10 @@ post_install() {
   echo "    The unit creates ~/.omniroute-rust (0700) on first start."
   echo "    Dashboard: http://127.0.0.1:20129 (password CHANGEME until"
   echo "    you change it in the dashboard; loopback-only by default)."
+  echo "    Inference requires an API key: create one on the dashboard"
+  echo "    API keys page (or set OMNIROUTE_API_KEY) or /v1/* refuses"
+  echo "    every request with 401. Send it as Authorization: Bearer"
+  echo "    or x-api-key."
 }
 
 post_upgrade() {
@@ -15,6 +19,11 @@ post_upgrade() {
   echo "    the old binary until restarted:"
   echo "      systemctl --user restart omniroute-rust"
   echo "    Verify the new build with: omniroute --version"
+  echo "    Note: inference requires an API key (dashboard API keys"
+  echo "    page, or OMNIROUTE_API_KEY) — without one /v1/* returns"
+  echo "    401. Legacy internal (loopback/LAN) provider connections"
+  echo "    boot disabled until you re-enable them with the per-"
+  echo "    connection 'Allow internal address' opt-in."
 }
 
 post_remove() {

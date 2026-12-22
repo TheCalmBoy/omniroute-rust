@@ -276,9 +276,10 @@ pub async fn serve(
     }
     if let Some(key) = crate::config::usable_master_key(api_key) {
         // `serve --api-key` must actually close inference (it was parsed
-        // globally and ignored, leaving inference open). argv is visible
-        // in `ps`; OMNIROUTE_API_KEY is the preferred channel.
-        eprintln!("[SECURITY] WARNING: --api-key on the command line is visible in process listings; prefer OMNIROUTE_API_KEY");
+        // globally and ignored, leaving inference open). The argv
+        // visibility warning lives in main, which can tell argv from
+        // the OMNIROUTE_API_KEY env fill clap merges into this value:
+        // warning here told env users to do what they already did.
         config.api_key = Some(key);
     }
     // Data-dir lock + bind BEFORE any state side effects (auth rewrite,
@@ -1081,6 +1082,51 @@ pub async fn mcp_stdio() -> anyhow::Result<()> {
     Ok(())
 }
 
+
+/// Doctor's default-password verdict: (is_default, detail). The
+/// effective password is what counts — an `OMNIROUTE_ADMIN_PASSWORD`
+/// pin replaces the stored record on every boot, so a fresh dir with
+/// a real env pin is NOT on CHANGEME (false-FAILing that correctly
+/// secured LAN setup trains operators to ignore doctor), while a pin
+/// set to CHANGEME itself still is. Without a pin, no auth record
+/// means the first serve starts on CHANGEME.
+fn doctor_default_password(
+    auth_present: bool,
+    auth_default: bool,
+    env_pin: Option<&str>,
+    non_loopback: bool,
+) -> (bool, String) {
+    let (is_default, detail) = match env_pin {
+        Some("CHANGEME") => (
+            true,
+            "OMNIROUTE_ADMIN_PASSWORD pins the dashboard password to CHANGEME".to_string(),
+        ),
+        Some(_) => (
+            false,
+            "pinned by OMNIROUTE_ADMIN_PASSWORD (not CHANGEME)".to_string(),
+        ),
+        None if !auth_present => (
+            true,
+            "no auth record yet (fresh install starts on CHANGEME, loopback-only)".to_string(),
+        ),
+        None if auth_default => (
+            true,
+            "still CHANGEME (loopback-only login; change it in Settings)".to_string(),
+        ),
+        None => (false, "changed".to_string()),
+    };
+    if is_default && non_loopback {
+        (
+            true,
+            format!(
+                "{detail} — on a non-loopback bind; set a real dashboard password before exposing it"
+            ),
+        )
+    } else {
+        (is_default, detail)
+    }
+}
+
 /// `doctor` — validate config/data-dir/credentials. Read-only: creates
 /// nothing, quarantines nothing, and a corrupt document is a FAIL, not
 /// an OK with zero rows.
@@ -1271,15 +1317,17 @@ pub async fn doctor() -> anyhow::Result<()> {
         let keys_configured = api_keys.as_ref().is_some_and(|k| !k.is_empty())
             || data_dir.join("api-keys.json").exists();
         let no_key = c.api_key.is_none() && !keys_configured;
+        // A set-but-unusable OMNIROUTE_API_KEY (too short/placeholder)
+        // is treated as unset; doctor used to report only "none
+        // configured", hiding why the operator's key did nothing.
+        let env_key_unusable = c.api_key.is_none()
+            && std::env::var("OMNIROUTE_API_KEY")
+                .is_ok_and(|v| !v.trim().is_empty());
         checks.push((
             "inference auth".into(),
             true,
-            no_key,
-            if no_key {
-                "api key required, but none configured: inference is refused until a dashboard API key is created or OMNIROUTE_API_KEY is set".into()
-            } else {
-                "api key required".into()
-            },
+            no_key || env_key_unusable,
+            inference_auth_detail(no_key, env_key_unusable),
         ));
         checks.push((
             "dashboard password env pin".into(),
@@ -1303,23 +1351,20 @@ pub async fn doctor() -> anyhow::Result<()> {
     // password is exactly the configuration doctor exists to fail:
     // the dashboard is LAN-visible and one loopback-adjacent mistake
     // (proxy, tunnel, forwarded port) makes the known password live.
-    let default_password = auth.as_ref().map(|a| a.default_password).unwrap_or(true);
     let non_loopback = cfg.as_ref().is_ok_and(|c| {
         !matches!(c.host.as_str(), "127.0.0.1" | "::1" | "localhost")
     });
+    let (default_password, default_detail) = doctor_default_password(
+        auth.is_some(),
+        auth.as_ref().is_some_and(|a| a.default_password),
+        cfg.as_ref().ok().and_then(|c| c.admin_password.as_deref()),
+        non_loopback,
+    );
     checks.push((
         "default password".into(),
         !(default_password && non_loopback),
         default_password && !non_loopback,
-        if default_password && non_loopback {
-            "still CHANGEME on a non-loopback bind; set a real dashboard password before exposing it".into()
-        } else if auth.is_none() {
-            "no auth record yet (fresh install starts on CHANGEME, loopback-only)".into()
-        } else if default_password {
-            "still CHANGEME (loopback-only login; change it in Settings)".into()
-        } else {
-            "changed".into()
-        },
+        default_detail,
     ));
 
 
@@ -1584,6 +1629,30 @@ mod drain_tests {
     }
 
     #[test]
+    fn doctor_default_password_consults_env_pin_first() {
+        // Correctly secured LAN setup: fresh dir, real env pin,
+        // non-loopback — not default, no false FAIL.
+        let (is_default, detail) =
+            doctor_default_password(false, false, Some("a-real-password"), true);
+        assert!(!is_default);
+        assert!(detail.contains("OMNIROUTE_ADMIN_PASSWORD"), "{detail}");
+        // Pinning CHANGEME itself is still the default, and fails the
+        // non-loopback wording.
+        let (is_default, detail) =
+            doctor_default_password(false, false, Some("CHANGEME"), true);
+        assert!(is_default);
+        assert!(detail.contains("non-loopback"), "{detail}");
+        // No pin: fresh install and stored default are default;
+        // a changed password is not.
+        assert!(doctor_default_password(false, false, None, false).0);
+        assert!(doctor_default_password(true, true, None, false).0);
+        assert!(!doctor_default_password(true, false, None, true).0);
+        // A real pin overrides even a stored CHANGEME record, because
+        // it re-pins on every boot.
+        assert!(!doctor_default_password(true, true, Some("a-real-password"), true).0);
+    }
+
+    #[test]
     fn cli_port_resolution_order() {
         assert_eq!(resolve_cli_port_from(Some(1), Some(2), Some("3".into())).unwrap(), 1);
         assert_eq!(resolve_cli_port_from(None, Some(2), Some("3".into())).unwrap(), 2);
@@ -1751,5 +1820,46 @@ mod drain_tests {
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         drop(stream);
+    }
+}
+
+/// True when `--api-key` was actually on argv (vs clap filling it
+/// from `OMNIROUTE_API_KEY`): only the argv form is visible in `ps`.
+pub fn argv_has_api_key(args: impl IntoIterator<Item = String>) -> bool {
+    args.into_iter()
+        .any(|arg| arg == "--api-key" || arg.starts_with("--api-key="))
+}
+
+fn inference_auth_detail(no_key: bool, env_key_unusable: bool) -> String {
+    if env_key_unusable {
+        "OMNIROUTE_API_KEY is set but too short or a placeholder (<16 random chars), so it is treated as unset: inference is refused until a dashboard API key is created or a real OMNIROUTE_API_KEY is set".into()
+    } else if no_key {
+        "api key required, but none configured: inference is refused until a dashboard API key is created or OMNIROUTE_API_KEY is set".into()
+    } else {
+        "api key required".into()
+    }
+}
+
+#[cfg(test)]
+mod r30f_tests {
+    use super::{argv_has_api_key, inference_auth_detail};
+
+    #[test]
+    fn env_filled_api_key_is_not_argv() {
+        assert!(!argv_has_api_key(["serve".to_string()]));
+        assert!(argv_has_api_key([
+            "serve".to_string(),
+            "--api-key".to_string(),
+            "x".to_string()
+        ]));
+        assert!(argv_has_api_key(["--api-key=x".to_string()]));
+        assert!(!argv_has_api_key(["--api-key-file=x".to_string()]));
+    }
+
+    #[test]
+    fn doctor_names_too_short_env_key() {
+        assert!(inference_auth_detail(true, true).contains("too short"));
+        assert!(inference_auth_detail(true, false).contains("none configured"));
+        assert_eq!(inference_auth_detail(false, false), "api key required");
     }
 }

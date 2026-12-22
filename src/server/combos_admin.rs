@@ -235,6 +235,57 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
             ));
         }
     }
+    // Legacy `providers` specs carry the same `=weight` suffix and
+    // get the same validation: `=-5`/`=inf` there stored silently
+    // and weighted ordering fell back to uniform.
+    let spec_weight = |spec: &str| -> Option<f64> {
+        spec.rsplit_once('=')
+            .and_then(|(_, suffix)| suffix.parse::<f64>().ok())
+    };
+    for (index, spec) in combo.providers.iter().enumerate() {
+        if let Some(weight) = spec_weight(spec.trim()) {
+            if !weight.is_finite() || !(0.0..=100.0).contains(&weight) {
+                return Err(format!(
+                    "provider {} weight must be between 0 and 100",
+                    index + 1
+                ));
+            }
+        }
+    }
+    // A weighted combo whose effective weights are all zero has no
+    // declared distribution; silently serving uniform hides the
+    // mistake. (Weight 0 on a step means unset and falls back to
+    // the suffix, then to 1 when neither is present — only an
+    // explicit all-zero spelling reaches here.)
+    if combo.strategy.as_deref().map(str::trim) == Some("weighted") {
+        let effective: Vec<f64> = if !combo.targets.is_empty() {
+            combo
+                .targets
+                .iter()
+                .filter(|t| t.enabled)
+                .map(|t| {
+                    if t.weight > 0.0 {
+                        t.weight
+                    } else {
+                        spec_weight(t.target.trim()).unwrap_or(1.0)
+                    }
+                })
+                .collect()
+        } else if !combo.providers.is_empty() {
+            combo
+                .providers
+                .iter()
+                .map(|spec| spec_weight(spec.trim()).unwrap_or(1.0))
+                .collect()
+        } else {
+            vec![1.0; combo.models.len()]
+        };
+        if !effective.is_empty() && effective.iter().all(|w| *w <= 0.0) {
+            return Err(
+                "weighted combo needs at least one member with weight above 0".to_string(),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1012,6 +1063,38 @@ mod validation_tests {
         let imported: Vec<ComboTarget> =
             (0..500).map(|i| step(&format!("agg/model-{i}"))).collect();
         assert!(validate_combo(&combo("groupdemo", imported)).is_ok());
+    }
+
+    #[test]
+    fn weighted_weights_are_validated_on_every_spelling() {
+        // Providers-list suffixes: negative/inf refused, not uniform.
+        for spec in ["alpha/m=-5", "alpha/m=inf"] {
+            let mut c = combo("coding", Vec::new());
+            c.providers = vec![spec.into(), "beta/m=1".into()];
+            c.strategy = Some("weighted".into());
+            assert!(validate_combo(&c).is_err(), "{spec}");
+        }
+        // All-zero weighted: no distribution declared.
+        let mut c = combo("coding", Vec::new());
+        c.providers = vec!["alpha/m=0".into(), "beta/m=0".into()];
+        c.strategy = Some("weighted".into());
+        let err = validate_combo(&c).unwrap_err();
+        assert!(err.contains("weight above 0"), "{err}");
+        let mut c = combo(
+            "coding",
+            vec![step("alpha/m=0"), step("beta/m=0")],
+        );
+        c.strategy = Some("weighted".into());
+        assert!(validate_combo(&c).is_err());
+        // Zero members are fine when another carries the weight,
+        // and unset weights default to 1.
+        let mut c = combo("coding", Vec::new());
+        c.providers = vec!["alpha/m=0".into(), "beta/m=2".into()];
+        c.strategy = Some("weighted".into());
+        assert!(validate_combo(&c).is_ok());
+        let mut c = combo("coding", vec![step("alpha/m"), step("beta/m")]);
+        c.strategy = Some("weighted".into());
+        assert!(validate_combo(&c).is_ok());
     }
 
     #[test]

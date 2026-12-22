@@ -18,6 +18,12 @@ fi
 pkgrel="${OMNIROUTE_PKGREL:-1}"
 [[ "$pkgrel" =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "invalid OMNIROUTE_PKGREL: $pkgrel" >&2; exit 1; }
 pkgver="${OMNIROUTE_PKGVER:?OMNIROUTE_PKGVER is required}"
+# Exact-build identity for omniroute-gui --version (src-tauri/build.rs):
+# CI passes the full sha; the gateway prints 12 chars, match it.
+if [[ -n "${OMNIROUTE_BUILD_ID:-}" ]]; then
+  OMNIROUTE_BUILD_ID="${OMNIROUTE_BUILD_ID:0:12}"
+  export OMNIROUTE_BUILD_ID
+fi
 gui_dir="$workspace/dist/arch-gui"
 
 pacman -Syu --noconfirm --needed \
@@ -38,7 +44,7 @@ fi
 # needs write access there in the disposable CI checkout.
 chown -R builder:builder "$gui_dir" "$workspace/src-tauri"
 runuser -u builder -- bash -c \
-  'cd "$1" && env HOME=/home/builder OMNIROUTE_REPO_ROOT="$2" makepkg --noconfirm --cleanbuild --log --nodeps' \
+  'cd "$1" && env HOME=/home/builder OMNIROUTE_REPO_ROOT="$2" OMNIROUTE_BUILD_ID="${OMNIROUTE_BUILD_ID:-}" makepkg --noconfirm --cleanbuild --log --nodeps' \
   _ "$gui_dir" "$workspace"
 
 pkgfile="$(find "$gui_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
@@ -55,8 +61,9 @@ runuser -u builder -- bash -c 'cd "$1" && makepkg --printsrcinfo > .SRCINFO' _ "
 # official repos; the release attaches both packages together.
 pacman -U --noconfirm -dd "$pkgfile"
 test -x /usr/bin/omniroute-gui
-# The shell must identify its build without launching the GUI.
-omniroute-gui --version | grep -E '^omniroute-gui [0-9]+\.[0-9]+\.[0-9]+$'
+# The shell must identify its exact build (version+commit, parity
+# with the gateway) without launching the GUI.
+omniroute-gui --version | grep -E '^omniroute-gui [0-9]+\.[0-9]+\.[0-9]+\+.+$'
 test -f /usr/share/applications/omniroute-gui.desktop
 # The icon is a 512x512 PNG; it must land in the 512x512 slot.
 test -f /usr/share/icons/hicolor/512x512/apps/omniroute-gui.png

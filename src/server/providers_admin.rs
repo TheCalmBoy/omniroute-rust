@@ -1777,19 +1777,23 @@ pub async fn provider_connection_extras_put(
     if let Err(e) = reject_masked_header_values(&extras.headers) {
         return crate::errors::ApiError::new(400, e).into();
     }
-    // Custom headers change internal request semantics (Host/auth):
-    // changing them on an opted-in internal connection is operator-tier.
+    // Custom headers change internal request semantics (Host/auth),
+    // and a timeout change can strangle the local provider: changing
+    // either on an opted-in internal connection is operator-tier,
+    // same as any other mutation of that connection.
     let internal_conn = (conn.allow_internal_effective()
         && conn.base_url.as_deref().is_some_and(url_host_is_internal))
         || (conn.allow_internal_token_url
             && conn.oauth.token_url().is_some_and(url_host_is_internal));
+    let current_extras = state.provider_connections.extras(&id);
     if internal_conn
-        && extras.headers != state.provider_connections.extras(&id).headers
+        && (extras.headers != current_extras.headers
+            || extras.timeout_ms != current_extras.timeout_ms)
     {
         if let Err(e) = crate::server::auth::require_not_admin_key(
             &state,
             &headers,
-            "changing headers on an internal provider endpoint",
+            "changing headers or timeout on an internal provider endpoint",
         ) {
             return e.into();
         }

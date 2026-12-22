@@ -139,6 +139,7 @@ fn entry(ts_ms: u128, provider: Option<&str>, combo: Option<&str>) -> RequestLog
         neurons: 0.0,
         stream: false,
         selection_reason: None,
+        is_fallback: None,
         request_id: String::new(),
     }
 }

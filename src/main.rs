@@ -134,7 +134,7 @@ async fn async_main() {
     // never silently: point at the env/stdin routes instead.
     for arg in std::env::args_os().skip(1) {
         let arg = arg.to_string_lossy();
-        if arg == "--api-key" || arg.starts_with("--api-key=") {
+        if omniroute_rust::cli::argv_has_api_key([arg.clone().into_owned()]) {
             eprintln!("warning: --api-key on the command line is visible in ps output; use OMNIROUTE_API_KEY instead");
         }
         if arg == "--password" || arg.starts_with("--password=") {

@@ -568,6 +568,50 @@ fn pool_state_key(pool_id: &str) -> String {
 // Verdicts and permits
 // ---------------------------------------------------------------------------
 
+/// Token reservation for one request, split into the known prompt and
+/// the output side. `output_declared` distinguishes a client-stated
+/// `max_tokens` (a real worst case the fit test must honour in full)
+/// from the gateway's assumed default when the client stated none:
+/// an assumed 4096 must never brick a truthful small quota
+/// (tpm=1000 served 2 requests/minute), so assumed output is capped
+/// relative to each cap it is judged against, while declared output
+/// (including a declared 0) is charged exactly as stated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenReserve {
+    pub prompt_tokens: u64,
+    pub output_tokens: u64,
+    pub output_declared: bool,
+}
+
+impl TokenReserve {
+    pub fn declared(prompt_tokens: u64, output_tokens: u64) -> Self {
+        Self { prompt_tokens, output_tokens, output_declared: true }
+    }
+    pub fn assumed(prompt_tokens: u64, output_tokens: u64) -> Self {
+        Self { prompt_tokens, output_tokens, output_declared: false }
+    }
+    pub fn total(&self) -> u64 {
+        self.prompt_tokens.saturating_add(self.output_tokens)
+    }
+    /// Tokens this reserve counts as against a cap of `cap` tokens:
+    /// prompt in full, declared output in full, assumed output at
+    /// most a tenth of the cap (at least 1). Settlement reconciles
+    /// to actual usage either way.
+    pub fn effective_for_cap(&self, cap: u64) -> u64 {
+        if self.output_declared {
+            return self.total();
+        }
+        let assumed = self.output_tokens.min((cap / 10).max(1));
+        self.prompt_tokens.saturating_add(assumed)
+    }
+    /// Token cost to attribute a refusal to: prompt plus declared
+    /// output only — assumed output is not evidence about the
+    /// provider's token ceiling.
+    pub fn attribution_tokens(&self) -> u64 {
+        if self.output_declared { self.total() } else { self.prompt_tokens }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Allowed,
@@ -1169,18 +1213,35 @@ impl QuotaTracker {
         now_ms: u64,
         reserved_tokens: u64,
     ) -> Arc<Permit> {
+        self.acquire_with_token_reserve(
+            provider,
+            account_key,
+            now_ms,
+            TokenReserve::declared(reserved_tokens, 0),
+        )
+    }
+
+    /// [`QuotaTracker::acquire_with_reservation`] with a split
+    /// prompt/output reserve (see [`TokenReserve`]).
+    pub fn acquire_with_token_reserve(
+        &self,
+        provider: &str,
+        account_key: &str,
+        now_ms: u64,
+        reserve: TokenReserve,
+    ) -> Arc<Permit> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let sets = self.budget_sets(&limits, provider, account_key);
         if sets.is_empty() {
             return Permit::untracked(self.clone());
         }
         let mut state = self.lock_state();
-        let charges = self.charge_all(&mut state, sets, now_ms, reserved_tokens);
+        let charges = self.charge_all(&mut state, sets, now_ms, reserve);
         Arc::new(Permit {
             tracker: self.clone(),
             charges,
             released: AtomicBool::new(false),
-            reserved_tokens,
+            reserved_tokens: reserve.total(),
         })
     }
 
@@ -1224,6 +1285,26 @@ impl QuotaTracker {
         now_ms: u64,
         reserved_tokens: u64,
     ) -> Result<Arc<Permit>, Verdict> {
+        self.try_acquire_with_token_reserve(
+            provider,
+            account_key,
+            now_ms,
+            TokenReserve::declared(reserved_tokens, 0),
+        )
+    }
+
+    /// [`QuotaTracker::try_acquire_with_reservation`] with a split
+    /// prompt/output reserve (see [`TokenReserve`]): the fit test and
+    /// the admission charge both use the per-cap effective reserve,
+    /// so an assumed output cannot brick a small token cap while a
+    /// declared `max_tokens` still fits exactly.
+    pub fn try_acquire_with_token_reserve(
+        &self,
+        provider: &str,
+        account_key: &str,
+        now_ms: u64,
+        reserve: TokenReserve,
+    ) -> Result<Arc<Permit>, Verdict> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let sets = self.budget_sets(&limits, provider, account_key);
         if sets.is_empty() {
@@ -1240,7 +1321,7 @@ impl QuotaTracker {
             }
             verdict = combine_verdicts(
                 verdict,
-                verdict_for_reservation(entry, limiters, now_ms, reserved_tokens),
+                verdict_for_reservation(entry, limiters, now_ms, reserve),
             );
         }
         if verdict != Verdict::Allowed {
@@ -1248,12 +1329,12 @@ impl QuotaTracker {
         }
         // Charged with the same guard that decided: no other request can slip
         // into the slot this call just admitted to.
-        let charges = self.charge_all(&mut state, sets, now_ms, reserved_tokens);
+        let charges = self.charge_all(&mut state, sets, now_ms, reserve);
         Ok(Arc::new(Permit {
             tracker: self.clone(),
             charges,
             released: AtomicBool::new(false),
-            reserved_tokens,
+            reserved_tokens: reserve.total(),
         }))
     }
 
@@ -1266,7 +1347,7 @@ impl QuotaTracker {
         state: &mut HashMap<String, AccountState>,
         sets: Vec<(String, Vec<Limiter>)>,
         now_ms: u64,
-        reserved_tokens: u64,
+        reserve: TokenReserve,
     ) -> Vec<PermitCharge> {
         let mut charges = Vec::with_capacity(sets.len());
         for (key, limiters) in sets {
@@ -1284,7 +1365,7 @@ impl QuotaTracker {
                 match limiter.metric {
                     Metric::Requests => counter.add(bucket, 1),
                     Metric::Tokens => {
-                        let amount = limiter.charge_amount(reserved_tokens);
+                        let amount = limiter.reserve_amount(&reserve);
                         if amount > 0 {
                             counter.add(bucket, amount);
                             reserved_buckets.push(Some(bucket));
@@ -1554,10 +1635,10 @@ fn verdict_for_reservation(
     entry: &mut AccountState,
     limiters: &[Limiter],
     now_ms: u64,
-    reserved_tokens: u64,
+    reserve: TokenReserve,
 ) -> Verdict {
     let verdict = verdict_for(entry, limiters, now_ms);
-    if verdict != Verdict::Allowed || reserved_tokens == 0 {
+    if verdict != Verdict::Allowed || reserve.total() == 0 {
         return verdict;
     }
     let mut worst: Option<(u64, &'static str)> = None;
@@ -1573,11 +1654,16 @@ fn verdict_for_reservation(
             continue;
         };
         let used = counter.used(now_ms);
+        let charge = limiter.reserve_amount(&reserve);
         // Empty window: admit one oversize request rather than
         // deadlocking a budget smaller than a single estimate.
-        if used > 0 && used.saturating_add(limiter.charge_amount(reserved_tokens)) > limiter.limit
-        {
-            let retry_after_ms = counter.retry_after(limiter, now_ms);
+        if used > 0 && charge > 0 && used.saturating_add(charge) > limiter.limit {
+            // Wait until usage falls far enough for THIS reserve to
+            // fit, not merely below the limit: retry_after alone
+            // assumed used >= limit and answered ~1s for a fit
+            // denial on a 60s window, looping clients into the wall.
+            let threshold = limiter.limit.saturating_sub(charge).saturating_add(1);
+            let retry_after_ms = counter.retry_after_below(limiter, now_ms, threshold);
             if worst.is_none_or(|(known, _)| retry_after_ms > known) {
                 worst = Some((retry_after_ms, limiter.name));
             }
@@ -1682,6 +1768,20 @@ impl Limiter {
                 }
             }
         }
+    }
+
+    /// Admission charge for a split reserve in this limiter's counter
+    /// units: declared output in full; assumed output capped at a
+    /// tenth of this limit (plus the prompt charge), so a default
+    /// reserve cannot brick a small cap. Converted units cap in
+    /// counter units, which is the same fraction of the budget.
+    fn reserve_amount(&self, reserve: &TokenReserve) -> u64 {
+        if reserve.output_declared {
+            return self.charge_amount(reserve.total());
+        }
+        let prompt_charge = self.charge_amount(reserve.prompt_tokens);
+        let assumed_cap = prompt_charge.saturating_add((self.limit / 10).max(1));
+        self.charge_amount(reserve.total()).min(assumed_cap)
     }
 
     /// Counter value back in display units (whole neurons/dollars).
@@ -1998,6 +2098,14 @@ impl Counter {
     /// Milliseconds until the counter would fall below `limit`, assuming no
     /// further usage. Advisory: callers sleep this long and re-check.
     fn retry_after(&mut self, limiter: &Limiter, now_ms: u64) -> u64 {
+        self.retry_after_below(limiter, now_ms, limiter.limit)
+    }
+
+    /// Milliseconds until usage falls below `threshold`. The fit
+    /// test needs a lower threshold than the limit itself (room for
+    /// the incoming reserve), and asking only for below-limit on a
+    /// partly-spent window answered the oldest bucket's exit — ~now.
+    fn retry_after_below(&mut self, limiter: &Limiter, now_ms: u64, threshold: u64) -> u64 {
         if self.shape.window == Window::Month {
             return month_retry_after(self.shape.month_anchor_day, now_ms);
         }
@@ -2018,7 +2126,7 @@ impl Counter {
         let mut remaining = self.used(now_ms);
         for offset in (0..self.shape.span as i64).rev() {
             remaining = remaining.saturating_sub(self.ring.get(key - offset));
-            if remaining < limiter.limit {
+            if remaining < threshold {
                 return rolling_exit_ms(
                     key - offset,
                     self.shape.span,
@@ -2387,6 +2495,64 @@ mod tests {
         limits.pools.push(pool("dup", &["a"], LimitSet::default()));
         limits.pools.push(pool("dup", &["b"], LimitSet::default()));
         assert!(limits.validate().is_err(), "duplicate pool ids");
+    }
+
+    #[test]
+    fn small_tpm_cap_assumed_reserve_serves_and_fit_ra_is_window() {
+        // Roxy r28: rpm5/tpm50, 10tok/req, no max_tokens served 1
+        // then 429 RA1 (reserve = whole cap; fit RA assumed
+        // used>=limit). Assumed output now caps at cap/10 and the
+        // fit RA waits for room for the reserve.
+        let mut set = LimitSet::default();
+        set.rpm = Some(5);
+        set.tpm = Some(50);
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 30);
+        for i in 0..5 {
+            let permit = tracker
+                .try_acquire_with_token_reserve(
+                    P, "acct", now + i, TokenReserve::assumed(5, 4096),
+                )
+                .unwrap_or_else(|v| panic!("request {} must serve: {v:?}", i + 1));
+            permit.release_at(now + i, 5, 5);
+        }
+        // Declared reserve larger than remaining: RA is the window
+        // drain (~60s), never ~1s.
+        let mut set = LimitSet::default();
+        set.tpm = Some(50);
+        let tracker = tracker_for(set);
+        let permit = tracker.try_acquire(P, "acct", now).unwrap();
+        permit.release_at(now, 10, 0);
+        match tracker.try_acquire_with_token_reserve(
+            P, "acct", now, TokenReserve::declared(5, 59),
+        ) {
+            Err(Verdict::Exhausted { retry_after_ms, limit }) => {
+                assert_eq!(limit, "tpm");
+                assert!(retry_after_ms > 30_000, "fit RA {retry_after_ms}ms lies");
+            }
+            other => panic!("declared oversize reserve must refuse: {:?}", other.map(|_| ())),
+        }
+        // Reserve > whole quota, empty window: admit once, then RA
+        // is the window drain for successors.
+        let mut set = LimitSet::default();
+        set.tpm = Some(50);
+        let tracker = tracker_for(set);
+        let permit = tracker
+            .try_acquire_with_token_reserve(P, "acct", now, TokenReserve::declared(5, 100_000))
+            .expect("empty window admits one oversize request");
+        permit.release_at(now, 5, 5);
+        match tracker.try_acquire_with_token_reserve(
+            P, "acct", now, TokenReserve::declared(5, 100_000),
+        ) {
+            Err(Verdict::Exhausted { retry_after_ms, .. }) => {
+                assert!(retry_after_ms > 30_000, "RA {retry_after_ms}ms");
+            }
+            other => panic!("second oversize must refuse: {:?}", other.map(|_| ())),
+        }
+        // Declared zero output reserves prompt only.
+        assert_eq!(TokenReserve::declared(5, 0).effective_for_cap(50), 5);
+        assert_eq!(TokenReserve::assumed(5, 4096).effective_for_cap(1000), 105);
+        assert_eq!(TokenReserve::declared(5, 100_000).effective_for_cap(1000), 100_005);
     }
 
     #[test]

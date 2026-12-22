@@ -1926,7 +1926,7 @@ pub fn mask_request(
     body: &mut Value,
     inject_note: bool,
 ) -> Result<Option<MaskOutcome>, ApiError> {
-    let key_id = crate::server::auth::bearer_of(headers)
+    let key_id = crate::server::auth::inference_key_of(headers)
         .and_then(|k| state.api_keys.by_key(&k))
         .map(|e| e.id);
     let (cfg, enabled, mode) = state.secret_redaction.effective(key_id.as_deref());

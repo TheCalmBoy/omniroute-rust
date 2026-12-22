@@ -177,6 +177,10 @@ pub struct HistoryRecord {
     pub stream: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<String>,
+    /// See `RequestLogEntry::is_fallback`; `None` on rows that predate
+    /// the field or were imported (unknown, not `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_fallback: Option<bool>,
     /// Dedupe identity for rows imported from another gateway
     /// (`ts-import:<sha256>`); `None` for native rows. Unique when set,
     /// so re-importing the same backup inserts nothing twice, and
@@ -222,6 +226,7 @@ impl HistoryRecord {
             neurons: entry.neurons,
             stream: entry.stream,
             selection_reason: entry.selection_reason.clone(),
+            is_fallback: entry.is_fallback,
             source_key: None,
             request_id: entry.request_id.clone(),
         }
@@ -267,6 +272,7 @@ impl HistoryRecord {
             neurons: self.neurons,
             stream: self.stream,
             selection_reason: self.selection_reason.clone(),
+            is_fallback: self.is_fallback,
             request_id: self.request_id.clone(),
         }
     }
@@ -1171,9 +1177,14 @@ impl HistoryWriter {
             dropped: self.counters.dropped.load(Ordering::Relaxed),
             pruned: self.counters.pruned.load(Ordering::Relaxed),
             retention_days: self.retention_days.load(Ordering::Relaxed),
+            // Main file + WAL sidecar: the WAL was invisible here, so
+            // footprint could exceed max_bytes while stats showed room.
             db_bytes: std::fs::metadata(self.dir.join(DB_FILE))
                 .map(|m| m.len())
-                .unwrap_or(0),
+                .unwrap_or(0)
+                + std::fs::metadata(self.dir.join(format!("{DB_FILE}-wal")))
+                    .map(|m| m.len())
+                    .unwrap_or(0),
             max_bytes: history_max_bytes(),
             backend: self.backend.as_str(),
         }
@@ -1242,6 +1253,17 @@ fn u64_of(v: i64) -> u64 {
     v.max(0) as u64
 }
 
+/// WAL sidecar bound: 8 MB normally, but never above a finite
+/// history size cap (a 1 MB cap left a 1.17 MB WAL beside a 0.83 MB
+/// database). Floor keeps tiny caps from thrashing checkpoint/reset.
+fn journal_size_limit_bytes(max_bytes: u64) -> i64 {
+    if max_bytes == u64::MAX {
+        8 * 1024 * 1024
+    } else {
+        max_bytes.clamp(64 * 1024, 8 * 1024 * 1024) as i64
+    }
+}
+
 /// Open one connection with the spike's pragmas: WAL, synchronous=NORMAL,
 /// 1 MB page cache (RSS budget: writer + shared + up to four pooled
 /// readers each carry one), busy timeout for the writer/reader pair.
@@ -1253,15 +1275,16 @@ fn open_connection(path: &Path) -> DbResult<Connection> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     // auto_vacuum must be set before tables exist to take effect without a
     // full VACUUM; harmless on an existing database.
-    conn.execute_batch(
+    conn.execute_batch(&format!(
         "PRAGMA auto_vacuum = INCREMENTAL;
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = -1024;
          PRAGMA temp_store = MEMORY;
          PRAGMA wal_autocheckpoint = 256;
-         PRAGMA journal_size_limit = 8388608;",
-    )?;
+         PRAGMA journal_size_limit = {};",
+        journal_size_limit_bytes(history_max_bytes())
+    ))?;
     Ok(conn)
 }
 
@@ -1294,6 +1317,7 @@ const HISTORY_COLUMNS: &[(&str, &str)] = &[
     ("selection_reason", "TEXT"),
     ("source_key", "TEXT"),
     ("request_id", "TEXT NOT NULL DEFAULT ''"),
+    ("is_fallback", "INTEGER"),
 ];
 
 /// Facet dimension value expressions, index-aligned with
@@ -1803,9 +1827,9 @@ const INSERT_HISTORY: &str = "INSERT OR IGNORE INTO history (
     account, requester, endpoint, reasoning_effort, client_ip, status,
     latency_ms, tokens_saved, compressed, prompt_tokens, completion_tokens,
     cache_read_tokens, cache_write_tokens, reasoning_tokens, neurons,
-    stream, selection_reason, source_key, request_id
+    stream, selection_reason, source_key, request_id, is_fallback
 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,\
-?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)";
+?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)";
 
 /// Insert one history row; `true` when a row landed, `false` when the
 /// `(boot, seq)` unique index absorbed a duplicate.
@@ -1841,6 +1865,7 @@ fn insert_history(conn: &Connection, r: &HistoryRecord) -> rusqlite::Result<bool
             r.selection_reason,
             r.source_key,
             r.request_id,
+            r.is_fallback.map(|v| v as i64),
         ],
     )?;
     Ok(n > 0)
@@ -1865,7 +1890,7 @@ const HISTORY_SELECT: &str = "SELECT v, seq, boot, ts_ms, model, combo, \
     reasoning_effort, client_ip, status, latency_ms, tokens_saved, \
     compressed, prompt_tokens, completion_tokens, cache_read_tokens, \
     cache_write_tokens, reasoning_tokens, neurons, stream, \
-    selection_reason, source_key, request_id FROM history";
+    selection_reason, source_key, request_id, is_fallback FROM history";
 
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<HistoryRecord> {
     row_to_record_iso(row, true)
@@ -1905,6 +1930,7 @@ fn row_to_record_iso(row: &rusqlite::Row, with_iso: bool) -> rusqlite::Result<Hi
         neurons: row.get(23)?,
         stream: row.get::<_, i64>(24)? != 0,
         selection_reason: row.get(25)?,
+        is_fallback: row.get::<_, Option<i64>>(28)?.map(|v| v != 0),
         source_key: row.get(26)?,
         request_id: row.get(27)?,
     })
@@ -2875,6 +2901,7 @@ fn run_sqlite_writer(
                         record.selection_reason,
                         record.source_key,
                         record.request_id,
+                        record.is_fallback.map(|v| v as i64),
                     ])? as u64;
                 }
             }
@@ -2934,6 +2961,9 @@ fn run_sqlite_writer(
                         Ok(Msg::Record(record)) => batch.push(*record),
                         Ok(Msg::Flush(ack)) => {
                             commit(&mut conn, &mut batch, &counters);
+                            if let Some(c) = conn.as_ref() {
+                                checkpoint_wal(c, true);
+                            }
                             let _ = ack.send(());
                         }
                         Err(_) => break,
@@ -2942,7 +2972,13 @@ fn run_sqlite_writer(
                 commit(&mut conn, &mut batch, &counters);
             }
             Ok(Msg::Flush(ack)) => {
+                // Shutdown flush also folds/truncates the WAL: process
+                // exit does not reliably drop the writer channel, so
+                // the disconnect checkpoint alone left the sidecar.
                 commit(&mut conn, &mut batch, &counters);
+                if let Some(c) = conn.as_ref() {
+                    checkpoint_wal(c, true);
+                }
                 let _ = ack.send(());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -3187,7 +3223,7 @@ pub fn import_history_rows_progress(
     let mut inserted = 0usize;
     {
         // Multi-row VALUES batches through one prepared statement per
-        // batch size: 28 columns x 200 rows = 5600 params, well under
+        // batch size: 29 columns x 200 rows = 5800 params, well under
         // SQLite's limit, and ~1400 statements for 283k rows instead
         // of 283k prepare/execute round trips.
         const BATCH: usize = 200;
@@ -3266,6 +3302,10 @@ pub fn import_history_rows_progress(
                             rusqlite::types::Value::Text,
                         ),
                         rusqlite::types::Value::Text(r.request_id.clone()),
+                        r.is_fallback.map_or(
+                            rusqlite::types::Value::Null,
+                            |v| rusqlite::types::Value::Integer(v as i64),
+                        ),
                     ]
                 })
                 .collect();
@@ -3773,6 +3813,7 @@ mod tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         }
     }
@@ -3825,6 +3866,29 @@ mod tests {
         assert_eq!(back.status, original.status);
         assert_eq!(back.prompt_tokens, original.prompt_tokens);
         assert_eq!(back.completion_tokens, original.completion_tokens);
+    }
+
+    #[test]
+    fn is_fallback_persists_true_false_and_unknown_distinctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        for (i, verdict) in [Some(true), Some(false), None].into_iter().enumerate() {
+            let mut e = entry(now_ms() + i as u128, 200, 1, 1);
+            e.is_fallback = verdict;
+            w.record(&e);
+        }
+        w.flush();
+        let recs = w.recent(3);
+        let verdicts: Vec<Option<bool>> = recs.iter().map(|r| r.is_fallback).collect();
+        assert_eq!(verdicts, vec![Some(true), Some(false), None]);
+        // Unknown is absent on the wire, never a fabricated false; a
+        // legacy row without the field deserializes as unknown.
+        let unknown = serde_json::to_value(&recs[2]).unwrap();
+        assert!(unknown.get("is_fallback").is_none(), "{unknown}");
+        let legacy: HistoryRecord =
+            serde_json::from_value(unknown).unwrap();
+        assert_eq!(legacy.is_fallback, None);
+        assert_eq!(recs[0].to_entry().is_fallback, Some(true));
     }
 
     #[test]
@@ -3890,6 +3954,19 @@ mod tests {
             .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
             .unwrap();
         assert_eq!(autocheckpoint, 256);
+    }
+
+    #[test]
+    fn r30f_journal_limit_never_exceeds_finite_history_cap() {
+        // Numeric oracle from the report: 1 MB cap -> 1 MB WAL bound,
+        // not the fixed 8 MB; unlimited/default keep 8 MB.
+        assert_eq!(journal_size_limit_bytes(1024 * 1024), 1024 * 1024);
+        assert_eq!(journal_size_limit_bytes(u64::MAX), 8 * 1024 * 1024);
+        assert_eq!(
+            journal_size_limit_bytes(DEFAULT_HISTORY_MAX_BYTES),
+            8 * 1024 * 1024
+        );
+        assert_eq!(journal_size_limit_bytes(1024), 64 * 1024);
     }
 
     #[test]

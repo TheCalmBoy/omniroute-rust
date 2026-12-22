@@ -1494,10 +1494,10 @@ pub async fn logs_export(
         }
     };
     if format == "csv" {
-        let mut out = String::from("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream\n");
+        let mut out = String::from("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream,is_fallback\n");
         for r in &rows {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 csv_cell(&r.id),
                 r.ts_ms,
                 csv_cell(&r.model),
@@ -1510,7 +1510,8 @@ pub async fn logs_export(
                 r.completion_tokens,
                 r.tokens_saved,
                 r.compressed,
-                r.stream
+                r.stream,
+                r.is_fallback.map_or("", |v| if v { "true" } else { "false" })
             ));
         }
         return (
@@ -2862,6 +2863,7 @@ pub struct AnalyticsRow<'a> {
     pub neurons: f64,
     pub stream: bool,
     pub selection_reason: Option<&'a str>,
+    pub is_fallback: Option<bool>,
 }
 
 impl<'a> From<&'a crate::history::HistoryRecord> for AnalyticsRow<'a> {
@@ -2890,6 +2892,7 @@ impl<'a> From<&'a crate::history::HistoryRecord> for AnalyticsRow<'a> {
             neurons: r.neurons,
             stream: r.stream,
             selection_reason: r.selection_reason.as_deref(),
+            is_fallback: r.is_fallback,
         }
     }
 }
@@ -2920,6 +2923,7 @@ impl<'a> From<&'a crate::state::RequestLogEntry> for AnalyticsRow<'a> {
             neurons: e.neurons,
             stream: e.stream,
             selection_reason: e.selection_reason.as_deref(),
+            is_fallback: e.is_fallback,
         }
     }
 }
@@ -2952,6 +2956,7 @@ impl AnalyticsRow<'_> {
             neurons: self.neurons,
             stream: self.stream,
             selection_reason: self.selection_reason.map(str::to_string),
+            is_fallback: self.is_fallback,
             request_id: String::new(),
         }
     }
@@ -2982,6 +2987,7 @@ impl AnalyticsRow<'_> {
         self.neurons.to_bits().hash(&mut h);
         self.stream.hash(&mut h);
         self.selection_reason.hash(&mut h);
+        self.is_fallback.hash(&mut h);
         h.finish()
     }
 }
@@ -4515,6 +4521,7 @@ mod observability_tests {
             neurons: 0.0,
             stream: ts % 3 == 0,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         }
     }
@@ -4846,6 +4853,7 @@ mod combo_log_filter_tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         }
     }
@@ -4917,6 +4925,7 @@ mod combo_attribution_tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         }
     }
@@ -5191,6 +5200,7 @@ fn analytics_test_entry(
         neurons: 0.0,
         stream: false,
         selection_reason: None,
+        is_fallback: None,
         request_id: String::new(),
     }
 }

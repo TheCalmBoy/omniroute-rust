@@ -52,11 +52,16 @@ cd omniroute-rust
 cargo build --release --locked
 
 export OPENAI_API_KEY=sk-...        # or add keys later in the dashboard
+# Inference requires a gateway API key of your own (not the provider key
+# above). Generate one; clients send it as a Bearer token. Keep the value:
+# you need the same one in the terminal you run `curl` from.
+export OMNIROUTE_API_KEY="$(openssl rand -hex 24)"
 ./target/release/omniroute serve    # http://127.0.0.1:20129
 ```
 
 `serve` runs in the foreground and holds that terminal; run the `curl`
-examples below from a second terminal (or background it with `&` and stop
+examples below from a second terminal, with `OMNIROUTE_API_KEY` exported
+there to the same value (or background it with `&` and stop
 it later with `./target/release/omniroute stop`). `<PROVIDER>_API_KEY`
 environment variables (above: `OPENAI_API_KEY`) are read at boot, so set a
 real key before starting — or add the connection in the dashboard instead.
@@ -71,6 +76,7 @@ Make a request (OpenAI-shaped):
 
 ```bash
 curl http://127.0.0.1:20129/v1/chat/completions \
+  -H "authorization: Bearer $OMNIROUTE_API_KEY" \
   -H 'content-type: application/json' \
   -d '{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}'
 ```
@@ -110,8 +116,18 @@ your own machine, reachable only by you:
   lane) is refused with a clear error; the loopback dashboard/login still
   works so you can create the first key on the API keys page. Placeholder
   master keys (`sk-...`, `xxx`, repeated characters, under 16 chars) are
-  treated as unset with a loud warning. An operator dashboard session can
+  treated as unset with a loud warning. Send the key as
+  `Authorization: Bearer <key>` or Anthropic-native `x-api-key: <key>`
+  (inference only — `x-api-key` never grants management access; if both
+  headers are sent, the Bearer decides). An operator dashboard session can
   still call inference (the Playground).
+- **Per-key provider access:** a dashboard API key can carry an
+  `allowedProviders` list (API keys page / `POST|PATCH /v1/api-keys`).
+  Empty means every provider; a non-empty list is deny-by-default —
+  explicit `provider/model` calls, combo/auto fallback, search and
+  passthrough surfaces, and `/v1/models` all stay inside the list
+  (403 `provider_not_allowed` otherwise). It is independent of the
+  model allow list; with both set, both must admit.
 - **Dashboard password starts as `CHANGEME`** until changed (a banner nags
   until then), and the default only logs in from loopback — remote
   default-password login is refused. Real passwords persist as
@@ -124,7 +140,8 @@ your own machine, reachable only by you:
   state-changing requests are refused unless CORS-allowlisted.
 - **Provider base URLs are public-only by default.** Internal/loopback/LAN
   endpoints need the per-connection *Allow internal address* opt-in (operator
-  session or master key only; admin API keys cannot arm one, and the opt-in
+  session or master key only; admin API keys cannot arm one, modify or
+  delete an already-opted-in internal connection, and the opt-in
   never spreads to sibling accounts or legacy records). At dial time a
   public hostname resolving to an internal address is refused (DNS
   rebinding), so a public DDNS name pointing at your LAN will not work even
@@ -170,7 +187,10 @@ Implemented (gateway core):
   reported as truncated, not as a clean completion.
 - Combo routing with fallback, circuit breakers, rate-limit queueing,
   quota tracking (local counters, learned limits, shared pools, and
-  upstream quota probes where the provider exposes them).
+  upstream quota probes where the provider exposes them). Served
+  responses name the serving provider and whether it was a fallback
+  (`routing_info` body field / `x-omniroute-*` headers; log rows carry
+  `is_fallback`) — see [docs/routing-info.md](docs/routing-info.md).
 - Dashboard, API-key and provider-connection management, usage/logs/audit,
   backup/restore, import of an original OmniRoute backup/SQLite database.
 - Read-only MCP server, token compression, free-provider catalog with
@@ -443,9 +463,10 @@ variables the code actually reads are listed.
 | `OMNIROUTE_MAX_BODY_BYTES` | 33554432 (32 MiB) | Request body cap for the whole router (`[server] max_body_bytes` in toml is the fallback) |
 | `OMNIROUTE_ADMIN_PASSWORD` | unset | Pins the dashboard admin password on every boot (otherwise first-install default `CHANGEME` until changed; the default only logs in from loopback) |
 | `OMNIROUTE_ALLOWED_HOSTS` | unset | Extra `Host` header names accepted by the DNS-rebinding guard (comma-separated, `*.example.com` for subdomains). Loopback/private IPs, the bind host, and CORS-origin hosts always pass; the guard applies to Bearer-authenticated requests too |
+| `OMNIROUTE_TRUSTED_PROXIES` | unset | Reverse-proxy peer IPs/CIDRs whose `X-Forwarded-*` headers may be trusted (comma-separated). Loopback peers are always trusted; any other peer's forwarded headers are ignored unless listed here |
 | `OMNIROUTE_BACKUP_KEEP` | 10 | Backup snapshots kept under `/v1/backup` (0 disables pruning) |
 | `RUST_LOG` / `OMNIROUTE_LOG` | info | Log filter (tracing env-filter syntax) for `serve`; `RUST_LOG` wins, `OMNIROUTE_LOG` also reads from the `.env` layers. Prefer `info,omniroute_rust=debug` over bare `debug`, which also enables dependency internals that may log upstream request detail |
-| `OMNIROUTE_API_KEY` | unset | When set, /v1/* requires a Bearer key |
+| `OMNIROUTE_API_KEY` | unset | Static master gateway key clients send as `Authorization: Bearer <key>` on /v1/* (inference always requires this or a dashboard-issued key; placeholders under 16 chars count as unset) |
 | `OMNIROUTE_REDACTION_VAULT_PASSPHRASE` | unset | Optional passphrase for the persistent encrypted secret-redaction vault (storage `encrypted` in the security panel). Normally set in the dashboard settings instead, where it is held in memory only and re-entered after a restart; this env var unlocks at startup. Never stored; entries are unrecoverable if it is lost or changed |
 | `OMNIROUTE_REDACTION_VAULT_KEY` | unset | Alternative to the passphrase: base64/hex 32-byte vault key. Set only one of the two |
 | `REQUEST_TIMEOUT_MS` | 600000 | Upstream total timeout |
@@ -473,8 +494,9 @@ variables the code actually reads are listed.
 | `OMNIROUTE_EXTRA_CA_CERT` | unset | PEM bundle of extra root CA(s) for providers behind a private CA (added to the bundled roots on dispatch clients) |
 | `OMNIROUTE_MODEL_CATALOG_TTL_HOURS` | 24 | Refresh the catalog when older than this |
 | `OMNIROUTE_MODEL_CATALOG_URL` | https://models.dev/api.json | Upstream capability catalog |
-| `OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY` | unset | Opt-in Artificial Analysis quality term for the `decision` strategy (operator's own key; unset = off, see `docs/aa-quality.md`) |
-| `OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE` | true | Daily background revalidation of the Artificial Analysis snapshot (max 5 requests/day) |
+| `OMNIROUTE_FREE_CATALOG_SYNC_URL` | mnfst `data.json` on GitHub raw | Free-catalog sync source override (self-hosted mirror); setting it alone never enables sync — the persisted dashboard opt-in does |
+| `OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY` | unset | Opt-in Artificial Analysis quality term for the `decision` strategy (operator's own key; unset = off, see `docs/aa-quality.md`). Aliases, in precedence order after this name: `ARTIFICIAL_ANALYSIS_API_KEY`, then `OMNIROUTE_AA_API_KEY` |
+| `OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE` | true | Daily background revalidation of the Artificial Analysis snapshot (max 5 requests/day). Alias: `OMNIROUTE_AA_QUALITY_AUTOUPDATE` |
 | `OMNIROUTE_OPENCODE_FREE_AUTOUPDATE` | true | Discover the anonymous OpenCode Zen free roster from the live directory |
 | `OMNIROUTE_OPENCODE_FREE_TTL_SECONDS` | 43200 | Live-directory refresh cadence (12h) |
 | `OMNIROUTE_OPENCODE_FREE_URL` | https://opencode.ai/zen | Zen base used by the free-lane discovery |
@@ -497,7 +519,11 @@ variables the code actually reads are listed.
 | `OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE` | true | Refresh provider-connection models from each upstream `/models` |
 | `OMNIROUTE_PROVIDER_SYNC_TTL_SECONDS` | 14400 | Provider-model sync cadence in seconds (default 4h; sub-hour values work for smoke tests) |
 | `OMNIROUTE_PROVIDER_SYNC_TTL_HOURS` | — | Coarse fallback cadence used only when the seconds variable is unset |
-| `OMNIROUTE_CORS_ALLOWED_ORIGINS` | unset | Extra browser origins allowed by CORS, comma-separated `scheme://host[:port]` (loopback dev origins are always allowed; no allow-any) |
+| `OMNIROUTE_CORS_ALLOWED_ORIGINS` | unset | Extra browser origins allowed by CORS, comma-separated `scheme://host[:port]` (loopback dev origins are always allowed; no allow-any). Alias: `ALLOWED_ORIGINS` |
+| `OMNIROUTE_HISTORY_RETENTION_DAYS` | 30 | Request-history retention window in days (process environment only; clamped 1-3650) |
+| `OMNIROUTE_HISTORY_MAX_MB` | 4096 | Size backstop for `history.db` in MiB (0 = unlimited; imported history is exempt from size pruning) |
+| `OPENCODE_GO_API_KEY` | unset | Fallback OpenCode Go credential for subscription-usage discovery when no managed connection exists |
+| `CODEX_CLIENT_VERSION` / `ANTIGRAVITY_CLIENT_VERSION` | bundled | Client-version strings sent by the Codex / Antigravity subscription adapters |
 | `OMNIROUTE_SHUTDOWN_GRACE_SECONDS` | 10 | Grace period for in-flight requests on shutdown (0–60) |
 | `CODEX_OAUTH_CLIENT_ID` | unset | Operator-supplied OAuth client for the Codex subscription adapter (required only if that adapter is enabled; none bundled) |
 | `ANTIGRAVITY_OAUTH_CLIENT_ID` / `ANTIGRAVITY_OAUTH_CLIENT_SECRET` | unset | Operator-supplied OAuth client for the Antigravity subscription adapter (required only if enabled; none bundled) |
@@ -516,7 +542,7 @@ cargo test                    # unit + integration/probe suites (mock upstream, 
 cargo clippy --all-targets    # exits 0; pre-existing warnings remain (not -D warnings clean)
 ```
 
-CI (`.github/workflows/ci.yml`) runs `cargo test --locked --all-features` on
+CI (`.github/workflows/ci.yml`) runs `cargo test --locked` on
 every push and pull request; that run is the authoritative result.
 
 ## License

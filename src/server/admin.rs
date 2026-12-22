@@ -332,7 +332,8 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
     json!({
         "id": k.id, "name": k.name, "key": key_display, "role": k.role,
         "modelAccessMode": k.model_access_mode, "allowedModels": k.allowed_models,
-        "allowedCombos": k.allowed_combos, "noLog": k.no_log,
+        "allowedCombos": k.allowed_combos, "allowedProviders": k.allowed_providers,
+        "noLog": k.no_log,
         "allowUsageCommand": k.allow_usage_command,
         "usageLimitEnabled": k.usage_limit_enabled,
         "dailyUsageLimitUsd": k.daily_usage_limit_usd,
@@ -470,6 +471,7 @@ fn patch_response(
                 "modelAccessMode": e.model_access_mode,
                 "allowedModels": e.allowed_models,
                 "allowedCombos": e.allowed_combos,
+                "allowedProviders": e.allowed_providers,
             },
         }),
         None => json!({
@@ -485,6 +487,37 @@ fn requested_mode_is_not_restricted(body: &Value) -> bool {
         .or_else(|| body.get("model_access_mode"))
         .and_then(|v| v.as_str())
         != Some("restricted")
+}
+
+/// Validate a raw `allowedProviders` list: bare provider ids only
+/// (a trailing `/*` is tolerated and normalized away), at most 256
+/// entries of at most 128 chars. A `provider/model` entry here would
+/// never match a provider and would silently deny everything, so it
+/// is a 400 naming the entry instead.
+fn validate_allowed_providers(list: &[String]) -> Result<(), crate::errors::ApiError> {
+    if list.len() > 256 {
+        return Err(crate::errors::ApiError::new(
+            400,
+            "allowedProviders accepts at most 256 providers",
+        ));
+    }
+    for entry in list {
+        let id = entry.trim();
+        let bare = id.strip_suffix("/*").unwrap_or(id);
+        if bare.is_empty()
+            || bare.chars().count() > 128
+            || bare.contains('/')
+            || bare.chars().any(char::is_whitespace)
+        {
+            return Err(crate::errors::ApiError::new(
+                400,
+                format!(
+                    "allowedProviders entry '{entry}' is not a bare provider id (expected e.g. \"openai\", not \"openai/model\")"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `POST /v1/api-keys` {name?, role?} — full secret shown once.
@@ -507,6 +540,7 @@ pub async fn api_keys_create(
         "name", "role", "type", "enabled",
         "modelAccessMode", "model_access_mode",
         "allowedModels", "allowed_models", "allowedCombos", "allowed_combos",
+        "allowedProviders", "allowed_providers",
         "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
         "usageLimitEnabled", "usage_limit_enabled",
         "dailyUsageLimitUsd", "daily_usage_limit_usd",
@@ -548,7 +582,10 @@ pub async fn api_keys_create(
             }
         }
     }
-    for field in ["allowedModels", "allowed_models", "allowedCombos", "allowed_combos"] {
+    for field in [
+        "allowedModels", "allowed_models", "allowedCombos", "allowed_combos",
+        "allowedProviders", "allowed_providers",
+    ] {
         if let Some(v) = body.get(field) {
             if !v.is_array() {
                 return crate::errors::ApiError::new(
@@ -629,6 +666,7 @@ pub async fn api_keys_create(
     for (camel, snake) in [
         ("allowedModels", "allowed_models"),
         ("allowedCombos", "allowed_combos"),
+        ("allowedProviders", "allowed_providers"),
     ] {
         if let Some(arr) = scoping_arr(camel, snake) {
             if arr.iter().any(|v| v.as_str().is_none()) {
@@ -656,6 +694,14 @@ pub async fn api_keys_create(
     };
     let allowed_models = clean_list(scoping_arr("allowedModels", "allowed_models"));
     let allowed_combos = clean_list(scoping_arr("allowedCombos", "allowed_combos"));
+    // Provider access is independent of modelAccessMode (empty = all
+    // providers; non-empty = deny-by-default), so unlike the model
+    // lists it needs no "restricted" mode and is enforced for admin
+    // keys too.
+    let allowed_providers = clean_list(scoping_arr("allowedProviders", "allowed_providers"));
+    if let Err(e) = validate_allowed_providers(&allowed_providers) {
+        return e.into();
+    }
     // An allow list next to mode "all" is inactive scope the operator
     // believes is enforced. Reject it; restricted is the enforcing mode.
     if requested_mode != Some("restricted")
@@ -708,12 +754,13 @@ pub async fn api_keys_create(
             .or_else(|| body.get(snake))
             .and_then(|x| x.as_f64())
     };
-    let entry = match state.api_keys.try_create(
+    let entry = match state.api_keys.try_create_scoped(
         name,
         role,
         requested_mode,
         allowed_models,
         allowed_combos,
+        allowed_providers,
         bool_field("noLog", "no_log"),
         bool_field("allowUsageCommand", "allow_usage_command"),
         bool_field("usageLimitEnabled", "usage_limit_enabled"),
@@ -739,10 +786,11 @@ pub async fn api_keys_create(
     state.audit(
         "api_key.create",
         format!(
-            "name={name} role={role} mode={:?} models={:?} combos={:?}",
+            "name={name} role={role} mode={:?} models={:?} combos={:?} providers={:?}",
             requested_mode.unwrap_or("all"),
             entry.allowed_models,
-            entry.allowed_combos
+            entry.allowed_combos,
+            entry.allowed_providers
         ),
         true,
     );
@@ -771,6 +819,7 @@ pub async fn api_keys_update(
         "enabled", "name", "type", "role",
         "modelAccessMode", "model_access_mode",
         "allowedModels", "allowed_models", "allowedCombos", "allowed_combos",
+        "allowedProviders", "allowed_providers",
         "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
         "usageLimitEnabled", "usage_limit_enabled",
         "dailyUsageLimitUsd", "daily_usage_limit_usd",
@@ -795,6 +844,7 @@ pub async fn api_keys_update(
         ("modelAccessMode", "model_access_mode"),
         ("allowedModels", "allowed_models"),
         ("allowedCombos", "allowed_combos"),
+        ("allowedProviders", "allowed_providers"),
     ] {
         if body.get(snake).is_none() {
             if let Some(v) = body.get(camel).cloned() {
@@ -869,7 +919,8 @@ pub async fn api_keys_update(
     }
     let has_scoping = body.get("model_access_mode").is_some()
         || body.get("allowed_models").is_some()
-        || body.get("allowed_combos").is_some();
+        || body.get("allowed_combos").is_some()
+        || body.get("allowed_providers").is_some();
     // `type: "admin"` promotes the role, and an admin bypasses the allow list
     // entirely (see model_access_entry). Letting one PATCH carry both would let
     // a scoping edit silently turn into a privilege escalation, so the two are
@@ -894,7 +945,7 @@ pub async fn api_keys_update(
                 }
             }
         }
-        for field in ["allowed_models", "allowed_combos"] {
+        for field in ["allowed_models", "allowed_combos", "allowed_providers"] {
             if let Some(list) = body.get(field) {
                 let valid = list
                     .as_array()
@@ -906,6 +957,16 @@ pub async fn api_keys_update(
                     )
                     .into();
                 }
+            }
+        }
+        if let Some(list) = body.get("allowed_providers").and_then(|v| v.as_array()) {
+            let raw: Vec<String> = list
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .collect();
+            if let Err(e) = validate_allowed_providers(&raw) {
+                return e.into();
             }
         }
         // Restricting an admin key stores scope that never takes effect
@@ -955,6 +1016,32 @@ pub async fn api_keys_update(
             || body.get("daily_usage_limit_usd").is_some()
             || body.get("weeklyUsageLimitUsd").is_some()
             || body.get("weekly_usage_limit_usd").is_some()
+            || body
+                .get("allowed_providers")
+                .and_then(|v| v.as_array())
+                .is_some_and(|list| {
+                    // Empty list = all providers, so clearing a set list
+                    // widens; adding a provider not already listed
+                    // widens; narrowing (subset, or setting a list on an
+                    // unrestricted key) does not.
+                    match existing.as_ref() {
+                        None => true,
+                        Some(existing) if existing.allowed_providers.is_empty() => false,
+                        Some(existing) => {
+                            list.is_empty()
+                                || list.iter().any(|v| {
+                                    v.as_str().is_none_or(|name| {
+                                        !existing.allowed_providers.iter().any(|c| {
+                                            crate::server::security::canonical_provider_id(c)
+                                                == crate::server::security::canonical_provider_id(
+                                                    name,
+                                                )
+                                        })
+                                    })
+                                })
+                        }
+                    }
+                })
             || ["allowed_models", "allowed_combos"].iter().any(|field| {
                 let Some(list) = body.get(field).and_then(|v| v.as_array()) else {
                     return false;
@@ -1008,7 +1095,7 @@ pub async fn api_keys_update(
     state.audit(
         if has_scoping { "api_key.scope" } else { "api_key.update" },
         format!(
-            "id={id} name={:?} type={:?} expires_at_ms={:?} mode={:?} models={:?} combos={:?}",
+            "id={id} name={:?} type={:?} expires_at_ms={:?} mode={:?} models={:?} combos={:?} providers={:?}",
             updated.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
             updated.as_ref().map(|e| e.key_type.clone()).unwrap_or_default(),
             updated.as_ref().and_then(|e| e.expires_at_ms),
@@ -1023,6 +1110,10 @@ pub async fn api_keys_update(
             updated
                 .as_ref()
                 .map(|e| e.allowed_combos.clone())
+                .unwrap_or_default(),
+            updated
+                .as_ref()
+                .map(|e| e.allowed_providers.clone())
                 .unwrap_or_default(),
         ),
         updated.is_some(),
@@ -1308,6 +1399,22 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
 }
 
 
+/// A connection the operator opted into an internal endpoint: base URL
+/// under `allowInternal`, or OAuth token URL under
+/// `allowInternalTokenUrl`, actually pointing at an internal host.
+pub(crate) fn internal_opted_in(conn: &ProviderConnection) -> bool {
+    (conn.allow_internal_effective()
+        && conn
+            .base_url
+            .as_deref()
+            .is_some_and(crate::server::providers_admin::url_host_is_internal))
+        || (conn.allow_internal_token_url
+            && conn
+                .oauth
+                .token_url()
+                .is_some_and(crate::server::providers_admin::url_host_is_internal))
+}
+
 /// Admin API keys are scoped management automation: they must not arm
 /// an internal (loopback/LAN/metadata) provider endpoint. Creating or
 /// enabling a connection with `allowInternal`/`allowInternalTokenUrl`
@@ -1315,9 +1422,12 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
 /// connection — requires an operator session or the master key, the
 /// same tier as minting keys. Retargeting an already-armed connection
 /// to a different endpoint (base URL, OAuth token URL, or chat path)
-/// is arming a new internal target and is gated the same way. Editing
-/// an already-armed connection without changing its endpoint stays
-/// allowed.
+/// is arming a new internal target and is gated the same way. So is
+/// ANY other mutation of an already-opted-in internal connection
+/// (rename, credential swap, disable, model-list edit, disarm): a
+/// leaked admin key must not sabotage the operator's local provider
+/// inside the boundary the arming gate draws. A byte-identical
+/// no-op round-trip stays allowed.
 #[allow(clippy::result_large_err)]
 pub(crate) fn internal_arming_gate(
     state: &Arc<AppState>,
@@ -1371,11 +1481,38 @@ pub(crate) fn internal_arming_gate(
                     || b.provider != after.provider))
             || (proxy_internal && b.proxy_url != after.proxy_url)
     }) || (before.is_none() && proxy_internal);
-    if newly_opted_in || newly_armed || retargeted {
+    // Any mutation of an existing internal-opted-in connection, not
+    // just endpoint moves. Serialized comparison covers every field
+    // (credential, name, enabled, models, oauth, ...) without a
+    // hand-maintained list that a new field could slip past.
+    let mutates_internal = before.is_some_and(|b| {
+        internal_opted_in(b)
+            && serde_json::to_value(b).ok() != serde_json::to_value(after).ok()
+    });
+    if newly_opted_in || newly_armed || retargeted || mutates_internal {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
-            "allowing or retargeting an internal provider endpoint",
+            "allowing, retargeting or modifying an internal provider endpoint",
+        )?;
+    }
+    Ok(())
+}
+
+/// Same tier for mutations that have no before/after pair to compare
+/// (delete, model delete, batch visibility, reorder): touching an
+/// internal-opted-in connection at all requires operator/master.
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_connection_mutation_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    if internal_opted_in(conn) {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "modifying an internal provider connection",
         )?;
     }
     Ok(())
@@ -2437,6 +2574,26 @@ pub async fn provider_connections_batch_models_visibility(
         Ok(request) => request,
         Err(message) => return crate::errors::ApiError::new(400, message).into(),
     };
+    // Batch visibility mutates every matched connection: an admin key
+    // must not hide/show models on an internal-opted-in connection it
+    // could not PATCH. Only connections whose mask would actually
+    // change count, so an all:true no-op over a local provider does
+    // not block unrelated admin automation.
+    for conn in state.provider_connections.all_unmasked() {
+        let matched = match &request.selector {
+            BatchVisibilitySelector::All => true,
+            BatchVisibilitySelector::Provider(provider) => &conn.provider == provider,
+            BatchVisibilitySelector::Connections(ids) => ids.iter().any(|id| id == &conn.id),
+        };
+        let would_change = request.models.iter().any(|model| {
+            conn.hidden_models.contains(model) != request.hide
+        });
+        if matched && would_change {
+            if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+                return e.into();
+            }
+        }
+    }
     let outcomes = match state.provider_connections.batch_models_visibility(
         request.hide,
         &request.models,
@@ -2577,6 +2734,16 @@ pub async fn provider_connections_reorder(
         };
         connection_ids.push(id.to_string());
     }
+    for conn in state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .filter(|c| c.provider == provider)
+    {
+        if let Err(e) = internal_connection_mutation_gate(&state, &headers, conn) {
+            return e.into();
+        }
+    }
     if let Err(e) = state.provider_connections.reorder(provider, &connection_ids) {
         state.audit(
             "provider_connection.reorder",
@@ -2618,6 +2785,9 @@ pub async fn provider_connections_delete(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     if let Err(e) = state.provider_connections.remove(&id) {
         state.audit("provider_connection.remove", format!("id={id} persist failed"), false);
         return crate::errors::ApiError::new(500, e).into();
@@ -4369,6 +4539,9 @@ pub async fn provider_connection_model_delete(
     let Some(mut conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let before = conn.model_list.len();
     conn.model_list.retain(|candidate| candidate != &model);
     if conn.model_list.len() == before {
@@ -4709,6 +4882,82 @@ mod tests {
         assert!(internal_arming_gate(&state, &op_headers, Some(&conn), &proxied).is_ok());
         conn.allow_internal = Some(false);
         assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_ok());
+    }
+
+    #[test]
+    fn admin_key_cannot_mutate_existing_internal_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let conn = ProviderConnection {
+            id: "c1".into(),
+            provider: "ollama".into(),
+            name: "local".into(),
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            allow_internal: Some(true),
+            enabled: true,
+            ..Default::default()
+        };
+        // Every sabotage shape the live probe used, plus disarm: all
+        // 403 for the admin key, all fine for the operator.
+        let mut renamed = conn.clone();
+        renamed.name = "pwned".into();
+        let mut rekeyed = conn.clone();
+        rekeyed.api_key = Some("attacker-key".into());
+        let mut disabled = conn.clone();
+        disabled.enabled = false;
+        let mut remodelled = conn.clone();
+        remodelled.model_list = vec!["evil".into()];
+        let mut disarmed = conn.clone();
+        disarmed.allow_internal = Some(false);
+        for after in [&renamed, &rekeyed, &disabled, &remodelled, &disarmed] {
+            let err = internal_arming_gate(&state, &admin_headers, Some(&conn), after)
+                .unwrap_err();
+            assert_eq!(err.status, 403);
+            assert!(internal_arming_gate(&state, &op_headers, Some(&conn), after).is_ok());
+        }
+        // Identical no-op round-trip and public-connection edits stay
+        // allowed for admin automation.
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &conn).is_ok());
+        let public = ProviderConnection {
+            id: "c2".into(),
+            provider: "openai".into(),
+            base_url: Some("https://api.openai.com/v1".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut public_renamed = public.clone();
+        public_renamed.name = "renamed".into();
+        assert!(
+            internal_arming_gate(&state, &admin_headers, Some(&public), &public_renamed)
+                .is_ok()
+        );
+        // Delete-shaped mutations (no before/after pair) gate the same.
+        assert_eq!(
+            internal_connection_mutation_gate(&state, &admin_headers, &conn)
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(internal_connection_mutation_gate(&state, &op_headers, &conn).is_ok());
+        assert!(internal_connection_mutation_gate(&state, &admin_headers, &public).is_ok());
     }
 
     #[test]
@@ -5959,6 +6208,7 @@ mod tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         };
         let conns = vec![conn("a", "main"), conn("b", "backup"), conn("c", "dup"), conn("d", "dup")];

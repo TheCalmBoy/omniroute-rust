@@ -68,10 +68,26 @@ fn r4_model_failure_does_not_freeze_the_provider() {
         !store.is_model_cooling("p", "healthy-model"),
         "a sibling model must not be affected"
     );
-    // The cooldown is short by design; after it the id is eligible again.
-    std::thread::sleep(std::time::Duration::from_millis(31_000));
+    // The default cooldown is bounded (30s), so the id becomes eligible
+    // again on its own; assert the bound instead of sleeping through it.
+    let remaining = store.model_cooldown_remaining_ms("p", "broken-model");
     assert!(
-        !store.is_model_cooling("p", "broken-model"),
+        (0..=30_000).contains(&remaining) && remaining > 0,
+        "the model-level cooldown must be finite and self-expiring, got {remaining}ms"
+    );
+    // Expiry itself, proven on the shortest cooldown the store accepts
+    // (retry-after is clamped to >= 1s): after it, the id is eligible again.
+    store.record_model_failure_with_retry_after(
+        "p",
+        "short-cooldown-model",
+        FailureKind::Server,
+        false,
+        Some(std::time::Duration::from_millis(1)),
+    );
+    assert!(store.is_model_cooling("p", "short-cooldown-model"));
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+    assert!(
+        !store.is_model_cooling("p", "short-cooldown-model"),
         "the model-level cooldown must expire on its own"
     );
     println!("R4: model cooldown is scoped and self-expiring");

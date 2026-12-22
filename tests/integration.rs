@@ -3126,6 +3126,137 @@ async fn restricted_key_combo_prefix_cannot_escalate_into_a_combo_grant() {
     assert_eq!(status, 403, "combo/ must not escalate a model entry into a combo grant");
 }
 
+/// Per-key provider access (G1): empty list = all providers; a
+/// non-empty list is deny-by-default at explicit `provider/model`,
+/// at combo routing selection (fallback must stay inside the list),
+/// and in `/v1/models`. Dashboard create/patch carry the field.
+#[tokio::test]
+async fn provider_scoped_key_cannot_route_outside_its_providers() {
+    let (mock_base, seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let combo = ComboConfig {
+        name: "alpha-then-beta".into(),
+        strategy: Some("priority".into()),
+        providers: vec![
+            "openai-compatible-alpha/mock-model".into(),
+            "openai-compatible-beta/mock-model".into(),
+        ],
+        models: vec![],
+        ..Default::default()
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.api_key = None;
+    let state = Arc::new(AppState::build(cfg));
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send().await.unwrap(),
+    );
+    let auth = format!("Bearer {token}");
+
+    // Create in mode "all" with only beta allowed: provider scope is
+    // independent of the model scope.
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", &auth)
+        .json(&json!({"name": "beta-only",
+            "allowedProviders": ["openai-compatible-beta"]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let created = r.json::<Value>().await.unwrap();
+    assert_eq!(
+        created["api_key"]["allowedProviders"],
+        json!(["openai-compatible-beta"])
+    );
+    let key = created["api_key"]["key"].as_str().unwrap().to_string();
+    let id = created["api_key"]["id"].as_str().unwrap().to_string();
+
+    // A provider/model entry in the provider list is a 400, not a
+    // silently-never-matching restriction.
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", &auth)
+        .json(&json!({"name": "bad", "allowedProviders": ["openai/gpt-x"]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400);
+
+    // Explicit disallowed provider: honest 403 naming the scope.
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model": "openai-compatible-alpha/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let body = r.json::<Value>().await.unwrap();
+    assert_eq!(body["error"]["code"], "provider_not_allowed", "{body}");
+
+    // Combo naming alpha first must skip to beta, never dispatch alpha.
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model": "alpha-then-beta",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(
+        last_mock_path(&seen).contains("/beta/"),
+        "combo fallback left the provider list: {}",
+        last_mock_path(&seen)
+    );
+
+    // /v1/models hides alpha rows for this key, keeps beta + the combo.
+    let listed: Value = client
+        .get(format!("{gw}/v1/models"))
+        .bearer_auth(&key)
+        .send().await.unwrap().json().await.unwrap();
+    let ids: Vec<&str> = listed["data"].as_array().unwrap()
+        .iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert!(
+        ids.iter().all(|id| !id.starts_with("openai-compatible-alpha/")),
+        "alpha models leaked: {ids:?}"
+    );
+    assert!(ids.iter().any(|id| id.starts_with("openai-compatible-beta/")), "{ids:?}");
+    assert!(ids.contains(&"alpha-then-beta"), "{ids:?}");
+
+    // PATCH narrows/widens via snake_case too; response echoes the list,
+    // and the stored record persists it.
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{id}"))
+        .header("authorization", &auth)
+        .json(&json!({"allowed_providers": ["openai-compatible-alpha"]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["key"]["allowedProviders"], json!(["openai-compatible-alpha"]));
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 403, "patched list must take effect immediately");
+
+    // Clearing the list re-opens every provider (empty = all).
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{id}"))
+        .header("authorization", &auth)
+        .json(&json!({"allowedProviders": []}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+}
+
 #[tokio::test]
 async fn scoping_patch_is_atomic_and_cannot_escalate_the_role() {
     let (mock_base, _seen) = spawn_mock().await;
