@@ -2448,6 +2448,22 @@ pub async fn providers_test_batch(
     }
     let mut results = Vec::new();
     for conn in targets.iter().take(200) {
+        if crate::server::admin::internal_connection_probe_gate(&state, &headers, conn).is_err() {
+            results.push(serde_json::json!({
+                "provider": conn.provider,
+                "connectionId": conn.id,
+                "connectionName": if conn.name.is_empty() { conn.provider.clone() } else { conn.name.clone() },
+                "valid": false,
+                "skipped": true,
+                "verdict": "inconclusive",
+                "failureClass": {"type": "not_proven"},
+                "latencyMs": 0,
+                "error": "internal provider connection not probed for an admin API key",
+                "diagnosis": {"type": "not_proven"},
+                "statusCode": null,
+            }));
+            continue;
+        }
         let (ok, latency, detail, verdict) =
             crate::server::admin::probe_connection(&state, conn).await;
         if let Some(entry) = state.registry.get(&conn.provider) {
@@ -2662,6 +2678,15 @@ pub async fn provider_connections_test_all(
     let mut results = Vec::new();
     for conn in state.provider_connections.all_unmasked() {
         if !conn.enabled {
+            continue;
+        }
+        if crate::server::admin::internal_connection_probe_gate(&state, &headers, &conn).is_err() {
+            results.push(serde_json::json!({
+                "id": conn.id, "provider": conn.provider, "ok": false,
+                "skipped": true, "verdict": "inconclusive",
+                "failureClass": "not_proven", "latency_ms": 0,
+                "detail": "internal provider connection not probed for an admin API key",
+            }));
             continue;
         }
         let (ok, latency, detail, verdict) =

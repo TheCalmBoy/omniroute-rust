@@ -1670,8 +1670,10 @@ fn expand_search_combo(
             .filter(|c| search_candidate_matches_provider(c, &provider))
             .filter(|c| restriction.admits(c))
             .filter(|c| {
-                !state.model_is_hidden(&c.provider, "search")
-                    && !state.model_is_hidden(&c.provider, &parsed.model)
+                !search_candidate_identity_ids(c).iter().any(|id| {
+                        state.model_is_hidden(id, "search")
+                            || state.model_is_hidden(id, &parsed.model)
+                    })
             })
         {
             let mut candidate = candidate.clone();
@@ -1691,10 +1693,18 @@ fn expand_search_combo(
 /// derived from its own provider-id spelling (`tavily-search` answers
 /// to `tavily`). A kind from an explicit tag or base host never makes
 /// a differently-named connection answer to that provider.
+fn search_candidate_identity_ids(c: &SearchCandidate) -> Vec<&str> {
+    let mut ids = vec![c.provider.as_str()];
+    if crate::search::SearchKind::for_provider(&c.provider) == Some(c.kind)
+        && c.kind.id() != c.provider
+    {
+        ids.push(c.kind.id());
+    }
+    ids
+}
+
 fn search_candidate_matches_provider(c: &SearchCandidate, provider: &str) -> bool {
-    c.provider == provider
-        || (crate::search::SearchKind::for_provider(&c.provider) == Some(c.kind)
-            && c.kind.id() == provider)
+    search_candidate_identity_ids(c).contains(&provider)
 }
 
 /// Whether `provider` can serve normalized search (known search
@@ -2032,7 +2042,11 @@ fn admit_search_candidates(
         }
         let admitted: Vec<SearchCandidate> = candidates
             .into_iter()
-            .filter(|c| entry.provider_access_allows(&c.provider))
+            .filter(|c| {
+                search_candidate_identity_ids(c)
+                    .iter()
+                    .any(|id| entry.provider_access_allows(id))
+            })
             .collect();
         if admitted.is_empty() {
             return Err(crate::errors::ApiError::provider_not_allowed(
@@ -2050,11 +2064,13 @@ fn admit_search_candidates(
             // Provider identity only: a search kind derived from a tag
             // or base host must never widen a key's provider scope to
             // a differently-named connection.
-            entry.provider_access_allows(&c.provider)
-                && (state
-                    .api_keys
-                    .admits_model(&entry, &format!("{}/search", c.provider), false)
-                    || state.api_keys.admits_provider(&entry, &c.provider))
+            search_candidate_identity_ids(c).iter().any(|id| {
+                entry.provider_access_allows(id)
+                    && (state
+                        .api_keys
+                        .admits_model(&entry, &format!("{id}/search"), false)
+                        || state.api_keys.admits_provider(&entry, id))
+            })
         })
         .collect();
     if admitted.is_empty() {
@@ -3839,13 +3855,31 @@ mod tests {
         let admitted = admit_search_candidates(
             &state,
             &headers,
-            vec![alpha, search_candidate("tavily")],
+            vec![alpha, search_candidate("tavily-search")],
             true,
             "search/auto",
         )
         .unwrap();
         assert_eq!(admitted.len(), 1);
-        assert_eq!(admitted[0].provider, "tavily");
+        assert_eq!(admitted[0].provider, "tavily-search");
+        // Combo/scoped admission accepts either identity spelling.
+        assert_eq!(
+            admit_search_candidates(
+                &state,
+                &headers,
+                vec![search_candidate("tavily-search")],
+                false,
+                "tavily/search",
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        // A mismatched explicit kind does not create an Exa identity.
+        let mut mismatched = search_candidate("tavily-search");
+        mismatched.kind = crate::search::SearchKind::Exa;
+        assert!(!search_candidate_matches_provider(&mismatched, "exa"));
+        assert!(search_candidate_matches_provider(&mismatched, "tavily-search"));
         // Alpha alone: refused, not admitted via its kind.
         assert!(admit_search_candidates(
             &state,

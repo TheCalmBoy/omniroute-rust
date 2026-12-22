@@ -1985,7 +1985,23 @@ pub async fn proxies_create(
         state.audit("proxy.upsert", "internal pool proxy refused for admin key", false);
         return e.into();
     }
-    if changed && proxy_affects_internal(&state, &candidate.id) {
+    let enabled_changed = before
+        .as_ref()
+        .is_some_and(|b| b.enabled != candidate.enabled);
+    let enabling = candidate.enabled && before.as_ref().is_none_or(|b| !b.enabled);
+    let candidate_dial = candidate.dial_url().unwrap_or_else(|_| candidate.url.clone());
+    let enabling_internal_dial = enabling
+        && crate::server::providers_admin::url_host_is_internal(&candidate_dial);
+    if enabling_internal_dial {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "enabling an internal pool proxy",
+        ) {
+            return e.into();
+        }
+    }
+    if (changed || enabled_changed) && proxy_affects_internal(&state, &candidate.id) {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
         }
@@ -3999,12 +4015,53 @@ mod store_tests {
         );
         assert_eq!(
             patch(
-                op_headers,
+                op_headers.clone(),
                 serde_json::json!({"url": "http://169.254.169.254:3128"}),
             )
             .await,
             axum::http::StatusCode::OK
         );
+        // Enabling a disabled assigned proxy via create/upsert is a
+        // reroute of the internal connection, same as PATCH.
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "conn-local".into(),
+                provider: "ollama".into(),
+                name: "local".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let assigned = serde_json::json!({
+            "id": "proxy-assigned", "name": "assigned", "kind": "http",
+            "url": "http://proxy.example.com:3128", "enabled": false,
+        });
+        assert_eq!(
+            create(op_headers.clone(), assigned.clone()).await,
+            axum::http::StatusCode::CREATED
+        );
+        state
+            .proxies
+            .set_provider_proxy("ollama", Some("proxy-assigned"))
+            .unwrap();
+        let mut enabling = assigned.clone();
+        enabling["enabled"] = serde_json::json!(true);
+        assert_eq!(
+            create(admin_headers.clone(), enabling.clone()).await,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert!(!state.proxies.get("proxy-assigned").unwrap().enabled);
+        assert_eq!(
+            create(op_headers.clone(), enabling).await,
+            axum::http::StatusCode::CREATED
+        );
+        // Disabling it again is also an internal reroute for admin.
+        assert_eq!(
+            create(admin_headers.clone(), assigned).await,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert!(state.proxies.get("proxy-assigned").unwrap().enabled);
         // A public pool proxy stays admin-creatable.
         assert_eq!(
             create(

@@ -118,6 +118,17 @@ impl Settings {
             self.mark_group_live(group);
         }
     }
+
+    pub fn effective_egress_proxy_url(&self) -> Option<&str> {
+        if !self.group_live("proxy_defaults") {
+            return None;
+        }
+        self.proxy_defaults
+            .egress_proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+    }
 }
 
 /// The client-facing shape returned by GET/PATCH/POST. It is the stored
@@ -1195,11 +1206,15 @@ pub async fn patch_settings(
     // Setting the egress proxy to a new internal host arms an
     // internal dial: operator-tier, like a pool proxy. An unchanged
     // internal value (masked round-trip, unrelated edit) passes.
+    let egress_changed = stored.proxy_defaults.egress_proxy_url
+        != next.proxy_defaults.egress_proxy_url
+        || stored.effective_egress_proxy_url() != next.effective_egress_proxy_url();
     if let Err(e) = crate::server::admin::internal_dial_gate(
         &state,
         &headers,
-        stored.proxy_defaults.egress_proxy_url != next.proxy_defaults.egress_proxy_url,
-        next.proxy_defaults.egress_proxy_url.as_deref(),
+        egress_changed,
+        next.effective_egress_proxy_url()
+            .or(next.proxy_defaults.egress_proxy_url.as_deref()),
         "setting an internal egress proxy",
     ) {
         state.audit(
@@ -1209,7 +1224,7 @@ pub async fn patch_settings(
         );
         return e.into();
     }
-    if stored.proxy_defaults.egress_proxy_url != next.proxy_defaults.egress_proxy_url {
+    if egress_changed {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
         }
@@ -1339,11 +1354,16 @@ pub async fn replace_settings(
         }
         state.audit("settings.show_full_api_keys", "enabled", true);
     }
+    let egress_changed = stored.proxy_defaults.egress_proxy_url
+        != incoming.proxy_defaults.egress_proxy_url
+        || stored.effective_egress_proxy_url() != incoming.effective_egress_proxy_url();
     if let Err(e) = crate::server::admin::internal_dial_gate(
         &state,
         &headers,
-        stored.proxy_defaults.egress_proxy_url != incoming.proxy_defaults.egress_proxy_url,
-        incoming.proxy_defaults.egress_proxy_url.as_deref(),
+        egress_changed,
+        incoming
+            .effective_egress_proxy_url()
+            .or(incoming.proxy_defaults.egress_proxy_url.as_deref()),
         "setting an internal egress proxy",
     ) {
         state.audit(
@@ -1353,7 +1373,7 @@ pub async fn replace_settings(
         );
         return e.into();
     }
-    if stored.proxy_defaults.egress_proxy_url != incoming.proxy_defaults.egress_proxy_url {
+    if egress_changed {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
         }
@@ -2101,12 +2121,52 @@ mod live_group_tests {
             "refused retarget must not persist"
         );
         assert_eq!(
-            patch(op_headers, "http://169.254.169.254:3128").await,
+            patch(op_headers.clone(), "http://169.254.169.254:3128").await,
             StatusCode::OK
         );
         // A public egress stays admin-settable.
         assert_eq!(
-            patch(admin_headers, "http://proxy.example.com:3128").await,
+            patch(admin_headers.clone(), "http://proxy.example.com:3128").await,
+            StatusCode::OK
+        );
+        // Unfreezing proxy_defaults disables the live egress: with an
+        // internal connection present that is an internal reroute.
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "conn-local".into(),
+                provider: "ollama".into(),
+                name: "local".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let unfreeze = |headers: HeaderMap| {
+            let state = state.clone();
+            async move {
+                patch_settings(
+                    State(state),
+                    headers,
+                    axum::body::Bytes::from(
+                        serde_json::json!({"unfreeze_groups": ["proxy_defaults"]}).to_string(),
+                    ),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(unfreeze(admin_headers.clone()).await, StatusCode::FORBIDDEN);
+        assert!(store(&state).load().group_live("proxy_defaults"));
+        assert_eq!(unfreeze(op_headers.clone()).await, StatusCode::OK);
+        assert!(!store(&state).load().group_live("proxy_defaults"));
+        // Re-activating the same stored egress by editing the group
+        // is likewise gated for admin.
+        assert_eq!(
+            patch(admin_headers.clone(), "http://proxy.example.com:3128").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            patch(op_headers, "http://proxy.example.com:3128").await,
             StatusCode::OK
         );
     }

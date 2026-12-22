@@ -1159,6 +1159,20 @@ async fn run(
         .or_else(|| req.connection_id.clone())
         .unwrap_or_else(|| format!("conn-{}", crate::server::security::random_id(8)));
 
+    if !dry_run {
+        if let Some(conn) = &target {
+            if crate::server::admin::connection_probe_is_internal(&state, conn) {
+                if let Err(e) = crate::server::auth::require_not_admin_key(
+                    &state,
+                    &headers,
+                    "onboarding over an internal provider connection",
+                ) {
+                    return e.into();
+                }
+            }
+        }
+    }
+
     // Base URL: operator > existing connection > catalog > registry
     // default. Never guessed beyond those four named sources.
     let policy = if req.allow_internal {
@@ -1304,6 +1318,36 @@ async fn run(
                 "model '{model}' is not in the catalog; its free status is unverified"
             )),
             _ => {}
+        }
+    }
+
+    if !dry_run {
+        let mut provisional = target.clone().unwrap_or_default();
+        provisional.id = planned_id.clone();
+        provisional.provider = connection_provider.clone();
+        provisional.name = name.clone();
+        provisional.api_key = effective_key.clone();
+        provisional.base_url = base_url.clone();
+        provisional.allow_internal = Some(req.allow_internal);
+        provisional.allow_internal_inferred = false;
+        provisional.proxy_url = proxy_url.clone();
+        provisional.enabled = enabled;
+        if let Err(e) = crate::server::admin::internal_arming_gate(
+            &state,
+            &headers,
+            target.as_ref(),
+            &provisional,
+        ) {
+            return e.into();
+        }
+        if crate::server::admin::connection_probe_is_internal(&state, &provisional) {
+            if let Err(e) = crate::server::auth::require_not_admin_key(
+                &state,
+                &headers,
+                "onboarding an internal provider connection",
+            ) {
+                return e.into();
+            }
         }
     }
 
@@ -1653,6 +1697,8 @@ async fn run(
     // (document live at write time, document this add installed)
     let written_quota: std::cell::RefCell<Option<(QuotaLimits, QuotaLimits)>> =
         std::cell::RefCell::new(None);
+    let installed_conn: std::cell::RefCell<Option<ProviderConnection>> =
+        std::cell::RefCell::new(None);
     let rollback = |state: &Arc<AppState>, created_combo_id: Option<&str>| {
         // Combo first (it pins the connection), then quota, then the
         // connection and the live registry/overlay state it touched.
@@ -1698,32 +1744,41 @@ async fn run(
                 state.quota.set_limits(restored);
             }
         }
-        match &prior_conn {
-            Some(conn) => {
-                let mut restored = conn.clone();
-                let _ = crate::server::admin::apply_connection(state, &mut restored);
-                let _ = state.provider_connections.upsert(restored);
-            }
-            None => {
-                let _ = state.provider_connections.remove(&planned_id);
-                let still_used = state
-                    .provider_connections
-                    .all_unmasked()
-                    .iter()
-                    .any(|c| c.provider == connection_provider);
-                if !registry_existed && !still_used {
-                    state.registry.unregister(&connection_provider);
+        if let Some(installed) = installed_conn.borrow().as_ref() {
+            match &prior_conn {
+                Some(conn) => {
+                    let mut restored = conn.clone();
+                    let _ = crate::server::admin::apply_connection(state, &mut restored);
+                    let _ = state
+                        .provider_connections
+                        .upsert_if_unchanged(Some(installed), restored);
                 }
-                let mut overlay = state
-                    .credentials_overlay
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                match &prior_overlay {
-                    Some(cred) => {
-                        overlay.insert(connection_provider.clone(), cred.clone());
-                    }
-                    None => {
-                        overlay.remove(&connection_provider);
+                None => {
+                    let removed = state
+                        .provider_connections
+                        .remove_if_unchanged(installed)
+                        .unwrap_or(false);
+                    if removed {
+                        let still_used = state
+                            .provider_connections
+                            .all_unmasked()
+                            .iter()
+                            .any(|c| c.provider == connection_provider);
+                        if !registry_existed && !still_used {
+                            state.registry.unregister(&connection_provider);
+                        }
+                        let mut overlay = state
+                            .credentials_overlay
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        match &prior_overlay {
+                            Some(cred) => {
+                                overlay.insert(connection_provider.clone(), cred.clone());
+                            }
+                            None => {
+                                overlay.remove(&connection_provider);
+                            }
+                        }
                     }
                 }
             }
@@ -1785,6 +1840,23 @@ async fn run(
         }
     }
 
+    if let Err(e) = crate::server::admin::internal_arming_gate(
+        &state,
+        &headers,
+        prior_conn.as_ref(),
+        &conn,
+    ) {
+        return e.into();
+    }
+    if crate::server::admin::connection_probe_is_internal(&state, &conn) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "onboarding an internal provider connection",
+        ) {
+            return e.into();
+        }
+    }
     if let Err(message) = crate::server::admin::apply_connection(&state, &mut conn) {
         state.audit(
             "free_catalog.onboarding_add",
@@ -1793,14 +1865,34 @@ async fn run(
         );
         return err(400, message);
     }
-    if let Err(message) = state.provider_connections.upsert(conn.clone()) {
-        rollback(&state, None);
-        state.audit(
-            "free_catalog.onboarding_add",
-            format!("provider={catalog_id} id={planned_id} persist failed; rolled back"),
-            false,
-        );
-        return err(500, format!("could not persist connection (rolled back): {message}"));
+    match state
+        .provider_connections
+        .upsert_if_unchanged(prior_conn.as_ref(), conn.clone())
+    {
+        Ok(true) => {
+            *installed_conn.borrow_mut() = Some(conn.clone());
+        }
+        Ok(false) => {
+            rollback(&state, None);
+            state.audit(
+                "free_catalog.onboarding_add",
+                format!("provider={catalog_id} id={planned_id} concurrent edit; refused"),
+                false,
+            );
+            return err(
+                409,
+                "connection changed while onboarding was probing; retry the add",
+            );
+        }
+        Err(message) => {
+            rollback(&state, None);
+            state.audit(
+                "free_catalog.onboarding_add",
+                format!("provider={catalog_id} id={planned_id} persist failed; rolled back"),
+                false,
+            );
+            return err(500, format!("could not persist connection (rolled back): {message}"));
+        }
     }
     crate::server::admin::refresh_account_pool(&state, &connection_provider);
 

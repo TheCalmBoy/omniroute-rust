@@ -329,6 +329,23 @@ pub async fn combos_test(
             let mut winner: Option<(String, u64, String)> = None;
             let mut probed = 0usize;
             for connection in &siblings {
+                if crate::server::admin::internal_connection_probe_gate(
+                    &state,
+                    &_headers,
+                    connection,
+                )
+                .is_err()
+                {
+                    attempts.push(json!({
+                        "connectionId": connection.id,
+                        "connection": connection.name,
+                        "ok": false,
+                        "skipped": true,
+                        "latency_ms": 0,
+                        "detail": "internal provider connection not probed for an admin API key",
+                    }));
+                    continue;
+                }
                 // Quota gate first: an exhausted/busy account is skipped
                 // with the reason recorded, never probed. The synthetic
                 // unmanaged probe checks the provider key dispatch charges.

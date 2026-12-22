@@ -1584,6 +1584,36 @@ pub(crate) fn internal_connection_mutation_gate(
 /// retargeting one to an internal host requires an operator session
 /// or the master key. An unchanged internal value (a rename, an
 /// enable toggle, a masked round-trip) stays allowed for admin keys.
+/// Whether probing this connection dials an internal endpoint or an
+/// internal per-connection proxy. Registry/config defaults count:
+/// a bare ollama row dials loopback even with no stored base URL.
+pub(crate) fn connection_probe_is_internal(
+    state: &Arc<AppState>,
+    conn: &ProviderConnection,
+) -> bool {
+    internal_opted_in(state, conn)
+        || conn
+            .proxy_url
+            .as_deref()
+            .is_some_and(crate::server::providers_admin::url_host_is_internal)
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_connection_probe_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    if connection_probe_is_internal(state, conn) {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "probing an internal provider connection",
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) fn internal_dial_gate(
     state: &Arc<AppState>,

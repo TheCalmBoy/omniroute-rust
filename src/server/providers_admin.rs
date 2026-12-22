@@ -1475,6 +1475,69 @@ impl ProviderConnectionStore {
         Ok(true)
     }
 
+    /// Upsert only if the current row still equals `expected`
+    /// (`None` = id still unused), atomically under the mutation
+    /// lock. `Ok(false)` = a concurrent writer changed the row;
+    /// nothing is overwritten.
+    pub fn upsert_if_unchanged(
+        &self,
+        expected: Option<&ProviderConnection>,
+        conn: ProviderConnection,
+    ) -> Result<bool, String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let current = connections.iter().find(|x| x.id == conn.id);
+        let unchanged = match (expected, current) {
+            (None, None) => true,
+            (Some(expected), Some(current)) => {
+                serde_json::to_value(expected).ok() == serde_json::to_value(current).ok()
+            }
+            _ => false,
+        };
+        if !unchanged {
+            return Ok(false);
+        }
+        let mut snapshot = connections.clone();
+        if let Some(pos) = snapshot.iter().position(|x| x.id == conn.id) {
+            snapshot[pos] = conn;
+        } else {
+            snapshot.push(conn);
+        }
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        Ok(true)
+    }
+
+    /// Remove only if the current row still equals `expected`.
+    pub fn remove_if_unchanged(
+        &self,
+        expected: &ProviderConnection,
+    ) -> Result<bool, String> {
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let unchanged = connections
+            .iter()
+            .find(|x| x.id == expected.id)
+            .is_some_and(|current| {
+                serde_json::to_value(expected).ok() == serde_json::to_value(current).ok()
+            });
+        if !unchanged {
+            return Ok(false);
+        }
+        let mut snapshot = connections.clone();
+        snapshot.retain(|x| x.id != expected.id);
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        drop(connections);
+        let mut extras = self.extras.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = extras.clone();
+        if snapshot.remove(&expected.id).is_some() {
+            self.persist_extras(&snapshot)?;
+            *extras = snapshot;
+        }
+        Ok(true)
+    }
+
     /// Batch upsert with one persist: distribute over hundreds of
     /// accounts must not clone + rewrite the whole store per account.
     /// All-or-nothing — a persist failure changes nothing.
@@ -1596,6 +1659,9 @@ pub async fn provider_connection_probe(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = crate::server::admin::internal_connection_probe_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let request: serde_json::Value = match crate::parse_json_object_body(&body) {
         Ok(request) => request,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -1994,6 +2060,56 @@ mod header_guard_tests {
                 ("X-Flag".to_string(), String::new()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn admin_key_cannot_probe_internal_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        state
+            .provider_connections
+            .upsert(ProviderConnection {
+                id: "conn-local".into(),
+                provider: "ollama".into(),
+                name: "local".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = axum::http::HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let response = provider_connection_probe(
+            State(state.clone()),
+            admin_headers,
+            Path("conn-local".into()),
+            axum::body::Bytes::from(r#"{"chat":true}"#),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = axum::http::HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let response = provider_connection_probe(
+            State(state),
+            op_headers,
+            Path("conn-local".into()),
+            axum::body::Bytes::from(r#"{"chat":false}"#),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
 
     #[test]
