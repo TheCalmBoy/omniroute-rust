@@ -275,9 +275,15 @@ endpoints with operator-supplied client credentials; any other connection
 can carry a refresh token + token-endpoint metadata and is auto-refreshed.
 See [docs/search-oauth.md](docs/search-oauth.md).
 
-**OpenCode Zen free lane:** the `opencode`/`opencode-zen` providers can
-route with the literal `public` credential, so the anonymous free tier needs
-no registration. The roster is discovered from the live directory and
+**OpenCode Zen free lane (built-in, opt-in):** the `opencode`/`opencode-zen`
+providers can route with the literal `public` credential, so the anonymous
+free tier needs no registration — but this is a provider you never added, so
+the gateway does not contact opencode.ai at boot, for discovery, for a test
+message, or for `auto/free` routing until you opt in (dashboard settings
+`free_lane.enabled`, or `OMNIROUTE_OPENCODE_FREE_ENABLED=true`). Installs
+that already used the lane before opt-in existed stay enabled
+(grandfathered); everyone else starts off. Paid models on an OpenCode
+connection you added yourself are unaffected. The roster is discovered from the live directory and
 intersected with a zero-cost verdict; budgets are learned from real `429`
 answers, counted per credential and per egress IP, with optional proxy-pool
 egress. This lane depends entirely on an undocumented upstream behaviour
@@ -497,12 +503,13 @@ variables the code actually reads are listed.
 | `OMNIROUTE_FREE_CATALOG_SYNC_URL` | mnfst `data.json` on GitHub raw | Free-catalog sync source override (self-hosted mirror); setting it alone never enables sync — the persisted dashboard opt-in does |
 | `OMNIROUTE_ARTIFICIAL_ANALYSIS_API_KEY` | unset | Opt-in Artificial Analysis quality term for the `decision` strategy (operator's own key; unset = off, see `docs/aa-quality.md`). Aliases, in precedence order after this name: `ARTIFICIAL_ANALYSIS_API_KEY`, then `OMNIROUTE_AA_API_KEY` |
 | `OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE` | true | Daily background revalidation of the Artificial Analysis snapshot (max 5 requests/day). Alias: `OMNIROUTE_AA_QUALITY_AUTOUPDATE` |
-| `OMNIROUTE_OPENCODE_FREE_AUTOUPDATE` | true | Discover the anonymous OpenCode Zen free roster from the live directory |
+| `OMNIROUTE_OPENCODE_FREE_ENABLED` | unset | Built-in free-lane opt-in pin: `true` enables egress to opencode.ai, `false` disables it; unset leaves the choice to the dashboard setting (`free_lane.enabled`), then grandfathered prior use, else off |
+| `OMNIROUTE_OPENCODE_FREE_AUTOUPDATE` | true | Discover the anonymous OpenCode Zen free roster from the live directory (only while the lane is opted in) |
 | `OMNIROUTE_OPENCODE_FREE_TTL_SECONDS` | 43200 | Live-directory refresh cadence (12h) |
 | `OMNIROUTE_OPENCODE_FREE_URL` | https://opencode.ai/zen | Zen base used by the free-lane discovery |
 | `OMNIROUTE_OPENCODE_FREE_CREDENTIAL_MODE` | auto | Free-lane credential mode: `auto` rotates the managed account keys and falls back to `public`, `key` also uses the env/config key, `public` forces the anonymous credential |
-| `OMNIROUTE_OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT` | 200 | Local UTC-day request ceiling per managed account (tightened per window by the learned ceiling) |
-| `OMNIROUTE_OPENCODE_FREE_DAILY_LIMIT_PUBLIC` | 200 | Local UTC-day request ceiling of the anonymous `public` credential |
+| `OMNIROUTE_OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT` | 200 | Local UTC-day request ceiling per managed account — a self-imposed local cap, not an upstream quota (OpenCode publishes none); tightened per window by the learned ceiling |
+| `OMNIROUTE_OPENCODE_FREE_DAILY_LIMIT_PUBLIC` | 200 | Local UTC-day request ceiling of the anonymous `public` credential (local cap, not an upstream quota) |
 | `OMNIROUTE_OPENCODE_FREE_LEARNED_LIMIT` | true | Learn the real ceiling from daily `429 FreeUsageLimitError` answers (`learned = min(learned, used_at_429)`, persisted across days) |
 | `OMNIROUTE_OPENCODE_FREE_LEARNED_LIMIT_TTL_DAYS` | 7 | Raise a stale learned ceiling by 20% per elapsed period after this many days without a fresh 429 (0 disables) |
 | `OMNIROUTE_OPENCODE_FREE_MAX_IN_FLIGHT_PER_ACCOUNT` | 2 | In-flight requests one credential may have before the request rotates to a sibling (0 = unlimited) |

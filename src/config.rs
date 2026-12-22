@@ -198,6 +198,10 @@ struct ThinkingTuning {
 /// operator can roll a window limit onto a running host without editing TOML.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct OpenCodeFreeTuning {
+    /// Explicit opt-in pin for the built-in lane. `None` = no pin: the
+    /// persisted dashboard setting (then grandfathering) decides.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     #[serde(default, alias = "credentialMode")]
     pub credential_mode: Option<String>,
     #[serde(default, alias = "dailyLimitPerAccount")]
@@ -231,6 +235,10 @@ pub struct OpenCodeFreeTuning {
 /// The resolved free-lane tuning (`env` > `[opencode_free]` > defaults).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenCodeFreeSettings {
+    /// Env/TOML opt-in pin (`OMNIROUTE_OPENCODE_FREE_ENABLED` /
+    /// `[opencode_free] enabled`); `None` leaves the choice to the
+    /// persisted dashboard setting.
+    pub enabled: Option<bool>,
     pub credential_mode: crate::opencode_free_budget::CredentialMode,
     pub daily_limit_per_account: u64,
     pub daily_limit_public: u64,
@@ -479,7 +487,9 @@ pub fn resolve_opencode_free_settings(
     let proxy_cooldown_secs = env_num(&env, "OPENCODE_FREE_PROXY_COOLDOWN_SECS")
         .or(toml.proxy_cooldown_secs)
         .unwrap_or(crate::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS);
+    let enabled = env_bool(&env, "OPENCODE_FREE_ENABLED").or(toml.enabled);
     OpenCodeFreeSettings {
+        enabled,
         credential_mode,
         daily_limit_per_account,
         daily_limit_public,
@@ -651,6 +661,10 @@ pub struct Config {
     /// mnfst data.json URL for opt-in free-catalog sync (phase 3). The
     /// URL alone never enables sync; the persisted opt-in does.
     pub free_catalog_sync_url: String,
+    /// Env/TOML opt-in pin for the built-in free lane; `None` = the
+    /// persisted dashboard setting / grandfathering decides (default off
+    /// for a fresh install — no boot egress until the operator opts in).
+    pub opencode_free_enabled: Option<bool>,
     /// Discover the anonymous OpenCode Zen free roster from the live directory.
     pub opencode_free_auto_update: bool,
     pub opencode_free_ttl_seconds: u64,
@@ -994,6 +1008,7 @@ impl Default for Config {
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
             free_catalog_sync_url: crate::free_catalog_sync::MNFST_DATA_URL.to_string(),
+            opencode_free_enabled: opencode_free.enabled,
             opencode_free_auto_update: true,
             opencode_free_ttl_seconds: crate::opencode_free::DEFAULT_REFRESH_SECONDS,
             opencode_free_url: crate::opencode_free::ZEN_BASE_URL.to_string(),
@@ -1378,6 +1393,7 @@ impl Config {
             model_catalog_ttl_hours,
             model_catalog_url,
             free_catalog_sync_url,
+            opencode_free_enabled: opencode_free_settings.enabled,
             opencode_free_auto_update,
             opencode_free_ttl_seconds,
             opencode_free_url,
@@ -1902,6 +1918,7 @@ mod tests {
     #[test]
     fn opencode_free_settings_take_env_over_toml_over_defaults() {
         let toml = OpenCodeFreeTuning {
+            enabled: Some(true),
             credential_mode: Some("public".into()),
             daily_limit_per_account: Some(50),
             daily_limit_public: Some(25),
@@ -1926,6 +1943,7 @@ mod tests {
             settings.credential_mode,
             crate::opencode_free_budget::CredentialMode::Public
         );
+        assert_eq!(settings.enabled, Some(true), "TOML opt-in pin");
         assert_eq!(settings.daily_limit_per_account, 50);
         assert_eq!(settings.daily_limit_public, 25);
         assert!(!settings.learned_limit);
@@ -1947,6 +1965,7 @@ mod tests {
 
         // Environment wins, and the prefixed name wins over the bare one.
         let env = |name: &str| match name {
+            "OMNIROUTE_OPENCODE_FREE_ENABLED" => Some("false".to_string()),
             "OMNIROUTE_OPENCODE_FREE_CREDENTIAL_MODE" => Some("key".to_string()),
             "OPENCODE_FREE_CREDENTIAL_MODE" => Some("public".to_string()),
             "OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT" => Some("7".to_string()),
@@ -1971,6 +1990,7 @@ mod tests {
             settings.credential_mode,
             crate::opencode_free_budget::CredentialMode::Key
         );
+        assert_eq!(settings.enabled, Some(false), "env opt-in pin wins over TOML");
         assert_eq!(settings.daily_limit_per_account, 7);
         assert_eq!(settings.daily_limit_public, 3);
         assert!(settings.learned_limit);

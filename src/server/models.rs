@@ -453,6 +453,14 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "kind": caps.kind,
                 "free": free,
                 "freeLane": free_lane,
+                // Built-in lane, not a provider the operator added: every
+                // surface presenting this row must label it as such.
+                "builtIn": free_lane,
+                "providerLabel": if free_lane {
+                    Value::String(crate::opencode_free::BUILT_IN_LABEL.to_string())
+                } else {
+                    Value::Null
+                },
             })));
         }
     };
@@ -830,7 +838,8 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let mut data: Vec<Value> = Vec::new();
     for id in state.providers_with_keys() {
         let Some(entry) = state.registry.get(&id) else { continue };
-        let keyless = crate::opencode_free::is_free_lane_provider(&id);
+        let keyless = crate::opencode_free::is_free_lane_provider(&id)
+            && state.free_lane_enabled();
         let connected = keyless
             || state.api_key_for(&id).is_some()
             || state
@@ -863,6 +872,12 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
             "isLocal": entry.is_local,
             "hasKey": state.api_key_for(&id).is_some(),
             "keyless": keyless,
+            "builtIn": crate::opencode_free::is_free_lane_provider(&id),
+            "label": if crate::opencode_free::is_free_lane_provider(&id) {
+                Value::String(crate::opencode_free::BUILT_IN_LABEL.to_string())
+            } else {
+                Value::Null
+            },
             "seedClassification": entry.seed_classification(),
             "seedLabel": entry.seed_label(),
             "connected": connected,
@@ -946,9 +961,17 @@ pub async fn quotas(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
     // quota plugins say so explicitly), so the free lane reports what it can
     // observe: the discovered roster, its learned denials and the counts.
     let free = crate::opencode_free::snapshot();
+    let opt_in = state.free_lane_opt_in();
     let free_lane = json!({
-        "status": crate::opencode_free::status().as_str(),
-        "models": crate::opencode_free::models(),
+        "builtIn": true,
+        "label": crate::opencode_free::BUILT_IN_LABEL,
+        "optIn": {
+            "enabled": opt_in.enabled,
+            "source": opt_in.source,
+            "setting": crate::opencode_free::OPT_IN_SETTING,
+        },
+        "status": crate::opencode_free::status_for(opt_in).as_str(),
+        "models": if opt_in.enabled { crate::opencode_free::models() } else { Vec::new() },
         "directoryIds": free.live.len(),
         "lastRefreshMs": if free.live_at_ms == 0 { Value::Null } else { json!(free.live_at_ms) },
         "lastError": free.live_error,
@@ -1103,9 +1126,22 @@ pub async fn opencode_free_status(State(state): State<Arc<AppState>>, headers: H
         &budget.egresses,
     );
     let pool_size = crate::opencode_free_egress::pool_egresses(&state.config).len();
+    let opt_in = state.free_lane_opt_in();
     let payload = json!({
         "provider": "opencode",
         "alias": "opencode-zen",
+        // Honest built-in labeling + the opt-in seam the dashboard toggle
+        // binds to. `source: "env"` means the toggle is pinned by
+        // env/TOML; `"grandfathered"` means prior use kept it on and the
+        // operator has not explicitly chosen yet.
+        "builtIn": true,
+        "label": crate::opencode_free::BUILT_IN_LABEL,
+        "optIn": {
+            "enabled": opt_in.enabled,
+            "source": opt_in.source,
+            "setting": crate::opencode_free::OPT_IN_SETTING,
+            "envVar": "OMNIROUTE_OPENCODE_FREE_ENABLED",
+        },
         "credentialMode": state.config.opencode_free_credential_mode.as_str(),
         "egress": {
             "poolSize": pool_size,
@@ -1125,6 +1161,11 @@ pub async fn opencode_free_status(State(state): State<Arc<AppState>>, headers: H
         "sessionMemoEntries": sessions.memo_entries,
         "warmSessions": warm_sessions,
         "budget": {
+            // The 200/day figures are a LOCAL ceiling this gateway imposes
+            // on itself, not an upstream quota: OpenCode publishes no
+            // free-lane limit. Never present them as the provider's budget.
+            "limitKind": "local_ceiling",
+            "upstreamLimit": Value::Null,
             "dailyLimitPerAccount": limits.per_account,
             "dailyLimitPublic": limits.public,
             "learnedLimit": limits.learned,
@@ -1140,8 +1181,8 @@ pub async fn opencode_free_status(State(state): State<Arc<AppState>>, headers: H
         "baseUrl": state
             .base_url_for(&state.registry, "opencode")
             .unwrap_or_else(|| crate::opencode_free::ZEN_BASE_URL.to_string()),
-        "status": crate::opencode_free::status().as_str(),
-        "autoUpdate": state.config.opencode_free_auto_update,
+        "status": crate::opencode_free::status_for(opt_in).as_str(),
+        "autoUpdate": state.config.opencode_free_auto_update && opt_in.enabled,
         "ttlSeconds": state.config.opencode_free_ttl_seconds,
         "directory": {
             "url": format!("{}/v1/models", state.config.opencode_free_url.trim_end_matches('/')),
@@ -1149,8 +1190,8 @@ pub async fn opencode_free_status(State(state): State<Arc<AppState>>, headers: H
             "fetchedAtMs": if snapshot.live_at_ms == 0 { Value::Null } else { json!(snapshot.live_at_ms) },
             "error": snapshot.live_error,
         },
-        "exposed": crate::opencode_free::models(),
-        "roster": crate::opencode_free::roster_rows(),
+        "exposed": if opt_in.enabled { crate::opencode_free::models() } else { Vec::new() },
+        "roster": if opt_in.enabled { crate::opencode_free::roster_rows() } else { Vec::new() },
         "totals": {
             "successes": snapshot.success_count,
             "failures": snapshot.failure_count,
@@ -1166,6 +1207,19 @@ pub async fn opencode_free_status(State(state): State<Arc<AppState>>, headers: H
 pub async fn opencode_free_refresh(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
+    }
+    if !state.free_lane_enabled() {
+        // Manual discovery is egress too: no dial until opt-in.
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "ok": false,
+                "code": "free_lane_opt_in_required",
+                "detail": "built-in OpenCode free lane is disabled (opt-in required): enable free_lane.enabled in settings or set OMNIROUTE_OPENCODE_FREE_ENABLED=true",
+                "status": "disabled",
+            })),
+        )
+            .into_response();
     }
     let client = crate::upstream::executor::explicit_egress_client();
     let base = state

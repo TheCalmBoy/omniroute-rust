@@ -347,15 +347,42 @@ pub async fn serve(
         config.data_dir.clone(),
         config.free_catalog_sync_url.clone(),
     );
-    // OpenCode Zen free lane: warm the roster from the on-disk snapshot (so a
-    // cold boot answers immediately) and keep the live directory fresh.
+    // OpenCode Zen built-in free lane: opt-in only. Resolve the verdict
+    // BEFORE any dial — a fresh install must not contact opencode.ai at
+    // boot. The roster snapshot is local disk (no egress); the background
+    // loop itself checks the gate before every fetch, so a dashboard
+    // opt-in starts discovery without a restart.
     let free_cached = crate::opencode_free::bootstrap(&config.data_dir);
-    if config.opencode_free_auto_update {
+    let boot_settings =
+        crate::server::settings_store::SettingsStore::new(&config.data_dir).load();
+    let boot_opt_in = crate::opencode_free::resolve_opt_in(
+        config.opencode_free_enabled,
+        boot_settings.free_lane.enabled,
+        crate::opencode_free::prior_use_evidence(
+            &config.data_dir,
+            &config.opencode_free_session_memo_file,
+        ),
+    );
+    crate::opencode_free::set_background_enabled(
+        boot_opt_in.enabled && config.opencode_free_auto_update,
+    );
+    if boot_opt_in.enabled {
         tracing::info!(
-            "opencode free lane: {} cached ids; refreshing from {}",
+            "opencode free lane: enabled ({}); {} cached ids{}",
+            boot_opt_in.source,
             free_cached,
-            crate::redact_url_for_log(&config.opencode_free_url)
+            if config.opencode_free_auto_update {
+                "; refreshing the live directory"
+            } else {
+                "; auto-update off"
+            }
         );
+    } else {
+        tracing::info!(
+            "opencode free lane: disabled (built-in lane not opted in); not contacting opencode.ai — enable free_lane.enabled in settings or set OMNIROUTE_OPENCODE_FREE_ENABLED=true"
+        );
+    }
+    if config.opencode_free_auto_update {
         crate::opencode_free::spawn_background(
             config.data_dir.clone(),
             config.opencode_free_url.clone(),

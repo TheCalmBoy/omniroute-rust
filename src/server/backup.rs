@@ -1244,9 +1244,11 @@ fn document_carries_masked_secret(text: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Replace an imported settings document's CORS allowlist with the local
-/// one (empty when there is no local document). Returns the imported text
-/// unchanged when the lists already agree.
+/// Replace an imported settings document's CORS allowlist — and its
+/// built-in free-lane opt-in — with the local ones (defaults when there is
+/// no local document). An import must neither widen browser access nor
+/// switch on egress to opencode.ai the operator never opted into here.
+/// Returns the imported text unchanged when both already agree.
 fn strip_imported_cors_origins(
     imported: &str,
     local: Option<&str>,
@@ -1259,13 +1261,21 @@ fn strip_imported_cors_origins(
         .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
         .and_then(|doc| doc.get("security").cloned())
         .unwrap_or_else(|| default_security.clone());
-    // An absent security group means the defaults; materialising it
-    // would rewrite an otherwise byte-identical document.
-    if doc.get("security").unwrap_or(&default_security) == &local_security {
+    let default_free_lane = serde_json::json!({"enabled": null});
+    let local_free_lane = local
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|doc| doc.get("free_lane").cloned())
+        .unwrap_or_else(|| default_free_lane.clone());
+    // An absent group means the defaults; materialising it would rewrite
+    // an otherwise byte-identical document.
+    if doc.get("security").unwrap_or(&default_security) == &local_security
+        && doc.get("free_lane").unwrap_or(&default_free_lane) == &local_free_lane
+    {
         return Ok(imported.to_string());
     }
     if let Some(object) = doc.as_object_mut() {
         object.insert("security".to_string(), local_security);
+        object.insert("free_lane".to_string(), local_free_lane);
     }
     serde_json::to_string_pretty(&doc)
         .map_err(|e| format!("could not re-serialise settings document: {e}"))

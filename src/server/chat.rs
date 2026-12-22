@@ -981,6 +981,26 @@ fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
     }
 }
 
+/// Built-in free-lane opt-in for aux passthrough surfaces: naming a
+/// free-lane model here is egress to opencode.ai exactly like chat.
+fn free_lane_passthrough_refusal(
+    state: &AppState,
+    provider: &str,
+    model: Option<&str>,
+) -> Option<ApiError> {
+    if state.free_lane_enabled() || !crate::opencode_free::is_free_lane_provider(provider) {
+        return None;
+    }
+    let native = model
+        .map(|m| m.strip_prefix(&format!("{provider}/")).unwrap_or(m))
+        .unwrap_or_default();
+    if crate::opencode_free::decide(native, provider).allowed {
+        Some(ApiError::free_lane_opt_in_required())
+    } else {
+        None
+    }
+}
+
 async fn passthrough(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -1020,6 +1040,11 @@ async fn passthrough(
             .ok()
             .and_then(|b| b.get("model").and_then(|m| m.as_str()).map(str::to_string))
             .or_else(|| extract_multipart_model(&bytes, inbound_ct.as_deref()));
+        if let Some(e) =
+            free_lane_passthrough_refusal(&state, &provider, body_model.as_deref())
+        {
+            return e.into();
+        }
         if !scope_allows(&state, &headers, &provider, body_model.as_deref()) {
             return scope_denied_error(
                 &state,
@@ -1146,6 +1171,9 @@ async fn passthrough(
     let Some(provider) = parsed.provider else {
         return ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header").into();
     };
+    if let Some(e) = free_lane_passthrough_refusal(&state, &provider, Some(&parsed.model)) {
+        return e.into();
+    }
     // Same allow-list verdict as the chat funnel, judged on the full
     // `provider/model` id the dispatch will use.
     if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {

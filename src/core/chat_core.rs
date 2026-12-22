@@ -2042,6 +2042,26 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         request_fit,
         decision_features.as_ref(),
     );
+    // Built-in free-lane opt-in: strip free-lane candidates (explicit,
+    // combo and auto/* alike) while the lane is off. Other candidates
+    // still serve; if the lane was the whole chain, the honest answer is
+    // the opt-in error with the setting named, not model_not_found and
+    // never a silent dial to a provider the operator never enabled.
+    if !state.free_lane_enabled() {
+        let before = candidates.len();
+        candidates.retain(|candidate| {
+            !is_opencode_free_lane(&candidate.provider, &candidate.model)
+        });
+        // Also the pre-filtered shapes: auto/free (and a bare free-lane
+        // model id) resolve empty because listings already hid the lane.
+        let lane_was_the_target = combo::canonical_auto_name(&req.model_str)
+            == Some("auto/free")
+            || crate::opencode_free::decide(&req.model_str, "opencode").allowed;
+        if candidates.is_empty() && (before > 0 || lane_was_the_target) {
+            return crate::errors::ApiError::free_lane_opt_in_required()
+                .into_response_for(req.inbound_format);
+        }
+    }
     let resolved_any = !candidates.is_empty();
     // Provider access at routing selection: a combo/auto/bare target the
     // key may name still must not fall back to a provider outside its
@@ -12322,6 +12342,7 @@ mod quota_dispatch_tests {
             allowed_hosts: Vec::new(),
             trusted_proxies: Vec::new(),
             opencode_free_credential_mode: Default::default(),
+            opencode_free_enabled: None,
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: 0,
             opencode_free_url: String::new(),

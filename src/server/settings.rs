@@ -45,6 +45,10 @@ pub struct Settings {
     pub log_retention: LogRetention,
     pub runtime_limits: RuntimeLimits,
     pub security: SecuritySettings,
+    /// Built-in OpenCode free-lane opt-in. `enabled: None` = never chosen:
+    /// grandfathering (prior use) or the default-off prompt decides.
+    #[serde(default)]
+    pub free_lane: FreeLaneSettings,
     /// Smart account selection (cache affinity + scored spread).
     pub selection: crate::router::selection::SelectionConfig,
     /// epoch ms of the last persisted edit (0 = never edited / pristine)
@@ -90,6 +94,7 @@ impl Default for Settings {
             log_retention: LogRetention::default(),
             runtime_limits: RuntimeLimits::default(),
             security: SecuritySettings::default(),
+            free_lane: FreeLaneSettings::default(),
             selection: crate::router::selection::SelectionConfig::default(),
             updated_at_ms: 0,
             live_groups: Vec::new(),
@@ -391,6 +396,19 @@ pub struct SecuritySettings {
     pub show_full_api_keys: bool,
 }
 
+/// Built-in free-lane opt-in (backend-owned, shared by GUI and web: only
+/// appearance may be browser-local). The lane egresses to opencode.ai, a
+/// provider the operator never added, so it stays off until `enabled` is
+/// explicitly true here (or pinned by env/TOML, or grandfathered from
+/// prior use — see `opencode_free::resolve_opt_in`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FreeLaneSettings {
+    /// `None` = no explicit choice yet; `Some(false)` = opted out (never
+    /// grandfathered back on).
+    pub enabled: Option<bool>,
+}
+
 /// Normalize one CORS origin (`scheme://host[:port]`), or `None` when it is
 /// not a plain http(s) origin. Paths, queries, fragments, userinfo and the
 /// allow-any `*` are all rejected: an origin is exactly scheme, host, port.
@@ -649,12 +667,22 @@ pub struct SettingsPatch {
     pub selection: Option<SelectionPatch>,
     pub runtime_limits: Option<RuntimeLimitsPatch>,
     pub security: Option<SecurityPatch>,
+    pub free_lane: Option<FreeLanePatch>,
     /// Password re-confirmation for sensitive changes (currently: changing
     /// `security.cors_allowed_origins`). Never persisted.
     pub current_password: Option<String>,
     /// Groups to un-freeze: remove from live_groups so env/toml/runtime
     /// wins again for that group.
     pub unfreeze_groups: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FreeLanePatch {
+    /// `true` opts in, `false` opts out, explicit `null` clears back to
+    /// no-choice (grandfathering/default decides again).
+    #[serde(default, deserialize_with = "double_option")]
+    pub enabled: Option<Option<bool>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -888,7 +916,7 @@ pub async fn patch_settings(
         const KNOWN_GROUPS: &[&str] = &[
             "compression_defaults", "prompt_cache", "proxy_defaults",
             "provider_defaults", "ui", "log_retention", "selection",
-            "runtime_limits", "security", "current_password", "unfreeze_groups",
+            "runtime_limits", "security", "free_lane", "current_password", "unfreeze_groups",
             "schema_version", "updated_at_ms", "live_groups", "timeouts_ms",
         ];
         if raw
@@ -1083,7 +1111,7 @@ pub async fn replace_settings(
             const KNOWN: &[&str] = &[
                 "schema_version", "compression_defaults", "prompt_cache",
                 "proxy_defaults", "provider_defaults", "ui", "log_retention",
-                "selection", "runtime_limits", "security", "updated_at_ms",
+                "selection", "runtime_limits", "security", "free_lane", "updated_at_ms",
                 "live_groups", "current_password", "timeouts_ms",
             ];
             for key in object.keys() {
@@ -1198,10 +1226,11 @@ pub async fn replace_settings(
 /// (a cleared numeric input in the dashboard) must not masquerade
 /// as a successful save of the old value.
 fn reject_null_patch_fields(raw: &serde_json::Value) -> Result<(), String> {
-    const NULLABLE: [&str; 3] = [
+    const NULLABLE: [&str; 4] = [
         "proxy_defaults.egress_proxy_url",
         "ui.default_combo",
         "runtime_limits.thinking_budget",
+        "free_lane.enabled",
     ];
     let Some(groups) = raw.as_object() else {
         return Ok(());
@@ -1295,6 +1324,11 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
         }
         if let Some(v) = p.show_full_api_keys {
             settings.security.show_full_api_keys = v;
+        }
+    }
+    if let Some(p) = &patch.free_lane {
+        if let Some(v) = p.enabled {
+            settings.free_lane.enabled = v;
         }
     }
     if let Some(p) = &patch.selection {
@@ -1501,6 +1535,24 @@ mod settings_patch_tests {
 
     fn patch(json: serde_json::Value) -> SettingsPatch {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn free_lane_opt_in_patch_round_trips_and_null_clears() {
+        let mut doc = Settings::default();
+        assert_eq!(doc.free_lane.enabled, None, "no choice by default");
+        apply_patch(&mut doc, &patch(serde_json::json!({"free_lane": {"enabled": true}})))
+            .unwrap();
+        assert_eq!(doc.free_lane.enabled, Some(true));
+        apply_patch(&mut doc, &patch(serde_json::json!({"free_lane": {"enabled": false}})))
+            .unwrap();
+        assert_eq!(doc.free_lane.enabled, Some(false));
+        apply_patch(&mut doc, &patch(serde_json::json!({"free_lane": {"enabled": null}})))
+            .unwrap();
+        assert_eq!(doc.free_lane.enabled, None, "null clears back to no-choice");
+        // Old documents without the group load as no-choice.
+        let old: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(old.free_lane.enabled, None);
     }
 
     #[test]

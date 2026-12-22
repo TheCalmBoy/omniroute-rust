@@ -313,6 +313,20 @@ impl ApiError {
         e
     }
 
+    /// The built-in OpenCode free lane is off until the operator opts in.
+    /// Distinct from `model_not_found`: the model exists, but this gateway
+    /// must not egress to a provider the operator never added (or enabled)
+    /// until they say so. The message names the exact setting to flip.
+    pub fn free_lane_opt_in_required() -> Self {
+        let mut e = Self::new(
+            403,
+            "The built-in OpenCode Zen free lane is disabled: this gateway does not contact              opencode.ai until you opt in. Enable it in the dashboard settings              (free_lane.enabled) or set OMNIROUTE_OPENCODE_FREE_ENABLED=true, then retry;              or select a provider you added yourself.",
+        );
+        e.etype = "invalid_request_error".into();
+        e.code = "free_lane_opt_in_required".into();
+        e
+    }
+
     pub fn not_found_unknown_route(path: &str) -> Self {
         let mut e = Self::new(404, format!("Unknown route: {path}"));
         e.etype = "not_found".into();

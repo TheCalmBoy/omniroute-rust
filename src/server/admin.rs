@@ -3477,6 +3477,16 @@ pub async fn probe_connection_with_model(
     // `403 FreeTierError`, a false alarm about the operator's connection.
     let free_lane = crate::opencode_free::is_free_lane_provider(&conn.provider)
         && crate::opencode_free::decide(&model, &conn.provider).allowed;
+    if free_lane && !state.free_lane_enabled() {
+        // A test message is egress like any other: the built-in lane does
+        // not dial opencode.ai until the operator opts in.
+        return (
+            false,
+            0,
+            "built-in OpenCode free lane is disabled (opt-in required): enable free_lane.enabled in settings or set OMNIROUTE_OPENCODE_FREE_ENABLED=true"
+                .to_string(),
+        );
+    }
     if free_lane {
         if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
             crate::opencode_free::apply_agent_shape(&mut body, &model, wire);
