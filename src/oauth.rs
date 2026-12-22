@@ -330,6 +330,7 @@ impl OAuthRuntime {
     /// is the configuration carrier (authorize/token URLs and client
     /// in `oauth.providerSpecificData`, or the subscription built-ins
     /// plus env client); starting a flow stores nothing on it.
+    #[allow(clippy::result_large_err)]
     pub fn start_sign_in(
         &self,
         state: &Arc<AppState>,
@@ -402,6 +403,7 @@ impl OAuthRuntime {
     /// Callback leg: consume the flow named by `state` and exchange
     /// the authorization code. The state is removed before the
     /// exchange, so a replayed callback finds nothing.
+    #[allow(clippy::result_large_err)]
     pub async fn complete_sign_in_by_state(
         &self,
         state: &Arc<AppState>,
@@ -420,6 +422,7 @@ impl OAuthRuntime {
     /// Manual-paste leg: same exchange, addressed by connection
     /// (management-authenticated by the caller) for browsers that
     /// cannot reach the gateway's loopback callback.
+    #[allow(clippy::result_large_err)]
     pub async fn complete_sign_in_by_connection(
         &self,
         state: &Arc<AppState>,
@@ -449,6 +452,7 @@ impl OAuthRuntime {
         self.pending.retain(|_, flow| flow.expires_at_ms > now);
     }
 
+    #[allow(clippy::result_large_err)]
     fn resolve_sign_in(
         &self,
         conn: &crate::server::providers_admin::ProviderConnection,
@@ -568,6 +572,7 @@ impl OAuthRuntime {
         })
     }
 
+    #[allow(clippy::result_large_err)]
     async fn exchange_code(
         &self,
         state: &Arc<AppState>,
@@ -1002,6 +1007,7 @@ fn build_authorize_url(
 /// or http on loopback for a local identity provider. Anything else
 /// (javascript:, data:, plain-http remote) is refused before a
 /// dashboard ever renders it as a link.
+#[allow(clippy::result_large_err)]
 fn validate_authorize_url(url: &str) -> Result<(), ApiError> {
     let trimmed = url.trim();
     if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
@@ -1042,6 +1048,7 @@ fn is_loopback_http(url: &str) -> bool {
 /// (provider-registered exact URI) must still be https or loopback
 /// http: an authorization code must never be sent to a plain-http
 /// remote host because a connection row said so.
+#[allow(clippy::result_large_err)]
 fn resolve_redirect_uri(
     conn: &crate::server::providers_admin::ProviderConnection,
     port: u16,

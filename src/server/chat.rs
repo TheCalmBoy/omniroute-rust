@@ -3477,8 +3477,7 @@ async fn forward_passthrough_attempt(
                         .map(|v| (name.to_string(), v.to_string()))
                 })
                 .collect();
-            if gemini_embedding_model.is_some() || sub == "embeddings" {
-                if status.is_success() {
+            if (gemini_embedding_model.is_some() || sub == "embeddings") && status.is_success() {
                     let idle = std::time::Duration::from_millis(
                         state.effective_timeouts().stream_idle_ms.max(1),
                     );
@@ -3542,7 +3541,6 @@ async fn forward_passthrough_attempt(
                                 .into_response()
                         }
                     };
-                }
             }
             let guard = PassthroughGuard {
                 state: state.clone(),

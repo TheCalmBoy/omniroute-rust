@@ -43,7 +43,7 @@ const fn entry(provider: &'static str, coverage: QuotaCoverage, reason: &'static
 
 /// The classification table, grouped by class, ids sorted within a group.
 pub static COVERAGE: &[CoverageEntry] = &[
-    // Wired (21)
+    // Wired (22)
     entry("aimlapi", QuotaCoverage::Wired, "billing balance probe"),
     entry("chutes", QuotaCoverage::Wired, "account balance probe"),
     entry("cloudflare-ai", QuotaCoverage::Wired, "upstream quota fetcher (neurons)"),
@@ -59,6 +59,7 @@ pub static COVERAGE: &[CoverageEntry] = &[
     entry("openrouter", QuotaCoverage::Wired, "per-key cap + free counter probe"),
     entry("siliconflow", QuotaCoverage::Wired, "account balance probe"),
     entry("siliconflow-cn", QuotaCoverage::Wired, "account balance probe"),
+    entry("siliconflow-global", QuotaCoverage::Wired, "account balance probe (global platform)"),
     entry("stepfun", QuotaCoverage::Wired, "prepaid account probe"),
     entry("tavily", QuotaCoverage::Wired, "plan credits probe"),
     entry("venice", QuotaCoverage::Wired, "rate-limits balances probe"),
@@ -182,6 +183,7 @@ pub static COVERAGE: &[CoverageEntry] = &[
     entry("gizmo", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("glm", QuotaCoverage::NoKnownEndpoint, "coding-plan quota monitor is undocumented and wants raw-key auth"),
     entry("glm-cn", QuotaCoverage::NoKnownEndpoint, "coding-plan quota monitor is undocumented and wants raw-key auth"),
+    entry("glm-paas", QuotaCoverage::NoKnownEndpoint, "coding-plan quota monitor is undocumented and wants raw-key auth"),
     entry("gonka-broker", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("gonkarouter", QuotaCoverage::NoKnownEndpoint, "no known quota/balance endpoint for a normal inference key"),
     entry("groq", QuotaCoverage::NoKnownEndpoint, "console/Prometheus only; normal key gets rate-limit headers"),

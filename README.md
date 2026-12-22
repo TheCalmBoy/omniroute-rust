@@ -211,8 +211,10 @@ Not implemented (deliberate gaps; the dashboard has no pages for these):
 
 - Web-reverse / cookie / IDE-keychain executors (chatgpt-web, grok-web,
   cursor, …) — the gateway executes API-key, compatible-endpoint, local and
-  the two subscription-OAuth lanes only. No OAuth *login* flows: generic
-  OAuth connections refresh from a stored refresh token you supply.
+  the two subscription-OAuth lanes only. OAuth sign-in
+  (authorization-code + PKCE, loopback callback) is built in for
+  connections carrying OAuth metadata; generic OAuth connections can
+  also refresh from a stored refresh token you supply.
 - A2A, agent fleets/cloud agents, gamification, webhooks delivery,
   semantic cache, cost-accounting pages, eval/search analytics.
 - Several original combo strategies (`fusion`, `pipeline`, `quota-share`,
@@ -227,7 +229,7 @@ Full matrix: [docs/PARITY.md](docs/PARITY.md); page-by-page audit:
 
 ## Providers and routing
 
-**169 providers are statically registered**: 122 bulk-extracted plain-HTTP
+**171 providers are statically registered**: 122 bulk-extracted plain-HTTP
 API-key entries (OpenAI/OpenAI-Responses/Claude/Gemini wire formats) plus
 hand-written entries, the `ollama`/`lmstudio` local lanes and 12
 operator-supplied local gateways (`9router`, `vllm`, `llama-cpp`, … — base

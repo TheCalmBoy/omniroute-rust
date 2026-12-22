@@ -890,9 +890,11 @@ mod guard_tests {
     #[test]
     fn cors_grant_mirrors_csrf_lanes() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::config::Config::default();
-        config.data_dir = dir.path().to_path_buf();
-        config.cors_allowed_origins = vec!["https://app.example.com".into()];
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            cors_allowed_origins: vec!["https://app.example.com".into()],
+            ..Default::default()
+        };
         let state = Arc::new(AppState::build(config));
         let headers = |pairs: &[(&str, &str)]| {
             let mut headers = axum::http::HeaderMap::new();
@@ -940,9 +942,11 @@ mod guard_tests {
     #[test]
     fn host_allowlist_mapped_private_only_on_lan_bind() {
         let dir = tempfile::tempdir().unwrap();
-        let mut config = crate::config::Config::default();
-        config.data_dir = dir.path().to_path_buf();
-        config.host = "::".into();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            host: "::".into(),
+            ..Default::default()
+        };
         let state = Arc::new(AppState::build(config));
         assert!(host_allowed(&state, "::ffff:192.168.1.20", Some("[::ffff:192.168.1.20]:20129")));
         assert!(host_allowed(&state, "127.0.0.2", Some("127.0.0.2:20129")));

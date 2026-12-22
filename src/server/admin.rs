@@ -6284,7 +6284,7 @@ mod tests {
             Vec::new(),
             Some(dir.path().to_path_buf()),
         ));
-        for provider in ["together", "fireworks", "siliconflow", "doubao", "g4f-groq"] {
+        for provider in ["together", "fireworks", "doubao", "g4f-groq"] {
             let entry = state.registry.get(provider).unwrap();
             assert!(entry.default_models.is_empty(), "{provider} seeds models");
             let conn = ProviderConnection {

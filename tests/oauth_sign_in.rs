@@ -153,7 +153,10 @@ async fn start(gw: &Gateway) -> Value {
 
 async fn status(gw: &Gateway) -> Value {
     let resp = reqwest::Client::new()
-        .get(format!("{}/v1/oauth/status?connectionId=oauth-acct", gw.base))
+        .get(format!(
+            "{}/v1/oauth/status?connectionId=oauth-acct",
+            gw.base
+        ))
         .bearer_auth(&gw.session)
         .send()
         .await

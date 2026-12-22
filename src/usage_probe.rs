@@ -198,15 +198,21 @@ impl UsageProbe for SiliconFlowProbe {
     }
 
     fn supports(&self, provider: &str) -> bool {
-        matches!(provider, "siliconflow" | "siliconflow-cn")
+        matches!(provider, "siliconflow" | "siliconflow-cn" | "siliconflow-global")
     }
 
     fn shape(&self) -> UsageShape {
         UsageShape::Balance
     }
 
-    fn usage_url(&self, _base: &str) -> String {
-        "https://api.siliconflow.cn/v1/user/info".to_string()
+    fn usage_url(&self, base: &str) -> String {
+        // CN and global platforms issue non-interchangeable keys; probe
+        // the platform the connection's base points at.
+        if host_of(base) == Some("api.siliconflow.com") {
+            "https://api.siliconflow.com/v1/user/info".to_string()
+        } else {
+            "https://api.siliconflow.cn/v1/user/info".to_string()
+        }
     }
 }
 

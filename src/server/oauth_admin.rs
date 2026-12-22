@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::errors::ApiError;
 use crate::state::AppState;
 
+#[allow(clippy::result_large_err)]
 fn connection_id_of(body: &Value) -> Result<String, ApiError> {
     body.get("connectionId")
         .or_else(|| body.get("connection_id"))
@@ -186,7 +187,10 @@ pub async fn oauth_callback(
 fn finish_sign_in(state: &Arc<AppState>, done: &crate::oauth::SignInComplete) {
     state.audit(
         "oauth.sign_in",
-        format!("provider={} connection={}", done.provider, done.connection_id),
+        format!(
+            "provider={} connection={}",
+            done.provider, done.connection_id
+        ),
         true,
     );
     // A fresh credential invalidates any standing auth verdict, and
