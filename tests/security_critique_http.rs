@@ -38,6 +38,28 @@ async fn spawn(allowed_hosts: Vec<String>) -> Gateway {
     }
 }
 
+
+async fn login_session(gw: &Gateway) -> String {
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/auth/login", gw.base))
+        .json(&json!({ "password": "CHANGEME" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.headers()
+        .get(reqwest::header::SET_COOKIE)
+        .expect("login sets the session cookie")
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .strip_prefix("omniroute_session=")
+        .expect("session cookie carries the token")
+        .to_string()
+}
+
 #[tokio::test]
 async fn host_allowlist_blocks_rebinding_names_even_with_bearer_header() {
     let gw = spawn(vec!["gw.example.com".into()]).await;
@@ -132,10 +154,31 @@ async fn cross_origin_mutation_is_refused_same_origin_passes() {
 async fn session_cookie_is_strict_and_secure_behind_https_proxy() {
     let gw = spawn(vec![]).await;
     let client = reqwest::Client::new();
+    // CHANGEME is loopback-direct only: any proxy indication header
+    // (X-Forwarded-Proto included) refuses it, so rotate to a real
+    // password first — the Secure-cookie shape is about real
+    // passwords behind an HTTPS proxy.
     let resp = client
         .post(format!("{}/v1/auth/login", gw.base))
         .header("x-forwarded-proto", "https")
         .json(&json!({ "password": "CHANGEME" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403, "CHANGEME behind a proxy indication is refused");
+    let session = login_session(&gw).await;
+    let resp = client
+        .post(format!("{}/v1/auth/change-password", gw.base))
+        .bearer_auth(&session)
+        .json(&json!({ "current_password": "CHANGEME", "new_password": "real-password-123" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let resp = client
+        .post(format!("{}/v1/auth/login", gw.base))
+        .header("x-forwarded-proto", "https")
+        .json(&json!({ "password": "real-password-123" }))
         .send()
         .await
         .unwrap();

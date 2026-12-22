@@ -67,16 +67,17 @@ pub async fn login(
         return crate::errors::ApiError::new(400, "password must be 1..=1024 chars").into();
     }
     let password = password.to_string();
-    let client = crate::server::auth::client_ip_trusted(remote, &headers, &state.config.trusted_proxies);
+    let client = crate::server::auth::login_identity(remote, &headers, &state.config.trusted_proxies);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let exempt_global =
         crate::server::auth::effectively_loopback(remote, &headers);
-    if let Some(retry_after) =
-        state.auth.login_retry_after_exempt(client, now, exempt_global)
-    {
+    // Check-and-count atomically, before verification: a parallel
+    // burst must not overshoot the lockout threshold while PBKDF2
+    // verifications are in flight. Settled exactly once below.
+    if let Err(retry_after) = state.auth.reserve_login_attempt(client, now, exempt_global) {
         let mut resp: axum::response::Response = crate::errors::ApiError::new(
             429,
             "too many failed login attempts; try again later",
@@ -90,6 +91,7 @@ pub async fn login(
         return resp;
     }
     if state.auth.is_redacted_placeholder_password() {
+        state.auth.release_login_attempt(client, exempt_global);
         return crate::errors::ApiError::new(
             503,
             "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set",
@@ -97,6 +99,7 @@ pub async fn login(
         .into();
     }
     if let Some(load_error) = state.auth.load_error() {
+        state.auth.release_login_attempt(client, exempt_global);
         return crate::errors::ApiError::new(503, load_error.to_string()).into();
     }
     // CHANGEME restricted: loopback only, proxy-aware (a same-host
@@ -105,7 +108,7 @@ pub async fn login(
         && state.auth.is_default_password()
         && !crate::server::auth::effectively_loopback(remote, &headers)
     {
-        state.auth.record_failed_login(client, now);
+        // The reservation already counted this attempt.
         state.audit("auth.login", "default password refused from non-loopback", false);
         return crate::errors::ApiError::new(
             403,
@@ -114,6 +117,7 @@ pub async fn login(
         .into();
     }
     if !state.auth.try_begin_verify() {
+        state.auth.release_login_attempt(client, exempt_global);
         let mut resp: axum::response::Response =
             crate::errors::ApiError::new(429, "too many concurrent login attempts").into();
         resp.headers_mut().insert(
@@ -126,7 +130,7 @@ pub async fn login(
     state.auth.end_verify();
     match verified {
         Some(token) => {
-            state.auth.record_successful_login(client);
+            state.auth.record_successful_login_identity(client, exempt_global);
             let secure = secure_cookie_suffix(&state, remote, &headers);
             let cookie = format!(
                 "omniroute_session={token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Strict{secure}"
@@ -150,7 +154,7 @@ pub async fn login(
                 .into_response()
         }
         None => {
-            state.auth.record_failed_login(client, now);
+            // The reservation stands as the counted failure.
             state.audit("auth.login", "invalid password", false);
             crate::errors::ApiError::new(401, "invalid password").into()
         }

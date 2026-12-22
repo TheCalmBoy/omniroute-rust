@@ -47,6 +47,46 @@ pub mod usage_probe;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// One loopback definition for every layer that asks the question —
+/// bind host, TCP peer, `Host` header, doctor, lockout identity:
+/// 127.0.0.0/8, `::1`, and the IPv4-mapped spelling of a loopback
+/// address (`::ffff:127.0.0.1`, which is how a dual-stack `::` bind
+/// presents an IPv4 loopback peer). `IpAddr::is_loopback` alone
+/// misses the mapped form, which split the layers apart: the same
+/// client was loopback to one guard and remote to another.
+pub fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => std::net::IpAddr::V4(v4),
+            None => ip,
+        },
+        v4 => v4,
+    }
+}
+
+pub fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    normalize_ip(ip).is_loopback()
+}
+
+/// Is a configured bind host loopback-only? `localhost` (any case,
+/// optional trailing dot) or a loopback IP literal per
+/// [`is_loopback_ip`] — so `127.0.0.2` and `::ffff:127.0.0.1` count,
+/// exactly as the login path treats their peers. Any other name is
+/// not assumed loopback: resolution is the resolver's business, and
+/// guessing here would call an exposed bind safe.
+pub fn is_loopback_bind_host(host: &str) -> bool {
+    let host = host.trim().trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(is_loopback_ip)
+}
+
 /// Minimum interval between throttled state-file saves. Was
 /// defined identically in router::{quota,ratelimit,selection};
 /// one value so the three stores cannot drift apart.

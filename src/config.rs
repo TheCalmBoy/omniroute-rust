@@ -726,18 +726,20 @@ pub struct Config {
     /// cap applies regardless.
     pub aa_auto_update: bool,
     pub log_level: String,
-    /// Extra browser origins allowed cross-origin (env
+    /// Browser origins explicitly allowed cross-origin (env
     /// `OMNIROUTE_CORS_ALLOWED_ORIGINS`, alias `ALLOWED_ORIGINS`),
-    /// unioned with the dashboard-managed settings list. Same-origin and
-    /// localhost/loopback dev origins are always allowed; there is no
-    /// allow-any value.
+    /// unioned with the dashboard-managed settings list. Explicit
+    /// origins may read and mutate, including on the session
+    /// cookie; loopback dev origins may read and mutate only with
+    /// an explicit API credential; there is no allow-any value.
     pub cors_allowed_origins: Vec<String>,
     /// Extra `Host` header values accepted by the DNS-rebinding guard
     /// (env `OMNIROUTE_ALLOWED_HOSTS`, comma-separated; `*.example.com`
-    /// matches subdomains). Loopback, private/link-local IP literals, the
-    /// bind host, and CORS-origin hosts are always allowed; Bearer-
-    /// authenticated requests skip the guard (a cross-origin page cannot
-    /// attach an Authorization header without a passing preflight).
+    /// matches subdomains; an entry with a port matches only that
+    /// port). Loopback hosts, the bind host, and explicitly
+    /// CORS-allowlisted origin hosts are always allowed;
+    /// private/link-local IP literals only on a non-loopback bind.
+    /// No request skips the guard, Bearer or not.
     pub allowed_hosts: Vec<String>,
     /// Reverse-proxy peers whose forwarded headers may be trusted
     /// (`OMNIROUTE_TRUSTED_PROXIES`, comma-separated IPs or CIDRs).

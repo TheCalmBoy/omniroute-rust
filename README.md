@@ -135,9 +135,15 @@ your own machine, reachable only by you:
   Management endpoints require a dashboard session, an `admin`-role API
   key, or the static master key.
 - **DNS-rebinding / CSRF guard:** every request must carry an
-  allowlisted `Host` (loopback, private/link-local IPs, the bind host,
-  CORS-origin hosts, or `OMNIROUTE_ALLOWED_HOSTS`); cross-origin
-  state-changing requests are refused unless CORS-allowlisted.
+  allowlisted `Host` (loopback — 127.0.0.0/8, `::1`, or the
+  IPv4-mapped spelling — the bind host, an explicitly
+  CORS-allowlisted origin's host, `OMNIROUTE_ALLOWED_HOSTS`, or a
+  private/link-local IP literal on a non-loopback bind).
+  Cross-origin state-changing requests are refused unless the
+  origin is explicitly allowlisted, or it is a loopback dev origin
+  carrying an explicit API credential (never the session cookie
+  alone). A mutation attested `Sec-Fetch-Site: cross-site` without
+  an `Origin` is refused too.
 - **Provider base URLs are public-only by default.** Internal/loopback/LAN
   endpoints need the per-connection *Allow internal address* opt-in (operator
   session or master key only; admin API keys cannot arm one, modify or
@@ -150,9 +156,14 @@ your own machine, reachable only by you:
   loopback, put it behind a TLS-terminating reverse proxy (Caddy, nginx,
   Tailscale, …) and keep the gateway itself on loopback. Session cookies and
   API keys otherwise cross the network in clear text.
-- **CORS is restrictive by default:** same-origin plus loopback dev origins;
-  other browser origins must be allow-listed (`OMNIROUTE_CORS_ALLOWED_ORIGINS`
-  or dashboard settings). There is no allow-any mode.
+- **CORS is restrictive by default:** same-origin always works;
+  loopback dev origins (e.g. `http://localhost:5173`) may read and
+  may call with an explicit API key, but may not ride the dashboard
+  session cookie — allow-list a dev origin explicitly if it must.
+  Other browser origins must be allow-listed
+  (`OMNIROUTE_CORS_ALLOWED_ORIGINS` or dashboard settings). There
+  is no allow-any mode, and preflight never grants more than the
+  actual request would be allowed to do.
 - Provider credentials are stored in the data dir (`~/.omniroute-rust` by
   default). Keep that directory private (on Unix, mode `0600` on files
   holding keys; on Windows use a user-only ACL — Unix modes do not apply
@@ -336,7 +347,7 @@ key is not enough.
 omniroute serve [--port N] [--host ADDR] [--no-open]  # default subcommand
 omniroute status | stop | models | providers | combos
 omniroute mcp                 # read-only MCP over stdio
-omniroute doctor              # config/credentials checkup
+omniroute doctor [--host ADDR]  # config/credentials checkup
 omniroute reset-password [--password X | --password-stdin]
 # Global flags: --output json|table, --api-key, --base-url
 ```
@@ -348,7 +359,10 @@ admin key); a dashboard login session cannot be used from the CLI.
 `doctor` exits non-zero on real problems — including a non-loopback bind
 still on the default `CHANGEME` password, group/world-readable secret
 files, an invalid `PORT`, and stored credentials for unknown providers
-or with empty keys.
+or with empty keys. It judges the running gateway's recorded bind host
+(from its pidfile) when one is running, else config/env; pass
+`doctor --host <addr>` to judge a specific `serve --host` bind.
+`serve --host localhost` binds both `127.0.0.1` and `::1`.
 
 ## Configuration
 
@@ -526,7 +540,7 @@ variables the code actually reads are listed.
 | `OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE` | true | Refresh provider-connection models from each upstream `/models` |
 | `OMNIROUTE_PROVIDER_SYNC_TTL_SECONDS` | 14400 | Provider-model sync cadence in seconds (default 4h; sub-hour values work for smoke tests) |
 | `OMNIROUTE_PROVIDER_SYNC_TTL_HOURS` | — | Coarse fallback cadence used only when the seconds variable is unset |
-| `OMNIROUTE_CORS_ALLOWED_ORIGINS` | unset | Extra browser origins allowed by CORS, comma-separated `scheme://host[:port]` (loopback dev origins are always allowed; no allow-any). Alias: `ALLOWED_ORIGINS` |
+| `OMNIROUTE_CORS_ALLOWED_ORIGINS` | unset | Browser origins explicitly allowed cross-origin (reads and state-changing requests, including on the session cookie), comma-separated `scheme://host[:port]`; loopback dev origins may read and use an explicit API key without listing, but need listing to ride the session cookie; no allow-any. Alias: `ALLOWED_ORIGINS` |
 | `OMNIROUTE_HISTORY_RETENTION_DAYS` | 30 | Request-history retention window in days (process environment only; clamped 1-3650) |
 | `OMNIROUTE_HISTORY_MAX_MB` | 4096 | Size backstop for `history.db` in MiB (0 = unlimited; imported history is exempt from size pruning) |
 | `OPENCODE_GO_API_KEY` | unset | Fallback OpenCode Go credential for subscription-usage discovery when no managed connection exists |

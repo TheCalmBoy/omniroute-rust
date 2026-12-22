@@ -450,19 +450,19 @@ pub fn sanitize_path(raw: &str) -> Option<String> {
 pub fn is_local_hostname(url: &str) -> bool {
     // Parse the host properly: a prefix match classified `127.evil.com`
     // and `192.168.evil.com` as local (rate-limit exempt, local lane).
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split(['/', ':', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
+    let authority = url.split("://").nth(1).unwrap_or(url);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+    // Bracketed IPv6 hosts keep their colons; others split at port.
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
     if host == "localhost" || host.ends_with(".localhost") || host == "host.docker.internal" {
         return true;
     }
-    match host.parse::<std::net::IpAddr>() {
+    match host.parse::<std::net::IpAddr>().map(crate::normalize_ip) {
         Ok(std::net::IpAddr::V4(ip)) => {
             ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
         }

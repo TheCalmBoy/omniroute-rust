@@ -378,6 +378,52 @@ pub fn reset_password(data_dir: &std::path::Path, new_password: &str) -> std::io
     Ok(rec)
 }
 
+/// Who a login attempt is counted against. A plain IP is the common
+/// case; the two proxy buckets exist so a forwarded request whose
+/// client cannot be named never collapses onto the operator's own
+/// (loopback peer) bucket and locks the operator out:
+///
+/// - `UnparseableProxy`: a trusted proxy forwarded a client header
+///   that does not parse (garbage/empty/obfuscated). Rotating junk
+///   locks this bucket, nobody else.
+/// - `ProxiedUnknown`: proxy indication headers are present but none
+///   names a client IP (e.g. only `Via`/`X-Forwarded-Host`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoginIdentity {
+    Ip(std::net::IpAddr),
+    UnparseableProxy,
+    ProxiedUnknown,
+}
+
+impl From<std::net::IpAddr> for LoginIdentity {
+    fn from(ip: std::net::IpAddr) -> Self {
+        LoginIdentity::Ip(crate::normalize_ip(ip))
+    }
+}
+
+/// Login lockout state under one lock, so checking the per-identity
+/// and global ceilings and counting an attempt is one atomic step:
+/// the old check-then-verify-then-count sequence let a parallel
+/// burst overshoot the threshold while verifications were in flight.
+#[derive(Default)]
+struct LoginLockout {
+    attempts: std::collections::HashMap<LoginIdentity, (u32, u128)>,
+    /// Global failed-login bucket for non-operator lanes: per-IP
+    /// alone lets rotating forwarded identities guess unbounded.
+    /// A direct loopback operator attempt is exempt from this
+    /// bucket (never from its own per-identity bucket), so an
+    /// attacker rotating identities cannot lock the operator out.
+    global: (u32, u128),
+}
+
+const LOGIN_WINDOW_MS: u128 = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS: u32 = 5;
+/// Rotating forwarded identities share this ceiling per window.
+/// Lower than the old 50: five guesses per identity is the unit,
+/// and a personal gateway has no crowd of remote dashboard users
+/// whose collective fat-fingering needs more headroom than this.
+const LOGIN_GLOBAL_MAX_FAILS: u32 = 20;
+
 pub struct AuthStore {
     pub record: RwLock<DashboardAuth>,
     /// SHA-256(session token) → expiry ms
@@ -385,8 +431,7 @@ pub struct AuthStore {
     /// true when dashboard login is required (always, post-bootstrap)
     pub login_enabled: bool,
     record_data_dir: Option<std::path::PathBuf>,
-    /// per-IP login attempt counter; None means unlimited (tests).
-    login_attempts: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (u32, u128)>>,
+    login_lockout: std::sync::Mutex<LoginLockout>,
     /// failed password re-confirmations (sensitive settings changes):
     /// (count, window start). One global counter: re-confirmation already
     /// requires a live session, so the guesser is a hijacked session, and
@@ -398,9 +443,6 @@ pub struct AuthStore {
     load_error: Option<String>,
     write_blocked: bool,
     read_only: bool,
-    /// Global failed-login bucket: per-IP alone lets a botnet (or one
-    /// proxy) guess unbounded and locks the operator behind that proxy.
-    global_login_failures: std::sync::Mutex<(u32, u128)>,
     /// Concurrent PBKDF2 verifications admitted; excess gets 429 instead
     /// of saturating every async worker.
     verify_in_flight: std::sync::atomic::AtomicUsize,
@@ -540,12 +582,11 @@ impl AuthStore {
             sessions: dashmap::DashMap::new(),
             login_enabled: true,
             record_data_dir: Some(data_dir.to_path_buf()),
-            login_attempts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            login_lockout: std::sync::Mutex::new(LoginLockout::default()),
             reconfirm_failures: std::sync::Mutex::new((0, 0)),
             load_error,
             write_blocked,
             read_only,
-            global_login_failures: std::sync::Mutex::new((0, 0)),
             verify_in_flight: std::sync::atomic::AtomicUsize::new(0),
             normalized_cache: std::sync::Mutex::new(None),
             record_stamp: std::sync::Mutex::new(None),
@@ -730,12 +771,10 @@ impl AuthStore {
         Ok(())
     }
 
-    /// Login → session token valid for 7 days.
-    /// Login attempt allowed? Rate-limited per IP: 5 failures within 15
-    /// minutes locks the IP out for 15 minutes. A successful login resets
-    /// the counter, so a legitimate user who fat-fingers the password a few
-    /// times is not locked out.
-    /// Seconds until login may be retried, or None when allowed now.
+    /// Seconds until login may be retried for this identity, or
+    /// None when allowed now. Read-only peek; the login handler
+    /// uses `reserve_login_attempt`, which checks and counts in
+    /// one atomic step.
     pub fn login_retry_after(&self, ip: std::net::IpAddr, now_ms: u128) -> Option<u64> {
         self.login_retry_after_exempt(ip, now_ms, false)
     }
@@ -746,45 +785,131 @@ impl AuthStore {
         now_ms: u128,
         exempt_global: bool,
     ) -> Option<u64> {
-        const WINDOW_MS: u128 = 15 * 60 * 1000;
-        if !exempt_global {
-            let global = self
-                .global_login_failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if global.0 >= 50 && now_ms.saturating_sub(global.1) < WINDOW_MS {
-                return Some(((WINDOW_MS - now_ms.saturating_sub(global.1)) / 1000).max(1) as u64);
+        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, exempt_global)
+    }
+
+    fn login_retry_after_identity(
+        &self,
+        identity: LoginIdentity,
+        now_ms: u128,
+        exempt_global: bool,
+    ) -> Option<u64> {
+        let lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        Self::retry_after_locked(&lockout, identity, now_ms, exempt_global)
+    }
+
+    fn retry_after_locked(
+        lockout: &LoginLockout,
+        identity: LoginIdentity,
+        now_ms: u128,
+        exempt_global: bool,
+    ) -> Option<u64> {
+        let mut retry: Option<u128> = None;
+        if !exempt_global
+            && lockout.global.0 >= LOGIN_GLOBAL_MAX_FAILS
+            && now_ms.saturating_sub(lockout.global.1) < LOGIN_WINDOW_MS
+        {
+            retry = Some(LOGIN_WINDOW_MS - now_ms.saturating_sub(lockout.global.1));
+        }
+        if let Some(entry) = lockout.attempts.get(&identity) {
+            if entry.0 >= LOGIN_MAX_FAILS
+                && now_ms.saturating_sub(entry.1) < LOGIN_WINDOW_MS
+            {
+                let wait = LOGIN_WINDOW_MS - now_ms.saturating_sub(entry.1);
+                retry = Some(retry.map_or(wait, |r| r.max(wait)));
             }
         }
-        let map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(&ip)?;
-        if entry.0 >= 5 && now_ms.saturating_sub(entry.1) < WINDOW_MS {
-            Some(((WINDOW_MS - now_ms.saturating_sub(entry.1)) / 1000).max(1) as u64)
-        } else {
-            None
+        retry.map(|wait| ((wait / 1000).max(1)) as u64)
+    }
+
+    /// Atomically admit one login attempt: refuse with retry-after
+    /// seconds when the identity or the global bucket is locked,
+    /// otherwise count the attempt provisionally as a failure
+    /// *before* the password is verified. A parallel burst can
+    /// therefore never overshoot the threshold while verifications
+    /// are in flight. The caller settles the reservation exactly
+    /// once: success clears the identity (`record_successful_login_identity`),
+    /// a verified failure keeps the count, and an attempt that
+    /// never reached verification (locked auth record, verifier
+    /// saturation) refunds it (`release_login_attempt`).
+    pub fn reserve_login_attempt(
+        &self,
+        identity: LoginIdentity,
+        now_ms: u128,
+        exempt_global: bool,
+    ) -> Result<(), u64> {
+        let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(retry) = Self::retry_after_locked(&lockout, identity, now_ms, exempt_global) {
+            return Err(retry);
+        }
+        Self::count_failure_locked(&mut lockout, identity, now_ms, exempt_global);
+        Ok(())
+    }
+
+    fn count_failure_locked(
+        lockout: &mut LoginLockout,
+        identity: LoginIdentity,
+        now_ms: u128,
+        exempt_global: bool,
+    ) {
+        if !exempt_global {
+            if now_ms.saturating_sub(lockout.global.1) > LOGIN_WINDOW_MS {
+                lockout.global = (0, now_ms);
+            }
+            lockout.global.0 = lockout.global.0.saturating_add(1);
+            if lockout.global.0 == 1 || lockout.global.0 == LOGIN_GLOBAL_MAX_FAILS {
+                lockout.global.1 = now_ms;
+            }
+        }
+        // Bound the map: an attacker rotating source addresses must
+        // not grow it without limit. Entries whose window has
+        // passed carry no lock.
+        lockout
+            .attempts
+            .retain(|_, (_, start)| now_ms.saturating_sub(*start) <= LOGIN_WINDOW_MS);
+        const MAX_TRACKED_IDENTITIES: usize = 4096;
+        if lockout.attempts.len() >= MAX_TRACKED_IDENTITIES
+            && !lockout.attempts.contains_key(&identity)
+        {
+            if let Some(victim) = lockout
+                .attempts
+                .iter()
+                .min_by_key(|(_, (_, start))| *start)
+                .map(|(addr, _)| *addr)
+            {
+                lockout.attempts.remove(&victim);
+            }
+        }
+        let entry = lockout.attempts.entry(identity).or_insert((0, now_ms));
+        if now_ms.saturating_sub(entry.1) > LOGIN_WINDOW_MS {
+            *entry = (0, now_ms);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 == 1 || entry.0 == LOGIN_MAX_FAILS {
+            // The lock runs a full window from the failure that
+            // tripped it, not from the first failure of the burst.
+            entry.1 = now_ms;
+        }
+    }
+
+    /// Refund a reserved attempt that never reached password
+    /// verification, restoring both counters to their prior values.
+    pub fn release_login_attempt(&self, identity: LoginIdentity, exempt_global: bool) {
+        let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = lockout.attempts.get_mut(&identity) {
+            entry.0 = entry.0.saturating_sub(1);
+            if entry.0 == 0 {
+                lockout.attempts.remove(&identity);
+            }
+        }
+        if !exempt_global {
+            lockout.global.0 = lockout.global.0.saturating_sub(1);
         }
     }
 
     pub fn login_allowed(&self, ip: std::net::IpAddr, now_ms: u128) -> bool {
-        const WINDOW_MS: u128 = 15 * 60 * 1000;
-        const MAX_FAILS: u32 = 5;
-        const LOCK_MS: u128 = 15 * 60 * 1000;
-        let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        // Only failures create entries: checking an unseen address must not
-        // grow the map, or rotating source addresses grow it without limit.
-        let Some(entry) = map.get_mut(&ip) else {
-            return true;
-        };
-        if now_ms.saturating_sub(entry.1) > WINDOW_MS {
-            *entry = (0, now_ms);
-        }
-        if entry.0 >= MAX_FAILS {
-            if now_ms.saturating_sub(entry.1) < LOCK_MS {
-                return false;
-            }
-            *entry = (0, now_ms);
-        }
-        true
+        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, true)
+            .is_none()
     }
 
     /// Password re-confirmation allowed? Same shape as the login lockout:
@@ -830,55 +955,32 @@ impl AuthStore {
         *failures = (0, 0);
     }
 
-    /// Record a failed login attempt for `ip`.
+    /// Record a failed login attempt for `ip` (non-reserving path,
+    /// kept for tests and callers that already verified).
     pub fn record_failed_login(&self, ip: std::net::IpAddr, now_ms: u128) {
-        const WINDOW_MS: u128 = 15 * 60 * 1000;
-        {
-            let mut global = self
-                .global_login_failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if now_ms.saturating_sub(global.1) > WINDOW_MS {
-                *global = (0, now_ms);
-            }
-            global.0 = global.0.saturating_add(1);
-            if global.0 == 1 || global.0 == 50 {
-                global.1 = now_ms;
-            }
-        }
-        const MAX_FAILS: u32 = 5;
-        let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        // Bound the map: an attacker rotating source addresses must not grow
-        // it without limit. Entries whose window has passed carry no lock.
-        map.retain(|_, (_, start)| now_ms.saturating_sub(*start) <= WINDOW_MS);
-        // Hard cap on top of the window prune: a flood of distinct
-        // source IPs inside one window evicts the oldest counters.
-        const MAX_TRACKED_IPS: usize = 4096;
-        if map.len() >= MAX_TRACKED_IPS && !map.contains_key(&ip) {
-            if let Some(victim) = map
-                .iter()
-                .min_by_key(|(_, (_, start))| *start)
-                .map(|(addr, _)| *addr)
-            {
-                map.remove(&victim);
-            }
-        }
-        let entry = map.entry(ip).or_insert((0, now_ms));
-        if now_ms.saturating_sub(entry.1) > WINDOW_MS {
-            *entry = (0, now_ms);
-        }
-        entry.0 = entry.0.saturating_add(1);
-        if entry.0 == 1 || entry.0 == MAX_FAILS {
-            // The lock runs a full window from the failure that tripped it,
-            // not from the first failure of the burst.
-            entry.1 = now_ms;
-        }
+        let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        Self::count_failure_locked(&mut lockout, LoginIdentity::from(ip), now_ms, false);
     }
 
     /// A successful login clears the failure counter for `ip`.
     pub fn record_successful_login(&self, ip: std::net::IpAddr) {
-        let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&ip);
+        self.record_successful_login_identity(LoginIdentity::from(ip), true);
+    }
+
+    /// Settle a reserved attempt that verified: the identity's
+    /// counter clears (fat-fingering then succeeding is not a
+    /// lockout in waiting) and the provisional global count is
+    /// refunded, while earlier failures stay in the global bucket.
+    pub fn record_successful_login_identity(
+        &self,
+        identity: LoginIdentity,
+        exempt_global: bool,
+    ) {
+        let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        lockout.attempts.remove(&identity);
+        if !exempt_global {
+            lockout.global.0 = lockout.global.0.saturating_sub(1);
+        }
     }
 
     pub fn login(&self, password: &str) -> Option<String> {
@@ -1999,7 +2101,7 @@ mod auth_tests {
         assert!(auth.load_error().is_some());
         assert!(auth.login("anything").is_none());
         let now = now_ms();
-        for _ in 0..50 {
+        for _ in 0..LOGIN_GLOBAL_MAX_FAILS {
             auth.record_failed_login("203.0.113.9".parse().unwrap(), now);
         }
         assert!(auth
@@ -2480,7 +2582,7 @@ mod auth_tests {
         // Checking an unseen login address creates no entry to grow.
         let ip = "198.51.100.77".parse().unwrap();
         assert!(auth.login_allowed(ip, 1_000_000));
-        assert!(auth.login_attempts.lock().unwrap().is_empty());
+        assert!(auth.login_lockout.lock().unwrap().attempts.is_empty());
     }
 
     #[test]
@@ -2714,4 +2816,90 @@ mod auth_tests {
         assert!((daily - 0.9).abs() < 1e-9, "{daily}");
     }
 
+}
+
+#[cfg(test)]
+mod g4_lockout_tests {
+    use super::*;
+
+    fn fresh_auth() -> (tempfile::TempDir, AuthStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        (dir, auth)
+    }
+
+    #[test]
+    fn reserve_is_atomic_under_parallel_burst() {
+        let (_dir, auth) = fresh_auth();
+        let auth = std::sync::Arc::new(auth);
+        let identity = LoginIdentity::Ip("203.0.113.9".parse().unwrap());
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..30 {
+            let auth = auth.clone();
+            let admitted = admitted.clone();
+            threads.push(std::thread::spawn(move || {
+                if auth.reserve_login_attempt(identity, 1_000_000, false).is_ok() {
+                    admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(
+            admitted.load(std::sync::atomic::Ordering::SeqCst),
+            LOGIN_MAX_FAILS as usize,
+            "exactly the threshold is admitted, no overshoot"
+        );
+    }
+
+    #[test]
+    fn garbage_and_rotating_buckets_never_lock_the_operator() {
+        let (_dir, auth) = fresh_auth();
+        let now = 1_000_000;
+        let operator = LoginIdentity::Ip("127.0.0.1".parse().unwrap());
+        // Garbage forwarded identities lock their own bucket only.
+        for _ in 0..LOGIN_MAX_FAILS {
+            assert!(auth.reserve_login_attempt(LoginIdentity::UnparseableProxy, now, false).is_ok());
+        }
+        assert!(auth.reserve_login_attempt(LoginIdentity::UnparseableProxy, now, false).is_err());
+        assert!(auth.reserve_login_attempt(operator, now, true).is_ok());
+        auth.record_successful_login_identity(operator, true);
+        // Rotating valid identities share the global ceiling; the
+        // operator lane stays exempt from that bucket.
+        let (_dir2, auth) = fresh_auth();
+        for i in 0..LOGIN_GLOBAL_MAX_FAILS {
+            let identity = LoginIdentity::Ip(
+                format!("198.51.100.{}", i + 1).parse().unwrap(),
+            );
+            assert!(auth.reserve_login_attempt(identity, now, false).is_ok(), "{i}");
+        }
+        let next = LoginIdentity::Ip("198.51.101.1".parse().unwrap());
+        assert!(auth.reserve_login_attempt(next, now, false).is_err(), "global ceiling");
+        assert!(auth.reserve_login_attempt(operator, now, true).is_ok(), "operator exempt");
+    }
+
+    #[test]
+    fn release_and_success_settle_reservations() {
+        let (_dir, auth) = fresh_auth();
+        let now = 1_000_000;
+        let identity = LoginIdentity::Ip("203.0.113.9".parse().unwrap());
+        // Released attempts (never verified) do not accumulate.
+        for _ in 0..10 {
+            assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
+            auth.release_login_attempt(identity, false);
+        }
+        // Four failures, then a success: counter clears, and the
+        // provisional global count is refunded.
+        for _ in 0..4 {
+            assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
+        }
+        assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
+        auth.record_successful_login_identity(identity, false);
+        for _ in 0..LOGIN_MAX_FAILS {
+            assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
+        }
+        assert!(auth.reserve_login_attempt(identity, now, false).is_err());
+    }
 }

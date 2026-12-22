@@ -378,9 +378,12 @@ impl Default for RuntimeLimits {
     }
 }
 
-/// Security-sensitive settings. `cors_allowed_origins` lists extra browser
-/// origins allowed to call this gateway cross-origin, on top of the
-/// always-allowed same-origin dashboard and localhost/loopback dev origins.
+/// Security-sensitive settings. `cors_allowed_origins` lists browser
+/// origins explicitly allowed to call this gateway cross-origin —
+/// reads and state-changing requests, including on the session
+/// cookie. Same-origin always works; loopback dev origins may read
+/// and use an explicit API credential without listing, but need
+/// listing to ride the session cookie.
 /// Empty (the default) means no other origin. There is deliberately no
 /// allow-any value: `*` is rejected by validation. Changing this list
 /// requires password re-confirmation, and it is stripped on import
@@ -478,10 +481,9 @@ pub fn is_local_dev_origin(normalized: &str) -> bool {
     };
     host == "localhost"
         || host.ends_with(".localhost")
-        || host == "::1"
         || host
-            .parse::<std::net::Ipv4Addr>()
-            .map(|ip| ip.is_loopback())
+            .parse::<std::net::IpAddr>()
+            .map(crate::is_loopback_ip)
             .unwrap_or(false)
 }
 
@@ -1653,7 +1655,9 @@ mod settings_patch_tests {
     #[test]
     fn local_dev_origins_are_loopback_only() {
         for ok in ["http://localhost:5173", "http://app.localhost:3000",
-                   "http://127.0.0.1:8080", "http://127.5.0.9", "http://[::1]:5173"] {
+                   "http://tauri.localhost", "http://127.0.0.1:8080",
+                   "http://127.5.0.9", "http://[::1]:5173",
+                   "http://[::ffff:127.0.0.1]:5173"] {
             assert!(is_local_dev_origin(ok), "{ok}");
         }
         for no in ["https://example.com", "http://localhost.evil.example",

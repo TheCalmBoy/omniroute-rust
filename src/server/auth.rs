@@ -128,13 +128,16 @@ pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
     false
 }
 
-/// Effective client IP for lockout/default-password purposes. Forwarded
-/// headers are honoured only when the direct peer is loopback (a same-host
-/// reverse proxy); a remote peer cannot spoof its way into loopback, and
-/// proxied remote users are not all "127.0.0.1" sharing one lockout.
 /// Is this peer a trusted reverse proxy? Loopback always (same-host
 /// proxy); otherwise only `OMNIROUTE_TRUSTED_PROXIES` IPs/CIDRs.
+/// Forwarded headers are *believed* (client identity, scheme) only
+/// from such a peer: a remote peer cannot spoof its way into
+/// loopback or pick a fresh lockout identity per attempt, and
+/// proxied remote users are not all "127.0.0.1" sharing one lockout.
+/// IPv4-mapped spellings are normalized first, so a dual-stack `::`
+/// bind's `::ffff:127.0.0.1` peer is the loopback peer it is.
 pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
+    let ip = crate::normalize_ip(ip);
     if ip.is_loopback() {
         return true;
     }
@@ -144,7 +147,7 @@ pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
             let (Ok(net), Ok(bits)) = (net.parse::<std::net::IpAddr>(), bits.parse::<u32>()) else {
                 return false;
             };
-            match (ip, net) {
+            match (ip, crate::normalize_ip(net)) {
                 (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if bits <= 32 => {
                     let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
                     (u32::from(a) & mask) == (u32::from(b) & mask)
@@ -156,11 +159,166 @@ pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
                 _ => false,
             }
         } else {
-            entry.parse::<std::net::IpAddr>().is_ok_and(|e| e == ip)
+            entry
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|e| crate::normalize_ip(e) == ip)
         }
     })
 }
 
+/// Headers that indicate a proxy forwarded this request. Presence
+/// is never believed as identity and never grants trust; its only
+/// effect is removing the CHANGEME bootstrap privilege (and, when
+/// no header names a client, bucketing lockout separately from the
+/// operator). A proxy that strips `X-Forwarded-For` but sets e.g.
+/// `CF-Connecting-IP` or `Via` must not present remote users as
+/// direct loopback peers. Any `x-forwarded-*` header counts, so a
+/// future spelling cannot slip the list.
+pub fn has_proxy_indication(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let name = name.as_str();
+        name.starts_with("x-forwarded-")
+            || matches!(
+                name,
+                "forwarded"
+                    | "via"
+                    | "cf-connecting-ip"
+                    | "true-client-ip"
+                    | "x-real-ip"
+                    | "x-cluster-client-ip"
+                    | "x-original-forwarded-for"
+            )
+    })
+}
+
+/// Parse one forwarded client header strictly: every chain entry
+/// must be an IP. Dropping unparseable entries (the old behaviour)
+/// let a chain like `198.51.100.9, garbage` fall back to an entry
+/// the sender chose, and pure garbage collapse onto the peer.
+fn parse_forwarded_chain(raw: &str) -> Option<Vec<std::net::IpAddr>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        out.push(crate::normalize_ip(part.parse().ok()?));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `Forwarded: for=...` values: quoted, bracketed IPv6, optional
+/// port, or obfuscated (`for=_hidden`, `for=unknown`) — the last
+/// two name no client and are unparseable for identity purposes.
+fn parse_forwarded_header(raw: &str) -> Option<Vec<std::net::IpAddr>> {
+    let mut out = Vec::new();
+    for element in raw.split(',') {
+        for part in element.split(';') {
+            let part = part.trim();
+            let Some(value) = part
+                .strip_prefix("for=")
+                .or_else(|| part.strip_prefix("For="))
+            else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"');
+            let value = if let Some(rest) = value.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(rest)
+            } else {
+                // Strip a `:port` suffix from an IPv4 value; a bare
+                // IPv6 value has several colons and stays whole.
+                match value.rsplit_once(':') {
+                    Some((host, port))
+                        if host.parse::<std::net::Ipv4Addr>().is_ok()
+                            && !port.is_empty()
+                            && port.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        host
+                    }
+                    _ => value,
+                }
+            };
+            out.push(crate::normalize_ip(value.parse().ok()?));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Lockout identity for a login attempt, by trust layer:
+///
+/// - Untrusted peer: the peer itself; forwarded headers are
+///   ignored entirely, so rotating them changes nothing.
+/// - Trusted proxy peer with a client header: the rightmost chain
+///   entry that is neither loopback nor itself a trusted proxy
+///   (the entry the nearest trusted proxy appended), else the
+///   first entry. Strict parsing: any unparseable entry buckets
+///   as `UnparseableProxy`, never as the peer.
+/// - Trusted proxy peer with proxy indication but no client
+///   header: `ProxiedUnknown`.
+/// - Trusted peer, no proxy indication: the peer (the operator's
+///   own direct loopback lane).
+pub fn login_identity(
+    remote: std::net::SocketAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> crate::server::security::LoginIdentity {
+    use crate::server::security::LoginIdentity;
+    let peer = crate::normalize_ip(remote.ip());
+    if !is_trusted_proxy_peer(peer, trusted_proxies) {
+        return LoginIdentity::Ip(peer);
+    }
+    // First present client header decides; a present-but-broken
+    // header must not fall through to a later header or the peer.
+    for name in [
+        "x-forwarded-for",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
+        "x-cluster-client-ip",
+        "x-original-forwarded-for",
+    ] {
+        if let Some(raw) = headers.get(name) {
+            let Some(entries) = raw.to_str().ok().and_then(parse_forwarded_chain) else {
+                return LoginIdentity::UnparseableProxy;
+            };
+            let chosen = entries
+                .iter()
+                .rev()
+                .find(|ip| {
+                    !crate::is_loopback_ip(**ip)
+                        && !is_trusted_proxy_peer(**ip, trusted_proxies)
+                })
+                .or_else(|| entries.first())
+                .copied()
+                .unwrap_or(peer);
+            return LoginIdentity::Ip(chosen);
+        }
+    }
+    if let Some(raw) = headers.get("forwarded") {
+        let Some(entries) = raw.to_str().ok().and_then(parse_forwarded_header) else {
+            return LoginIdentity::UnparseableProxy;
+        };
+        let chosen = entries
+            .iter()
+            .rev()
+            .find(|ip| {
+                !crate::is_loopback_ip(**ip) && !is_trusted_proxy_peer(**ip, trusted_proxies)
+            })
+            .or_else(|| entries.first())
+            .copied()
+            .unwrap_or(peer);
+        return LoginIdentity::Ip(chosen);
+    }
+    if has_proxy_indication(headers) {
+        return LoginIdentity::ProxiedUnknown;
+    }
+    LoginIdentity::Ip(peer)
+}
+
+/// Effective client IP where a plain address is needed. Derived
+/// from `login_identity` so the two can never disagree; the
+/// unparseable/unknown proxy buckets report the peer address here
+/// (callers that count lockout use the identity, not this).
 pub fn client_ip(
     remote: std::net::SocketAddr,
     headers: &HeaderMap,
@@ -173,50 +331,24 @@ pub fn client_ip_trusted(
     headers: &HeaderMap,
     trusted_proxies: &[String],
 ) -> std::net::IpAddr {
-    if is_trusted_proxy_peer(remote.ip(), trusted_proxies) {
-        for name in ["x-forwarded-for", "x-real-ip"] {
-            if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
-                let entries: Vec<std::net::IpAddr> = raw
-                    .split(',')
-                    .filter_map(|part| part.trim().parse().ok())
-                    .collect();
-                if let Some(ip) = entries
-                    .iter()
-                    .rev()
-                    .find(|ip| !ip.is_loopback() && !is_trusted_proxy_peer(**ip, trusted_proxies))
-                    .or_else(|| entries.first())
-                {
-                    return *ip;
-                }
-            }
-        }
-        if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-            for part in forwarded.split(';') {
-                if let Some(value) = part.trim().strip_prefix("for=") {
-                    let value = value.trim_matches('"').trim_matches(|c| c == '[' || c == ']');
-                    let value = value.rsplit_once(':').map(|(h, _)| h).unwrap_or(value);
-                    if let Ok(ip) = value.parse::<std::net::IpAddr>() {
-                        return ip;
-                    }
-                }
-            }
-        }
+    match login_identity(remote, headers, trusted_proxies) {
+        crate::server::security::LoginIdentity::Ip(ip) => ip,
+        _ => crate::normalize_ip(remote.ip()),
     }
-    remote.ip()
 }
 
-/// True only for a direct loopback peer with no proxy headers: behind a
-/// same-host reverse proxy every remote user arrives from 127.0.0.1, and
-/// the CHANGEME loopback-only rule must not treat them as local.
+/// True only for a direct loopback peer with no proxy indication:
+/// behind a same-host reverse proxy every remote user arrives from
+/// 127.0.0.1, and the CHANGEME loopback-only rule (and the
+/// stop-token lane) must not treat them as local. Presence of a
+/// proxy header only ever *removes* this privilege; it is never
+/// believed as identity, so a local client adding one can only
+/// refuse itself the bootstrap password, not gain anything.
 pub fn effectively_loopback(
     remote: std::net::SocketAddr,
     headers: &HeaderMap,
 ) -> bool {
-    remote.ip().is_loopback()
-        && client_ip(remote, headers).is_loopback()
-        && headers.get("x-forwarded-for").is_none()
-        && headers.get("forwarded").is_none()
-        && headers.get("x-real-ip").is_none()
+    crate::is_loopback_ip(remote.ip()) && !has_proxy_indication(headers)
 }
 
 /// Model-access verdict for an inference request.
@@ -741,5 +873,135 @@ mod roxy3_tests {
         let entry = model_access_entry(&state, &via_x(&provider_only.key))
             .expect("provider list scopes an all-mode key via x-api-key too");
         assert_eq!(entry.allowed_providers, vec!["beta".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod g4_identity_tests {
+    use super::*;
+    use crate::server::security::LoginIdentity;
+
+    fn remote(addr: &str) -> std::net::SocketAddr {
+        addr.parse().unwrap()
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn ip(s: &str) -> LoginIdentity {
+        LoginIdentity::Ip(s.parse().unwrap())
+    }
+
+    #[test]
+    fn untrusted_peer_forwarded_headers_are_ignored() {
+        // Direct remote peer rotating XFF keeps one identity: its own.
+        for xff in ["198.51.100.1", "198.51.100.2", "garbage"] {
+            assert_eq!(
+                login_identity(remote("203.0.113.7:1234"), &headers(&[("x-forwarded-for", xff)]), &[]),
+                ip("203.0.113.7"),
+                "{xff}"
+            );
+        }
+        assert!(!effectively_loopback(
+            remote("203.0.113.7:1234"),
+            &headers(&[])
+        ));
+    }
+
+    #[test]
+    fn trusted_proxy_chain_rightmost_untrusted_wins_strictly() {
+        let peer = remote("127.0.0.1:1234");
+        // Chain identity is the rightmost non-loopback, non-trusted
+        // entry; rotating the left entries changes nothing.
+        assert_eq!(
+            login_identity(peer, &headers(&[("x-forwarded-for", "198.51.100.10, 203.0.113.9")]), &[]),
+            ip("203.0.113.9")
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("x-forwarded-for", "198.51.100.11, 203.0.113.9")]), &[]),
+            ip("203.0.113.9")
+        );
+        // A trusted proxy hop at the right is skipped.
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        assert_eq!(
+            login_identity(peer, &headers(&[("x-forwarded-for", "203.0.113.9, 10.0.0.5")]), &trusted),
+            ip("203.0.113.9")
+        );
+        // Any unparseable entry buckets separately, never as peer
+        // and never as a sender-chosen surviving entry.
+        for xff in ["garbage-0", "", " ", "203.0.113.9, garbage", "garbage, 203.0.113.9", "203.0.113.9,,198.51.100.1"] {
+            assert_eq!(
+                login_identity(peer, &headers(&[("x-forwarded-for", xff)]), &[]),
+                LoginIdentity::UnparseableProxy,
+                "{xff:?}"
+            );
+        }
+        // Other client headers name the identity in trusted mode;
+        // broken ones bucket unparseable instead of falling through.
+        assert_eq!(
+            login_identity(peer, &headers(&[("cf-connecting-ip", "203.0.113.20")]), &[]),
+            ip("203.0.113.20")
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("true-client-ip", "203.0.113.21")]), &[]),
+            ip("203.0.113.21")
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("x-real-ip", "junk"), ("cf-connecting-ip", "203.0.113.20")]), &[]),
+            LoginIdentity::UnparseableProxy
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("forwarded", "for=203.0.113.22;proto=https")]), &[]),
+            ip("203.0.113.22")
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("forwarded", "for=_hidden")]), &[]),
+            LoginIdentity::UnparseableProxy
+        );
+        // Proxy indication without a client header: its own bucket.
+        for name in ["via", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port"] {
+            assert_eq!(
+                login_identity(peer, &headers(&[(name, "whatever")]), &[]),
+                LoginIdentity::ProxiedUnknown,
+                "{name}"
+            );
+        }
+        // No headers: the operator's own loopback lane.
+        assert_eq!(login_identity(peer, &headers(&[]), &[]), ip("127.0.0.1"));
+    }
+
+    #[test]
+    fn effectively_loopback_covers_every_proxy_indication() {
+        for peer in ["127.0.0.1:1", "127.0.0.2:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+            assert!(effectively_loopback(remote(peer), &headers(&[])), "{peer}");
+            for name in [
+                "x-forwarded-for", "x-real-ip", "forwarded", "via",
+                "cf-connecting-ip", "true-client-ip", "x-cluster-client-ip",
+                "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
+                "x-forwarded-server",
+            ] {
+                assert!(
+                    !effectively_loopback(remote(peer), &headers(&[(name, "x")])),
+                    "{peer} + {name} must not be effectively loopback"
+                );
+            }
+        }
+        // Dual-stack mapped peer identity normalizes to IPv4.
+        assert_eq!(
+            login_identity(remote("[::ffff:127.0.0.1]:1"), &headers(&[]), &[]),
+            ip("127.0.0.1")
+        );
+        assert!(is_trusted_proxy_peer(
+            "::ffff:10.0.0.5".parse().unwrap(),
+            &["10.0.0.0/8".to_string()]
+        ));
     }
 }
