@@ -17,6 +17,10 @@ fn learned_floor_is_not_a_limit() {
         QUOTA_JS.contains("floorOnly = limitLower != null && limit == null && limitUpper == null")
     );
     assert!(QUOTA_JS.contains("floor not summed"));
+    // Combined floor key carries the window kind: per-minute and
+    // daily floors for one provider are separate lines, never merged.
+    assert!(QUOTA_JS.contains("[bucket, 'learned-floor', w.kind, w.unit]"));
+    assert!(!QUOTA_JS.contains("[bucket, 'learned-floor', w.unit]"));
     // Learned windows never mint severity.
     assert!(QUOTA_JS.contains("filter((w) => !w.learned)"));
     assert!(QUOTA_JS.contains("balancingReason"));

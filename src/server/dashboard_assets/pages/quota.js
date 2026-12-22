@@ -838,8 +838,14 @@
             : row.tier === 'free' ? 'free'
             : row.tier === 'paid' ? 'paid' : '';
           const floorOnly = w.limitLower != null && w.limit == null && w.limitUpper == null;
+          // Window kind is part of the floor key: a per-minute floor
+          // and a daily floor (both requests, both floor-only) are
+          // different dimensions and must stay separate lines, never
+          // min/max-merged under whichever kind inserted first. Kind
+          // is canonical by here (normWindow maps rpm->per minute,
+          // rpd->daily), so same-dimension floors still combine.
           const key = floorOnly
-            ? [bucket, 'learned-floor', w.unit].join('\u0000')
+            ? [bucket, 'learned-floor', w.kind, w.unit].join('\u0000')
             : [bucket, w.name || '', w.kind, w.unit, w.source].join('\u0000');
           // Shared-credential window shown on several rows: count the
           // accounts, sum the numbers once.
