@@ -1449,7 +1449,7 @@ fn pattern_score(pattern: &str, path: &str) -> Option<u32> {
             // dashboard assets, at least the prefix being present).
             return (seg.len() >= i).then_some(score + 1);
         }
-        let Some(s) = seg.get(i) else { return None };
+        let s = seg.get(i)?;
         if p.starts_with('{') {
             if s.is_empty() {
                 return None;
@@ -1483,6 +1483,7 @@ pub fn lookup(method: &Method, path: &str) -> Option<&'static Action> {
 /// `Err` is the refusal. Undeclared actions under the API prefixes
 /// are default-denied; undeclared non-API paths fall through to the
 /// router's 404.
+#[allow(clippy::result_large_err)]
 pub fn enforce(
     state: &Arc<AppState>,
     method: &Method,
