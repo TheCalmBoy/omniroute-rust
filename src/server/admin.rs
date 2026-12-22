@@ -1025,135 +1025,132 @@ pub async fn api_keys_update(
                 return e.into();
             }
         }
-        // Restricting an admin key stores scope that never takes effect
-        // (admins bypass the allow list); create rejects the pair, so does
-        // PATCH. Demote the type first, in its own write.
-        if body.get("model_access_mode").and_then(|v| v.as_str()) == Some("restricted") {
-            if let Some(existing) = state.api_keys.reveal(&id) {
-                if existing.role == "admin" {
-                    return crate::errors::ApiError::new(
-                        400,
-                        "an admin key cannot be model-restricted (admins bypass the allow list)",
-                    )
-                    .into();
-                }
-            }
-        }
-    }
-    // Promoting a restricted key to admin would leave the same inert
-    // scope behind; clear the restriction first, in its own write.
-    if body.get("type").and_then(|v| v.as_str()) == Some("admin") {
-        if let Some(existing) = state.api_keys.reveal(&id) {
-            if existing.model_access_mode == "restricted" {
-                return crate::errors::ApiError::new(
-                    400,
-                    "clear the model restriction before promoting this key to admin",
-                )
-                .into();
-            }
-        }
     }
     if let Err(e) = parse_expires_at_ms(&body) {
         return e.into();
     }
-    if crate::server::auth::is_admin_key_credential(&state, &headers) {
-        let existing = state.api_keys.reveal(&id);
-        let widens = body.get("enabled").and_then(|v| v.as_bool()) == Some(true)
-            && existing.as_ref().is_some_and(|e| !e.enabled)
-            || body.get("model_access_mode").and_then(|v| v.as_str()) == Some("all")
-                && existing
-                    .as_ref()
-                    .is_some_and(|e| e.model_access_mode != "all")
-            || body.get("type").is_some()
-            || body.get("role").is_some()
-            || body.get("expiresAtMs").is_some()
-            || body.get("expires_at_ms").is_some()
-            || body.get("dailyUsageLimitUsd").is_some()
-            || body.get("daily_usage_limit_usd").is_some()
-            || body.get("weeklyUsageLimitUsd").is_some()
-            || body.get("weekly_usage_limit_usd").is_some()
-            || (body.get("usageLimitEnabled").and_then(|v| v.as_bool()) == Some(false)
-                || body.get("usage_limit_enabled").and_then(|v| v.as_bool()) == Some(false))
-                && existing.as_ref().is_some_and(|e| e.usage_limit_enabled)
-            || (body.get("noLog").and_then(|v| v.as_bool()) == Some(true)
-                || body.get("no_log").and_then(|v| v.as_bool()) == Some(true))
-                && existing.as_ref().is_some_and(|e| !e.no_log)
-            || body
-                .get("allowed_providers")
-                .and_then(|v| v.as_array())
-                .is_some_and(|list| {
-                    // Empty list = all providers, so clearing a set list
-                    // widens; adding a provider not already listed
-                    // widens; narrowing (subset, or setting a list on an
-                    // unrestricted key) does not.
-                    match existing.as_ref() {
-                        None => true,
-                        Some(existing) if existing.allowed_providers.is_empty() => false,
-                        Some(existing) => {
-                            list.is_empty()
-                                || list.iter().any(|v| {
-                                    v.as_str().is_none_or(|name| {
-                                        !existing.allowed_providers.iter().any(|c| {
-                                            crate::server::security::canonical_provider_id(c)
-                                                == crate::server::security::canonical_provider_id(
-                                                    name,
-                                                )
+    // Check-and-apply atomically in the store: every stateful
+    // gate below judges the exact entry the patch lands on.
+    // Separate reveal-then-write let a stale admin no-op
+    // (enabled:true on an enabled key) land after an operator
+    // tightening and silently undo it.
+    let admin_credential =
+        crate::server::auth::is_admin_key_credential(&state, &headers);
+    let body_for_check = body.clone();
+    let checked = state.api_keys.update_fields_checked(&id, &body, |existing| {
+        let body = &body_for_check;
+        // Restricting an admin key stores scope that never takes
+        // effect (admins bypass the allow list); create rejects
+        // the pair, so does PATCH. Demote the type first.
+        if body.get("model_access_mode").and_then(|v| v.as_str()) == Some("restricted")
+            && existing.role == "admin"
+        {
+            return Err((
+                400,
+                "an admin key cannot be model-restricted (admins bypass the allow list)"
+                    .to_string(),
+            ));
+        }
+        // Promoting a restricted key to admin would leave the
+        // same inert scope behind; clear it first, separately.
+        if body.get("type").and_then(|v| v.as_str()) == Some("admin")
+            && existing.model_access_mode == "restricted"
+        {
+            return Err((
+                400,
+                "clear the model restriction before promoting this key to admin"
+                    .to_string(),
+            ));
+        }
+        if admin_credential {
+            let existing = Some(existing);
+            let widens = body.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+                && existing.as_ref().is_some_and(|e| !e.enabled)
+                || body.get("model_access_mode").and_then(|v| v.as_str()) == Some("all")
+                    && existing
+                        .as_ref()
+                        .is_some_and(|e| e.model_access_mode != "all")
+                || body.get("type").is_some()
+                || body.get("role").is_some()
+                || body.get("expiresAtMs").is_some()
+                || body.get("expires_at_ms").is_some()
+                || body.get("dailyUsageLimitUsd").is_some()
+                || body.get("daily_usage_limit_usd").is_some()
+                || body.get("weeklyUsageLimitUsd").is_some()
+                || body.get("weekly_usage_limit_usd").is_some()
+                || (body.get("usageLimitEnabled").and_then(|v| v.as_bool()) == Some(false)
+                    || body.get("usage_limit_enabled").and_then(|v| v.as_bool())
+                        == Some(false))
+                    && existing.as_ref().is_some_and(|e| e.usage_limit_enabled)
+                || (body.get("noLog").and_then(|v| v.as_bool()) == Some(true)
+                    || body.get("no_log").and_then(|v| v.as_bool()) == Some(true))
+                    && existing.as_ref().is_some_and(|e| !e.no_log)
+                || body
+                    .get("allowed_providers")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|list| {
+                        match existing.as_ref() {
+                            None => true,
+                            Some(existing) if existing.allowed_providers.is_empty() => false,
+                            Some(existing) => {
+                                list.is_empty()
+                                    || list.iter().any(|v| {
+                                        v.as_str().is_none_or(|name| {
+                                            !existing.allowed_providers.iter().any(|c| {
+                                                crate::server::security::canonical_provider_id(c)
+                                                    == crate::server::security::canonical_provider_id(
+                                                        name,
+                                                    )
+                                            })
                                         })
                                     })
-                                })
+                            }
                         }
-                    }
-                })
-            || ["allowed_models", "allowed_combos"].iter().any(|field| {
-                let Some(list) = body.get(field).and_then(|v| v.as_array()) else {
-                    return false;
-                };
-                let Some(existing) = existing.as_ref() else {
-                    return true;
-                };
-                let current = if *field == "allowed_models" {
-                    &existing.allowed_models
-                } else {
-                    &existing.allowed_combos
-                };
-                existing.model_access_mode != "restricted"
-                    || list.iter().any(|v| {
-                        v.as_str().is_none_or(|name| !current.iter().any(|c| c == name))
                     })
-            });
-        if widens {
-            return crate::errors::ApiError::new(
-                403,
-                "widening an API key requires an operator session or the master key: admin API keys are scoped management automation, not the operator",
-            )
-            .into();
-        }
-    }
-    let exists = state.api_keys.reveal(&id).is_some();
-    if !exists {
-        return crate::errors::ApiError::new(404, format!("api key '{id}' not found")).into();
-    }
-    if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
-        match state.api_keys.set_enabled(&id, enabled) {
-            Ok(_) => {
-                state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true)
+                || ["allowed_models", "allowed_combos"].iter().any(|field| {
+                    let Some(list) = body.get(field).and_then(|v| v.as_array()) else {
+                        return false;
+                    };
+                    let Some(existing) = existing.as_ref() else {
+                        return true;
+                    };
+                    let current = if *field == "allowed_models" {
+                        &existing.allowed_models
+                    } else {
+                        &existing.allowed_combos
+                    };
+                    existing.model_access_mode != "restricted"
+                        || list.iter().any(|v| {
+                            v.as_str().is_none_or(|name| !current.iter().any(|c| c == name))
+                        })
+                });
+            if widens {
+                return Err((
+                    403,
+                    "widening an API key requires an operator session or the master key: admin API keys are scoped management automation, not the operator"
+                        .to_string(),
+                ));
             }
-            Err(e) => {
-                state.audit("api_key.toggle", format!("id={id} persist failed"), false);
-                return crate::errors::ApiError::new(500, e).into();
-            }
         }
-    }
-    // Name/type/expiry/scoping all ride update_fields. This used to run
-    // only when scoping fields were present, so a bare {expiresAtMs} or
-    // {name} PATCH returned 200 while changing nothing.
-    let updated = match state.api_keys.update_fields(&id, &body) {
-        Ok(updated) => updated,
+        Ok(())
+    });
+    let updated = match checked {
+        Ok(Some(Ok(entry))) => Some(entry),
+        Ok(Some(Err((status, message)))) => {
+            return crate::errors::ApiError::new(status, message).into();
+        }
+        Ok(None) => {
+            return crate::errors::ApiError::new(404, format!("api key '{id}' not found"))
+                .into();
+        }
         Err(e) => {
             state.audit("api_key.update", format!("id={id} persist failed"), false);
             return crate::errors::ApiError::new(500, e).into();
         }
     };
+    if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
+        state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true);
+    }
     state.audit(
         if has_scoping { "api_key.scope" } else { "api_key.update" },
         format!(
@@ -1487,7 +1484,35 @@ pub(crate) fn effective_base_url(
 /// narrower twin a sibling surface can slip past.
 pub(crate) fn internal_opted_in(state: &AppState, conn: &ProviderConnection) -> bool {
     let internal = crate::server::providers_admin::url_host_is_internal;
-    effective_base_url(state, conn).as_deref().is_some_and(internal)
+    // Union of every base a dial path can pick: own, overlay
+    // (inference/state resolver), config credentials/tuning/registry
+    // (probe resolver). Overlay-public + config-internal classified
+    // public while probes dialled internal with a sibling key.
+    let dial_bases = [
+        conn.base_url.clone(),
+        state.base_url_for(&state.registry, &conn.provider),
+        state.config.base_url_for(&state.registry, &conn.provider),
+        state
+            .registry
+            .get(&conn.provider)
+            .map(|e| e.base_url.clone()),
+    ];
+    dial_bases
+        .iter()
+        .any(|b| b.as_deref().is_some_and(internal))
+        || state
+            .account_pools
+            .read()
+            .map(|pools| {
+                pools.get(&conn.provider).is_some_and(|accounts| {
+                    accounts.iter().any(|a| {
+                        (a.connection_id == conn.id || a.connection_id.is_empty())
+                            && (a.base_url.as_deref().is_some_and(internal)
+                                || a.proxy_url.as_deref().is_some_and(internal))
+                    })
+                })
+            })
+            .unwrap_or(true)
         || conn.oauth.token_url().is_some_and(internal)
         || conn
             .oauth
@@ -1622,12 +1647,92 @@ pub(crate) fn internal_connections(state: &AppState) -> Vec<ProviderConnection> 
         .collect()
 }
 
+/// Providers whose dial is internal with no dashboard row at all:
+/// config credentials/tuning, credential overlay, config account
+/// pool entries, or the configured free lane. Routing/quota/
+/// resilience gates scanning dashboard rows only saw these as
+/// public and let admin config reroute them.
+pub(crate) fn config_internal_providers(state: &AppState) -> Vec<String> {
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    let mut out: Vec<String> = Vec::new();
+    let mut consider = |provider: &str, bases: &[Option<String>]| {
+        if out.iter().any(|p| p == provider) {
+            return;
+        }
+        let resolver_internal = state
+            .base_url_for(&state.registry, provider)
+            .as_deref()
+            .is_some_and(internal)
+            || state
+                .config
+                .base_url_for(&state.registry, provider)
+                .as_deref()
+                .is_some_and(internal);
+        if resolver_internal
+            || bases.iter().any(|b| b.as_deref().is_some_and(internal))
+            || egress_is_internal(state, provider, "", None)
+        {
+            out.push(provider.to_string());
+        }
+    };
+    for (provider, c) in &state.config.credentials {
+        if c.enabled != Some(false) {
+            consider(provider, &[c.base_url.clone()]);
+        }
+    }
+    for (provider, t) in &state.config.tuning {
+        if t.enabled != Some(false) {
+            consider(provider, &[t.base_url.clone()]);
+        }
+    }
+    if let Ok(overlay) = state.credentials_overlay.read() {
+        for (provider, c) in overlay.iter() {
+            if c.enabled != Some(false) {
+                consider(provider, &[c.base_url.clone()]);
+            }
+        }
+    }
+    if let Ok(pools) = state.account_pools.read() {
+        for (provider, accounts) in pools.iter() {
+            for account in accounts {
+                if account.connection_id.is_empty() {
+                    consider(
+                        provider,
+                        &[account.base_url.clone(), account.proxy_url.clone()],
+                    );
+                }
+            }
+        }
+    }
+    for provider in ["opencode", "opencode-zen"] {
+        if free_lane_dial_is_internal(state, provider) && !out.iter().any(|p| p == provider) {
+            out.push(provider.to_string());
+        }
+    }
+    out
+}
+
+/// Every provider id with an internal dial, dashboard or config-only.
+pub(crate) fn internal_provider_ids(state: &AppState) -> Vec<String> {
+    let mut out: Vec<String> = internal_connections(state)
+        .into_iter()
+        .map(|c| c.provider)
+        .collect();
+    for provider in config_internal_providers(state) {
+        if !out.contains(&provider) {
+            out.push(provider);
+        }
+    }
+    out
+}
+
 pub(crate) fn any_internal_connection(state: &AppState) -> bool {
     state
         .provider_connections
         .all_unmasked()
         .iter()
         .any(|conn| connection_dial_is_internal(state, conn))
+        || !config_internal_providers(state).is_empty()
 }
 
 pub(crate) fn internal_connection_touched(state: &AppState, connection_id: &str) -> bool {
@@ -1643,7 +1748,7 @@ pub(crate) fn internal_provider_touched(state: &AppState, provider: &str) -> boo
     if token.is_empty() {
         return false;
     }
-    let internal = internal_connections(state);
+    let internal = internal_provider_ids(state);
     if internal.is_empty() {
         return false;
     }
@@ -1659,11 +1764,11 @@ pub(crate) fn internal_provider_touched(state: &AppState, provider: &str) -> boo
     if let Some(resolved) = crate::registry::resolve_provider_alias(token) {
         identities.push(resolved.to_string());
     }
-    internal.iter().any(|conn| {
+    internal.iter().any(|provider| {
         identities
             .iter()
-            .any(|identity| canonical(identity) == canonical(&conn.provider))
-            || state.provider_prefixes.prefix_for(&conn.provider) == token
+            .any(|identity| canonical(identity) == canonical(provider))
+            || state.provider_prefixes.prefix_for(provider) == token
     })
 }
 
@@ -1751,10 +1856,35 @@ fn model_spec_touches_internal_seen(
     // Bare model (no provider head that resolves): an internal
     // connection serving that model id is a candidate.
     let model = bare.rsplit('/').next().unwrap_or(bare);
-    internal_connections(state).iter().any(|conn| {
-        conn.model_list.iter().any(|m| m == bare || m == model)
-            || conn.synced_models.iter().any(|m| m == bare || m == model)
+    // Router bare-model identity is models_for_provider: registry
+    // seeds + config credential/tuning models + synced/declared
+    // connection models. Checking connection lists only let an
+    // alias/combo naming a seed model reroute internal traffic.
+    internal_provider_ids(state).iter().any(|provider| {
+        state
+            .models_for_provider(provider)
+            .iter()
+            .any(|m| m == bare || m == model)
+            || state
+                .registry
+                .models_for(provider)
+                .iter()
+                .any(|m| m == bare || m == model)
+            || state
+                .config
+                .credentials
+                .get(provider)
+                .is_some_and(|c| c.model_list.iter().any(|m| m == bare || m == model))
+            || state
+                .config
+                .tuning
+                .get(provider)
+                .is_some_and(|t| t.models.iter().any(|m| m == bare || m == model))
     })
+        || internal_connections(state).iter().any(|conn| {
+            conn.model_list.iter().any(|m| m == bare || m == model)
+                || conn.synced_models.iter().any(|m| m == bare || m == model)
+        })
 }
 
 pub(crate) fn combo_touches_internal(

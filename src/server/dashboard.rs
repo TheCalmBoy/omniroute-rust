@@ -3599,11 +3599,28 @@ fn combo_write_gate(
     if !changed {
         return Ok(());
     }
+    // The name itself is a routing claim: a combo named for an
+    // internal bare model, provider, or config combo is claimed
+    // first by the router and reroutes that name to its targets,
+    // even when every target is public.
+    let name_shadows = |c: &crate::server::combos_admin::ManagedCombo| {
+        c.enabled
+            && (!c.providers.is_empty() || !c.targets.is_empty())
+            && (crate::server::admin::model_spec_touches_internal(state, &c.name)
+                // Managed combos win over config combos, provider
+                // ids and aliases: claiming any of those names is
+                // operator-config sabotage even if public.
+                || state.config.combos.iter().any(|other| other.name == c.name)
+                || state.registry.contains(&c.name)
+                || state.model_aliases.resolve(&c.name).is_some())
+    };
     let touches = before.is_some_and(|c| {
         crate::server::admin::combo_touches_internal(state, c)
+            || name_shadows(c)
             || crate::server::admin::combo_name_referenced_by_internal(state, &c.name, &c.id)
     }) || after.is_some_and(|c| {
         crate::server::admin::combo_touches_internal(state, c)
+            || name_shadows(c)
             || crate::server::admin::combo_name_referenced_by_internal(
                 state,
                 &c.name,
@@ -4784,6 +4801,17 @@ pub async fn custom_system_prompt_set(
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(str::to_string);
+    // Gateway-wide injection into every request: operator/master
+    // to set or clear; unchanged round-trip stays admin-ok.
+    if value != state.custom_system_prompt() {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "changing the gateway-wide custom system prompt",
+        ) {
+            return e.into();
+        }
+    }
     if let Err(e) = state.set_custom_system_prompt(value.clone()) {
         state.audit("settings.custom_system_prompt", "persist failed", false);
         return crate::errors::ApiError::new(500, e).into();

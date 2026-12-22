@@ -123,11 +123,23 @@ impl DumpStore {
 
 fn prune(dir: &std::path::Path, max_files: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
+    // Only our own dump files (`<16 hex>.txt`, never symlinks):
+    // a dump dir pointed at a populated directory must not prune
+    // unrelated files.
+    let is_dump = |path: &std::path::Path| {
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                n.len() == 20
+                    && n.ends_with(".txt")
+                    && n[..16].chars().all(|c| c.is_ascii_hexdigit())
+            })
+    };
     let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(|e| e.ok())
         .filter_map(|e| {
-            let meta = e.metadata().ok()?;
-            if meta.is_file() {
+            let meta = e.path().symlink_metadata().ok()?;
+            if meta.file_type().is_file() && is_dump(&e.path()) {
                 Some((meta.modified().ok()?, e.path()))
             } else {
                 None
@@ -968,5 +980,30 @@ mod tests {
         ] {
             let _ = apply(&body, &cfg());
         }
+    }
+    #[test]
+    fn prune_only_deletes_own_dump_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("important.txt"), "keep").unwrap();
+        std::fs::write(dir.path().join("notes.md"), "keep").unwrap();
+        for i in 0..12 {
+            std::fs::write(
+                dir.path().join(format!("{i:016x}.txt")),
+                "dump",
+            )
+            .unwrap();
+        }
+        super::prune(dir.path(), 10);
+        assert!(dir.path().join("important.txt").exists());
+        assert!(dir.path().join("notes.md").exists());
+        let dumps = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref().is_ok_and(|e| {
+                    e.file_name().to_string_lossy().len() == 20
+                })
+            })
+            .count();
+        assert!(dumps < 12, "own dumps pruned: {dumps}");
     }
 }

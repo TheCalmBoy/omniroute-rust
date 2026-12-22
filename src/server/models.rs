@@ -2462,6 +2462,19 @@ pub async fn compression_config_update(
             c.lrc_dump_max_files = v;
         }
         applied = c.clone();
+        // Gateway-wide compression (incl. dump dir writing
+        // originals to an arbitrary path) is operator/master to
+        // change; an admin key may only round-trip it unchanged.
+        if serde_json::to_value(&applied).ok() != serde_json::to_value(&previous).ok()
+            && crate::server::auth::is_admin_key_credential(&state, &headers)
+        {
+            *c = previous.clone();
+            return crate::errors::ApiError::new(
+                403,
+                "changing gateway-wide compression settings requires an operator session or the master key",
+            )
+            .into();
+        }
     } else {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,

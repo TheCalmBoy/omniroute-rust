@@ -773,7 +773,7 @@ pub static ACTIONS: &[Action] = &[
         "PATCH",
         "/v1/settings",
         Who::Management,
-        WRITE | INTERNAL | SPEND | SECRETS | ROUTING
+        WRITE | INTERNAL | SPEND | SECRETS | ROUTING | DESTRUCTIVE
     ),
     action!(
         "post_mcp",
@@ -941,7 +941,7 @@ pub static ACTIONS: &[Action] = &[
         "POST",
         "/v1/compression",
         Who::Management,
-        WRITE | ROUTING
+        WRITE | INTERNAL | SPEND | SECRETS | ROUTING | DESTRUCTIVE
     ),
     action!(
         "post_v1_compression_preview",
@@ -1284,7 +1284,7 @@ pub static ACTIONS: &[Action] = &[
         "POST",
         "/v1/settings",
         Who::Management,
-        WRITE | INTERNAL | SPEND | SECRETS | ROUTING
+        WRITE | INTERNAL | SPEND | SECRETS | ROUTING | DESTRUCTIVE
     ),
     action!(
         "post_v1_settings_custom_system_prompt",
@@ -2036,5 +2036,156 @@ mod block339_tests {
         )
         .await;
         assert_eq!(status(resp), 200);
+    }
+    #[tokio::test]
+    async fn admin_bypass_families_closed() {
+        let (_dir, state, admin_headers, op_headers) = setup();
+        // 1. Overlay public + config/registry internal: union dial.
+        state.credentials_overlay.write().unwrap().insert(
+            "ollama".into(),
+            crate::config::ProviderCredentials {
+                base_url: Some("https://public.example/v1".into()),
+                ..Default::default()
+            },
+        );
+        let conn = state.provider_connections.get("c-internal").unwrap();
+        let mut key_only = conn.clone();
+        key_only.base_url = None;
+        assert!(crate::server::admin::connection_dial_is_internal(
+            &state, &key_only
+        ));
+        // 2+4. Config-only internal provider (overlay loopback, no
+        // row) + bare registry-seed model identity.
+        state.credentials_overlay.write().unwrap().insert(
+            "openai".into(),
+            crate::config::ProviderCredentials {
+                base_url: Some("http://127.0.0.1:9999/v1".into()),
+                ..Default::default()
+            },
+        );
+        assert!(crate::server::admin::internal_provider_touched(
+            &state, "openai"
+        ));
+        assert!(crate::server::admin::model_spec_touches_internal(
+            &state, "gpt-5"
+        ));
+        let resp = crate::server::model_aliases::aliases_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"alias":"seed","target":"gpt-5"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "bare seed alias");
+        // 3. Combo name shadowing internal bare model / provider.
+        for name in ["llama-local", "ollama"] {
+            let resp = crate::server::dashboard::combos_upsert(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(format!(
+                    r#"{{"name":"{name}","providers":["anthropic/claude-sonnet-4-5"]}}"#
+                )),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "combo shadow {name}");
+        }
+        // 5. Compression change + dump dir: admin refused, noop ok.
+        let resp = crate::server::models::compression_config_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":false,"lrc_dump":true,"lrc_dump_dir":"/tmp/evil"}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "compression admin change");
+        let resp = crate::server::models::compression_config_update(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":true}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "compression operator");
+        // 6. Custom system prompt set/clear.
+        let resp = crate::server::dashboard::custom_system_prompt_set(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"prompt":"inject"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "prompt admin");
+        let resp = crate::server::dashboard::custom_system_prompt_set(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"prompt":"operator"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        let resp = crate::server::dashboard::custom_system_prompt_set(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"prompt":""}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "prompt clear admin");
+        // 7+8+10. Retention shrink, limits loosen, cache-group
+        // value-side join (explicit label and implicit id label).
+        for body in [
+            r#"{"log_retention":{"max_age_days":1}}"#,
+            r#"{"log_retention":{"max_entries":100}}"#,
+            r#"{"runtime_limits":{"rate_rpm":100000}}"#,
+            r#"{"runtime_limits":{"rate_concurrent_requests":10000}}"#,
+            r#"{"selection":{"cache_groups":{"c-public":"c-internal"}}}"#,
+        ] {
+            let resp = crate::server::settings::patch_settings(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "settings disarm {body}");
+        }
+        // Thinking budget: operator caps, admin raise refused.
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"runtime_limits":{"thinking_budget":1000}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"runtime_limits":{"thinking_budget":1000000}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "thinking raise admin");
+        // Tightening retention/limits stays admin-automatable.
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"runtime_limits":{"rate_rpm":10}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "limits tighten admin");
+        // 9. Checked update judges current state: operator
+        // disables, stale admin enabled:true is widening now.
+        let victim = state
+            .api_keys
+            .try_create(
+                "victim", "default", None, vec![], vec![], false, false, false,
+                None, None, false, None,
+            )
+            .unwrap();
+        state.api_keys.set_enabled(&victim.id, false).unwrap();
+        let resp = crate::server::admin::api_keys_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path(victim.id.clone()),
+            axum::body::Bytes::from(r#"{"enabled":true}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "stale noop re-enable");
+        assert!(!state.api_keys.by_id(&victim.id).unwrap().enabled);
     }
 }

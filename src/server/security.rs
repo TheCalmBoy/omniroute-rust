@@ -1728,7 +1728,34 @@ impl ApiKeyStore {
         patch: &serde_json::Value,
     ) -> Result<Option<ApiKeyEntry>, String> {
         self.mutate(|keys| {
-        let entry = keys.iter_mut().find(|x| x.id == id)?;
+            let entry = keys.iter_mut().find(|x| x.id == id)?;
+            apply_api_key_patch(entry, patch);
+            Some(entry.clone())
+        })
+    }
+
+    /// Check-and-apply under the store write lock: the gate sees
+    /// the exact entry the patch lands on, so a concurrent
+    /// operator tightening cannot be undone by a stale admin
+    /// no-op that passed its check against the old state.
+    pub fn update_fields_checked(
+        &self,
+        id: &str,
+        patch: &serde_json::Value,
+        check: impl FnOnce(&ApiKeyEntry) -> Result<(), (u16, String)>,
+    ) -> Result<Option<Result<ApiKeyEntry, (u16, String)>>, String> {
+        self.mutate(|keys| {
+            let entry = keys.iter_mut().find(|x| x.id == id)?;
+            if let Err(refusal) = check(entry) {
+                return Some(Err(refusal));
+            }
+            apply_api_key_patch(entry, patch);
+            Some(Ok(entry.clone()))
+        })
+    }
+}
+
+fn apply_api_key_patch(entry: &mut ApiKeyEntry, patch: &serde_json::Value) {
         if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
             entry.enabled = enabled;
         }
@@ -1836,10 +1863,9 @@ impl ApiKeyStore {
                 entry.weekly_usage_limit_usd,
             );
         }
-        Some(entry.clone())
-        })
-    }
+}
 
+impl ApiKeyStore {
     pub fn by_id(&self, id: &str) -> Option<ApiKeyEntry> {
         self.keys
             .read()

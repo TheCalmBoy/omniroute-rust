@@ -2922,6 +2922,45 @@ fn redaction_downgrade(before: &SecretRedactionConfig, after: &SecretRedactionCo
     storage_rank(&after.storage) < storage_rank(&before.storage)
 }
 
+
+impl SecretRedactionStore {
+    /// Merge a PUT patch onto the current document, refuse an
+    /// admin-key downgrade, and persist — all under the config
+    /// write lock, so the checked document is the replaced one.
+    pub fn replace_merged_checked(
+        &self,
+        patch: &Map<String, Value>,
+        admin_credential: bool,
+    ) -> Result<SecretRedactionConfig, ApiError> {
+        let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+        let current = guard.clone();
+        let mut incoming = merge_put(&current, patch)?;
+        if admin_credential && redaction_downgrade(&current, &incoming) {
+            return Err(ApiError::new(
+                403,
+                "weakening secret redaction requires an operator session or the master key",
+            ));
+        }
+        validate(&incoming)?;
+        incoming.restore_tool_args_migrated = true;
+        if incoming.storage == "encrypted" && current.storage != "encrypted" {
+            let vault = self.vault.lock().unwrap_or_else(|e| e.into_inner());
+            if !vault.is_unlocked() {
+                return Err(ApiError::new(
+                    422,
+                    vault.error.clone().unwrap_or_else(|| {
+                        "storage \"encrypted\" needs an unlocked vault: enter the vault passphrase in settings, or set a vault key in the gateway process environment and restart; the key is never stored beside the vault".into()
+                    }),
+                ));
+            }
+        }
+        incoming.counters = guard.counters.clone();
+        self.persist(&incoming)?;
+        *guard = incoming.clone();
+        Ok(incoming)
+    }
+}
+
 /// `PUT /v1/security/secret-redaction` — full replace of the editable
 /// fields (counters are server-owned and preserved).
 pub async fn put_config(
@@ -2943,23 +2982,15 @@ pub async fn put_config(
         )
         .into();
     }
-    // Merge onto the current document: a panel sending only what changed
-    // must not reset the rest to defaults.
-    let current = state.secret_redaction.get();
-    let incoming = match merge_put(&current, &patch) {
-        Ok(c) => c,
-        Err(e) => return e.into(),
-    };
-    if redaction_downgrade(&current, &incoming) {
-        if let Err(e) = crate::server::auth::require_not_admin_key(
-            &state,
-            &headers,
-            "weakening secret redaction",
-        ) {
-            return e.into();
-        }
-    }
-    match state.secret_redaction.replace(incoming) {
+    // Merge, downgrade-check and write under one store lock:
+    // separate get-then-replace let a stale admin no-op land
+    // after an operator tightening and silently undo it.
+    let admin_credential =
+        crate::server::auth::is_admin_key_credential(&state, &headers);
+    match state
+        .secret_redaction
+        .replace_merged_checked(&patch, admin_credential)
+    {
         Ok(saved) => {
             state.audit(
                 "security.secret_redaction",

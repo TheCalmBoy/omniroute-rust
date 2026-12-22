@@ -1085,14 +1085,89 @@ fn settings_routing_gate(
     }) {
         touches = true;
     }
-    crate::server::admin::internal_routing_gate(
-        state,
-        headers,
-        touches,
-        "changing routing settings for an internal provider connection",
-    )
-    .err()
-    .map(Into::into)
+    // Value side: joining/leaving the group label an internal
+    // connection sits in moves cache affinity onto/off it even
+    // when the edited key is a public connection.
+    let internal_ids: std::collections::HashSet<String> =
+        crate::server::admin::internal_connections(state)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+    let internal_labels: std::collections::HashSet<&String> = stored
+        .selection
+        .cache_groups
+        .iter()
+        .chain(next.selection.cache_groups.iter())
+        .filter(|(connection, _)| {
+            crate::server::admin::internal_connection_touched(state, connection)
+        })
+        .map(|(_, label)| label)
+        .collect();
+    if group_keys.iter().any(|connection| {
+        let before = stored.selection.cache_groups.get(*connection);
+        let after = next.selection.cache_groups.get(*connection);
+        before != after
+            && [before, after].into_iter().flatten().any(|label| {
+                internal_labels.contains(label) || internal_ids.contains(label)
+            })
+    }) {
+        touches = true;
+    }
+    if touches {
+        return crate::server::admin::internal_routing_gate(
+            state,
+            headers,
+            true,
+            "changing routing settings for an internal provider connection",
+        )
+        .err()
+        .map(Into::into);
+    }
+    // Disarm family: effective (seeded) values, so PATCH, replace
+    // and unfreeze-to-env all judge the same before/after.
+    let mut eff_stored = stored.clone();
+    seed_inert_groups(state, &mut eff_stored);
+    let mut eff_next = next.clone();
+    seed_inert_groups(state, &mut eff_next);
+    let retention_shrinks = eff_next.log_retention.max_age_days
+        < eff_stored.log_retention.max_age_days
+        || eff_next.log_retention.max_entries < eff_stored.log_retention.max_entries;
+    let (a, b) = (&eff_stored.runtime_limits, &eff_next.runtime_limits);
+    let concurrent = |v: i64| if v <= 0 { i64::MAX } else { v };
+    let budget = |v: Option<i64>| v.unwrap_or(i64::MAX);
+    let limits_loosen = b.rate_rpm > a.rate_rpm
+        || b.rate_min_interval_ms < a.rate_min_interval_ms
+        || concurrent(b.rate_concurrent_requests) > concurrent(a.rate_concurrent_requests)
+        || b.rate_max_wait_ms > a.rate_max_wait_ms
+        || b.thinking_mode != a.thinking_mode
+        || budget(b.thinking_budget) > budget(a.thinking_budget)
+        || b.stream_readiness_timeout_ms > a.stream_readiness_timeout_ms
+        || b.stream_readiness_max_timeout_ms > a.stream_readiness_max_timeout_ms
+        || b.disconnect_grace_ms > a.disconnect_grace_ms;
+    let compression_changes =
+        eff_stored.compression_defaults != eff_next.compression_defaults
+            || eff_stored.prompt_cache != eff_next.prompt_cache;
+    // Unfreezing a live group reverts it to boot config on
+    // restart; seeded comparison cannot see that, so the
+    // transition itself is operator-tier for these groups.
+    let unfreezes_disarm = ["log_retention", "runtime_limits", "compression_defaults", "prompt_cache"]
+        .iter()
+        .any(|group| stored.group_live(group) && !next.group_live(group));
+    let disarm = if retention_shrinks {
+        Some("shrinking log retention (prunes stored history)")
+    } else if limits_loosen {
+        Some("loosening runtime rate/concurrency/thinking limits")
+    } else if compression_changes || unfreezes_disarm {
+        Some("changing gateway-wide compression/retention/limits settings")
+    } else {
+        None
+    };
+    if let Some(what) = disarm {
+        return crate::server::auth::require_not_admin_key(state, headers, what)
+            .err()
+            .map(Into::into);
+    }
+    None
 }
 
 /// `PATCH /v1/settings` — merge the supplied fields into the persisted
