@@ -29,6 +29,7 @@ pub mod health;
 pub mod mcp;
 pub mod messages;
 pub mod oauth_admin;
+pub mod permissions;
 pub mod misc;
 pub mod models;
 pub mod settings;
@@ -298,7 +299,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // bypass them entirely).
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            inference_auth_guard,
+            central_permission_gate,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -542,46 +543,23 @@ fn cors_origin_granted(
 /// body cap (and gzip-decode it) before being refused. Handlers keep
 /// their own `auth::require` (same verdict); this only moves the
 /// refusal earlier for body-carrying inference routes.
-async fn inference_auth_guard(
+/// Central permission gate (see `permissions`): every action is
+/// declared in one table with who may call it and what effects it
+/// can have; undeclared API actions are denied by default. Dynamic
+/// effect gates (internal-touching routing, spend widening, secret
+/// downgrade) remain in handlers, declared in the table.
+async fn central_permission_gate(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let path = req.uri().path();
-    let inference = req.method() == axum::http::Method::POST
-        && matches!(
-            path,
-            "/v1/chat/completions"
-                | "/v1/completions"
-                | "/v1/messages"
-                | "/v1/messages/count_tokens"
-                | "/v1/responses"
-                | "/v1/embeddings"
-                | "/v1/rerank"
-                | "/v1/moderations"
-                | "/v1/search"
-                | "/v1/files"
-                | "/v1/batches"
-                | "/v1/uploads"
-        )
-        || (req.method() == axum::http::Method::POST
-            && (path.starts_with("/v1/images/")
-                || path.starts_with("/v1/videos")
-                || path.starts_with("/v1/music/")
-                || path.starts_with("/v1/audio/")
-                || path.starts_with("/v1/uploads/")
-                || path == "/v1/speech-to-text"
-                || path == "/v1/text-to-speech"
-                || path == "/v1/ocr"
-                || path.ends_with("/cancel")));
-    if inference {
-        if let Err(e) = auth::require(&state, req.headers()) {
-            // Same envelope rule as the handlers: an Anthropic-funnel
-            // auth refusal must not arrive in OpenAI shape just
-            // because the guard runs before the handler.
-            return e.into_response_for(crate::format::detect_format_from_endpoint(path));
-        }
+    let path = req.uri().path().to_string();
+    if let Err(e) = permissions::enforce(&state, req.method(), &path, req.headers()) {
+        // Same envelope rule as the handlers: an Anthropic-funnel
+        // auth refusal must not arrive in OpenAI shape just because
+        // the gate runs before the handler.
+        return e.into_response_for(crate::format::detect_format_from_endpoint(&path));
     }
     next.run(req).await
 }

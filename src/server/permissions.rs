@@ -1,0 +1,787 @@
+//! Central permission gate: one declarative table for every HTTP action.
+//!
+//! Each row declares who may call the action and what effects it can
+//! have. The middleware in `server::mod` enforces the static `who`
+//! tier before any handler runs and default-denies undeclared
+//! `/v1`/`/mcp`/`/api` actions. Effects that depend on the request
+//! body or current state (an admin key may edit public routing but
+//! not internal routing, may tighten secret redaction but not weaken
+//! it, may lower a spend cap but not raise it) stay as narrow dynamic
+//! gates in the handlers; the table declares those effects so the
+//! generated coverage tests can pin them. Adding a route without a
+//! table row fails `every_route_is_declared`.
+//!
+//! Principals:
+//! - `Public`: no credential (health, dashboard shell, login/logout/me,
+//!   the honest-501 webhooks, MCP method-not-allowed).
+//! - `StateToken`: the handler's own single-use/state credential
+//!   (OAuth callback state, loopback service stop token).
+//! - `Inference`: any active API key, master key, or operator session.
+//! - `Management`: operator session, master key, or admin-role API key
+//!   (scoped management automation).
+//! - `OperatorMaster`: operator session or master key; an admin API
+//!   key is refused (credential minting/reveal/rotation, service
+//!   control).
+//! - `OperatorSession`: a valid dashboard session only (backup,
+//!   redaction vault passphrase, password change).
+
+use crate::state::AppState;
+use axum::http::{HeaderMap, Method};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Who {
+    Public,
+    StateToken,
+    Inference,
+    Management,
+    OperatorMaster,
+    OperatorSession,
+}
+
+pub const READ: u16 = 1 << 0;
+pub const WRITE: u16 = 1 << 1;
+/// Can touch, reroute, probe, or reveal internal (private-network)
+/// provider connections.
+pub const INTERNAL: u16 = 1 << 2;
+/// Can spend money/quota or widen a spend/log control.
+pub const SPEND: u16 = 1 << 3;
+/// Can read, write, reveal, or weaken protection of secret material.
+pub const SECRETS: u16 = 1 << 4;
+/// Can change which provider/model/account serves traffic.
+pub const ROUTING: u16 = 1 << 5;
+pub const DESTRUCTIVE: u16 = 1 << 6;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Action {
+    pub name: &'static str,
+    pub method: &'static str,
+    pub path: &'static str,
+    pub who: Who,
+    pub effects: u16,
+}
+
+macro_rules! action {
+    ($name:literal, $method:literal, $path:literal, $who:expr, $effects:expr) => {
+        Action {
+            name: $name,
+            method: $method,
+            path: $path,
+            who: $who,
+            effects: $effects,
+        }
+    };
+}
+
+pub static ACTIONS: &[Action] = &[
+    action!("any_v1_webhooks", "ANY", "/v1/webhooks", Who::Public, WRITE),
+    action!("any_v1_webhooks_path", "ANY", "/v1/webhooks/{*path}", Who::Public, WRITE),
+    action!("delete_mcp", "DELETE", "/mcp", Who::Public, WRITE),
+    action!("delete_v1_api_keys_id", "DELETE", "/v1/api-keys/{id}", Who::Management, WRITE|SPEND|SECRETS|DESTRUCTIVE),
+    action!("delete_v1_backup_id", "DELETE", "/v1/backup/{id}", Who::OperatorSession, WRITE|INTERNAL|SPEND|SECRETS|DESTRUCTIVE),
+    action!("delete_v1_combos_managed_id", "DELETE", "/v1/combos/managed/{id}", Who::Management, WRITE|INTERNAL|ROUTING|DESTRUCTIVE),
+    action!("delete_v1_files_id", "DELETE", "/v1/files/{id}", Who::Inference, WRITE|INTERNAL|DESTRUCTIVE),
+    action!("delete_v1_model_capability_overrides", "DELETE", "/v1/model-capability-overrides", Who::Management, WRITE|INTERNAL|ROUTING|DESTRUCTIVE),
+    action!("delete_v1_provider_connections_id", "DELETE", "/v1/provider-connections/{id}", Who::Management, WRITE|INTERNAL|SECRETS|DESTRUCTIVE),
+    action!("delete_v1_provider_connections_id_models_model", "DELETE", "/v1/provider-connections/{id}/models/{*model}", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING|DESTRUCTIVE),
+    action!("delete_v1_proxies_id", "DELETE", "/v1/proxies/{id}", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING|DESTRUCTIVE),
+    action!("delete_v1_quota_pools_id", "DELETE", "/v1/quota/pools/{id}", Who::Management, WRITE|INTERNAL|SPEND|ROUTING|DESTRUCTIVE),
+    action!("delete_v1_videos_id", "DELETE", "/v1/videos/{id}", Who::Inference, WRITE|INTERNAL|DESTRUCTIVE),
+    action!("get_root", "GET", "/", Who::Public, READ),
+    action!("get_api_health", "GET", "/api/health", Who::Public, READ),
+    action!("get_api_health_ping", "GET", "/api/health/ping", Who::Public, READ),
+    action!("get_dashboard", "GET", "/dashboard", Who::Public, READ),
+    action!("get_dashboard_path", "GET", "/dashboard/{*path}", Who::Public, READ),
+    action!("get_healthz", "GET", "/healthz", Who::Public, READ),
+    action!("get_home", "GET", "/home", Who::Public, READ),
+    action!("get_livez", "GET", "/livez", Who::Public, READ),
+    action!("get_mcp", "GET", "/mcp", Who::Public, READ),
+    action!("get_readyz", "GET", "/readyz", Who::Public, READ),
+    action!("get_v1", "GET", "/v1", Who::Inference, READ|INTERNAL),
+    action!("get_v1_aa_quality_status", "GET", "/v1/aa-quality/status", Who::Management, READ),
+    action!("get_v1_account_quotas", "GET", "/v1/account-quotas", Who::Management, READ),
+    action!("get_v1_api_keys", "GET", "/v1/api-keys", Who::Management, READ|SPEND|SECRETS),
+    action!("get_v1_audit", "GET", "/v1/audit", Who::Management, READ|SECRETS),
+    action!("get_v1_audit_export", "GET", "/v1/audit/export", Who::Management, READ|SECRETS),
+    action!("get_v1_auth_me", "GET", "/v1/auth/me", Who::Public, READ|SECRETS),
+    action!("get_v1_backup", "GET", "/v1/backup", Who::OperatorSession, READ|INTERNAL|SPEND|SECRETS),
+    action!("get_v1_backup_export", "GET", "/v1/backup/export", Who::OperatorSession, READ|INTERNAL|SPEND|SECRETS),
+    action!("get_v1_backup_import_progress", "GET", "/v1/backup/import-progress", Who::OperatorSession, READ|INTERNAL|SPEND|SECRETS),
+    action!("get_v1_backup_id", "GET", "/v1/backup/{id}", Who::OperatorSession, READ|INTERNAL|SPEND|SECRETS),
+    action!("get_v1_batches", "GET", "/v1/batches", Who::Inference, READ|INTERNAL),
+    action!("get_v1_batches_id", "GET", "/v1/batches/{id}", Who::Inference, READ|INTERNAL),
+    action!("get_v1_cache_health", "GET", "/v1/cache/health", Who::Management, READ),
+    action!("get_v1_combo_health", "GET", "/v1/combo-health", Who::Management, READ),
+    action!("get_v1_combo_presets", "GET", "/v1/combo-presets", Who::Management, READ),
+    action!("get_v1_combo_studio", "GET", "/v1/combo-studio", Who::Management, READ),
+    action!("get_v1_combos", "GET", "/v1/combos", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_combos_managed", "GET", "/v1/combos/managed", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_compression", "GET", "/v1/compression", Who::Management, READ|ROUTING),
+    action!("get_v1_discovery_candidates", "GET", "/v1/discovery/candidates", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_embedded_services", "GET", "/v1/embedded-services", Who::Management, READ),
+    action!("get_v1_endpoints", "GET", "/v1/endpoints", Who::Management, READ),
+    action!("get_v1_files", "GET", "/v1/files", Who::Inference, READ|INTERNAL),
+    action!("get_v1_files_id", "GET", "/v1/files/{id}", Who::Inference, READ|INTERNAL),
+    action!("get_v1_files_id_content", "GET", "/v1/files/{id}/content", Who::Inference, READ|INTERNAL),
+    action!("get_v1_free_catalog", "GET", "/v1/free-catalog", Who::Management, READ),
+    action!("get_v1_free_catalog_meta", "GET", "/v1/free-catalog/meta", Who::Management, READ),
+    action!("get_v1_free_catalog_providers_id", "GET", "/v1/free-catalog/providers/{id}", Who::Management, READ),
+    action!("get_v1_free_catalog_sync", "GET", "/v1/free-catalog/sync", Who::Management, READ|ROUTING),
+    action!("get_v1_free_tiers", "GET", "/v1/free-tiers", Who::Management, READ),
+    action!("get_v1_history", "GET", "/v1/history", Who::Management, READ|SECRETS),
+    action!("get_v1_logs", "GET", "/v1/logs", Who::Management, READ|SECRETS),
+    action!("get_v1_logs_export", "GET", "/v1/logs/export", Who::Management, READ|SECRETS),
+    action!("get_v1_model_aliases", "GET", "/v1/model-aliases", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_model_capability_overrides", "GET", "/v1/model-capability-overrides", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_model_catalog", "GET", "/v1/model-catalog", Who::Management, READ),
+    action!("get_v1_model_catalog_choices", "GET", "/v1/model-catalog/choices", Who::Management, READ),
+    action!("get_v1_models", "GET", "/v1/models", Who::Inference, READ|INTERNAL),
+    action!("get_v1_models_id", "GET", "/v1/models/{*id}", Who::Inference, READ|INTERNAL),
+    action!("get_v1_oauth_callback", "GET", "/v1/oauth/callback", Who::StateToken, READ|INTERNAL|SECRETS),
+    action!("get_v1_oauth_status", "GET", "/v1/oauth/status", Who::Management, READ|INTERNAL|SECRETS),
+    action!("get_v1_opencode_free", "GET", "/v1/opencode-free", Who::Management, READ|ROUTING),
+    action!("get_v1_opencode_usage", "GET", "/v1/opencode-usage", Who::Management, READ|ROUTING),
+    action!("get_v1_provider_catalog", "GET", "/v1/provider-catalog", Who::Management, READ),
+    action!("get_v1_provider_connections", "GET", "/v1/provider-connections", Who::Management, READ|INTERNAL|SPEND|SECRETS),
+    action!("get_v1_provider_connections_id_extras", "GET", "/v1/provider-connections/{id}/extras", Who::Management, READ|INTERNAL|SECRETS|ROUTING),
+    action!("get_v1_provider_connections_id_models", "GET", "/v1/provider-connections/{id}/models", Who::Management, READ|INTERNAL|SECRETS),
+    action!("get_v1_provider_prefixes", "GET", "/v1/provider-prefixes", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_provider_quotas", "GET", "/v1/provider-quotas", Who::Management, READ|INTERNAL|SPEND),
+    action!("get_v1_providers", "GET", "/v1/providers", Who::Management, READ),
+    action!("get_v1_providers_provider_proxy", "GET", "/v1/providers/{provider}/proxy", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_providers_provider_selection", "GET", "/v1/providers/{provider}/selection", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_proxies", "GET", "/v1/proxies", Who::Management, READ|INTERNAL|SECRETS|ROUTING),
+    action!("get_v1_proxies_account_connection_id", "GET", "/v1/proxies/account/{connection_id}", Who::Management, READ|INTERNAL|SECRETS|ROUTING),
+    action!("get_v1_proxies_upstream", "GET", "/v1/proxies/upstream", Who::Management, READ|INTERNAL|SECRETS|ROUTING),
+    action!("get_v1_quota_share", "GET", "/v1/quota-share", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quota_learned", "GET", "/v1/quota/learned", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quota_limits", "GET", "/v1/quota/limits", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quota_pools", "GET", "/v1/quota/pools", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quota_pools_id", "GET", "/v1/quota/pools/{id}", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quota_selection", "GET", "/v1/quota/selection", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quota_upstream", "GET", "/v1/quota/upstream", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quota_upstream_connection_id", "GET", "/v1/quota/upstream/{connection_id}", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quota_usage", "GET", "/v1/quota/usage", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_quotas", "GET", "/v1/quotas", Who::Management, READ|INTERNAL|SPEND|ROUTING),
+    action!("get_v1_resilience_cooldowns", "GET", "/v1/resilience/cooldowns", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_resilience_model_cooldowns", "GET", "/v1/resilience/model-cooldowns", Who::Management, READ|INTERNAL|ROUTING),
+    action!("get_v1_routing_trace", "GET", "/v1/routing/trace", Who::Management, READ),
+    action!("get_v1_security_secret_redaction", "GET", "/v1/security/secret-redaction", Who::Management, READ|SECRETS),
+    action!("get_v1_settings", "GET", "/v1/settings", Who::Management, READ|INTERNAL|SPEND|SECRETS|ROUTING),
+    action!("get_v1_settings_document", "GET", "/v1/settings/document", Who::Management, READ|INTERNAL|SPEND|SECRETS|ROUTING),
+    action!("get_v1_stats", "GET", "/v1/stats", Who::Management, READ),
+    action!("get_v1_stats_providers", "GET", "/v1/stats/providers", Who::Management, READ),
+    action!("get_v1_usage_analytics", "GET", "/v1/usage/analytics", Who::Management, READ),
+    action!("get_v1_v1_models", "GET", "/v1/v1/models", Who::Inference, READ|INTERNAL),
+    action!("get_v1_videos_id", "GET", "/v1/videos/{id}", Who::Inference, READ|INTERNAL),
+    action!("get_v1_videos_id_content", "GET", "/v1/videos/{id}/content", Who::Inference, READ|INTERNAL),
+    action!("head_healthz", "HEAD", "/healthz", Who::Public, READ),
+    action!("patch_v1_api_keys_id", "PATCH", "/v1/api-keys/{id}", Who::Management, WRITE|SPEND|SECRETS),
+    action!("patch_v1_combos_managed_id", "PATCH", "/v1/combos/managed/{id}", Who::Management, WRITE|INTERNAL|ROUTING),
+    action!("patch_v1_model_capability_overrides", "PATCH", "/v1/model-capability-overrides", Who::Management, WRITE|INTERNAL|ROUTING),
+    action!("patch_v1_provider_connections_id", "PATCH", "/v1/provider-connections/{id}", Who::Management, WRITE|INTERNAL|SECRETS),
+    action!("patch_v1_proxies_id", "PATCH", "/v1/proxies/{id}", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("patch_v1_quota_pools_id", "PATCH", "/v1/quota/pools/{id}", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("patch_v1_settings", "PATCH", "/v1/settings", Who::Management, WRITE|INTERNAL|SPEND|SECRETS|ROUTING),
+    action!("post_mcp", "POST", "/mcp", Who::Management, WRITE|INTERNAL),
+    action!("post_v1_admin_service_restart", "POST", "/v1/admin/service/restart", Who::OperatorMaster, WRITE|DESTRUCTIVE),
+    action!("post_v1_admin_service_stop", "POST", "/v1/admin/service/stop", Who::OperatorMaster, WRITE|DESTRUCTIVE),
+    action!("post_v1_admin_service_stop_token", "POST", "/v1/admin/service/stop-token", Who::StateToken, WRITE|DESTRUCTIVE),
+    action!("post_v1_api_keys", "POST", "/v1/api-keys", Who::OperatorMaster, WRITE|SPEND|SECRETS),
+    action!("post_v1_api_keys_id_reveal", "POST", "/v1/api-keys/{id}/reveal", Who::OperatorMaster, WRITE|SPEND|SECRETS),
+    action!("post_v1_api_keys_id_rotate", "POST", "/v1/api-keys/{id}/rotate", Who::OperatorMaster, WRITE|SPEND|SECRETS|DESTRUCTIVE),
+    action!("post_v1_audio_speech", "POST", "/v1/audio/speech", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_audio_transcriptions", "POST", "/v1/audio/transcriptions", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_audio_translations", "POST", "/v1/audio/translations", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_auth_change_password", "POST", "/v1/auth/change-password", Who::OperatorSession, WRITE|SECRETS),
+    action!("post_v1_auth_login", "POST", "/v1/auth/login", Who::Public, WRITE|SECRETS),
+    action!("post_v1_auth_logout", "POST", "/v1/auth/logout", Who::Public, WRITE|SECRETS),
+    action!("post_v1_backup_import_sqlite", "POST", "/v1/backup/import-sqlite", Who::OperatorSession, WRITE|INTERNAL|SPEND|SECRETS|DESTRUCTIVE),
+    action!("post_v1_backup_inspect", "POST", "/v1/backup/inspect", Who::OperatorSession, WRITE|INTERNAL|SPEND|SECRETS),
+    action!("post_v1_backup_restore", "POST", "/v1/backup/restore", Who::OperatorSession, WRITE|INTERNAL|SPEND|SECRETS|DESTRUCTIVE),
+    action!("post_v1_backup_id_restore", "POST", "/v1/backup/{id}/restore", Who::OperatorSession, WRITE|INTERNAL|SPEND|SECRETS|DESTRUCTIVE),
+    action!("post_v1_batches", "POST", "/v1/batches", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_batches_id_cancel", "POST", "/v1/batches/{id}/cancel", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_chat_completions", "POST", "/v1/chat/completions", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_combos_managed", "POST", "/v1/combos/managed", Who::Management, WRITE|INTERNAL|ROUTING),
+    action!("post_v1_combos_test", "POST", "/v1/combos/test", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("post_v1_completions", "POST", "/v1/completions", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_compression", "POST", "/v1/compression", Who::Management, WRITE|ROUTING),
+    action!("post_v1_compression_preview", "POST", "/v1/compression/preview", Who::Management, WRITE|SECRETS|ROUTING),
+    action!("post_v1_discovery_probe", "POST", "/v1/discovery/probe", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("post_v1_embeddings", "POST", "/v1/embeddings", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_files", "POST", "/v1/files", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_free_catalog_providers_id_onboarding_add", "POST", "/v1/free-catalog/providers/{id}/onboarding/add", Who::Management, WRITE|INTERNAL|SPEND|SECRETS|ROUTING),
+    action!("post_v1_free_catalog_providers_id_onboarding_preview", "POST", "/v1/free-catalog/providers/{id}/onboarding/preview", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("post_v1_free_catalog_sync_apply", "POST", "/v1/free-catalog/sync/apply", Who::Management, WRITE|ROUTING),
+    action!("post_v1_free_catalog_sync_discard", "POST", "/v1/free-catalog/sync/discard", Who::Management, WRITE|ROUTING),
+    action!("post_v1_free_catalog_sync_preview", "POST", "/v1/free-catalog/sync/preview", Who::Management, WRITE|ROUTING),
+    action!("post_v1_free_catalog_sync_settings", "POST", "/v1/free-catalog/sync/settings", Who::Management, WRITE|INTERNAL|SPEND|SECRETS|ROUTING),
+    action!("post_v1_images_edits", "POST", "/v1/images/edits", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_images_generations", "POST", "/v1/images/generations", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_images_upscale", "POST", "/v1/images/upscale", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_images_variations", "POST", "/v1/images/variations", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_messages", "POST", "/v1/messages", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_messages_count_tokens", "POST", "/v1/messages/count_tokens", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_model_capability_overrides", "POST", "/v1/model-capability-overrides", Who::Management, WRITE|INTERNAL|ROUTING),
+    action!("post_v1_model_catalog_refresh", "POST", "/v1/model-catalog/refresh", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("post_v1_moderations", "POST", "/v1/moderations", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_music_generations", "POST", "/v1/music/generations", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_oauth_complete", "POST", "/v1/oauth/complete", Who::Management, WRITE|INTERNAL|SECRETS),
+    action!("post_v1_oauth_start", "POST", "/v1/oauth/start", Who::Management, WRITE|INTERNAL|SECRETS),
+    action!("post_v1_ocr", "POST", "/v1/ocr", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_opencode_free_refresh", "POST", "/v1/opencode-free/refresh", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("post_v1_opencode_usage_refresh", "POST", "/v1/opencode-usage/refresh", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("post_v1_provider_connections", "POST", "/v1/provider-connections", Who::Management, WRITE|INTERNAL|SPEND|SECRETS),
+    action!("post_v1_provider_connections_batch_models_visibility", "POST", "/v1/provider-connections/batch-models-visibility", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("post_v1_provider_connections_import", "POST", "/v1/provider-connections/import", Who::Management, WRITE|INTERNAL|SPEND|SECRETS),
+    action!("post_v1_provider_connections_reorder", "POST", "/v1/provider-connections/reorder", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("post_v1_provider_connections_test_all", "POST", "/v1/provider-connections/test-all", Who::Management, WRITE|INTERNAL|SPEND|SECRETS),
+    action!("post_v1_provider_connections_id_probe", "POST", "/v1/provider-connections/{id}/probe", Who::Management, WRITE|INTERNAL|SPEND|SECRETS),
+    action!("post_v1_provider_connections_id_sync_models", "POST", "/v1/provider-connections/{id}/sync-models", Who::Management, WRITE|INTERNAL|SPEND|SECRETS),
+    action!("post_v1_provider_connections_id_test", "POST", "/v1/provider-connections/{id}/test", Who::Management, WRITE|INTERNAL|SPEND|SECRETS),
+    action!("post_v1_provider_quotas_provider", "POST", "/v1/provider-quotas/{provider}", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("post_v1_providers_test_batch", "POST", "/v1/providers/test-batch", Who::Management, WRITE|INTERNAL|SPEND),
+    action!("post_v1_proxies", "POST", "/v1/proxies", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("post_v1_proxies_distribute", "POST", "/v1/proxies/distribute", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("post_v1_proxies_id_test", "POST", "/v1/proxies/{id}/test", Who::Management, WRITE|INTERNAL|SPEND|SECRETS|ROUTING),
+    action!("post_v1_quota_pools", "POST", "/v1/quota/pools", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("post_v1_quota_reset", "POST", "/v1/quota/reset", Who::Management, WRITE|INTERNAL|SPEND|ROUTING|DESTRUCTIVE),
+    action!("post_v1_quota_upstream_refresh", "POST", "/v1/quota/upstream/refresh", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("post_v1_rerank", "POST", "/v1/rerank", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_resilience_reset", "POST", "/v1/resilience/reset", Who::Management, WRITE|INTERNAL|ROUTING|DESTRUCTIVE),
+    action!("post_v1_responses", "POST", "/v1/responses", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_search", "POST", "/v1/search", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_security_secret_redaction_vault_lock", "POST", "/v1/security/secret-redaction/vault/lock", Who::OperatorSession, WRITE|SECRETS),
+    action!("post_v1_security_secret_redaction_vault_rekey", "POST", "/v1/security/secret-redaction/vault/rekey", Who::OperatorSession, WRITE|SECRETS|DESTRUCTIVE),
+    action!("post_v1_security_secret_redaction_vault_unlock", "POST", "/v1/security/secret-redaction/vault/unlock", Who::OperatorSession, WRITE|SECRETS),
+    action!("post_v1_settings", "POST", "/v1/settings", Who::Management, WRITE|INTERNAL|SPEND|SECRETS|ROUTING),
+    action!("post_v1_settings_custom_system_prompt", "POST", "/v1/settings/custom-system-prompt", Who::Management, WRITE|INTERNAL|SPEND|SECRETS|ROUTING),
+    action!("post_v1_speech_to_text", "POST", "/v1/speech-to-text", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_text_to_speech", "POST", "/v1/text-to-speech", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_uploads", "POST", "/v1/uploads", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_uploads_id_cancel", "POST", "/v1/uploads/{id}/cancel", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_uploads_id_complete", "POST", "/v1/uploads/{id}/complete", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_uploads_id_parts", "POST", "/v1/uploads/{id}/parts", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_videos", "POST", "/v1/videos", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("post_v1_videos_generations", "POST", "/v1/videos/generations", Who::Inference, WRITE|INTERNAL|SPEND),
+    action!("put_v1_backup", "PUT", "/v1/backup", Who::OperatorSession, WRITE|INTERNAL|SPEND|SECRETS),
+    action!("put_v1_model_aliases", "PUT", "/v1/model-aliases", Who::Management, WRITE|INTERNAL|ROUTING),
+    action!("put_v1_provider_connections_id_extras", "PUT", "/v1/provider-connections/{id}/extras", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("put_v1_provider_prefixes", "PUT", "/v1/provider-prefixes", Who::Management, WRITE|INTERNAL|ROUTING),
+    action!("put_v1_providers_provider_proxy", "PUT", "/v1/providers/{provider}/proxy", Who::Management, WRITE|INTERNAL|ROUTING),
+    action!("put_v1_providers_provider_selection", "PUT", "/v1/providers/{provider}/selection", Who::Management, WRITE|INTERNAL|ROUTING),
+    action!("put_v1_proxies_account_connection_id", "PUT", "/v1/proxies/account/{connection_id}", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("put_v1_proxies_enabled", "PUT", "/v1/proxies/enabled", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("put_v1_proxies_upstream", "PUT", "/v1/proxies/upstream", Who::Management, WRITE|INTERNAL|SECRETS|ROUTING),
+    action!("put_v1_quota_limits", "PUT", "/v1/quota/limits", Who::Management, WRITE|INTERNAL|SPEND|ROUTING),
+    action!("put_v1_security_secret_redaction", "PUT", "/v1/security/secret-redaction", Who::Management, WRITE|SECRETS),
+];
+
+fn pattern_score(pattern: &str, path: &str) -> Option<u32> {
+    let pat: Vec<&str> = pattern.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let seg: Vec<&str> = path.trim_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    if pattern == "/" {
+        return (path == "/").then_some(1);
+    }
+    let mut score = 0u32;
+    for (i, p) in pat.iter().enumerate() {
+        if p.starts_with("{*") {
+            // Wildcard tail matches the rest (including nothing for
+            // dashboard assets, at least the prefix being present).
+            return (seg.len() >= i).then_some(score + 1);
+        }
+        let Some(s) = seg.get(i) else { return None };
+        if p.starts_with('{') {
+            if s.is_empty() {
+                return None;
+            }
+            score += 2;
+        } else if p == s {
+            score += 4;
+        } else {
+            return None;
+        }
+    }
+    (seg.len() == pat.len()).then_some(score)
+}
+
+/// The declared action for a request, most specific pattern first
+/// (exact segment beats `{param}` beats `{*wildcard}`). `HEAD`
+/// falls back to the `GET` row axum serves it from; `ANY` rows
+/// match every method.
+pub fn lookup(method: &Method, path: &str) -> Option<&'static Action> {
+    let m = method.as_str();
+    ACTIONS
+        .iter()
+        .filter(|a| a.method == m || a.method == "ANY" || (m == "HEAD" && a.method == "GET"))
+        .filter_map(|a| pattern_score(a.path, path).map(|s| (s, a)))
+        .max_by_key(|(s, _)| *s)
+        .map(|(_, a)| a)
+}
+
+/// Enforce the table for one request. `Ok(())` admits to the
+/// handler (which still applies its dynamic effect gates);
+/// `Err` is the refusal. Undeclared actions under the API prefixes
+/// are default-denied; undeclared non-API paths fall through to the
+/// router's 404.
+pub fn enforce(
+    state: &Arc<AppState>,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+) -> Result<(), crate::errors::ApiError> {
+    if method == Method::OPTIONS {
+        return Ok(()); // CORS preflight, answered by the CORS layer
+    }
+    let Some(action) = lookup(method, path) else {
+        if path == "/mcp" || path.starts_with("/v1/") || path == "/v1" || path.starts_with("/api/") {
+            return Err(crate::errors::ApiError::new(
+                403,
+                "undeclared action: this route has no permission declaration and is denied by default",
+            ));
+        }
+        return Ok(());
+    };
+    match action.who {
+        Who::Public | Who::StateToken => Ok(()),
+        Who::Inference => crate::server::auth::require(state, headers),
+        Who::Management => crate::server::auth::require_management(state, headers),
+        Who::OperatorMaster => {
+            crate::server::auth::require_management(state, headers)?;
+            crate::server::auth::require_not_admin_key(state, headers, action.name)
+        }
+        Who::OperatorSession => {
+            crate::server::auth::require_operator(state, headers, action.name)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Every source file that declares routes. A new merged router
+    /// module must be added here AND declared in the table; the
+    /// merge check below fails until it is.
+    const ROUTER_SOURCES: &[(&str, &str)] = &[
+        ("mod", include_str!("mod.rs")),
+        ("aa_quality_admin", include_str!("aa_quality_admin.rs")),
+        ("backup_admin", include_str!("backup_admin.rs")),
+        ("capability_overrides", include_str!("capability_overrides.rs")),
+        ("free_catalog_admin", include_str!("free_catalog_admin.rs")),
+        ("free_catalog_onboarding", include_str!("free_catalog_onboarding.rs")),
+        ("free_catalog_sync_admin", include_str!("free_catalog_sync_admin.rs")),
+        ("model_aliases", include_str!("model_aliases.rs")),
+        ("provider_prefixes", include_str!("provider_prefixes.rs")),
+        ("providers_admin", include_str!("providers_admin.rs")),
+        ("proxies_admin", include_str!("proxies_admin.rs")),
+        ("quota_admin", include_str!("quota_admin.rs")),
+        ("resilience_admin", include_str!("resilience_admin.rs")),
+    ];
+
+    fn declared_routes(source: &str) -> BTreeSet<(String, String)> {
+        let mut out = BTreeSet::new();
+        let bytes = source.as_bytes();
+        let mut i = 0;
+        while let Some(pos) = source[i..].find(".route(") {
+            let start = i + pos + ".route(".len();
+            let mut depth = 1i32;
+            let mut j = start;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            let chunk = &source[start..j.saturating_sub(1)];
+            if let Some(q1) = chunk.find('"') {
+                if let Some(q2) = chunk[q1 + 1..].find('"') {
+                    let path = &chunk[q1 + 1..q1 + 1 + q2];
+                    let rest = &chunk[q1 + 1 + q2 + 1..];
+                    for (token, method) in [
+                        ("get(", "GET"),
+                        ("post(", "POST"),
+                        ("put(", "PUT"),
+                        ("patch(", "PATCH"),
+                        ("delete(", "DELETE"),
+                        ("head(", "HEAD"),
+                        ("any(", "ANY"),
+                    ] {
+                        if rest.contains(token) {
+                            out.insert((method.to_string(), path.to_string()));
+                        }
+                    }
+                }
+            }
+            i = j;
+        }
+        out
+    }
+
+    #[test]
+    fn every_route_is_declared_and_no_row_is_stale() {
+        let mut routes = BTreeSet::new();
+        for (_, source) in ROUTER_SOURCES {
+            routes.extend(declared_routes(source));
+        }
+        let table: BTreeSet<(String, String)> = ACTIONS
+            .iter()
+            .map(|a| (a.method.to_string(), a.path.to_string()))
+            .collect();
+        let undeclared: Vec<_> = routes.difference(&table).collect();
+        assert!(
+            undeclared.is_empty(),
+            "routes with no permission declaration (default-deny would 403 them): {undeclared:?}"
+        );
+        let stale: Vec<_> = table.difference(&routes).collect();
+        assert!(stale.is_empty(), "permission rows for routes that no longer exist: {stale:?}");
+    }
+
+    #[test]
+    fn every_merged_router_module_is_scanned() {
+        let mod_source = ROUTER_SOURCES[0].1;
+        for (module, _) in ROUTER_SOURCES.iter().skip(1) {
+            assert!(
+                mod_source.contains(&format!("{module}::router()")),
+                "{module} scanned but not merged"
+            );
+        }
+        let mut i = 0;
+        while let Some(pos) = mod_source[i..].find("::router())") {
+            let before = &mod_source[..i + pos];
+            let module = before
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            assert!(
+                ROUTER_SOURCES.iter().any(|(m, _)| *m == module),
+                "merged router {module} is not in ROUTER_SOURCES: its routes escape the permission table"
+            );
+            i += pos + 1;
+        }
+    }
+
+    #[test]
+    fn table_invariants_hold() {
+        let mut names = BTreeSet::new();
+        for a in ACTIONS {
+            assert!(names.insert(a.name), "duplicate action name {}", a.name);
+            assert!(a.effects != 0, "{} declares no effects", a.name);
+            // A public/state-token action may not carry spend,
+            // internal, or routing effects; the named exceptions are
+            // the credential-entry surfaces (login/logout/me handle
+            // the session secret itself) and the 501 webhooks.
+            if matches!(a.who, Who::Public) {
+                assert_eq!(
+                    a.effects & (INTERNAL | SPEND | ROUTING),
+                    0,
+                    "{} is public but declares internal/spend/routing effects",
+                    a.name
+                );
+            }
+            if a.effects & SECRETS != 0 && a.who == Who::Inference {
+                panic!("{}: inference keys must not reach secret effects", a.name);
+            }
+            // Mutations with internal/spend/secret effects are never
+            // below management except inference spend itself.
+            if a.effects & WRITE != 0
+                && a.effects & (INTERNAL | SECRETS) != 0
+                && !matches!(a.who, Who::Management | Who::OperatorMaster | Who::OperatorSession | Who::StateToken)
+                && !(a.who == Who::Inference && a.effects & SECRETS == 0)
+                && !a.path.starts_with("/v1/auth/")
+                && !a.path.starts_with("/v1/webhooks")
+                && a.path != "/mcp"
+            {
+                panic!("{}: write with internal/secret effects below management tier", a.name);
+            }
+        }
+        // The three BLOCK families are declared with their effects.
+        let patch_key = lookup(&Method::PATCH, "/v1/api-keys/abc").unwrap();
+        assert_eq!(patch_key.who, Who::Management);
+        assert!(patch_key.effects & SPEND != 0 && patch_key.effects & SECRETS != 0);
+        for (method, path) in [
+            (Method::POST, "/v1/combos/managed"),
+            (Method::PUT, "/v1/model-aliases"),
+            (Method::PUT, "/v1/provider-prefixes"),
+            (Method::PUT, "/v1/providers/openai/selection"),
+            (Method::PUT, "/v1/quota/limits"),
+            (Method::POST, "/v1/quota/reset"),
+            (Method::POST, "/v1/provider-quotas/openai"),
+            (Method::POST, "/v1/resilience/reset"),
+        ] {
+            let a = lookup(&method, path).unwrap();
+            assert_eq!(a.who, Who::Management, "{path}");
+            assert!(a.effects & INTERNAL != 0, "{path} must declare INTERNAL");
+            assert!(a.effects & ROUTING != 0, "{path} must declare ROUTING");
+        }
+        let redaction = lookup(&Method::PUT, "/v1/security/secret-redaction").unwrap();
+        assert_eq!(redaction.who, Who::Management);
+        assert!(redaction.effects & SECRETS != 0);
+    }
+
+    #[test]
+    fn lookup_prefers_exact_over_param_over_wildcard() {
+        assert_eq!(
+            lookup(&Method::POST, "/v1/provider-connections/test-all").unwrap().path,
+            "/v1/provider-connections/test-all"
+        );
+        assert_eq!(
+            lookup(&Method::GET, "/v1/proxies/upstream").unwrap().path,
+            "/v1/proxies/upstream"
+        );
+        assert_eq!(
+            lookup(&Method::GET, "/v1/models/openai/gpt-5").unwrap().path,
+            "/v1/models/{*id}"
+        );
+        assert_eq!(
+            lookup(&Method::HEAD, "/v1/models").unwrap().method,
+            "GET"
+        );
+        assert!(lookup(&Method::POST, "/v1/undeclared-thing").is_none());
+        assert!(lookup(&Method::GET, "/v1/settings").is_some());
+        assert!(lookup(&Method::DELETE, "/v1/settings").is_none());
+    }
+
+    #[test]
+    fn enforce_default_denies_undeclared_api_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let headers = HeaderMap::new();
+        let err = enforce(&state, &Method::POST, "/v1/undeclared-thing", &headers).unwrap_err();
+        assert_eq!(err.status, 403);
+        // Non-API unknown paths fall through to the router 404.
+        assert!(enforce(&state, &Method::GET, "/nope", &headers).is_ok());
+        // Public and preflight pass without credentials.
+        assert!(enforce(&state, &Method::GET, "/healthz", &headers).is_ok());
+        assert!(enforce(&state, &Method::OPTIONS, "/v1/settings", &headers).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod block339_tests {
+    use super::*;
+    use axum::extract::{Path, State};
+    use axum::response::IntoResponse;
+
+    fn setup() -> (tempfile::TempDir, Arc<AppState>, HeaderMap, HeaderMap) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        // Internal ollama connection (loopback, opted in).
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "c-internal".into(),
+                provider: "ollama".into(),
+                name: "local".into(),
+                base_url: Some("http://127.0.0.1:11434/v1".into()),
+                allow_internal: Some(true),
+                enabled: true,
+                model_list: vec!["llama-local".into()],
+                ..Default::default()
+            })
+            .unwrap();
+        (dir, state, admin_headers, op_headers)
+    }
+
+    fn status(resp: axum::response::Response) -> u16 {
+        resp.status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_disarm_budget_or_enable_no_log() {
+        let (_dir, state, admin_headers, op_headers) = setup();
+        let budget = state
+            .api_keys
+            .try_create("budget", "default", None, vec![], vec![], false, false, true, Some(5.0), None, false, None)
+            .unwrap();
+        assert!(budget.usage_limit_enabled);
+        for body in [
+            r#"{"usageLimitEnabled":false}"#,
+            r#"{"usage_limit_enabled":false}"#,
+            r#"{"noLog":true}"#,
+            r#"{"no_log":true}"#,
+        ] {
+            let resp = crate::server::admin::api_keys_update(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path(budget.id.clone()),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 403, "admin widening {body}");
+        }
+        let after = state.api_keys.by_id(&budget.id).unwrap();
+        assert!(after.usage_limit_enabled && !after.no_log, "state unchanged");
+        // Wrong-typed and conflicting spellings are 400, not silent no-ops.
+        for body in [
+            r#"{"usageLimitEnabled":"false"}"#,
+            r#"{"usageLimitEnabled":false,"usage_limit_enabled":true}"#,
+        ] {
+            let resp = crate::server::admin::api_keys_update(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path(budget.id.clone()),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 400, "{body}");
+        }
+        // Tightening stays admin-automatable; operator may disarm.
+        let resp = crate::server::admin::api_keys_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path(budget.id.clone()),
+            axum::body::Bytes::from(r#"{"noLog":false}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200);
+        let resp = crate::server::admin::api_keys_update(
+            State(state.clone()),
+            op_headers,
+            Path(budget.id.clone()),
+            axum::body::Bytes::from(r#"{"usageLimitEnabled":false}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200);
+        assert!(!state.api_keys.by_id(&budget.id).unwrap().usage_limit_enabled);
+    }
+
+    #[tokio::test]
+    async fn admin_routing_config_public_ok_internal_forbidden() {
+        let (_dir, state, admin_headers, op_headers) = setup();
+        // Alias to public target: admin OK. Alias to internal: 403.
+        let resp = crate::server::model_aliases::aliases_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"alias":"fast","target":"openai/gpt-5"}"#),
+        )
+        .await;
+        assert!((200..300).contains(&status(resp)));
+        for body in [
+            r#"{"alias":"local","target":"ollama/llama-local"}"#,
+            r#"{"alias":"ollama/llama-local","target":"openai/gpt-5"}"#,
+            r#"{"alias":"bare","target":"llama-local"}"#,
+        ] {
+            let resp = crate::server::model_aliases::aliases_put(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "admin alias {body}");
+        }
+        let resp = crate::server::model_aliases::aliases_put(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"alias":"local","target":"ollama/llama-local"}"#),
+        )
+        .await;
+        assert!((200..300).contains(&status(resp)));
+        // Combo create internal vs public.
+        let resp = crate::server::dashboard::combos_upsert(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"name":"pub","providers":["openai/gpt-5"]}"#),
+        )
+        .await;
+        assert!((200..300).contains(&status(resp)));
+        let resp = crate::server::dashboard::combos_upsert(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"name":"priv","providers":["ollama/llama-local"]}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403);
+        assert!(state.combos.get("priv").is_none(), "state unchanged");
+        // Resilience reset: empty-string filter is effective clear-all.
+        let resp = crate::server::resilience_admin::reset_post(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"provider":""}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403);
+        let resp = crate::server::resilience_admin::reset_post(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"provider":"openai"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        let resp = crate::server::resilience_admin::reset_post(
+            State(state.clone()),
+            op_headers,
+            axum::body::Bytes::from(r#"{"all":true}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+    }
+
+    #[tokio::test]
+    async fn admin_cannot_downgrade_secret_redaction() {
+        let (_dir, state, admin_headers, op_headers) = setup();
+        // Operator enables placeholder masking.
+        let resp = crate::server::secret_redaction::put_config(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":true,"mode":"placeholder"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        for body in [
+            r#"{"enabled":false}"#,
+            r#"{"mode":"off"}"#,
+            r#"{"mode":"vault"}"#,
+        ] {
+            let resp = crate::server::secret_redaction::put_config(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "admin downgrade {body}");
+        }
+        // Tightening to block stays admin-automatable.
+        let resp = crate::server::secret_redaction::put_config(
+            State(state.clone()),
+            admin_headers,
+            axum::body::Bytes::from(r#"{"mode":"block"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        // Operator may downgrade.
+        let resp = crate::server::secret_redaction::put_config(
+            State(state.clone()),
+            op_headers,
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+    }
+}

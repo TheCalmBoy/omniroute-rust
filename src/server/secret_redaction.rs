@@ -2843,6 +2843,88 @@ pub async fn get_config(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document())).into_response()
 }
 
+
+/// Downgrade = weaker masking than before, in any dimension an
+/// admin key could use to disarm the operator's redaction:
+/// disabling, weaker mode (block > placeholder > vault > off;
+/// placeholder never restores, vault restores into tool calls),
+/// category off, per-key override weakening (effective compare),
+/// restore_tool_args on, label_style generic->masked (reveals
+/// secret fragments), vault TTL extension, storage change away
+/// from encrypted/lossy toward a restorable form. Tightening and
+/// no-ops stay admin-automatable.
+fn redaction_downgrade(before: &SecretRedactionConfig, after: &SecretRedactionConfig) -> bool {
+    fn mode_rank(mode: &str) -> u8 {
+        match mode {
+            "block" => 3,
+            "placeholder" => 2,
+            "vault" => 1,
+            _ => 0,
+        }
+    }
+    fn effective(cfg: &SecretRedactionConfig, key: &str) -> (bool, u8) {
+        let mut enabled = cfg.enabled;
+        let mut mode = cfg.mode.as_str();
+        if let Some(over) = cfg.overrides.get(key) {
+            if let Some(e) = over.enabled {
+                enabled = e;
+            }
+            if let Some(m) = &over.mode {
+                mode = m.as_str();
+            }
+        }
+        (enabled, if enabled { mode_rank(mode) } else { 0 })
+    }
+    if before.enabled && !after.enabled {
+        return true;
+    }
+    if before.enabled && after.enabled && mode_rank(&after.mode) < mode_rank(&before.mode) {
+        return true;
+    }
+    let cats = |c: &Categories| [c.provider_keys, c.generic, c.passwords, c.pii];
+    if cats(&before.categories)
+        .iter()
+        .zip(cats(&after.categories).iter())
+        .any(|(b, a)| *b && !*a)
+    {
+        return true;
+    }
+    let keys: std::collections::BTreeSet<&String> = before
+        .overrides
+        .keys()
+        .chain(after.overrides.keys())
+        .collect();
+    if keys.iter().any(|key| {
+        let (b_enabled, b_rank) = effective(before, key);
+        let (a_enabled, a_rank) = effective(after, key);
+        (b_enabled && !a_enabled) || a_rank < b_rank
+    }) {
+        return true;
+    }
+    if !before.restore_tool_args && after.restore_tool_args {
+        return true;
+    }
+    if before.label_style == "generic" && after.label_style == "masked" {
+        return true;
+    }
+    if after.vault_ttl_hours > before.vault_ttl_hours {
+        return true;
+    }
+    // Storage: lossy keeps nothing restorable (tightest), encrypted
+    // persists sealed, ram persists restorable in memory only.
+    fn storage_rank(storage: &str) -> u8 {
+        match storage {
+            "lossy" => 2,
+            "encrypted" => 1,
+            _ => 0,
+        }
+    }
+    if storage_rank(&after.storage) < storage_rank(&before.storage) {
+        return true;
+    }
+    false
+}
+
 /// `PUT /v1/security/secret-redaction` — full replace of the editable
 /// fields (counters are server-owned and preserved).
 pub async fn put_config(
@@ -2866,10 +2948,20 @@ pub async fn put_config(
     }
     // Merge onto the current document: a panel sending only what changed
     // must not reset the rest to defaults.
-    let incoming = match merge_put(&state.secret_redaction.get(), &patch) {
+    let current = state.secret_redaction.get();
+    let incoming = match merge_put(&current, &patch) {
         Ok(c) => c,
         Err(e) => return e.into(),
     };
+    if redaction_downgrade(&current, &incoming) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "weakening secret redaction",
+        ) {
+            return e.into();
+        }
+    }
     match state.secret_redaction.replace(incoming) {
         Ok(saved) => {
             state.audit(

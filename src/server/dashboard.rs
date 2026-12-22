@@ -3572,6 +3572,51 @@ fn unknown_combo_target_warnings(
     warnings
 }
 
+
+/// Internal-routing gate for combo writes: a changed combo that
+/// touches an internal connection/provider before or after (or is
+/// referenced by an internal-touching combo/alias) is operator
+/// tier; public-only combos and byte-identical re-saves stay
+/// admin-automatable.
+fn combo_write_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    before: Option<&crate::server::combos_admin::ManagedCombo>,
+    after: Option<&crate::server::combos_admin::ManagedCombo>,
+) -> Result<(), crate::errors::ApiError> {
+    let changed = match (before, after) {
+        (Some(b), Some(a)) => {
+            let mut a = a.clone();
+            if a.id.is_empty() { a.id = b.id.clone(); }
+            a.created_at_ms = b.created_at_ms;
+            if !a.targets.is_empty() { a.providers = a.member_specs(); }
+            serde_json::to_value(b).ok() != serde_json::to_value(&a).ok()
+        }
+        (None, None) => false,
+        _ => true,
+    };
+    if !changed {
+        return Ok(());
+    }
+    let touches = before.is_some_and(|c| {
+        crate::server::admin::combo_touches_internal(state, c)
+            || crate::server::admin::combo_name_referenced_by_internal(state, &c.name, &c.id)
+    }) || after.is_some_and(|c| {
+        crate::server::admin::combo_touches_internal(state, c)
+            || crate::server::admin::combo_name_referenced_by_internal(
+                state,
+                &c.name,
+                before.map(|b| b.id.as_str()).unwrap_or(&c.id),
+            )
+    });
+    crate::server::admin::internal_routing_gate(
+        state,
+        headers,
+        touches,
+        "changing routing for an internal provider connection",
+    )
+}
+
 /// `POST /v1/combos/managed` — create/update a dashboard combo.
 pub async fn combos_upsert(
     State(state): State<Arc<AppState>>,
@@ -3633,6 +3678,14 @@ pub async fn combos_upsert(
     }
     combo.name = combo.name.trim().to_string();
     state.combos.preserve_omitted_tags(&mut combo, tags_present);
+    let existing = if combo.id.is_empty() {
+        state.combos.get(&combo.name)
+    } else {
+        state.combos.get(&combo.id)
+    };
+    if let Err(e) = combo_write_gate(&state, &headers, existing.as_ref(), Some(&combo)) {
+        return e.into();
+    }
     let saved = match state.combos.try_upsert(combo) {
         Ok(saved) => saved,
         Err(crate::server::combos_admin::ComboUpsertError::DuplicateName(e)) => {
@@ -3782,6 +3835,9 @@ pub async fn combos_patch(
         return crate::errors::ApiError::new(400, message).into();
     }
     combo.name = combo.name.trim().to_string();
+    if let Err(e) = combo_write_gate(&state, &headers, Some(&existing), Some(&combo)) {
+        return e.into();
+    }
     let saved = match state.combos.try_upsert(combo) {
         Ok(saved) => saved,
         Err(crate::server::combos_admin::ComboUpsertError::DuplicateName(e)) => {
@@ -3816,6 +3872,11 @@ pub async fn combos_delete(
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
+    }
+    if let Some(existing) = state.combos.get(&id) {
+        if let Err(e) = combo_write_gate(&state, &headers, Some(&existing), None) {
+            return e.into();
+        }
     }
     match state.combos.remove(&id) {
         Ok(true) => {
@@ -4063,12 +4124,12 @@ pub async fn provider_quotas_upsert(
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
-    let mut o = state
+    let before_quota = state
         .quota_overrides
         .list()
         .into_iter()
-        .find(|x| x.provider == provider)
-        .unwrap_or_default();
+        .find(|x| x.provider == provider);
+    let mut o = before_quota.clone().unwrap_or_default();
     o.provider = provider.clone();
     // Absent = keep, explicit null = clear, value = replace — for every
     // field the drawer sends (it sends null for emptied currency/note,
@@ -4170,6 +4231,19 @@ pub async fn provider_quotas_upsert(
     })();
     if let Err(message) = patched {
         return crate::errors::ApiError::new(400, message).into();
+    }
+    {
+        let mut after = o.clone();
+        after.updated_at_ms = before_quota.as_ref().map(|b| b.updated_at_ms).unwrap_or(0);
+        let changed = serde_json::to_value(&before_quota).ok() != serde_json::to_value(&after).ok();
+        if let Err(e) = crate::server::admin::internal_routing_gate(
+            &state,
+            &headers,
+            changed && crate::server::admin::internal_provider_touched(&state, &provider),
+            "changing quota cutoff for an internal provider connection",
+        ) {
+            return e.into();
+        }
     }
     let saved = match state.quota_overrides.try_upsert(o) {
         Ok(saved) => saved,

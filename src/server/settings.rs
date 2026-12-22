@@ -1024,6 +1024,77 @@ fn translate_flat_settings_patch(
     Ok(())
 }
 
+
+/// Routing-relevant settings are the same family as combo/alias/
+/// selection writes: global selection/strategy changes reroute
+/// internal connections, provider_modes/cache_groups name them
+/// directly, and unfreezing those groups reverts them to env.
+/// Gate only the internal-touching change; other settings stay
+/// admin-automatable.
+fn settings_routing_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    stored: &Settings,
+    next: &Settings,
+) -> Option<Response> {
+    let any_internal = crate::server::admin::any_internal_connection(state);
+    let mut touches = false;
+    if any_internal {
+        let (a, b) = (&stored.selection, &next.selection);
+        if a.mode != b.mode
+            || a.affinity_ttl_seconds != b.affinity_ttl_seconds
+            || a.break_headroom_threshold != b.break_headroom_threshold
+            || a.hysteresis != b.hysteresis
+            || stored.proxy_defaults.default_strategy != next.proxy_defaults.default_strategy
+            || stored.proxy_defaults.sticky_session_window_seconds
+                != next.proxy_defaults.sticky_session_window_seconds
+        {
+            touches = true;
+        }
+        for group in ["selection", "proxy_defaults"] {
+            if stored.live_groups.iter().any(|g| g == group)
+                && !next.live_groups.iter().any(|g| g == group)
+            {
+                touches = true;
+            }
+        }
+    }
+    let mode_keys: std::collections::HashSet<&String> = stored
+        .selection
+        .provider_modes
+        .keys()
+        .chain(next.selection.provider_modes.keys())
+        .collect();
+    if mode_keys.iter().any(|provider| {
+        stored.selection.provider_modes.get(*provider)
+            != next.selection.provider_modes.get(*provider)
+            && crate::server::admin::internal_provider_touched(state, provider)
+    }) {
+        touches = true;
+    }
+    let group_keys: std::collections::HashSet<&String> = stored
+        .selection
+        .cache_groups
+        .keys()
+        .chain(next.selection.cache_groups.keys())
+        .collect();
+    if group_keys.iter().any(|connection| {
+        stored.selection.cache_groups.get(*connection)
+            != next.selection.cache_groups.get(*connection)
+            && crate::server::admin::internal_connection_touched(state, connection)
+    }) {
+        touches = true;
+    }
+    crate::server::admin::internal_routing_gate(
+        state,
+        headers,
+        touches,
+        "changing routing settings for an internal provider connection",
+    )
+    .err()
+    .map(Into::into)
+}
+
 /// `PATCH /v1/settings` — merge the supplied fields into the persisted
 /// document. Unknown keys are rejected, present-but-invalid
 /// values are rejected with a 400 before anything is written. Both
@@ -1258,6 +1329,9 @@ pub async fn patch_settings(
             return e.into();
         }
     }
+    if let Some(response) = settings_routing_gate(&state, &headers, &stored, &next) {
+        return response;
+    }
     match store(&state).replace(next) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
@@ -1434,6 +1508,9 @@ pub async fn replace_settings(
         ) {
             return e.into();
         }
+    }
+    if let Some(response) = settings_routing_gate(&state, &headers, &stored, &incoming) {
+        return response;
     }
     match store(&state).replace(incoming) {
         Ok(saved) => {

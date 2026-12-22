@@ -924,7 +924,38 @@ pub async fn api_keys_update(
             }
         }
     }
-    for field in ["chaosModeEnabled", "allowUsageCommand"] {
+    for field in [
+        "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
+        "usageLimitEnabled", "usage_limit_enabled",
+        "chaosModeEnabled", "chaos_mode_enabled",
+    ] {
+        if let Some(v) = body.get(field) {
+            if !v.is_boolean() {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{field} must be a boolean"),
+                )
+                .into();
+            }
+        }
+    }
+    for (camel, snake) in [
+        ("noLog", "no_log"),
+        ("allowUsageCommand", "allow_usage_command"),
+        ("usageLimitEnabled", "usage_limit_enabled"),
+        ("chaosModeEnabled", "chaos_mode_enabled"),
+    ] {
+        if let (Some(a), Some(b)) = (body.get(camel), body.get(snake)) {
+            if a != b {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("conflicting {camel}/{snake} values"),
+                )
+                .into();
+            }
+        }
+    }
+    for field in ["chaosModeEnabled", "chaos_mode_enabled", "allowUsageCommand", "allow_usage_command"] {
         if body.get(field).and_then(|x| x.as_bool()) == Some(true) {
             return crate::errors::ApiError::new(
                 400,
@@ -1041,6 +1072,12 @@ pub async fn api_keys_update(
             || body.get("daily_usage_limit_usd").is_some()
             || body.get("weeklyUsageLimitUsd").is_some()
             || body.get("weekly_usage_limit_usd").is_some()
+            || (body.get("usageLimitEnabled").and_then(|v| v.as_bool()) == Some(false)
+                || body.get("usage_limit_enabled").and_then(|v| v.as_bool()) == Some(false))
+                && existing.as_ref().is_some_and(|e| e.usage_limit_enabled)
+            || (body.get("noLog").and_then(|v| v.as_bool()) == Some(true)
+                || body.get("no_log").and_then(|v| v.as_bool()) == Some(true))
+                && existing.as_ref().is_some_and(|e| !e.no_log)
             || body
                 .get("allowed_providers")
                 .and_then(|v| v.as_array())
@@ -1560,6 +1597,247 @@ pub(crate) fn internal_reroute_gate(
             headers,
             "rerouting egress for an internal provider connection",
         )?;
+    }
+    Ok(())
+}
+
+
+/// Routing-config mutations (combos, aliases, prefixes, selection,
+/// quota, resilience) can reroute, re-arm or sabotage an internal
+/// connection without touching the connection row itself, so the
+/// connection-mutation gate never sees them. The narrow rule Eli
+/// set: gate only when the change touches an internal-effective
+/// connection/provider (before or after); public-only routing
+/// config stays admin-automatable. Identity resolution must match
+/// routing: provider id, catalogue/custom prefix, static alias,
+/// legacy custom slug, model-alias chain, nested combo (managed or
+/// config), account pin/subset, and bare model served by an
+/// internal connection all count.
+pub(crate) fn internal_connections(state: &AppState) -> Vec<ProviderConnection> {
+    state
+        .provider_connections
+        .all_unmasked()
+        .into_iter()
+        .filter(|conn| connection_dial_is_internal(state, conn))
+        .collect()
+}
+
+pub(crate) fn any_internal_connection(state: &AppState) -> bool {
+    state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|conn| connection_dial_is_internal(state, conn))
+}
+
+pub(crate) fn internal_connection_touched(state: &AppState, connection_id: &str) -> bool {
+    let id = connection_id.trim();
+    !id.is_empty()
+        && internal_connections(state)
+            .iter()
+            .any(|conn| conn.id == id)
+}
+
+pub(crate) fn internal_provider_touched(state: &AppState, provider: &str) -> bool {
+    let token = provider.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let internal = internal_connections(state);
+    if internal.is_empty() {
+        return false;
+    }
+    let canonical = crate::server::security::canonical_provider_id;
+    let known = crate::server::provider_prefixes::known_provider_ids(state);
+    let mut identities: Vec<String> = vec![token.to_string()];
+    if let Some(resolved) = state.provider_prefixes.resolve(token) {
+        identities.push(resolved);
+    }
+    if let Some(resolved) = state.provider_prefixes.resolve_dynamic(token, &known) {
+        identities.push(resolved);
+    }
+    if let Some(resolved) = crate::registry::resolve_provider_alias(token) {
+        identities.push(resolved.to_string());
+    }
+    internal.iter().any(|conn| {
+        identities
+            .iter()
+            .any(|identity| canonical(identity) == canonical(&conn.provider))
+            || state.provider_prefixes.prefix_for(&conn.provider) == token
+    })
+}
+
+fn spec_head(spec: &str) -> &str {
+    let spec = spec.trim();
+    let bare = spec
+        .rsplit_once('=')
+        .filter(|(_, suffix)| suffix.trim().parse::<f64>().is_ok())
+        .map(|(head, _)| head)
+        .unwrap_or(spec);
+    let bare = bare.strip_prefix("combo/").unwrap_or(bare);
+    let bare = bare.strip_prefix("search/").unwrap_or(bare);
+    bare.split('/').next().unwrap_or(bare).trim()
+}
+
+fn spec_bare(spec: &str) -> &str {
+    let spec = spec.trim();
+    let bare = spec
+        .rsplit_once('=')
+        .filter(|(_, suffix)| suffix.trim().parse::<f64>().is_ok())
+        .map(|(head, _)| head)
+        .unwrap_or(spec);
+    bare.strip_prefix("combo/").unwrap_or(bare).trim()
+}
+
+pub(crate) fn model_spec_touches_internal(state: &AppState, spec: &str) -> bool {
+    model_spec_touches_internal_seen(state, spec, &mut Vec::new())
+}
+
+fn model_spec_touches_internal_seen(
+    state: &AppState,
+    spec: &str,
+    seen: &mut Vec<String>,
+) -> bool {
+    let spec = spec.trim();
+    if spec.is_empty() || seen.iter().any(|s| s == spec) {
+        return false;
+    }
+    seen.push(spec.to_string());
+    // Alias chain first: an alias naming an internal target, or an
+    // alias key shadowing an internal provider/model spelling.
+    if let Some(resolved) = state.model_aliases.resolve(spec) {
+        if model_spec_touches_internal_seen(state, &resolved, seen) {
+            return true;
+        }
+    }
+    let bare = spec_bare(spec);
+    if (bare == "auto" || bare.starts_with("auto/") || spec.trim().starts_with("search/"))
+        && any_internal_connection(state)
+    {
+        return true;
+    }
+    if bare != spec && state.model_aliases.resolve(bare).is_some() {
+        if let Some(resolved) = state.model_aliases.resolve(bare) {
+            if model_spec_touches_internal_seen(state, &resolved, seen) {
+                return true;
+            }
+        }
+    }
+    // Nested combo by name (managed wins, config fallback), whether
+    // spelled bare or combo/<name>.
+    let combo_name = bare;
+    if let Some(combo) = state.combos.get(combo_name) {
+        if combo_touches_internal_seen(state, &combo, seen) {
+            return true;
+        }
+    }
+    if let Some(combo) = state.config.combos.iter().find(|c| c.name == combo_name) {
+        let specs = combo
+            .providers
+            .iter()
+            .chain(combo.models.iter())
+            .cloned()
+            .collect::<Vec<_>>();
+        if specs
+            .iter()
+            .any(|s| model_spec_touches_internal_seen(state, s, seen))
+        {
+            return true;
+        }
+    }
+    if internal_provider_touched(state, spec_head(spec)) {
+        return true;
+    }
+    // Bare model (no provider head that resolves): an internal
+    // connection serving that model id is a candidate.
+    let model = bare.rsplit('/').next().unwrap_or(bare);
+    internal_connections(state).iter().any(|conn| {
+        conn.model_list.iter().any(|m| m == bare || m == model)
+            || conn.synced_models.iter().any(|m| m == bare || m == model)
+    })
+}
+
+pub(crate) fn combo_touches_internal(
+    state: &AppState,
+    combo: &crate::server::combos_admin::ManagedCombo,
+) -> bool {
+    combo_touches_internal_seen(state, combo, &mut Vec::new())
+}
+
+fn combo_touches_internal_seen(
+    state: &AppState,
+    combo: &crate::server::combos_admin::ManagedCombo,
+    seen: &mut Vec<String>,
+) -> bool {
+    if seen.iter().any(|s| s == &combo.name) {
+        return false;
+    }
+    seen.push(combo.name.clone());
+    for target in &combo.targets {
+        if target
+            .connection_id
+            .as_deref()
+            .is_some_and(|id| internal_connection_touched(state, id))
+            || target
+                .allowed_connection_ids
+                .iter()
+                .any(|id| internal_connection_touched(state, id))
+            || model_spec_touches_internal_seen(state, &target.target, seen)
+        {
+            return true;
+        }
+    }
+    combo
+        .providers
+        .iter()
+        .chain(combo.models.iter())
+        .any(|spec| model_spec_touches_internal_seen(state, spec, seen))
+}
+
+/// Another stored combo/alias routing through `name`: renaming or
+/// deleting the named combo reroutes the referrer too.
+pub(crate) fn combo_name_referenced_by_internal(
+    state: &AppState,
+    name: &str,
+    exclude_id: &str,
+) -> bool {
+    let references = |spec: &str| {
+        let bare = spec_bare(spec);
+        bare == name || spec_head(spec) == name && !bare.contains('/')
+    };
+    state.combos.list().iter().any(|other| {
+        other.id != exclude_id
+            && (other.targets.iter().any(|t| references(&t.target))
+                || other.providers.iter().any(|s| references(s))
+                || other.models.iter().any(|s| references(s)))
+            && combo_touches_internal(state, other)
+    }) || state.config.combos.iter().any(|other| {
+        other
+            .providers
+            .iter()
+            .chain(other.models.iter())
+            .any(|s| references(s))
+            && other
+                .providers
+                .iter()
+                .chain(other.models.iter())
+                .any(|s| model_spec_touches_internal(state, s))
+    }) || state
+        .model_aliases
+        .all()
+        .values()
+        .any(|target| references(target) && model_spec_touches_internal(state, target))
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_routing_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    touches_internal: bool,
+    what: &str,
+) -> Result<(), crate::errors::ApiError> {
+    if touches_internal {
+        crate::server::auth::require_not_admin_key(state, headers, what)?;
     }
     Ok(())
 }
