@@ -1313,8 +1313,11 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
 /// enabling a connection with `allowInternal`/`allowInternalTokenUrl`
 /// newly true — or newly enabling an already-opted-in internal
 /// connection — requires an operator session or the master key, the
-/// same tier as minting keys. Editing an already-armed connection
-/// without changing that state stays allowed.
+/// same tier as minting keys. Retargeting an already-armed connection
+/// to a different endpoint (base URL, OAuth token URL, or chat path)
+/// is arming a new internal target and is gated the same way. Editing
+/// an already-armed connection without changing its endpoint stays
+/// allowed.
 #[allow(clippy::result_large_err)]
 pub(crate) fn internal_arming_gate(
     state: &Arc<AppState>,
@@ -1340,7 +1343,16 @@ pub(crate) fn internal_arming_gate(
         || (after.allow_internal_token_url
             && !before.is_some_and(|b| b.allow_internal_token_url));
     let newly_armed = armed(after) && !before.is_some_and(armed);
-    if newly_opted_in || newly_armed {
+    // An already-armed connection retargeted at a different endpoint
+    // arms that new target: no opt-in/armed transition fires, so the
+    // endpoint identity itself must be compared.
+    let retargeted = armed(after)
+        && before.is_some_and(|b| {
+            b.base_url != after.base_url
+                || b.chat_path != after.chat_path
+                || b.oauth.token_url() != after.oauth.token_url()
+        });
+    if newly_opted_in || newly_armed || retargeted {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
@@ -4597,6 +4609,48 @@ mod tests {
         let mut disabled = conn.clone();
         disabled.enabled = false;
         assert!(internal_arming_gate(&state, &admin_headers, Some(&disabled), &conn).is_err());
+        // Retargeting an already-armed connection at a different
+        // internal endpoint arms a new target: admin key is refused,
+        // operator passes. Same for the chat path.
+        let mut retargeted = conn.clone();
+        retargeted.base_url = Some("http://169.254.169.254/latest/meta-data".into());
+        let err =
+            internal_arming_gate(&state, &admin_headers, Some(&conn), &retargeted).unwrap_err();
+        assert_eq!(err.status, 403);
+        assert!(internal_arming_gate(&state, &op_headers, Some(&conn), &retargeted).is_ok());
+        let mut repathed = conn.clone();
+        repathed.chat_path = Some("/admin".into());
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &repathed).is_err());
+        // Same shape for an already-opted-in internal OAuth token URL.
+        let mut token_conn = ProviderConnection {
+            id: "c2".into(),
+            provider: "custom".into(),
+            base_url: Some("https://api.example.com/v1".into()),
+            allow_internal_token_url: true,
+            enabled: true,
+            ..Default::default()
+        };
+        token_conn.oauth.provider_specific_data =
+            Some(json!({ "tokenUrl": "http://127.0.0.1:8080/oauth/token" }));
+        assert!(
+            internal_arming_gate(&state, &admin_headers, Some(&token_conn), &token_conn)
+                .is_ok()
+        );
+        let mut token_retargeted = token_conn.clone();
+        token_retargeted.oauth.provider_specific_data =
+            Some(json!({ "tokenUrl": "http://169.254.169.254/oauth/token" }));
+        let err = internal_arming_gate(
+            &state,
+            &admin_headers,
+            Some(&token_conn),
+            &token_retargeted,
+        )
+        .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert!(
+            internal_arming_gate(&state, &op_headers, Some(&token_conn), &token_retargeted)
+                .is_ok()
+        );
         conn.allow_internal = Some(false);
         assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_ok());
     }
