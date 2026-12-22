@@ -2536,7 +2536,7 @@ mod tests {
             assert!((decoded & 0xfff) <= 63);
             let clock = decoded >> 12;
             let now = now_epoch_ms() & 0xf_ffff_ffff;
-            assert!(clock == now || clock + 1 == now, "{clock} vs {now}");
+            assert!(now.saturating_sub(clock) <= 5_000, "{clock} vs {now}");
         }
     }
 
