@@ -36,40 +36,8 @@ async fn concurrent_pool_and_connection_writes_all_survive() {
     let gw = spawn(state).await;
     let client = reqwest::Client::new();
 
-    let mut tasks = Vec::new();
-    for i in 0..24 {
-        let (c, gw) = (client.clone(), gw.clone());
-        tasks.push(tokio::spawn(async move {
-            let r = c
-                .post(format!("{gw}/v1/quota/pools"))
-                .bearer_auth(MASTER)
-                .json(&json!({
-                    "id": format!("pool-{i}"), "name": format!("pool {i}"),
-                    "enabled": true, "unit": "tokens",
-                    "limits": {"rpd": 100 + i},
-                    "members": [{"connection_id": format!("conn-{i}")}],
-                }))
-                .send()
-                .await
-                .unwrap();
-            assert!(r.status().is_success(), "pool {i}: {}", r.status());
-        }));
-    }
-    for t in tasks {
-        t.await.unwrap();
-    }
-    let v: Value = client
-        .get(format!("{gw}/v1/quota/pools"))
-        .bearer_auth(MASTER)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let pools = v["pools"].as_array().expect("pools list");
-    assert_eq!(pools.len(), 24, "every concurrent pool create survives: {v}");
-
+    // Connections first, with explicit ids: pool members must name a
+    // known connection_id (unknown members are a 400, never a no-op cap).
     let mut tasks = Vec::new();
     for i in 0..24 {
         let (c, gw) = (client.clone(), gw.clone());
@@ -78,6 +46,7 @@ async fn concurrent_pool_and_connection_writes_all_survive() {
                 .post(format!("{gw}/v1/provider-connections"))
                 .bearer_auth(MASTER)
                 .json(&json!({
+                    "id": format!("conn-{i}"),
                     "provider": "openai-compatible-swarm",
                     "name": format!("acct-{i}"),
                     "api_key": format!("sk-swarm-{i}"),
@@ -89,7 +58,9 @@ async fn concurrent_pool_and_connection_writes_all_survive() {
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(r.status(), 201, "connection {i}");
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            assert_eq!(status, 201, "connection {i}: {body}");
         }));
     }
     for t in tasks {
@@ -110,6 +81,42 @@ async fn concurrent_pool_and_connection_writes_all_survive() {
         24,
         "every concurrent connection create survives"
     );
+
+    let mut tasks = Vec::new();
+    for i in 0..24 {
+        let (c, gw) = (client.clone(), gw.clone());
+        tasks.push(tokio::spawn(async move {
+            let r = c
+                .post(format!("{gw}/v1/quota/pools"))
+                .bearer_auth(MASTER)
+                .json(&json!({
+                    "id": format!("pool-{i}"), "name": format!("pool {i}"),
+                    "enabled": true, "unit": "tokens",
+                    "limits": {"rpd": 100 + i},
+                    "members": [{"connection_id": format!("conn-{i}")}],
+                }))
+                .send()
+                .await
+                .unwrap();
+            let status = r.status();
+            let body = r.text().await.unwrap_or_default();
+            assert!(status.is_success(), "pool {i}: {status} {body}");
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let v: Value = client
+        .get(format!("{gw}/v1/quota/pools"))
+        .bearer_auth(MASTER)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pools = v["pools"].as_array().expect("pools list");
+    assert_eq!(pools.len(), 24, "every concurrent pool create survives: {v}");
 }
 
 fn entry(ts_ms: u128, provider: Option<&str>, combo: Option<&str>) -> RequestLogEntry {
