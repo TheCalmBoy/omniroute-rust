@@ -1916,6 +1916,13 @@ pub async fn proxies_list(
         .into_response()
 }
 
+/// Whether this pool record dials an internal endpoint (tunnel or
+/// relay origin). Judged on the dial URL, credentials included.
+fn proxy_dial_is_internal(proxy: &Proxy) -> bool {
+    let dial = proxy.dial_url().unwrap_or_else(|_| proxy.url.clone());
+    crate::server::providers_admin::url_host_is_internal(&dial)
+}
+
 pub async fn proxies_enabled_put(
     State(state): State<Arc<crate::server::AppState>>,
     headers: axum::http::HeaderMap,
@@ -1934,6 +1941,29 @@ pub async fn proxies_enabled_put(
     if enabled != state.proxies.proxies_enabled() {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
+        }
+        // The master switch arms/disarms every enabled pool record,
+        // including an internal one serving only public connections
+        // (no internal connection for the reroute gate to see).
+        if state
+            .proxies
+            .snapshot()
+            .proxies
+            .iter()
+            .any(|proxy| proxy.enabled && proxy_dial_is_internal(proxy))
+            || state
+                .settings()
+                .effective_egress_proxy_url()
+                .is_some_and(crate::server::providers_admin::url_host_is_internal)
+            || crate::server::admin::free_lane_dial_is_internal(&state, "opencode")
+        {
+            if let Err(e) = crate::server::auth::require_not_admin_key(
+                &state,
+                &headers,
+                "toggling the proxy master switch with an internal pool proxy enabled",
+            ) {
+                return e.into();
+            }
         }
     }
     match state.proxies.set_proxies_enabled(enabled) {
@@ -1985,18 +2015,31 @@ pub async fn proxies_create(
         state.audit("proxy.upsert", "internal pool proxy refused for admin key", false);
         return e.into();
     }
+    // Retargeting away from an internal record is delete-equivalent
+    // sabotage even when unassigned and enabled state is unchanged.
+    if changed && before.as_ref().is_some_and(proxy_dial_is_internal) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "retargeting an internal pool proxy",
+        ) {
+            return e.into();
+        }
+    }
     let enabled_changed = before
         .as_ref()
         .is_some_and(|b| b.enabled != candidate.enabled);
     let enabling = candidate.enabled && before.as_ref().is_none_or(|b| !b.enabled);
     let candidate_dial = candidate.dial_url().unwrap_or_else(|_| candidate.url.clone());
-    let enabling_internal_dial = enabling
-        && crate::server::providers_admin::url_host_is_internal(&candidate_dial);
+    let disabling = !candidate.enabled && before.as_ref().is_some_and(|b| b.enabled);
+    let enabling_internal_dial = (enabling || disabling)
+        && (crate::server::providers_admin::url_host_is_internal(&candidate_dial)
+            || before.as_ref().is_some_and(proxy_dial_is_internal));
     if enabling_internal_dial {
         if let Err(e) = crate::server::auth::require_not_admin_key(
             &state,
             &headers,
-            "enabling an internal pool proxy",
+            "enabling or disabling an internal pool proxy",
         ) {
             return e.into();
         }
@@ -2229,7 +2272,7 @@ fn id_list(body: &serde_json::Value, keys: &[&str]) -> Result<Option<Vec<String>
 fn proxy_affects_internal(state: &Arc<crate::server::AppState>, proxy_id: &str) -> bool {
     let conns = state.provider_connections.all_unmasked();
     let internal = |conn: &crate::server::providers_admin::ProviderConnection| {
-        crate::server::admin::internal_opted_in(state, conn)
+        crate::server::admin::connection_dial_is_internal(state, conn)
     };
     let chain = state.proxies.upstream();
     if chain.enabled
@@ -2581,6 +2624,26 @@ pub async fn proxies_patch(
         );
         return e.into();
     }
+    if changed && proxy_dial_is_internal(&before) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "retargeting an internal pool proxy",
+        ) {
+            return e.into();
+        }
+    }
+    if candidate.enabled != before.enabled
+        && (proxy_dial_is_internal(&before) || proxy_dial_is_internal(&candidate))
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "enabling or disabling an internal pool proxy",
+        ) {
+            return e.into();
+        }
+    }
     if (changed || candidate.enabled != before.enabled)
         && proxy_affects_internal(&state, &id)
     {
@@ -2616,6 +2679,17 @@ pub async fn proxies_delete(
     }
     if proxy_affects_internal(&state, &id) {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
+    // Deleting the internal record itself is operator-tier even when
+    // it only ever served public connections.
+    if state.proxies.get(&id).as_ref().is_some_and(proxy_dial_is_internal) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "deleting an internal pool proxy",
+        ) {
             return e.into();
         }
     }
@@ -2682,7 +2756,23 @@ pub async fn proxies_test(
     // Dialing an internal proxy, or probing an internal target
     // through any proxy, is operator-tier egress.
     let dial = proxy_record.dial_url().unwrap_or_else(|_| proxy_record.url.clone());
-    for target in [&dial, &probe_url] {
+    // The probe plan composes the record with the global chain: an
+    // internal chain hop is dialed too, whichever record is tested.
+    let chain = state.proxies.upstream();
+    let chain_dial = if chain.enabled {
+        chain
+            .proxy_id
+            .as_deref()
+            .and_then(|chain_id| state.proxies.get(chain_id))
+            .map(|record| record.dial_url().unwrap_or_else(|_| record.url.clone()))
+    } else {
+        None
+    };
+    let mut targets = vec![&dial, &probe_url];
+    if let Some(chain_dial) = &chain_dial {
+        targets.push(chain_dial);
+    }
+    for target in targets {
         if let Err(e) = crate::server::admin::internal_dial_gate(
             &state, &headers, true, Some(target), "testing an internal pool proxy",
         ) {
@@ -2748,6 +2838,19 @@ pub async fn upstream_put(
         if next != cur {
             if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
                 return e.into();
+            }
+            if cur
+                .and_then(|id| state.proxies.get(id))
+                .as_ref()
+                .is_some_and(proxy_dial_is_internal)
+            {
+                if let Err(e) = crate::server::auth::require_not_admin_key(
+                    &state,
+                    &headers,
+                    "clearing or changing an internal upstream proxy chain",
+                ) {
+                    return e.into();
+                }
             }
         }
     }
@@ -2831,6 +2934,24 @@ pub async fn provider_proxy_put(
         {
             return e.into();
         }
+        // Clearing/changing away from an internal assignment is
+        // operator-tier even with no connection on the provider.
+        if state
+            .proxies
+            .provider_proxy(&provider)
+            .as_deref()
+            .and_then(|id| state.proxies.get(id))
+            .as_ref()
+            .is_some_and(proxy_dial_is_internal)
+        {
+            if let Err(e) = crate::server::auth::require_not_admin_key(
+                &state,
+                &headers,
+                "clearing or changing an internal provider proxy assignment",
+            ) {
+                return e.into();
+            }
+        }
     }
     match state
         .proxies
@@ -2905,11 +3026,39 @@ pub async fn account_proxy_put(
             None => return bad_request("proxy_id must be a string or null"),
         },
     };
-    if let Some(conn) = state.provider_connections.get(&connection_id) {
-        if let Err(e) =
-            crate::server::admin::internal_connection_mutation_gate(&state, &headers, &conn)
-        {
-            return e.into();
+    match state.provider_connections.get(&connection_id) {
+        Some(conn) => {
+            if let Err(e) =
+                crate::server::admin::internal_connection_mutation_gate(&state, &headers, &conn)
+            {
+                return e.into();
+            }
+        }
+        // Assigning a pin to a connection that does not exist yet
+        // pre-arms egress for whatever later takes that id. Clearing
+        // a dangling pin stays allowed.
+        None if proxy_id.is_some() => {
+            return not_found(format!("connection '{connection_id}' not found"));
+        }
+        None => {
+            // Clearing a dangling internal pin is still an internal
+            // egress mutation; a public dangling pin is cleanup.
+            if state
+                .proxies
+                .account_proxy(&connection_id)
+                .as_deref()
+                .and_then(|id| state.proxies.get(id))
+                .as_ref()
+                .is_some_and(proxy_dial_is_internal)
+            {
+                if let Err(e) = crate::server::auth::require_not_admin_key(
+                    &state,
+                    &headers,
+                    "clearing an internal account proxy pin",
+                ) {
+                    return e.into();
+                }
+            }
         }
     }
     if let Err(e) = pool_assignment_gate(
@@ -2923,6 +3072,14 @@ pub async fn account_proxy_put(
         .set_account_proxy(&connection_id, proxy_id.as_deref())
     {
         Ok(()) => {
+            // Delete+clear may have raced the existence check:
+            // never leave a pin armed for a vanished connection.
+            if proxy_id.is_some()
+                && state.provider_connections.get(&connection_id).is_none()
+            {
+                let _ = state.proxies.set_account_proxy(&connection_id, None);
+                return not_found(format!("connection '{connection_id}' not found"));
+            }
             state.audit(
                 "proxy.account_assign",
                 format!(
@@ -4062,6 +4219,94 @@ mod store_tests {
             axum::http::StatusCode::FORBIDDEN
         );
         assert!(state.proxies.get("proxy-assigned").unwrap().enabled);
+        // Eli internal-proxy family: PATCH enable/disable, master
+        // toggle, and DELETE of an internal pool record are
+        // operator-tier even when it serves only public connections
+        // (proxy-in is assigned nowhere; conn-local is ollama but
+        // proxy-in does not serve it).
+        assert_eq!(
+            patch(admin_headers.clone(), serde_json::json!({"enabled": false})).await,
+            axum::http::StatusCode::FORBIDDEN,
+            "admin disabling internal pool proxy"
+        );
+        assert_eq!(
+            patch(op_headers.clone(), serde_json::json!({"enabled": false})).await,
+            axum::http::StatusCode::OK
+        );
+        assert_eq!(
+            patch(admin_headers.clone(), serde_json::json!({"enabled": true})).await,
+            axum::http::StatusCode::FORBIDDEN,
+            "admin enabling internal pool proxy via PATCH"
+        );
+        assert!(!state.proxies.get("proxy-in").unwrap().enabled);
+        assert_eq!(
+            patch(op_headers.clone(), serde_json::json!({"enabled": true})).await,
+            axum::http::StatusCode::OK
+        );
+        let master = |headers: axum::http::HeaderMap, enabled: bool| {
+            let state = state.clone();
+            async move {
+                proxies_enabled_put(
+                    State(state),
+                    headers,
+                    axum::body::Bytes::from(
+                        serde_json::json!({"enabled": enabled}).to_string(),
+                    ),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(
+            master(admin_headers.clone(), false).await,
+            axum::http::StatusCode::FORBIDDEN,
+            "admin master-off with internal pool enabled"
+        );
+        assert_eq!(master(op_headers.clone(), false).await, axum::http::StatusCode::OK);
+        assert_eq!(
+            master(admin_headers.clone(), true).await,
+            axum::http::StatusCode::FORBIDDEN,
+            "admin master-on arms internal pool proxy"
+        );
+        assert_eq!(master(op_headers.clone(), true).await, axum::http::StatusCode::OK);
+        assert_eq!(
+            proxies_delete(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path("proxy-in".to_string()),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "admin deleting internal pool proxy"
+        );
+        assert!(state.proxies.get("proxy-in").is_some());
+        // Account pin pre-arm: assigning to a nonexistent connection
+        // is refused; clearing a dangling pin is allowed.
+        assert_eq!(
+            account_proxy_put(
+                State(state.clone()),
+                op_headers.clone(),
+                Path("conn-ghost".to_string()),
+                axum::body::Bytes::from(
+                    serde_json::json!({"proxy_id": "proxy-in"}).to_string(),
+                ),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::NOT_FOUND
+        );
+        assert!(state.proxies.account_proxy("conn-ghost").is_none());
+        assert_eq!(
+            proxies_delete(
+                State(state.clone()),
+                op_headers.clone(),
+                Path("proxy-in".to_string()),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::OK
+        );
         // A public pool proxy stays admin-creatable.
         assert_eq!(
             create(
@@ -4073,6 +4318,169 @@ mod store_tests {
             )
             .await,
             axum::http::StatusCode::CREATED
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_key_cannot_arm_internal_pool_proxy_serving_only_public() {
+        // No internal connection anywhere: the reroute gate sees
+        // nothing, so these verdicts isolate the pool-record gates.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = axum::http::HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = axum::http::HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "conn-pub".into(),
+                provider: "openai".into(),
+                name: "pub".into(),
+                base_url: Some("https://api.openai.com/v1".into()),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        // Operator stores a disabled internal pool proxy and assigns
+        // it to the public provider.
+        assert_eq!(
+            proxies_create(
+                State(state.clone()),
+                op_headers.clone(),
+                axum::body::Bytes::from(
+                    serde_json::json!({
+                        "id": "proxy-in", "name": "in", "kind": "http",
+                        "url": "http://127.0.0.1:3128", "enabled": false,
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::CREATED
+        );
+        state
+            .proxies
+            .set_provider_proxy("openai", Some("proxy-in"))
+            .unwrap();
+        // PATCH enabling: admin 403, still disabled; operator OK.
+        assert_eq!(
+            proxies_patch(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path("proxy-in".to_string()),
+                axum::body::Bytes::from(serde_json::json!({"enabled": true}).to_string()),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert!(!state.proxies.get("proxy-in").unwrap().enabled);
+        assert_eq!(
+            proxies_patch(
+                State(state.clone()),
+                op_headers.clone(),
+                Path("proxy-in".to_string()),
+                axum::body::Bytes::from(serde_json::json!({"enabled": true}).to_string()),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::OK
+        );
+        // Master toggle either way: admin 403 while internal enabled.
+        for enabled in [false, true] {
+            assert_eq!(
+                proxies_enabled_put(
+                    State(state.clone()),
+                    admin_headers.clone(),
+                    axum::body::Bytes::from(
+                        serde_json::json!({"enabled": enabled}).to_string(),
+                    ),
+                )
+                .await
+                .status(),
+                // false is a real toggle; true is a no-op round-trip.
+                if enabled {
+                    axum::http::StatusCode::OK
+                } else {
+                    axum::http::StatusCode::FORBIDDEN
+                }
+            );
+        }
+        assert!(state.proxies.proxies_enabled());
+        assert_eq!(
+            proxies_enabled_put(
+                State(state.clone()),
+                op_headers.clone(),
+                axum::body::Bytes::from(serde_json::json!({"enabled": false}).to_string()),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::OK
+        );
+        assert_eq!(
+            proxies_enabled_put(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(serde_json::json!({"enabled": true}).to_string()),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::FORBIDDEN,
+            "admin master-on arms the internal pool proxy"
+        );
+        assert!(!state.proxies.proxies_enabled());
+        // Retarget-away from internal: admin 403 even unassigned
+        // shape (here assigned, enabled unchanged).
+        assert_eq!(
+            proxies_patch(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path("proxy-in".to_string()),
+                axum::body::Bytes::from(
+                    serde_json::json!({"url": "http://proxy.example.com:3128"}).to_string(),
+                ),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(state.proxies.get("proxy-in").unwrap().url, "http://127.0.0.1:3128");
+        // DELETE: admin 403, operator OK.
+        assert_eq!(
+            proxies_delete(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path("proxy-in".to_string()),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            proxies_delete(
+                State(state.clone()),
+                op_headers.clone(),
+                Path("proxy-in".to_string()),
+            )
+            .await
+            .status(),
+            axum::http::StatusCode::OK
         );
     }
 }

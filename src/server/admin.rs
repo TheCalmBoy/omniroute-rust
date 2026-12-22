@@ -1430,9 +1430,9 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
 /// must not depend on it: omitting `allowInternal` on an ollama
 /// create stamped `Some(false)` yet sync/inference still dialled
 /// 127.0.0.1:11434.
-pub(crate) fn effective_base_url<'a>(
-    state: &'a Arc<AppState>,
-    conn: &'a ProviderConnection,
+pub(crate) fn effective_base_url(
+    state: &AppState,
+    conn: &ProviderConnection,
 ) -> Option<String> {
     conn.base_url
         .clone()
@@ -1440,10 +1440,15 @@ pub(crate) fn effective_base_url<'a>(
         .or_else(|| state.base_url_for(&state.registry, &conn.provider))
 }
 
-/// Whether this connection's effective endpoints are internal,
+/// Whether this connection's own effective endpoints are internal,
 /// regardless of the allowInternal flags (see above). Covers base,
-/// OAuth token URL, and OAuth authorize URL.
-pub(crate) fn internal_opted_in(state: &Arc<AppState>, conn: &ProviderConnection) -> bool {
+/// OAuth token URL, OAuth authorize URL, and the per-connection
+/// proxy pin: a public base behind a loopback `proxy_url` dials
+/// loopback on every probe/sync/OAuth exchange, so it sits inside
+/// the same boundary as a loopback base. One classification for
+/// every gate — mutation, arming, reroute, extras, probe — never a
+/// narrower twin a sibling surface can slip past.
+pub(crate) fn internal_opted_in(state: &AppState, conn: &ProviderConnection) -> bool {
     let internal = crate::server::providers_admin::url_host_is_internal;
     effective_base_url(state, conn).as_deref().is_some_and(internal)
         || conn.oauth.token_url().is_some_and(internal)
@@ -1451,6 +1456,85 @@ pub(crate) fn internal_opted_in(state: &Arc<AppState>, conn: &ProviderConnection
             .oauth
             .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
             .is_some_and(internal)
+        || conn.proxy_url.as_deref().is_some_and(internal)
+}
+
+/// Whether the egress this connection's traffic would leave through
+/// dials an internal endpoint: account pin, provider assignment, or
+/// global chain (either hop, tunnel or relay), else the settings
+/// egress fallback, else a pool-roster entry rotation could pick.
+/// An unresolvable plan fails closed (internal): a dangling pin
+/// must not read as public. Mirrors `exit_for_egress` precedence.
+pub(crate) fn egress_is_internal(
+    state: &AppState,
+    provider: &str,
+    connection_id: &str,
+    required_proxy_url: Option<&str>,
+) -> bool {
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    match crate::upstream::egress::EgressPlan::resolve_parts_account(
+        &state.proxies,
+        provider,
+        Some(connection_id),
+        required_proxy_url,
+    ) {
+        Ok(plan) if !plan.is_direct() => plan.dial_urls().into_iter().any(internal),
+        Ok(_) => {
+            if required_proxy_url.is_none()
+                && state.proxies.proxies_enabled()
+                && state.settings_group_live("proxy_defaults")
+                && state
+                    .settings()
+                    .proxy_defaults
+                    .egress_proxy_url
+                    .as_deref()
+                    .is_some_and(internal)
+            {
+                return true;
+            }
+            state
+                .proxy_pool
+                .read()
+                .map(|pool| {
+                    pool.entries()
+                        .iter()
+                        .any(|e| e.enabled && internal(&e.url))
+                })
+                .unwrap_or(true)
+        }
+        Err(_) => true,
+    }
+}
+
+/// Whether dialing for this connection touches an internal endpoint
+/// at all: its own endpoints or its effective egress.
+pub(crate) fn connection_dial_is_internal(
+    state: &AppState,
+    conn: &ProviderConnection,
+) -> bool {
+    internal_opted_in(state, conn)
+        || egress_is_internal(state, &conn.provider, &conn.id, conn.proxy_url.as_deref())
+        || free_lane_dial_is_internal(state, &conn.provider)
+}
+
+/// The free-lane probe/chat dial can replace the base with the
+/// configured lane URL and the egress with a configured pool exit:
+/// an internal configured target puts free-lane providers inside
+/// the boundary even when the connection itself is public.
+pub(crate) fn free_lane_dial_is_internal(state: &AppState, provider: &str) -> bool {
+    if !crate::opencode_free::is_free_lane_provider(provider) {
+        return false;
+    }
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    crate::opencode_free::configured_chat_base(&state.config.opencode_free_url)
+        .as_deref()
+        .is_some_and(internal)
+        || internal(&state.config.opencode_free_url)
+        || state
+            .config
+            .opencode_free_proxy_pool
+            .iter()
+            .any(|url| internal(url))
 }
 
 /// Rerouting egress (provider/global/settings proxy assignment or
@@ -1468,7 +1552,7 @@ pub(crate) fn internal_reroute_gate(
         .all_unmasked()
         .iter()
         .any(|conn| {
-            provider.is_none_or(|p| conn.provider == p) && internal_opted_in(state, conn)
+            provider.is_none_or(|p| conn.provider == p) && connection_dial_is_internal(state, conn)
         });
     if affected {
         crate::server::auth::require_not_admin_key(
@@ -1501,7 +1585,7 @@ pub(crate) fn internal_arming_gate(
     after: &ProviderConnection,
 ) -> Result<(), crate::errors::ApiError> {
     let armed = |conn: &ProviderConnection| -> bool {
-        conn.enabled && internal_opted_in(state, conn)
+        conn.enabled && connection_dial_is_internal(state, conn)
     };
     let newly_opted_in = (after.allow_internal_effective()
         && !before.is_some_and(|b| b.allow_internal_effective()))
@@ -1543,12 +1627,12 @@ pub(crate) fn internal_arming_gate(
     // (credential, name, enabled, models, oauth, ...) without a
     // hand-maintained list that a new field could slip past.
     let mutates_internal = before.is_some_and(|b| {
-        internal_opted_in(state, b)
+        connection_dial_is_internal(state, b)
             && serde_json::to_value(b).ok() != serde_json::to_value(after).ok()
     });
     // Creating an internal-effective connection at all (even disabled:
     // probe/test/sync dial disabled rows) is arming it.
-    let creates_internal = before.is_none() && internal_opted_in(state, after);
+    let creates_internal = before.is_none() && connection_dial_is_internal(state, after);
     if newly_opted_in || newly_armed || retargeted || mutates_internal || creates_internal {
         crate::server::auth::require_not_admin_key(
             state,
@@ -1568,7 +1652,7 @@ pub(crate) fn internal_connection_mutation_gate(
     headers: &HeaderMap,
     conn: &ProviderConnection,
 ) -> Result<(), crate::errors::ApiError> {
-    if internal_opted_in(state, conn) {
+    if connection_dial_is_internal(state, conn) {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
@@ -1588,14 +1672,10 @@ pub(crate) fn internal_connection_mutation_gate(
 /// internal per-connection proxy. Registry/config defaults count:
 /// a bare ollama row dials loopback even with no stored base URL.
 pub(crate) fn connection_probe_is_internal(
-    state: &Arc<AppState>,
+    state: &AppState,
     conn: &ProviderConnection,
 ) -> bool {
-    internal_opted_in(state, conn)
-        || conn
-            .proxy_url
-            .as_deref()
-            .is_some_and(crate::server::providers_admin::url_host_is_internal)
+    connection_dial_is_internal(state, conn)
 }
 
 #[allow(clippy::result_large_err)]
@@ -2496,6 +2576,8 @@ pub fn apply_connection(
             .with_connections(|conns| conns.iter().any(|other| other.provider == conn.provider && other.id != conn.id));
         let catalog = crate::free_catalog::merged_from_data_dir(&state.config.data_dir);
         let entry = catalog.providers.iter().find(|p| p.id == conn.provider);
+        let filled_from_catalog = conn.base_url.is_none()
+            && entry.is_some_and(|e| e.base_url.is_some());
         let base = conn
             .base_url
             .clone()
@@ -2503,6 +2585,21 @@ pub fn apply_connection(
             .filter(|b| crate::config::is_usable_base_url(b));
         match base {
             Some(base) => {
+                // A catalog-filled base arrives after the handler's
+                // arming gate and the base validation above: judge it
+                // against the connection's SSRF policy here, or a
+                // synced overlay row could arm an internal endpoint
+                // the gate never saw. Explicit bases keep the
+                // disabled-draft allowance validated earlier.
+                if filled_from_catalog {
+                    crate::server::providers_admin::validate_base_url(
+                        &base,
+                        conn.ssrf_policy(),
+                    )
+                    .map_err(|e| {
+                        format!("connection '{}' has an invalid catalog baseUrl: {e}", conn.id)
+                    })?;
+                }
                 conn.base_url = Some(base.clone());
                 conn.custom_kind = Some(
                     crate::registry::CustomProviderKind::OpenAi
@@ -3069,6 +3166,19 @@ pub async fn provider_connections_delete(
     };
     if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
         return e.into();
+    }
+    // Drop the account pin first: a dangling pin would silently arm
+    // egress for whatever later reuses this id, and a clear failure
+    // must abort the delete rather than strand it.
+    if state.proxies.account_proxy(&id).is_some() {
+        if let Err(e) = state.proxies.set_account_proxy(&id, None) {
+            state.audit(
+                "provider_connection.remove",
+                format!("id={id} account pin clear failed: {e}"),
+                false,
+            );
+            return crate::errors::ApiError::new(500, e).into();
+        }
     }
     if let Err(e) = state.provider_connections.remove(&id) {
         state.audit("provider_connection.remove", format!("id={id} persist failed"), false);
@@ -5145,10 +5255,14 @@ pub async fn provider_connections_sync_models(
     let synced_at = conn.synced_at_ms;
     let mut persist_err = state.provider_connections.upsert(conn).err();
     if persist_err.is_none() {
+        let admin_key = crate::server::auth::is_admin_key_credential(&state, &headers);
         for mut sibling in state.provider_connections.all_unmasked() {
             if sibling.provider == provider
                 && sibling.id != id
                 && state.provider_connections.get(&sibling.id).is_some()
+                // Replication is a mutation: an admin syncing a public
+                // twin must not rewrite an internal sibling.
+                && !(admin_key && connection_dial_is_internal(&state, &sibling))
             {
                 sibling.synced_models = models.clone();
                 sibling.model_metadata = metadata.clone();
@@ -5831,6 +5945,75 @@ mod tests {
                 .status,
             403
         );
+    }
+
+    #[test]
+    fn internal_proxy_url_connection_is_inside_the_boundary() {
+        // Eli e26c5e3: public base + loopback proxy_url escaped every
+        // gate that judged base/OAuth only.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let admin = state.api_keys.try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None).unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", admin.key).parse().unwrap());
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        let conn = ProviderConnection {
+            id: "c1".into(),
+            provider: "openai".into(),
+            name: "pub-via-local".into(),
+            base_url: Some("https://api.openai.com/v1".into()),
+            proxy_url: Some("http://127.0.0.1:3128".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(internal_opted_in(&state, &conn));
+        assert!(connection_dial_is_internal(&state, &conn));
+        // Create, rename (PATCH sync-spawn shape), delete-shaped
+        // mutation, probe: admin 403, operator OK, no-op allowed.
+        assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_err());
+        let mut renamed = conn.clone();
+        renamed.name = "pwned".into();
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &renamed).is_err());
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &conn).is_ok());
+        assert!(internal_arming_gate(&state, &op_headers, Some(&conn), &renamed).is_ok());
+        assert_eq!(internal_connection_mutation_gate(&state, &admin_headers, &conn).unwrap_err().status, 403);
+        assert!(internal_connection_mutation_gate(&state, &op_headers, &conn).is_ok());
+        assert!(internal_connection_probe_gate(&state, &admin_headers, &conn).is_err());
+        // Reroute gates see it too (account/provider/global egress).
+        state.provider_connections.upsert(conn.clone()).unwrap();
+        assert!(internal_reroute_gate(&state, &admin_headers, Some("openai")).is_err());
+        assert!(internal_reroute_gate(&state, &admin_headers, None).is_err());
+        assert!(internal_reroute_gate(&state, &admin_headers, Some("anthropic")).is_ok());
+        // Public twin stays admin-automatable.
+        let mut public = conn.clone();
+        public.id = "c2".into();
+        public.proxy_url = Some("http://proxy.example.com:3128".into());
+        assert!(!connection_dial_is_internal(&state, &public));
+        assert!(internal_connection_mutation_gate(&state, &admin_headers, &public).is_ok());
+        // Effective egress: public conn, no proxy_url, but the
+        // provider assignment is an internal pool proxy.
+        state.proxies.upsert(crate::server::proxies_admin::Proxy {
+            id: "proxy-in".into(),
+            name: "in".into(),
+            kind: crate::server::proxies_admin::ProxyKind::Http,
+            url: "http://127.0.0.1:3128".into(),
+            username: None,
+            password: None,
+            relay_token: None,
+            enabled: true,
+            last_ok_ms: None,
+            last_error: None,
+            latency_ms: None,
+        }).unwrap();
+        state.proxies.set_provider_proxy("openai", Some("proxy-in")).unwrap();
+        let mut egress_conn = public.clone();
+        egress_conn.proxy_url = None;
+        assert!(connection_dial_is_internal(&state, &egress_conn),
+            "provider-assigned internal pool egress counts");
+        assert!(internal_connection_probe_gate(&state, &admin_headers, &egress_conn).is_err());
+        assert!(internal_connection_mutation_gate(&state, &admin_headers, &egress_conn).is_err());
     }
 
     #[test]

@@ -1494,7 +1494,11 @@ pub async fn upstream_get(
         return response;
     }
     if matches!(query.get("refresh").map(String::as_str), Some("1" | "true")) {
-        crate::upstream_quota::refresh_all(&state).await;
+        crate::upstream_quota::refresh_all_for_principal(
+            &state,
+            crate::server::auth::is_admin_key_credential(&state, &headers),
+        )
+        .await;
     }
     let now = crate::usage_probe::now_ms();
     let readings: Vec<Value> = crate::upstream_quota::snapshot_all()
@@ -1534,7 +1538,11 @@ pub async fn upstream_refresh(State(state): State<Arc<AppState>>, headers: Heade
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
-    crate::upstream_quota::refresh_all(&state).await;
+    crate::upstream_quota::refresh_all_for_principal(
+        &state,
+        crate::server::auth::is_admin_key_credential(&state, &headers),
+    )
+    .await;
     upstream_get(
         State(state),
         headers,

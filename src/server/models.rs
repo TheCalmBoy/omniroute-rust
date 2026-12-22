@@ -1222,6 +1222,15 @@ pub async fn model_catalog_refresh(State(state): State<Arc<AppState>>, headers: 
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    if crate::server::providers_admin::url_host_is_internal(&state.config.model_catalog_url) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "refreshing the model catalog from an internal configured URL",
+        ) {
+            return e.into();
+        }
+    }
     let client = crate::model_catalog::client_for(&state.config.model_catalog_url);
     match crate::model_catalog::refresh(&client, &state.config.model_catalog_url, &state.config.data_dir).await {
         Ok((rows, fetched_at)) => {
@@ -1529,10 +1538,21 @@ pub async fn opencode_free_refresh(State(state): State<Arc<AppState>>, headers: 
         )
             .into_response();
     }
-    let client = crate::upstream::executor::explicit_egress_client();
     let base = state
         .base_url_for(&state.registry, "opencode")
         .unwrap_or_else(|| state.config.opencode_free_url.clone());
+    if crate::server::providers_admin::url_host_is_internal(&base)
+        || crate::server::admin::free_lane_dial_is_internal(&state, "opencode")
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "refreshing the free lane through an internal configured dial",
+        ) {
+            return e.into();
+        }
+    }
+    let client = crate::upstream::executor::explicit_egress_client();
     match crate::opencode_free::refresh(&client, &base).await {
         Ok(count) => {
             let _ = crate::opencode_free::save_disk(&state.config.data_dir);
@@ -1589,7 +1609,12 @@ pub async fn opencode_usage_refresh(State(state): State<Arc<AppState>>, headers:
         return e.into();
     }
     let client = crate::upstream::executor::explicit_egress_client();
-    let updated = crate::opencode_quota::refresh_all_credentials(&state, &client).await;
+    let updated = crate::opencode_quota::refresh_all_credentials_for_principal(
+        &state,
+        &client,
+        crate::server::auth::is_admin_key_credential(&state, &headers),
+    )
+    .await;
     state.audit(
         "opencode_usage.refresh",
         format!("credentials refreshed: {updated}"),

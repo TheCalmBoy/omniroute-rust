@@ -796,8 +796,19 @@ impl std::fmt::Debug for CredentialTarget {
 /// one quota and must be fetched once. Only *connected* providers are included,
 /// so the dashboard never advertises a provider the operator has not set up.
 pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarget> {
+    credential_targets_scoped(state, false)
+}
+
+fn credential_targets_scoped(
+    state: &crate::state::AppState,
+    skip_internal_dial: bool,
+) -> Vec<CredentialTarget> {
     let mut out: Vec<CredentialTarget> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Env-fallback eligibility judges the unfiltered managed set:
+    // admin filtering must not conjure a target operator refresh
+    // would not fetch.
+    let mut managed_any = false;
 
     for conn in state.provider_connections.all_unmasked() {
         if !conn.enabled {
@@ -817,6 +828,12 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
         let Some(probe) = crate::usage_probe::probe_for_host(&conn.provider, Some(&base)) else {
             continue;
         };
+        managed_any = true;
+        if skip_internal_dial
+            && crate::server::admin::connection_dial_is_internal(state, &conn)
+        {
+            continue;
+        }
         let credential = crate::usage_probe::credential_id(&key);
         if !seen.insert(credential.clone()) {
             continue;
@@ -837,7 +854,7 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
 
     // A single-credential deployment (env key, no managed connection) keeps the
     // previous behaviour so the routing gate still has a reading.
-    if out.is_empty() {
+    if out.is_empty() && !managed_any {
         if let Some(key) = state
             .api_key_for("opencode-go")
             .or_else(|| std::env::var("OPENCODE_GO_API_KEY").ok())
@@ -845,6 +862,17 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
             let base = state
                 .base_url_for(&state.registry, "opencode-go")
                 .unwrap_or_else(|| "https://opencode.ai/zen/go/v1".to_string());
+            if skip_internal_dial
+                && (crate::server::providers_admin::url_host_is_internal(&base)
+                    || crate::server::admin::egress_is_internal(
+                        state,
+                        "opencode-go",
+                        "",
+                        None,
+                    ))
+            {
+                return out;
+            }
             out.push(CredentialTarget {
                 credential: crate::usage_probe::credential_id(&key),
                 provider: "opencode-go".to_string(),
@@ -863,11 +891,29 @@ pub fn credential_targets(state: &crate::state::AppState) -> Vec<CredentialTarge
 /// single-value slot the routing gate reads.
 pub async fn refresh_all_credentials(
     state: &crate::state::AppState,
+    client: &reqwest::Client,
+) -> usize {
+    refresh_all_credentials_scoped(state, client, false).await
+}
+
+/// Refresh triggered by a management principal: an admin API key
+/// refreshes only targets whose dial stays public.
+pub async fn refresh_all_credentials_for_principal(
+    state: &crate::state::AppState,
+    client: &reqwest::Client,
+    skip_internal_dial: bool,
+) -> usize {
+    refresh_all_credentials_scoped(state, client, skip_internal_dial).await
+}
+
+async fn refresh_all_credentials_scoped(
+    state: &crate::state::AppState,
     // Retained for call-site compatibility: egress resolution owns the
     // client choice now (pinned client, or the shared direct client),
     // so an ambient client must not be dialed with a credential whose
     // connection is pinned elsewhere.
     _client: &reqwest::Client,
+    skip_internal_dial: bool,
 ) -> usize {
     // Single-flight: a manual refresh racing the background round
     // (or a second manual click) coalesces onto the running round
@@ -875,11 +921,29 @@ pub async fn refresh_all_credentials(
     // waiter returns 0 — the readings it wanted are the ones the
     // running round just installed.
     static REFRESH_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let Ok(_flight) = REFRESH_FLIGHT.try_lock() else {
-        let _ = REFRESH_FLIGHT.lock().await;
-        return 0;
+    static FLIGHT_SKIPPED_INTERNAL: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    let _flight = loop {
+        match REFRESH_FLIGHT.try_lock() {
+            Ok(guard) => {
+                FLIGHT_SKIPPED_INTERNAL
+                    .store(skip_internal_dial, std::sync::atomic::Ordering::SeqCst);
+                break guard;
+            }
+            Err(_) => {
+                let _ = REFRESH_FLIGHT.lock().await;
+                // Coalesce only onto a round at least as broad: an
+                // operator waiting on an admin-filtered round reruns
+                // for the internal targets it skipped.
+                if skip_internal_dial
+                    || !FLIGHT_SKIPPED_INTERNAL.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return 0;
+                }
+            }
+        }
     };
-    let targets = credential_targets(state);
+    let targets = credential_targets_scoped(state, skip_internal_dial);
     // Bounded-parallel: sequential probing cost N x (20s timeout x
     // fallback URLs) of wall clock with many credentials, while an
     // unbounded fanout would stampede providers and egress exits.
@@ -944,8 +1008,12 @@ pub async fn refresh_all_credentials(
         readings.push(Arc::new(usage));
     }
 
-    if let Some(reading) = provider_gate_reading(&readings) {
-        install(reading);
+    // An admin-filtered subset must not publish the provider gate:
+    // a skipped healthy internal credential would read as spent.
+    if !skip_internal_dial {
+        if let Some(reading) = provider_gate_reading(&readings) {
+            install(reading);
+        }
     }
     updated
 }
@@ -1275,6 +1343,32 @@ mod tests {
             "shared key keeps one of its connections: {conn_ids:?}"
         );
         assert!(targets.iter().all(|t| t.proxy_url.is_none()));
+    }
+
+
+    #[test]
+    fn admin_refresh_skips_internal_proxy_credential_targets() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (id, proxy) in [
+            ("c-in", "http://127.0.0.1:3128"),
+            ("c-pub", "http://proxy.example.com:3128"),
+        ] {
+            state.provider_connections.upsert(ProviderConnection {
+                id: id.into(),
+                provider: "opencode-go".into(),
+                name: id.into(),
+                api_key: Some("key-shared".into()),
+                proxy_url: Some(proxy.into()),
+                enabled: true,
+                ..Default::default()
+            }).unwrap();
+        }
+        assert_eq!(credential_targets_scoped(&state, false).len(), 1);
+        let admin_targets = credential_targets_scoped(&state, true);
+        assert_eq!(admin_targets.len(), 1);
+        assert_eq!(admin_targets[0].connection_id, "c-pub");
     }
 
     /// A provider with no usage endpoint must not be asked, and must not appear.

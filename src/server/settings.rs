@@ -1224,12 +1224,40 @@ pub async fn patch_settings(
         );
         return e.into();
     }
+    // Clearing/retargeting away from a stored internal egress is
+    // the same boundary move as setting one, even with no
+    // connection for the reroute gate to see.
+    if egress_changed
+        && stored
+            .effective_egress_proxy_url()
+            .or(stored.proxy_defaults.egress_proxy_url.as_deref())
+            .is_some_and(crate::server::providers_admin::url_host_is_internal)
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "clearing or retargeting an internal egress proxy",
+        ) {
+            return e.into();
+        }
+    }
     if egress_changed {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
         }
     }
 
+    if stored.free_lane.enabled != next.free_lane.enabled
+        && crate::server::admin::free_lane_dial_is_internal(&state, "opencode")
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "toggling the free lane with an internal configured dial",
+        ) {
+            return e.into();
+        }
+    }
     match store(&state).replace(next) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
@@ -1373,12 +1401,40 @@ pub async fn replace_settings(
         );
         return e.into();
     }
+    // Clearing/retargeting away from a stored internal egress is
+    // the same boundary move as setting one, even with no
+    // connection for the reroute gate to see.
+    if egress_changed
+        && stored
+            .effective_egress_proxy_url()
+            .or(stored.proxy_defaults.egress_proxy_url.as_deref())
+            .is_some_and(crate::server::providers_admin::url_host_is_internal)
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "clearing or retargeting an internal egress proxy",
+        ) {
+            return e.into();
+        }
+    }
     if egress_changed {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
         }
     }
 
+    if stored.free_lane.enabled != incoming.free_lane.enabled
+        && crate::server::admin::free_lane_dial_is_internal(&state, "opencode")
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "toggling the free lane with an internal configured dial",
+        ) {
+            return e.into();
+        }
+    }
     match store(&state).replace(incoming) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
@@ -2124,9 +2180,19 @@ mod live_group_tests {
             patch(op_headers.clone(), "http://169.254.169.254:3128").await,
             StatusCode::OK
         );
-        // A public egress stays admin-settable.
+        // Clearing/retargeting away from the internal egress is
+        // operator-tier too; a public egress is admin-settable once
+        // the stored value is public.
         assert_eq!(
             patch(admin_headers.clone(), "http://proxy.example.com:3128").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            patch(op_headers.clone(), "http://proxy.example.com:3128").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            patch(admin_headers.clone(), "http://proxy2.example.com:3128").await,
             StatusCode::OK
         );
         // Unfreezing proxy_defaults disables the live egress: with an

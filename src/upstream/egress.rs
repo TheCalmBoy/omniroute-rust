@@ -1411,6 +1411,14 @@ impl Hop {
         }
     }
 
+    /// The endpoint this hop dials: tunnel URL or relay origin.
+    pub fn dial_url(&self) -> Option<&str> {
+        match self {
+            Self::Tunnel { .. } => self.tunnel_url(),
+            Self::Relay { origin, .. } => Some(origin.as_str()),
+        }
+    }
+
     pub fn masked(&self) -> &str {
         match self {
             Self::Tunnel { masked, .. } | Self::Relay { masked, .. } => masked,
@@ -1465,6 +1473,16 @@ impl EgressPlan {
             .as_ref()
             .and_then(Hop::tunnel_url)
             .or_else(|| self.layer.as_ref().and_then(Hop::tunnel_url))
+    }
+
+    /// Every endpoint this plan dials (both hops: a relay origin and
+    /// a tunnel can compose, and either may be internal).
+    pub fn dial_urls(&self) -> Vec<&str> {
+        [self.upstream.as_ref(), self.layer.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter_map(Hop::dial_url)
+            .collect()
     }
 
     /// `(origin, token)` of the relay hop, if any.

@@ -1365,7 +1365,7 @@ struct Target {
     proxy_url: Option<String>,
 }
 
-fn targets(state: &crate::state::AppState) -> Vec<Target> {
+fn targets(state: &crate::state::AppState, skip_internal_dial: bool) -> Vec<Target> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for conn in state.provider_connections.all_unmasked() {
@@ -1378,6 +1378,14 @@ fn targets(state: &crate::state::AppState) -> Vec<Target> {
         let Some(key) = conn.api_key.clone().filter(|k| crate::config::is_usable_api_key(k)) else {
             continue;
         };
+        // Admin-triggered refresh must not dial an internal endpoint
+        // or internal egress; skip before credential dedupe so a
+        // public twin of the same key still refreshes.
+        if skip_internal_dial
+            && crate::server::admin::connection_dial_is_internal(state, &conn)
+        {
+            continue;
+        }
         let credential = crate::usage_probe::credential_id(&key);
         if !seen.insert(credential.clone()) {
             continue;
@@ -1690,10 +1698,23 @@ async fn fetch_one(state: &crate::state::AppState, target: &Target, now: u128) -
 /// order. Returns how many readings were updated (success or
 /// recorded error).
 pub async fn refresh_all(state: &crate::state::AppState) -> usize {
+    refresh_all_scoped(state, false).await
+}
+
+/// Refresh triggered by a management principal: an admin API key
+/// refreshes only targets whose dial stays public.
+pub async fn refresh_all_for_principal(
+    state: &crate::state::AppState,
+    skip_internal_dial: bool,
+) -> usize {
+    refresh_all_scoped(state, skip_internal_dial).await
+}
+
+async fn refresh_all_scoped(state: &crate::state::AppState, skip_internal_dial: bool) -> usize {
     use futures::stream::{self, StreamExt};
     init(&state.config.data_dir);
     let now = crate::usage_probe::now_ms();
-    let targets = targets(state);
+    let targets = targets(state, skip_internal_dial);
     let updated = targets.len();
     let results: Vec<(Target, FetchOutcome)> = stream::iter(targets.into_iter().map(|target| {
         let state = state;
@@ -1752,6 +1773,34 @@ pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn admin_refresh_skips_internal_proxy_targets() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (id, proxy) in [
+            ("c-in", "http://127.0.0.1:3128"),
+            ("c-pub", "http://proxy.example.com:3128"),
+        ] {
+            state.provider_connections.upsert(ProviderConnection {
+                id: id.into(),
+                provider: "cloudflare-workers-ai".into(),
+                name: id.into(),
+                api_key: Some("cf-key-shared-123456".into()),
+                proxy_url: Some(proxy.into()),
+                enabled: true,
+                ..Default::default()
+            }).unwrap();
+        }
+        // Operator/background: one deduped target. Admin: internal
+        // skipped before dedupe, public twin still refreshes.
+        assert_eq!(targets(&state, false).len(), 1);
+        let admin_targets = targets(&state, true);
+        assert_eq!(admin_targets.len(), 1);
+        assert_eq!(admin_targets[0].connection_id, "c-pub");
+    }
 
     #[test]
     fn detection_by_provider_id_and_host() {

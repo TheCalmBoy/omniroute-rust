@@ -43,6 +43,21 @@ fn gate(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), Response> {
     crate::server::auth::require_management(state, headers).map_err(|e| e.into())
 }
 
+/// An internal configured sync mirror is an internal dial (and its
+/// overlay can carry internal provider bases): enabling, previewing,
+/// or applying it is operator-tier.
+fn internal_source_gate(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), Response> {
+    if crate::server::providers_admin::url_host_is_internal(&state.config.free_catalog_sync_url) {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "using an internal free-catalog sync source",
+        )
+        .map_err(|e| -> Response { e.into() })?;
+    }
+    Ok(())
+}
+
 fn status_body(state: &AppState) -> Value {
     free_catalog_sync::status(&state.config.data_dir, &state.config.free_catalog_sync_url)
 }
@@ -70,6 +85,11 @@ pub async fn sync_settings(
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return ApiError::new(400, "expected {\"enabled\": true|false}").into();
     };
+    if enabled != free_catalog_sync::load_state(&state.config.data_dir).enabled {
+        if let Err(e) = internal_source_gate(&state, &headers) {
+            return e;
+        }
+    }
     match free_catalog_sync::set_enabled(&state.config.data_dir, enabled) {
         Ok(_) => {
             state.audit("catalog_sync.settings", format!("enabled={enabled}"), true);
@@ -84,6 +104,9 @@ pub async fn sync_settings(
 
 pub async fn sync_preview(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(e) = gate(&state, &headers) {
+        return e;
+    }
+    if let Err(e) = internal_source_gate(&state, &headers) {
         return e;
     }
     if !free_catalog_sync::load_state(&state.config.data_dir).enabled {
@@ -133,6 +156,9 @@ pub async fn sync_apply(
     else {
         return ApiError::new(400, "expected {\"previewId\": \"<id from preview>\"}").into();
     };
+    if let Err(e) = internal_source_gate(&state, &headers) {
+        return e;
+    }
     match free_catalog_sync::apply(&state.config.data_dir, preview_id) {
         Ok(pending) => {
             state.audit(
