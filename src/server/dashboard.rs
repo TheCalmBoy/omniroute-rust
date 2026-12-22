@@ -3578,6 +3578,7 @@ fn unknown_combo_target_warnings(
 /// referenced by an internal-touching combo/alias) is operator
 /// tier; public-only combos and byte-identical re-saves stay
 /// admin-automatable.
+#[allow(clippy::result_large_err)]
 fn combo_write_gate(
     state: &Arc<AppState>,
     headers: &HeaderMap,

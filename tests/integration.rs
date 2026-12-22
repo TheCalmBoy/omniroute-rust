@@ -2889,12 +2889,13 @@ async fn health_endpoints_and_404_and_401() {
     assert_eq!(h["service"], "omniroute-rust");
     assert_eq!(h["instance_id"], instance_id);
 
-    // 404 JSON shape (never HTML)
+    // Undeclared API action: central permission gate default-denies
+    // (403, JSON shape, never HTML). Known path + wrong method stays
+    // the router's 405 (see error_envelope test).
     let r = client.get(format!("{gw}/v1/nope")).send().await.unwrap();
-    assert_eq!(r.status(), 404);
+    assert_eq!(r.status(), 403);
     let e = r.json::<Value>().await.unwrap();
-    assert_eq!(e["error"]["type"], "not_found");
-    assert_eq!(e["error"]["code"], "unknown_route");
+    assert!(e["error"]["message"].as_str().unwrap().contains("undeclared action"), "{e}");
 
     // 401 without / with wrong key
     let r = client

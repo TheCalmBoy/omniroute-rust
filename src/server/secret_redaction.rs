@@ -2919,10 +2919,7 @@ fn redaction_downgrade(before: &SecretRedactionConfig, after: &SecretRedactionCo
             _ => 0,
         }
     }
-    if storage_rank(&after.storage) < storage_rank(&before.storage) {
-        return true;
-    }
-    false
+    storage_rank(&after.storage) < storage_rank(&before.storage)
 }
 
 /// `PUT /v1/security/secret-redaction` — full replace of the editable
