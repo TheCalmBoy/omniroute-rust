@@ -844,7 +844,7 @@
       // auth/quota/models checks); the dropdown's "Test with message"
       // is the only path that may send a minimal 1-token probe, to a
       // model the user picked. Contract: POST .../test
-      // {mode:'key'|'message', model?, maxTokens:1}. Response verdict
+      // {mode:'key'|'message', model?} (1-token cap is backend-side). Response verdict
       // proven|key_bad|valid_quota|inconclusive + model probed when
       // the backend sends them; without a verdict we report only what
       // ok/detail prove — never invent "proven".
@@ -869,7 +869,7 @@
       const testConn = (c, mode, model) => act('test' + c.id, async () => {
         const m = mode === 'message' ? 'message' : 'key';
         const body = { mode:m };
-        if (m === 'message') { if (model) body.model = model; body.maxTokens = 1; }
+        if (m === 'message' && model) body.model = model;
         const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
           { method:'POST', headers:{ 'content-type':'application/json' },
             body: JSON.stringify(body) });
@@ -880,7 +880,12 @@
       // Candidate models for the message picker: this account's own
       // models first, free ones first (cheapest known = free), then
       // the provider's routable list. Default = first candidate.
-      const testCandidates = (c) => { const freeIds = new Set(arr(data.models)
+      const testCandidates = (c) => { const backend = arr(c.messageCandidates)
+          .map((x) => ({ model:String((x && x.model) || x || '').trim(),
+            free:!!(x && x.free), own:true, source:(x && x.source) || '' }))
+          .filter((x) => x.model);
+        if (backend.length) return backend;
+        const freeIds = new Set(arr(data.models)
           .filter((x) => x && x.provider === c.provider && (x.free || x.freeLane))
           .map((x) => x.name || String(x.id || '').split('/').slice(1).join('/')));
         const seen = new Set(); const out = [];
@@ -911,7 +916,7 @@
           ${open && html`<span class="pv2-pop" role="menu" style="width:260px;top:auto;bottom:calc(100% + 6px);left:0">
             <${Button} variant="ghost" sm onClick=${() => { setOpen(false);
               const cand = testCandidates(c);
-              setTestPick({ conn:c, model:(cand[0] && cand[0].model) || '' }); }}>
+              setTestPick({ conn:c, model:c.defaultMessageModel || (cand[0] && cand[0].model) || '' }); }}>
               Test with message…<//>
             <span class="ui-small ui-muted">Sends one minimal 1-token message to a model you choose — may count against quota. Test key above sends nothing.</span>
           </span>`}
@@ -1248,7 +1253,7 @@
                     ${cand.map((x) => html`<option value=${x.model}>${x.model}${x.free ? ' · free' : ''}${x.own ? ' · on this account' : ' · directory only, may not be on this account'}</option>`)}
                   </select><//>`
                 : html`<${Field} id="pv2-test-model" label="Model to probe"
-                    help="No models are listed for this account yet — type one it can serve. A model it cannot serve proves nothing about the key.">
+                    help="No candidate models are known for this account yet — type one it can serve, or sync its models first. A model it cannot serve proves nothing about the key.">
                     <input class="ui-input" id="pv2-test-model" value=${testPick.model}
                       placeholder="model id" spellcheck="false"
                       onInput=${(e) => setTestPick({ conn:c, model:e.currentTarget.value })} /><//>`}
