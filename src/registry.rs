@@ -1007,7 +1007,10 @@ fn build_static_registry() -> Vec<RegistryEntry> {
             "o4-mini",
         ],
     );
-    e.auth_type = AuthType::Oauth;
+    // ApiKey, not Oauth: codex/antigravity are the subscription OAuth
+    // executors. Oauth here only bought the OAuth breaker profile
+    // (fixed 60s rate-limit cooldown instead of honouring Retry-After).
+    e.auth_type = AuthType::ApiKey;
     e.aliases = vec!["gpt".into(), "openai".into()];
     v.push(e);
 
@@ -1718,7 +1721,10 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://g4f.space/api/groq/v1/chat/completions",
         AuthHeader::Bearer,
-        &["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
+        // Groq retired both former seeds (see the groq entry); what
+        // this mirror serves now is unknown, so seed nothing and let
+        // probe/model-sync ask the upstream instead of guessing.
+        &[],
     );
     e.aliases = vec!["g4fgroq".into()];
     v.push(e);
@@ -2714,7 +2720,9 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         AuthHeader::Bearer,
         &[],
     ));
-    v.last_mut().unwrap().aliases = vec!["volcengine".into(), "ark".into()];
+    // No "volcengine" alias: it is a canonical provider of its own, so
+    // the alias was dead (canonical wins) and only misled readers.
+    v.last_mut().unwrap().aliases = vec!["ark".into()];
 
     // Search providers: no chat surface, one `search` model each so
     // `/v1/search` routing, allow-lists and the catalogue can name them
@@ -2920,11 +2928,17 @@ pub fn provider_aliases() -> &'static HashMap<&'static str, &'static str> {
     m.insert("tinyfish-search", "tinyfish");
     m.insert("tinysearch", "tinyfish");
     m.insert("doubao", "doubao");
-    m.insert("volcengine", "doubao");
     m.insert("ark", "doubao");
     m.insert("ollama", "ollama");
     m.insert("lmstudio", "lmstudio");
     m.insert("ollama-cloud", "ollama-cloud");
+    // Aliases the dashboard catalog advertises for registered
+    // providers; unresolvable advertised prefixes are a dead end.
+    m.insert("nr", "9router");
+    m.insert("cmd", "command-code");
+    m.insert("dmr", "docker-model-runner");
+    m.insert("llamacpp", "llama-cpp");
+    m.insert("ollamacloud", "ollama-cloud");
     m.insert("cloudflare-ai", "cloudflare-ai");
     m.insert("cf", "cloudflare-ai");
     m.insert("cloudflare", "cloudflare-ai");
@@ -2988,6 +3002,20 @@ pub fn provider_aliases() -> &'static HashMap<&'static str, &'static str> {
     m.insert("zm", "zenmux");
     m
     })
+}
+
+/// Operator-facing example base URL for a provider whose registry
+/// base is a placeholder or operator-supplied. Cloud account
+/// providers must not be told they "run on your machine".
+pub fn example_base_url(provider: &str) -> &'static str {
+    match provider {
+        "snowflake" => "https://<your-account>.snowflakecomputing.com/api/v2",
+        "databricks" => "https://<your-workspace>.cloud.databricks.com/serving-endpoints",
+        "cloudflare-ai" => {
+            "https://api.cloudflare.com/client/v4/accounts/<account-id>/ai/v1 (or set the connection account id)"
+        }
+        _ => "http://127.0.0.1:PORT/v1",
+    }
 }
 
 /// Resolve a provider token (id or alias) to canonical id.
@@ -3677,6 +3705,30 @@ mod tests {
         assert!(!reg.is_passthrough_models("openai-compatible-deepinfra"));
         assert!(!reg.is_passthrough_models("openai"));
         assert!(!reg.is_passthrough_models("no-such-provider"));
+    }
+
+    #[test]
+    fn catalog_aliases_resolve_and_canonical_ids_are_not_shadowed() {
+        // Dashboard catalog (352 entries) advertises these prefixes for
+        // registered providers; each must resolve.
+        for (alias, canon) in [
+            ("nr", "9router"),
+            ("cmd", "command-code"),
+            ("dmr", "docker-model-runner"),
+            ("llamacpp", "llama-cpp"),
+            ("ollamacloud", "ollama-cloud"),
+        ] {
+            assert_eq!(resolve_provider_alias(alias), Some(canon), "{alias}");
+        }
+        // volcengine is canonical, not a doubao alias.
+        assert_eq!(resolve_provider_alias("volcengine"), Some("volcengine"));
+        assert_eq!(resolve_provider_alias("ark"), Some("doubao"));
+        // OpenAI is an API-key provider; only codex/antigravity are
+        // subscription OAuth executors.
+        let reg = Registry::new(static_registry());
+        assert_eq!(reg.get("openai").unwrap().auth_type, AuthType::ApiKey);
+        assert!(example_base_url("snowflake").contains("snowflakecomputing.com"));
+        assert!(!example_base_url("snowflake").contains("127.0.0.1"));
     }
 
     #[test]

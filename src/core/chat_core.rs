@@ -810,7 +810,7 @@ fn spend_estimate_usd(
         } else {
             crate::model_catalog::lookup(&candidate.provider, &candidate.model)
                 .and_then(|entry| entry.cost)
-                .and_then(|cost| cost.cost_usd(prompt_tokens, output_tokens, 0, 0))
+                .and_then(|cost| cost.cost_usd(prompt_tokens, output_tokens, 0, prompt_tokens))
         };
         worst = worst.max(cost?);
     }
@@ -876,6 +876,17 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
         "safety_identifier", "provider", "models", "route", "transforms",
         "plugins", "session_id", "conversation_id", "mcp_servers", "container",
         "context_management", "documents", "input_file_id", "client_metadata",
+        // Provider extension sampler fields: forwarded verbatim on
+        // OpenAI wire, 400 naming the field on lanes that drop them.
+        "repeat_penalty", "min_p", "top_a", "mirostat", "mirostat_tau",
+        "mirostat_eta", "grammar", "guided_json", "guided_regex",
+        "guided_choice", "guided_grammar", "max_new_tokens",
+        "repetition_penalty", "typical_p", "tfs_z", "epsilon_cutoff",
+        "eta_cutoff", "dry_multiplier", "dry_base", "dry_allowed_length",
+        "xtc_probability", "xtc_threshold", "min_tokens", "ignore_eos",
+        "skip_special_tokens", "spaces_between_special_tokens",
+        "include_stop_str_in_output", "detokenize", "chat_template_kwargs",
+        "reasoning_parser", "tool_parser",
     ];
     for key in obj.keys() {
         if !KNOWN_FIELDS.contains(&key.as_str()) {
@@ -911,7 +922,9 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                 };
                 let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
                 let roles_ok = if format == Format::Claude {
-                    matches!(role, "user" | "assistant")
+                    // system/developer in messages normalize to the
+                    // Anthropic system field in translation.
+                    matches!(role, "user" | "assistant" | "system" | "developer")
                 } else {
                     matches!(
                         role,
@@ -927,14 +940,14 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                 if let Some(name) = msg.get("name") {
                     let ok = name.as_str().is_some_and(|n| {
                         !n.is_empty()
-                            && n.len() <= 64
+                            && n.chars().count() <= 128
                             && n.chars()
                                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
                     });
                     if !ok {
                         return Err(bad(
                             "messages",
-                            format!("messages[{i}].name must match [A-Za-z0-9_-]{{1,64}}"),
+                            format!("messages[{i}].name must be 1..=128 characters of [A-Za-z0-9_-]"),
                         ));
                     }
                 }
@@ -945,15 +958,13 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                     || msg.contains_key("function_call");
                 match msg.get("content") {
                     Some(Value::String(text)) => {
-                        // A tool that produced no output legitimately
-                        // sends empty content; it is normalized to
-                        // "(no output)" on the wire instead of refused.
+                        // Empty assistant/tool content is a valid
+                        // client spelling (translators normalize it);
+                        // an empty user/system/developer turn carries
+                        // no instruction and 400s naming the field
+                        // instead of silently vanishing upstream.
                         if text.is_empty()
-                            && !matches!(role, "tool" | "function")
-                            && !(role == "assistant"
-                                && (has_calls
-                                    || msg.contains_key("refusal")
-                                    || msg.contains_key("reasoning_content")))
+                            && matches!(role, "user" | "system" | "developer")
                         {
                             return Err(bad(
                                 "messages",
@@ -962,15 +973,6 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                         }
                     }
                     Some(Value::Array(parts)) => {
-                        if parts.is_empty()
-                            && !has_calls
-                            && !matches!(role, "tool" | "function")
-                        {
-                            return Err(bad(
-                                "messages",
-                                format!("messages[{i}].content must not be empty"),
-                            ));
-                        }
                         if parts.len() > 1024 {
                             return Err(bad(
                                 "messages",
@@ -1006,7 +1008,11 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                                     | "function_call"
                             ) {
                                 return Err(ApiError::unsupported_param(
-                                    "messages",
+                                    if ptype.is_empty() {
+                                        "messages[].content[].type"
+                                    } else {
+                                        ptype
+                                    },
                                     "gateway",
                                 ));
                             }
@@ -1046,17 +1052,8 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                         }
                     }
                 }
-                if role == "tool"
-                    && msg
-                        .get("tool_call_id")
-                        .and_then(Value::as_str)
-                        .is_none_or(|id| id.is_empty())
-                {
-                    return Err(bad(
-                        "messages",
-                        format!("messages[{i}].tool_call_id is required for tool messages"),
-                    ));
-                }
+                // Missing tool_call_id is synthesized from the
+                // preceding assistant call in normalization.
             }
         }
         Format::OpenAIResponses => {
@@ -1126,7 +1123,7 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
         int_range(key, 1, 10_000_000)?;
     }
     if let Some(v) = obj.get("seed") {
-        if !v.is_null() && v.as_i64().is_none() {
+        if !v.is_null() && v.as_i64().is_none() && v.as_u64().is_none() {
             return Err(bad("seed", "seed must be an integer".into()));
         }
     }
@@ -1171,8 +1168,10 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
     }
     if let Some(tc) = obj.get("tool_choice") {
         let (valid, needs_tools) = match tc {
+            // An empty tool_choice is a client spelling of auto, not a
+            // malformed request (it is normalized to "auto" below).
             Value::String(s) => (
-                matches!(s.as_str(), "auto" | "none" | "required"),
+                matches!(s.as_str(), "auto" | "none" | "required" | ""),
                 s == "required",
             ),
             Value::Object(_) => {
@@ -1185,7 +1184,10 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                 match ty {
                     "auto" | "none" => (true, false),
                     "any" | "required" => (true, true),
-                    "function" | "tool" => (name.is_some(), true),
+                    // Empty/missing name = auto (normalized below);
+                    // rejecting it 400'd a request translation maps
+                    // to auto in every lane.
+                    "function" | "tool" => (true, name.is_some()),
                     "allowed_tools" => (
                         tc.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()),
                         true,
@@ -1287,6 +1289,28 @@ fn unsupported_param_for_wire(
             }
         }
     }
+    if wire != ProvFormat::OpenAI {
+        for key in [
+            "repeat_penalty", "min_p", "top_a", "mirostat", "mirostat_tau",
+            "mirostat_eta", "grammar", "guided_json", "guided_regex",
+            "guided_choice", "guided_grammar", "max_new_tokens",
+            "repetition_penalty", "typical_p", "tfs_z", "epsilon_cutoff",
+            "eta_cutoff", "dry_multiplier", "dry_base", "dry_allowed_length",
+            "xtc_probability", "xtc_threshold", "min_tokens", "ignore_eos",
+            "skip_special_tokens", "spaces_between_special_tokens",
+            "include_stop_str_in_output", "detokenize", "chat_template_kwargs",
+            "reasoning_parser", "tool_parser",
+        ] {
+            if has(key) {
+                return Some(ApiError::unsupported_param(key, lane));
+            }
+        }
+    }
+    if wire == ProvFormat::Gemini
+        && body.get("seed").is_some_and(|v| !v.is_null() && v.as_i64().is_none())
+    {
+        return Some(ApiError::unsupported_param("seed", lane));
+    }
     if n_gt_1 && matches!(wire, ProvFormat::Claude | ProvFormat::OpenAIResponses) {
         return Some(ApiError::unsupported_param("n", lane));
     }
@@ -1357,10 +1381,15 @@ fn unsupported_param_for_wire(
                         {
                             return Some(ApiError::unsupported_param("messages", lane));
                         }
-                        if part.pointer("/image_url/detail").is_some()
-                            || part.get("detail").is_some()
-                        {
-                            return Some(ApiError::unsupported_param("messages", lane));
+                        let detail = part
+                            .pointer("/image_url/detail")
+                            .or_else(|| part.get("detail"))
+                            .and_then(Value::as_str);
+                        if detail.is_some_and(|d| d != "auto") {
+                            return Some(ApiError::unsupported_param(
+                                "image_url.detail",
+                                lane,
+                            ));
                         }
                     }
                     ProvFormat::Gemini => {
@@ -1383,10 +1412,15 @@ fn unsupported_param_for_wire(
                             {
                                 return Some(ApiError::unsupported_param("messages", lane));
                             }
-                            if part.pointer("/image_url/detail").is_some()
-                                || part.get("detail").is_some()
-                            {
-                                return Some(ApiError::unsupported_param("messages", lane));
+                            let detail = part
+                                .pointer("/image_url/detail")
+                                .or_else(|| part.get("detail"))
+                                .and_then(Value::as_str);
+                            if detail.is_some_and(|d| d != "auto") {
+                                return Some(ApiError::unsupported_param(
+                                    "image_url.detail",
+                                    lane,
+                                ));
                             }
                         }
                         // file_id names an OpenAI-side upload Gemini
@@ -1410,6 +1444,10 @@ fn unsupported_param_for_wire(
             }
             match v {
                 Value::Object(m) => {
+                    // Even additionalProperties:false (the OpenAI
+                    // strict-tools spelling) cannot be enforced by
+                    // Gemini; dropping it silently widens the schema.
+                    // Refuse this lane so failover can honour it.
                     m.contains_key("additionalProperties")
                         || m.values().any(|x| has_additional(x, depth + 1))
                 }
@@ -1436,10 +1474,79 @@ fn unsupported_param_for_wire(
     None
 }
 
+/// Tool messages without `tool_call_id` pair with the oldest
+/// unmatched preceding assistant call, else a deterministic id.
+fn normalize_tool_message_ids(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut unmatched: Vec<String> = Vec::new();
+    let mut synthesized = 0usize;
+    for msg in messages.iter_mut() {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("").to_string();
+        if role == "assistant" {
+            if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    if let Some(id) = call.get("id").and_then(Value::as_str) {
+                        unmatched.push(id.to_string());
+                    }
+                }
+            }
+        } else if role == "tool" {
+            let has_id = msg
+                .get("tool_call_id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty());
+            if has_id {
+                let id = msg["tool_call_id"].as_str().unwrap_or("").to_string();
+                unmatched.retain(|u| u != &id);
+            } else {
+                let id = if unmatched.is_empty() {
+                    synthesized += 1;
+                    format!("call_{synthesized}")
+                } else {
+                    unmatched.remove(0)
+                };
+                if let Some(obj) = msg.as_object_mut() {
+                    obj.insert("tool_call_id".into(), Value::String(id));
+                }
+            }
+        }
+    }
+}
+
+/// Empty-name tool_choice (`""`, `{type:function,function:{name:""}}`,
+/// `{type:tool,name:""}`) means auto. Rewrite it once at the funnel so
+/// passthrough lanes never forward the empty name upstream to be
+/// rejected there, and translated lanes see the same verdict.
+fn normalize_empty_tool_choice(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else { return };
+    let empty = match obj.get("tool_choice") {
+        Some(Value::String(s)) => s.is_empty(),
+        Some(Value::Object(tc)) => {
+            matches!(
+                tc.get("type").and_then(Value::as_str).unwrap_or(""),
+                "function" | "tool"
+            ) && tc
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .or_else(|| tc.get("name"))
+                .and_then(Value::as_str)
+                .is_none_or(|n| n.is_empty())
+        }
+        _ => false,
+    };
+    if empty {
+        obj.insert("tool_choice".into(), Value::String("auto".into()));
+    }
+}
+
 pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::response::Response {
     if let Err(e) = validate_chat_request(req.inbound_format, &req.body) {
         return e.into_response_for(req.inbound_format);
     }
+    normalize_empty_tool_choice(&mut req.body);
+    normalize_tool_message_ids(&mut req.body);
     req.reasoning_effort = req
         .reasoning_effort
         .take()
@@ -1675,7 +1782,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 .as_deref()
                 .is_some_and(|reason| !reason.contains("context-too-small"))
         });
-        if window_pruned > 0 && !decision_has_fitting {
+        let head_fits = candidates.first().is_some_and(|candidate| {
+            let caps = state.capabilities_for_model(&candidate.provider, &candidate.model);
+            caps.context_window
+                >= combo::candidate_required_context_tokens(
+                    prompt_context,
+                    requested_output,
+                    caps.max_output_tokens,
+                )
+        });
+        if window_pruned > 0 && !head_fits && !decision_has_fitting {
             candidates.sort_by_key(|candidate| {
                 std::cmp::Reverse(state.capabilities_for_model(&candidate.provider, &candidate.model).context_window)
             });
@@ -1722,6 +1838,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 neurons: 0.0,
                 stream: req.stream,
                 selection_reason: None,
+                request_id: String::new(),
             });
             return e.into_response_for(req.inbound_format);
         }
@@ -1749,7 +1866,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             let output_estimate = if requested_output > 0 {
                 requested_output as u64
             } else {
-                4096
+                // Uncapped: reserve the candidate's own ceiling, not
+                // 4096 a long stream settles straight past.
+                candidates
+                    .iter()
+                    .map(|c| {
+                        state
+                            .capabilities_for_model(&c.provider, &c.model)
+                            .max_output_tokens
+                            .max(4096) as u64
+                    })
+                    .max()
+                    .unwrap_or(4096)
             };
             let estimate = spend_estimate_usd(
                 &state,
@@ -1760,7 +1888,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             match state.api_keys.try_reserve_spend(key_id, estimate) {
                 Ok(reservation) => reservation.map(std::sync::Arc::new),
                 Err(window) => {
-                    let message = if window == "unpriced" {
+                    let message = if window == "unpriced" && !crate::model_catalog::has_pricing() {
+                        // Never-refreshed catalog (fresh/offline install):
+                        // every model looks unpriced, which is a catalog
+                        // state, not a per-model verdict. The cap still
+                        // refuses — unknown price must not read as free —
+                        // but the operator is told the actual fix.
+                        format!(
+                            "API key has a spend limit but the price catalog has never refreshed (built-in snapshot carries no pricing), so model '{}' cannot be priced; refresh the model catalog or remove the spend limit",
+                            req.model_str
+                        )
+                    } else if window == "unpriced" {
                         format!(
                             "API key has a spend limit but model '{}' has no published price; refusing rather than spending unpriced",
                             req.model_str
@@ -1890,23 +2028,29 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 {
                     continue;
                 }
-                if probed_providers.iter().any(|p| p == &cand.provider) {
+                if probed_providers
+                    .iter()
+                    .any(|p| p == &format!("{}|{}", cand.provider, cand.model))
+                {
                     continue;
                 }
                 // Atomic single-flight: one probe per provider across all
                 // concurrent requests, not one per request. Without the
                 // claim every request probed through the cooldown and the
                 // breaker/limiters never actually gated anything.
-                if !state.circuits.try_claim_probe(&cand.provider) {
+                if !state.circuits.try_claim_probe(&cand.provider, &cand.model) {
                     skipped.push(format!(
                         "{}/{} (half-open probe already in flight)",
                         cand.provider, cand.model
                     ));
                     continue;
                 }
-                probed_providers.push(cand.provider.clone());
+                probed_providers.push(format!("{}|{}", cand.provider, cand.model));
             } else {
-                if !is_retry && !state.circuits.is_provider_available(&cand.provider) {
+                if !is_retry
+                    && !state.circuits.is_provider_available(&cand.provider)
+                    && !state.circuits.provider_only_saturated(&cand.provider)
+                {
                     let wait = state.circuits.provider_blocked_remaining_ms(&cand.provider);
                     tracing::debug!(provider = %crate::sanitize_log_field(&cand.provider), wait_ms = wait, "candidate skipped: circuit open / cooldown / concurrency");
                     skipped.push(format!(
@@ -2036,6 +2180,26 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             }
             if probe {
                 tracing::warn!(provider = %crate::sanitize_log_field(&cand.provider), model = %crate::sanitize_log_field(&cand.model), "half-open probe of soft-skipped candidate");
+                // Probes obey the rate gate too: bypassing it let a
+                // probe burst straight through the interval limiter.
+                if state.config.rate_auto_enable_api_key_providers && !entry.is_local {
+                    let granted = state
+                        .rate
+                        .wait_permit(
+                            &cand.provider,
+                            Duration::from_millis(
+                                state.effective_runtime_limits().rate_max_wait_ms,
+                            ),
+                        )
+                        .await;
+                    if !granted {
+                        skipped.push(format!(
+                            "{}/{} (rate queue wait exceeded)",
+                            cand.provider, cand.model
+                        ));
+                        continue;
+                    }
+                }
             }
             // Draw the account that serves this attempt. The circuit key is
             // the account's own, so one exhausted key cannot park its
@@ -2098,7 +2262,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 };
                 AttemptOutcome::Dispatched(account, result, reason)
             } else {
-            let mut accounts_left = state.accounts_for(&cand.provider).len().max(1);
+            let mut accounts_left = state
+                .accounts_for(&cand.provider)
+                .iter()
+                .filter(|a| cand.account_allowed(&a.connection_id))
+                .count()
+                .max(1);
             let mut tried_keys: Vec<String> = Vec::new();
             // Non-streamed requests reserve their estimated tokens at
             // admission so a concurrent burst cannot all pass a token check
@@ -2111,8 +2280,27 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // to actual usage at settlement.
             let reserved_tokens = {
                 let output = request_output_tokens(&req.body);
-                let output = if output > 0 { output } else { 4096 };
-                (req_body_tokens(&req) as i64 + output).max(0) as u64
+                let prompt = req_body_tokens(&req) as i64;
+                let output = if output > 0 {
+                    output
+                } else {
+                    // Default reserve must fit a small TPM cap: a
+                    // flat 4096 made tpm<=4100 reject every
+                    // no-max_tokens request at admission.
+                    let tpm = state
+                        .quota
+                        .limits()
+                        .provider_defaults
+                        .get(&cand.provider)
+                        .and_then(|set| set.tpm)
+                        .unwrap_or(0) as i64;
+                    if tpm > 0 {
+                        (tpm - prompt).clamp(1, 4096)
+                    } else {
+                        4096
+                    }
+                };
+                (prompt + output).max(0) as u64
             };
             // The last upstream result, kept so a "no sibling left to draw"
             // exit reports it instead of pretending nothing was dispatched.
@@ -2158,8 +2346,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // queue window as quota admission) instead of failing a
                 // request that a moment's wait would serve — e.g. a burst
                 // sharing one OAuth account while its token refreshes.
-                let _in_flight = {
-                    let mut guard = state.circuits.try_begin_request_guard(&circuit_key);
+                let in_flight = {
+                    let mut guard = state
+                        .circuits
+                        .try_begin_request_guard_for_model(&circuit_key, Some(&cand.model));
                     if guard.is_none() {
                         accounts_left = accounts_left.saturating_sub(1);
                         if accounts_left > 0 {
@@ -2169,12 +2359,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             + Duration::from_millis(queue_wait_ms);
                         while guard.is_none() && Instant::now() < wait_deadline {
                             tokio::time::sleep(Duration::from_millis(10)).await;
-                            guard =
-                                state.circuits.try_begin_request_guard(&circuit_key);
+                            guard = state
+                                .circuits
+                                .try_begin_request_guard_for_model(
+                                    &circuit_key,
+                                    Some(&cand.model),
+                                );
                         }
                     }
                     match guard {
-                        Some(guard) => guard,
+                        Some(guard) => std::sync::Arc::new(guard),
                         None => break AttemptOutcome::Undispatchable,
                     }
                 };
@@ -2200,6 +2394,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             )),
                             deadline,
                             spend_reservation: spend_reservation.clone(),
+                            inflight_guard: Some(in_flight.clone()),
                         },
                     )
                     .await;
@@ -2310,9 +2505,24 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             );
                         }
                     } else if !refresh_failure {
-                        state.circuits.record_failure_with_retry_after(&circuit_key,
-                            FailureKind::from_status(err.status), entry.is_local, entry.auth_type,
-                            error_retry_after(err));
+                        // Transient 5xx/network is a verdict on this
+                        // model on this account, not the account: cooling
+                        // the whole account on both keys parked every
+                        // healthy sibling model behind the provider gate
+                        // (measured 20x503 on a healthy combo after one
+                        // model 500'd on both accounts). Auth/payment/
+                        // not-found stay account-wide credential verdicts.
+                        let kind = FailureKind::from_status(err.status);
+                        if matches!(kind, FailureKind::Server | FailureKind::Network) {
+                            state.circuits.record_account_model_failure_with_retry_after(
+                                &cand.provider, &cand.model, &circuit_key,
+                                kind, entry.is_local, error_retry_after(err),
+                            );
+                        } else {
+                            state.circuits.record_failure_with_retry_after(&circuit_key,
+                                kind, entry.is_local, entry.auth_type,
+                                error_retry_after(err));
+                        }
                     }
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, account = ?account.as_ref().map(|a| a.label()),
@@ -2424,25 +2634,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // proven lower bounds pooled across keys. A live stream
                     // reports usage at pump end; estimate it here so the
                     // request still counts toward the windows.
-                    {
+                    if let Some(u) = usage {
+                        // Live streams record at pump end with actual
+                        // usage, not an unreconciled header estimate.
                         let account_key = account
                             .as_ref()
                             .map(|a| a.quota_key(&cand.provider))
                             .unwrap_or_else(|| cand.provider.clone());
-                        let tokens = usage
-                            .map(|u| u.prompt.saturating_add(u.completion))
-                            .unwrap_or_else(|| {
-                                (req_body_tokens(&req) as i64
-                                    + request_output_tokens(&req.body))
-                                .max(0) as u64
-                            });
-                        state.ratelimit.record_success(
+                        let now = crate::router::quota::now_ms();
+                        state.ratelimit.record_success_since(
                             &cand.provider,
                             &cand.model,
                             &account_key,
-                            tokens,
+                            u.prompt.saturating_add(u.completion),
                             post.rate_limit.as_ref(),
-                            crate::router::quota::now_ms(),
+                            now,
+                            now.saturating_sub(started.elapsed().as_millis() as u64),
                         );
                     }
                     // Cache affinity: pin this conversation to the account
@@ -2499,11 +2706,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             // `false` hid those rows from `?stream=true`.
                             stream: req.stream,
                             selection_reason: selection_reason.clone(),
+                            request_id: String::new(),
                         });
                     }
-                    return attach_compression_header(
-                        resp,
-                        join_compression_meta(compression_header_value.clone(), post.header),
+                    return attach_truncation_header(
+                        attach_compression_header(
+                            resp,
+                            join_compression_meta(
+                                compression_header_value.clone(),
+                                post.header,
+                            ),
+                        ),
+                        &candidates,
                     );
                 }
                 TryResult::FreeQuota(err, _retry_after_ms) => {
@@ -2661,7 +2875,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     //    model cooled both accounts entirely).
                     // OpenCode verdicts (region block, unsupported, delisted)
                     // are learned per model and never imply a provider fault.
+                    // Transient server/network failures join the
+                    // model-scoped set for the same reason (see the
+                    // sibling-retry loop): one id 500ing says nothing
+                    // about its healthy siblings.
                     let model_level = kind == FailureKind::RateLimit
+                        || matches!(kind, FailureKind::Server | FailureKind::Network)
                         || (crate::opencode_free::is_opencode_tier(&cand.provider)
                             && crate::opencode_free::classify_failure(err.status, &err.message)
                                 .is_some_and(|reason| reason.is_model_level()));
@@ -2825,7 +3044,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             .iter()
             .filter_map(|(_, e)| error_retry_after(e))
             .map(|d| crate::router::circuit::clamp_retry_after(d).as_millis() as i64)
-            .min()
+            .max()
             .unwrap_or(0)
     } else if quota_gated {
         // Earliest reset across the budgets that refused this request; the
@@ -2883,9 +3102,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         model: req.model_str.clone(),
         combo: (!combo_name.is_empty()).then(|| combo_name.clone()),
         combo_known: true,
-        // Nothing served, so nothing was routed.
+        // Nothing served, so nothing was routed. The provider still
+        // names the head lane that produced the verdict (or the head
+        // candidate when nothing dispatched): an anonymous 503 row is
+        // indistinguishable from gateway-down in the log UI.
         routed_model: None,
-        provider: None,
+        provider: lanes
+            .first()
+            .map(|(provider, _)| provider.clone())
+            .or_else(|| candidates.first().map(|c| c.provider.clone())),
         account: None,
         requester: req.requester.clone(),
         api_key_id: req.api_key_id.clone(),
@@ -2908,6 +3133,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         neurons: 0.0,
         stream: req.stream,
         selection_reason: last_selection_reason,
+        request_id: String::new(),
     });
     // Keep the terminal verdict's own code: a context refusal is only
     // recoverable if the client can read `context_length_exceeded` and compact,
@@ -2951,7 +3177,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 .insert(axum::http::header::RETRY_AFTER, hv);
         }
     }
-    attach_compression_header(resp, compression_header_value)
+    let resp = attach_compression_header(resp, compression_header_value);
+    attach_truncation_header(resp, &candidates)
+}
+
+/// Surface combo expansion truncation to the client.
+fn attach_truncation_header(
+    mut resp: axum::response::Response,
+    candidates: &[combo::Candidate],
+) -> axum::response::Response {
+    if candidates.iter().any(|c| c.expansion_truncated) {
+        resp.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-omniroute-combo-truncated"),
+            axum::http::HeaderValue::from_static("true"),
+        );
+    }
+    resp
 }
 
 /// Pick the terminal error for a failed combo.
@@ -3837,6 +4078,7 @@ async fn admit_account(
                     retry_after_ms,
                     limit,
                 }) => {
+                    state.ratelimit.release_probe(provider, model_name, &key);
                     denial.note_exhausted(retry_after_ms, limit);
                     return Admit::Denied(denial);
                 }
@@ -3871,7 +4113,13 @@ async fn admit_account(
             // Operator priorities (explicit reorder only); empty for a pool
             // nobody reordered, which keeps selection unchanged there.
             let priorities = state.provider_connections.priorities_for(provider);
-            let offset = state.next_account_cursor() as usize;
+            let offset = if selection_config.mode_for(provider)
+                == crate::router::selection::SelectionMode::RoundRobin
+            {
+                state.next_account_cursor(provider) as usize
+            } else {
+                0
+            };
             let mut eligible: Vec<crate::router::selection::AccountSignals> = Vec::new();
             let mut soonest_block: Option<u64> = None;
             for (index, account) in accounts.iter().enumerate() {
@@ -4003,6 +4251,9 @@ async fn admit_account(
                     retry_after_ms,
                     limit,
                 }) => {
+                    state
+                        .ratelimit
+                        .release_probe(provider, model_name, &quota_key);
                     denial.note_exhausted(retry_after_ms, limit);
                     exhausted.push(key);
                 }
@@ -4119,7 +4370,7 @@ async fn try_free_lane_candidate(
                 // Provider concurrency is tracked exactly like a normal
                 // candidate; the budget guard below it is the *per-credential*
                 // in-flight cap.
-                let _circuit = state.circuits.begin_request_guard(&circuit_key);
+                let circuit_guard = std::sync::Arc::new(state.circuits.begin_request_guard_for_model(&circuit_key, &cand.model));
                 last_account = credential.account.clone();
                 let result = try_candidate(
                     state,
@@ -4142,6 +4393,7 @@ async fn try_free_lane_candidate(
                                 crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS,
                             ),
                         spend_reservation: None,
+                        inflight_guard: Some(circuit_guard.clone()),
                     },
                 )
                 .await;
@@ -4489,7 +4741,7 @@ async fn free_warm_retry(
         .as_ref()
         .map(|account| account.circuit_key(&cand.provider))
         .unwrap_or_else(|| cand.provider.clone());
-    let _circuit = state.circuits.begin_request_guard(&circuit_key);
+    let circuit_guard = std::sync::Arc::new(state.circuits.begin_request_guard_for_model(&circuit_key, &cand.model));
     let result = try_candidate(
         state,
         req,
@@ -4509,6 +4761,7 @@ async fn free_warm_retry(
             deadline: started
                 + Duration::from_millis(crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS),
             spend_reservation: None,
+            inflight_guard: Some(circuit_guard.clone()),
         },
     )
     .await;
@@ -4564,6 +4817,8 @@ struct AttemptContext {
     /// Spend reservation held for this request, cloned into the stream
     /// pump so it is released only when the stream settles.
     spend_reservation: Option<std::sync::Arc<crate::server::security::SpendReservation>>,
+    /// Concurrency slot held for the whole stream, not just headers.
+    inflight_guard: Option<std::sync::Arc<crate::router::circuit::InFlightGuard>>,
 }
 
 /// Fields an OpenAI Chat message may carry to OpenCode Go.
@@ -5931,6 +6186,10 @@ async fn try_candidate(
                 .as_ref()
                 .and_then(|a| a.proxy_url.as_deref())
                 .is_some_and(|url| !url.trim().is_empty()));
+    let conn_id = account
+        .as_ref()
+        .map(|a| a.connection_id.clone())
+        .unwrap_or_default();
     let dispatched = if crate::oauth::is_subscription_provider(&cand.provider) {
         let Some(account) = &account else {
             return TryResult::Next(ApiError::new(401, "Add an OAuth account for this subscription provider"));
@@ -5951,10 +6210,6 @@ async fn try_candidate(
         // be dialled has to fail closed here, not silently fall back to this
         // host's address. `exit_for_egress` also rewrites headers for the relays
         // it owns, so its returned vector is the one that goes on the wire.
-        let conn_id = account
-            .as_ref()
-            .map(|a| a.connection_id.clone())
-            .unwrap_or_default();
         // The free-lane planner may expand one credential over several proxy
         // exits; that exit is this attempt's pin and wins over the account's
         // own proxy_url (which the planner already folded into the egress).
@@ -6013,7 +6268,13 @@ async fn try_candidate(
             } else {
                 0
             };
-            let timeout_ms = state
+            // Race only time-to-headers. Passing this budget as the
+            // reqwest timeout made it a total stream-lifetime cap
+            // (reqwest spans connect through body-read): every healthy
+            // SSE stream died at the 180s readiness ceiling. Body
+            // lifetime is governed by the pump/fold idle timers, and
+            // buffered (non-SSE) bodies get their own read bound below.
+            let header_budget_ms = state
                 .request_timeout_for(&conn_id)
                 .min(remaining_ms)
                 .min(if ttfb_cap_ms > 0 {
@@ -6021,17 +6282,27 @@ async fn try_candidate(
                 } else {
                     u64::MAX
                 });
-            let result = state
-                .upstream
-                .execute_via(
-                    exit,
-                    &url,
-                    reqwest::Method::POST,
-                    wire_headers,
-                    Some(body_bytes.clone()),
-                    timeout_ms,
-                )
-                .await;
+            let dispatch = state.upstream.execute_via(
+                exit,
+                &url,
+                reqwest::Method::POST,
+                wire_headers,
+                Some(body_bytes.clone()),
+                0,
+            );
+            let result = match tokio::time::timeout(
+                Duration::from_millis(header_budget_ms.max(1)),
+                dispatch,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(crate::upstream::executor::UpstreamError::Transport(
+                    format!(
+                        "upstream headers timed out after {header_budget_ms}ms"
+                    ),
+                )),
+            };
             let rejected = matches!(&result, Ok(resp) if resp.status().as_u16() == 401);
             if rejected && attempt == 0 {
                 if let (Some(conn_id), Some(rejected_token)) =
@@ -6106,14 +6377,21 @@ async fn try_candidate(
         // Bounded diagnostic: an oversized error body truncates with a
         // marker, and a read error fails the attempt — it is never an
         // empty body that would misclassify the upstream's verdict.
-        let text = match resp.error_text().await {
-            Ok(text) => text,
-            Err(e) => {
+        let body_budget = Duration::from_millis(state.request_timeout_for(&conn_id).max(1));
+        let text = match tokio::time::timeout(body_budget, resp.error_text()).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(e)) => {
                 let mut error = ApiError::upstream_read_error(&e);
                 if egress_pinned {
                     error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
                 }
                 return TryResult::Next(error);
+            }
+            Err(_) => {
+                return TryResult::Next(ApiError::new(
+                    504,
+                    "upstream error body read timed out",
+                ))
             }
         };
         let body_json = serde_json::from_str::<Value>(&text).ok();
@@ -6124,11 +6402,14 @@ async fn try_candidate(
                 &text,
                 crate::router::quota::now_ms(),
             );
-            if merged.retry_after_ms.is_none() {
-                merged.retry_after_ms = header_signal.retry_after_ms;
-            }
-            if merged.reset_at_ms.is_none() {
-                merged.reset_at_ms = header_signal.reset_at_ms;
+            merged.retry_after_ms = merged
+                .retry_after_ms
+                .max(header_signal.retry_after_ms);
+            merged.reset_at_ms = merged.reset_at_ms.max(header_signal.reset_at_ms);
+            for bucket in &header_signal.buckets {
+                if !merged.buckets.iter().any(|b| b.dimension == bucket.dimension) {
+                    merged.buckets.push(bucket.clone());
+                }
             }
             if merged.dimension.is_none() {
                 merged.dimension = header_signal.dimension;
@@ -6342,6 +6623,7 @@ async fn try_candidate(
                     entry.is_local,
                     entry.auth_type,
                     ctx.spend_reservation.clone(),
+                    ctx.inflight_guard.clone(),
                     req.body
                         .pointer("/stream_options/include_usage")
                         .and_then(Value::as_bool)
@@ -6385,14 +6667,21 @@ async fn try_candidate(
             }
         }
     } else {
-        let text = match resp.text().await {
-            Ok(t) => t,
-            Err(e) => {
+        let body_budget = Duration::from_millis(state.request_timeout_for(&conn_id).max(1));
+        let text = match tokio::time::timeout(body_budget, resp.text()).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
                 let mut error = ApiError::upstream_read_error(&e);
                 if egress_pinned {
                     error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
                 }
                 return TryResult::Next(error);
+            }
+            Err(_) => {
+                return TryResult::Next(ApiError::new(
+                    504,
+                    "upstream body read timed out",
+                ))
             }
         };
         let upstream_json: Value = match serde_json::from_str(&text) {
@@ -6530,10 +6819,22 @@ fn value_has_output(value: &Value) -> bool {
                 };
                 // `reasoning_content` is produced output: a reasoning model that
                 // spent its whole budget thinking answered, it did not go silent.
-                for key in ["content", "reasoning_content", "tool_calls", "text", "refusal"] {
+                for key in [
+                    "content",
+                    "reasoning_content",
+                    "tool_calls",
+                    "text",
+                    "refusal",
+                    // Audio deltas and the legacy function_call shape are
+                    // objects, not strings/arrays: an audio-only stream
+                    // was held as "no output" and failed 502 unseen.
+                    "audio",
+                    "function_call",
+                ] {
                     match obj.get(key) {
                         Some(Value::String(v)) if !v.is_empty() => return true,
                         Some(Value::Array(v)) if !v.is_empty() => return true,
+                        Some(Value::Object(v)) if !v.is_empty() => return true,
                         _ => {}
                     }
                 }
@@ -6783,6 +7084,12 @@ fn reply_text_of(value: &Value) -> String {
                 };
                 append_reply_text(&mut out, obj.get("content"));
                 append_reply_text(&mut out, obj.get("reasoning_content"));
+                append_reply_text(&mut out, obj.get("refusal"));
+                // Transcript only: audio `data` is base64 payload, not
+                // reply text, and would inflate the usage estimate.
+                append_reply_text(&mut out, obj.get("audio").and_then(|a| a.get("transcript")));
+                append_reply_text(&mut out, obj.get("function_call").and_then(|f| f.get("name")));
+                append_reply_text(&mut out, obj.get("function_call").and_then(|f| f.get("arguments")));
                 if let Some(tcs) = obj.get("tool_calls").and_then(|t| t.as_array()) {
                     for tc in tcs {
                         append_reply_text(&mut out, tc.pointer("/function/name"));
@@ -7319,13 +7626,56 @@ async fn send_downstream(
     frame: Bytes,
     grace: Duration,
 ) -> bool {
-    if grace.is_zero() {
-        return tx.send(Ok(frame)).await.is_ok();
+    // Split large frames: the channel bounds frame count (32), so an
+    // unsplit 4MiB SSE event queued ~128MiB per slow client. SSE is a
+    // byte stream downstream; chunk boundaries are invisible.
+    const MAX_QUEUED_FRAME_BYTES: usize = 64 * 1024;
+    let mut rest = frame;
+    loop {
+        let piece = if rest.len() > MAX_QUEUED_FRAME_BYTES {
+            rest.split_to(MAX_QUEUED_FRAME_BYTES)
+        } else {
+            std::mem::take(&mut rest)
+        };
+        let sent = if grace.is_zero() {
+            tx.send(Ok(piece)).await.is_ok()
+        } else {
+            matches!(
+                tokio::time::timeout(grace, tx.send(Ok(piece))).await,
+                Ok(Ok(()))
+            )
+        };
+        if !sent || rest.is_empty() {
+            return sent;
+        }
     }
-    matches!(
-        tokio::time::timeout(grace, tx.send(Ok(frame))).await,
-        Ok(Ok(()))
-    )
+}
+
+/// Merge a later (possibly partial) stream usage chunk into the
+/// accumulated usage: nonzero fields win, zeros never erase counts an
+/// earlier chunk already reported.
+fn merge_stream_usage(
+    acc: &mut crate::state::TokenUsage,
+    next: crate::state::TokenUsage,
+) {
+    if next.prompt > 0 {
+        acc.prompt = next.prompt;
+    }
+    if next.completion > 0 {
+        acc.completion = next.completion;
+    }
+    if next.cache_read > 0 {
+        acc.cache_read = next.cache_read;
+    }
+    if next.cache_write > 0 {
+        acc.cache_write = next.cache_write;
+    }
+    if next.reasoning > 0 {
+        acc.reasoning = next.reasoning;
+    }
+    if next.neurons > 0.0 {
+        acc.neurons = next.neurons;
+    }
 }
 
 /// Pump upstream SSE → translated downstream SSE with keepalive heartbeats.
@@ -7363,12 +7713,13 @@ fn stream_response_pump(
     circuit_key: String,
     account_key: String,
     is_local: bool,
-    auth_type: crate::registry::AuthType,
+    _auth_type: crate::registry::AuthType,
     // Held until the pump exits so the spend reservation covers the
     // whole stream, not just admission.
     _spend_reservation: Option<
         std::sync::Arc<crate::server::security::SpendReservation>,
     >,
+    _inflight_guard: Option<std::sync::Arc<crate::router::circuit::InFlightGuard>>,
     include_usage: bool,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
@@ -7379,6 +7730,11 @@ fn stream_response_pump(
     let readiness_max = Duration::from_millis(state.effective_runtime_limits().stream_readiness_max_timeout_ms);
     let disconnect_grace = Duration::from_millis(state.effective_runtime_limits().disconnect_grace_ms);
 
+    // Task-locals do not cross spawn: carry the correlation id
+    // into the pump so its log row joins the access log/error body.
+    let request_id_for_log = crate::errors::CURRENT_REQUEST_ID
+        .try_with(|id| id.clone())
+        .unwrap_or_default();
     let state_for_log = state.clone();
     tokio::spawn(async move {
         // Stream outcome bookkeeping lives here, not at headers: a
@@ -7392,11 +7748,14 @@ fn stream_response_pump(
                     Some(started),
                 );
             } else {
-                state_for_log.circuits.record_failure(
+                // Model-scoped like the non-stream 5xx path: a dead
+                // stream on one id must not park sibling models.
+                state_for_log.circuits.record_account_model_failure(
+                    &provider,
+                    &model,
                     &circuit_key,
                     crate::errors::FailureKind::Server,
                     is_local,
-                    auth_type,
                 );
             }
             state_for_log.selection.record_outcome(
@@ -7434,8 +7793,12 @@ fn stream_response_pump(
         // A reply may carry only a tool call; that is output too, so the
         // emptiness check below must not call it a failed turn.
         let mut sent_tool_call = false;
-        let mut progress_reply_len = 0usize;
-        let mut progress_tool_call = false;
+        // Monotonic progress counter (output chunks), NOT reply-text
+        // length: reply_text is retention-capped at 1MiB, so past the
+        // cap length stopped growing and the idle timer killed streams
+        // that were still flowing.
+        let mut progress_chunks: u64 = 0;
+        let mut progress_marked: u64 = 0;
         // 200 until something proves otherwise. A mid-stream transport error
         // used to leave this at 200, so a stream that died halfway was logged
         // as a success and the combo-health page counted it as one.
@@ -7462,6 +7825,12 @@ fn stream_response_pump(
                 readiness_max,
             )),
         );
+        // Heartbeat is a pinned deadline re-armed only when a frame is
+        // actually sent downstream. Recreating sleep(heartbeat) each
+        // iteration let an upstream comment drip reset it forever: the
+        // client saw silence for the whole idle window.
+        let mut heartbeat_deadline: std::pin::Pin<Box<tokio::time::Sleep>> =
+            Box::pin(tokio::time::sleep(heartbeat));
         // Labeled: a client disconnect is discovered deep inside nested
         // loops (parser → chunk → frame) and a bare `break` there would only
         // leave the innermost one, letting the pump keep hammering a dead
@@ -7499,7 +7868,7 @@ fn stream_response_pump(
                 // the readiness wait is noticed before that wait ends.
                 // A zero interval disables heartbeats instead of
                 // flooding the client with keepalives.
-                _ = tokio::time::sleep(heartbeat), if !heartbeat.is_zero() => {
+                _ = &mut heartbeat_deadline, if !heartbeat.is_zero() => {
                     if !send_downstream(&tx, frame_keepalive(), disconnect_grace).await {
                         // Client gone: break rather than return, so the entry
                         // at the tail still records what happened — otherwise
@@ -7507,9 +7876,17 @@ fn stream_response_pump(
                         upstream_status = 499;
                         break;
                     }
+                    heartbeat_deadline = Box::pin(tokio::time::sleep(heartbeat));
                     // A keepalive is not progress: the gap timer keeps
                     // running underneath it.
                     continue;
+                }
+                // Client disconnect noticed at once, not on the next
+                // frame/heartbeat: with heartbeats disabled and a silent
+                // upstream the permit/reservation were held to idle expiry.
+                _ = tx.closed() => {
+                    upstream_status = 499;
+                    break;
                 }
                 _ = &mut gap_deadline => {
                     timed_out = true;
@@ -7519,6 +7896,7 @@ fn stream_response_pump(
             match next {
                 None => break,
                 Some(Ok(buf)) => {
+                    let mut sent_downstream = false;
                     let events = match parser.feed(&buf) {
                         Ok(events) => events,
                         Err(e) => {
@@ -7537,6 +7915,9 @@ fn stream_response_pump(
                         // full idle window for a close that may never come.
                         let terminal = up.is_terminal(&ev);
                         for mut chunk in up.translate(&ev, &model) {
+                            if value_has_output(&chunk) {
+                                progress_chunks += 1;
+                            }
                             let u = crate::state::usage_from_value(&chunk);
                             if !include_usage {
                                 if let Some(obj) = chunk.as_object_mut() {
@@ -7544,7 +7925,7 @@ fn stream_response_pump(
                                 }
                             }
                             if !u.is_zero() {
-                                usage = u;
+                                merge_stream_usage(&mut usage, u);
                             }
                             push_bounded_reply_text(&mut reply_text, &reply_text_of(&chunk));
                             if !sent_tool_call && chunk_has_tool_call(&chunk) {
@@ -7557,6 +7938,7 @@ fn stream_response_pump(
                                     // before this one, then stream normally.
                                     for held in buffered.drain(..) {
                                         for frame in down.emit(&held) {
+                                            sent_downstream = true;
                                             if !send_downstream(&tx, frame, disconnect_grace).await {
                                                 upstream_status = 499;
                                                 break 'pump;
@@ -7589,6 +7971,7 @@ fn stream_response_pump(
                             // legitimate and must reach the client, so they take
                             // the same emit path.
                             for frame in down.emit(&chunk) {
+                                sent_downstream = true;
                                 if !send_downstream(&tx, frame, disconnect_grace).await {
                                     upstream_status = 499;
                                     break 'pump;
@@ -7614,12 +7997,13 @@ fn stream_response_pump(
                     // (new reply text / tool call) re-arms the idle
                     // timer: a keepalive-comment drip must not hold the
                     // stream and its permit forever.
+                    if sent_downstream && !heartbeat.is_zero() {
+                        heartbeat_deadline =
+                            Box::pin(tokio::time::sleep(heartbeat));
+                    }
                     if saw_output {
-                        if reply_text.len() > progress_reply_len
-                            || (sent_tool_call && !progress_tool_call)
-                        {
-                            progress_reply_len = reply_text.len();
-                            progress_tool_call = sent_tool_call;
+                        if progress_chunks > progress_marked {
+                            progress_marked = progress_chunks;
                             gap_deadline = Box::pin(tokio::time::sleep(idle));
                         }
                     } else {
@@ -7691,6 +8075,7 @@ fn stream_response_pump(
                 neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
+                request_id: request_id_for_log.clone(),
             });
             return;
         }
@@ -7750,6 +8135,7 @@ fn stream_response_pump(
                 neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
+                request_id: request_id_for_log.clone(),
             });
             return;
         }
@@ -7774,12 +8160,9 @@ fn stream_response_pump(
                 disconnect_grace,
             )
             .await;
-            // `[DONE]` only exists on the OpenAI-shaped wires; Anthropic
-            // and Responses clients get the error frame and the close.
-            if matches!(down, InboundSink::Openai | InboundSink::Completions) {
-                let _ =
-                    send_downstream(&tx, frame_data(DONE_MARKER), disconnect_grace).await;
-            }
+            // Consistent failure tail: error frame, no [DONE] —
+            // same as timeout/mid-stream error. [DONE] after an
+            // error read as a clean finish to strict clients.
             if let Some(permit) = &quota_permit {
                 permit.release(usage.prompt, 0);
             }
@@ -7813,6 +8196,7 @@ fn stream_response_pump(
                 neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
+                request_id: request_id_for_log.clone(),
             });
             return;
 
@@ -7868,7 +8252,21 @@ fn stream_response_pump(
         if let Some(permit) = &quota_permit {
             permit.release(usage.prompt, usage.completion);
         }
-        record_stream_outcome(upstream_status == 200 && saw_output);
+        if upstream_status != 499 {
+            record_stream_outcome(upstream_status == 200 && saw_output);
+        }
+        if upstream_status == 200 && saw_output {
+            let now = crate::router::quota::now_ms();
+            state_for_log.ratelimit.record_success_since(
+                &provider,
+                &model,
+                &account_key,
+                usage.prompt.saturating_add(usage.completion),
+                None,
+                now,
+                now.saturating_sub(started.elapsed().as_millis() as u64),
+            );
+        }
 
         // Streams report usage only on their final chunk, so the entry is written
         // here — after completion — instead of in the dispatcher.
@@ -7901,6 +8299,7 @@ fn stream_response_pump(
             neurons: usage.neurons,
             stream: true,
             selection_reason: selection_reason.clone(),
+            request_id: request_id_for_log.clone(),
         });
     });
 
@@ -7946,8 +8345,11 @@ async fn accumulate_stream_json(
         if eof_flushed {
             break;
         }
+        // Same progress rule as the pump: after first output only real
+        // output re-arms the idle budget. Recreating timeout(idle) per
+        // byte let a comment drip hold a non-stream request forever.
         let budget = if saw_output {
-            idle
+            (last_progress + idle).saturating_duration_since(std::time::Instant::now())
         } else {
             readiness_remaining(stream_started, last_progress, readiness, readiness_max)
         };
@@ -7972,7 +8374,9 @@ async fn accumulate_stream_json(
             Ok(Some(Err(e))) => return Err(ApiError::upstream_read_error(&e)),
             Ok(Some(Ok(buf))) => buf,
         };
-        last_progress = std::time::Instant::now();
+        if !saw_output {
+            last_progress = std::time::Instant::now();
+        }
         let events = parser
             .feed(&buf)
             .map_err(|e| ApiError::new(502, e.to_string()))?;
@@ -7994,6 +8398,7 @@ async fn accumulate_stream_json(
                 }
                 if value_has_output(&chunk) {
                     saw_output = true;
+                    last_progress = std::time::Instant::now();
                 }
                 acc.fold(&chunk);
                 if acc.overflowed {
@@ -12632,6 +13037,26 @@ mod reasoning_only_output {
             claude_wire["messages"][0]["content"][0]["content"],
             "(no output)"
         );
+    }
+
+    #[test]
+    fn empty_tool_choice_is_auto_not_400() {
+        for tc in [
+            json!(""),
+            json!({"type": "function", "function": {"name": ""}}),
+            json!({"type": "tool", "name": ""}),
+            json!({"type": "function"}),
+        ] {
+            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "tool_choice": tc});
+            assert!(validate_chat_request(Format::OpenAI, &body).is_ok(), "{body}");
+            normalize_empty_tool_choice(&mut body);
+            assert_eq!(body["tool_choice"], "auto", "{body}");
+        }
+        // A named choice is untouched.
+        let mut body = json!({"tool_choice": {"type": "function", "function": {"name": "f"}}});
+        normalize_empty_tool_choice(&mut body);
+        assert_eq!(body["tool_choice"]["function"]["name"], "f");
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub fn instance_id() -> &'static str {
 }
 
 fn identity_headers() -> HeaderMap {
-    let mut headers = HeaderMap::new();
+    let mut headers = no_store(HeaderMap::new());
     headers.insert("x-omniroute-service", HeaderValue::from_static(SERVICE));
     headers.insert(
         "x-omniroute-version",
@@ -63,13 +63,33 @@ fn wants_json(headers: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .map(|accept| {
             accept.split(',').any(|part| {
-                part.split(';')
+                let mut params = part.split(';');
+                let mime_ok = params
                     .next()
                     .map(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                // `application/json;q=0` explicitly refuses JSON.
+                let refused = params.any(|param| {
+                    param
+                        .trim()
+                        .strip_prefix("q=")
+                        .and_then(|q| q.trim().parse::<f32>().ok())
+                        .is_some_and(|q| q <= 0.0)
+                });
+                mime_ok && !refused
             })
         })
         .unwrap_or(false)
+}
+
+fn no_store(mut headers: HeaderMap) -> HeaderMap {
+    // Health answers must never be served from a cache/SW: a cached
+    // "ok" during an outage is a false all-clear.
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers
 }
 
 fn identity_json(status: &str) -> serde_json::Value {
@@ -78,6 +98,7 @@ fn identity_json(status: &str) -> serde_json::Value {
         "status": status,
         "service": SERVICE,
         "version": crate::VERSION,
+        "build": crate::BUILD_ID,
         "instance_id": instance_id(),
     })
 }
@@ -105,24 +126,30 @@ fn readiness(backend: &str, dropped: u64) -> (bool, bool) {
     (ready, degraded)
 }
 
+/// The one readiness verdict every health endpoint shares: writer
+/// health plus data-dir writability plus auth/key store load errors.
+/// A corrupt store is not ready (login/inference would fail closed
+/// while probes stayed green); degraded-but-serving stays 200.
+fn full_readiness(state: &AppState) -> (bool, bool, bool, bool) {
+    let writer = state.history_stats();
+    let (mut ready, mut degraded) = readiness(writer.backend, writer.dropped);
+    let data_dir_ok = std::fs::metadata(&state.config.data_dir)
+        .is_ok_and(|m| m.is_dir() && !m.permissions().readonly());
+    let store_error = state.auth.load_error().is_some() || state.api_keys.load_error().is_some();
+    if !data_dir_ok || store_error {
+        ready = false;
+        degraded = true;
+    }
+    (ready, degraded, data_dir_ok, store_error)
+}
+
 /// `GET /readyz` → readiness, distinct from `/healthz` liveness:
 /// 200 `ok\n` when ready (JSON checks payload on request), 503 when
 /// a dependency the gateway needs is down (history writer disabled).
 pub async fn readyz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let writer = state.history_stats();
-    let (mut ready, mut degraded) = readiness(writer.backend, writer.dropped);
-    // A deleted/read-only data dir or a corrupt auth/key store is not
-    // "ready": writes would vanish or fail while probes stay green.
-    let data_dir_ok = std::fs::metadata(&state.config.data_dir)
-        .is_ok_and(|m| m.is_dir() && !m.permissions().readonly());
-    let store_error = state.auth.load_error().is_some() || state.api_keys.load_error().is_some();
-    if !data_dir_ok {
-        ready = false;
-        degraded = true;
-    }
-    if store_error {
-        degraded = true;
-    }
+    let (ready, degraded, data_dir_ok, store_error) = full_readiness(&state);
+    let (writer_ready, writer_degraded) = readiness(writer.backend, writer.dropped);
     let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     if wants_json(&headers) {
         let mut body = identity_json(if ready { "ready" } else { "not_ready" });
@@ -134,10 +161,11 @@ pub async fn readyz(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
                 "backend": writer.backend,
                 "written": writer.written,
                 "dropped": writer.dropped,
-                "healthy": ready,
-                "degraded": degraded,
+                // Per-check fields describe their own check: a corrupt
+                // auth store must not make the writer report unhealthy.
+                "healthy": writer_ready,
+                "degraded": writer_degraded,
             },
-            "providers_with_keys": state.providers_with_keys().len(),
             "data_dir": { "present_writable": data_dir_ok },
             "stores": { "load_error": store_error },
         });
@@ -160,24 +188,31 @@ pub async fn livez() -> Response {
 }
 
 /// `GET /api/health` → JSON status (identity fields are additive).
+/// Same verdict as `/readyz`: a supervisor polling this documented
+/// path must not get a false all-clear during an outage.
 pub async fn api_health(State(state): State<Arc<AppState>>) -> Response {
-    let _ = state;
-    (
-        StatusCode::OK,
-        identity_headers(),
-        axum::Json(identity_json("healthy")),
-    )
-        .into_response()
+    let (ready, degraded, _, _) = full_readiness(&state);
+    let mut body = identity_json(if ready { "healthy" } else { "not_ready" });
+    body["ok"] = json!(ready);
+    body["ready"] = json!(ready);
+    body["degraded"] = json!(degraded);
+    let status = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (status, identity_headers(), axum::Json(body)).into_response()
 }
 
 /// `GET /api/health/ping` → store-readiness probe: pong only when the
 /// history store is persisting (same verdict as `/readyz`).
 pub async fn api_health_ping(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let writer = state.history_stats();
-    let (ready, degraded) = readiness(writer.backend, writer.dropped);
+    let (ready, degraded, _, _) = full_readiness(&state);
     let status = if ready { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
     (
         status,
+        no_store(HeaderMap::new()),
         axum::Json(json!({
             "ok": ready,
             "pong": ready,
@@ -204,6 +239,8 @@ mod tests {
         assert!(wants_json(&accept("Application/JSON; charset=utf-8")));
         // Default probes (curl/reqwest/browsers/systemd) keep `ok\n`.
         assert!(!wants_json(&accept("*/*")));
+        assert!(!wants_json(&accept("application/json;q=0")));
+        assert!(wants_json(&accept("application/json;q=0.5")));
         assert!(!wants_json(&accept("text/html,application/xhtml+xml")));
         assert!(!wants_json(&HeaderMap::new()));
     }

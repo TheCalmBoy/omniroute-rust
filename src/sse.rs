@@ -3,6 +3,9 @@
 //!
 //! Frames are `<event: name>\ndata: payload\n\n`; keepalive uses an SSE
 //! comment `: keepalive` which every compliant client ignores.
+//! Upstream `id:`/`retry:` fields are parsed-and-dropped and inbound
+//! `Last-Event-ID` resume is not supported: a gateway stream cannot
+//! resume an upstream generation, so clients restart the request.
 
 use bytes::Bytes;
 use serde_json::Value;
@@ -55,6 +58,10 @@ pub struct SseParser {
     /// not a line ending plus a blank line (which would dispatch the
     /// event early and split multi-line data).
     skip_lf: bool,
+    /// A BOM is framing only before the very first line; stripping it
+    /// from every line corrupted payloads that legitimately start a
+    /// line with U+FEFF.
+    saw_first_line: bool,
 }
 
 impl SseParser {
@@ -130,7 +137,12 @@ impl SseParser {
     fn process_line(&mut self, line: &str, events: &mut Vec<SseEvent>) -> Result<(), SseError> {
         // A UTF-8 BOM before the first field is framing, not content:
         // left in place it hides the first `data:`/`event:` line.
-        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
+        let line = if self.saw_first_line {
+            line
+        } else {
+            self.saw_first_line = true;
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        };
         if line.is_empty() {
             if self.saw_data {
                 events.push(SseEvent {
@@ -202,10 +214,16 @@ impl SseParser {
 
 /// Serialize one `data:` frame.
 pub fn frame_data(payload: &str) -> Bytes {
+    // Multi-line payloads need one `data:` line per payload line: a
+    // raw newline inside a single data line terminates the event
+    // early for compliant parsers.
     let mut out = Vec::with_capacity(payload.len() + 8);
-    out.extend_from_slice(b"data: ");
-    out.extend_from_slice(payload.as_bytes());
-    out.extend_from_slice(b"\n\n");
+    for line in payload.split('\n') {
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line.trim_end_matches('\r').as_bytes());
+        out.extend_from_slice(b"\n");
+    }
+    out.extend_from_slice(b"\n");
     Bytes::from(out)
 }
 
@@ -214,9 +232,13 @@ pub fn frame_event(event: &str, payload: &str) -> Bytes {
     let mut out = Vec::with_capacity(event.len() + payload.len() + 16);
     out.extend_from_slice(b"event: ");
     out.extend_from_slice(event.as_bytes());
-    out.extend_from_slice(b"\ndata: ");
-    out.extend_from_slice(payload.as_bytes());
-    out.extend_from_slice(b"\n\n");
+    out.extend_from_slice(b"\n");
+    for line in payload.split('\n') {
+        out.extend_from_slice(b"data: ");
+        out.extend_from_slice(line.trim_end_matches('\r').as_bytes());
+        out.extend_from_slice(b"\n");
+    }
+    out.extend_from_slice(b"\n");
     Bytes::from(out)
 }
 
@@ -468,5 +490,25 @@ mod cross_chunk_utf8_tests {
         }
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data, "{\"a\":1}");
+    }
+
+    #[test]
+    fn roxy3_frame_data_splits_multiline_payload() {
+        let frame = frame_data("line1\nline2");
+        assert_eq!(&frame[..], b"data: line1\ndata: line2\n\n");
+        // Round-trip through the parser.
+        let mut p = SseParser::default();
+        let evs = p.feed(&frame).unwrap();
+        assert_eq!(evs[0].data, "line1\nline2");
+    }
+
+    #[test]
+    fn roxy3_bom_only_stripped_on_first_line() {
+        let mut p = SseParser::default();
+        let evs = p
+            .feed("\u{feff}data: a\n\ndata: \u{feff}b\n\n".as_bytes())
+            .unwrap();
+        assert_eq!(evs[0].data, "a");
+        assert_eq!(evs[1].data, "\u{feff}b");
     }
 }

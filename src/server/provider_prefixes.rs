@@ -211,6 +211,22 @@ impl ProviderPrefixStore {
         }
     }
 
+    pub fn reload(&self) {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                if let Ok(value) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
+                    *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = value;
+                    self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
+                self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Err(_) => {}
+        }
+    }
+
     pub fn overrides(&self) -> BTreeMap<String, String> {
         self.overrides
             .read()

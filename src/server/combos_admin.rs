@@ -662,12 +662,20 @@ impl ComboStore {
     }
 
     pub fn reload(&self) {
-        if let Ok(text) = std::fs::read_to_string(&self.path) {
-            if let Ok(combos) = serde_json::from_str::<Vec<ManagedCombo>>(&text) {
-                *self.combos.write().unwrap_or_else(|e| e.into_inner()) = combos;
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                if let Ok(combos) = serde_json::from_str::<Vec<ManagedCombo>>(&text) {
+                    *self.combos.write().unwrap_or_else(|e| e.into_inner()) = combos;
+                    self.generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.combos.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
                 self.generation
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
+            Err(_) => {}
         }
     }
 
@@ -863,6 +871,20 @@ impl QuotaStore {
             path,
             load_error,
             write_blocked,
+        }
+    }
+
+    pub fn reload(&self) {
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                if let Ok(value) = serde_json::from_str::<Vec<QuotaOverride>>(&text) {
+                    *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = value;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
+            }
+            Err(_) => {}
         }
     }
 

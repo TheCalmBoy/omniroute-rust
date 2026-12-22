@@ -3081,7 +3081,7 @@ PAGES.storage = {
       <div class="ui-card-head"><h2 id="st2-maintenance-h">${esc(sw('maintenance', 'Maintenance'))}</h2></div>
       <div class="ui-card-body">
         <label class="st-check" for="st2-allow-redacted"><input type="checkbox" id="st2-allow-redacted" aria-describedby="st2-maintenance-note"> ${esc(sw('allowRedacted', 'Allow restoring redacted backups'))}</label>
-        <p class="muted small st-note" id="st2-maintenance-note">${esc(sw('maintenanceNote', 'Only enable this to restore a redacted backup. Its masked placeholders will replace live secrets.'))}</p>
+        <p class="muted small st-note" id="st2-maintenance-note">${esc(sw('maintenanceNote', 'Only enable this to restore a redacted backup. Placeholder secrets are disabled or cleared on restore, and the dashboard password stays locked until reset.'))}</p>
         <div class="st-actions"><button type="button" class="ui-btn danger" id="st2-quit">${esc(sw('stop', 'Stop service'))}</button></div>
       </div>
     </section>
@@ -3269,7 +3269,7 @@ PAGES.storage = {
                   return;
                 }
                 if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'),
-                  `Restore snapshot ${label} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholders replace live secrets' : ', secrets and history included'})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
+                  `Restore snapshot ${label} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholder secrets are disabled/cleared, password locked until reset' : ', secrets and history included'})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
                   sw('restore', 'Restore')))) return;
                 b.disabled = true;
                 if (act === 'download') {
@@ -3640,7 +3640,7 @@ PAGES.storage = {
       }
       const sensitive = docs.filter((name) => ['dashboard-auth.json', 'api-keys.json', 'settings.json'].includes(name));
       const text = (redactedSecrets
-        ? 'This backup is redacted. Restoring it will write placeholders over live credentials. '
+        ? 'This backup is redacted. Restoring it disables placeholder keys, clears placeholder secrets, and locks the dashboard password until reset. '
         : '')
         + `Restore these ${docs.length} document${docs.length === 1 ? '' : 's'} over the live ones: ${docs.join(', ')}. Unticked documents stay untouched.`
         + (sensitive.length

@@ -453,7 +453,35 @@ impl QuotaLimits {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        match serde_json::from_str(&text) {
+        match serde_json::from_str::<Self>(&text).and_then(|mut limits| {
+            // Stored 0 is the document spelling for unlimited; a
+            // hand-edited rpm:0 must not brick the account forever.
+            let sanitize = |set: &mut LimitSet| {
+                for slot in [
+                    &mut set.rps, &mut set.tps, &mut set.rpm, &mut set.tpm,
+                    &mut set.rph, &mut set.tph, &mut set.rpd, &mut set.tpd,
+                    &mut set.rpw, &mut set.tpw, &mut set.rp_month, &mut set.tp_month,
+                ] {
+                    if *slot == Some(0) {
+                        *slot = None;
+                    }
+                }
+            };
+            for set in limits.provider_defaults.values_mut() {
+                sanitize(set);
+            }
+            for set in limits.accounts.values_mut() {
+                sanitize(set);
+            }
+            for pool in &mut limits.pools {
+                sanitize(&mut pool.limits);
+            }
+            limits.queue_wait_ms = limits.queue_wait_ms.min(300_000);
+            limits
+                .validate()
+                .map(|()| limits)
+                .map_err(serde::de::Error::custom)
+        }) {
             Ok(limits) => limits,
             Err(error) => {
                 let quarantine =
@@ -557,8 +585,8 @@ pub enum Verdict {
 /// Settle it with [`Permit::release`] so token usage is recorded and the
 /// in-flight slot is returned. Settlement is exactly-once across every clone
 /// and every exit path: the first `release` wins, later ones are no-ops, and
-/// dropping the *last* clone without releasing still returns the slot (zero
-/// tokens, reservation refunded), so a cancelled request or an aborted
+/// dropping the *last* clone without releasing still returns the slot
+/// (settling the admission estimate), so a cancelled request or an aborted
 /// stream pump cannot wedge the account. Cloning is how a streaming response
 /// keeps the slot for the pump's whole lifetime while the dispatcher that
 /// admitted it moves on: the dispatcher's clone dropping settles nothing
@@ -569,6 +597,10 @@ pub struct Permit {
     /// account's own set plus every pool containing it. Empty = untracked.
     charges: Vec<PermitCharge>,
     released: AtomicBool,
+    /// Admission estimate, settled on Drop when no explicit release
+    /// happened (aborted pump/task): the upstream may well have
+    /// billed, so refunding to zero silently lost the usage.
+    reserved_tokens: u64,
 }
 
 /// One budget set's slice of a [`Permit`].
@@ -661,6 +693,7 @@ impl Permit {
             tracker,
             charges: Vec::new(),
             released: AtomicBool::new(false),
+            reserved_tokens: 0,
         })
     }
 }
@@ -669,7 +702,7 @@ impl Drop for Permit {
     fn drop(&mut self) {
         if !self.released.load(Ordering::SeqCst) {
             let now = now_ms();
-            self.release_at(now, 0, 0);
+            self.release_at(now, self.reserved_tokens, 0);
         }
     }
 }
@@ -698,6 +731,18 @@ struct PersistedCounter {
     anchor_ms: u64,
     span: usize,
     month_anchor_day: Option<u32>,
+    // Shape identity beyond the window grid. Absent in files written
+    // before these fields existed: unit/rate default to the historic
+    // tokens meaning and metric is derived from the limit name, so a
+    // default-unit counter restores matching its live shape while a
+    // converted-unit counter mismatches and resets instead of being
+    // reinterpreted in the wrong units.
+    #[serde(default)]
+    unit: QuotaUnit,
+    #[serde(default)]
+    rate_bits: u64,
+    #[serde(default)]
+    requests_metric: Option<bool>,
     buckets: Vec<(i64, u64)>,
 }
 
@@ -847,6 +892,14 @@ impl QuotaTracker {
                     anchor_ms: counter.anchor_ms,
                     span: counter.span.clamp(1, 1024),
                     month_anchor_day: counter.month_anchor_day,
+                    unit: counter.unit,
+                    rate_bits: counter.rate_bits,
+                    metric: match counter.requests_metric {
+                        Some(true) => Metric::Requests,
+                        Some(false) => Metric::Tokens,
+                        None if static_name.starts_with('r') => Metric::Requests,
+                        None => Metric::Tokens,
+                    },
                 };
                 let probe = Counter::with_ring(shape, Ring::with_len(shape.span));
                 let current = probe.key(now);
@@ -923,6 +976,11 @@ impl QuotaTracker {
                                                 anchor_ms: counter.shape.anchor_ms,
                                                 span: counter.shape.span,
                                                 month_anchor_day: counter.shape.month_anchor_day,
+                                                unit: counter.shape.unit,
+                                                rate_bits: counter.shape.rate_bits,
+                                                requests_metric: Some(
+                                                    counter.shape.metric == Metric::Requests,
+                                                ),
                                                 buckets: counter
                                                     .ring
                                                     .buckets
@@ -1125,6 +1183,7 @@ impl QuotaTracker {
             tracker: self.clone(),
             charges,
             released: AtomicBool::new(false),
+            reserved_tokens,
         })
     }
 
@@ -1191,6 +1250,7 @@ impl QuotaTracker {
             tracker: self.clone(),
             charges,
             released: AtomicBool::new(false),
+            reserved_tokens,
         }))
     }
 
@@ -1754,6 +1814,11 @@ struct Shape {
     anchor_ms: u64,
     span: usize,
     month_anchor_day: Option<u32>,
+    /// Unit/rate are part of the counter's meaning: changing them
+    /// must reset, not reinterpret old charges in new units.
+    unit: QuotaUnit,
+    rate_bits: u64,
+    metric: Metric,
 }
 
 impl Shape {
@@ -1764,6 +1829,9 @@ impl Shape {
             anchor_ms: limiter.anchor_ms,
             span: limiter.span,
             month_anchor_day: limiter.month_anchor_day,
+            unit: limiter.unit,
+            rate_bits: limiter.units_per_1k_tokens.to_bits(),
+            metric: limiter.metric,
         }
     }
 }
@@ -3097,6 +3165,9 @@ mod tests {
             anchor_ms: 0,
             span: 601,
             month_anchor_day: None,
+            unit: QuotaUnit::Tokens,
+            rate_bits: 0,
+            metric: Metric::Tokens,
         };
         let mut counter = Counter::with_ring(shape, Ring::with_len(shape.span));
         let brute = |counter: &Counter, now_ms: u64| {

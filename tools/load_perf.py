@@ -484,14 +484,24 @@ def main():
         OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE="false",
         OMNIROUTE_ARTIFICIAL_ANALYSIS_AUTOUPDATE="false",
     )
+    # Gateway logs go to a file, never an undrained PIPE: the
+    # per-request INFO log fills a 64KB pipe buffer a few hundred
+    # requests into the hammer phase, after which every gateway
+    # thread blocks writing its log line and the gate measures a
+    # pipe deadlock instead of the gateway (2026-12-22: perf job
+    # hit its 20m timeout twice on the Roxy3 integration head).
+    log_path = os.path.join(data_dir, "gateway.log")
+    log_file = open(log_path, "wb")
     proc = subprocess.Popen(
         [args.binary, "serve", "--port", str(port), "--no-open"],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        env=env, stdout=log_file, stderr=subprocess.STDOUT)
     try:
         deadline = time.time() + 60
         while True:
             if proc.poll() is not None:
-                print(proc.stdout.read().decode(errors="replace")[-4000:])
+                log_file.flush()
+                with open(log_path, "rb") as f:
+                    print(f.read().decode(errors="replace")[-4000:])
                 return 2
             try:
                 status, *_ = request(port, "/healthz")
@@ -678,6 +688,7 @@ def main():
         except subprocess.TimeoutExpired:
             proc.kill()
         mock.shutdown()
+        log_file.close()
         shutil.rmtree(data_dir, ignore_errors=True)
 
 if __name__ == "__main__":

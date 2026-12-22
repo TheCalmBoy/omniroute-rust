@@ -831,6 +831,18 @@ pub fn install(index: Index) {
     *shared().write().unwrap_or_else(|poison| poison.into_inner()) = std::sync::Arc::new(index);
 }
 
+/// Whether the active index carries any pricing at all. The built-in
+/// snapshot has none, so `false` means no models.dev refresh (or priced
+/// disk cache) has ever landed — spend-cap refusals must say that
+/// instead of blaming each model for having no published price.
+pub fn has_pricing() -> bool {
+    shared()
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .priced_row_count()
+        > 0
+}
+
 /// Model ids currently resolvable (built-in snapshot until a refresh lands).
 pub fn model_count() -> usize {
     shared().read().unwrap_or_else(|poison| poison.into_inner()).model_count()
@@ -946,11 +958,11 @@ pub fn spawn_background(data_dir: std::path::PathBuf, ttl_hours: u64, url: Strin
             if first || stale {
                 match refresh(&client, &url, &data_dir).await {
                     Ok((rows, _)) => {
-                        tracing::info!("model catalog refreshed: {rows} rows from {url}");
+                        tracing::info!("model catalog refreshed: {rows} rows from {}", crate::redact_url_for_log(&url));
                         first = false;
                     }
                     Err(error) => {
-                        tracing::warn!("model catalog refresh failed ({url}): {error}");
+                        tracing::warn!("model catalog refresh failed ({}): {error}", crate::redact_url_for_log(&url));
                         // Retry sooner after a failure, but never hot-loop.
                         if !first {
                             tokio::time::sleep(std::time::Duration::from_secs(300)).await;

@@ -893,7 +893,18 @@ pub async fn patch_settings(
             "compression_defaults", "prompt_cache", "proxy_defaults",
             "provider_defaults", "ui", "log_retention", "selection",
             "runtime_limits", "security", "current_password", "unfreeze_groups",
+            "schema_version", "updated_at_ms", "live_groups", "timeouts_ms",
         ];
+        if raw
+            .get("schema_version")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|v| v > 1)
+        {
+            return bad_request(
+                "settings schema_version is newer than this build understands; refusing to patch"
+                    .into(),
+            );
+        }
         match raw.as_object() {
             Some(object) if !object.is_empty() => {
                 for key in object.keys() {
@@ -911,6 +922,9 @@ pub async fn patch_settings(
         let mut raw: serde_json::Value =
             serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         if let Some(object) = raw.as_object_mut() {
+            for meta in ["schema_version", "updated_at_ms", "live_groups", "timeouts_ms"] {
+                object.remove(meta);
+            }
             object.retain(|_, v| !v.as_object().is_some_and(|o| o.is_empty()));
             if object.is_empty() {
                 let mut doc = store(&state).load();
@@ -931,6 +945,12 @@ pub async fn patch_settings(
     // Validate the *result*, not just the patch: merge first onto a scratch
     // copy so a patch cannot produce an internally inconsistent document.
     let mut next = store(&state).load();
+    if next.schema_version > 1 {
+        return bad_request(
+            "stored settings schema is newer than this build understands; refusing to patch"
+                .into(),
+        );
+    }
     if let Some(c) = &patch.compression_defaults {
         // ultra_* belong to the removed ultra engine. Reject *changing*
         // them (that would be a silent no-op), but accept a GET→PATCH
@@ -1027,8 +1047,8 @@ pub async fn patch_settings(
     }
 }
 
-/// `POST /v1/settings` — replace the whole document. The body is a complete
-/// `Settings`; absent groups fall back to their defaults.
+/// `POST /v1/settings` — replace the whole document. The body must be a
+/// complete `Settings` carrying every group; partial updates use PATCH.
 pub async fn replace_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1058,9 +1078,25 @@ pub async fn replace_settings(
                     return bad_request(format!("unknown settings field '{key}'"));
                 }
             }
-            if !object.keys().any(|k| KNOWN[1..10].contains(&k.as_str())) {
+            let missing: Vec<&str> = KNOWN[1..10]
+                .iter()
+                .copied()
+                .filter(|group| !object.contains_key(*group))
+                .collect();
+            if !missing.is_empty() {
+                return bad_request(format!(
+                    "settings replace must carry every settings group (missing: {}); use PATCH for a partial update",
+                    missing.join(", ")
+                ));
+            }
+            if object
+                .get("schema_version")
+                .and_then(|v| v.as_u64())
+                .is_some_and(|v| v > 1)
+            {
                 return bad_request(
-                    "settings replace must carry at least one settings group".into(),
+                    "settings schema_version is newer than this build understands; refusing to replace"
+                        .into(),
                 );
             }
         }

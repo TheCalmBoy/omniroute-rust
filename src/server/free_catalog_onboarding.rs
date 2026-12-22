@@ -1747,6 +1747,7 @@ async fn run(
     conn.api_key = effective_key.clone();
     conn.base_url = base_url.clone();
     conn.allow_internal = Some(req.allow_internal);
+    conn.allow_internal_inferred = false;
     conn.proxy_url = proxy_url.clone();
     conn.enabled = enabled;
     if conn.created_at_ms == 0 {

@@ -19,17 +19,46 @@ struct PidRecord {
     pid: i32,
     start_ticks: Option<u64>,
     exe: Option<String>,
+    port: Option<u16>,
+    instance: Option<String>,
+    stop_token: Option<String>,
+}
+
+fn parse_pid_record(text: &str) -> Option<PidRecord> {
+    let mut lines = text.lines();
+    let first = lines.next()?;
+    let mut parts = first.splitn(3, char::is_whitespace);
+    let pid: i32 = parts.next()?.trim().parse().ok()?;
+    let start_ticks = parts.next().and_then(|v| v.trim().parse().ok());
+    let exe = parts
+        .next()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let mut record = PidRecord {
+        pid,
+        start_ticks,
+        exe,
+        port: None,
+        instance: None,
+        stop_token: None,
+    };
+    for line in lines {
+        for field in line.split_whitespace() {
+            if let Some((key, value)) = field.split_once('=') {
+                match key {
+                    "port" => record.port = value.parse().ok(),
+                    "instance" => record.instance = Some(value.to_string()),
+                    "stop_token" => record.stop_token = Some(value.to_string()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Some(record)
 }
 
 fn read_pid_record() -> Option<PidRecord> {
-    let text = std::fs::read_to_string(pid_file()).ok()?;
-    let mut parts = text.split_whitespace();
-    let pid: i32 = parts.next()?.parse().ok()?;
-    Some(PidRecord {
-        pid,
-        start_ticks: parts.next().and_then(|v| v.parse().ok()),
-        exe: parts.next().map(str::to_string),
-    })
+    parse_pid_record(&std::fs::read_to_string(pid_file()).ok()?)
 }
 
 fn proc_start_ticks(pid: i32) -> Option<u64> {
@@ -39,15 +68,25 @@ fn proc_start_ticks(pid: i32) -> Option<u64> {
     rest.split_whitespace().nth(19)?.parse().ok()
 }
 
-fn proc_cmdline(pid: i32) -> Option<String> {
+fn proc_argv(pid: i32) -> Option<Vec<String>> {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
     Some(
         raw.split(|b| *b == 0)
             .filter(|p| !p.is_empty())
             .map(|p| String::from_utf8_lossy(p).into_owned())
-            .collect::<Vec<_>>()
-            .join(" "),
+            .collect(),
     )
+}
+
+fn cmdline_matches(argv: &[String], exe: Option<&str>) -> bool {
+    let Some(argv0) = argv.first() else {
+        return false;
+    };
+    if let Some(exe) = exe.filter(|e| !e.is_empty()) {
+        return argv0 == exe;
+    }
+    let base = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
+    matches!(base, "omniroute" | "omniroute-rust")
 }
 
 /// Identity check before signalling: pid must be >1, alive, start-time
@@ -66,39 +105,56 @@ fn verify_pid_identity(record: &PidRecord) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(expected) = record.start_ticks {
-            match proc_start_ticks(record.pid) {
-                Some(actual) if actual == expected => {}
-                _ => {
-                    return Err(format!(
-                        "pid {} start time does not match pidfile (pid reused?); refusing to signal",
-                        record.pid
-                    ))
-                }
+        let expected = record.start_ticks.filter(|ticks| *ticks > 0).ok_or_else(|| {
+            format!(
+                "pidfile for pid {} has no start time (legacy record); refusing to signal — use the dashboard service stop or verify the pid manually",
+                record.pid
+            )
+        })?;
+        match proc_start_ticks(record.pid) {
+            Some(actual) if actual == expected => {}
+            _ => {
+                return Err(format!(
+                    "pid {} start time does not match pidfile (pid reused?); refusing to signal",
+                    record.pid
+                ))
             }
         }
-        let cmdline = proc_cmdline(record.pid).unwrap_or_default();
-        let exe_ok = record
-            .exe
-            .as_deref()
-            .is_some_and(|exe| cmdline.contains(exe));
-        if !exe_ok && !cmdline.contains("omniroute") {
+        let argv = proc_argv(record.pid).unwrap_or_default();
+        if !cmdline_matches(&argv, record.exe.as_deref()) {
             return Err(format!(
-                "pid {} does not look like the gateway ({cmdline}); refusing to signal",
+                "pid {} argv0 does not match the pidfile executable; refusing to signal",
                 record.pid
             ));
         }
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(format!(
+            "cannot verify pid {} identity on this platform; refusing to signal it — use `omniroute stop` with a current pidfile (stop token) or the dashboard service stop",
+            record.pid
+        ))
+    }
 }
 
-fn write_pid_file() {
+fn write_pid_file(port: u16, stop_token: &str) {
     let pid = std::process::id();
     let start = proc_start_ticks(pid as i32).unwrap_or(0);
     let exe = std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    let _ = crate::write_secret_file(&pid_file(), &format!("{pid} {start} {exe}\n"));
+    let instance = crate::server::health::instance_id();
+    let _ = crate::write_secret_file(
+        &pid_file(),
+        &format!("{pid} {start} {exe}\nport={port} instance={instance} stop_token={stop_token}\n"),
+    );
+}
+
+fn remove_own_pid_file() {
+    if read_pid() == Some(std::process::id() as i32) {
+        let _ = std::fs::remove_file(pid_file());
+    }
 }
 
 /// Exclusive data-dir lock held for the serve lifetime: a second
@@ -112,12 +168,26 @@ fn acquire_data_dir_lock(data_dir: &std::path::Path) -> anyhow::Result<DataDirLo
     crate::ensure_private_dir(data_dir)
         .with_context(|| format!("creating data dir {}", data_dir.display()))?;
     let path = data_dir.join(".omniroute.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .with_context(|| format!("opening data-dir lock {}", path.display()))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = options.open(&path).map_err(|e| {
+        anyhow!(
+            "another omniroute instance may already be using data dir {} (opening data-dir lock {}: {e}); refusing to start a second one",
+            data_dir.display(),
+            path.display()
+        )
+    })?;
+    #[cfg(not(any(unix, windows)))]
+    {
+        return Err(anyhow!(
+            "data-dir locking is not supported on this platform; refusing to start without it"
+        ));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -215,7 +285,9 @@ pub async fn serve(
     let listener = tokio::net::TcpListener::bind(&addr)
         .await
         .context(format!("bind {addr}"))?;
-    write_pid_file();
+    let stop_token = crate::server::security::random_id(64);
+    crate::service_control::set_stop_token(Some(stop_token.clone()));
+    write_pid_file(config.port, &stop_token);
     // Validate before background tasks or binding a port. API-key-only users
     // do not need subscription OAuth clients; enabled subscription accounts do.
     let clients = crate::oauth::OAuthClientConfig::from_env();
@@ -277,7 +349,7 @@ pub async fn serve(
         tracing::info!(
             "opencode free lane: {} cached ids; refreshing from {}",
             free_cached,
-            config.opencode_free_url
+            crate::redact_url_for_log(&config.opencode_free_url)
         );
         crate::opencode_free::spawn_background(
             config.data_dir.clone(),
@@ -328,8 +400,7 @@ pub async fn serve(
         state.api_keys.ever_configured(),
         state.auth.is_default_password(),
     ) {
-        tracing::warn!("{warning}");
-        eprintln!("[SECURITY] WARNING: {warning}");
+        tracing::warn!("[SECURITY] {warning}");
     }
     // Periodic flush bounds crash rollback of dirty counters/spend
     // (shutdown flush alone loses everything since boot on SIGKILL).
@@ -345,7 +416,8 @@ pub async fn serve(
         });
     }
     let app = crate::server::build_router(state.clone());
-    tracing::info!("omniroute-rust v{} listening on http://{}", crate::VERSION, addr);
+    tracing::info!("omniroute-rust v{} listening on http://{}", crate::VERSION_LONG, addr);
+    sd_notify_ready();
     // SIGTERM/SIGINT and dashboard Restart/Shutdown share one graceful
     // path: stop accepting, drain in-flight requests for up to the grace
     // period, then force-close whatever is left (a long-lived SSE stream
@@ -449,7 +521,7 @@ pub async fn serve(
         tracing::info!("restarting gateway (re-exec)");
         return restart_self(exe_path);
     }
-    let _ = std::fs::remove_file(pid_file());
+    remove_own_pid_file();
     Ok(())
 }
 
@@ -467,6 +539,32 @@ const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// timeout, stopping accept on `graceful` and draining live
 /// connections (the caller's drain grace force-closes stragglers by
 /// dropping this future).
+/// `Type=notify` readiness: one datagram to `$NOTIFY_SOCKET` once
+/// bound and routed, so systemd knows serving (not just started).
+/// No-op outside systemd; a failed notify is logged, never fatal
+/// here (systemd's own timeout is the enforcement).
+fn sd_notify_ready() {
+    #[cfg(unix)]
+    {
+        let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+            return;
+        };
+        let path = socket.to_string_lossy().into_owned();
+        // Abstract-namespace sockets are spelled `@name` in the env.
+        let addr = if let Some(name) = path.strip_prefix('@') {
+            format!("\0{name}")
+        } else {
+            path
+        };
+        match std::os::unix::net::UnixDatagram::unbound()
+            .and_then(|sock| sock.send_to(b"READY=1", addr))
+        {
+            Ok(_) => tracing::debug!("sd_notify READY=1 sent"),
+            Err(e) => tracing::warn!(error = %e, "sd_notify failed"),
+        }
+    }
+}
+
 async fn serve_with_limits(
     listener: tokio::net::TcpListener,
     app: axum::Router,
@@ -669,55 +767,95 @@ pub async fn status(port: u16) -> anyhow::Result<bool> {
 async fn probe_health(port: u16) -> bool {
     let client = crate::upstream::executor::explicit_egress_client();
     let url = format!("http://127.0.0.1:{port}/healthz");
+    let expected_instance = read_pid_record().and_then(|r| r.instance);
     match client.get(&url).timeout(Duration::from_secs(2)).send().await {
-        Ok(r) => r.status().is_success(),
+        Ok(r) => {
+            if !r.status().is_success() {
+                return false;
+            }
+            let service_ok = r
+                .headers()
+                .get("x-omniroute-service")
+                .and_then(|v| v.to_str().ok())
+                == Some("omniroute-rust");
+            let instance_ok = match &expected_instance {
+                Some(expected) => {
+                    r.headers()
+                        .get("x-omniroute-instance-id")
+                        .and_then(|v| v.to_str().ok())
+                        == Some(expected.as_str())
+                }
+                None => true,
+            };
+            service_ok && instance_ok
+        }
         Err(_) => false,
     }
 }
 
-/// `stop` — SIGTERM the pidfile pid, wait for exit.
+/// `stop` — token-authenticated loopback stop first; signal only as a
+/// strictly identity-verified Linux fallback.
 pub async fn stop() -> anyhow::Result<()> {
     let Some(record) = read_pid_record() else {
         return Err(anyhow!("no pidfile at {}", pid_file().display()));
     };
     let pid = record.pid;
-    if let Err(e) = verify_pid_identity(&record) {
-        return Err(anyhow!(e));
+    if pid <= 1 {
+        return Err(anyhow!(
+            "refusing to signal pid {pid} from pidfile (invalid pid)"
+        ));
     }
-    #[cfg(unix)]
-    {
-        let out = std::process::Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
-            .status()
-            .context("send SIGTERM")?;
-        if !out.success() {
-            return Err(anyhow!("failed to signal process {pid}"));
+    if !pid_alive(pid) {
+        return Err(anyhow!("process {pid} not running"));
+    }
+    let mut stopped_via_token = false;
+    if let (Some(port), Some(token)) = (record.port, record.stop_token.as_deref()) {
+        let client = crate::upstream::executor::explicit_egress_client();
+        let url = format!("http://127.0.0.1:{port}/v1/admin/service/stop-token");
+        if let Ok(resp) = client
+            .post(&url)
+            .header("x-omniroute-stop-token", token)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+        {
+            stopped_via_token = resp.status().is_success();
         }
-        // Wait out the gateway's full drain grace (plus flush time)
-        // before declaring it stopped; never claim success while the
-        // process is still alive.
-        let deadline = std::time::Instant::now() + shutdown_grace() + Duration::from_secs(5);
-        while pid_alive(pid) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !stopped_via_token {
+        if let Err(e) = verify_pid_identity(&record) {
+            return Err(anyhow!(e));
         }
-        if pid_alive(pid) {
+        #[cfg(target_os = "linux")]
+        {
+            let out = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status()
+                .context("send SIGTERM")?;
+            if !out.success() {
+                return Err(anyhow!("failed to signal process {pid}"));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
             return Err(anyhow!(
-                "process {pid} still running after SIGTERM + {}s grace; not stopped",
-                shutdown_grace().as_secs()
+                "stop token was not accepted and pid identity cannot be verified on this platform; refusing to signal pid {pid}"
             ));
         }
     }
-    #[cfg(windows)]
-    {
-        let status = std::process::Command::new("taskkill")
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .status().context("stop Windows gateway process")?;
-        if !status.success() && pid_alive(pid) {
-            return Err(anyhow!("failed to stop process {pid}"));
-        }
+    let deadline = std::time::Instant::now() + shutdown_grace() + Duration::from_secs(5);
+    while pid_alive(pid) && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let _ = std::fs::remove_file(pid_file());
+    if pid_alive(pid) {
+        return Err(anyhow!(
+            "process {pid} still running after stop request + {}s grace; not stopped",
+            shutdown_grace().as_secs()
+        ));
+    }
+    if read_pid() == Some(pid) {
+        let _ = std::fs::remove_file(pid_file());
+    }
     if crate::is_json_output() {
         println!("{}", serde_json::json!({"stopped": true, "pid": pid}));
     } else {
@@ -875,12 +1013,16 @@ pub async fn mcp_stdio() -> anyhow::Result<()> {
 /// an OK with zero rows.
 pub async fn doctor() -> anyhow::Result<()> {
     let data_dir = resolve_data_dir();
-    let mut checks: Vec<(String, bool, String)> = Vec::new();
+    // (name, ok, warn, detail): warn = fresh-install/operator-attention
+    // states that must not train operators to ignore FAIL, and do not
+    // fail the exit code.
+    let mut checks: Vec<(String, bool, bool, String)> = Vec::new();
 
     let dir_ok = data_dir.is_dir();
     checks.push((
         "data dir".into(),
-        dir_ok,
+        true,
+        !dir_ok,
         if dir_ok {
             data_dir.display().to_string()
         } else {
@@ -892,6 +1034,7 @@ pub async fn doctor() -> anyhow::Result<()> {
     checks.push((
         "ts data dir sharing".into(),
         !ts_shared,
+        false,
         if ts_shared {
             "data dir is the TypeScript OmniRoute dir — providers will be shared; point OMNIROUTE_DATA_DIR at ~/.omniroute-rust".into()
         } else {
@@ -901,7 +1044,7 @@ pub async fn doctor() -> anyhow::Result<()> {
 
     // Every tracked JSON document: parse + semantic spot checks.
     fn check_json<T: serde::de::DeserializeOwned>(
-        checks: &mut Vec<(String, bool, String)>,
+        checks: &mut Vec<(String, bool, bool, String)>,
         data_dir: &std::path::Path,
         name: &str,
         describe: impl Fn(&T) -> String,
@@ -910,20 +1053,20 @@ pub async fn doctor() -> anyhow::Result<()> {
         match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<T>(&text) {
                 Ok(value) => {
-                    checks.push((name.into(), true, describe(&value)));
+                    checks.push((name.into(), true, false, describe(&value)));
                     Some(value)
                 }
                 Err(e) => {
-                    checks.push((name.into(), false, format!("corrupt: {e}")));
+                    checks.push((name.into(), false, false, format!("corrupt: {e}")));
                     None
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                checks.push((name.into(), true, "absent (fresh install)".into()));
+                checks.push((name.into(), true, false, "absent (fresh install)".into()));
                 None
             }
             Err(e) => {
-                checks.push((name.into(), false, format!("unreadable: {e}")));
+                checks.push((name.into(), false, false, format!("unreadable: {e}")));
                 None
             }
         }
@@ -949,7 +1092,7 @@ pub async fn doctor() -> anyhow::Result<()> {
     );
     if let Some(auth) = &auth {
         if let Err(e) = auth.validate() {
-            checks.push(("dashboard-auth semantics".into(), false, e));
+            checks.push(("dashboard-auth semantics".into(), false, false, e));
         }
     }
     check_json::<Vec<crate::server::combos_admin::ManagedCombo>>(
@@ -966,6 +1109,7 @@ pub async fn doctor() -> anyhow::Result<()> {
     checks.push((
         "provider-credentials.json".into(),
         creds.is_ok(),
+        false,
         match &creds {
             Ok(m) => format!("{} providers", m.len()),
             Err(e) => e.to_string(),
@@ -976,6 +1120,7 @@ pub async fn doctor() -> anyhow::Result<()> {
     checks.push((
         "config load".into(),
         cfg.is_ok(),
+        false,
         match &cfg {
             Ok(c) => format!("port {}, {} providers with keys", c.port, c.providers_with_keys().len()),
             Err(e) => e.to_string(),
@@ -991,7 +1136,8 @@ pub async fn doctor() -> anyhow::Result<()> {
         let has_env_keys = !c.providers_with_keys().is_empty();
         checks.push((
             "can chat".into(),
-            has_connections || has_env_keys,
+            true,
+            !(has_connections || has_env_keys),
             if has_connections || has_env_keys {
                 "at least one enabled provider account/key".into()
             } else {
@@ -1004,6 +1150,7 @@ pub async fn doctor() -> anyhow::Result<()> {
         checks.push((
             "inference auth".into(),
             !open_inference,
+            false,
             if open_inference {
                 "OPEN: no OMNIROUTE_API_KEY and no dashboard API keys ever created".into()
             } else {
@@ -1012,14 +1159,15 @@ pub async fn doctor() -> anyhow::Result<()> {
         ));
         for p in c.providers_with_keys() {
             if let Some(entry) = c.effective_registry().get(&p) {
-                checks.push((format!("provider {p}"), true, format!("{:?}", entry.format)));
+                checks.push((format!("provider {p}"), true, false, format!("{:?}", entry.format)));
             }
         }
     }
     let default_password = auth.as_ref().is_some_and(|a| a.default_password);
     checks.push((
         "default password".into(),
-        !default_password,
+        true,
+        default_password,
         if default_password {
             "still CHANGEME (loopback-only login; change it in Settings)".into()
         } else if auth.is_none() {
@@ -1029,18 +1177,148 @@ pub async fn doctor() -> anyhow::Result<()> {
         },
     ));
 
+
+    // history.db: the largest state file was the one doctor never
+    // looked at. Header magic + size + mode, read-only (no WAL open,
+    // which would mutate/journal).
+    {
+        let db = data_dir.join(crate::history::DB_FILE);
+        match std::fs::metadata(&db) {
+            Ok(meta) => {
+                // First 16 bytes only: history.db can be hundreds of MB.
+                let header_ok = {
+                    use std::io::Read;
+                    let mut buf = [0u8; 16];
+                    std::fs::File::open(&db)
+                        .and_then(|mut f| f.read_exact(&mut buf))
+                        .map(|_| &buf == b"SQLite format 3\0")
+                        .unwrap_or(false)
+                };
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode() & 0o777
+                };
+                #[cfg(not(unix))]
+                let mode = 0o600;
+                checks.push((
+                    "history.db".into(),
+                    header_ok,
+                    mode & 0o077 != 0,
+                    format!(
+                        "{} bytes, mode {mode:o}{}",
+                        meta.len(),
+                        if header_ok { "" } else { ", NOT a SQLite database" }
+                    ),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                checks.push((
+                    "history.db".into(),
+                    true,
+                    false,
+                    "absent (fresh install)".into(),
+                ));
+            }
+            Err(e) => {
+                checks.push(("history.db".into(), false, false, format!("unreadable: {e}")));
+            }
+        }
+    }
+
+    // Secret-bearing files must not be group/world-readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut exposed: Vec<String> = Vec::new();
+        for name in [
+            "dashboard-auth.json",
+            "api-keys.json",
+            "provider-connections.json",
+            "provider-credentials.json",
+            "proxies.json",
+            "history.db",
+        ] {
+            if let Ok(meta) = std::fs::metadata(data_dir.join(name)) {
+                let mode = meta.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    exposed.push(format!("{name} mode {mode:o}"));
+                }
+            }
+        }
+        checks.push((
+            "secret file modes".into(),
+            true,
+            !exposed.is_empty(),
+            if exposed.is_empty() {
+                "0600 or absent".into()
+            } else {
+                format!("group/world-readable: {}", exposed.join(", "))
+            },
+        ));
+    }
+
+    // Log filter validity: serve falls back to info on a bad filter,
+    // doctor should name it instead of the operator guessing.
+    {
+        let wanted = crate::config::configured_log_filter();
+        let valid = tracing_subscriber::EnvFilter::try_new(&wanted).is_ok();
+        checks.push((
+            "log filter".into(),
+            true,
+            !valid,
+            if valid {
+                wanted
+            } else {
+                format!("invalid filter {wanted:?}; serve falls back to info")
+            },
+        ));
+    }
+
+    // Bind exposure vs auth state.
+    if let Ok(c) = &cfg {
+        let loopback = matches!(c.host.as_str(), "127.0.0.1" | "::1" | "localhost");
+        checks.push((
+            "bind host".into(),
+            true,
+            !loopback,
+            if loopback {
+                format!("{}:{} (loopback)", c.host, c.port)
+            } else {
+                format!(
+                    "{}:{} (non-loopback: set a real dashboard password and OMNIROUTE_API_KEY)",
+                    c.host, c.port
+                )
+            },
+        ));
+    }
+
     if crate::is_json_output() {
         let arr: Vec<serde_json::Value> = checks
             .iter()
-            .map(|(name, ok, detail)| serde_json::json!({"check": name, "ok": ok, "detail": detail}))
+            .map(|(name, ok, warn, detail)| {
+                serde_json::json!({
+                    "check": name,
+                    "ok": ok,
+                    "level": if !ok { "fail" } else if *warn { "warn" } else { "ok" },
+                    "detail": detail,
+                })
+            })
             .collect();
         println!("{}", serde_json::to_string_pretty(&serde_json::json!({"checks": arr}))?);
     } else {
-        for (name, ok, detail) in &checks {
-            println!("{:<6} {:<28} {}", if *ok { "OK" } else { "FAIL" }, name, detail);
+        for (name, ok, warn, detail) in &checks {
+            let level = if !ok {
+                "FAIL"
+            } else if *warn {
+                "WARN"
+            } else {
+                "OK"
+            };
+            println!("{:<6} {:<28} {}", level, name, detail);
         }
     }
-    if checks.iter().all(|(_, ok, _)| *ok) {
+    if checks.iter().all(|(_, ok, _, _)| *ok) {
         Ok(())
     } else {
         Err(anyhow!("doctor found problems"))
@@ -1116,6 +1394,28 @@ pub fn reset_password(password: Option<String>, password_stdin: bool) -> anyhow:
 mod drain_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+
+    #[test]
+    fn pid_record_parses_exe_with_spaces_and_token_fields() {
+        let record = parse_pid_record(
+            "4242 12345 /opt/my apps/omniroute\nport=20129 instance=abc stop_token=deadbeef\n",
+        )
+        .unwrap();
+        assert_eq!(record.pid, 4242);
+        assert_eq!(record.exe.as_deref(), Some("/opt/my apps/omniroute"));
+        assert_eq!(record.port, Some(20129));
+        assert_eq!(record.instance.as_deref(), Some("abc"));
+        assert_eq!(record.stop_token.as_deref(), Some("deadbeef"));
+        assert!(cmdline_matches(
+            &["/opt/my apps/omniroute".to_string(), "serve".to_string()],
+            record.exe.as_deref()
+        ));
+        assert!(!cmdline_matches(
+            &["/bin/sleep".to_string(), "omniroute".to_string()],
+            record.exe.as_deref()
+        ));
+    }
 
     #[test]
     fn startup_warnings_cover_open_inference_and_default_password() {

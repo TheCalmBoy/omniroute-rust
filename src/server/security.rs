@@ -31,6 +31,10 @@ pub struct DashboardAuth {
     /// the cheap legacy-hash comparison.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub default_password: bool,
+    /// Restored from a redacted backup: no password can satisfy this
+    /// record; login stays locked until reset-password / env password.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub redacted_placeholder: bool,
 }
 
 /// OWASP-recommended PBKDF2-HMAC-SHA256 work factor.
@@ -109,7 +113,10 @@ impl ApiKeyEntry {
     }
 
     pub fn is_active_at(&self, now: u128) -> bool {
-        self.enabled && !self.is_expired_at(now)
+        self.enabled
+            && !self.is_expired_at(now)
+            && !self.key.contains("****")
+            && !self.key.contains("\u{2022}\u{2022}")
     }
 
     fn roll_spend_windows(&mut self, now_ms: u128) {
@@ -131,6 +138,9 @@ impl ApiKeyEntry {
     /// Which spend limit (if any) this key has already reached at `now`.
     /// A limit of 0 blocks everything priced; unset means no limit.
     pub fn spend_limit_exceeded(&self, now_ms: u128) -> Option<&'static str> {
+        if !self.usage_limit_enabled {
+            return None;
+        }
         let mut view = self.clone();
         view.roll_spend_windows(now_ms);
         if let Some(limit) = view.daily_usage_limit_usd {
@@ -228,6 +238,7 @@ fn hashed(password: &str) -> DashboardAuth {
             kdf: None,
             kdf_iterations: None,
             default_password: true,
+            redacted_placeholder: false,
         };
     }
     DashboardAuth {
@@ -237,11 +248,15 @@ fn hashed(password: &str) -> DashboardAuth {
         kdf: Some(PASSWORD_KDF.to_string()),
         kdf_iterations: Some(PASSWORD_PBKDF2_ITERATIONS),
         default_password: false,
+        redacted_placeholder: false,
     }
 }
 
 impl DashboardAuth {
     fn verify_password(&self, password: &str) -> bool {
+        if self.is_redacted_placeholder() {
+            return false;
+        }
         if self.validate().is_err() {
             return false;
         }
@@ -295,7 +310,18 @@ impl DashboardAuth {
     /// `default_password:false` on a CHANGEME hash must not lift the
     /// loopback-only rule, and `true` on a real password must not skip
     /// current-password verification. PBKDF2-of-CHANGEME is detected too.
+    pub fn is_redacted_placeholder(&self) -> bool {
+        self.redacted_placeholder
+            || (self.password_sha256.len() == 64
+                && self.password_sha256.chars().all(|c| c == '0'))
+            || self.salt.contains("****")
+    }
+
     fn normalized(mut self) -> Self {
+        if self.is_redacted_placeholder() {
+            self.redacted_placeholder = true;
+            self.default_password = false;
+        }
         self.default_password = self.verify_password(CHANGEME);
         self
     }
@@ -310,7 +336,8 @@ impl DashboardAuth {
     }
 
     fn needs_kdf_upgrade(&self) -> bool {
-        !self.default_password
+        !self.redacted_placeholder
+            && !self.default_password
             && (self.kdf.as_deref() != Some(PASSWORD_KDF)
                 || self.kdf_iterations.unwrap_or(0) < PASSWORD_PBKDF2_ITERATIONS)
     }
@@ -472,6 +499,15 @@ impl AuthStore {
                 eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
             }
         }
+        if record.is_redacted_placeholder() && load_error.is_none() {
+            load_error = Some(
+                "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set"
+                    .to_string(),
+            );
+            if !read_only {
+                eprintln!("[DASHBOARD] ERROR: dashboard password is a redacted-backup placeholder; login locked until `omniroute reset-password`");
+            }
+        }
         if using_default && !read_only {
             eprintln!(
                 "[DASHBOARD] default admin password is \"CHANGEME\" — change it at /dashboard (Settings) or via OMNIROUTE_ADMIN_PASSWORD + restart"
@@ -606,6 +642,10 @@ impl AuthStore {
         self.current_record().is_default()
     }
 
+    pub fn is_redacted_placeholder_password(&self) -> bool {
+        self.current_record().is_redacted_placeholder()
+    }
+
     pub fn verify(&self, password: &str) -> bool {
         let rec = self.current_record();
         if !rec.verify_password(password) {
@@ -675,8 +715,17 @@ impl AuthStore {
     /// times is not locked out.
     /// Seconds until login may be retried, or None when allowed now.
     pub fn login_retry_after(&self, ip: std::net::IpAddr, now_ms: u128) -> Option<u64> {
+        self.login_retry_after_exempt(ip, now_ms, false)
+    }
+
+    pub fn login_retry_after_exempt(
+        &self,
+        ip: std::net::IpAddr,
+        now_ms: u128,
+        exempt_global: bool,
+    ) -> Option<u64> {
         const WINDOW_MS: u128 = 15 * 60 * 1000;
-        {
+        if !exempt_global {
             let global = self
                 .global_login_failures
                 .lock()
@@ -952,6 +1001,8 @@ impl ApiKeyStore {
 
     fn new_inner(data_dir: &std::path::Path, read_only: bool) -> Self {
         let path = data_dir.join("api-keys.json");
+        let marker_path = data_dir.join("api-keys.ever-configured");
+        let marker_present = marker_path.exists();
         let mut load_error: Option<String> = None;
         let mut write_blocked = false;
         let mut ever_configured = false;
@@ -1043,8 +1094,11 @@ impl ApiKeyStore {
             }
             Err(_) => Vec::new(),
         };
-        if !keys.is_empty() {
+        if !keys.is_empty() || marker_present {
             ever_configured = true;
+        }
+        if ever_configured && !marker_present && !read_only {
+            let _ = crate::write_secret_file(&marker_path, "1\n");
         }
         let mut normalized = false;
         for entry in keys.iter_mut() {
@@ -1098,14 +1152,42 @@ impl ApiKeyStore {
     /// active immediately and a later mutation cannot overwrite the
     /// restore with stale in-memory state.
     pub fn reload(&self) {
-        if let Ok(text) = std::fs::read_to_string(&self.path) {
-            if let Ok(keys) = serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
-                if !keys.is_empty() {
-                    self.ever_configured
-                        .store(true, std::sync::atomic::Ordering::SeqCst);
+        match std::fs::read_to_string(&self.path) {
+            Ok(text) => {
+                if let Ok(mut keys) = serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
+                    for entry in keys.iter_mut() {
+                        if entry.model_access_mode.is_empty() {
+                            entry.model_access_mode = "all".to_string();
+                        } else if entry.model_access_mode != "all"
+                            && entry.model_access_mode != "restricted"
+                        {
+                            entry.model_access_mode = "restricted".to_string();
+                            entry.allowed_models.clear();
+                            entry.allowed_combos.clear();
+                        }
+                        if entry.key.contains("****") {
+                            entry.enabled = false;
+                        }
+                    }
+                    if !keys.is_empty() {
+                        self.ever_configured
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                        if !self.read_only {
+                            if let Some(dir) = self.path.parent() {
+                                let _ = crate::write_secret_file(
+                                    &dir.join("api-keys.ever-configured"),
+                                    "1\n",
+                                );
+                            }
+                        }
+                    }
+                    *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
                 }
-                *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+            }
+            Err(_) => {}
         }
     }
 
@@ -1157,6 +1239,12 @@ impl ApiKeyStore {
         let Some(out) = apply(&mut keys) else {
             return Ok(None);
         };
+        if !keys.is_empty() {
+            if let Some(dir) = self.path.parent() {
+                crate::write_secret_file(&dir.join("api-keys.ever-configured"), "1\n")
+                    .map_err(|e| format!("could not persist ever-configured marker: {e}"))?;
+            }
+        }
         let generation = self
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -1434,7 +1522,10 @@ impl ApiKeyStore {
             entry.allowed_combos.dedup();
         }
         // Privacy / spend fields (camelCase parity with create). A null
-        // limit clears it; usageLimitEnabled is derived, never stored raw.
+        // limit clears it. An explicit usageLimitEnabled toggle is
+        // stored as sent (off + stored limit = limit kept, not enforced);
+        // only a limits-only patch derives it, so the dashboard (which
+        // sends limits, no toggle) keeps working.
         if let Some(v) = patch
             .get("noLog")
             .or_else(|| patch.get("no_log"))
@@ -1450,10 +1541,22 @@ impl ApiKeyStore {
                 *slot = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0);
             }
         }
-        entry.usage_limit_enabled = usage_limit_enabled_marker(
-            entry.daily_usage_limit_usd,
-            entry.weekly_usage_limit_usd,
-        );
+        if let Some(v) = patch
+            .get("usageLimitEnabled")
+            .or_else(|| patch.get("usage_limit_enabled"))
+            .and_then(|v| v.as_bool())
+        {
+            entry.usage_limit_enabled = v;
+        } else if patch.get("dailyUsageLimitUsd").is_some()
+            || patch.get("daily_usage_limit_usd").is_some()
+            || patch.get("weeklyUsageLimitUsd").is_some()
+            || patch.get("weekly_usage_limit_usd").is_some()
+        {
+            entry.usage_limit_enabled = usage_limit_enabled_marker(
+                entry.daily_usage_limit_usd,
+                entry.weekly_usage_limit_usd,
+            );
+        }
         Some(entry.clone())
         })
     }
@@ -1485,8 +1588,11 @@ impl ApiKeyStore {
         let Some(entry) = entry else {
             return Ok(None);
         };
-        let capped = entry.daily_usage_limit_usd.is_some()
-            || entry.weekly_usage_limit_usd.is_some();
+        // The toggle is the operator's switch: a stored limit with
+        // usage limits disabled must not refuse (incl. unpriced).
+        let capped = entry.usage_limit_enabled
+            && (entry.daily_usage_limit_usd.is_some()
+                || entry.weekly_usage_limit_usd.is_some());
         if !capped {
             return Ok(None);
         }
@@ -1637,7 +1743,7 @@ impl ApiKeyStore {
                     return true;
                 }
             }
-            _ => return entry.role == "admin",
+            _ => return false,
         }
         if is_combo {
             // Exact combo name (case-insensitive to match the model branch).
@@ -1711,6 +1817,52 @@ fn usage_limit_enabled_marker(daily: Option<f64>, weekly: Option<f64>) -> bool {
 mod auth_tests {
     use super::*;
     use tempfile::tempdir;
+
+
+    #[test]
+    fn placeholder_key_is_never_active_and_marker_survives_deletion() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("api-keys.json"),
+            r#"[{"id":"k1","name":"a","key":"sk****","role":"admin","enabled":true}]"#,
+        )
+        .unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        assert!(store.ever_configured());
+        assert!(store.list().iter().all(|k| !k.is_active_at(now_ms())));
+        std::fs::remove_file(dir.path().join("api-keys.json")).unwrap();
+        let reopened = ApiKeyStore::new(dir.path());
+        assert!(reopened.ever_configured(), "marker must keep inference closed");
+        std::fs::remove_file(dir.path().join("api-keys.ever-configured")).unwrap();
+        assert!(!ApiKeyStore::new(dir.path()).ever_configured());
+    }
+
+    #[test]
+    fn placeholder_auth_locks_login_and_global_lockout_exempts_loopback() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dashboard-auth.json"),
+            format!(
+                r#"{{"salt":"ab****","password_sha256":"{}","created_at_ms":1,"redacted_placeholder":true}}"#,
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        assert!(auth.is_redacted_placeholder_password());
+        assert!(auth.load_error().is_some());
+        assert!(auth.login("anything").is_none());
+        let now = now_ms();
+        for _ in 0..50 {
+            auth.record_failed_login("203.0.113.9".parse().unwrap(), now);
+        }
+        assert!(auth
+            .login_retry_after("198.51.100.2".parse().unwrap(), now)
+            .is_some());
+        assert!(auth
+            .login_retry_after_exempt("127.0.0.1".parse().unwrap(), now, true)
+            .is_none());
+    }
 
     #[test]
     fn free_lane_spellings_are_interchangeable_in_an_allow_list() {
@@ -1987,6 +2139,7 @@ mod auth_tests {
             kdf: None,
             kdf_iterations: None,
             default_password: false,
+            redacted_placeholder: false,
         };
         std::fs::write(
             dir2.path().join("dashboard-auth.json"),
@@ -2259,6 +2412,7 @@ mod auth_tests {
             password_sha256: "0".repeat(64),
             created_at_ms: 0,
             default_password: false,
+            redacted_placeholder: false,
             kdf: Some("argon2".into()),
             kdf_iterations: Some(1),
         };

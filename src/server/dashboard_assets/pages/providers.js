@@ -3579,7 +3579,7 @@
             if (f.apitype.trim() !== (c.apiType || c.api_type || '')) body.api_type = f.apitype.trim();
             if (models.join('\n') !== cModels(c).join('\n')) body.models = models;
             if (f.proxyClear) body.proxy_url = null; else if (f.proxy.trim()) body.proxy_url = f.proxy.trim();
-            if (f.allowInternal !== !!(c.allowInternal || c.allow_internal)) body.allowInternal = f.allowInternal;
+            if (body.baseUrl !== undefined || f.allowInternal !== !!(c.allowInternal || c.allow_internal)) body.allowInternal = f.allowInternal;
             if (f.freeLaneAccount !== !!(c.freeLaneAccount || c.free_lane_account)) body.freeLaneAccount = f.freeLaneAccount;
             if (!Object.keys(body).length) { say('Nothing changed'); setDrawer(null); return; }
             await patchConn(c.id, body); say('Account saved');

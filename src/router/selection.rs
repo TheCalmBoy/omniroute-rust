@@ -47,6 +47,12 @@ use std::sync::Mutex;
 pub const FILE_NAME: &str = "selection-affinity.json";
 const MAX_PINS: usize = 4096;
 const MAX_ACCOUNT_STATS: usize = 4096;
+/// Evict in batches when a bound is hit: evicting one entry per
+/// insert made every new conversation at the cap pay a full
+/// O(MAX_PINS) oldest-scan under the selection lock — per-request
+/// work that grows with stored state (soak p50 drift). Batch
+/// eviction amortizes the scan over the next batch of inserts.
+const EVICT_BATCH: usize = 256;
 const SAVE_THROTTLE_MS: u64 = 5_000;
 /// Assumed cache-read discount vs fresh ingestion, for savings estimates.
 const CACHE_READ_DISCOUNT: f64 = 0.9;
@@ -507,7 +513,30 @@ impl SelectionStore {
             if let Ok(text) = std::fs::read_to_string(path) {
                 match serde_json::from_str::<Persisted>(&text) {
                     Ok(persisted) => {
-                        inner.pins = persisted.pins;
+                        // The bound must hold for state read from
+                        // disk too, not only for inserts: an old or
+                        // hand-edited file must not resurrect an
+                        // unbounded pin map (memory + re-save size).
+                        let mut pins = persisted.pins;
+                        pins.retain(|_, pin| {
+                            pin.provider.len() <= 256
+                                && pin.model.len() <= 512
+                                && pin.account_key.len() <= 512
+                                && pin.group.len() <= 512
+                        });
+                        if pins.len() > MAX_PINS {
+                            let mut by_age: Vec<(u64, String)> = pins
+                                .iter()
+                                .map(|(k, pin)| (pin.last_seen_ms, k.clone()))
+                                .collect();
+                            by_age.sort_unstable();
+                            let excess = pins.len() - MAX_PINS;
+                            for (_, victim) in by_age.into_iter().take(excess) {
+                                pins.remove(&victim);
+                            }
+                            inner.dirty = true;
+                        }
+                        inner.pins = pins;
                         inner.stats = persisted.stats;
                     }
                     Err(error) => {
@@ -537,7 +566,7 @@ impl SelectionStore {
         inner: &mut Inner,
         now_ms: u64,
         force: bool,
-    ) -> Option<(u64, PathBuf, String)> {
+    ) -> Option<(u64, PathBuf, Persisted)> {
         if !inner.dirty {
             return None;
         }
@@ -548,15 +577,18 @@ impl SelectionStore {
             inner.dirty = false;
             return None;
         };
+        // Clone the snapshot under the lock; serialize it in
+        // finish_save, outside. Serializing up to MAX_PINS pins to
+        // JSON under the selection lock stalled every concurrent
+        // selection behind a ~350 KB encode every throttle window.
         let persisted = Persisted {
             pins: inner.pins.clone(),
             stats: inner.stats.clone(),
         };
-        let text = serde_json::to_string(&persisted).ok()?;
         inner.dirty = false;
         inner.last_save_ms = now_ms;
         inner.save_seq += 1;
-        Some((inner.save_seq, path.clone(), text))
+        Some((inner.save_seq, path.clone(), persisted))
     }
 
     /// Write a snapshot taken by `maybe_save`, outside the inner lock:
@@ -564,8 +596,12 @@ impl SelectionStore {
     /// pacing decision behind disk latency. Writes are sequenced so an
     /// older snapshot can never land after a newer one; a failed write
     /// re-marks the state dirty for the next save.
-    fn finish_save(&self, pending: Option<(u64, PathBuf, String)>) {
-        let Some((seq, path, text)) = pending else { return };
+    fn finish_save(&self, pending: Option<(u64, PathBuf, Persisted)>) {
+        let Some((seq, path, persisted)) = pending else { return };
+        let Ok(text) = serde_json::to_string(&persisted) else {
+            self.lock().dirty = true;
+            return;
+        };
         let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
         if seq <= *written {
             return;
@@ -678,12 +714,16 @@ impl SelectionStore {
             }
             None => {
                 if inner.pins.len() >= MAX_PINS {
-                    if let Some(victim) = inner
+                    // Oldest-first batch eviction (LRU by last_seen;
+                    // TTL expiry is handled on read/record). One
+                    // sorted pass frees EVICT_BATCH slots.
+                    let mut by_age: Vec<(u64, String)> = inner
                         .pins
                         .iter()
-                        .min_by_key(|(_, pin)| pin.last_seen_ms)
-                        .map(|(k, _)| k.clone())
-                    {
+                        .map(|(k, pin)| (pin.last_seen_ms, k.clone()))
+                        .collect();
+                    by_age.sort_unstable();
+                    for (_, victim) in by_age.into_iter().take(EVICT_BATCH) {
                         inner.pins.remove(&victim);
                     }
                 }
@@ -731,12 +771,17 @@ impl SelectionStore {
         if inner.account_stats.len() >= MAX_ACCOUNT_STATS
             && !inner.account_stats.contains_key(account_key)
         {
-            if let Some(victim) = inner
+            // Batch eviction, least-recently-seen first: same
+            // amortization as pins, and recency is the right LRU
+            // key (a high-sample account idle for months is staler
+            // evidence than a fresh one-sample account).
+            let mut by_age: Vec<(u64, String)> = inner
                 .account_stats
                 .iter()
-                .min_by_key(|(_, s)| s.samples)
-                .map(|(k, _)| k.clone())
-            {
+                .map(|(k, s)| (s.last_outcome_ms, k.clone()))
+                .collect();
+            by_age.sort_unstable();
+            for (_, victim) in by_age.into_iter().take(EVICT_BATCH) {
                 inner.account_stats.remove(&victim);
             }
         }
@@ -858,8 +903,9 @@ impl SelectionStore {
         now_ms: u64,
     ) -> (usize, SelectionReason) {
         let ttl_ms = config.affinity_ttl_seconds.saturating_mul(1_000);
-        let (pin, account_stats) = {
+        let (pin, account_stats, selections) = {
             let mut inner = self.lock();
+            let selections = inner.stats.selections;
             let pin = Self::live_pin(&mut inner, provider, model, key, ttl_ms, now_ms);
             let stats: HashMap<String, AccountStats> = accounts
                 .iter()
@@ -870,7 +916,7 @@ impl SelectionStore {
                         .map(|s| (a.account_key.clone(), s.clone()))
                 })
                 .collect();
-            (pin, stats)
+            (pin, stats, selections)
         };
         let bonus = affinity_bonus(est_prefix_tokens);
         let warmth = |account: &AccountSignals| -> Warmth {
@@ -903,9 +949,21 @@ impl SelectionStore {
                     };
                     let latency = EWMA_PRIOR_LATENCY_MS
                         + (stats.ewma_latency_ms - EWMA_PRIOR_LATENCY_MS) * decay;
-                    // 0 at <=200ms, -1 at ~3.2s, capped.
-                    score -= ((latency.max(1.0) / 200.0).log2() * 0.25).clamp(0.0, 1.0);
-                    score -= (stats.ewma_error_rate * decay).clamp(0.0, 1.0) * 1.5;
+                    // 0 at <=200ms, -1 at ~3.2s, capped. Confidence-scaled:
+                    // one sample is weak evidence, so its penalty is a
+                    // quarter of the full verdict (samples/(samples+3));
+                    // unscaled, one slow first sample exiled the account
+                    // behind a fresh sibling for every later draw.
+                    let confidence = stats.samples as f64 / (stats.samples as f64 + 3.0);
+                    score -= ((latency.max(1.0) / 200.0).log2() * 0.25).clamp(0.0, 1.0)
+                        * confidence;
+                    // A failure is stronger evidence than a latency
+                    // sample: scale it by sqrt(confidence) so one
+                    // first-sample failure still loses to a proven
+                    // sibling, without exiling the account.
+                    score -= (stats.ewma_error_rate * decay).clamp(0.0, 1.0)
+                        * 1.5
+                        * confidence.sqrt();
                     // Exploration floor: an account with few samples keeps a
                     // small bonus so one bad first sample cannot starve it
                     // of the second sample that would rehabilitate it.
@@ -934,7 +992,7 @@ impl SelectionStore {
             }
             score
         };
-        let index = accounts
+        let greedy = accounts
             .iter()
             .enumerate()
             .max_by(|(_, a), (_, b)| {
@@ -946,6 +1004,35 @@ impl SelectionStore {
             })
             .map(|(i, _)| i)
             .unwrap_or(0);
+        // Epsilon exploration, deterministic 1-in-6: an unpinned tiny
+        // request (no cache at stake) periodically draws the
+        // least-sampled eligible account instead of the greedy winner.
+        // A score bonus alone never wins against a first-sample EWMA
+        // penalty, so the exiled account earned no second sample and
+        // stayed exiled (measured 120/120 draws to the sibling).
+        // Pinned/cache-warm and quota-critical accounts are exempt.
+        let index = if pin.is_none() && bonus == 0.0 && selections % 6 == 5 {
+            accounts
+                .iter()
+                .enumerate()
+                .filter(|(i, a)| {
+                    *i != greedy && a.headroom >= config.break_headroom_threshold
+                })
+                .min_by_key(|(_, a)| {
+                    (
+                        account_stats
+                            .get(&a.account_key)
+                            .map(|s| s.samples)
+                            .unwrap_or(0),
+                        a.last_used_ms,
+                        a.index,
+                    )
+                })
+                .map(|(i, _)| i)
+                .unwrap_or(greedy)
+        } else {
+            greedy
+        };
         let reason = match (&pin, warmth(&accounts[index])) {
             (Some(_), Warmth::Same) => SelectionReason::AffinityHit,
             (Some(_), Warmth::Group) => SelectionReason::AffinityGroup,
@@ -1185,6 +1272,77 @@ mod tests {
         // Past TTL: pin gone, treated as new.
         let (_, reason) = store.select(&config, "p", "m", &k, 50_000, &pool, 0, 200_000);
         assert_eq!(reason, SelectionReason::NewConversation);
+    }
+
+    #[test]
+    fn pin_bound_holds_under_distinct_sessions_and_on_load() {
+        // Soak regression: affinity state must stay bounded no matter
+        // how many distinct sessions arrive, eviction must be batched
+        // (not an oldest-scan per insert at the cap), and an oversized
+        // persisted file must be trimmed on load, newest kept.
+        let config = SelectionConfig::default();
+        let store = SelectionStore::default();
+        for i in 0..(MAX_PINS + 10) {
+            store.record_served(
+                &config,
+                "p",
+                "m",
+                &key(&format!("conv-{i}")),
+                "conn-0",
+                50_000,
+                1_000 + i as u64,
+            );
+        }
+        let pins = store.lock().pins.len();
+        assert!(pins <= MAX_PINS, "pins bounded: {pins}");
+        assert!(
+            pins <= MAX_PINS - EVICT_BATCH + 10,
+            "batch eviction freed a batch, not one slot: {pins}"
+        );
+        // Newest conversation still pinned; the oldest was evicted.
+        let pool = accounts(2, 0.9);
+        let (_, reason) = store.select(
+            &config,
+            "p",
+            "m",
+            &key(&format!("conv-{}", MAX_PINS + 9)),
+            50_000,
+            &pool,
+            0,
+            1_000 + (MAX_PINS + 10) as u64,
+        );
+        assert_eq!(reason, SelectionReason::AffinityHit);
+
+        // Oversized file on disk: trimmed to the bound on load.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut persisted = Persisted::default();
+        for i in 0..(MAX_PINS + 500) {
+            persisted.pins.insert(
+                format!("p\u{1f}m\u{1f}k{i}"),
+                Pin {
+                    provider: "p".into(),
+                    model: "m".into(),
+                    account_key: "conn-0".into(),
+                    group: "conn-0".into(),
+                    est_prefix_tokens: 1,
+                    created_ms: i as u64,
+                    last_seen_ms: i as u64,
+                    hits: 0,
+                },
+            );
+        }
+        std::fs::write(
+            tmp.path().join(FILE_NAME),
+            serde_json::to_string(&persisted).unwrap(),
+        )
+        .unwrap();
+        let loaded = SelectionStore::new(Some(tmp.path()));
+        let inner = loaded.lock();
+        assert_eq!(inner.pins.len(), MAX_PINS);
+        assert!(
+            inner.pins.values().all(|pin| pin.last_seen_ms >= 500),
+            "oldest pins trimmed on load, newest kept"
+        );
     }
 
     #[test]
@@ -1441,6 +1599,30 @@ mod tests {
             picks.insert(pool[index].account_key.clone());
         }
         assert!(picks.contains("conn-0"), "decayed account never retried: {picks:?}");
+    }
+
+    #[test]
+    fn one_slow_first_sample_does_not_exile_in_distribution() {
+        // Live regression: one pinned 3s success, then 30 direct draws
+        // went 30/30 to the sibling. Exploration must give the sampled
+        // account a real share immediately, not only after decay.
+        for slow in [true, false] {
+            let store = SelectionStore::default();
+            let config = SelectionConfig::default();
+            store.record_outcome_at("conn-0", if slow { 3_000 } else { 500 }, slow, 1_000);
+            let pool = accounts(2, 0.9);
+            let mut sibling = 0;
+            for draw in 0..30 {
+                let (index, _) = store.select(
+                    &config, "p", "m", &key(&format!("d{draw}")), 0, &pool, draw, 2_000,
+                );
+                if pool[index].account_key == "conn-1" {
+                    sibling += 1;
+                }
+            }
+            assert!(sibling < 27, "slow={slow}: sibling took {sibling}/30 draws");
+            assert!(sibling > 15, "slow={slow}: greedy winner lost its majority ({sibling}/30)");
+        }
     }
 
 }

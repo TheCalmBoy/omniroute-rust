@@ -62,6 +62,7 @@ fn test_state() -> Arc<AppState> {
         neurons: 0.0,
         stream: false,
         selection_reason: None,
+        request_id: String::new(),
     });
     state
 }

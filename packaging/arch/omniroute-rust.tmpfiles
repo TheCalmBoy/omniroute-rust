@@ -1,0 +1,4 @@
+# Create the gateway data dir before first start: the unit's
+# WorkingDirectory/ReadWritePaths point here, and nothing else in
+# the package creates it on a fresh install.
+d %h/.omniroute-rust 0700 - - -

@@ -179,6 +179,11 @@ pub struct RequestLogEntry {
     /// Why this account was selected (smart-selection reason code).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<String>,
+    /// Inbound correlation id (`x-request-id` / minted `req_...`):
+    /// the same value the client saw in the response header/error
+    /// body and the access log line. Empty on imported/legacy rows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
 }
 
 /// Cumulative counters for one `(combo, routed model)` pair.
@@ -318,6 +323,20 @@ fn usage_from_value_raw(v: &serde_json::Value) -> TokenUsage {
                 neurons: 0.0,
             };
         }
+        // Transcription duration usage: seconds are the billed unit.
+        // They land in prompt (the only input-side field the log has)
+        // so the call is visible instead of logging 0/0.
+        let seconds = get(u, "seconds");
+        if seconds > 0 {
+            return TokenUsage {
+                prompt: seconds,
+                completion: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                neurons: 0.0,
+            };
+        }
         // total-only usage: attribute it all to prompt rather than
         // discarding a real charge.
         let total = get(u, "total_tokens");
@@ -325,6 +344,24 @@ fn usage_from_value_raw(v: &serde_json::Value) -> TokenUsage {
             return TokenUsage {
                 prompt: total,
                 completion: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: 0,
+                neurons: 0.0,
+            };
+        }
+    }
+    // Rerank billed units (Cohere-style meta.billed_units): search
+    // units are the billed quantity; same prompt-field rationale as
+    // transcription seconds above.
+    if let Some(units) = v.pointer("/meta/billed_units") {
+        let search = get(units, "search_units");
+        let input = get(units, "input_tokens");
+        let output = get(units, "output_tokens");
+        if search > 0 || input > 0 || output > 0 {
+            return TokenUsage {
+                prompt: if input > 0 { input } else { search },
+                completion: output,
                 cache_read: 0,
                 cache_write: 0,
                 reasoning: 0,
@@ -377,6 +414,11 @@ pub struct AuditEntry {
     /// unknown / pre-tracking rows.
     #[serde(default)]
     pub ip: String,
+    /// Inbound correlation id of the management request, joining the
+    /// audit row to the access log / error body. Empty for system
+    /// actions and pre-tracking rows.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
 }
 
 tokio::task_local! {
@@ -417,6 +459,9 @@ pub struct AppState {
     pub dashboard_cache: std::sync::Mutex<
         std::collections::HashMap<String, (std::time::Instant, bytes::Bytes)>,
     >,
+    /// Bumped on every models-cache invalidation so a rebuild that
+    /// started before the invalidation cannot reinsert stale bytes.
+    pub models_cache_generation: std::sync::atomic::AtomicU64,
     /// Operator model aliases (`model-aliases.json`); consulted first by
     /// every model-string parse.
     pub model_aliases: crate::server::model_aliases::ModelAliasStore,
@@ -467,8 +512,9 @@ pub struct AppState {
     /// "last writer wins" single-credential view for the paths that still want
     /// exactly one (probes, diagnostics).
     pub account_pools: std::sync::RwLock<std::collections::HashMap<String, Vec<AccountCredential>>>,
-    /// Per-request cursor for account round-robin.
-    account_cursor: std::sync::atomic::AtomicU64,
+    /// Per-provider cursor for account round-robin (a global cursor
+    /// mis-rotated when providers/filtered pools interleaved).
+    account_cursors: std::sync::Mutex<std::collections::HashMap<String, u64>>,
     /// Egress pool: the proxy registry + per-scope rotation state + one cached
     /// reqwest `Client` per entry. Resolved per dispatch by
     /// [`ProxyPool::resolve`] (required proxy → pool assignment → direct) and
@@ -631,7 +677,7 @@ impl AppState {
                         tracing::warn!(
                             provider = %c.provider,
                             id = %c.id,
-                            base_url = %base,
+                            base_url = %crate::redact_url_for_log(base),
                             "skipping managed connection: placeholder baseUrl"
                         );
                         continue;
@@ -793,6 +839,7 @@ impl AppState {
             compression_config: std::sync::RwLock::new(compression),
             request_log: std::sync::Mutex::new(std::collections::VecDeque::new()),
             dashboard_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            models_cache_generation: std::sync::atomic::AtomicU64::new(0),
             audit_log: std::sync::Mutex::new(audit_log),
             model_aggregates: std::sync::Mutex::new(model_aggregates),
             aggregates_file,
@@ -821,7 +868,7 @@ impl AppState {
             system_prompt: RwLock::new(load_custom_system_prompt(&data_dir_for_stores)),
             credentials_overlay: std::sync::RwLock::new(credential_overlays),
             account_pools: std::sync::RwLock::new(account_pools),
-            account_cursor: std::sync::atomic::AtomicU64::new(0),
+            account_cursors: std::sync::Mutex::new(std::collections::HashMap::new()),
             proxy_pool: std::sync::RwLock::new(proxy_pool),
             egress_throttles: std::sync::RwLock::new(egress_throttles),
             quota,
@@ -1151,6 +1198,11 @@ impl AppState {
     /// the admitting API key. A `noLog` key's entry is dropped after
     /// accounting — no ring row, no history line, no per-request metadata.
     pub fn log_request(&self, mut entry: RequestLogEntry) {
+        if entry.request_id.is_empty() {
+            if let Ok(id) = crate::errors::CURRENT_REQUEST_ID.try_with(|id| id.clone()) {
+                entry.request_id = id;
+            }
+        }
         let mut no_log = false;
         if let Some(key_id) = entry.api_key_id.as_deref() {
             if let Some(key) = self.api_keys.by_id(key_id) {
@@ -1391,16 +1443,25 @@ impl AppState {
         let (actor, ip) = AUDIT_ACTOR
             .try_with(|ctx| ctx.clone())
             .unwrap_or_else(|_| ("system".to_string(), String::new()));
+        // Control chars stripped at this choke point: detail/actor
+        // interpolate client/operator names at ~126 call sites, and a
+        // newline in a name must not forge lines in exports/grep.
+        let clean = |s: &str, cap: usize| {
+            crate::sanitize_log_field(s).chars().take(cap).collect::<String>()
+        };
         let entry = AuditEntry {
             ts_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis())
                 .unwrap_or(0),
-            action: action.chars().take(128).collect(),
-            detail: detail.into().chars().take(512).collect(),
+            action: clean(action, 128),
+            detail: clean(&detail.into(), 512),
             ok,
-            actor: actor.chars().take(128).collect(),
-            ip: ip.chars().take(64).collect(),
+            actor: clean(&actor, 128),
+            ip: clean(&ip, 64),
+            request_id: crate::errors::CURRENT_REQUEST_ID
+                .try_with(|id| id.clone())
+                .unwrap_or_default(),
         };
         // Durable copy first, synchronously (SQLite insert, or legacy
         // JSONL append in fallback): management actions are rare and an
@@ -1628,6 +1689,12 @@ impl AppState {
         }
         // The pool roster feeds /v1/models; its 2s serialized-body cache
         // must not keep listing a deleted provider (or hide a new one).
+        self.invalidate_models_cache();
+    }
+
+    pub fn invalidate_models_cache(&self) {
+        self.models_cache_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.dashboard_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1651,13 +1718,21 @@ impl AppState {
     /// cooling. Returns `None` when the provider has no managed accounts, which
     /// tells the caller to fall back to the single config/env credential.
     ///
-    /// Rotation is process-wide (`account_cursor`), which matches how the
+    /// Rotation is per-provider, which matches how the
     /// combo `RR_COUNTER` behaves: even spreading across accounts for
     /// consecutive requests, without adding a lock per request.
     /// Advance the shared account rotation cursor (selection tiebreak).
-    pub fn next_account_cursor(&self) -> u64 {
-        self.account_cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    pub fn next_account_cursor(&self, provider: &str) -> u64 {
+        let mut cursors = self.account_cursors.lock().unwrap_or_else(|e| e.into_inner());
+        if cursors.len() > 4096 && !cursors.contains_key(provider) {
+            if let Some(victim) = cursors.keys().next().cloned() {
+                cursors.remove(&victim);
+            }
+        }
+        let cursor = cursors.entry(provider.to_string()).or_insert(0);
+        let value = *cursor;
+        *cursor = cursor.wrapping_add(1);
+        value
     }
 
     pub fn pick_account(&self, provider: &str) -> Option<AccountCredential> {
@@ -1725,10 +1800,7 @@ impl AppState {
         if n == 0 {
             return None;
         }
-        let offset = self
-            .account_cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % n;
+        let offset = self.next_account_cursor(provider) % n;
         narrowed.get(offset as usize).cloned()
     }
 
@@ -1779,10 +1851,7 @@ impl AppState {
         // The cursor is shared with the normal rotation so a retry does not
         // restart from the same end of the list every time.
         let n = remaining.len() as u64;
-        let offset = self
-            .account_cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % n;
+        let offset = self.next_account_cursor(provider) % n;
         remaining.get(offset as usize).cloned()
     }
 
@@ -2339,6 +2408,14 @@ impl AppState {
             .clone()
     }
 
+    pub fn reload_custom_system_prompt(&self) {
+        *self
+            .system_prompt
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) =
+            load_custom_system_prompt(&self.config.data_dir);
+    }
+
     /// Persist the gateway-wide system prompt (empty/None clears it).
     pub fn set_custom_system_prompt(&self, value: Option<String>) -> Result<(), String> {
         let path = custom_prompt_path(&self.config.data_dir);
@@ -2403,6 +2480,7 @@ mod tests {
                 cache_write_tokens: 0,
                 reasoning_tokens: 0,
                 neurons: 0.0,
+                request_id: String::new(),
             });
         }
         // The ring has already dropped the first half…
@@ -2451,6 +2529,7 @@ mod tests {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             neurons: 0.0,
+            request_id: String::new(),
         }
     }
 
@@ -2889,6 +2968,7 @@ mod tests {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             neurons: 0.0,
+            request_id: String::new(),
         });
         let row = state
             .request_log_snapshot(1)
@@ -2933,6 +3013,7 @@ mod tests {
             cache_write_tokens: 0,
             reasoning_tokens: 0,
             neurons: 0.0,
+            request_id: String::new(),
         };
         let json = serde_json::to_value(&row).unwrap();
         assert!(
@@ -3252,6 +3333,7 @@ mod tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            request_id: String::new(),
         };
         state.log_request(entry(Some(key.id.clone())));
         assert!(state.request_log_snapshot(10).is_empty());

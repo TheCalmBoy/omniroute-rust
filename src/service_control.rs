@@ -18,6 +18,23 @@ pub enum ServiceAction {
 }
 
 static SENDER: Mutex<Option<mpsc::Sender<ServiceAction>>> = Mutex::new(None);
+static STOP_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_stop_token(token: Option<String>) {
+    *STOP_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) =
+        token.filter(|t| !t.is_empty());
+}
+
+pub fn verify_stop_token(candidate: &str) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    STOP_TOKEN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .is_some_and(|token| crate::constant_time_eq(token, candidate))
+}
 
 /// Outcome of [`request`], so the dashboard can answer honestly instead of
 /// pretending the process is about to restart.
@@ -57,6 +74,17 @@ pub fn request(action: ServiceAction) -> RequestOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn stop_token_verifies_exactly() {
+        set_stop_token(Some("token-value".to_string()));
+        assert!(verify_stop_token("token-value"));
+        assert!(!verify_stop_token("token"));
+        assert!(!verify_stop_token(""));
+        set_stop_token(None);
+        assert!(!verify_stop_token("token-value"));
+    }
 
     #[tokio::test]
     async fn request_reaches_registered_serve_loop() {

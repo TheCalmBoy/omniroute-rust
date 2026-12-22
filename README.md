@@ -31,9 +31,14 @@ Pick one install path:
   compile C code. No Node, no OpenSSL (TLS is rustls with bundled roots).
 - **Podman/Docker:** just Podman (or Docker) with Compose; the image build
   does the Rust compile for you.
-- **Arch Linux:** the prebuilt `omniroute-rust-bin` package (and
-  `omniroute-rust-gui` for the desktop shell) from the project's releases /
-  binary repo; see [packaging/arch/README.md](packaging/arch/README.md).
+- **Arch Linux:** the prebuilt gateway package (and
+  `omniroute-rust-gui` for the desktop shell) from the project's binary
+  repo or releases; see [packaging/arch/README.md](packaging/arch/README.md)
+  for the end-to-end install path.
+- **Windows/macOS:** not shipped. CI compile-checks the gateway on both,
+  but there is no installer, signing, or service integration; use WSL2 /
+  a container, or build from source at your own risk. The Linux release
+  tarball is built on Ubuntu 24.04 and needs glibc ≥ 2.39.
 
 You also need at least one provider credential (an API key from a provider
 you have an account with), unless you only use the anonymous OpenCode Zen
@@ -44,7 +49,7 @@ free lane described below.
 ```bash
 git clone -b catchup/main https://github.com/TheCalmBoy/omniroute-rust.git
 cd omniroute-rust
-cargo build --release
+cargo build --release --locked
 
 export OPENAI_API_KEY=sk-...        # or add keys later in the dashboard
 ./target/release/omniroute serve    # http://127.0.0.1:20129
@@ -111,7 +116,7 @@ your own machine, reachable only by you:
   PBKDF2-HMAC-SHA256 (600k iterations; legacy records upgrade on login).
   Management endpoints require a dashboard session, an `admin`-role API
   key, or the static master key.
-- **DNS-rebinding / CSRF guard:** non-Bearer requests must carry an
+- **DNS-rebinding / CSRF guard:** every request must carry an
   allowlisted `Host` (loopback, private/link-local IPs, the bind host,
   CORS-origin hosts, or `OMNIROUTE_ALLOWED_HOSTS`); cross-origin
   state-changing requests are refused unless CORS-allowlisted.
@@ -123,8 +128,16 @@ your own machine, reachable only by you:
   other browser origins must be allow-listed (`OMNIROUTE_CORS_ALLOWED_ORIGINS`
   or dashboard settings). There is no allow-any mode.
 - Provider credentials are stored in the data dir (`~/.omniroute-rust` by
-  default). Keep that directory private (mode `0600` on files holding keys,
-  especially if you put proxy credentials in `omniroute.toml`/`.env`).
+  default). Keep that directory private (on Unix, mode `0600` on files
+  holding keys; on Windows use a user-only ACL — Unix modes do not apply
+  there — especially if you put proxy credentials in
+  `omniroute.toml`/`.env`).
+- **Platforms:** Linux (Arch package / container / systemd user unit) is
+  the supported deployment. Native Windows/macOS builds are not packaged
+  or signed; a source build may run, `omniroute stop` uses the
+  token-authenticated loopback endpoint from the pidfile and refuses to
+  signal a pid it cannot verify, and the data-dir lock is `flock` on Unix
+  / exclusive share-mode open on Windows.
 - **Subscription adapters (Codex/Antigravity)** impersonate vendor clients
   and use personal subscriptions as API capacity, which is likely contrary
   to OpenAI's/Google's terms and may lead to account restrictions. They are
@@ -196,6 +209,15 @@ an approximation, not the original engines; they do not see per-account
 reset times. Rate limiting defaults to 60 RPM / 350 ms min interval / 6
 concurrent per connection (API-key providers; local lanes exempt) and
 **queues** requests up to `RATE_LIMIT_MAX_WAIT_MS` instead of failing fast.
+A bare model name is only ever served by that model (a combo declaring it
+cannot substitute a sibling; name the combo for its full chain), and
+`GET /v1/combos` lists managed and config combos alike. Connection tests
+never probe a guessed model: providers with no known model are asked for
+their models listing first, and an inconclusive test says "not proven"
+instead of reporting a healthy key as broken. A spend-capped key refuses
+unpriced models rather than treating unknown price as free; on a fresh or
+offline install whose price catalog has never refreshed, the refusal says
+so and names the fix.
 
 **Free-provider catalog:** an embedded baseline (123 providers / 782 models
 at last generation) merged with an opt-in sync overlay and your local
@@ -294,6 +316,44 @@ strategy = "priority"
 providers = ["anthropic/claude-sonnet-4-5", "openai/gpt-4o", "groq=2"]
 ```
 
+## Logs, health, retention
+
+One correlation id per request: an inbound `x-request-id` in a
+conservative shape is honoured, otherwise the gateway mints
+`req_<uuid>`. The same value appears in the `x-request-id` response
+header, error bodies (`error.request_id`), the access log line, the
+request-history row and audit rows, so a client report can be joined
+to gateway records. Access lines log at `info` (method, path, status,
+latency; dashboard/health polling GETs stay at `debug`). Process logs
+go to stderr (plain text when piped, ANSI only on a terminal);
+retention/rotation of that stream is journald's or your container
+runtime's job. There is no `/metrics` endpoint by design: alert on
+`/readyz` and journal greps, and read counters from the
+management-gated `/v1/stats` (boot-scoped, labelled as such).
+
+Health: `/healthz` and `/livez` are liveness (process up, identity
+headers); `/readyz`, `/api/health` and `/api/health/ping` share one
+readiness verdict (history writer, data-dir writability, auth/key
+store load errors) and return 503 when not ready. Health responses
+are `Cache-Control: no-store`.
+
+Retention: the settings log-retention knob (1-365 days) governs
+request history; audit rows keep at least 30 days and follow the knob
+when it is longer. `OMNIROUTE_HISTORY_RETENTION_DAYS` overrides the
+history window (clamped to 3650). Rows imported from a TypeScript
+backup are exempt from pruning so a restore cannot vanish at the
+next boot; delete them explicitly if you do not want them kept.
+`history.db` also has a size backstop independent of the time window
+(default 4 GiB, `OMNIROUTE_HISTORY_MAX_MB` to change, `0` for
+unlimited): oldest native rows are pruned when it is exceeded,
+imported and audit rows never are, and current size vs cap is
+reported in the history writer stats.
+Audit writes are synchronous with a JSONL fallback, but a failed
+audit write does not block the action (fail-open; this is a personal
+gateway, not a compliance trail). Legacy `history-jsonl-backup/` /
+`audit-jsonl-backup/` directories from the JSONL migration are kept
+until you delete them.
+
 ## Benchmarks and memory — with the conditions attached
 
 The numbers below are **historical**: measured 2026-10-29 on omniroute-rust
@@ -350,9 +410,9 @@ variables the code actually reads are listed.
 | `HOST` | 127.0.0.1 | Bind address (`--host` > `HOST` > `[server] host`) |
 | `OMNIROUTE_MAX_BODY_BYTES` | 33554432 (32 MiB) | Request body cap for the whole router (`[server] max_body_bytes` in toml is the fallback) |
 | `OMNIROUTE_ADMIN_PASSWORD` | unset | Pins the dashboard admin password on every boot (otherwise first-install default `CHANGEME` until changed; the default only logs in from loopback) |
-| `OMNIROUTE_ALLOWED_HOSTS` | unset | Extra `Host` header names accepted by the DNS-rebinding guard (comma-separated, `*.example.com` for subdomains). Loopback/private IPs, the bind host, and CORS-origin hosts always pass; Bearer-authenticated requests skip the guard |
+| `OMNIROUTE_ALLOWED_HOSTS` | unset | Extra `Host` header names accepted by the DNS-rebinding guard (comma-separated, `*.example.com` for subdomains). Loopback/private IPs, the bind host, and CORS-origin hosts always pass; the guard applies to Bearer-authenticated requests too |
 | `OMNIROUTE_BACKUP_KEEP` | 10 | Backup snapshots kept under `/v1/backup` (0 disables pruning) |
-| `RUST_LOG` / `OMNIROUTE_LOG` | info | Log filter (tracing env-filter syntax) for `serve`; `RUST_LOG` wins, `OMNIROUTE_LOG` also reads from the `.env` layers |
+| `RUST_LOG` / `OMNIROUTE_LOG` | info | Log filter (tracing env-filter syntax) for `serve`; `RUST_LOG` wins, `OMNIROUTE_LOG` also reads from the `.env` layers. Prefer `info,omniroute_rust=debug` over bare `debug`, which also enables dependency internals that may log upstream request detail |
 | `OMNIROUTE_API_KEY` | unset | When set, /v1/* requires a Bearer key |
 | `OMNIROUTE_REDACTION_VAULT_PASSPHRASE` | unset | Optional passphrase for the persistent encrypted secret-redaction vault (storage `encrypted` in the security panel). Normally set in the dashboard settings instead, where it is held in memory only and re-entered after a restart; this env var unlocks at startup. Never stored; entries are unrecoverable if it is lost or changed |
 | `OMNIROUTE_REDACTION_VAULT_KEY` | unset | Alternative to the passphrase: base64/hex 32-byte vault key. Set only one of the two |

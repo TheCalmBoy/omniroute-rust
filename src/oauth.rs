@@ -343,6 +343,13 @@ impl OAuthRuntime {
                 )))
             }
         };
+        crate::server::providers_admin::validate_base_url(&endpoint, conn.token_ssrf_policy())
+            .map_err(|e| {
+                ApiError::new(
+                    400,
+                    format!("OAuth token endpoint refused: {e}"),
+                )
+            })?;
         let client_id = oauth
             .metadata_str_any(&["clientId", "client_id"])
             .map(str::to_string)

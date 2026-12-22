@@ -135,6 +135,33 @@ fn reasoning_compat(state: &AppState, provider: &str, model: &str, reasoning: bo
 /// the cache, and the ETag lets them revalidate with a 304 after it.
 const MODELS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Gateway process start (unix secs): the honest upper bound for a
+/// model's `created` when no source dates it. `created: 0` claimed
+/// 1970; `createdKnown: false` marks this as first-seen, not birth.
+fn gateway_started_secs() -> u64 {
+    static STARTED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    })
+}
+
+/// Input modalities with heuristic image/pdf removed: only a
+/// catalog/discovery/override source may claim them.
+fn presented_input(caps: &crate::registry::ModelCapabilities) -> Vec<String> {
+    caps.input
+        .iter()
+        .filter(|m| match m.as_str() {
+            "image" => caps.vision_known && caps.supports_vision,
+            "pdf" => caps.pdf_known && caps.supports_pdf,
+            _ => true,
+        })
+        .cloned()
+        .collect()
+}
+
 fn models_etag(bytes: &[u8]) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -151,11 +178,20 @@ fn models_response(headers: &HeaderMap, body: Vec<u8>, etag: &str) -> axum::resp
     if let Ok(value) = axum::http::HeaderValue::from_str(etag) {
         resp.headers_mut().insert(axum::http::header::ETAG, value);
     }
-    if headers
+    // If-None-Match is a list of entity-tags, each optionally weak
+    // (`W/"..."`); comparing the whole header verbatim missed every
+    // client/proxy that revalidates in those forms and always resent
+    // the full body.
+    let revalidates = headers
         .get(axum::http::header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|candidate| candidate == etag || candidate == "*")
-    {
+        .is_some_and(|value| {
+            value.split(',').any(|candidate| {
+                let candidate = candidate.trim().trim_start_matches("W/").trim();
+                candidate == etag || candidate == "*"
+            })
+        });
+    if revalidates {
         *resp.status_mut() = axum::http::StatusCode::NOT_MODIFIED;
         *resp.body_mut() = axum::body::Body::empty();
     }
@@ -183,6 +219,9 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
         ),
         None => "models:all".to_string(),
     };
+    let generation = state
+        .models_cache_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
     if let Some((at, body)) = state
         .dashboard_cache
         .lock()
@@ -251,7 +290,8 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             data.push(json!({
                 "id": full,
                 "object": "model",
-                "created": 0,
+                "created": gateway_started_secs(),
+                "createdKnown": false,
                 "owned_by": id,
                 "gatewayId": gateway_id,
                 "prefix": prefix,
@@ -265,13 +305,13 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "supportsReasoning": caps.reasoning_known.then_some(caps.supports_reasoning),
                 "reasoning": caps.reasoning_known.then_some(caps.supports_reasoning),
                 "supportsThinking": caps.reasoning_known.then_some(caps.supports_reasoning),
-                "reasoningEfforts": efforts_json(&caps.reasoning_efforts),
-                "thinkingLevels": caps.reasoning_efforts,
+                "reasoningEfforts": if caps.reasoning_known { efforts_json(&caps.reasoning_efforts) } else { Value::Null },
+                "thinkingLevels": caps.reasoning_known.then(|| caps.reasoning_efforts.clone()),
                 "compat": reasoning_compat(&state, id, &m, caps.supports_reasoning),
                 "supportsVision": caps.vision_known.then_some(caps.supports_vision),
                 "supportsPdf": caps.pdf_known.then_some(caps.supports_pdf),
-                "modalities": caps.input.clone(),
-                "input": caps.input,
+                "modalities": presented_input(&caps),
+                "input": presented_input(&caps),
                 "output": output_json(&caps.output),
                 "supportsTools": caps.supports_tools,
                 "supports_tools": caps.supports_tools,
@@ -420,7 +460,8 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             data.push(json!({
                 "id": name,
                 "object": "model",
-                "created": 0,
+                "created": gateway_started_secs(),
+                "createdKnown": false,
                 "owned_by": "combo",
                 "name": name,
                 "provider": "combo",
@@ -457,13 +498,21 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
         if cache.keys().filter(|k| k.starts_with("models:")).count() > 64 {
             cache.retain(|k, _| !k.starts_with("models:"));
         }
-        cache.insert(
+        // An invalidation during the rebuild wins: do not reinsert
+        // bytes built from pre-invalidation state.
+        if state
+            .models_cache_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == generation
+        {
+            cache.insert(
             cache_key,
-            (
-                std::time::Instant::now(),
-                bytes::Bytes::copy_from_slice(&bytes),
-            ),
-        );
+                (
+                    std::time::Instant::now(),
+                    bytes::Bytes::copy_from_slice(&bytes),
+                ),
+            );
+        }
     }
     models_response(&headers, bytes, &etag)
 }
@@ -475,7 +524,11 @@ pub async fn get_one(
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    let resp = list(State(state), headers).await.into_response();
+    // The list validator must not answer for one model: strip it
+    // before the internal list call, then validate the row itself.
+    let mut inner_headers = headers.clone();
+    inner_headers.remove(axum::http::header::IF_NONE_MATCH);
+    let resp = list(State(state), inner_headers).await.into_response();
     if resp.status() != axum::http::StatusCode::OK {
         return resp;
     }
@@ -498,7 +551,11 @@ pub async fn get_one(
         })
         .cloned();
     match found {
-        Some(row) => (axum::http::StatusCode::OK, axum::Json(row)).into_response(),
+        Some(row) => {
+            let bytes = serde_json::to_vec(&row).unwrap_or_default();
+            let etag = models_etag(&bytes);
+            models_response(&headers, bytes, &etag)
+        }
         None => {
             let mut e = crate::errors::ApiError::new(
                 404,
@@ -684,11 +741,7 @@ pub async fn model_catalog_refresh(State(state): State<Arc<AppState>>, headers: 
         Ok((rows, fetched_at)) => {
             // Capabilities just changed; the 2s /v1/models body cache
             // must not keep serving pre-refresh limits/modalities.
-            state
-                .dashboard_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|key, _| !key.starts_with("models:"));
+            state.invalidate_models_cache();
             state.audit("model_catalog.refresh", format!("rows={rows}"), true);
             (
                 axum::http::StatusCode::OK,
@@ -1166,6 +1219,11 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
         }
     }
 
+    let probed_providers: std::collections::HashSet<String> = by_credential
+        .iter()
+        .flat_map(|(_, _, accounts)| accounts.iter())
+        .filter_map(|a| a.get("provider").and_then(|p| p.as_str()).map(str::to_string))
+        .collect();
     // Group the credentials under their probe family.
     let mut groups: Vec<(String, Vec<Value>)> = Vec::new();
     for (credential, probe_id, accounts) in by_credential {
@@ -1235,6 +1293,39 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
         }
     }
 
+    // Connected providers with no probe family: learned/header
+    // windows or explicit unknown, never absent-as-zero.
+    {
+        let mut rows: Vec<Value> = Vec::new();
+        for conn in state.provider_connections.all_unmasked() {
+            if !conn.enabled || probed_providers.contains(&conn.provider) {
+                continue;
+            }
+            if rows.iter().any(|r| r["providers"][0] == conn.provider) {
+                continue;
+            }
+            let windows = state
+                .ratelimit
+                .observed_windows(&conn.provider, now_ms() as u64);
+            let learned = windows.iter().any(|w| !w["limitLower"].is_null());
+            rows.push(json!({
+                "credential": Value::Null,
+                "accounts": [{"account": if conn.name.is_empty() { conn.id.clone() } else { conn.name.clone() }, "connectionId": conn.id, "provider": conn.provider}],
+                "providers": [conn.provider],
+                "providerCount": 1,
+                "source": if learned { "learned" } else { "unknown" },
+                "error": "",
+                "windows": windows,
+                "shape": "learned",
+                "balance": Value::Null,
+                "currency": Value::Null,
+            }));
+        }
+        if !rows.is_empty() {
+            groups.push(("learned".to_string(), rows));
+        }
+    }
+
     groups
         .into_iter()
         .map(|(probe, rows)| {
@@ -1260,35 +1351,72 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
         .collect()
 }
 
-/// `GET /v1/combos` — configured combos.
+/// `GET /v1/combos` — every combo routing can resolve: dashboard-managed
+/// (including target-only definitions whose `providers` list is empty)
+/// plus config-file combos. Reading only the config list returned `[]`
+/// while seeded managed combos routed fine — the endpoint disagreed
+/// with routing truth. Managed wins a name collision, as in routing.
 pub async fn combos(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let combos: Vec<Value> = state
-        .config
-        .combos
+    let row = |name: &str,
+               strategy: Option<String>,
+               providers: Vec<String>,
+               models: Vec<String>,
+               targets: serde_json::Value,
+               enabled: bool,
+               source: &str| {
+        let caps = combo_capabilities(&state, name);
+        let combo_vision = caps.iter().any(|cap| cap.supports_vision);
+        let combo_pdf = caps.iter().any(|cap| cap.supports_pdf);
+        json!({
+            "name": name,
+            "strategy": strategy.unwrap_or_else(|| "priority".into()),
+            "providers": providers,
+            "models": models,
+            "targets": targets,
+            "enabled": enabled,
+            "source": source,
+            "supportsVision": combo_vision,
+            "supportsPdf": combo_pdf,
+            "output": output_json(&combo_output(&caps)),
+            "supportsTools": combo_tri_state(&caps, |c| c.supports_tools),
+            "supportsStructuredOutput": combo_tri_state(&caps, |c| c.supports_structured_output),
+            "modalities": if combo_pdf { json!(["text", "image", "pdf"]) } else if combo_vision { json!(["text", "image"]) } else { json!(["text"]) },
+            "contextWindow": caps.iter().filter(|cap| cap.context_known).map(|cap| cap.context_window).max(),
+            "maxTokens": caps.iter().filter(|cap| cap.output_known).map(|cap| cap.max_output_tokens).max(),
+        })
+    };
+    let managed = state.combos.list();
+    let mut combos: Vec<Value> = managed
         .iter()
         .map(|c| {
-            let caps = combo_capabilities(&state, &c.name);
-            let combo_vision = caps.iter().any(|cap| cap.supports_vision);
-            let combo_pdf = caps.iter().any(|cap| cap.supports_pdf);
-            json!({
-                "name": c.name,
-                "strategy": c.strategy.clone().unwrap_or_else(|| "priority".into()),
-                "providers": c.providers,
-                "models": c.models,
-                "supportsVision": combo_vision,
-                "supportsPdf": combo_pdf,
-                "output": output_json(&combo_output(&caps)),
-                "supportsTools": combo_tri_state(&caps, |c| c.supports_tools),
-                "supportsStructuredOutput": combo_tri_state(&caps, |c| c.supports_structured_output),
-                "modalities": if combo_pdf { json!(["text", "image", "pdf"]) } else if combo_vision { json!(["text", "image"]) } else { json!(["text"]) },
-                "contextWindow": caps.iter().filter(|cap| cap.context_known).map(|cap| cap.context_window).max(),
-                "maxTokens": caps.iter().filter(|cap| cap.output_known).map(|cap| cap.max_output_tokens).max(),
-            })
+            row(
+                &c.name,
+                c.strategy.clone(),
+                c.providers.clone(),
+                c.models.clone(),
+                serde_json::to_value(&c.targets).unwrap_or_else(|_| json!([])),
+                c.enabled,
+                "managed",
+            )
         })
         .collect();
+    for c in &state.config.combos {
+        if managed.iter().any(|m| m.name == c.name) {
+            continue;
+        }
+        combos.push(row(
+            &c.name,
+            c.strategy.clone(),
+            c.providers.clone(),
+            c.models.clone(),
+            json!([]),
+            true,
+            "config",
+        ));
+    }
     (axum::http::StatusCode::OK, axum::Json(json!({ "combos": combos }))).into_response()
 }
 
@@ -1901,9 +2029,38 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        account_quota_windows, budget_credential_label, context_length_for,
-        next_utc_midnight_ms, CompressionUpdate,
+        account_quota_windows, budget_credential_label, context_length_for, models_etag,
+        models_response, next_utc_midnight_ms, CompressionUpdate,
     };
+
+    #[test]
+    fn models_etag_revalidates_weak_and_list_forms() {
+        let body = br#"{"object":"list","data":[]}"#.to_vec();
+        let etag = models_etag(&body);
+        for header in [
+            etag.clone(),
+            format!("W/{etag}"),
+            format!("\"other\", {etag}"),
+            "*".to_string(),
+        ] {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::IF_NONE_MATCH,
+                header.parse().unwrap(),
+            );
+            let resp = models_response(&headers, body.clone(), &etag);
+            assert_eq!(resp.status(), axum::http::StatusCode::NOT_MODIFIED, "{header}");
+        }
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            "\"stale\"".parse().unwrap(),
+        );
+        assert_eq!(
+            models_response(&headers, body, &etag).status(),
+            axum::http::StatusCode::OK
+        );
+    }
 
     #[test]
     fn lrc_overrides_distinguish_absent_null_and_value() {

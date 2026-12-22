@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 
 struct Window {
     hits: VecDeque<Instant>,
+    /// FIFO ticket queue for `wait_permit`: only the head ticket may
+    /// claim a slot, so waiters cannot thundering-herd/starve.
+    queue: VecDeque<u64>,
+    next_ticket: u64,
 }
 
 /// Hard cap on tracked provider windows. Keys are provider ids, but
@@ -50,6 +54,9 @@ impl RateLimiter {
     /// True when the provider is below its requests-per-minute budget.
     pub fn allow(&self, provider: &str) -> bool {
         let rpm = self.rpm();
+        if rpm == 0 && self.min_interval().is_zero() {
+            return true;
+        }
         let min_interval = self.min_interval();
         let now = Instant::now();
         if !self.windows.contains_key(provider) && self.windows.len() >= MAX_WINDOWS {
@@ -73,7 +80,7 @@ impl RateLimiter {
                 }
             }
         }
-        let mut w = self.windows.entry(provider.to_string()).or_insert_with(|| Window { hits: VecDeque::new() });
+        let mut w = self.windows.entry(provider.to_string()).or_insert_with(|| Window { hits: VecDeque::new(), queue: VecDeque::new(), next_ticket: 0 });
         // drop hits older than 60s
         while let Some(front) = w.hits.front() {
             if now.duration_since(*front) > Duration::from_secs(60) {
@@ -82,7 +89,7 @@ impl RateLimiter {
                 break;
             }
         }
-        if w.hits.len() >= rpm as usize {
+        if rpm > 0 && w.hits.len() >= rpm as usize {
             return false;
         }
         if let Some(last) = w.hits.back() {
@@ -121,12 +128,22 @@ impl RateLimiter {
     /// once instead of polling.
     pub fn next_slot_ms(&self, provider: &str) -> u64 {
         let now = Instant::now();
-        let Some(w) = self.windows.get(provider) else {
+        let Some(mut w) = self.windows.get_mut(provider) else {
             return 0;
         };
+        while w
+            .hits
+            .front()
+            .is_some_and(|front| now.duration_since(*front) > Duration::from_secs(60))
+        {
+            w.hits.pop_front();
+        }
         let mut wait_ms: u64 = 0;
-        if w.hits.len() >= self.rpm() as usize {
-            if let Some(oldest) = w.hits.front() {
+        if self.rpm() > 0 && w.hits.len() >= self.rpm() as usize {
+            // After an RPM cut, enough hits must age out to get below
+            // the new cap, not just the oldest one.
+            let excess = w.hits.len() - self.rpm() as usize;
+            if let Some(oldest) = w.hits.get(excess) {
                 let age = now.saturating_duration_since(*oldest);
                 let release = Duration::from_secs(60).saturating_sub(age);
                 wait_ms = wait_ms.max(release.as_millis() as u64);
@@ -148,28 +165,69 @@ impl RateLimiter {
     /// waits up to `maxWaitMs` before failing the dispatch). Returns true and
     /// records the hit when a slot was acquired.
     pub async fn wait_permit(&self, provider: &str, max_wait: Duration) -> bool {
+        // Fast path only when nobody is queued: a newcomer must not
+        // steal the slot a waiter is about to claim.
+        let queued = self
+            .windows
+            .get(provider)
+            .is_some_and(|w| !w.queue.is_empty());
+        if !queued && self.allow(provider) {
+            return true;
+        }
         let deadline = std::time::Instant::now() + max_wait;
+        let ticket = {
+            let mut w = self.windows.entry(provider.to_string()).or_insert_with(|| Window {
+                hits: VecDeque::new(),
+                queue: VecDeque::new(),
+                next_ticket: 0,
+            });
+            w.next_ticket = w.next_ticket.wrapping_add(1);
+            let ticket = w.next_ticket;
+            w.queue.push_back(ticket);
+            ticket
+        };
         loop {
-            if self.allow(provider) {
+            let is_head = self
+                .windows
+                .get(provider)
+                .is_some_and(|w| w.queue.front() == Some(&ticket));
+            if is_head && self.allow(provider) {
+                if let Some(mut w) = self.windows.get_mut(provider) {
+                    w.queue.retain(|t| *t != ticket);
+                }
                 return true;
             }
             if Instant::now() >= deadline {
+                if let Some(mut w) = self.windows.get_mut(provider) {
+                    w.queue.retain(|t| *t != ticket);
+                }
                 return false;
             }
-            // Sleep until the next release point instead of polling every
-            // 15ms: a 30s wait used to burn ~1666 wakeups per candidate, and
-            // a multi-candidate fallback stacks those serially.
-            //
-            // The sleep is capped by the *remaining budget*, not by a fixed
-            // 1s: a hard cap made a 250ms wait run a full second (four times
-            // the budget) and then wake ~30 times before giving up.
-            let wait_ms = self.next_slot_ms(provider);
+            // Head sleeps to the next release; non-heads poll briefly
+            // for headship (bounded by remaining budget).
+            let wait_ms = if is_head {
+                self.next_slot_ms(provider).max(1)
+            } else {
+                10
+            };
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let sleep = Duration::from_millis(wait_ms.max(1)).min(remaining);
+            let sleep = Duration::from_millis(wait_ms).min(remaining);
             if sleep.is_zero() {
+                if let Some(mut w) = self.windows.get_mut(provider) {
+                    w.queue.retain(|t| *t != ticket);
+                }
                 return false;
             }
             tokio::time::sleep(sleep).await;
+        }
+    }
+
+    /// Refund the most recent hit: a candidate that took a rate slot
+    /// but was then skipped locally (quota/concurrency/unsupported
+    /// param) never dispatched, so it must not spend rate budget.
+    pub fn refund_last_hit(&self, provider: &str) {
+        if let Some(mut w) = self.windows.get_mut(provider) {
+            w.hits.pop_back();
         }
     }
 }
@@ -201,5 +259,25 @@ mod tests {
         rl.allow("p");
         assert_eq!(rl.hit_count("p"), 1);
         assert_eq!(rl.hit_count("other"), 0);
+    }
+}
+
+#[cfg(test)]
+mod roxy3_tests {
+    use super::*;
+    #[test]
+    fn rpm_zero_is_unlimited_not_permanent_refusal() {
+        let limiter = RateLimiter::with_limits(0, 0);
+        assert!(limiter.allow("p"));
+        assert!(limiter.allow("p"));
+        assert_eq!(limiter.next_slot_ms("p"), 0);
+    }
+    #[test]
+    fn refund_removes_last_hit() {
+        let limiter = RateLimiter::with_limits(1, 0);
+        assert!(limiter.allow("p"));
+        assert!(!limiter.allow("p"));
+        limiter.refund_last_hit("p");
+        assert!(limiter.allow("p"));
     }
 }

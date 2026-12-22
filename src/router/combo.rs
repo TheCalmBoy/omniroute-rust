@@ -199,7 +199,7 @@ pub fn normalize_strategy(s: &str) -> &'static str {
 pub fn is_deterministic_strategy(s: &str) -> bool {
     matches!(
         normalize_strategy(s),
-        "priority" | "round-robin" | "fill-first" | "weighted"
+        "priority" | "round-robin" | "fill-first"
     )
 }
 
@@ -241,6 +241,9 @@ pub struct Candidate {
     /// both a pin and a subset reach one candidate (nested steps of
     /// different kinds), both must be satisfied.
     pub allowed_connection_ids: Vec<String>,
+    /// Expansion hit MAX_EXPANDED_CANDIDATES: declared tail steps
+    /// were dropped. Surfaced to the client, never silent.
+    pub expansion_truncated: bool,
 }
 
 impl Candidate {
@@ -275,7 +278,10 @@ fn next_rr_offset(cursor_key: &str, n: u64) -> u64 {
     let counters = RR_COUNTERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut counters = counters.lock().unwrap_or_else(|e| e.into_inner());
     if counters.len() > 4096 && !counters.contains_key(cursor_key) {
-        counters.clear();
+        // Evict one, not all: clearing reset every combo's rotation.
+        if let Some(victim) = counters.keys().next().cloned() {
+            counters.remove(&victim);
+        }
     }
     let counter = counters.entry(cursor_key.to_string()).or_insert(0);
     let offset = *counter % n.max(1);
@@ -820,7 +826,7 @@ fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile 
             .aa_api_key
             .as_ref()
             .and_then(|_| crate::aa_quality::lookup(&candidate.model)),
-        load: state.circuits.inflight_for_provider(&candidate.provider),
+        load: state.circuits.inflight_for_model(&candidate.provider, &candidate.model),
         coding_name: coding_model_name(&candidate.model),
         small_tier: small_tier_model_name(&candidate.model),
     }
@@ -830,7 +836,8 @@ fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile 
 /// extraction entirely when the strategy is not in use anywhere (the
 /// default), so non-decision traffic pays nothing for this feature.
 pub fn any_decision_combo(state: &AppState) -> bool {
-    state
+    normalize_strategy(&state.default_combo_strategy()) == "decision"
+        || state
         .combos
         .list()
         .iter()
@@ -860,13 +867,19 @@ struct StepGroup {
 }
 
 fn group_load(state: &AppState, group: &StepGroup) -> i64 {
-    // Dispatch records in-flight under `provider#connection`; reading the
-    // bare provider made every load-aware strategy see zero load.
-    group
-        .candidates
-        .iter()
-        .map(|c| state.circuits.inflight_for_provider(&c.provider))
-        .sum()
+    // Per-candidate model load, deduped: summing provider load per
+    // candidate double-counted same-provider members, and provider
+    // load alone cannot tell two models of one provider apart.
+    let mut seen: Vec<(&str, &str)> = Vec::new();
+    let mut load = 0i64;
+    for c in &group.candidates {
+        if seen.contains(&(c.provider.as_str(), c.model.as_str())) {
+            continue;
+        }
+        seen.push((&c.provider, &c.model));
+        load += state.circuits.inflight_for_model(&c.provider, &c.model);
+    }
+    load
 }
 
 fn group_last_success(state: &AppState, group: &StepGroup) -> u128 {
@@ -889,12 +902,37 @@ fn group_context_window(state: &AppState, group: &StepGroup) -> i64 {
 }
 
 fn group_cost(group: &StepGroup) -> u64 {
+    // Model price when known (blended $/1M scaled), else provider tier.
     group
         .candidates
         .iter()
-        .map(|c| provider_cost(&c.provider))
+        .map(|c| match model_cost(&c.provider, &c.model) {
+            Some(cost) => cost
+                .blended_per_1m()
+                .map(|price| (price * 1000.0) as u64)
+                .unwrap_or_else(|| provider_cost(&c.provider) * 10_000),
+            None => provider_cost(&c.provider) * 10_000,
+        })
         .min()
         .unwrap_or(u64::MAX)
+}
+
+/// Deterministic 1-in-8 exploration for the load-based strategies:
+/// when the runner-up carries no more load than the head, it leads
+/// periodically so a candidate exiled by one slow/failed first sample
+/// (stale last-success, EWMA at account level) earns a fresh verdict
+/// instead of losing every deterministic draw. Never sends load to a
+/// busier candidate, and display reads stay pure.
+fn explore_equal_load(state: &AppState, sub: &mut [StepGroup], cursor_key: &str) {
+    if preview_only() || sub.len() < 2 {
+        return;
+    }
+    if group_load(state, &sub[1]) > group_load(state, &sub[0]) {
+        return;
+    }
+    if next_rr_offset(&format!("explore:{cursor_key}"), 8) == 7 {
+        sub.swap(0, 1);
+    }
 }
 
 /// Order step blocks according to the strategy.
@@ -964,7 +1002,8 @@ fn order_groups_with_features(
                 // chain, not merely swapped between two sampled slots — otherwise
                 // the busiest candidate keeps its declared position and the
                 // load-balancing never reaches the dispatch order.
-                let lighter = if a != b && load(&sub[a]) > load(&sub[b]) {
+                let score = |g: &StepGroup| (load(g), group_last_success(state, g));
+                let lighter = if a != b && score(&sub[a]) > score(&sub[b]) {
                     b
                 } else {
                     a
@@ -1009,20 +1048,35 @@ fn order_groups_with_features(
                     chosen
                 }
             };
-            // Rotate the picked candidate to the front, keeping the others.
+            // Picked first; the rest keep declared order as failover.
+            // (Re-draw on failure would need dispatch feedback; the
+            // declared tail is the documented fallback.)
             sub.rotate_left(selected);
         }
         "least-used" => {
-            // Lightest first: a `Reverse` here put the *busiest* candidate at
-            // the head, so the strategy was sending load the wrong way.
-            sub.sort_by_key(|g| group_load(state, g));
+            // Lightest first; sequential traffic ties at zero load,
+            // so least-recently-successful breaks the tie (otherwise
+            // least-used degenerates to priority between requests).
+            sub.sort_by_key(|g| {
+                (
+                    group_load(state, g),
+                    std::cmp::Reverse(group_last_success(state, g)),
+                )
+            });
+            explore_equal_load(state, &mut sub, cursor_key);
         }
         "lkgp" => {
             // Most-recent success first. `Reverse(elapsed)` put the provider
             // that had *not* succeeded for the longest time at the head, which
             // is exactly the opposite of last-known-good preference; a
             // provider that has never succeeded sorts last.
-            sub.sort_by_key(|g| group_last_success(state, g));
+            // Decay: a success older than 10 minutes is stale
+            // evidence; stale groups sort by load among themselves.
+            sub.sort_by_key(|g| {
+                let elapsed = group_last_success(state, g);
+                let stale = elapsed > 600_000_000_000u128;
+                (stale, if stale { 0 } else { elapsed }, group_load(state, g))
+            });
         }
         "cost-optimized" => {
             sub.sort_by_key(group_cost);
@@ -1085,15 +1139,14 @@ fn order_groups_with_features(
             // Candidate-level half of smart selection: prefer idle, cheap,
             // recently-successful providers. Account-level cache affinity /
             // quota headroom scoring happens in admit_account.
-            if !preview_only() {
-                sub.sort_by_key(|g| {
-                    (
-                        group_load(state, g),
-                        group_cost(g),
-                        group_last_success(state, g),
-                    )
-                });
-            }
+            sub.sort_by_key(|g| {
+                (
+                    group_load(state, g),
+                    group_cost(g),
+                    group_last_success(state, g),
+                )
+            });
+            explore_equal_load(state, &mut sub, cursor_key);
         }
         // priority / fill-first / auto → keep declared order
         _ => {}
@@ -1241,17 +1294,49 @@ fn candidates_for_combo(
     // discovery. Otherwise a failed visible target can fall through to a
     // model the operator explicitly disabled in the dashboard. Filtering
     // happens before ordering, so a hidden member cannot hold a rotation slot.
-    let groups = dedupe_groups(visible_groups(state, groups));
+    let mut groups = dedupe_groups(visible_groups(state, groups));
+    if !named {
+        // Bare-model claim, not a named combo: the combo may only serve
+        // the model the caller actually asked for. Expanding the whole
+        // chain let any combo declaring model X answer a bare `X`
+        // request with a sibling model chosen by its strategy — silent
+        // wrong-model serving, with the allow-list checked against X.
+        // Naming the combo (`combo/<name>`) keeps the full chain.
+        for group in &mut groups {
+            group
+                .candidates
+                .retain(|c| c.model == member_model || c.model == parsed_name);
+        }
+        groups.retain(|g| !g.candidates.is_empty());
+    }
     if groups.is_empty() {
         return None;
     }
+    if groups
+        .iter()
+        .flat_map(|g| g.candidates.iter())
+        .any(|c| c.expansion_truncated)
+    {
+        if let Some(first) = groups.first_mut().and_then(|g| g.candidates.first_mut()) {
+            first.expansion_truncated = true;
+        }
+    }
     let default_strategy = state.default_combo_strategy();
+    let cursor_key = format!(
+        "{combo_name}:{}",
+        groups
+            .iter()
+            .flat_map(|g| g.candidates.iter())
+            .map(|c| format!("{}/{}", c.provider, c.model))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     let mut cands: Vec<Candidate> = order_groups_with_features(
         state,
         strategy.unwrap_or(&default_strategy),
         groups,
         features,
-        combo_name,
+        &cursor_key,
     )
         .into_iter()
         .flat_map(|group| group.candidates)
@@ -1414,6 +1499,9 @@ fn expand_groups_budgeted(
     for spec in specs {
         if *budget == 0 {
             tracing::warn!(combo = %combo_name, "combo expansion candidate cap reached; remaining steps skipped");
+            if let Some(last) = out.last_mut().and_then(|g| g.candidates.last_mut()) {
+                last.expansion_truncated = true;
+            }
             break;
         }
         let (provider, model, weight) = parse_provider_spec(spec);
@@ -1458,12 +1546,14 @@ fn expand_groups_budgeted(
             // candidates so the enclosing combo's strategy cannot rotate or
             // shuffle them away (only this step, not the whole combo).
             let roster_locked = AUTO_FREE_COMBO_NAMES.contains(&spec_name);
-            for mut candidate in auto_candidates(state, spec_name, fit) {
+            let roster = auto_candidates(state, spec_name, fit);
+            let roster_len = roster.len().max(1) as f64;
+            for mut candidate in roster {
                 if *budget == 0 {
                     break;
                 }
                 *budget -= 1;
-                candidate.weight *= weight;
+                candidate.weight *= weight / roster_len;
                 candidate.combo = Some(combo_name.to_string());
                 candidate.order_locked = roster_locked;
                 if let Some(meta) = meta {
@@ -1597,6 +1687,7 @@ fn expand_groups_budgeted(
                 allowed_connection_ids: meta
                     .map(|t| t.allowed_connection_ids.clone())
                     .unwrap_or_default(),
+                expansion_truncated: false,
             }],
         });
     }
@@ -1662,7 +1753,11 @@ fn visible_groups(state: &AppState, mut groups: Vec<StepGroup>) -> Vec<StepGroup
         group
             .candidates
             .retain(|candidate| !state.model_is_hidden(&candidate.provider, &candidate.model));
-        group.weight = group.candidates.iter().map(|c| c.weight).sum();
+        // Block weight is the step's share, not the sum of members:
+        // recomputing it favoured nested/auto blocks by member count.
+        if group.candidates.len() == 1 {
+            group.weight = group.candidates[0].weight;
+        }
     }
     groups.retain(|group| !group.candidates.is_empty());
     groups
@@ -1741,6 +1836,7 @@ fn auto_candidates(state: &AppState, model_str: &str, fit: Option<RequestFit>) -
                 decision_reason: None,
                 pinned_connection_id: None,
                 allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
             });
         }
         out
@@ -1913,6 +2009,7 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
         })
         .collect()
 }
@@ -2135,6 +2232,7 @@ pub fn resolve_candidates_with_features(
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
         });
         return out;
     }
@@ -2160,6 +2258,7 @@ pub fn resolve_candidates_with_features(
                 decision_reason: None,
                 pinned_connection_id: None,
                 allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
             });
         }
     }
@@ -2441,6 +2540,7 @@ mod load_order_tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
         }
     }
 
@@ -2451,7 +2551,7 @@ mod load_order_tests {
         let state = crate::state::AppState::for_tests(Vec::new(), None);
         // Give p0 a load the others do not have.
         let _guard_p0: Vec<_> = (0..5)
-            .map(|_| state.circuits.begin_request_guard("p0"))
+            .map(|_| state.circuits.begin_request_guard_for_model("p0", "m"))
             .collect();
         state.circuits.begin_request("p1");
         let out = order_candidates(
@@ -2465,6 +2565,35 @@ mod load_order_tests {
             head == "p1" || head == "p2",
             "an idle or light provider must lead, got {head}"
         );
+    }
+
+    #[test]
+    fn least_used_tells_same_provider_models_apart() {
+        let state = crate::state::AppState::for_tests(Vec::new(), None);
+        let _busy: Vec<_> = (0..5)
+            .map(|_| state.circuits.begin_request_guard_for_model("p0", "slow"))
+            .collect();
+        let mut slow = cand("p0");
+        slow.model = "slow".into();
+        let mut fast = cand("p0");
+        fast.model = "fast".into();
+        for _ in 0..4 {
+            let out = order_candidates(&state, "least-used", vec![slow.clone(), fast.clone()]);
+            assert_eq!(out[0].model, "fast", "same-provider pile-on: {out:?}");
+        }
+    }
+
+    #[test]
+    fn smart_exploration_gives_runner_up_a_share() {
+        let state = crate::state::AppState::for_tests(Vec::new(), None);
+        let mut heads = std::collections::HashMap::new();
+        for _ in 0..32 {
+            let out = order_candidates(&state, "smart", vec![cand("explore-a"), cand("explore-b")]);
+            *heads.entry(out[0].provider.clone()).or_insert(0usize) += 1;
+        }
+        let b = heads.get("explore-b").copied().unwrap_or(0);
+        assert!(b >= 2, "runner-up never explored: {heads:?}");
+        assert!(b <= 8, "exploration swamped the greedy head: {heads:?}");
     }
 
     #[test]
@@ -2482,7 +2611,7 @@ mod load_order_tests {
     fn p2c_moves_the_lighter_choice_to_the_front() {
         let state = crate::state::AppState::for_tests(Vec::new(), None);
         let _busy: Vec<_> = (0..8)
-            .map(|_| state.circuits.begin_request_guard("p0"))
+            .map(|_| state.circuits.begin_request_guard_for_model("p0", "m"))
             .collect();
         let mut heads = std::collections::HashMap::new();
         for _ in 0..40 {
@@ -2615,10 +2744,10 @@ mod tests {
 
     #[test]
     fn deterministic_label_follows_strategy_aliases() {
-        for s in ["priority", "failover", "round-robin", "rr", "roundrobin", " RR ", "fill-first", "weighted"] {
+        for s in ["priority", "failover", "round-robin", "rr", "roundrobin", " RR ", "fill-first"] {
             assert!(is_deterministic_strategy(s), "{s}");
         }
-        for s in ["smart", "cache-optimized", "quota-weighted", "reset-aware", "usage", "least-used", "context", "cost", "random", "auto", "decision"] {
+        for s in ["smart", "cache-optimized", "quota-weighted", "reset-aware", "usage", "least-used", "context", "cost", "random", "auto", "decision", "weighted"] {
             assert!(!is_deterministic_strategy(s), "{s}");
         }
     }
@@ -2939,6 +3068,7 @@ mod tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
         };
         let features = RequestFeatures {
             needs_vision: true,
@@ -2989,9 +3119,10 @@ mod tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
         };
         let _busy: Vec<_> = (0..3)
-            .map(|_| state.circuits.begin_request_guard("busy"))
+            .map(|_| state.circuits.begin_request_guard_for_model("busy", "m"))
             .collect();
         let smart = order_candidates(&state, "smart", vec![cand("busy"), cand("idle")]);
         // No features at all (dashboard preview) and features with no signal
@@ -3075,9 +3206,10 @@ mod tests {
             "{:?}",
             ordered[0].decision_reason
         );
-        // Without features (preview) the declared order stands.
+        // Without features, decision fails open to smart ordering:
+        // idle + cheapest first, so the free model heads the chain.
         let preview = resolve_candidates(&state, "decide");
-        assert_eq!(preview[0].model, "deepseek-chat");
+        assert_eq!(preview[0].model, "qwen3-coder-free", "{preview:?}");
     }
 
     #[test]
@@ -3096,6 +3228,7 @@ mod tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
         };
         for strategy in ["context-optimized", "context"] {
             let ordered = order_candidates(
@@ -3500,6 +3633,8 @@ mod tests {
             created_at_ms: 0,
             requires_plain_string_content: false,
             allow_internal: None,
+            allow_internal_inferred: false,
+            allow_internal_token_url: false,
         });
         managed_combo_with_strategy(
             &state,
@@ -4023,6 +4158,8 @@ mod tests {
                 created_at_ms: 0,
                 requires_plain_string_content: false,
                 allow_internal: None,
+                allow_internal_inferred: false,
+                allow_internal_token_url: false,
             }).unwrap();
         // Groq advertises the same id and would happily take a reroute.
         state.config.credentials.insert(
@@ -4092,11 +4229,17 @@ mod tests {
         st.config
             .credentials
             .insert("openai".into(), Default::default());
+        // A bare model claim only serves that model: the combo's
+        // gpt-4o sibling must not answer a claude-sonnet-4-5 request.
         let cands = resolve_candidates(&st, "claude-sonnet-4-5");
-        assert_eq!(cands.len(), 2);
+        assert_eq!(cands.len(), 1, "{cands:?}");
+        assert_eq!(cands[0].provider, "anthropic");
+        assert_eq!(cands[0].combo.as_deref(), Some("code"));
+        // Naming the combo keeps the full declared chain, in order.
+        let cands = resolve_candidates(&st, "combo/code");
+        assert_eq!(cands.len(), 2, "{cands:?}");
         assert_eq!(cands[0].provider, "anthropic");
         assert_eq!(cands[1].provider, "openai");
-        assert_eq!(cands[0].combo.as_deref(), Some("code"));
     }
 
     #[test]
@@ -4168,6 +4311,8 @@ mod tests {
                 created_at_ms: 0,
                 requires_plain_string_content: false,
                 allow_internal: None,
+                allow_internal_inferred: false,
+                allow_internal_token_url: false,
             }).unwrap();
 
         let cands = resolve_candidates(&st, "code");
@@ -4258,6 +4403,8 @@ mod tests {
                 created_at_ms: 0,
                 requires_plain_string_content: false,
                 allow_internal: None,
+                allow_internal_inferred: false,
+                allow_internal_token_url: false,
             }).unwrap();
         state.config.credentials.insert(
             "openai".into(),
@@ -4364,6 +4511,31 @@ mod tests {
         assert_eq!(cands[0].provider, "groq");
         assert_eq!(cands[0].combo.as_deref(), Some("custom-model-x"));
     }
+
+    #[test]
+    fn bare_model_is_never_served_a_combo_sibling() {
+        // Live regression: combo rr2 declares mock-a+mock-b; a bare
+        // `mock-b` request was served mock-a by round-robin.
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        managed_combo_with_strategy(
+            &state,
+            "rr2",
+            "round-robin",
+            vec!["groq/mock-a".into(), "groq/mock-b".into()],
+        );
+        for _ in 0..6 {
+            let cands = resolve_candidates(&state, "mock-b");
+            assert!(!cands.is_empty(), "bare mock-b must resolve");
+            assert!(
+                cands.iter().all(|c| c.model == "mock-b"),
+                "bare mock-b served a sibling: {cands:?}"
+            );
+        }
+        // Naming the combo keeps the full chain.
+        let named = resolve_candidates(&state, "combo/rr2");
+        assert_eq!(named.len(), 2, "{named:?}");
+    }
 }
 
 #[cfg(test)]
@@ -4384,6 +4556,7 @@ mod preview_guard_tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
+                expansion_truncated: false,
         }
     }
 

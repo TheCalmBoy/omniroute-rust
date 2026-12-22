@@ -65,9 +65,40 @@ pub const SCHEMA_VERSION: u32 = 1;
 /// Default retention. Overridable with `OMNIROUTE_HISTORY_RETENTION_DAYS`.
 pub const DEFAULT_RETENTION_DAYS: u64 = 30;
 
-/// Audit rows keep the fixed window the JSONL audit prune always used;
-/// the settings log-retention knob governs request history.
+/// Audit rows keep at least this window; a longer operator
+/// log-retention knob extends audit too (the record that matters
+/// more must not be kept less than request history).
 pub const AUDIT_RETENTION_DAYS: u64 = DEFAULT_RETENTION_DAYS;
+
+/// Hard ceiling for any retention window. Settings clamp to 365;
+/// the env override may ask for more, but unbounded values overflow
+/// the cutoff arithmetic (`days * 86_400_000`).
+pub const MAX_RETENTION_DAYS: u64 = 3650;
+
+pub fn clamp_retention_days(days: u64) -> u64 {
+    days.clamp(1, MAX_RETENTION_DAYS)
+}
+
+/// Size backstop for `history.db`, independent of the time window:
+/// retention alone bounds age, not bytes (a sustained 11 rps soak
+/// wrote ~0.93 KB/request, ~0.9 GB/day, all inside a 30-day window).
+/// Default 4 GiB is a runaway guard, not a quota: imported history
+/// is exempt from size pruning (same as retention), so an operator
+/// who imported a large archive is never silently trimmed to fit.
+/// Override with `OMNIROUTE_HISTORY_MAX_MB` (0 = unlimited); the
+/// effective cap and current size are reported in [`HistoryStats`].
+pub const DEFAULT_HISTORY_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+pub fn history_max_bytes() -> u64 {
+    match std::env::var("OMNIROUTE_HISTORY_MAX_MB") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            Ok(0) => u64::MAX,
+            Ok(mb) => mb.saturating_mul(1024 * 1024),
+            Err(_) => DEFAULT_HISTORY_MAX_BYTES,
+        },
+        Err(_) => DEFAULT_HISTORY_MAX_BYTES,
+    }
+}
 
 /// Channel depth. 8192 records is deep enough to absorb a burst of
 /// concurrent requests, small enough that a wedged writer cannot grow the
@@ -153,6 +184,9 @@ pub struct HistoryRecord {
     /// history must not vanish at the next boot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_key: Option<String>,
+    /// Inbound correlation id; see `RequestLogEntry::request_id`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub request_id: String,
 }
 
 impl HistoryRecord {
@@ -189,6 +223,7 @@ impl HistoryRecord {
             stream: entry.stream,
             selection_reason: entry.selection_reason.clone(),
             source_key: None,
+            request_id: entry.request_id.clone(),
         }
     }
 
@@ -232,6 +267,7 @@ impl HistoryRecord {
             neurons: self.neurons,
             stream: self.stream,
             selection_reason: self.selection_reason.clone(),
+            request_id: self.request_id.clone(),
         }
     }
 
@@ -278,6 +314,11 @@ pub struct HistoryStats {
     /// Rows (SQLite) or day files (JSONL) removed by retention.
     pub pruned: u64,
     pub retention_days: u64,
+    /// Current `history.db` size on disk (0 in JSONL/disabled mode).
+    pub db_bytes: u64,
+    /// Effective size cap for `history.db` (see
+    /// [`DEFAULT_HISTORY_MAX_BYTES`]); `u64::MAX` = unlimited.
+    pub max_bytes: u64,
     /// `"sqlite"`, `"jsonl"` (fallback) or `"disabled"`.
     pub backend: &'static str,
 }
@@ -505,7 +546,7 @@ impl HistoryWriter {
                 return Self {
                     tx: None,
                     counters: Arc::new(Counters::default()),
-                    retention_days: Arc::new(AtomicU64::new(retention_days.max(1))),
+                    retention_days: Arc::new(AtomicU64::new(clamp_retention_days(retention_days))),
                     dir: dir.clone(),
                     boot_ms: now_ms(),
                     seq: Arc::new(AtomicU64::new(0)),
@@ -526,7 +567,7 @@ impl HistoryWriter {
     }
 
     pub fn start(dir: PathBuf, retention_days: u64) -> Self {
-        let retention_days = retention_days.max(1);
+        let retention_days = clamp_retention_days(retention_days);
         let counters = Arc::new(Counters::default());
         let retention = Arc::new(AtomicU64::new(retention_days));
 
@@ -1130,6 +1171,10 @@ impl HistoryWriter {
             dropped: self.counters.dropped.load(Ordering::Relaxed),
             pruned: self.counters.pruned.load(Ordering::Relaxed),
             retention_days: self.retention_days.load(Ordering::Relaxed),
+            db_bytes: std::fs::metadata(self.dir.join(DB_FILE))
+                .map(|m| m.len())
+                .unwrap_or(0),
+            max_bytes: history_max_bytes(),
             backend: self.backend.as_str(),
         }
     }
@@ -1142,7 +1187,7 @@ impl HistoryWriter {
     /// shorter window takes effect immediately instead of at the next
     /// day boundary. Returns rows/files pruned.
     pub fn set_retention_days(&self, days: u64) -> u64 {
-        let days = days.max(1);
+        let days = clamp_retention_days(days);
         // Change-gated: refresh_settings republishes the whole
         // document on every settings PATCH, and an unchanged
         // retention window must not re-prune (a full history scan)
@@ -1243,6 +1288,7 @@ const HISTORY_COLUMNS: &[(&str, &str)] = &[
     ("stream", "INTEGER NOT NULL DEFAULT 0"),
     ("selection_reason", "TEXT"),
     ("source_key", "TEXT"),
+    ("request_id", "TEXT NOT NULL DEFAULT ''"),
 ];
 
 /// Facet dimension value expressions, index-aligned with
@@ -1386,7 +1432,8 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
              detail TEXT NOT NULL,
              ok INTEGER NOT NULL,
              actor TEXT NOT NULL DEFAULT '',
-             ip TEXT NOT NULL DEFAULT ''
+             ip TEXT NOT NULL DEFAULT '',
+             request_id TEXT NOT NULL DEFAULT ''
          );",
     )?;
     // Additive columns only: a database written by an older build gains
@@ -1409,7 +1456,7 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
         rows.collect::<Result<_, _>>()?
     };
-    for name in ["actor", "ip"] {
+    for name in ["actor", "ip", "request_id"] {
         if !audit_existing.iter().any(|c| c == name) {
             conn.execute_batch(&format!(
                 "ALTER TABLE audit ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"
@@ -1751,9 +1798,9 @@ const INSERT_HISTORY: &str = "INSERT OR IGNORE INTO history (
     account, requester, endpoint, reasoning_effort, client_ip, status,
     latency_ms, tokens_saved, compressed, prompt_tokens, completion_tokens,
     cache_read_tokens, cache_write_tokens, reasoning_tokens, neurons,
-    stream, selection_reason, source_key
+    stream, selection_reason, source_key, request_id
 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,\
-?18,?19,?20,?21,?22,?23,?24,?25,?26,?27)";
+?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)";
 
 /// Insert one history row; `true` when a row landed, `false` when the
 /// `(boot, seq)` unique index absorbed a duplicate.
@@ -1788,6 +1835,7 @@ fn insert_history(conn: &Connection, r: &HistoryRecord) -> rusqlite::Result<bool
             r.stream as i64,
             r.selection_reason,
             r.source_key,
+            r.request_id,
         ],
     )?;
     Ok(n > 0)
@@ -1801,8 +1849,8 @@ fn insert_audit(conn: &Connection, e: &AuditEntry) -> rusqlite::Result<()> {
 /// ledger, not here, so this always inserts.
 fn insert_audit_counted(conn: &Connection, e: &AuditEntry) -> rusqlite::Result<bool> {
     let n = conn.execute(
-        "INSERT INTO audit (ts_ms, action, detail, ok, actor, ip) VALUES (?1,?2,?3,?4,?5,?6)",
-        rusqlite::params![i64_of(e.ts_ms), e.action, e.detail, e.ok as i64, e.actor, e.ip],
+        "INSERT INTO audit (ts_ms, action, detail, ok, actor, ip, request_id) VALUES (?1,?2,?3,?4,?5,?6,?7)",
+        rusqlite::params![i64_of(e.ts_ms), e.action, e.detail, e.ok as i64, e.actor, e.ip, e.request_id],
     )?;
     Ok(n > 0)
 }
@@ -1812,7 +1860,7 @@ const HISTORY_SELECT: &str = "SELECT v, seq, boot, ts_ms, model, combo, \
     reasoning_effort, client_ip, status, latency_ms, tokens_saved, \
     compressed, prompt_tokens, completion_tokens, cache_read_tokens, \
     cache_write_tokens, reasoning_tokens, neurons, stream, \
-    selection_reason, source_key FROM history";
+    selection_reason, source_key, request_id FROM history";
 
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<HistoryRecord> {
     row_to_record_iso(row, true)
@@ -1853,6 +1901,7 @@ fn row_to_record_iso(row: &rusqlite::Row, with_iso: bool) -> rusqlite::Result<Hi
         stream: row.get::<_, i64>(24)? != 0,
         selection_reason: row.get(25)?,
         source_key: row.get(26)?,
+        request_id: row.get(27)?,
     })
 }
 
@@ -2522,6 +2571,7 @@ fn row_to_audit(row: &rusqlite::Row) -> rusqlite::Result<AuditEntry> {
         ok: row.get::<_, i64>(3)? != 0,
         actor: row.get(4)?,
         ip: row.get(5)?,
+        request_id: row.get(6)?,
     })
 }
 
@@ -2530,7 +2580,7 @@ fn query_audit_recent(
     limit: usize,
 ) -> rusqlite::Result<Vec<AuditEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT ts_ms, action, detail, ok, actor, ip FROM audit \
+        "SELECT ts_ms, action, detail, ok, actor, ip, request_id FROM audit \
          ORDER BY ts_ms DESC, id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit as i64], row_to_audit)?;
@@ -2620,7 +2670,7 @@ fn query_audit_page(
     params.push((limit.min(i64::MAX as usize) as i64).into());
     params.push((offset.min(i64::MAX as usize) as i64).into());
     let mut stmt = conn.prepare(&format!(
-        "SELECT ts_ms, action, detail, ok, actor, ip FROM audit{where_sql} \
+        "SELECT ts_ms, action, detail, ok, actor, ip, request_id FROM audit{where_sql} \
          ORDER BY ts_ms DESC, id DESC LIMIT ?{} OFFSET ?{}",
         params.len() - 1,
         params.len()
@@ -2663,12 +2713,64 @@ fn prune_db(conn: &Connection, retention_days: u64) -> rusqlite::Result<u64> {
     )?;
     let audit = conn.execute(
         "DELETE FROM audit WHERE ts_ms < ?1",
-        [anchored_cutoff("audit", AUDIT_RETENTION_DAYS)],
+        [anchored_cutoff(
+            "audit",
+            AUDIT_RETENTION_DAYS.max(clamp_retention_days(retention_days)),
+        )],
     )?;
-    if history + audit > 0 {
+    let capped = enforce_history_size_cap(conn, history_max_bytes())?;
+    if history + audit + capped as usize > 0 {
         let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
     }
-    Ok((history + audit) as u64)
+    Ok((history + audit) as u64 + capped)
+}
+
+/// Used bytes of the database (allocated minus freelist pages), so
+/// the size check reflects live data before any vacuum runs.
+fn db_used_bytes(conn: &Connection) -> rusqlite::Result<u64> {
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let freelist: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    Ok((page_count - freelist).max(0) as u64 * page_size.max(0) as u64)
+}
+
+/// Delete oldest native history rows until the database fits
+/// `max_bytes`. Imported rows (`source_key` set) and audit rows are
+/// never size-pruned; if they alone exceed the cap this returns
+/// having deleted every native row and the stats surface shows the
+/// over-cap state instead of hiding it. Batched so a huge backlog
+/// does not hold one giant transaction.
+fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Result<u64> {
+    if max_bytes == u64::MAX {
+        return Ok(0);
+    }
+    let mut deleted = 0u64;
+    while db_used_bytes(conn)? > max_bytes {
+        // Small batches + vacuum between them: one giant batch
+        // overshoots the cap (deleting far more history than the
+        // cap requires), and without vacuum the freed pages stay
+        // allocated, so used-bytes never reflects the deletions
+        // and the loop would delete every native row.
+        let n = conn.execute(
+            "DELETE FROM history WHERE id IN (\
+                 SELECT id FROM history WHERE source_key IS NULL \
+                 ORDER BY ts_ms ASC, id ASC LIMIT 100)",
+            [],
+        )?;
+        if n == 0 {
+            break;
+        }
+        deleted += n as u64;
+        let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+    }
+    if deleted > 0 {
+        tracing::warn!(
+            deleted,
+            max_bytes,
+            "history.db over size cap; oldest native rows pruned"
+        );
+    }
+    Ok(deleted)
 }
 
 /// SQLite writer thread: batch channel records into one transaction per
@@ -2735,10 +2837,21 @@ fn run_sqlite_writer(
                         record.stream as i64,
                         record.selection_reason,
                         record.source_key,
+                        record.request_id,
                     ])? as u64;
                 }
             }
             tx.commit()?;
+            // Size cap checked per commit batch (<=64 rows), not
+            // only at the daily retention pass: a runaway day must
+            // not write gigabytes before the cap notices. The check
+            // is three PRAGMA reads when under the cap.
+            if let Ok(pruned) = enforce_history_size_cap(c, history_max_bytes()) {
+                if pruned > 0 {
+                    counters.pruned.fetch_add(pruned, Ordering::Relaxed);
+                    let _ = c.execute_batch("PRAGMA incremental_vacuum;");
+                }
+            }
             Ok::<u64, rusqlite::Error>(inserted)
         });
         match result {
@@ -3020,7 +3133,7 @@ pub fn import_history_rows_progress(
     let mut inserted = 0usize;
     {
         // Multi-row VALUES batches through one prepared statement per
-        // batch size: 27 columns x 200 rows = 5400 params, well under
+        // batch size: 28 columns x 200 rows = 5600 params, well under
         // SQLite's limit, and ~1400 statements for 283k rows instead
         // of 283k prepare/execute round trips.
         const BATCH: usize = 200;
@@ -3029,7 +3142,8 @@ pub fn import_history_rows_progress(
             .next()
             .expect("insert template has VALUES")
             .trim_end();
-        let one_row = format!("({})", vec!["?"; 27].join(","));
+        let placeholders = INSERT_HISTORY.matches('?').count();
+        let one_row = format!("({})", vec!["?"; placeholders].join(","));
         let mut done = 0usize;
         for chunk in records.chunks(BATCH) {
             let sql = format!(
@@ -3097,6 +3211,7 @@ pub fn import_history_rows_progress(
                             rusqlite::types::Value::Null,
                             rusqlite::types::Value::Text,
                         ),
+                        rusqlite::types::Value::Text(r.request_id.clone()),
                     ]
                 })
                 .collect();
@@ -3621,6 +3736,7 @@ mod tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            request_id: String::new(),
         }
     }
 
@@ -3632,6 +3748,7 @@ mod tests {
             ok,
             actor: String::new(),
             ip: String::new(),
+            request_id: String::new(),
         }
     }
 
@@ -4195,6 +4312,70 @@ mod tests {
         assert_eq!(recs.len(), 2);
         assert!(recs.iter().all(|r| r.prompt_tokens >= 2));
         assert_eq!(w.audit_recent(10).len(), 1);
+    }
+
+    #[test]
+    fn size_cap_prunes_oldest_native_rows_and_spares_imported() {
+        // Soak regression: time retention alone let history.db grow
+        // ~0.93 KB/request without bound inside the window. The size
+        // cap must delete oldest native rows until the DB fits, and
+        // must never size-prune imported rows.
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 3650);
+        let now = now_ms();
+        for i in 0..600u128 {
+            let mut e = entry(now + i, 200, i as u64, 1);
+            // Fat rows so 600 of them exceed a small cap decisively.
+            e.model = format!("model-{i}-{}", "x".repeat(512));
+            w.record(&e);
+        }
+        w.flush();
+        let conn = Connection::open(dir.path().join(DB_FILE)).unwrap();
+        // One imported row, oldest of all: exempt from size pruning.
+        conn.execute(
+            "INSERT INTO history (v, seq, boot, ts_ms, model, status, source_key) VALUES (1, 0, 0, ?1, 'imported', 200, 'k1')",
+            [1i64],
+        )
+        .unwrap();
+        let before = db_used_bytes(&conn).unwrap();
+        // Three quarters, not a third: schema + index overhead and
+        // partially filled B-tree pages (deleting by age scatters
+        // across every index) are a fixed floor the cap cannot go
+        // below at this scale; at production scale (4 GiB) that
+        // floor is noise and pages free proportionally.
+        let cap = before * 3 / 4;
+        let deleted = enforce_history_size_cap(&conn, cap).unwrap();
+        assert!(deleted > 0, "cap must prune native rows");
+        let after = db_used_bytes(&conn).unwrap();
+        assert!(
+            after <= cap,
+            "db must fit the cap after pruning: before={before} cap={cap} after={after} deleted={deleted}"
+        );
+        let imported: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM history WHERE source_key = 'k1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(imported, 1, "imported row survives size pruning");
+        // Newest native rows survive; the oldest are the ones gone.
+        let newest: i64 = conn
+            .query_row("SELECT MAX(prompt_tokens) FROM history", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(newest, 599);
+        let oldest_native: i64 = conn
+            .query_row(
+                "SELECT MIN(prompt_tokens) FROM history WHERE source_key IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(oldest_native > 0, "oldest native rows pruned first");
+        // Stats surface the cap and current size.
+        let stats = w.stats();
+        assert!(stats.db_bytes > 0);
+        assert_eq!(stats.max_bytes, history_max_bytes());
     }
 
     #[test]

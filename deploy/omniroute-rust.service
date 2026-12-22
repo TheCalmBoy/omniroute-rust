@@ -1,12 +1,21 @@
 [Unit]
 Description=OmniRoute-Rust AI Gateway (OpenAI-compatible multi-provider router)
-Wants=network-online.target
-After=network-online.target
+# No network-online.target: it does not exist in the user manager,
+# and the gateway binds loopback and tolerates refresh failure.
 # A bad config must not crash-loop forever.
 StartLimitIntervalSec=120
 StartLimitBurst=5
 
 [Service]
+Type=notify
+NotifyAccess=main
+# Fresh install: the data dir does not exist yet, and
+# WorkingDirectory/BindPaths below would fail namespace setup
+# before the binary could create it. The + prefix runs this one
+# mkdir outside the sandbox (same user, no privileges gained);
+# UMask=0077 below does not apply to it, so set the mode here.
+ExecStartPre=+/usr/bin/mkdir -p %h/.omniroute-rust
+ExecStartPre=+/usr/bin/chmod 700 %h/.omniroute-rust
 ExecStart=%h/.local/bin/omniroute serve
 Environment=OMNIROUTE_DATA_DIR=%h/.omniroute-rust
 # Host defaults to 127.0.0.1. For LAN access use a drop-in with
@@ -14,10 +23,22 @@ Environment=OMNIROUTE_DATA_DIR=%h/.omniroute-rust
 # and OMNIROUTE_API_KEY. Put secrets in a 0600 EnvironmentFile drop-in,
 # never in Environment= lines (visible via `systemctl show`).
 Restart=on-failure
+# Resource ceilings: a runaway import must OOM the unit, not the
+# user session. 1G is well above measured warm/peak RSS (~70/116MB)
+# and the 150MB budget, leaving room for large history imports.
+MemoryMax=1G
+TasksMax=256
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=1000
 RestartSec=2
 TimeoutStopSec=30
-# Hardening (user unit: no root-only directives). The gateway only needs
-# its data dir writable and outbound network; everything else is denied.
+# Hardening (user unit: no root-only directives). ProtectHome=tmpfs
+# hides the whole home directory behind an empty tmpfs; only the data
+# dir is bound back in, writable. The gateway cannot read ~/.ssh,
+# browser profiles, or other projects. Consequence: dashboard import
+# from a path elsewhere in home (e.g. ~/.omniroute) cannot see it
+# under this unit; add a drop-in with
+# BindReadOnlyPaths=%h/.omniroute for the import, then remove it.
 # WorkingDirectory pins cwd to the data dir so a stray ./.env in the
 # launch directory cannot inject config (e.g. HOST=0.0.0.0).
 WorkingDirectory=%h/.omniroute-rust
@@ -27,7 +48,11 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectSystem=strict
 ReadWritePaths=%h/.omniroute-rust
-ProtectHome=read-only
+ProtectHome=tmpfs
+BindPaths=%h/.omniroute-rust
+# The deploy install lives in ~/.local/bin, inside the hidden home;
+# bind just that directory back, read-only, so ExecStart resolves.
+BindReadOnlyPaths=%h/.local/bin
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectKernelLogs=true
@@ -41,10 +66,12 @@ LockPersonality=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
 RestrictNamespaces=true
-RemoveIPC=true
 KeyringMode=private
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+# AF_NETLINK: glibc getaddrinfo may enumerate interfaces over
+# netlink for source-address selection; without it some resolvers
+# fall back slowly or fail on multi-homed hosts.
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 
 [Install]

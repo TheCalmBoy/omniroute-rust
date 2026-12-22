@@ -1,12 +1,16 @@
 # omniroute-rust 部署指南（Linux / WSL2 从零部署）
 
+
 > **部分内容已过时（2026-12-21 标注）**：本文写于 BoringSSL 时期，
 > 其中 cmake/libclang 构建前置、musl 交叉编译补丁、产物 ≈84 MB、
 > BoringSSL 指纹等说法与当前代码不符——当前 TLS 为 rustls（自带根证书），
 > 构建只需 stable Rust + C 编译器（`ring`/`mimalloc` 编译 C 代码），
 > 无需 cmake/libclang/OpenSSL。快速开始与安全默认值以
 > [README_zh.md](../README_zh.md) 为准；本文的 systemd/代理池/运维
-> 章节仍可参考，冲突处以 README 与单元模板为准。
+> 章节仍可参考，冲突处以 README 与单元模板为准。预编译 tarball 在
+> Ubuntu 24.04 上构建，需要 glibc ≥ 2.39（Ubuntu 22.04 / Debian 12
+> 无法运行，老系统请从源码构建或用容器）；原生 Windows/macOS 不提供
+> 安装包（CI 仅做编译检查），Windows 请走 WSL2。
 
 单 crate Rust 网关：OpenAI / Claude / Gemini 兼容端点，默认监听 `127.0.0.1:20129`，
 数据目录默认 `~/.omniroute-rust`。本指南面向**另一台本地电脑（Ubuntu 22.04+ / WSL2，
@@ -297,6 +301,9 @@ curl -fsS http://127.0.0.1:20129/healthz      # → ok
 
 - `deploy/omniroute-rust.service` 里 `ExecStart=%h/.local/bin/omniroute serve`、
   `Environment=OMNIROUTE_DATA_DIR=%h/.omniroute-rust`，`%h` 指当前用户 home。
+- 用户单元以 `ProtectHome=tmpfs` 隐藏整个 home、仅 `BindPaths` 数据目录，
+  且 `ExecStartPre` 会先创建数据目录（全新安装可直接 `enable --now`）；
+  需要 home 内其它文件（如 CA 包）时用 drop-in 加 `BindReadOnlyPaths=`。
 - 若希望**未登录时也常驻**（WSL / 无桌面机器），启用 linger：
   `loginctl enable-linger "$USER"`（被 polkit 拒绝时用 `sudo loginctl enable-linger "$USER"`）。
 - **WSL2 前提**：需要 systemd。若 `systemctl --user status` 报

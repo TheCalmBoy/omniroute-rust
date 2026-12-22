@@ -35,13 +35,15 @@ RUN apt-get update \
 WORKDIR /build
 
 # Only the manifest and sources are needed: dashboard assets live under
-# src/server/dashboard_assets/ and are embedded with include_str!, and
-# there is no build.rs. Copying just these keeps the build context small
-# (see .containerignore) and the layer cache useful.
-COPY Cargo.toml Cargo.lock ./
+# src/server/dashboard_assets/ and are embedded with include_str!.
+# build.rs bakes the build identity into --version; pass
+# --build-arg OMNIROUTE_BUILD_ID=<commit> to identify the image build
+# (defaults to "unknown" without a git checkout in context).
+COPY Cargo.toml Cargo.lock LICENSE THIRD-PARTY-NOTICES.md build.rs ./
 COPY src ./src
 
-RUN cargo build --release --locked --bin omniroute \
+ARG OMNIROUTE_BUILD_ID=
+RUN OMNIROUTE_BUILD_ID="$OMNIROUTE_BUILD_ID" cargo build --release --locked --bin omniroute \
  && install -m 0755 target/release/omniroute /usr/local/bin/omniroute
 
 # ---- runtime stage ---------------------------------------------------------
@@ -59,6 +61,7 @@ RUN apt-get update \
  && chown omniroute:omniroute /data
 
 COPY --from=build /usr/local/bin/omniroute /usr/local/bin/omniroute
+COPY --from=build /build/LICENSE /build/THIRD-PARTY-NOTICES.md /usr/share/doc/omniroute-rust/
 
 # HOST=0.0.0.0 inside the container (the binary defaults to 127.0.0.1);
 # publish the port on 127.0.0.1 on the host unless LAN access is wanted —

@@ -319,13 +319,16 @@ async fn create_writes_a_0600_redacted_snapshot() {
         .collect::<Result<_, _>>()
         .unwrap();
     assert_eq!(entries.len(), 1);
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::metadata(entries[0].path())
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o600, "snapshot must not be world-readable: {mode:o}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(entries[0].path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "snapshot must not be world-readable: {mode:o}");
+    }
 
     // Listing shows it, and totals match the reported size.
     let (s, b) = gw.get("/v1/backup", Some(&token)).await;

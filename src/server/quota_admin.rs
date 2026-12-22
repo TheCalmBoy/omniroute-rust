@@ -249,6 +249,7 @@ fn pool_view(tracker: &QuotaTracker, pool: &QuotaPool, now: u64) -> Value {
 /// One account's usage in each window, plus the live verdict.
 fn usage_rows(
     tracker: &QuotaTracker,
+    ratelimit: &crate::router::ratelimit::SmartRateLimiter,
     index: &BTreeMap<String, (String, String)>,
     now: u64,
 ) -> Vec<Value> {
@@ -258,10 +259,23 @@ fn usage_rows(
         // when present, else the provider default, else "not tracked". A limit
         // that is not configured has no counter, so it reports 0 rather than
         // inventing traffic the tracker never recorded.
-        let used = |limit: &'static str| {
-            tracker
+        // Untracked is null, never fake zero; observed header/usage
+        // windows fill the aggregate when no local budget tracks it.
+        let observed = ratelimit.observed_windows(provider, now);
+        let observed_used = |limit: &str| {
+            observed
+                .iter()
+                .find(|w| w["name"] == limit)
+                .and_then(|w| w["used"].as_u64())
+        };
+        let used = |limit: &'static str| -> Value {
+            match tracker
                 .used(provider, connection_id, limit, now)
-                .unwrap_or(0)
+                .or_else(|| observed_used(limit))
+            {
+                Some(value) => json!(value),
+                None => Value::Null,
+            }
         };
         let (verdict, retry_after_ms) = match tracker.check(provider, connection_id, now) {
             Verdict::Allowed => ("allowed".to_string(), 0),
@@ -275,7 +289,7 @@ fn usage_rows(
         // configured budget, deduped by construction (each limit once).
         // Effective set includes the operator cutoff as the rpm cap,
         // so a cutoff-only account still shows its minute window.
-        let windows: Vec<Value> = match tracker.effective_limit_set(provider, connection_id) {
+        let mut windows: Vec<Value> = match tracker.effective_limit_set(provider, connection_id) {
             Some(set) => {
                 let set = &set;
                 let fields: [(&'static str, &str, &str, Option<u64>); 12] = [
@@ -310,11 +324,40 @@ fn usage_rows(
             }
             None => Vec::new(),
         };
+        // Learned/header windows the local budgets do not cover.
+        for window in &observed {
+            if window["limitLower"].is_null() {
+                continue;
+            }
+            if windows.iter().any(|w| w["name"] == window["name"]) {
+                continue;
+            }
+            windows.push(json!({
+                "name": window["name"],
+                "kind": "learned",
+                "unit": window["unit"],
+                "used": window["used"],
+                "limit": window["limitLower"],
+                "limitUpper": window["limitUpper"],
+                "remaining": Value::Null,
+                "remainingPercent": Value::Null,
+                "confidence": window["confidence"],
+                "source": "learned",
+            }));
+        }
+        let quota_status = if windows.iter().any(|w| w["source"] == "local") {
+            "local"
+        } else if !windows.is_empty() {
+            "learned"
+        } else {
+            "unknown"
+        };
         rows.push(json!({
             "provider": provider,
             "connection_id": connection_id,
             "name": name,
             "windows": windows,
+            "quotaStatus": quota_status,
             "requests": {
                 "s": used("rps"), "m": used("rpm"), "h": used("rph"),
                 "d": used("rpd"), "w": used("rpw"), "month": used("rp_month"),
@@ -733,7 +776,7 @@ pub async fn usage_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     }
     let now = crate::router::quota::now_ms();
     let index = account_index(&state);
-    let rows = usage_rows(&state.quota, &index, now);
+    let rows = usage_rows(&state.quota, &state.ratelimit, &index, now);
     let pools: Vec<Value> = state
         .quota
         .limits()
@@ -1320,9 +1363,25 @@ pub async fn upstream_get(
         .iter()
         .map(|f| json!({"id": f.id, "unit": f.unit, "requiredPermissions": f.required_permissions}))
         .collect();
+    // Providers without a fetcher still report what headers taught
+    // us, or explicit unknown — never an empty list implying zero.
+    let now_u64 = now as u64;
+    let mut learned: Vec<Value> = Vec::new();
+    let mut unknown: Vec<Value> = Vec::new();
+    for provider in state.providers_with_keys() {
+        let windows = state.ratelimit.observed_windows(&provider, now_u64);
+        if windows.iter().any(|w| !w["limitLower"].is_null()) {
+            learned.push(json!({"provider": provider, "source": "learned", "windows": windows}));
+        } else if !readings
+            .iter()
+            .any(|r| r["provider"].as_str() == Some(provider.as_str()))
+        {
+            unknown.push(json!({"provider": provider, "source": "unknown", "windows": []}));
+        }
+    }
     (
         StatusCode::OK,
-        Json(json!({"generatedMs": now, "fetchers": fetchers, "readings": readings})),
+        Json(json!({"generatedMs": now, "fetchers": fetchers, "readings": readings, "learnedReadings": learned, "unknownProviders": unknown})),
     )
         .into_response()
 }
@@ -1359,11 +1418,11 @@ pub async fn upstream_connection_get(
         .find(|r| r.connection_id == connection_id)
     {
         Some(reading) => (StatusCode::OK, Json(upstream_view(&reading, now))).into_response(),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": "no upstream quota reading for this connection (unsupported provider, no credential, or not fetched yet)"})),
+        None => crate::errors::ApiError::new(
+            404,
+            "no upstream quota reading for this connection (unsupported provider, no credential, or not fetched yet)",
         )
-            .into_response(),
+        .into(),
     }
 }
 
@@ -1591,11 +1650,11 @@ mod tests {
         index.insert("conn-1".to_string(), ("openai".to_string(), "one".to_string()));
         tracker.acquire("openai", "conn-1", now);
 
-        let rows = usage_rows(&tracker, &index, now);
+        let rows = usage_rows(&tracker, &crate::router::ratelimit::SmartRateLimiter::new(None), &index, now);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["requests"]["m"], 1);
-        assert_eq!(rows[0]["requests"]["h"], 0, "rph is not configured");
-        assert_eq!(rows[0]["tokens"]["m"], 0);
+        assert!(rows[0]["requests"]["h"].is_null(), "rph untracked is null, not fake zero");
+        assert!(rows[0]["tokens"]["m"].is_null());
         assert_eq!(rows[0]["verdict"], "exhausted:rpm");
         assert_eq!(rows[0]["windows"][0]["name"], "rpm");
         assert_eq!(rows[0]["windows"][0]["used"], 1.0);

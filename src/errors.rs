@@ -15,6 +15,8 @@ pub fn error_type_for(status: u16) -> (&'static str, &'static str) {
         404 => ("invalid_request_error", "model_not_found"),
         405 => ("invalid_request_error", "method_not_allowed"),
         408 => ("invalid_request_error", "request_timeout"),
+        409 => ("invalid_request_error", "conflict"),
+        415 => ("invalid_request_error", "unsupported_media_type"),
         413 => ("invalid_request_error", "context_length_exceeded"),
         422 => ("invalid_request_error", "unprocessable_entity"),
         429 => ("rate_limit_error", "rate_limit_exceeded"),
@@ -24,6 +26,9 @@ pub fn error_type_for(status: u16) -> (&'static str, &'static str) {
         502 => ("server_error", "bad_gateway"),
         503 => ("server_error", "service_unavailable"),
         504 => ("server_error", "gateway_timeout"),
+        // Unknown 4xx is the caller's fault, not an internal error:
+        // clients retry internal errors, and a 409/415 is not retryable.
+        400..=499 => ("invalid_request_error", "bad_request"),
         _ => ("server_error", "internal_error"),
     }
 }
@@ -36,6 +41,9 @@ pub fn default_error_message(status: u16) -> &'static str {
         403 => "Quota or permission denied for this request.",
         404 => "The requested resource or model was not found.",
         405 => "The method is not allowed for this route.",
+        408 => "The request timed out.",
+        409 => "The request conflicts with the current state.",
+        415 => "The request media type is not supported.",
         413 => "Request body exceeds the maximum context length accepted by this endpoint.",
         429 => "Rate limit exceeded, please retry later.",
         499 => "Client disconnected before the response completed.",
@@ -44,6 +52,7 @@ pub fn default_error_message(status: u16) -> &'static str {
         502 => "Bad gateway: upstream returned an invalid response.",
         503 => "Service unavailable: upstream is temporarily down.",
         504 => "Gateway timeout: upstream did not respond in time.",
+        400..=499 => "The request was malformed or missing required parameters.",
         _ => "Internal server error.",
     }
 }
@@ -72,6 +81,22 @@ pub struct ApiError {
     pub details: Option<Value>,
 }
 
+tokio::task_local! {
+    /// Correlation id of the inbound request being served, set by the
+    /// request-id middleware. `ApiError` adopts it instead of minting
+    /// an unrelated id, so the error body, the `x-request-id` header
+    /// and the access log line all carry the same value.
+    pub static CURRENT_REQUEST_ID: String;
+}
+
+/// The current request's correlation id, or a fresh one outside a
+/// request scope (background tasks, tests, CLI).
+pub fn current_request_id() -> String {
+    CURRENT_REQUEST_ID
+        .try_with(|id| id.clone())
+        .unwrap_or_else(|_| new_request_id())
+}
+
 impl ApiError {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
         let (etype, code) = error_type_for(status);
@@ -87,7 +112,7 @@ impl ApiError {
             code: code.to_string(),
             rate_limit: None,
             param: None,
-            request_id: new_request_id(),
+            request_id: current_request_id(),
             upstream_request_id: None,
             details: None,
         }
@@ -97,7 +122,7 @@ impl ApiError {
     pub fn invalid_param(param: &str, message: impl Into<String>) -> Self {
         let mut e = Self::new(400, message);
         e.code = "invalid_parameter".into();
-        e.param = Some(param.to_string());
+        e.param = Some(crate::sanitize_log_field(param));
         e
     }
 
@@ -107,7 +132,7 @@ impl ApiError {
             format!("parameter '{param}' is not supported on the {lane} lane; remove it or choose a model that supports it"),
         );
         e.code = "unsupported_parameter".into();
-        e.param = Some(param.to_string());
+        e.param = Some(crate::sanitize_log_field(param));
         e
     }
 
@@ -117,20 +142,16 @@ impl ApiError {
     /// from a quota/plan error (a bare 403 maps to `insufficient_quota`,
     /// which reads as a billing problem and sends agents retry-looping).
     pub fn model_not_allowed(key_name: &str, model: &str) -> Self {
-        Self {
-            status: 403,
-            message: format!(
+        let mut e = Self::new(
+            403,
+            format!(
                 "API key '{key_name}' is restricted to a model allow list; '{model}' is not on it. \
                  Ask an administrator to add it on the API keys page."
             ),
-            etype: "permission_error".into(),
-            code: "model_not_allowed".into(),
-            rate_limit: None,
-            param: None,
-            request_id: new_request_id(),
-            upstream_request_id: None,
-            details: None,
-        }
+        );
+        e.etype = "permission_error".into();
+        e.code = "model_not_allowed".into();
+        e
     }
 
     /// Over-limit request body, rendered as a context-size error.
@@ -154,9 +175,9 @@ impl ApiError {
         let got = declared_bytes
             .map(|n| format!("{n} bytes"))
             .unwrap_or_else(|| "unknown size".to_string());
-        Self {
-            status: 413,
-            message: if context_bound {
+        let mut e = Self::new(
+            413,
+            if context_bound {
                 format!(
                     "Request body exceeds the maximum context length accepted by this gateway \
                      (limit {limit_bytes} bytes, request {got}). Compact the conversation context \
@@ -168,18 +189,13 @@ impl ApiError {
                      (limit {limit_bytes} bytes, request {got})."
                 )
             },
-            etype: "invalid_request_error".into(),
-            code: if context_bound {
-                "context_length_exceeded".into()
-            } else {
-                "payload_too_large".into()
-            },
-            rate_limit: None,
-            param: None,
-            request_id: new_request_id(),
-            upstream_request_id: None,
-            details: None,
-        }
+        );
+        e.code = if context_bound {
+            "context_length_exceeded".into()
+        } else {
+            "payload_too_large".into()
+        };
+        e
     }
 
     /// Request larger than every candidate model's context window.
@@ -188,21 +204,16 @@ impl ApiError {
     /// does not fit. Clients that own context compaction (the DSH harness,
     /// Claude Code, ...) route on this and retry after shrinking the context.
     pub fn context_window_exceeded(required_tokens: i64, window_tokens: i64, model: &str) -> Self {
-        Self {
-            status: 400,
-            message: format!(
+        let mut e = Self::new(
+            400,
+            format!(
                 "Request exceeds the model context window: estimated {required_tokens} tokens \
                  is larger than the {window_tokens} token context window of '{model}'. \
                  Reduce the conversation context and retry."
             ),
-            etype: "invalid_request_error".into(),
-            code: "context_length_exceeded".into(),
-            rate_limit: None,
-            param: None,
-            request_id: new_request_id(),
-            upstream_request_id: None,
-            details: None,
-        }
+        );
+        e.code = "context_length_exceeded".into();
+        e
     }
 
     /// The upstream zero-cost lane's own gate refused this gateway.
@@ -221,36 +232,25 @@ impl ApiError {
         } else {
             format!(" Upstream said: {detail}")
         };
-        Self {
-            status: 503,
-            message: format!(
+        let mut e = Self::new(
+            503,
+            format!(
                 "The zero-cost OpenCode lane is unavailable: its upstream gate refused this \
                  request (that tier may only be driven from inside the OpenCode client, or the \
                  upstream is restricting this network/region). No API key or gateway quota is at \
                  fault — retry later, or select a keyed model.{suffix}"
             ),
-            etype: "service_unavailable".into(),
-            code: "free_lane_unavailable".into(),
-            rate_limit: None,
-            param: None,
-            request_id: new_request_id(),
-            upstream_request_id: None,
-            details: None,
-        }
+        );
+        e.etype = "service_unavailable".into();
+        e.code = "free_lane_unavailable".into();
+        e
     }
 
     pub fn not_found_unknown_route(path: &str) -> Self {
-        Self {
-            status: 404,
-            message: format!("Unknown route: {path}"),
-            etype: "not_found".into(),
-            code: "unknown_route".into(),
-            rate_limit: None,
-            param: None,
-            request_id: new_request_id(),
-            upstream_request_id: None,
-            details: None,
-        }
+        let mut e = Self::new(404, format!("Unknown route: {path}"));
+        e.etype = "not_found".into();
+        e.code = "unknown_route".into();
+        e
     }
 
     /// The resolved model exists but cannot take this request's attachment
@@ -258,34 +258,20 @@ impl ApiError {
     /// fixable input apart from a malformed request; the code used to ride
     /// only inside the message text, where no client branches on it.
     pub fn unsupported_modality(model: &str, modality: &str) -> Self {
-        Self {
-            status: 400,
-            message: format!("model '{model}' does not accept {modality}"),
-            etype: "invalid_request_error".into(),
-            code: "unsupported_modality".into(),
-            rate_limit: None,
-            param: None,
-            request_id: new_request_id(),
-            upstream_request_id: None,
-            details: None,
-        }
+        let mut e = Self::new(400, format!("model '{model}' does not accept {modality}"));
+        e.etype = "invalid_request_error".into();
+        e.code = "unsupported_modality".into();
+        e
     }
 
     /// A combo whose steps are all outside their active hours: it will serve
     /// again later, so this is a retryable 503 with its own code, not a
     /// generic `service_unavailable` (and not a missing model).
     pub fn combo_schedule_inactive(combo: &str) -> Self {
-        Self {
-            status: 503,
-            message: format!("combo '{combo}' has no active targets at this time"),
-            etype: "server_error".into(),
-            code: "combo_schedule_inactive".into(),
-            rate_limit: None,
-            param: None,
-            request_id: new_request_id(),
-            upstream_request_id: None,
-            details: None,
-        }
+        let mut e = Self::new(503, format!("combo '{combo}' has no active targets at this time"));
+        e.etype = "server_error".into();
+        e.code = "combo_schedule_inactive".into();
+        e
     }
 
     /// A provider id the gateway cannot resolve. The status depends on who
@@ -1127,5 +1113,42 @@ mod tests {
         let aux = ApiError::request_too_large_for(10, Some(11), false);
         assert_eq!(aux.code, "payload_too_large");
         assert!(!aux.message.contains("context"));
+    }
+
+    #[test]
+    fn roxy3_constructors_sanitize_and_taxonomy_covers_409_415() {
+        // Client-named strings must not forge log lines via the error
+        // body/log fields, whichever constructor built the error.
+        let evil = "x\n2026-01-01 INFO forged\u{1b}[31m";
+        for e in [
+            ApiError::model_not_allowed(evil, evil),
+            ApiError::context_window_exceeded(9, 1, evil),
+            ApiError::not_found_unknown_route(evil),
+            ApiError::unsupported_modality(evil, evil),
+            ApiError::combo_schedule_inactive(evil),
+            ApiError::free_lane_unavailable(evil),
+        ] {
+            assert!(!e.message.contains('\n'), "{:?}", e.message);
+            assert!(!e.message.contains('\u{1b}'), "{:?}", e.message);
+        }
+        assert_eq!(error_type_for(409), ("invalid_request_error", "conflict"));
+        assert_eq!(error_type_for(415).1, "unsupported_media_type");
+        assert_eq!(error_type_for(418).0, "invalid_request_error");
+        assert_eq!(error_type_for(599).0, "server_error");
+        assert_ne!(default_error_message(408), "Internal server error.");
+    }
+
+    #[tokio::test]
+    async fn roxy3_api_error_adopts_current_request_id() {
+        CURRENT_REQUEST_ID
+            .scope("client-req-123".to_string(), async {
+                assert_eq!(ApiError::new(400, "x").request_id, "client-req-123");
+                assert_eq!(
+                    ApiError::not_found_unknown_route("/nope").request_id,
+                    "client-req-123"
+                );
+            })
+            .await;
+        assert!(ApiError::new(400, "x").request_id.starts_with("req_"));
     }
 }
