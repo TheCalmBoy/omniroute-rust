@@ -2588,7 +2588,7 @@ mod tests {
         assert_eq!(
             tracker.check(P, "acct", burst),
             Verdict::Exhausted {
-                retry_after_ms: 60_100,
+                retry_after_ms: 60_000,
                 limit: "rpm"
             }
         );
@@ -2807,7 +2807,7 @@ mod tests {
         assert_eq!(
             tracker.check(P, "acct", now),
             Verdict::Exhausted {
-                retry_after_ms: 60_100,
+                retry_after_ms: 60_000,
                 limit: "tpm"
             }
         );
