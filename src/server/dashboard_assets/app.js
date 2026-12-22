@@ -64,7 +64,36 @@ const scrubDetail = (v) => String(v ?? '')
 const plainErrorText = (v, depth = 0) => {
   // Every composed string (prefix included) is scrubbed and capped.
   const finish = (t) => {
-    const clean = scrubDetail(t).replace(/\s+/g, ' ').trim();
+    let clean = scrubDetail(t).replace(/\s+/g, ' ').trim();
+    // Raw JS failures and leaked function source are never the message.
+    if (/\b\w+ is not defined\b|TypeError|ReferenceError|=>\s*\{/.test(clean)) {
+      return 'Something went wrong in the dashboard. Reload the page and try again.';
+    }
+    clean = clean
+      .replace(/password must be 1\.\.=1024 chars/gi, 'Enter your password')
+      .replace(/\binvalid password\b/gi, "That password didn't match. Check it and try again")
+      .replace(/\bbaseUrl\b|\bbase_url\b/g, 'Base URL')
+      .replace(/\ballow_internal\b|\ballowInternal\b/g, '“Allow local/private addresses”')
+      .replace(/\binsufficient_quota\b/g, 'quota limit reached')
+      .replace(/^invalid Base URL:/i, "That Base URL won't work:")
+      .replace(/set “Allow local\/private addresses” to reach it deliberately/gi,
+        'turn on “Allow local/private addresses” if this is your own local service');
+    // One fact once: drop "(HTTP 502)" / bare "HTTP 502" when a human
+    // sentence already carries it, and collapse repeated clauses.
+    if (clean.replace(/\(?HTTP \d{3}\)?/g, '').trim().length > 12) {
+      clean = clean.replace(/\s*\(?HTTP \d{3}\)?\.?/g, '').trim();
+    }
+    const seen = new Set();
+    clean = clean.split(/(?<=[.!?])\s+/).filter((part) => {
+      const key = part.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!key || seen.has(key)) return false;
+      seen.add(key); return true;
+    }).join(' ');
+    clean = clean.replace(/^(Request failed)[:.]\s*\1[:.]?\s*/i, '$1. ')
+      .replace(/[:\-\s]+$/, '').trim();
+    if (/^request failed$/i.test(clean) || /^HTTP \d{3}$/i.test(clean)) {
+      clean = 'Request failed. Try again.';
+    }
     return clean.length > 240 ? clean.slice(0, 237).trimEnd() + '…' : clean;
   };
   if (v && typeof v === 'object') {
@@ -107,8 +136,25 @@ const errorDetailFrom = (j, status) => {
   // Strict-DTO 400s name the offending field; keep it verbatim even
   // when it arrives beside (not inside) the message.
   const field = obj(o.error).field || obj(o.error).param || o.field || o.param || '';
-  const named = field && !clean.includes(String(field)) ? ` [field: ${field}]` : '';
-  return clean ? `${clean}${named} (HTTP ${status})` : field ? `Invalid field: ${field} (HTTP ${status})` : `HTTP ${status}`;
+  if (clean) return clean;
+  const plainField = String(field)
+    .replace(/baseUrl|base_url/g, 'Base URL')
+    .replace(/allow_internal|allowInternal/g, 'Allow local/private addresses')
+    .replace(/[_-]+/g, ' ').trim();
+  if (plainField) return `Check the ${plainField} field and try again.`;
+  const byStatus = {
+    400: "That request wasn't accepted. Check the values and try again.",
+    401: 'You need to sign in, or the key was not accepted.',
+    403: 'That is not allowed with the current sign-in or key.',
+    404: 'That was not found. It may have been deleted or renamed.',
+    409: 'That conflicts with what is already saved. Refresh and try again.',
+    422: "Some values weren't accepted. Check the form and try again.",
+    429: 'Too many requests just now. Wait a moment and try again.',
+    502: 'The provider did not answer properly. Try again, or pick another model.',
+    503: 'The service is unavailable right now. Try again in a moment.',
+    504: 'That took too long and timed out. Try again.',
+  };
+  return byStatus[status] || 'Something went wrong. Try again.';
 };
 window.errorDetailFrom = errorDetailFrom;
 // Some endpoints answer 200 with an error envelope ({error:{message}} or
@@ -578,7 +624,7 @@ function provIcon(p, box = 34, font = 19) {
     ? `color:${color};background:${color}15;border-radius:8px;width:${box}px;height:${box}px`
     : `color:${color};background:var(--ci-color-accent-surface-subtle);border-radius:8px;width:${box}px;height:${box}px`;
   if (p && p.iconText) return `<span class="plogo2 icon-text" style="${bg}">${esc(p.iconText)}</span>`;
-  return `<span class="plogo2" style="${bg}"><span class="material-symbols-outlined" style="font-size:${font}px">${esc((p && p.icon) || 'cloud')}</span></span>`;
+  return `<span class="plogo2" style="${bg}"><span class="material-symbols-outlined" aria-hidden="true" style="font-size:${font}px">${esc((p && p.icon) || 'cloud')}</span></span>`;
 }
 
 // ── icon accents: one accent only (UI-PLAN design contract). The old
@@ -694,7 +740,7 @@ function buildSidebar(filter) {
       btn.className = 'grp-toggle';
       btn.setAttribute('aria-expanded', isExp ? 'true' : 'false');
       btn.setAttribute('aria-controls', 'grp-items-' + si);
-      btn.innerHTML = `<span class="dotmark"></span><span>${esc(label(sec.k, sec.title))}</span><span class="material-symbols-outlined">${isExp ? 'keyboard_arrow_up' : 'keyboard_arrow_down'}</span>`;
+      btn.innerHTML = `<span class="dotmark"></span><span>${esc(label(sec.k, sec.title))}</span><span class="material-symbols-outlined" aria-hidden="true">${isExp ? 'keyboard_arrow_up' : 'keyboard_arrow_down'}</span>`;
       btn.addEventListener('click', () => {
         if (isExp) expanded.delete(si); else expanded.add(si);
         saveExpanded();
@@ -719,7 +765,7 @@ function buildSidebar(filter) {
       else { a.href = itemPath(it.id); a.dataset.page = it.p; a.dataset.itemId = it.id; }
       const l = label(it.k, it.label);
       const sub = subLabel(it.k, it.sub) || it.sub;
-      const icon = it.icon ? `<span class="material-symbols-outlined" style="color:${iconAccent(it.id)}">${esc(it.icon)}</span>` : '';
+      const icon = it.icon ? `<span class="material-symbols-outlined" aria-hidden="true" style="color:${iconAccent(it.id)}">${esc(it.icon)}</span>` : '';
       a.innerHTML = icon + `<span class="txt"><div>${esc(l)}</div>` + (it.href ? '' : `<span title="${esc(sub)}">${esc(sub)}</span>`) + '</span>';
       if (!it.href) {
         if (CURRENT_ITEM ? it.id === CURRENT_ITEM : it.p === CURRENT_PAGE) {
@@ -1197,7 +1243,7 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
     ...(crumbSection && crumbSection !== crumbHome && crumbSection !== crumbItem ? [crumbSection] : []),
     ...(crumbItem !== crumbHome ? [crumbItem] : [])];
   const crumb = '<div class="breadcrumb">' + crumbParts.map((part, i) =>
-    (i ? '<span class="material-symbols-outlined" style="font-size:14px">chevron_right</span>' : '')
+    (i ? '<span class="material-symbols-outlined" aria-hidden="true" style="font-size:14px">chevron_right</span>' : '')
     + (i === 0 ? `<a href="/home">${esc(part)}</a>`
       : i === crumbParts.length - 1 ? `<b>${esc(part)}</b>` : `<span>${esc(part)}</span>`)).join('') + '</div>';
   // Error boundary around body() too: a throwing body used to leave the
@@ -1260,6 +1306,17 @@ function toast(msg, ok = true, actionLabel, onAction) {
   const t = $('toast');
   const raw = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved \u2713' : 'error'));
   const text = ok ? raw : (plainErrorText(raw) || 'Something went wrong.');
+  // Same fact twice in a row is noise (and double screen-reader speech):
+  // refresh the visible toast instead of re-announcing it.
+  const now = Date.now();
+  if (!actionLabel && t.__lastText === text && t.__lastOk === ok && now - (t.__lastAt || 0) < 4000
+      && t.style.opacity !== '0') {
+    t.__lastAt = now;
+    clearTimeout(t.__hide);
+    t.__hide = setTimeout(() => { t.style.opacity = 0; t.style.pointerEvents = 'none'; }, ok ? 2400 : 8000);
+    return;
+  }
+  t.__lastText = text; t.__lastOk = ok; t.__lastAt = now;
   t.removeAttribute('role');
   t.textContent = text;
   t.style.background = ok ? 'var(--ok)' : 'var(--bad)';
@@ -1268,7 +1325,7 @@ function toast(msg, ok = true, actionLabel, onAction) {
     const b = document.createElement('button');
     b.type = 'button'; b.textContent = actionLabel;
     b.style.cssText = 'margin-left:10px;font:inherit;font-weight:700;background:none;border:0;'
-      + 'text-decoration:underline;cursor:pointer;color:inherit;padding:2px 4px';
+      + 'text-decoration:underline;cursor:pointer;color:inherit;padding:6px 8px;min-height:32px';
     b.addEventListener('click', () => { t.style.opacity = 0; t.style.pointerEvents = 'none'; onAction(); });
     t.appendChild(b);
   }
@@ -1314,7 +1371,7 @@ PAGES.home = {
     const cw = (k, fb) => T('common.' + k) || fb;
     const step = (n, icon, color, target, title, desc) => `
       <button type="button" class="qs-step" data-goto="${esc(target)}">
-        <span class="material-symbols-outlined" style="color:${color}">${icon}</span>
+        <span class="material-symbols-outlined" aria-hidden="true" style="color:${color}">${icon}</span>
         <div><b>${esc(title)}</b><span>${desc}</span></div>
       </button>`;
     const base = location.origin + '/v1/';
@@ -1330,7 +1387,7 @@ PAGES.home = {
             <p>${esc(hw('quickStartDesc', 'Four steps to connect providers, route models and watch the gateway.'))}</p>
           </div>
           <a class="docs-btn save" href="https://github.com/diegosouzapw/OmniRoute" target="_blank" style="text-decoration:none">
-            <span class="material-symbols-outlined" style="font-size:16px;vertical-align:-3px">menu_book</span> ${esc(hw('fullDocs', 'Full docs'))}
+            <span class="material-symbols-outlined" aria-hidden="true" style="font-size:16px;vertical-align:-3px">menu_book</span> ${esc(hw('fullDocs', 'Full docs'))}
           </a>
         </div>
         <div class="qs-grid">
@@ -1392,9 +1449,9 @@ function drawHomeProviders(providers, cw) {
     const list = $('home-providers');
     if (!list) return;
     list.innerHTML = connected.length
-      ? `<div class="topology-core"><span class="material-symbols-outlined">route</span><b>OmniRoute</b><span>${on.length} active</span></div><div class="topology-links">${connected.map((p) => {
+      ? `<div class="topology-core"><span class="material-symbols-outlined" aria-hidden="true">route</span><b>OmniRoute</b><span>${on.length} active</span></div><div class="topology-links">${connected.map((p) => {
           const ok = p.cooldownMs === 0 && (p.hasKey || p.isLocal);
-          return `<div class="topology-node ${ok ? 'is-ok' : 'is-error'}" data-home-provider="${esc(p.id)}" role="button" tabindex="0" title="Open provider details"><span class="material-symbols-outlined">${ok ? 'check_circle' : 'error'}</span><b>${esc(p.id)}</b><small>${esc(p.format)} · ${p.inFlight} in-flight</small></div>`;
+          return `<div class="topology-node ${ok ? 'is-ok' : 'is-error'}" data-home-provider="${esc(p.id)}" role="button" tabindex="0" title="Open provider details"><span class="material-symbols-outlined" aria-hidden="true">${ok ? 'check_circle' : 'error'}</span><b>${esc(p.id)}</b><small>${esc(p.format)} · ${p.inFlight} in-flight</small></div>`;
         }).join('')}</div>`
       : `<div class="na-note">${esc(cw('providerTopologyEmpty', 'No providers connected yet'))}</div>`;
     list.querySelectorAll('[data-home-provider]').forEach((node) => {
@@ -3229,7 +3286,7 @@ PAGES.storage = {
           const when = fmtWhen(s.created_at_ms);
           const label = s.id || when;
           return `
-          <tr data-snap="${esc(s.id)}" data-mode="${esc(s.mode)}" data-redacted="${s.redacted ? '1' : '0'}">
+          <tr data-snap="${esc(s.id)}" data-label="${esc(label)}" data-mode="${esc(s.mode)}" data-redacted="${s.redacted ? '1' : '0'}">
             <th scope="row"><b>${esc(when)}</b></th>
             <td>${window.ui && window.ui.badge ? window.ui.badge(s.mode, s.mode === 'redacted' ? 'warn' : '') : `<span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span>`}</td>
             <td class="num">${esc(s.documents)} items</td>
@@ -3257,7 +3314,7 @@ PAGES.storage = {
               allBtns.forEach((x) => { x.disabled = true; });
               try {
                 if (act === 'delete') {
-                  if (!(await confirmAction(cw('delete', 'Delete'), cw('confirmDeleteSnapshot', 'Delete this snapshot? This cannot be undone.'), cw('delete', 'Delete')))) return;
+                  if (!(await confirmAction(cw('delete', 'Delete'), `Delete snapshot ${tr.dataset.label || id}? This cannot be undone.`, cw('delete', 'Delete')))) return;
                   b.disabled = true;
                   await fetchChecked('/v1/backup/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeader() });
                   msg('ok', sw('snapshotDeleted', 'snapshot deleted'));
@@ -3273,12 +3330,12 @@ PAGES.storage = {
                   return;
                 }
                 if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'),
-                  `Restore snapshot ${label} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholder secrets are disabled/cleared, password locked until reset' : ', secrets and history included'})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
+                  `Restore snapshot ${tr.dataset.label || id} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholder secrets are disabled/cleared, password locked until reset' : ', secrets and history included'})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
                   sw('restore', 'Restore')))) return;
                 b.disabled = true;
                 if (act === 'download') {
                   if (tr.dataset.redacted !== '1' && !(await confirmAction(sw('download', 'Download'),
-                    'This snapshot contains live secrets and history. Download it only to a place you trust.',
+                    `Snapshot ${tr.dataset.label || id} contains live secrets and history. Download it only to a place you trust.`,
                     sw('download', 'Download')))) return;
                   const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id)
                     + (tr.dataset.redacted === '1' ? '?redacted=1' : '?full=1'), { headers: authHeader() });
@@ -3336,7 +3393,7 @@ PAGES.storage = {
             <div class="st-stat"><dt>${esc(sw('snapshots', 'Snapshots'))}</dt><dd>${s.length}</dd></div>
             <div class="st-stat"><dt>${esc(sw('stored', 'Stored'))}</dt><dd>${fmtBytes(obj(v).total_bytes || 0)}</dd></div>
             <div class="st-stat"><dt>${esc(sw('snapshotModes', 'full / redacted'))}</dt><dd>${s.length - redacted} / ${redacted}</dd></div>
-            <div class="st-stat"><dt>${esc(sw('dataDir', 'data dir'))}</dt><dd class="st-stat-path" aria-label="${esc(sw('dataDirHidden', 'configured data directory, path hidden'))}">••••</dd></div>
+            <div class="st-stat"><dt>${esc(sw('dataDir', 'data dir'))}</dt><dd class="st-stat-path">on this gateway (path hidden)</dd></div>
             <div class="st-stat"><dt>${esc(sw('formatVersion', 'format'))}</dt><dd>v${esc(obj(v).format_version)}</dd></div>
           </dl>`;
       } catch (e) {
@@ -3372,6 +3429,7 @@ PAGES.storage = {
         const label = box.closest('label');
         if (label) {
           label.style.opacity = excluded ? '0.55' : '';
+          label.style.textDecoration = excluded ? 'line-through' : '';
           label.title = excluded ? 'Left out while Include secrets is off' : '';
         }
       });
@@ -3522,13 +3580,15 @@ PAGES.storage = {
             ${j.history_db_bytes != null ? `<label class="st-export-doc"><input type="checkbox" data-restore-doc="history.db" checked><span><b>history.db</b><small>${esc(fmtBytes(j.history_db_bytes))} · usage &amp; audit history, replaces on restart</small></span></label>` : ''}
           </fieldset>`;
       } catch {
-        $('st2-summary').innerHTML = `<b>${esc(name)}</b>`;
+        pending = null;
+        $('st2-actions').hidden = true;
+        $('st2-summary').innerHTML = `<span class="s-err" role="alert">${esc(name)} isn't a backup this gateway can read. Pick an OmniRoute JSON backup or a TypeScript storage.sqlite file. Nothing was written.</span>`;
       }
       syncRestoreGate();
     };
 
     let restoreGen = 0; // stale inspect responses must not overwrite a newer pick
-    $('st2-file').addEventListener('change', async () => {
+    const onRestoreFile = async () => {
       const gen = ++restoreGen;
       const f = $('st2-file').files[0];
       if (!f) return;
@@ -3552,8 +3612,32 @@ PAGES.storage = {
         $('st2-summary').innerHTML = `<span class="s-err">${esc(f.name)} is ${esc(fmtBytes(f.size))} and is not a SQLite database — JSON backups are limited to 96 MB. Check the file; a TypeScript storage.sqlite is detected automatically.</span>`;
         return;
       }
-      const text = await f.text();
+      const fileEl = $('st2-file');
+      const showFileError = (detail) => {
+        if (gen !== restoreGen) return;
+        pending = null;
+        $('st2-actions').hidden = true;
+        $('st2-summary').innerHTML = `<span class="s-err" role="alert">${esc(detail)}</span>`;
+        if (fileEl) {
+          fileEl.setAttribute('aria-invalid', 'true');
+          fileEl.setAttribute('aria-describedby', 'st2-import-note st2-summary');
+        }
+      };
+      let text;
+      try { text = await f.text(); } catch {
+        showFileError(`Couldn't read “${f.name}”. Pick the backup file again. Nothing was written.`);
+        return;
+      }
       if (gen !== restoreGen) return;
+      // Reject a corrupt/wrong file here, visibly, instead of silence:
+      // the gateway inspect below still has the final say on format.
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch { /* handled below */ }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showFileError(`“${f.name}” isn't a backup this gateway can read: it isn't valid JSON. Pick an OmniRoute JSON backup or a TypeScript storage.sqlite file. Nothing was written.`);
+        return;
+      }
+      if (fileEl) fileEl.removeAttribute('aria-invalid');
       if ($('st2-result')) $('st2-result').innerHTML = '';
       $('st2-summary').innerHTML = loadingHTML(sw('inspecting', 'Inspecting backup file'));
       try {
@@ -3567,10 +3651,19 @@ PAGES.storage = {
         if (gen !== restoreGen) return;
         showSummary(f.name, JSON.stringify(j), text);
       } catch (e) {
-        if (gen !== restoreGen) return;
-        $('st2-summary').innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
-        $('st2-actions').hidden = true;
+        showFileError(`Couldn't use “${f.name}” as a backup: ${plainErrorText(e && e.message) || 'the gateway rejected it.'} Nothing was written.`);
       }
+    };
+    // Any unexpected throw in the pick handler must still land as a
+    // visible, named error — silence on this surface reads as success.
+    $('st2-file').addEventListener('change', () => {
+      onRestoreFile().catch(() => {
+        const f = $('st2-file').files[0];
+        pending = null;
+        $('st2-actions').hidden = true;
+        $('st2-summary').innerHTML = `<span class="s-err" role="alert">${f ? esc(f.name) + ' ' : ''}couldn't be read as a backup. Pick an OmniRoute JSON backup or a TypeScript storage.sqlite file. Nothing was written.</span>`;
+        $('st2-file').setAttribute('aria-invalid', 'true');
+      });
     });
 
     const doRestore = async (dry, btn) => {
@@ -4371,7 +4464,7 @@ PAGES.playground = {
       <label for="pg-stream">${esc(gw('stream', 'stream'))}</label>
       <select id="pg-stream"><option value="false">${esc(T('common.no') || 'no')}</option><option value="true">${esc(T('common.yes') || 'yes')}</option></select>
       <label for="pg-comp">${esc(gw('compressionLabel', 'compression'))}</label>
-      <select id="pg-comp"><option value="">default</option><option value="off">off</option><option value="lrc">lrc</option><option value="standard">standard</option><option value="rtk">rtk</option></select>
+      <select id="pg-comp"><option value="">default</option><option value="off">off — no compression</option><option value="lrc">lrc — light squeeze</option><option value="standard">standard</option><option value="rtk">rtk — trims tool logs</option></select>
       <button type="button" class="ui-btn primary" id="pg-send" disabled><span class="material-symbols-outlined" aria-hidden="true">send</span> ${esc(gw('send', 'Send'))}</button>
     </div>
     <p class="muted small pg-caps" id="pg-caps" aria-live="polite" aria-label="${esc(gw('modelCapabilities', 'Selected model capabilities'))}"></p>
@@ -4637,15 +4730,11 @@ PAGES.playground = {
           let j = null;
           try { j = JSON.parse(rawText); } catch { /* plain-text body */ }
           if (!r.ok) {
-            const errMsg = (j && obj(j).error && (obj(obj(j).error).message || obj(j).error))
-              || (j && obj(j).detail) || '';
-            out.textContent = 'Request failed (HTTP ' + r.status + ')'
-              + (errMsg ? ': ' + errMsg : '')
-              + '\n\nRaw response:\n'
-              + (j ? JSON.stringify(j, null, 2) : rawText.slice(0, 4000));
-            meta.textContent = 'serving provider not reported · '
-              + Math.round(performance.now() - t0) + 'ms';
-            setStatus('Request failed — see the response for the reason.');
+            const detail = j ? errorDetailFrom(j, r.status)
+              : (plainErrorText(rawText) || errorDetailFrom(null, r.status));
+            out.textContent = `Request failed. ${detail} Check the model/provider and try again.`;
+            setStatus('Request failed.');
+            finishMeta(null, r.headers.get('x-omniroute-compression'), null, r.headers);
           } else if (j) {
             const txt = j?.choices?.[0]?.message?.content ?? JSON.stringify(j, null, 2);
             out.textContent = txt;
@@ -4659,9 +4748,9 @@ PAGES.playground = {
           }
         }
       } catch (e) {
-        out.textContent = 'error: ' + e;
+        out.textContent = 'Request failed. ' + (plainErrorText(e && e.message)
+          || 'The gateway could not be reached.') + ' Check the gateway is running and try again.';
         setStatus('Request failed.');
-        if (prim) prim.toast(String(e && e.message ? e.message : e), false);
       } finally {
         setBusy(false);
         $('pg-clear').disabled = false;
@@ -5153,11 +5242,14 @@ async function bootAuth() {
         loginLockUntil = Date.now() + (await loginWaitSeconds(r)) * 1000;
       } else {
         const v = await r.json().catch(() => null);
+        $('login-error').textContent = !$('login-password').value
+          ? 'Enter your password.'
+          : r.status === 401 ? "That password didn't match. Check it and try again — repeated failures lock login for a while."
+          : (v ? errorDetailFrom(v, r.status) : errorDetailFrom(null, r.status));
         $('login-password').setAttribute('aria-invalid', 'true');
-        $('login-error').textContent = r.status === 401 ? 'invalid password'
-          : (v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status);
+        $('login-password').focus();
       }
-    } catch (e) { $('login-error').textContent = plainErrorText(e && e.message) || String(e); }
+    } catch (e) { $('login-error').textContent = plainErrorText(e && e.message) || 'Could not reach the gateway. Check it is running and try again.'; }
     finally { loginBusy = false; paintLoginLock(); }
   });
   $('login-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('login-btn').click(); });
@@ -5168,6 +5260,9 @@ async function bootAuth() {
     $('login-show').textContent = show ? 'Hide' : 'Show';
     $('login-show').setAttribute('aria-pressed', show ? 'true' : 'false');
     input.focus();
+  $('login-password').addEventListener('input', () => {
+    $('login-password').removeAttribute('aria-invalid');
+    if (!loginLockUntil || Date.now() >= loginLockUntil) $('login-error').textContent = '';
   });
   $('logout').classList.add('hidden');
   $('logout').addEventListener('click', async () => {
@@ -5185,7 +5280,13 @@ async function bootAuth() {
   $('sidebar-toggle').addEventListener('click', () => { $('sidebar').classList.toggle('hidden'); });
   $('pw-change').addEventListener('click', async () => {
     const np = $('new-pw').value;
-    if (np.length < 8) { $('pw-msg').innerHTML = '<span class="s-err">min 8 chars</span>'; return; }
+    if (np.length < 8) {
+      $('pw-msg').innerHTML = '<span class="s-err">Use at least 8 characters.</span>';
+      $('new-pw').setAttribute('aria-invalid', 'true');
+      $('new-pw').focus();
+      return;
+    }
+    $('new-pw').removeAttribute('aria-invalid');
     // The server checks the *current* password before accepting a change
     // (admin::change_password validates it against the stored hash), so the
     // form must send what was actually typed. Hardcoding 'CHANGEME' here made
@@ -5286,7 +5387,7 @@ async function bootAuth() {
         if (q && !(l + ' ' + (it.sub || '')).toLowerCase().includes(q)) continue;
         const row = document.createElement('a');
         row.style.cssText = 'display:flex;gap:10px;align-items:center;padding:7px 10px;border-radius:8px;cursor:pointer';
-        row.innerHTML = `<span class="material-symbols-outlined" style="font-size:17px;color:${iconAccent(it.id)}">${esc(it.icon || 'widgets')}</span>` +
+        row.innerHTML = `<span class="material-symbols-outlined" aria-hidden="true" style="font-size:17px;color:${iconAccent(it.id)}">${esc(it.icon || 'widgets')}</span>` +
           `<b style="font-weight:500">${esc(l)}</b><span class="muted small" style="margin-left:auto">${esc(sec.title ? label(sec.k, sec.title) : '')}</span>`;
         row.addEventListener('click', () => { $('modal').style.display = 'none'; setPage(it.p, { push: true }); });
         box.appendChild(row);
@@ -5315,13 +5416,20 @@ async function bootAuth() {
   });
   const serviceAction = async (action, btn) => {
     const which = action === 'restart' ? (T('sidebar.restart') || 'Restart service') : (T('sidebar.shutdown') || 'Stop service');
-    if (!window.uiArmConfirm(btn, 'Confirm ' + (action === 'restart' ? 'restart' : 'stop'))) return;
+    const verb = action === 'restart' ? 'Restart service' : 'Stop service';
+    const consequence = action === 'restart'
+      ? 'Restart the gateway? Requests in flight will be cut off, then the gateway comes back on its own.'
+      : 'Stop the gateway? Requests in flight will be cut off and nothing will answer until you start it again (desktop app, service, or `omniroute serve`).';
+    const ok = typeof window.uiConfirmDialog === 'function'
+      ? await window.uiConfirmDialog(verb + '?', consequence, verb)
+      : window.uiArmConfirm(btn, 'Confirm ' + (action === 'restart' ? 'restart' : 'stop'));
+    if (!ok) return;
     try {
       const r = await fetchTimed('/v1/admin/service/' + action, { method: 'POST' }, 30000);
       if (r.ok) toast(which + ' \u2026', true);
       else {
         const v = await r.json().catch(() => null);
-        toast(v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status, false);
+        toast(v ? errorDetailFrom(v, r.status) : errorDetailFrom(null, r.status), false);
       }
     } catch (e) { toast((e && e.message) || String(e), false); }
   };

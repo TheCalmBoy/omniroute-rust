@@ -46,7 +46,7 @@
   --r-pill: 999px;
 
   /* type scale */
-  --fs-1: 11px;
+  --fs-1: 12px;
   --fs-2: 12px;
   --fs-3: 12.5px;
   --fs-4: 13.5px;
@@ -68,7 +68,7 @@
   --ui-row-h-dense: 36px;
   --ui-toolbar-h: 44px;
   --ui-control-h: 32px;
-  --ui-btn-h: 30px;
+  --ui-btn-h: 32px;
   --ui-icon: 16px;
   --ui-icon-nav: 18px;
   --ui-page-pad: var(--sp-5);
@@ -105,7 +105,7 @@ html[data-theme="light"] {
 .ui-muted { color: var(--color-text-muted); }
 .ui-small { font-size: var(--fs-2); }
 .ui-eyebrow {
-  font-size: 10px;
+  font-size: 12px;
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--color-text-muted);
@@ -258,8 +258,8 @@ html[data-theme="light"] {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
+  width: 32px;
+  height: 32px;
   border: 0;
   border-radius: var(--sp-1);
   background: none;
@@ -275,7 +275,7 @@ html[data-theme="light"] {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 20px;
+  min-height: 24px;
   padding: 0 7px;
   border-radius: 999px;
   border: 1px solid var(--color-border);
@@ -315,7 +315,7 @@ html[data-theme="light"] {
 }
 .ui-tbl tbody tr:hover td { background: var(--table-row-hover); }
 .ui-tbl tbody tr:last-child td { border-bottom: 0; }
-.ui-th-sort { background:none;border:0;padding:0;font:inherit;color:inherit;cursor:pointer;min-height:24px; }
+.ui-th-sort { background:none;border:0;padding:0;font:inherit;color:inherit;cursor:pointer;min-height:32px; }
 .ui-th-sort:focus-visible { outline:var(--ui-focus-ring); outline-offset:2px; }
 .ui-tbl .num { text-align: right; font-variant-numeric: tabular-nums; }
 .ui-tbl .ui-row-actions { display: flex; justify-content: flex-end; gap: 2px; opacity: 0.55; }
@@ -519,7 +519,7 @@ html[data-theme="light"] {
 
 /* ── buttons: one system ────────────────────────────────────────────────── */
 
-.ui-btn.sm { height: 26px; padding: 0 var(--sp-2); font-size: var(--fs-2); }
+.ui-btn.sm { height: 32px; padding: 0 var(--sp-2); font-size: var(--fs-2); }
 .ui-btn:disabled, .ui-btn[aria-disabled="true"] { opacity: 1; color: var(--color-text-muted); border-style: dashed; cursor: not-allowed; }
 .ui-btn.primary:disabled { background: var(--color-bg-alt); border-color: var(--color-border); }
 .ui-btn.danger:hover:not(:disabled) { background: var(--ui-err-bg); }
@@ -580,7 +580,7 @@ html[data-theme="light"] {
 .ui-field [aria-invalid="true"] { border-color: var(--ui-err); }
 .ui-check {
   display: inline-flex; align-items: center; gap: var(--sp-2);
-  font-size: var(--fs-3); cursor: pointer; min-height: 24px;
+  font-size: var(--fs-3); cursor: pointer; min-height: 32px;
 }
 .ui-check input[type="checkbox"], .ui-check input[type="radio"] {
   width: 16px; height: 16px; margin: 0; flex: 0 0 auto;
@@ -588,7 +588,7 @@ html[data-theme="light"] {
 }
 .ui-check input:focus-visible { outline: var(--ui-focus-ring); outline-offset: 2px; }
 /* switch: a checkbox wearing a track; state stays in the native input */
-.ui-switch, .ui-toggle { position: relative; display: inline-flex; align-items: center; gap: var(--sp-2); cursor: pointer; min-height: 24px; font-size: var(--fs-3); }
+.ui-switch, .ui-toggle { position: relative; display: inline-flex; align-items: center; gap: var(--sp-2); cursor: pointer; min-height: 32px; font-size: var(--fs-3); }
 .ui-switch input, .ui-toggle input {
   appearance: none; -webkit-appearance: none;
   width: 34px; height: 20px; margin: 0; padding: 0; flex: 0 0 auto;
@@ -618,7 +618,7 @@ html[data-theme="light"] {
 /* .ui-badge is the canonical name; .ui-chip is the legacy alias, same rules */
 .ui-badge {
   display: inline-flex; align-items: center; gap: 5px;
-  height: 20px; padding: 0 7px;
+  min-height: 24px; padding: 0 7px;
   border-radius: var(--r-pill);
   border: 1px solid var(--color-border);
   background: var(--color-bg-alt);
@@ -649,7 +649,7 @@ html[data-theme="light"] {
 }
 .ui-kpi-label {
   display: flex; align-items: center; gap: 6px;
-  font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
+  font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase;
   color: var(--color-text-muted);
 }
 .ui-kpi-label .material-symbols-outlined { font-size: 14px; text-transform: none; letter-spacing: normal; flex: none; }
@@ -672,7 +672,7 @@ html[data-theme="light"] {
 .ui-stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: var(--sp-4); }
 .ui-stat-section { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
 .ui-stat-section > h3 {
-  margin: 0; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
+  margin: 0; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase;
   color: var(--color-text-muted); font-weight: 650;
 }
 .ui-stat-item { display: flex; align-items: baseline; gap: var(--sp-2); font-size: var(--fs-3); min-width: 0; }
@@ -832,7 +832,7 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):disabled:chec
 }
 input[type="radio"] {
   appearance: none; -webkit-appearance: none;
-  width: 18px; height: 18px; margin: 0; flex: 0 0 auto; border-radius: 50%;
+  width: 24px; height: 24px; margin: 0; flex: 0 0 auto; border-radius: 50%;
   border: 1px solid var(--color-border); background: var(--color-bg-alt);
   cursor: pointer; position: relative; vertical-align: middle;
   box-shadow: inset 0 1px 2px rgba(0,0,0,.3);
@@ -945,7 +945,7 @@ input[type="checkbox"]:not(.ui-switch input):not(.ui-toggle input):indeterminate
 .ui-quota-meta { font-size: var(--fs-2); color: var(--color-text-muted); }
 .ui-quota-windows { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(86px,100%),1fr)); gap: var(--sp-2); }
 .ui-quota-window { min-width: 0; }
-.ui-quota-kind { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); }
+.ui-quota-kind { font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--color-text-muted); }
 .ui-quota-left { font-size: var(--fs-6); font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; }
 .ui-quota-left small { font-size: var(--fs-2); font-weight: 500; color: var(--color-text-muted); }
 .ui-quota-left.warn { color: var(--ui-warn); }
@@ -1125,3 +1125,13 @@ html[data-theme="light"][data-accent="red"] .ui-select {
   .ui-page { padding: var(--sp-3) var(--sp-3) 48px; }
   .ui-page .ui-page { padding-left: 0; padding-right: 0; }
 }
+
+/* ── target-size floor (Roxy cycle 4): row actions 32px, nothing
+   interactive under 24px on fine pointers either ─────────────────── */
+.ui-seg button { min-height: 32px; }
+button.ui-chip, button.ui-badge { min-height: 32px; cursor: pointer; }
+.ui-row-actions button, .row-actions button { min-height: 32px; min-width: 32px; }
+label:has(> input[type="checkbox"]):not(.ui-switch):not(.ui-toggle),
+label:has(> input[type="radio"]) { min-height: 32px; }
+.ui-search { min-height: 32px; }
+.ui-cselect-item { min-height: 32px; }

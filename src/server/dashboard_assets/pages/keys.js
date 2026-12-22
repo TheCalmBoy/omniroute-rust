@@ -27,7 +27,7 @@
 #keys-page .keys-card { overflow: hidden; border-radius: 14px; }
 #keys-page .ui-phead h1 { letter-spacing: -.02em; }
 #keys-page .keys-tbl thead th {
-  font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+  font-size: 12px; letter-spacing: .08em; text-transform: uppercase;
   color: var(--color-text-muted); font-weight: 600;
 }
 #keys-page .keys-tbl tbody tr { transition: background .12s ease; }
@@ -80,8 +80,8 @@
 .keys-pop[hidden] { display: none; }
 .keys-pop-group { display: grid; gap: 6px; }
 .keys-pop .ui-seg { height: 32px; padding: 2px; }
-.keys-pop .ui-seg button { height: 26px; padding: 0 var(--sp-2); font-size: 12px; }
-.keys-pop .ui-btn { height: 28px; padding: 0 var(--sp-2); font-size: 12px; border-radius: 9999px; }
+.keys-pop .ui-seg button { height: 32px; padding: 0 var(--sp-2); font-size: 12px; }
+.keys-pop .ui-btn { height: 32px; padding: 0 var(--sp-2); font-size: 12px; border-radius: 9999px; }
 .keys-pop-foot {
   display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
   padding-top: var(--sp-2); border-top: 1px solid var(--table-cell-border);
@@ -143,11 +143,11 @@
 .keys-key .ui-iconbtn[aria-pressed="true"] { color: var(--color-primary); }
 
 .keys-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: var(--sp-1); opacity: .9; }
-.keys-actions .ui-iconbtn { width: 30px; height: 30px; flex: none; border-radius: 8px; }
+.keys-actions .ui-iconbtn { width: 32px; height: 32px; flex: none; border-radius: 8px; }
 .keys-actions .ui-iconbtn:hover { background: var(--table-row-hover); }
 /* Armed "Confirm rotate/delete" takes its own line in the actions
    cell instead of overlapping the neighbouring icon buttons. */
-.keys-actions .ui-armed { order: 10; flex-basis: auto; margin-left: auto; height: 30px; border-radius: 8px; }
+.keys-actions .ui-armed { order: 10; flex-basis: auto; margin-left: auto; height: 32px; border-radius: 8px; }
 .keys-limits { font-size: var(--fs-1); color: var(--color-text-muted); margin-top: 2px; line-height: 1.45; }
 .keys-limits .is-capped { color: var(--ui-warn); font-weight: 600; }
 .keys-limits-bar { display: flex; align-items: end; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); }
@@ -245,7 +245,7 @@
   padding: 6px var(--sp-3) 4px;
   background: var(--color-bg-alt);
   border-bottom: 1px solid var(--table-cell-border);
-  font-size: 10px; letter-spacing: .1em; text-transform: uppercase;
+  font-size: 12px; letter-spacing: .1em; text-transform: uppercase;
   color: var(--color-text-muted);
 }
 .keys-grouphead .ui-chip { margin-left: auto; letter-spacing: 0; text-transform: none; }
@@ -269,7 +269,7 @@ label.keys-opt {
 .keys-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: var(--sp-2); }
 .keys-chip {
   display: inline-flex; align-items: center; gap: 2px;
-  height: 26px; padding: 0 2px 0 8px;
+  height: 32px; padding: 0 2px 0 8px;
   border: 1px solid var(--color-border);
   border-radius: 999px;
   background: var(--color-bg-alt);
@@ -278,7 +278,7 @@ label.keys-opt {
 }
 .keys-chip button {
   display: inline-flex; align-items: center; justify-content: center;
-  width: 24px; height: 24px;
+  width: 32px; height: 32px;
   border: 0; border-radius: 999px;
   background: none; color: var(--color-text-muted);
   cursor: pointer;
@@ -349,7 +349,7 @@ label.keys-opt {
 .keys-prompt[hidden] { display: none; }
 .keys-switch {
   display: inline-flex; align-items: center; gap: 5px;
-  height: 26px; padding: 0 var(--sp-2) 0 4px;
+  height: 32px; padding: 0 var(--sp-2) 0 4px;
   border: 1px solid var(--color-border);
   border-radius: 999px;
   background: var(--color-bg-alt);
@@ -1894,7 +1894,9 @@ label.keys-opt {
             <label class="ui-field">
               <span>${esc(cw('name', 'Name'))}</span>
               <input class="ui-input" id="kc-name" maxlength="200" autocomplete="off"
+                     aria-describedby="kc-name-error"
                      placeholder="${esc(aw('keyNamePlaceholder', 'e.g. ci-pipeline'))}">
+              <span class="ui-field-error" id="kc-name-error" role="alert" hidden></span>
             </label>
             <div class="ui-field">
               <span>${esc(aw('role', 'Role'))}</span>
@@ -1945,6 +1947,11 @@ label.keys-opt {
             mode = b.dataset.mode;
             sync();
           }));
+          nameEl.addEventListener('input', () => {
+            nameEl.removeAttribute('aria-invalid');
+            const errEl = qs(m, '#kc-name-error');
+            if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+          });
           qs(m, '[data-cancel]').addEventListener('click', closeDialog);
           qs(m, '#kc-create').addEventListener('click', async () => {
             const btn = qs(m, '#kc-create');
@@ -1952,7 +1959,12 @@ label.keys-opt {
             btn.disabled = true; // before confirm awaits: no orphan duplicates
             const name = (nameEl.value || '').trim();
             if (!name) {
-              toast('Name the key first — the name is how you tell keys apart later.', false);
+              const errEl = qs(m, '#kc-name-error');
+              if (errEl) {
+                errEl.textContent = 'Name the key first — the name is how you tell keys apart later.';
+                errEl.hidden = false;
+              }
+              nameEl.setAttribute('aria-invalid', 'true');
               btn.disabled = false;
               try { nameEl.focus(); } catch (e) {}
               return;
@@ -1962,7 +1974,15 @@ label.keys-opt {
                   'Another key is already named "' + name + '". Create a second one with the same name?',
                   'Create anyway')) { btn.disabled = false; return; }
             let expiresAtMs;
-            try { expiresAtMs = readExpiry(); } catch (e) { toast(errText(e), false); btn.disabled = false; return; }
+            try { expiresAtMs = readExpiry(); } catch (e) {
+              toast(errText(e), false); btn.disabled = false;
+              const expEl = qs(m, '#kc-expiry');
+              if (expEl && !expEl.disabled) {
+                expEl.setAttribute('aria-invalid', 'true');
+                try { expEl.focus(); } catch (err) {}
+              }
+              return;
+            }
             if (expiresAtMs && expiresAtMs <= Date.now()
                 && !await window.uiConfirmDialog('Expiry in the past', aw('expiryPastConfirm', 'That expiry is in the past — the key will be expired immediately. Create anyway?'), 'Create anyway')) { btn.disabled = false; return; }
             try {
@@ -2038,7 +2058,10 @@ label.keys-opt {
       }
       if (btn.dataset.act === 'scope') { openScopeFor(entry); return; }
       if (btn.dataset.act === 'rotate') {
-        if (!window.uiArmConfirm(btn, 'Confirm rotate — ' + (entry.name || ''))) return;
+        if (!await window.uiConfirmDialog(
+          'Rotate secret for “' + (entry.name || 'this key') + '”?',
+          'A new secret is created and the old one stops working straight away. Clients still using the old secret will fail until you update them.',
+          'Rotate secret')) return;
         btn.disabled = true;
         try {
           const v = await api('/v1/api-keys/' + encodeURIComponent(id) + '/rotate', { method: 'POST' });
@@ -2053,7 +2076,10 @@ label.keys-opt {
         return;
       }
       if (btn.dataset.act === 'delete') {
-        if (!window.uiArmConfirm(btn, 'Confirm delete — ' + (entry.name || ''))) return;
+        if (!await window.uiConfirmDialog(
+          'Delete key “' + (entry.name || 'this key') + '”?',
+          'Clients using this key stop working straight away. This cannot be undone — disabling the key instead keeps it for later.',
+          'Delete key')) return;
         btn.disabled = true;
         try {
           await api('/v1/api-keys/' + encodeURIComponent(id), { method: 'DELETE' });

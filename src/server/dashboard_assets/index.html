@@ -28,16 +28,12 @@
     </div>
     <div class="sb-search"><input type="search" id="nav-search" aria-label="Search navigation" placeholder="Search" autocomplete="off"></div>
     <nav id="sidebar-nav" aria-label="Primary"></nav>
-    <div class="sb-actions">
-      <button id="svc-restart"><span class="material-symbols-outlined" aria-hidden="true">restart_alt</span><span id="svc-restart-label">Restart</span></button>
-      <button id="svc-stop"><span class="material-symbols-outlined" aria-hidden="true">power_settings_new</span><span id="svc-stop-label">Stop</span></button>
-    </div>
   </aside>
   <div id="main">
     <header id="topbar">
       <button id="sidebar-toggle" class="icon-btn" title="collapse sidebar" aria-label="Toggle sidebar"><span class="material-symbols-outlined" aria-hidden="true">menu</span></button>
       <div class="page-head">
-        <span class="page-icon" aria-hidden="true"><span class="material-symbols-outlined" id="page-icon">home</span></span>
+        <span class="page-icon" aria-hidden="true"><span class="material-symbols-outlined" id="page-icon" aria-hidden="true">home</span></span>
         <div>
           <div class="page-title" id="page-title">Home</div>
           <div class="page-sub" id="page-sub">OmniRoute gateway</div>
@@ -58,11 +54,17 @@
       <label class="sr-only" for="cur-pw">Current admin password</label>
       <input type="password" id="cur-pw" placeholder="current password" autocomplete="current-password" style="width:min(170px,calc(100vw - 32px))">
       <label class="sr-only" for="new-pw">New admin password (minimum 8 characters)</label>
-      <input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" style="width:min(190px,calc(100vw - 32px))">
+      <input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" aria-describedby="pw-msg" style="width:min(190px,calc(100vw - 32px));margin:0 8px">
       <button id="pw-change" class="mini">change now</button>
       <span id="pw-msg" role="status" aria-live="polite"></span>
     </div>
     <main id="page" tabindex="-1"></main>
+  </div>
+  <!-- After #main in the DOM so Tab reaches page content before the
+       destructive service actions; CSS pins it to the sidebar foot. -->
+  <div class="sb-actions">
+    <button id="svc-restart"><span class="material-symbols-outlined" aria-hidden="true">restart_alt</span><span id="svc-restart-label">Restart</span></button>
+    <button id="svc-stop"><span class="material-symbols-outlined" aria-hidden="true">power_settings_new</span><span id="svc-stop-label">Stop</span></button>
   </div>
 </div>
 <div id="login-screen" style="display:none">
@@ -72,7 +74,7 @@
     <form id="login-form">
     <label class="login-label" for="login-password">Admin password</label>
     <div class="login-row">
-      <input type="password" id="login-password" placeholder="Admin password" autocomplete="current-password" aria-describedby="login-hint">
+      <input type="password" id="login-password" placeholder="Admin password" autocomplete="current-password" aria-describedby="login-hint login-error">
       <button class="mini" id="login-show" type="button" aria-pressed="false">Show</button>
     </div>
     <p class="muted small login-hint" id="login-hint">First run? The default password is in the install message. Locked out or forgot it? Run <code>omniroute reset-password</code> on the host.</p>

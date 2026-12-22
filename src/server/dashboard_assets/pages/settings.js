@@ -15,7 +15,7 @@ main#page:has(#st-page) { overflow-x: visible; }
   background: var(--color-card, var(--color-surface)); box-shadow: 0 6px 18px rgba(0,0,0,.18); }
 @media (max-width: 760px) { #st-toolbar { top: 53px; } }
 .st-row { scroll-margin-top: 150px; }
-.st-badge { font-size: 10.5px; letter-spacing: .02em; border: 1px solid var(--color-border);
+.st-badge { font-size: 12px; letter-spacing: .02em; border: 1px solid var(--color-border);
   border-radius: 999px; padding: 1px 7px; white-space: nowrap; color: var(--color-text-muted); }
 .st-badge-saved { color: var(--color-primary); border-color: var(--color-primary); }
 .st-src-row { display: grid; grid-template-columns: minmax(150px,1fr) auto auto; gap: var(--sp-3);
@@ -36,20 +36,28 @@ main#page:has(#st-page) { overflow-x: visible; }
 .st-row-ctl { display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
 .st-row-ctl .ui-input, .st-row-ctl .ui-select { width: 100%; max-width: 240px; }
 .st-row-ctl .st-num { max-width: 120px; text-align: right; font-variant-numeric: tabular-nums; }
-.st-unit { font-size: 11px; color: var(--color-text-muted); min-width: 26px; }
-.st-off { font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); border: 1px solid var(--color-border); border-radius: 4px; padding: 1px 5px; }
-.st-state { font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
-.st-toggle { width: 38px; height: 22px; flex: 0 0 auto; }
+.st-unit { font-size: 12px; color: var(--color-text-muted); min-width: 26px; }
+.st-off { font-size: 12px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); border: 1px solid var(--color-border); border-radius: 4px; padding: 1px 5px; }
+.st-state { font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.st-toggle { width: 38px; min-height: 32px; flex: 0 0 auto; }
+.st-field-error { color: var(--ui-err); font-size: 12px; }
 .st-ro { display: grid; grid-template-columns: repeat(auto-fit, minmax(148px, 1fr)); gap: 8px; padding: var(--sp-3); }
-.st-ro dt { font-size: 10.5px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); margin: 0; }
+.st-ro dt { font-size: 12px; letter-spacing: .04em; text-transform: uppercase; color: var(--color-text-muted); margin: 0; }
 .st-ro dd { margin: 2px 0 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .st-ro-note { padding: 0 var(--sp-3) var(--sp-3); font-size: 12px; color: var(--color-text-muted); }
-.st-ro-note code { font-family: var(--font-mono, ui-monospace); font-size: 11.5px; }
+.st-ro-note code { font-family: var(--font-mono, ui-monospace); font-size: 12px; }
 @media (max-width: 720px) { .st-row { grid-template-columns: 1fr; gap: 6px; } .st-row-ctl { justify-content: flex-start; } }
 `;
 
   // Mirrors router::combo::STRATEGIES plus the smart aliases.
   const STRATEGIES = ['priority', 'round-robin', 'weighted', 'random', 'least-used', 'p2c', 'cost-optimized', 'context-optimized', 'lkgp', 'smart'];
+  const STRATEGY_LABELS = {
+    priority: 'Priority — first working account', 'round-robin': 'Round-robin — rotate accounts',
+    weighted: 'Weighted — share by weight', random: 'Random',
+    'least-used': 'Least busy', p2c: 'Power of two — pick the less busy of two',
+    'cost-optimized': 'Cheapest first', 'context-optimized': 'Best context fit',
+    lkgp: 'Last known good', smart: 'Smart (recommended)',
+  };
   const SELECTION_MODES = ['smart', 'headroom', 'round-robin'];
   const SELECTION_LABELS = { smart: 'smart (recommended)', headroom: 'headroom — most quota left', 'round-robin': 'round-robin — rotate accounts' };
   const THINKING_MODES = ['passthrough', 'auto', 'custom', 'adaptive'];
@@ -86,7 +94,7 @@ main#page:has(#st-page) { overflow-x: visible; }
     {
       id: 'routing', title: 'Routing defaults', path: 'proxy_defaults',
       fields: [
-        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, help: 'Used when a combo names no strategy.' },
+        { key: 'default_strategy', label: 'Default strategy', type: 'select', options: STRATEGIES, optionLabels: STRATEGY_LABELS, help: 'Used when a combo names no strategy.' },
         { key: 'sticky_session_window_seconds', label: 'Sticky session window', type: 'int', unit: 's', zeroMeansOff: true, min: 0, max: 86400, help: 'How long a session stays pinned to the account it started on. 0 means no routing override; account-selection affinity still applies.' },
         { key: 'egress_proxy_url', label: 'Egress proxy URL', type: 'text', nullable: true, placeholder: 'http://host:port or socks5://host:port', help: 'Outbound proxy for upstream traffic. A saved password is shown masked (****); leave the masked value as-is to keep it, clear the field to remove the proxy.' },
       ],
@@ -97,9 +105,9 @@ main#page:has(#st-page) { overflow-x: visible; }
       id: 'selection', title: 'Account selection', path: 'selection',
       fields: [
         { key: 'mode', label: 'Selection mode', type: 'select', options: SELECTION_MODES, optionLabels: SELECTION_LABELS, help: 'Smart keeps a conversation on one account; new ones spread by quota left.' },
-        { key: 'affinity_ttl_seconds', label: 'Affinity pin lifetime', type: 'int', unit: 's', zeroMeansOff: true, min: 0, max: 86400, help: 'How long a conversation stays pinned to its account. 0 disables affinity.' },
-        { key: 'break_headroom_threshold', label: 'Break pin below headroom', type: 'float', min: 0, max: 1, step: 0.01, help: 'Move off the pinned account below this quota left (0-1).' },
-        { key: 'hysteresis', label: 'Challenger margin', type: 'float', min: 0, max: 5, step: 0.05, help: 'Extra score another account needs to take over.' },
+        { key: 'affinity_ttl_seconds', label: 'Keep conversation on same account for', type: 'int', unit: 's', zeroMeansOff: true, min: 0, max: 86400, help: 'How long a conversation stays with its account before it may move. 0 turns this off.' },
+        { key: 'break_headroom_threshold', label: 'Move account below this quota left', type: 'float', min: 0, max: 1, step: 0.01, help: 'Share of quota left (0–1) below which a conversation moves to another account.' },
+        { key: 'hysteresis', label: 'Switch margin', type: 'float', min: 0, max: 5, step: 0.05, help: 'How much better another account must look before a conversation switches to it. Higher means fewer switches.' },
       ],
     },
     {
@@ -285,7 +293,7 @@ main#page:has(#st-page) { overflow-x: visible; }
       const btn = live
         ? `<button class="ui-btn ghost" data-act="unfreeze" data-group="${esc(group)}"
              ${dirty || state.unfreezeBusy ? 'disabled' : ''}
-             title="${dirty ? 'Save or revert your changes first' : 'Stop using the values saved here; gateway config wins again'}">${armed ? 'Click again to use gateway config' : 'Use gateway config again'}</button>`
+             title="${dirty ? 'Save or revert your changes first' : 'Stop using the values saved here; gateway config wins again'}">Use gateway config again</button>`
         : '<span class="ui-muted" style="font-size:12px">Nothing to undo</span>';
       return `<div class="st-src-row">
         <div class="st-row-label"><b>${esc(title)}</b><div class="ui-help">${live
@@ -451,7 +459,11 @@ main#page:has(#st-page) { overflow-x: visible; }
         node = node[parts[i]];
       }
       node[parts[parts.length - 1]] = readField(el);
-      if (el.getAttribute('aria-invalid')) el.removeAttribute('aria-invalid');
+      if (el.getAttribute('aria-invalid')) {
+        el.removeAttribute('aria-invalid');
+        const errEl = document.getElementById('st-err-' + path.replace(/[^a-z0-9]+/gi, '-'));
+        if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+      }
       repaintBar();
     });
     root.addEventListener('change', (e) => {
@@ -487,13 +499,10 @@ main#page:has(#st-page) { overflow-x: visible; }
   async function unfreeze(group) {
     if (!group || state.unfreezeBusy) return;
     if (diff().count) { toast('Save or revert your changes first', false); return; }
-    if (state.unfreezeArm !== group) {
-      state.unfreezeArm = group; paint();
-      const btn = document.querySelector('[data-act="unfreeze"][data-group="' + group + '"]');
-      if (btn) btn.focus({ preventScroll: true });
-      return;
-    }
-    state.unfreezeArm = null;
+    if (typeof window.uiConfirmDialog === 'function'
+        && !await window.uiConfirmDialog('Use gateway config again?',
+          'The values saved on this page for this section stop applying, and gateway config wins again.',
+          'Use gateway config')) return;
     state.unfreezeBusy = true; paint();
     try {
       const saved = await apiDetailed('/v1/settings', {
@@ -581,9 +590,25 @@ main#page:has(#st-page) { overflow-x: visible; }
     // and stop here instead. Thinking budget is the one numeric
     // field where empty legitimately clears.
     const invalid = (sec, f, message) => {
-      const el = document.querySelector('#st-page [data-path="' + sec.path + '.' + f.key + '"]');
+      const path = sec.path + '.' + f.key;
+      const el = document.querySelector('#st-page [data-path="' + path + '"]');
       if (el) {
         el.setAttribute('aria-invalid', 'true');
+        const errId = 'st-err-' + path.replace(/[^a-z0-9]+/gi, '-');
+        let errEl = document.getElementById(errId);
+        if (!errEl) {
+          errEl = document.createElement('span');
+          errEl.id = errId;
+          errEl.className = 'st-field-error';
+          errEl.setAttribute('role', 'alert');
+          const ctl = el.closest('.st-row-ctl') || el.parentElement;
+          if (ctl) ctl.appendChild(errEl);
+        }
+        errEl.textContent = message;
+        errEl.hidden = false;
+        const described = new Set((el.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean));
+        described.add(errId);
+        el.setAttribute('aria-describedby', [...described].join(' '));
         el.focus({ preventScroll: false });
         el.scrollIntoView({ block: 'center' });
       }
@@ -678,7 +703,7 @@ main#page:has(#st-page) { overflow-x: visible; }
       // than the one already showing the draft. Clicks inside the
       // settings page itself (save/revert/fields) are not leaving.
       const hostTab = t.closest('[data-hosttab]');
-      const nav = t.closest('#sidebar-nav a[data-page], .ui-crumbs a, .breadcrumb a');
+      const nav = t.closest('#sidebar-nav a, .ui-crumbs a, .breadcrumb a, [data-goto], #logout, a[href^="/dashboard"], a[href="/home"]');
       const leaving = nav || (hostTab && hostTab.getAttribute('aria-selected') !== 'true');
       if (!leaving) return;
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;

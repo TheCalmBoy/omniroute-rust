@@ -199,7 +199,8 @@
     '<div class="ui-empty"><span class="material-symbols-outlined" aria-hidden="true">' + escHtml(icon || 'inbox') + '</span>' +
     '<span>' + escHtml(text || 'Nothing here yet.') + '</span>' + (actionHtml || '') + '</div>';
   const stateError = (text, retryAttrs) =>
-    '<div class="ui-error" role="alert">' + escHtml(text || 'Something went wrong.') +
+    '<div class="ui-error" role="alert">' + escHtml(
+      (typeof plainErrorText === 'function' ? plainErrorText(text) : text) || 'Something went wrong.') +
     ' <button type="button" class="ui-btn ghost" ' + (retryAttrs || '') + '>Retry</button></div>';
 
   // ── design-system render helpers (window.ui) ───────────────────────────
@@ -330,6 +331,9 @@
     if (describedBy && control && control.indexOf('aria-describedby') < 0) {
       control = control.replace(/<(input|select|textarea)\b/i,
         '<$1 aria-describedby="' + describedBy + '"');
+    }
+    if (o.error && control && control.indexOf('aria-invalid') < 0) {
+      control = control.replace(/<(input|select|textarea)\b/i, '<$1 aria-invalid="true"');
     }
     return '<div class="ui-field">' +
       (o.label ? '<label' + attr('for', o.id) + '>' + escHtml(o.label) + '</label>' : '') +
@@ -775,4 +779,28 @@
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', redispatch);
   else redispatch();
+})();
+
+// Icon-font ligatures ("push_pin", "toggle_on") are pictures, not words:
+// hide every one from assistive tech, including pages that hand-roll the
+// span without aria-hidden. Sweep on DOM changes; attribute writes do
+// not retrigger the childList observer.
+(function hideIconLigatures() {
+  const sweep = (rootEl) => {
+    if (!rootEl || !rootEl.querySelectorAll) return;
+    rootEl.querySelectorAll('.material-symbols-outlined:not([aria-hidden])')
+      .forEach((el) => el.setAttribute('aria-hidden', 'true'));
+  };
+  sweep(document);
+  new MutationObserver((records) => {
+    for (const r of records) {
+      for (const n of r.addedNodes) {
+        if (n.nodeType !== 1) continue;
+        if (n.classList && n.classList.contains('material-symbols-outlined')) {
+          n.setAttribute('aria-hidden', 'true');
+        }
+        sweep(n);
+      }
+    }
+  }).observe(document.body, { childList: true, subtree: true });
 })();
