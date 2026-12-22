@@ -196,7 +196,7 @@
       ${cell(t.critical, 'critical', t.critical ? 'critical' : '')}
       ${cell(t.warning, 'warning', t.warning ? 'warning' : '')}
       ${cell(t.healthy, 'healthy', t.healthy ? 'healthy' : '')}
-      ${cell(t.unknown, 'no reading yet')}
+      ${cell(t.unknown, 'unknown')}
     </div>`;
   }
 
@@ -345,6 +345,7 @@
         spreads ${fmtIntOrDash(s.spreads)} · pin TTL ${s.affinityTtlSeconds == null ? '—' : fmtInt(s.affinityTtlSeconds) + 's'} ·
         pin breaks below ${Math.round((Number(s.breakHeadroomThreshold) || 0) * 100)}% left · challenger margin ${esc(s.hysteresis == null || !Number.isFinite(Number(s.hysteresis)) ? '—' : s.hysteresis)}
         ${reasons.length ? ' · reasons: ' + reasons.map(([k, v]) => esc(k) + ' ' + fmtInt(v)).join(', ') : ''}</div>
+      ${Number(s.selections) > 0 ? `<div class="ui-small" style="margin-top:6px">${s.balancingReason ? esc(s.balancingReason) + ' — ' : 'Balancing normally — '}affinity share ${s.affinityShare == null ? '—' : Math.round(Number(s.affinityShare) * 100) + '%'} of selections, soft cap ${s.affinityCap ? Math.round(Number(s.affinityCap.shareFor2) * 100) + '% with 2 accounts / ' + Math.round(Number(s.affinityCap.shareFor3) * 100) + '% with 3' : '—'}, capped ${fmtIntOrDash(s.affinityCapped)} times. Example: with 2 accounts one pinned account may take up to that share before new conversations spread to the other.</div>` : ''}
       </div></div>`;
   }
 
@@ -408,7 +409,7 @@
           <td class="num">${c.probeClaimed ? 'half-open probe claimed'
             : c.cooldownRemainingMs == null ? 'unknown'
             : 'resets in ' + Math.ceil(Number(c.cooldownRemainingMs) / 1000) + 's'}</td>
-          <td>${esc(c.reason ? (dimLabel[c.reason] || c.reason) : 'limit not named')}${Number(c.level) ? ' · level ' + fmtInt(c.level) : ''}</td></tr>`).join('')}
+          <td>${esc(c.reason ? (dimLabel[c.reason] || c.reason) : 'limit not named')}${Number(c.level) ? ' · level ' + fmtInt(c.level) : ''}${c.blockedByEstimate ? ' · blocked by estimate' + (c.estimateConfidence != null ? ', confidence ' + Math.round(Number(c.estimateConfidence) * 100) + '%' : '') : ''}</td></tr>`).join('')}
         </tbody></table></div>
         ${cooldowns.length > 50 ? `<div class="ui-small ui-muted">Showing 50 of ${cooldowns.length} cooling-down accounts.</div>` : ''}` : ''}
       </div></div>`;
@@ -452,10 +453,27 @@
     let pct = finiteOrNull(w.remainingPercent);
     if (pct == null && limit && remaining != null) pct = remaining / limit * 100;
     if (pct != null) pct = Math.min(100, Math.max(0, pct));
-    return { name: w.name || '', kind: w.kind || 'window', unit: w.unit || '',
+    const limitLower = finiteOrNull(w.limitLower);
+    const limitUpper = finiteOrNull(w.limitUpper);
+    // A floor is keyed by shape, not by the learned flag: backend
+    // floor-only windows arrive learned=false/source=observed with
+    // limitLower set and no ceiling (limit and limitUpper both null).
+    const floorOnly = limitLower != null && limit == null && limitUpper == null;
+    if (floorOnly) { pct = null; remaining = null; }
+    const learned = floorOnly || !!w.learned || w.source === 'learned' || w.kind === 'learned';
+    const NAME_KIND = { rps: 'per second', tps: 'per second', rpm: 'per minute',
+      tpm: 'per minute', rph: 'per hour', tph: 'per hour', rpd: 'daily',
+      tpd: 'daily', rpw: 'weekly', tpw: 'weekly', rp_month: 'monthly',
+      tp_month: 'monthly' };
+    return { name: w.name || '',
+      kind: (w.kind === 'learned' || w.kind === 'observed')
+        ? (NAME_KIND[w.name] || 'window') : (w.kind || 'window'),
+      unit: w.unit || '',
       used, limit, remaining, pct, resetsAtMs: finiteOrNull(w.resetsAtMs || w.resetAtMs),
       status: w.status || '', source: w.source || source, sharedKey: w.sharedKey || null,
-      estimated: !!w.estimated };
+      estimated: !!w.estimated || learned, learned, floorOnly,
+      limitLower, limitUpper,
+      confidence: finiteOrNull(w.confidence), samples: finiteOrNull(w.samples) };
   }
 
   function windowSource(a) {
@@ -479,7 +497,12 @@
       if (!raw || typeof raw !== 'object') continue;
       const w = normWindow(raw, source);
       const key = keyOf(w);
-      const at = row.windows.findIndex((x) => keyOf(x) === key);
+      // A floor dedupes against an upstream reading of the same
+      // dimension (kind+unit) even when names differ (rpd vs daily):
+      // one budget, contract fields merge into the numeric row.
+      const at = row.windows.findIndex((x) => keyOf(x) === key
+        || (w.floorOnly && x.limit != null && x.kind === w.kind && x.unit === w.unit)
+        || (x.floorOnly && w.limit != null && x.kind === w.kind && x.unit === w.unit));
       if (at < 0) { row.windows.push(w); continue; }
       const old = row.windows[at];
       // Same name+kind+unit from two sources is one budget reported
@@ -492,6 +515,15 @@
         w.sharedKey = w.sharedKey || old.sharedKey;
         row.windows[at] = w;
       } else if (w.sharedKey && !old.sharedKey) old.sharedKey = w.sharedKey;
+      // Learned contract fields survive whichever source wins the row.
+      for (const f of ['limitLower', 'limitUpper', 'confidence', 'samples']) {
+        if (row.windows[at][f] == null && w[f] != null) row.windows[at][f] = w[f];
+      }
+      const merged = row.windows[at];
+      merged.floorOnly = merged.limitLower != null && merged.limit == null
+        && merged.limitUpper == null;
+      if (merged.floorOnly) { merged.learned = true; merged.estimated = true; }
+      else if (w.learned && merged.limit == null) merged.learned = true;
     }
     row.windows.sort((a, b) => slowOf(a.kind) - slowOf(b.kind)
       || (a.name || '').localeCompare(b.name || '')
@@ -499,7 +531,9 @@
   }
 
   function rowHealth(row) {
-    const pcts = row.windows.map((w) => w.pct != null ? w.pct
+    // Learned windows are estimates with possibly no ceiling: they
+    // never mint critical/warning/healthy on their own.
+    const pcts = row.windows.filter((w) => !w.learned).map((w) => w.pct != null ? w.pct
       : w.remaining === 0 ? 0 : null).filter((v) => v != null);
     row.worst = pcts.length ? Math.min(...pcts) : null;
     let sev = row.severity && row.severity !== 'unknown' ? row.severity : null;
@@ -803,7 +837,10 @@
               || /paid|credit|balance|key limit/.test(wName) ? 'paid'
             : row.tier === 'free' ? 'free'
             : row.tier === 'paid' ? 'paid' : '';
-          const key = [bucket, w.name || '', w.kind, w.unit, w.source].join('\u0000');
+          const floorOnly = w.limitLower != null && w.limit == null && w.limitUpper == null;
+          const key = floorOnly
+            ? [bucket, 'learned-floor', w.unit].join('\u0000')
+            : [bucket, w.name || '', w.kind, w.unit, w.source].join('\u0000');
           // Shared-credential window shown on several rows: count the
           // accounts, sum the numbers once.
           const sharedSeen = w.sharedKey && combinedShared.has(w.sharedKey);
@@ -815,6 +852,19 @@
           }
           const c = combined.get(key);
           c.accounts++;
+          if (floorOnly) {
+            c.learnedFloor = c.learnedFloor == null ? w.limitLower
+              : Math.min(c.learnedFloor, w.limitLower);
+            c.floorAccounts = (c.floorAccounts || 0) + 1;
+            if (w.confidence != null) {
+              c.floorConfidence = c.floorConfidence == null ? w.confidence
+                : Math.min(c.floorConfidence, w.confidence);
+            }
+            if (w.used != null) c.floorUsed = Math.max(c.floorUsed || 0, w.used);
+            c.learned = true;
+            continue;
+          }
+          if (w.learned) c.learned = true;
           if (sharedSeen) { c.sharedAccounts = (c.sharedAccounts || 1) + 1; continue; }
           if (w.sharedKey) c.sharedAccounts = c.sharedAccounts || 1;
           if (w.pct != null) {
@@ -890,6 +940,7 @@
   function sourcePlain(source) {
     const raw = String(source || '');
     if (raw === 'upstream reading') return 'upstream';
+    if (raw === 'observed') return 'learned';
     if (raw === 'upstream (no reading)') return 'upstream · no reading';
     if (raw === 'upstream (read failed)') return 'upstream · read failed';
     return raw;
@@ -941,7 +992,7 @@
       c.sharedAccounts > 1 ? 'shared credential' : null]
       .filter(Boolean).join(' · ');
     let noReading = c.accounts - Math.max(0, (c.sharedAccounts || 1) - 1)
-      - summed - c.pcts.length - (c.unknownNums || 0);
+      - summed - c.pcts.length - (c.unknownNums || 0) - (c.floorAccounts || 0);
     // Upstream readings name only reporting accounts; the rest of the
     // provider is no-reading, not zero (Cloudflare: 6 of 30 reporting).
     if (g && c.source === 'upstream reading') {
@@ -957,7 +1008,14 @@
     ].filter(Boolean).join(' · ');
     let left = null; let tail;
     const unitTail = isMoneyUnit(c.unit, c.name) ? '' : c.unit ? ' ' + c.unit : '';
-    if (numeric || remOnly) {
+    if (c.learnedFloor != null && !numeric && !remOnly && !c.pcts.length) {
+      left = '≥' + fmtUnit(c.learnedFloor, c.unit, c.name);
+      tail = 'learned' + unitTail + ' · no ceiling known'
+        + (c.floorUsed != null ? ' · ' + fmtUnit(c.floorUsed, c.unit, c.name) + ' used' : '')
+        + (c.floorConfidence != null ? ' · ' + Math.round(c.floorConfidence * 100) + '% confidence' : '')
+        + (c.floorAccounts > 1 ? ' · ' + c.floorAccounts + ' accounts, floor not summed' : '')
+        + (notes ? ' · ' + notes : '');
+    } else if (numeric || remOnly) {
       left = fmtUnit(c.remaining + (c.remOnly || 0), c.unit, c.name);
       tail = (numeric && !remOnly
         ? '/ ' + fmtUnit(c.limit, c.unit, c.name) + unitTail + ' left'
@@ -1093,7 +1151,12 @@
       pace && w.unit ? w.unit : null, w.status || null].filter(Boolean).join(' · ');
     let left = null; let tail;
     const unitTail = isMoneyUnit(w.unit, w.name) ? '' : w.unit ? ' ' + w.unit : '';
-    if (w.limit != null && w.remaining != null) {
+    if (w.limitLower != null && w.limit == null && w.limitUpper == null) {
+      left = '≥' + fmtUnit(w.limitLower, w.unit, w.name);
+      tail = 'learned' + unitTail + ' · no ceiling known'
+        + (w.used != null ? ' · ' + fmtUnit(w.used, w.unit, w.name) + ' used' : '')
+        + (w.confidence != null ? ' · ' + Math.round(w.confidence * 100) + '% confidence' : '');
+    } else if (w.limit != null && w.remaining != null) {
       left = fmtUnit(w.remaining, w.unit, w.name);
       tail = '/ ' + fmtUnit(w.limit, w.unit, w.name) + unitTail + ' left'
         + (w.used != null ? ' · ' + fmtUnit(w.used, w.unit, w.name) + ' used' : '')

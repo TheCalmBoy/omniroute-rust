@@ -1224,10 +1224,14 @@ label.keys-opt {
     if (c.dailyLimit != null) parts.push(`<span class="${c.dailyHit ? 'is-capped' : ''}">${esc(usd(c.dailySpent))} of ${esc(usd(c.dailyLimit))} today</span>`);
     if (c.weeklyLimit != null) parts.push(`<span class="${c.weeklyHit ? 'is-capped' : ''}">${esc(usd(c.weeklySpent))} of ${esc(usd(c.weeklyLimit))} this week</span>`);
     if (!c.hasLimit && Number(k.cost_usd) > 0) parts.push(esc(usd(k.cost_usd)) + ' spent in total');
+    if (Number(k.total_requests) > 0 && !(Number(k.cost_usd) > 0) && !(Number(k.unpricedRequests) > 0)) {
+      parts.push(esc('no priced spend recorded'));
+    }
     if (k.noLog) parts.push(esc('no logging — requests with this key leave no log row'));
     const unpriced = Number(k.unpricedRequests) || 0;
-    if (unpriced > 0 && c.hasLimit) {
-      parts.push(esc(unpriced + (unpriced === 1 ? ' unpriced request' : ' unpriced requests') + ' not counted toward the limit'));
+    if (unpriced > 0) {
+      parts.push(esc('cost not tracked for ' + unpriced + (unpriced === 1 ? ' unpriced request' : ' unpriced requests')
+        + (c.hasLimit ? ', not counted toward the limit' : '')));
     }
     return parts.length ? `<div class="keys-limits">${parts.join(' · ')}</div>` : '';
   }
@@ -1487,7 +1491,7 @@ label.keys-opt {
       if (loadError) {
         tbody.innerHTML =
           `<tr><td colspan="7" class="ui-statecell">
-             <div class="ui-error" style="margin:12px">
+             <div class="ui-error" role="alert" style="margin:12px">
                ${esc(aw('loadFailed', 'Could not load API keys'))} — ${esc(errText(loadError))}.
                <button type="button" class="ui-btn ghost" id="keys-retry" style="margin-left:8px">${esc(aw('retry', 'Retry'))}</button>
              </div>
@@ -2171,7 +2175,7 @@ label.keys-opt {
         `<div class="keys-row"><span class="ui-eyebrow">status</span>
            <span class="ui-muted ui-small">${esc(ew('dataUnavailable', 'endpoint data unavailable'))}</span><span></span></div>`;
       catalogEl.innerHTML =
-        `<section class="ui-card"><div class="ui-error" style="margin:12px">
+        `<section class="ui-card"><div class="ui-error" role="alert" style="margin:12px">
            ${esc(ew('loadFailed', 'Could not load endpoints'))} — ${esc(errText(err))}.
            <button type="button" class="ui-btn ghost" id="ep-retry" style="margin-left:8px">${esc(aw('retry', 'Retry'))}</button>
          </div></section>`;

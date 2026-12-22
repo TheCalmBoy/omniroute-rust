@@ -66,7 +66,7 @@ fn combo_aliases_map_to_canonical_strategies() {
         "'reset-aware': 'smart'",
         "'strict-random': 'random'",
         "'quota-share': 'smart'",
-        "strategy: savedStrategy(existing && existing.strategy)",
+        "strategy: canonicalStrategy(existing && existing.strategy)",
         "canonicalStrategy(raw.strategy)",
     ] {
         assert!(COMBOS_JS.contains(mapping), "missing alias handling: {mapping}");

@@ -11,7 +11,9 @@ fn service_worker_allowlists_dashboard_only() {
     assert!(SW_JS.contains("url.pathname === \"/dashboard\""));
     assert!(!SW_JS.contains("startsWith(\"/v1/\")"));
     assert!(SW_JS.contains("/dashboard/providers.json"));
-    assert!(SW_JS.contains("/dashboard/locales/zh-CN.json"));
+    // English-only: the zh pack is no longer precached (backend pack
+    // removal is the integration ledger half).
+    assert!(!SW_JS.contains("/dashboard/locales/zh-CN.json"));
     assert!(!SW_JS.contains("fonts/outlined.css"));
 }
 
@@ -100,11 +102,10 @@ fn roxy3_pct_port_and_strategy_honesty() {
     // No invented local-gateway example port.
     assert!(!PROVIDERS_JS.contains("127.0.0.1:20128"));
     assert!(PROVIDERS_JS.contains("127.0.0.1:<port>/v1"));
-    // Editing/remapping preserves a saved fill-first/auto/alias spelling.
-    assert!(COMBOS_JS.contains("strategy: savedStrategy(existing && existing.strategy)"));
-    assert!(COMBOS_JS.contains("strategy: savedStrategy(parent.strategy)"));
-    assert!(COMBOS_JS.contains("'fill-first', 'auto'"));
-    assert!(COMBOS_JS.contains("(existing)"));
-    assert!(!COMBOS_JS.contains("canonicalStrategy(existing"));
-    assert!(!COMBOS_JS.contains("canonicalStrategy(parent"));
+    // Legacy spellings are rejected on write: editor/remap open on the
+    // canonical name with a migratedFrom notice, never a silent rewrite.
+    assert!(COMBOS_JS.contains("strategy: canonicalStrategy(existing && existing.strategy)"));
+    assert!(COMBOS_JS.contains("strategy: canonicalStrategy(parent.strategy)"));
+    assert!(COMBOS_JS.contains("migratedFrom"));
+    assert!(!COMBOS_JS.contains("['decision', 'Decision'"));
 }

@@ -1798,7 +1798,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       <thead><tr>${sortTh('key', 'name', 'API key')}${sortTh('key', 'requests', 'Requests (lifetime)', 1)}${sortTh('key', 'cost', 'Cost (lifetime)', 1)}${sortTh('key', 'lastUsed', 'Last used')}</tr></thead>
       <tbody>${shown.map((r) => `<tr><td><b>${esc(r.name)}</b></td>
         <td class="num" title="${fmtTitle(r.requests)}">${fmtN(r.requests)}</td>
-        <td class="num">${r.cost > 0 ? '$' + r.cost.toFixed(2) : '—'}</td>
+        <td class="num">${r.cost > 0 ? '$' + r.cost.toFixed(2) : r.requests > 0 ? '<span class="ui-muted">not tracked</span>' : '—'}</td>
         <td>${r.lastUsed ? esc(String(r.lastUsed).slice(0, 10)) : '<span class="ui-muted">' + (r.requests > 0 ? 'not recorded' : 'never') + '</span>'}</td></tr>`).join('')}</tbody></table>`;
     return tblWrap(html, 'Usage by API key, scrollable') + capNote('key', shown.length, rows.length);
   }
@@ -2114,7 +2114,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       ${cardHtml('By model', winLabel, modelTable())}
       ${cardHtml('By API key', 'Lifetime totals', keyTable())}
       <div class="ui-card"><div class="ui-card-foot ua-foot">
-        <span>Since boot: ${U.stats ? nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · ' + nInt(U.stats.providers_with_keys) + ' providers · ' + nInt(U.stats.models) + ' models' : 'unavailable'}</span>
+        <span>Since boot: ${U.stats ? nInt(U.stats.requests) + ' requests · ' + nInt(U.stats.failures) + ' failures · ' + nInt(U.stats.providers_with_keys) + ' routable providers · ' + nInt(U.stats.models) + ' provider/model pairs' + (U.stats.catalog_models != null ? ' · ' + nInt(U.stats.catalog_models) + ' catalog model ids' : '') : 'unavailable'}</span>
         <span class="ui-muted">peak ${fmtN(peak.requests)} requests on ${esc(peak.date)}</span>
       </div></div>`;
     paintChart();

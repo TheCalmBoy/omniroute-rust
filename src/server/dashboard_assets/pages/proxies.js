@@ -401,7 +401,7 @@
 
   function errorState() {
     return `<div class="ui-card"><div class="ui-card-body">
-      <div class="ui-error" style="display:flex;align-items:center;gap:var(--sp-2)">
+      <div class="ui-error" role="alert" style="display:flex;align-items:center;gap:var(--sp-2)">
         ${icon('error')}<span style="flex:1">Could not load proxies — ${esc(state.error || 'unknown error')}</span>
         <button class="ui-btn ghost" data-act="retry">${icon('refresh')}Retry</button>
       </div>

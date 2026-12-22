@@ -25,18 +25,17 @@
     ['lkgp', 'Last known good', 'Provider that succeeded most recently first.'],
     ['context-optimized', 'Largest context', 'Largest context window first.'],
     ['smart', 'Smart', 'Scores cache affinity, quota headroom, load and latency.'],
-    ['decision', 'Decision', 'Picks steps that fit each request; falls back to Smart.'],
   ];
-  // Backend aliases (src/router/combo.rs STRATEGY_ALIASES): never offered
-  // as separate choices for a new combo, but an existing combo's saved
-  // spelling is preserved on edit — saving must not silently rewrite it.
+  // Backend legacy aliases: never offered, rejected on write. An
+  // existing combo opens on the canonical name it already behaves as,
+  // with a notice naming the old spelling — no silent rewrite, no 400.
   const STRATEGY_ALIASES = {
     failover: 'priority', 'fill-first': 'priority', auto: 'priority',
     roundrobin: 'round-robin', rr: 'round-robin', usage: 'least-used',
     cost: 'cost-optimized', context: 'context-optimized', 'last-known-good': 'lkgp',
     'cache-optimized': 'smart', 'quota-weighted': 'smart', 'reset-aware': 'smart',
     'reset-window': 'smart', 'weekly-reset': 'smart', 'reset-window-order': 'smart',
-    'strict-random': 'random', 'quota-share': 'smart',
+    'strict-random': 'random', 'quota-share': 'smart', decision: 'smart',
   };
   const canonicalStrategy = (id) => {
     const key = String(id || 'priority').trim().toLowerCase();
@@ -199,7 +198,7 @@
     const t = String(target || '').trim();
     if (!t) return '';
     if (t.startsWith('combo/')) return t.slice(6);
-    if (/^auto\//.test(t)) return t;
+    if (/^auto\//.test(t)) return t === 'auto/free' ? t : 'auto/best';
     return C.combos.some((c) => c.name === t) ? t : '';
   };
   const nestedComboByName = (name) => C.combos.find((c) => c.name === name) || null;
@@ -213,7 +212,7 @@
     let out = null;
     if (name) {
       const combo = nestedComboByName(name);
-      out = { name, combo, strategy: combo ? (combo.strategy || 'priority') : 'auto',
+      out = { name, combo, strategy: combo ? canonicalStrategy(combo.strategy) : 'smart',
         members: combo ? targetsOf(combo) : [], virtual: !combo };
     }
     nestedCache.set(key, out);
@@ -301,7 +300,7 @@
     return '';
   }
   const candidateReachable = (c) => !uiSkipReason(c) && c.available !== false && !c.modelBanned;
-  const STOCHASTIC = ['random', 'weighted', 'round-robin', 'p2c', 'least-used', 'smart', 'decision'];
+  const STOCHASTIC = ['random', 'weighted', 'round-robin', 'p2c', 'least-used', 'smart'];
   // Cycle path through the combo graph with the edited combo's steps
   // substituted, e.g. ['a','b','a']; null when acyclic.
   let cycleGraphFor = null;
@@ -674,7 +673,7 @@
     if (C.status === 'loading' && !C.combos.length) { host.innerHTML = skeletonCards(6); return; }
     if (C.status === 'error' && !C.combos.length) {
       host.innerHTML = `<div style="padding:var(--sp-4)">
-        <div class="ui-error">Could not load combos — ${esc(C.error)}</div>
+        <div class="ui-error" role="alert">Could not load combos — ${esc(C.error)}</div>
         <div style="margin-top:var(--sp-3)"><button type="button" class="ui-btn" id="cb-retry">${ICON('refresh')}Retry</button></div>
       </div>`;
       return;
@@ -917,7 +916,8 @@
     const initial = {
       id: isNew ? '' : existing.id,
       name: existing ? existing.name : '',
-      strategy: savedStrategy(existing && existing.strategy),
+      strategy: canonicalStrategy(existing && existing.strategy),
+      migratedFrom: existing && savedStrategy(existing.strategy) !== canonicalStrategy(existing.strategy) ? savedStrategy(existing.strategy) : '',
       enabled: existing ? existing.enabled !== false : true,
       // Raw text while editing; split into tags only on save, so typing a
       // comma (or a trailing space) is not eaten by a re-render.
@@ -1128,7 +1128,7 @@
           });
           try {
             await api('/v1/combos/managed', { method: 'POST', headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ id: parent.id, name: parent.name, strategy: savedStrategy(parent.strategy),
+              body: JSON.stringify({ id: parent.id, name: parent.name, strategy: canonicalStrategy(parent.strategy),
                 enabled: parent.enabled !== false,
                 ...(Array.isArray(parent.tags) ? { tags: parent.tags.map(String).filter(Boolean) } : {}),
                 ...(parent.description ? { description: parent.description } : {}),
@@ -1449,8 +1449,8 @@
           <${Button} variant="ghost" sm onClick=${() => patch({ strategy: 'priority' })}>Switch to Priority<//>
         </div>` : null}
 
-        ${warnings.length ? html`<div class="ui-error" role="status"><ul>${warnings.map((w) => html`<li>${w}</li>`)}</ul></div>` : null}
-        ${ctxDistinct.length > 1 ? html`<div class="ui-error" role="status">
+        ${warnings.length ? html`<div class="ui-error" role="alert"><ul>${warnings.map((w) => html`<li>${w}</li>`)}</ul></div>` : null}
+        ${ctxDistinct.length > 1 ? html`<div class="ui-error" role="alert">
           Mixed context windows across ${ctxSteps.length} step${ctxSteps.length === 1 ? '' : 's'}: ${ctxDistinct.map((v) => `${fmtCtx(v)} ctx ×${ctxSteps.filter((x) => x.ctx === v).length}`).join(' · ')}
           (smallest first: ${ctxSteps.slice().sort((a, b) => a.ctx - b.ctx).slice(0, 3).map((x) => `step ${x.i + 1} (${shortTarget(x.target)}) ${fmtCtx(x.ctx)}`).join(' · ')}${ctxSteps.length > 3 ? ` · +${ctxSteps.length - 3} more` : ''}).
           Requests over ${fmtCtx(ctxDistinct[0])} skip those steps; over ${fmtCtx(ctxDistinct[ctxDistinct.length - 1])} they fail.
@@ -1468,17 +1468,14 @@
             <div class="ui-field cb-strategy-field">
               <span id="cb-f-strategy-label">Strategy</span>
               <div class="cb-strategies" role="radiogroup" aria-labelledby="cb-f-strategy-label">
-                ${(isKnownStrategy(initial.strategy) && !STRATEGIES.some(([id]) => id === initial.strategy)
-                  ? [[initial.strategy, initial.strategy + ' (existing)',
-                      'Kept exactly as saved; behaves as ' + stratLabel(canonicalStrategy(initial.strategy))
-                      + '. Pick another strategy only if you want to change it.'], ...STRATEGIES]
-                  : STRATEGIES).map(([id, label, desc]) => html`
+                ${STRATEGIES.map(([id, label, desc]) => html`
                 <label class=${'cb-strategy' + (st.strategy === id ? ' is-on' : '')} key=${id}>
                   <input type="radio" name="cb-strategy" value=${id} checked=${st.strategy === id}
                     onChange=${() => patch({ strategy: id })} />
                   <span><b>${label}</b><span class="ui-help">${desc}</span></span>
                 </label>`)}
               </div>
+              ${initial.migratedFrom ? html`<span class="ui-help">Saved as “${initial.migratedFrom}”, which always behaved as ${stratLabel(initial.strategy)}. Saving stores the honest name.</span>` : null}
               <span class="ui-help">Strategy orders steps, not accounts.</span>
             </div>
             <div class="ui-field">
@@ -1854,7 +1851,7 @@
     try {
       res = await api('/v1/combos/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: combo.name }) });
     } catch (e) {
-      bodyEl.innerHTML = `<div class="ui-error">Resolve failed — ${esc((e && e.message) || 'request failed')}</div>`;
+      bodyEl.innerHTML = `<div class="ui-error" role="alert">Resolve failed — ${esc((e && e.message) || 'request failed')}</div>`;
       return;
     }
     const chain = (res && res.candidates) || [];
@@ -1976,7 +1973,7 @@
     }
     if (S.status === 'error' && !S.combos.length) {
       host.innerHTML = `<div class="cs-col" style="grid-column:1/-1">
-        <div class="ui-error">Could not load live routing — ${esc(S.error)}</div>
+        <div class="ui-error" role="alert">Could not load live routing — ${esc(S.error)}</div>
         <div><button type="button" class="ui-btn" id="cs-retry">${ICON('refresh')}Retry</button></div>
       </div>`;
       return;

@@ -1022,6 +1022,7 @@ function syncPath(id, itemId, { push = false, search = null } = {}) {
     if (push) history.pushState(null, '', want);
     else history.replaceState(history.state, '', want);
   }
+  window.__lastDashboardUrl = location.pathname + location.search;
   return want;
 }
 
@@ -1178,6 +1179,7 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
   // history restores and deep links never pass an itemId.
   if (it && !it.href) CURRENT_ITEM = it.id;
   $('page-title').textContent = it ? label(it.k, it.label) : p.title;
+  document.title = (it ? label(it.k, it.label) : p.title) + ' · OmniRoute';
   $('page-sub').textContent = it ? (subLabel(it.k, it.sub, it.subKey) || it.sub || '') : '';
   $('page-icon').textContent = (it && it.icon) || 'widgets';
   const iconEl = $('page-icon');
@@ -5070,6 +5072,7 @@ async function bootAuth() {
     if (Number.isFinite(msField) && msField > 0) return Math.ceil(msField / 1000);
     return 60;
   };
+  $('login-form').addEventListener('submit', (e) => e.preventDefault());
   $('login-btn').addEventListener('click', async () => {
     if (loginBusy || Date.now() < loginLockUntil) return;
     loginBusy = true;
@@ -5086,7 +5089,7 @@ async function bootAuth() {
         const gatewayLang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
         if (gatewayLang && gatewayLang !== storeGet('omniroute_locale')) {
           CURRENT_PAGE = pageFromPath() || 'home';
-          await setLang(gatewayLang, { patch: false });
+          await setLang({ patch: false });
         }
         setPage(pageFromPath() || 'home', { sync: false });
       } else if (r.status === 429) {
@@ -5138,7 +5141,8 @@ async function bootAuth() {
   });
   // language selector (flag + native name picks, LanguageSelector parity)
   const RTL = ['ar', 'fa', 'he', 'ur'];
-  const setLang = async (code, opts = {}) => {
+  const setLang = async (opts = {}) => {
+    const code = 'en'; // English-only (Pedro 2026-12-22): no selector, stored zh migrates to en
     await loadPack(code);
     storeSet('omniroute_locale', code);
     // Boot/login apply the gateway's own locale — patching it back
@@ -5151,8 +5155,6 @@ async function bootAuth() {
     document.documentElement.lang = code;
     document.documentElement.dir = RTL.includes(code) ? 'rtl' : 'ltr';
     const cur = langs.find((l) => l.code === code) || {};
-    $('lang-flag').textContent = cur.flag || '🌐';
-    $('lang-label').textContent = (cur.code || code).toUpperCase();
     try {
       $('svc-restart-label').textContent = T('sidebar.restart') || 'Restart';
       $('svc-stop-label').textContent = T('sidebar.shutdown') || 'Stop';
@@ -5169,26 +5171,6 @@ async function bootAuth() {
   }
   const current_page = 'home';
 
-  $('lang-selector').style.display = '';
-  $('lang-selector').addEventListener('click', async () => {
-    // open picker modal (flag/native/english rows)
-    $('modal-card').innerHTML = '<h2>Language</h2>';
-    const box = document.createElement('div');
-    box.style.maxHeight = '400px'; box.style.overflowY = 'auto';
-    for (const l of langs) {
-      const item = document.createElement('a');
-      item.dataset.l = l.code;
-      item.style.cssText = 'display:flex;gap:10px;padding:6px 12px;cursor:pointer';
-      item.innerHTML = `<span>${esc(l.flag || '')}</span><b>${esc(l.native || l.name || l.code)}</b><span class="muted small">${esc(l.english || '')}</span>`;
-      item.addEventListener('click', () => {
-        $('modal').style.display = 'none';
-        setLang(l.code);
-      });
-      box.appendChild(item);
-    }
-    $('modal-card').appendChild(box);
-    $('modal').style.display = 'flex';
-  });
   // ── chrome wiring: sidebar search, theme, quick nav, service actions ──
   $('nav-search').addEventListener('input', () => buildSidebar($('nav-search').value));
   // One truth for theme: omniroute_theme_pref (system|dark|light, the
@@ -5329,14 +5311,14 @@ async function bootAuth() {
   CURRENT_PAGE = target;
   const gatewayLang = bootUi && bootUi.locale === 'zh' ? 'zh-CN'
     : bootUi && bootUi.locale === 'en' ? 'en' : null;
-  await setLang(gatewayLang || detectLocale(), { patch: false });
+  await setLang({ patch: false });
   const authed = await bootAuth();
   if (authed && !window.__backendUi.cache) {
     // Boot load failed (e.g. session cookie only became valid after
     // bootAuth): retry once now that auth is settled.
     const ui = await window.__backendUi.load().catch(() => null);
     const lang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
-    if (lang && lang !== storeGet('omniroute_locale')) await setLang(lang, { patch: false });
+    if (lang && lang !== storeGet('omniroute_locale')) await setLang({ patch: false });
   }
   pollHealth();
   setInterval(pollHealth, 5000);
@@ -5352,16 +5334,33 @@ async function bootAuth() {
   if (authed) setPage(CURRENT_PAGE);
   // Back/forward re-resolves the page from the path. `/dashboard` itself is a
   // client route now, so refresh and deep links land exactly where intended.
-  window.addEventListener('popstate', () => {
+  let lastDashboardUrl = window.__lastDashboardUrl || (location.pathname + location.search);
+  window.addEventListener('popstate', async () => {
+    lastDashboardUrl = window.__lastDashboardUrl || lastDashboardUrl;
+    const poppedUrl = location.pathname + location.search;
+    // Back/Forward must not bypass the unsaved-changes guard.
+    if (poppedUrl !== lastDashboardUrl
+        && typeof window.__omniSettingsDirty === 'function'
+        && window.__omniSettingsDirty()) {
+      const ask = typeof window.__omniConfirmLeave === 'function'
+        ? window.__omniConfirmLeave('You have unsaved settings changes. Leave without saving them?')
+        : Promise.resolve(window.confirm('You have unsaved settings changes. Leave without saving them?'));
+      if (!(await ask)) {
+        history.pushState(null, '', lastDashboardUrl);
+        return;
+      }
+    }
+    lastDashboardUrl = poppedUrl; window.__lastDashboardUrl = poppedUrl;
     // Combo editor entries carry ?edit=; landing on one via Forward shows
     // the list, so canonicalise the URL instead of claiming an editor.
     if (new URLSearchParams(location.search).has('edit')) {
       history.replaceState(history.state, '', location.pathname);
+      lastDashboardUrl = location.pathname;
     }
     const target = pageFromPath();
     if (target) setPage(target, { sync: false });
   });
-  try { const h = await api('/api/health'); $('sidebar-ver').textContent = 'v' + (h.version || '?'); } catch {}
+  try { const h = await api('/api/health'); const v = $('sidebar-ver'); v.textContent = 'v' + (h.version || '?') + (h.build ? '+' + h.build : ''); v.title = 'version ' + (h.version || '?') + (h.build ? ' · build ' + h.build : ''); } catch {}
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('/dashboard/sw.js').catch(() => {});
 })().catch((e) => {
   console.error('dashboard boot failed', e);
