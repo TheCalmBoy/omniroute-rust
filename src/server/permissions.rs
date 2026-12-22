@@ -2092,7 +2092,9 @@ mod block339_tests {
         let resp = crate::server::models::compression_config_update(
             State(state.clone()),
             admin_headers.clone(),
-            axum::body::Bytes::from(r#"{"enabled":false,"lrc_dump":true,"lrc_dump_dir":"/tmp/evil"}"#),
+            axum::body::Bytes::from(
+                r#"{"enabled":false,"lrc_dump":true,"lrc_dump_dir":"/tmp/evil"}"#,
+            ),
         )
         .await
         .into_response();
@@ -2172,8 +2174,18 @@ mod block339_tests {
         let victim = state
             .api_keys
             .try_create(
-                "victim", "default", None, vec![], vec![], false, false, false,
-                None, None, false, None,
+                "victim",
+                "default",
+                None,
+                vec![],
+                vec![],
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
             )
             .unwrap();
         state.api_keys.set_enabled(&victim.id, false).unwrap();
