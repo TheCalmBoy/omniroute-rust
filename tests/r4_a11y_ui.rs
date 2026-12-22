@@ -78,7 +78,7 @@ fn form_errors_wire_aria_and_focus() {
     assert!(SETTINGS_JS.contains("el.setAttribute('aria-invalid', 'true')"));
     assert!(SETTINGS_JS.contains("described.add(errId)"));
     assert!(BOOT_JS.contains("aria-invalid=\"true\""));
-    assert!(INDEX_HTML.contains("aria-describedby=\"login-error\""));
+    assert!(INDEX_HTML.contains("aria-describedby=\"login-hint login-error\""));
 }
 
 #[test]
