@@ -1067,7 +1067,12 @@ impl SelectionStore {
                     .get(&accounts[greedy].account_key)
                     .copied()
                     .unwrap_or(0);
-                let over = entry.0 >= accounts.len() as u64
+                // Minimum sample before the cap can move a pin: below
+                // ~10 selections per eligible account the share is
+                // noise, and a lone session (necessarily at 100% of a
+                // tiny window) was capped off its cache within a few
+                // turns. The pin holds until the window is evidence.
+                let over = entry.0 >= 10 * accounts.len() as u64
                     && (wins as f64) >= cap_share * (entry.0 as f64 + 1.0);
                 entry.0 += 1;
                 if !over {
@@ -1389,8 +1394,11 @@ mod tests {
         let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 2_000);
         assert_eq!((index, reason), (0, SelectionReason::AffinityHit));
         // Same headroom gap, tiny prefix: affinity is worth nothing, move.
+        // Reason is Spread, not AffinityBroken: below the cache-worth
+        // floor affinity is deliberately not applied at all (tiny
+        // prompts must not pin), so nothing was "broken".
         let (index, reason) = store.select(&config, "p", "m", &k, 200, &pool, 0, 2_000);
-        assert_eq!((index, reason), (1, SelectionReason::AffinityBroken));
+        assert_eq!((index, reason), (1, SelectionReason::Spread));
     }
 
     #[test]

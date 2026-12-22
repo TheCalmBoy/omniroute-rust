@@ -186,23 +186,29 @@ fn rewrite_schema(
                 if mode == SchemaMode::Stub && depth >= 3 && !keys_are_names {
                     // Property bodies collapse, but composition/reference
                     // keywords stay: dropping `anyOf`/`$ref`/`items` left
-                    // `{}` schemas with no type information at all.
-                    if !matches!(
-                        k.as_str(),
-                        "type"
-                            | "enum"
-                            | "const"
-                            | "required"
-                            | "anyOf"
-                            | "oneOf"
-                            | "allOf"
-                            | "not"
-                            | "$ref"
-                            | "items"
-                            | "properties"
-                            | "format"
-                            | "pattern"
-                    ) {
+                    // `{}` schemas with no type information at all. A
+                    // safety-critical description stays too: dropping it
+                    // here deleted the warning before rewrite_tool's
+                    // stub flattening could preserve it.
+                    if !(k == "description"
+                        && v.as_str().is_some_and(description_is_safety_critical))
+                        && !matches!(
+                            k.as_str(),
+                            "type"
+                                | "enum"
+                                | "const"
+                                | "required"
+                                | "anyOf"
+                                | "oneOf"
+                                | "allOf"
+                                | "not"
+                                | "$ref"
+                                | "items"
+                                | "properties"
+                                | "format"
+                                | "pattern"
+                        )
+                    {
                         continue;
                     }
                 }

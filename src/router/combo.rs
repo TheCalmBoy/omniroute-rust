@@ -3487,7 +3487,12 @@ mod tests {
                 &["zen-alpha-free", "zen-beta-free"],
                 &["zen-paid"],
             );
-            assert!(candidates.iter().all(|c| c.combo.as_deref() == Some(name)));
+            // Pedro collapse: candidates carry the canonical auto id
+            // (auto/free) even when requested via the legacy spelling
+            // (auto/best-free), never the collapsed name.
+            assert!(candidates
+                .iter()
+                .all(|c| c.combo.as_deref() == canonical_auto_name(name)));
         }
     }
 
@@ -4653,14 +4658,25 @@ mod preview_guard_tests {
     #[test]
     fn a_preview_read_does_not_advance_the_round_robin_cursor() {
         let state = AppState::for_tests(Vec::new(), None);
+        // Unique candidate names => a cursor key no other test touches.
+        // Summing every counter raced parallel tests advancing their own
+        // cursors (explore counters included) and flaked this assert.
+        let cands = || {
+            vec![
+                cand("preview-guard-a"),
+                cand("preview-guard-b"),
+                cand("preview-guard-c"),
+            ]
+        };
         let cursor = || {
             RR_COUNTERS
                 .get()
                 .map(|c| {
                     c.lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .values()
-                        .sum::<u64>()
+                        .get("preview-guard-a/m,preview-guard-b/m,preview-guard-c/m")
+                        .copied()
+                        .unwrap_or(0)
                 })
                 .unwrap_or(0)
         };
@@ -4668,12 +4684,12 @@ mod preview_guard_tests {
         let before = cursor();
         for _ in 0..5 {
             let _guard = PreviewGuard::enter();
-            let _ = order_candidates(&state, "round-robin", vec![cand("a"), cand("b"), cand("c")]);
+            let _ = order_candidates(&state, "round-robin", cands());
         }
         assert_eq!(cursor(), before, "a preview read advanced the cursor");
 
         // A real dispatch still advances it.
-        let _ = order_candidates(&state, "round-robin", vec![cand("a"), cand("b"), cand("c")]);
+        let _ = order_candidates(&state, "round-robin", cands());
         assert!(
             cursor() > before,
             "a real dispatch no longer advances the cursor"

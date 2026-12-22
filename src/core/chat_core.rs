@@ -12903,6 +12903,10 @@ mod quota_dispatch_tests {
         let state = stream_state(dir.path(), &base, "no-trailing-blank", 30_000, 30_000).await;
         let mut request = req(&format!("{ALPHA}/m1"));
         request.stream = true;
+        // include_usage defaults to false (OpenAI spec): opt in, or the
+        // tail chunk's usage is stripped before it reaches the client
+        // and this test would measure the default, not the tail.
+        request.body["stream_options"] = json!({"include_usage": true});
         let resp = handle_chat(state, request).await;
         assert_eq!(resp.status(), 200);
         let body = body_within(resp).await;
