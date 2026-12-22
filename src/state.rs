@@ -1224,6 +1224,15 @@ impl AppState {
                 if !connection.enabled || connection.provider != provider {
                     continue;
                 }
+                // A declared custom kind pins the wire: a models-listing
+                // format tag or stray apiType must not flip a cc/gemini/
+                // responses endpoint onto another protocol.
+                if let Some(pinned) = connection
+                    .effective_custom_kind()
+                    .and_then(|kind| kind.pinned_format())
+                {
+                    return pinned;
+                }
                 if let Some(metadata) = connection.model_metadata.get(model) {
                     if let Some(candidate) = metadata
                         .format
@@ -1265,6 +1274,7 @@ impl AppState {
             .collect();
         let mut formats: Vec<Option<crate::registry::Format>> = vec![None; models.len()];
         let mut api_type_format: Option<crate::registry::Format> = None;
+        let mut pinned_format: Option<crate::registry::Format> = None;
         let mut index: std::collections::HashMap<&str, Vec<usize>> =
             std::collections::HashMap::new();
         for (i, m) in models.iter().enumerate() {
@@ -1274,6 +1284,11 @@ impl AppState {
             for connection in connections {
                 if !connection.enabled || connection.provider != provider {
                     continue;
+                }
+                if pinned_format.is_none() {
+                    pinned_format = connection
+                        .effective_custom_kind()
+                        .and_then(|kind| kind.pinned_format());
                 }
                 if let Some(candidate) = connection
                     .api_type
@@ -1304,7 +1319,8 @@ impl AppState {
                 if let Some(metadata) = self.capability_overrides.get(provider, model) {
                     capabilities.apply_metadata(&metadata);
                 }
-                let format = formats[i]
+                let format = pinned_format
+                    .or(formats[i])
                     .or(api_type_format)
                     .unwrap_or_else(|| self.registry.format_for_model(provider, model));
                 (capabilities, format)
@@ -3405,6 +3421,7 @@ mod tests {
                         value: "acme".into(),
                     }],
                     timeout_ms: Some(45_000),
+                    probe_model: None,
                 },
             )
             .unwrap();
