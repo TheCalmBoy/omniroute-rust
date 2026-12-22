@@ -2927,6 +2927,7 @@ impl SecretRedactionStore {
     /// Merge a PUT patch onto the current document, refuse an
     /// admin-key downgrade, and persist — all under the config
     /// write lock, so the checked document is the replaced one.
+    #[allow(clippy::result_large_err)]
     pub fn replace_merged_checked(
         &self,
         patch: &Map<String, Value>,

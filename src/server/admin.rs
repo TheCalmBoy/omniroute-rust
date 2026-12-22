@@ -1655,7 +1655,7 @@ pub(crate) fn internal_connections(state: &AppState) -> Vec<ProviderConnection> 
 pub(crate) fn config_internal_providers(state: &AppState) -> Vec<String> {
     let internal = crate::server::providers_admin::url_host_is_internal;
     let mut out: Vec<String> = Vec::new();
-    let mut consider = |provider: &str, bases: &[Option<String>]| {
+    let mut consider = |provider: &str, bases: &[Option<&str>]| {
         if out.iter().any(|p| p == provider) {
             return;
         }
@@ -1669,7 +1669,7 @@ pub(crate) fn config_internal_providers(state: &AppState) -> Vec<String> {
                 .as_deref()
                 .is_some_and(internal);
         if resolver_internal
-            || bases.iter().any(|b| b.as_deref().is_some_and(internal))
+            || bases.iter().any(|b| b.is_some_and(internal))
             || egress_is_internal(state, provider, "", None)
         {
             out.push(provider.to_string());
@@ -1677,18 +1677,18 @@ pub(crate) fn config_internal_providers(state: &AppState) -> Vec<String> {
     };
     for (provider, c) in &state.config.credentials {
         if c.enabled != Some(false) {
-            consider(provider, &[c.base_url.clone()]);
+            consider(provider, &[c.base_url.as_deref()]);
         }
     }
     for (provider, t) in &state.config.tuning {
         if t.enabled != Some(false) {
-            consider(provider, &[t.base_url.clone()]);
+            consider(provider, &[t.base_url.as_deref()]);
         }
     }
     if let Ok(overlay) = state.credentials_overlay.read() {
         for (provider, c) in overlay.iter() {
             if c.enabled != Some(false) {
-                consider(provider, &[c.base_url.clone()]);
+                consider(provider, &[c.base_url.as_deref()]);
             }
         }
     }
@@ -1698,7 +1698,7 @@ pub(crate) fn config_internal_providers(state: &AppState) -> Vec<String> {
                 if account.connection_id.is_empty() {
                     consider(
                         provider,
-                        &[account.base_url.clone(), account.proxy_url.clone()],
+                        &[account.base_url.as_deref(), account.proxy_url.as_deref()],
                     );
                 }
             }

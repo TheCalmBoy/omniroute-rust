@@ -1738,6 +1738,7 @@ impl ApiKeyStore {
     /// the exact entry the patch lands on, so a concurrent
     /// operator tightening cannot be undone by a stale admin
     /// no-op that passed its check against the old state.
+    #[allow(clippy::type_complexity)]
     pub fn update_fields_checked(
         &self,
         id: &str,
