@@ -1335,7 +1335,7 @@ PAGES.home = {
         </div>
         <div class="qs-grid">
           ${step(1, 'vpn_key', 'var(--color-accent-light)', 'apikeys', hw('step1Title', '1. Create an API key'), clean(hw('step1Desc', 'Go to <endpoint>API Manager</endpoint> and issue one key per environment.')))}
-          ${step(2, 'dns', '#38d39f', 'providers', hw('step2Title', '2. Connect a provider'), clean(hw('step2Desc', 'Add an account under Providers. API keys and free tiers are supported; OAuth accounts can be imported, but there is no dashboard sign-in flow yet.')))}
+          ${step(2, 'dns', '#38d39f', 'providers', hw('step2Title', '2. Connect a provider'), clean(hw('step2Desc', 'Add an account under Providers — API key, OAuth sign-in where the provider offers it, or a free tier. The built-in OpenCode free lane is separate and stays off until you opt in there.')))}
           ${step(3, 'terminal', '#f59e0b', 'endpoints', hw('step3Title', '3. Configure your client'), clean(hw('step3Desc', 'Point your IDE or API client at <code>' + base + '</code>.')))}
           ${step(4, 'monitoring', 'var(--color-primary)', 'logs', hw('step4Title', '4. Monitor &amp; optimise'), clean(hw('step4Desc', 'Track tokens, cost and errors in the request log and analytics.')))}
         </div>
