@@ -1157,6 +1157,7 @@ fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     let proxy = ProxyUrl::parse(&entry.url)?;
     let mut builder = crate::upstream::executor::with_extra_ca(Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
         .redirect(crate::upstream::executor::same_origin_redirect_policy())
         .pool_max_idle_per_host(crate::upstream::executor::PROXY_POOL_MAX_IDLE_PER_HOST)
@@ -1193,6 +1194,7 @@ fn build_worker_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     crate::upstream::executor::with_extra_ca(
         Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
         .redirect(crate::upstream::executor::same_origin_redirect_policy())
         .pool_max_idle_per_host(crate::upstream::executor::PROXY_POOL_MAX_IDLE_PER_HOST)
@@ -1585,6 +1587,7 @@ impl EgressPlan {
         plan.compose()?;
         let mut builder = crate::upstream::executor::with_extra_ca(Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
             // Same credential rule as every other dispatch client: a plan
             // client carries provider keys and the relay token, so a

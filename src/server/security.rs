@@ -179,10 +179,7 @@ impl ApiKeyEntry {
 }
 
 pub fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 fn hash_with_salt(password: &str, salt: &str) -> String {

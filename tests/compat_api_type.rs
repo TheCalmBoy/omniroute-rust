@@ -6,7 +6,7 @@
 //! suffixed), the anchored-suffix trap, and non-compatible ids.
 
 use omniroute_rust::registry::{
-    get_openai_compatible_type, Format, Registry, StoredCompatApiType, static_registry,
+    get_openai_compatible_type, ProviderFormat, Registry, StoredCompatApiType, static_registry,
 };
 
 fn reg() -> Registry {
@@ -52,7 +52,7 @@ fn unknown_api_type_falls_back_to_plain_chat() {
         let id = "openai-compatible-unknown-type";
         r.register_dynamic(id, Some("http://127.0.0.1:9/v1".into()), Some(raw.into()), None, vec![]);
         let entry = r.get(id).unwrap();
-        assert_eq!(entry.format, Format::OpenAI, "unknown apiType `{raw}`");
+        assert_eq!(entry.format, ProviderFormat::OpenAI, "unknown apiType `{raw}`");
         assert_eq!(entry.compatible_api_type, StoredCompatApiType::Chat);
     }
 }
@@ -175,22 +175,22 @@ fn stored_type_wins_over_legacy_id_segment() {
 fn registry_entry_carries_the_resolved_type() {
     let r = reg();
     for (raw, expected_format, expected_type) in [
-        ("openai-responses", Format::OpenAIResponses, StoredCompatApiType::Responses),
-        ("responses", Format::OpenAIResponses, StoredCompatApiType::Responses),
-        ("chat", Format::OpenAI, StoredCompatApiType::Chat),
-        ("embeddings", Format::OpenAI, StoredCompatApiType::Embeddings),
+        ("openai-responses", ProviderFormat::OpenAIResponses, StoredCompatApiType::Responses),
+        ("responses", ProviderFormat::OpenAIResponses, StoredCompatApiType::Responses),
+        ("chat", ProviderFormat::OpenAI, StoredCompatApiType::Chat),
+        ("embeddings", ProviderFormat::OpenAI, StoredCompatApiType::Embeddings),
         (
             "audio-transcriptions",
-            Format::OpenAI,
+            ProviderFormat::OpenAI,
             StoredCompatApiType::AudioTranscriptions,
         ),
-        ("audio-speech", Format::OpenAI, StoredCompatApiType::AudioSpeech),
+        ("audio-speech", ProviderFormat::OpenAI, StoredCompatApiType::AudioSpeech),
         (
             "images-generations",
-            Format::OpenAI,
+            ProviderFormat::OpenAI,
             StoredCompatApiType::ImagesGenerations,
         ),
-        ("custom-json", Format::OpenAI, StoredCompatApiType::CustomJson),
+        ("custom-json", ProviderFormat::OpenAI, StoredCompatApiType::CustomJson),
     ] {
         let id = format!("openai-compatible-type-{raw}");
         r.register_dynamic(&id, None, Some(raw.into()), None, vec![]);
@@ -210,7 +210,7 @@ fn legacy_id_form_sets_the_registry_type() {
 
     assert_eq!(
         r.get("openai-compatible-responses").unwrap().format,
-        Format::OpenAIResponses,
+        ProviderFormat::OpenAIResponses,
     );
     assert_eq!(
         r.get("openai-compatible-responses").unwrap().compatible_api_type,
@@ -235,7 +235,7 @@ fn non_compatible_dynamic_registration_is_unaffected() {
     let r = reg();
     r.register_dynamic("anthropic-compatible-zai", None, Some("embeddings".into()), None, vec![]);
     let entry = r.get("anthropic-compatible-zai").unwrap();
-    assert_eq!(entry.format, Format::Claude);
+    assert_eq!(entry.format, ProviderFormat::Claude);
     assert_eq!(entry.compatible_api_type, StoredCompatApiType::None);
 
     // Static providers keep no compatible type at all.

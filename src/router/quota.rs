@@ -94,7 +94,7 @@ pub const FILE_NAME: &str = "quota-limits.json";
 pub const USAGE_FILE_NAME: &str = "quota-usage.json";
 const MAX_PERSISTED_ACCOUNTS: usize = 4096;
 const MAX_USAGE_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const SAVE_THROTTLE_MS: u64 = 5_000;
+const SAVE_THROTTLE_MS: u64 = crate::SAVE_THROTTLE_MS;
 
 /// Wall clock in epoch milliseconds.
 ///
@@ -108,10 +108,7 @@ pub fn now_ms() -> u64 {
     // oscillation could reset them repeatably. Time only moves forward
     // for accounting; a forward jump still ages buckets out normally.
     static MAX_SEEN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let wall = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let wall = crate::time::now_ms();
     MAX_SEEN_MS.fetch_max(wall, Ordering::Relaxed).max(wall)
 }
 
@@ -1213,10 +1210,13 @@ impl QuotaTracker {
     ///
     /// The reservation is *charged* at admission so concurrent requests see
     /// it in the token counters and cannot all pass a check none of them has
-    /// paid for; it is not a fit test — a single request whose estimate
-    /// exceeds a whole window budget is still admitted once (as before) and
-    /// then blocks its successors until the window drains. Settlement
-    /// refunds the reservation and charges actual usage, exactly once.
+    /// paid for, and it is a fit test against partly-spent windows:
+    /// used + reservation must fit the token budget, so concurrent
+    /// streams cannot overshoot the cap by one reserve each. A single
+    /// request whose estimate exceeds a whole empty window budget is
+    /// still admitted once and then blocks its successors until the
+    /// window drains. Settlement refunds the reservation and charges
+    /// actual usage, exactly once.
     pub fn try_acquire_with_reservation(
         &self,
         provider: &str,
@@ -1238,7 +1238,10 @@ impl QuotaTracker {
             for limiter in limiters {
                 entry.ensure(limiter);
             }
-            verdict = combine_verdicts(verdict, verdict_for(entry, limiters, now_ms));
+            verdict = combine_verdicts(
+                verdict,
+                verdict_for_reservation(entry, limiters, now_ms, reserved_tokens),
+            );
         }
         if verdict != Verdict::Allowed {
             return Err(verdict);
@@ -1543,6 +1546,46 @@ fn verdict_for(entry: &mut AccountState, limiters: &[Limiter], now_ms: u64) -> V
             retry_after_ms: next_second_boundary(now_ms),
         },
         (None, false) => Verdict::Allowed,
+    }
+}
+
+/// [`verdict_for`] plus the reservation fit test for token windows.
+fn verdict_for_reservation(
+    entry: &mut AccountState,
+    limiters: &[Limiter],
+    now_ms: u64,
+    reserved_tokens: u64,
+) -> Verdict {
+    let verdict = verdict_for(entry, limiters, now_ms);
+    if verdict != Verdict::Allowed || reserved_tokens == 0 {
+        return verdict;
+    }
+    let mut worst: Option<(u64, &'static str)> = None;
+    // Requests-unit token-side budgets count requests, not tokens:
+    // the reservation there is one request, already judged by
+    // verdict_for's used>=limit.
+    for limiter in limiters
+        .iter()
+        .filter(|l| l.metric == Metric::Tokens && l.unit != QuotaUnit::Requests)
+    {
+        let Some((_, counter)) = entry.counters.iter_mut().find(|(n, _)| *n == limiter.name)
+        else {
+            continue;
+        };
+        let used = counter.used(now_ms);
+        // Empty window: admit one oversize request rather than
+        // deadlocking a budget smaller than a single estimate.
+        if used > 0 && used.saturating_add(limiter.charge_amount(reserved_tokens)) > limiter.limit
+        {
+            let retry_after_ms = counter.retry_after(limiter, now_ms);
+            if worst.is_none_or(|(known, _)| retry_after_ms > known) {
+                worst = Some((retry_after_ms, limiter.name));
+            }
+        }
+    }
+    match worst {
+        Some((retry_after_ms, limit)) => Verdict::Exhausted { retry_after_ms, limit },
+        None => Verdict::Allowed,
     }
 }
 
@@ -2135,27 +2178,12 @@ fn month_retry_after(anchor_day: Option<u32>, now_ms: u64) -> u64 {
 
 /// Howard Hinnant's `civil_from_days`: days since 1970-01-01 to (y, m, d).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (if month <= 2 { year + 1 } else { year }, month, day)
+    crate::time::civil_from_days(days)
 }
 
 /// Inverse of [`civil_from_days`].
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    crate::time::days_from_civil(year, month, day)
 }
 
 // ---------------------------------------------------------------------------
@@ -2908,18 +2936,18 @@ mod tests {
             .try_acquire_with_reservation(P, "acct", now, 800)
             .expect("first admitted");
         assert_eq!(tracker.used(P, "acct", "tpm", now), Some(800));
-        let second = tracker
-            .try_acquire_with_reservation(P, "acct", now, 800)
-            .expect("second admitted against the remaining headroom check");
-        // Both reservations are charged, so a third request sees the budget
-        // as spent instead of passing a check nobody has paid for.
-        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(1_600));
+        // Fit test: 800 used + 800 reserved does not fit a 1000 cap,
+        // so concurrent streams cannot overshoot by one reserve each.
         assert!(matches!(
-            tracker.try_acquire_with_reservation(P, "acct", now, 1),
+            tracker.try_acquire_with_reservation(P, "acct", now, 800),
             Err(Verdict::Exhausted { limit: "tpm", .. })
         ));
+        assert_eq!(tracker.used(P, "acct", "tpm", now), Some(800));
 
         first.release_at(now, 60, 40);
+        let second = tracker
+            .try_acquire_with_reservation(P, "acct", now, 800)
+            .expect("100 actual + 800 reserved fits");
         second.release_at(now, 0, 0);
         assert_eq!(
             tracker.used(P, "acct", "tpm", now),

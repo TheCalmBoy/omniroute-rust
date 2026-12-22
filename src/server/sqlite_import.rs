@@ -927,13 +927,8 @@ fn parse_iso_ms(raw: &str) -> Option<u128> {
 
 /// Howard Hinnant's `days_from_civil` (inverse of backup's civil_from_days).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    // Caller (parse_iso_ms) validates month in 1..=12, day in 1..=31.
+    crate::time::days_from_civil(year, month as u32, day as u32)
 }
 
 // ── mapping ─────────────────────────────────────────────────────────────────
@@ -1568,6 +1563,11 @@ fn map_combos(rows: &[Row], remap: &HashMap<String, String>, mapped: &mut Mapped
             .replace('_', "-");
         let strategy =
             if let Some(canonical) = crate::router::combo::try_normalize_strategy(&strategy_raw) {
+                if canonical != strategy_raw {
+                    mapped.warnings.push(format!(
+                        "combo {name}: legacy strategy \"{strategy_raw}\" migrated to \"{canonical}\""
+                    ));
+                }
                 canonical.to_string()
             } else {
                 mapped.warnings.push(format!(
@@ -3193,8 +3193,15 @@ fn apply_settings_patch(
             "defaultStrategy" | "comboStrategy" | "defaultComboStrategy" => {
                 if let Some(strategy) = value.as_str() {
                     let strategy = strategy.to_ascii_lowercase().replace('_', "-");
-                    if crate::router::combo::is_known_strategy(&strategy) {
-                        settings.proxy_defaults.default_strategy = strategy;
+                    if let Some(canonical) =
+                        crate::router::combo::try_normalize_strategy(&strategy)
+                    {
+                        if canonical != strategy {
+                            warnings.push(format!(
+                                "settings {key}: legacy strategy \"{strategy}\" migrated to \"{canonical}\""
+                            ));
+                        }
+                        settings.proxy_defaults.default_strategy = canonical.to_string();
                         settings.mark_group_live("proxy_defaults");
                     } else {
                         warnings.push(format!(

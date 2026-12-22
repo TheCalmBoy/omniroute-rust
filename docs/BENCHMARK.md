@@ -2,8 +2,7 @@
 
 > Subjects: the original [diegosouzapw/OmniRoute](https://github.com/diegosouzapw/OmniRoute)
 > v3.8.50 (published npm package, Next.js standalone production build) vs this
-> Rust rewrite **v1.1.7** (release build). 中文版见 [docs/zh/BENCHMARK.md](zh/BENCHMARK.md)；
-> results summary also in [README.md](../README.md#benchmarks-and-memory--with-the-conditions-attached)。
+> Rust rewrite **v1.1.7** (release build); results summary also in [README.md](../README.md#benchmarks-and-memory--with-the-conditions-attached).
 >
 > **Historical, not current.** These numbers were measured 2026-10-29
 > against v1.1.7 and have not been re-run for the current release. The

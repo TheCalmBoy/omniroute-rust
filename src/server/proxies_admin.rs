@@ -605,6 +605,43 @@ fn validate_proxy_url_of(url: Option<&str>) -> Result<Option<String>, String> {
     crate::server::providers_admin::validate_proxy_url_of(url)
 }
 
+/// Apply a PATCH body to a record in place (absent keys unchanged,
+/// `null` clears a credential). Shared by the store write and the
+/// handler's pre-write internal-dial gate, so both judge the same
+/// candidate record.
+fn apply_proxy_patch(proxy: &mut Proxy, body: &serde_json::Value) -> Result<(), String> {
+    apply_string(body, "name", &mut proxy.name);
+    apply_string(body, "url", &mut proxy.url);
+    apply_opt_string(body, "username", &mut proxy.username);
+    apply_opt_string(body, "password", &mut proxy.password);
+    apply_opt_string(body, "relay_token", &mut proxy.relay_token);
+    if let Some(kind) = body.get("kind") {
+        proxy.kind =
+            serde_json::from_value(kind.clone()).map_err(|e| format!("invalid kind: {e}"))?;
+    }
+    if let Some(enabled) = body.get("enabled") {
+        proxy.enabled = enabled
+            .as_bool()
+            .ok_or_else(|| "enabled must be a boolean".to_string())?;
+    }
+    Ok(())
+}
+
+/// The dial identity of a pool record: what actually gets connected
+/// to, with which credentials. A rename or enable toggle is not a
+/// retarget; any of these changing is.
+fn proxy_dial_identity(
+    proxy: &Proxy,
+) -> (ProxyKind, &str, Option<&str>, Option<&str>, Option<&str>) {
+    (
+        proxy.kind,
+        proxy.url.as_str(),
+        proxy.username.as_deref(),
+        proxy.password.as_deref(),
+        proxy.relay_token.as_deref(),
+    )
+}
+
 /// The global/upstream chain: one stored proxy every request tunnels through
 /// first (parity shape: the per-provider `enabled` flag + stored config of
 /// `src/app/api/upstream-proxy/[providerId]/route.ts:28-35`, widened to a single
@@ -993,20 +1030,7 @@ impl ProxyStore {
         let mut proxy = self
             .get(id)
             .ok_or_else(|| format!("proxy '{id}' not found"))?;
-        apply_string(body, "name", &mut proxy.name);
-        apply_string(body, "url", &mut proxy.url);
-        apply_opt_string(body, "username", &mut proxy.username);
-        apply_opt_string(body, "password", &mut proxy.password);
-        apply_opt_string(body, "relay_token", &mut proxy.relay_token);
-        if let Some(kind) = body.get("kind") {
-            proxy.kind = serde_json::from_value(kind.clone())
-                .map_err(|e| format!("invalid kind: {e}"))?;
-        }
-        if let Some(enabled) = body.get("enabled") {
-            proxy.enabled = enabled
-                .as_bool()
-                .ok_or_else(|| "enabled must be a boolean".to_string())?;
-        }
+        apply_proxy_patch(&mut proxy, body)?;
         proxy.id = id.to_string();
         self.upsert_locked(proxy)
     }
@@ -1751,10 +1775,7 @@ fn mask_proxy_url_error(error: &reqwest::Error) -> String {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    crate::time::now_ms()
 }
 
 // ── HTTP surface ──────────────────────────────────────────────────────────────
@@ -1936,6 +1957,29 @@ pub async fn proxies_create(
         Ok(proxy) => proxy,
         Err(error) => return bad_request(format!("invalid proxy: {error}")),
     };
+    // Judge the normalized candidate: creating (or upsert-retargeting)
+    // a pool proxy at an internal host is operator-tier, like arming
+    // an internal provider endpoint. An unchanged internal record
+    // re-posted by an admin key still passes.
+    let mut candidate = proxy.clone();
+    if let Err(error) = candidate.normalize() {
+        state.audit("proxy.upsert", "failed", false);
+        return bad_request(error);
+    }
+    let before = state.proxies.get(&candidate.id);
+    let changed = before
+        .as_ref()
+        .is_none_or(|b| proxy_dial_identity(b) != proxy_dial_identity(&candidate));
+    if let Err(e) = crate::server::admin::internal_dial_gate(
+        &state,
+        &headers,
+        changed,
+        Some(&candidate.url),
+        "creating or retargeting an internal pool proxy",
+    ) {
+        state.audit("proxy.upsert", "internal pool proxy refused for admin key", false);
+        return e.into();
+    }
     match state.proxies.upsert(proxy) {
         Ok(proxy) => {
             state.audit("proxy.upsert", format!("id={}", proxy.id), true);
@@ -2393,13 +2437,41 @@ pub async fn proxies_patch(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
-    if state.proxies.get(&id).is_none() {
+    let Some(before) = state.proxies.get(&id) else {
         return not_found(format!("proxy '{id}' not found"));
-    }
+    };
     let patch: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(patch) => patch,
         Err(error) => return bad_request(format!("invalid body: {error}")),
     };
+    // Retargeting a pool proxy at an internal host is operator-tier
+    // (see `proxies_create`); an unchanged internal dial identity
+    // edited by an admin key still passes.
+    let mut candidate = before.clone();
+    if let Err(error) = apply_proxy_patch(&mut candidate, &patch) {
+        state.audit("proxy.patch", format!("id={id} failed"), false);
+        return bad_request(error);
+    }
+    candidate.id = id.clone();
+    if let Err(error) = candidate.normalize() {
+        state.audit("proxy.patch", format!("id={id} failed"), false);
+        return bad_request(error);
+    }
+    let changed = proxy_dial_identity(&before) != proxy_dial_identity(&candidate);
+    if let Err(e) = crate::server::admin::internal_dial_gate(
+        &state,
+        &headers,
+        changed,
+        Some(&candidate.url),
+        "creating or retargeting an internal pool proxy",
+    ) {
+        state.audit(
+            "proxy.patch",
+            format!("id={id} internal pool proxy refused for admin key"),
+            false,
+        );
+        return e.into();
+    }
     match state.proxies.patch(&id, &patch) {
         Ok(proxy) => {
             state.audit("proxy.patch", format!("id={id}"), true);
@@ -3675,6 +3747,117 @@ mod store_tests {
             store.client_count() <= 256,
             "cache must stay bounded, got {}",
             store.client_count()
+        );
+    }
+
+    #[tokio::test]
+    async fn admin_key_cannot_create_or_retarget_internal_pool_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = axum::http::HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = axum::http::HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let create = |headers: axum::http::HeaderMap, body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                proxies_create(
+                    State(state),
+                    headers,
+                    axum::body::Bytes::from(body.to_string()),
+                )
+                .await
+                .status()
+            }
+        };
+        // Admin creating an internal pool proxy: 403, nothing stored.
+        let internal = serde_json::json!({
+            "id": "proxy-in", "name": "in", "kind": "http",
+            "url": "http://127.0.0.1:3128",
+        });
+        assert_eq!(
+            create(admin_headers.clone(), internal.clone()).await,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert!(state.proxies.get("proxy-in").is_none());
+        // Operator creates it; admin re-posting it unchanged passes,
+        // admin retargeting it at another internal host is refused.
+        assert_eq!(
+            create(op_headers.clone(), internal.clone()).await,
+            axum::http::StatusCode::CREATED
+        );
+        assert_eq!(
+            create(admin_headers.clone(), internal).await,
+            axum::http::StatusCode::CREATED
+        );
+        let patch = |headers: axum::http::HeaderMap, body: serde_json::Value| {
+            let state = state.clone();
+            async move {
+                proxies_patch(
+                    State(state),
+                    headers,
+                    Path("proxy-in".to_string()),
+                    axum::body::Bytes::from(body.to_string()),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(
+            patch(
+                admin_headers.clone(),
+                serde_json::json!({"name": "renamed"}),
+            )
+            .await,
+            axum::http::StatusCode::OK,
+            "unchanged internal dial edited by admin passes"
+        );
+        assert_eq!(
+            patch(
+                admin_headers.clone(),
+                serde_json::json!({"url": "http://169.254.169.254:3128"}),
+            )
+            .await,
+            axum::http::StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            state.proxies.get("proxy-in").unwrap().url,
+            "http://127.0.0.1:3128",
+            "refused retarget must not persist"
+        );
+        assert_eq!(
+            patch(
+                op_headers,
+                serde_json::json!({"url": "http://169.254.169.254:3128"}),
+            )
+            .await,
+            axum::http::StatusCode::OK
+        );
+        // A public pool proxy stays admin-creatable.
+        assert_eq!(
+            create(
+                admin_headers,
+                serde_json::json!({
+                    "id": "proxy-pub", "name": "pub", "kind": "http",
+                    "url": "http://proxy.example.com:3128",
+                }),
+            )
+            .await,
+            axum::http::StatusCode::CREATED
         );
     }
 }

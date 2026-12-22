@@ -1245,6 +1245,9 @@ fn u64_of(v: i64) -> u64 {
 /// Open one connection with the spike's pragmas: WAL, synchronous=NORMAL,
 /// 1 MB page cache (RSS budget: writer + shared + up to four pooled
 /// readers each carry one), busy timeout for the writer/reader pair.
+/// WAL bounds (R27-G G2): autocheckpoint every 256 pages (~1 MB) and an
+/// 8 MB journal size limit, so the WAL can no longer grow to multiples
+/// of the history size cap while the cap only counted the main file.
 fn open_connection(path: &Path) -> DbResult<Connection> {
     let conn = Connection::open(path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -1255,7 +1258,9 @@ fn open_connection(path: &Path) -> DbResult<Connection> {
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA cache_size = -1024;
-         PRAGMA temp_store = MEMORY;",
+         PRAGMA temp_store = MEMORY;
+         PRAGMA wal_autocheckpoint = 256;
+         PRAGMA journal_size_limit = 8388608;",
     )?;
     Ok(conn)
 }
@@ -2725,6 +2730,29 @@ fn prune_db(conn: &Connection, retention_days: u64) -> rusqlite::Result<u64> {
     Ok((history + audit) as u64 + capped)
 }
 
+/// Bytes in the WAL sidecar file (0 when absent/in-memory). The size
+/// cap must see these: at a 1 MB cap the WAL alone reached 4.27 MB
+/// and survived clean shutdown (R27-G G2).
+fn wal_bytes(conn: &Connection) -> u64 {
+    let path: Option<String> = conn
+        .query_row("PRAGMA database_list", [], |r| r.get::<_, Option<String>>(2))
+        .ok()
+        .flatten();
+    match path {
+        Some(path) if !path.is_empty() => {
+            std::fs::metadata(format!("{path}-wal")).map(|m| m.len()).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+/// Fold the WAL back into the main file. RESTART lets readers keep
+/// their snapshot; TRUNCATE (shutdown) also shrinks the file to zero.
+fn checkpoint_wal(conn: &Connection, truncate: bool) {
+    let mode = if truncate { "TRUNCATE" } else { "RESTART" };
+    let _ = conn.query_row(&format!("PRAGMA wal_checkpoint({mode})"), [], |_| Ok(()));
+}
+
 /// Used bytes of the database (allocated minus freelist pages), so
 /// the size check reflects live data before any vacuum runs.
 fn db_used_bytes(conn: &Connection) -> rusqlite::Result<u64> {
@@ -2745,6 +2773,14 @@ fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Resu
         return Ok(0);
     }
     let mut deleted = 0u64;
+    // WAL bytes count against the cap, but checkpointing reclaims
+    // them without deleting history: try that first, and only prune
+    // rows for main-file bytes that genuinely exceed the cap. If
+    // readers pin the WAL and the main file already fits, stop —
+    // deleting rows cannot shrink a pinned WAL.
+    if db_used_bytes(conn)? + wal_bytes(conn) > max_bytes {
+        checkpoint_wal(conn, false);
+    }
     while db_used_bytes(conn)? > max_bytes {
         // Small batches + vacuum between them: one giant batch
         // overshoots the cap (deleting far more history than the
@@ -2792,6 +2828,7 @@ fn run_sqlite_writer(
         }
     };
     let mut last_prune_day = day_key(now_ms());
+    let mut last_checkpoint = std::time::Instant::now();
     let mut batch: Vec<HistoryRecord> = Vec::with_capacity(FLUSH_EVERY_LINES);
 
     let commit = |conn: &mut Option<Connection>,
@@ -2852,6 +2889,11 @@ fn run_sqlite_writer(
                     let _ = c.execute_batch("PRAGMA incremental_vacuum;");
                 }
             }
+            // Keep the WAL folded under sustained write load even
+            // when no size cap is configured (G2 starvation).
+            if wal_bytes(c) > 4 * 1024 * 1024 {
+                checkpoint_wal(c, false);
+            }
             Ok::<u64, rusqlite::Error>(inserted)
         });
         match result {
@@ -2904,6 +2946,14 @@ fn run_sqlite_writer(
                 let _ = ack.send(());
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if last_checkpoint.elapsed() >= std::time::Duration::from_secs(60) {
+                    last_checkpoint = std::time::Instant::now();
+                    if let Some(c) = conn.as_ref() {
+                        if wal_bytes(c) > 0 {
+                            checkpoint_wal(c, false);
+                        }
+                    }
+                }
                 let today = day_key(now_ms());
                 if today != last_prune_day {
                     last_prune_day = today;
@@ -2918,6 +2968,10 @@ fn run_sqlite_writer(
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 commit(&mut conn, &mut batch, &counters);
+                // Clean shutdown must not leave a multi-MB WAL behind.
+                if let Some(c) = conn.as_ref() {
+                    checkpoint_wal(c, true);
+                }
                 return;
             }
         }
@@ -3643,16 +3697,7 @@ pub fn read_recent(dir: &Path, days: u64) -> Vec<HistoryRecord> {
 
 /// `days since epoch` -> `(year, month, day)`. Howard Hinnant's algorithm.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    crate::time::civil_from_days(z)
 }
 
 /// The `YYYY-MM-DD` key for an epoch-millisecond stamp (UTC).
@@ -3677,13 +3722,8 @@ fn parse_day_key(key: &str) -> Option<i64> {
 
 /// Inverse of [`civil_from_days`].
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 };
-    let doy = (153 * mp + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    // Caller (parse_day_key) validates m in 1..=12, d in 1..=31.
+    crate::time::days_from_civil(y, m as u32, d as u32)
 }
 
 /// RFC-3339 UTC, e.g. `2026-12-08T14:52:35.471Z`. Hand-rolled: no date
@@ -3699,10 +3739,7 @@ pub fn rfc3339_utc(ts_ms: u128) -> String {
 }
 
 fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 #[cfg(test)]
@@ -3845,6 +3882,37 @@ mod tests {
             .query_row("PRAGMA cache_size", [], |r| r.get(0))
             .unwrap();
         assert_eq!(cache, -1024, "1 MB page cache cap");
+        let journal_limit: i64 = conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_limit, 8_388_608, "WAL bounded at 8 MB (G2)");
+        let autocheckpoint: i64 = conn
+            .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(autocheckpoint, 256);
+    }
+
+    #[test]
+    fn wal_checkpoint_truncates_sidecar_and_cap_counts_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        let conn = open_connection(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE t (x TEXT); BEGIN;
+             INSERT INTO t VALUES (hex(randomblob(50000)));
+             COMMIT;",
+        )
+        .unwrap();
+        // journal_size_limit applies on checkpoint/reset; an explicit
+        // TRUNCATE checkpoint must shrink the sidecar to zero.
+        checkpoint_wal(&conn, true);
+        assert_eq!(wal_bytes(&conn), 0, "WAL truncated on checkpoint");
+        // Cap accounting: a fresh WAL is visible to wal_bytes.
+        conn.execute_batch(
+            "BEGIN; INSERT INTO t VALUES (hex(randomblob(50000))); COMMIT;",
+        )
+        .unwrap();
+        assert!(wal_bytes(&conn) > 0, "uncheckpointed WAL is counted");
     }
 
     #[test]

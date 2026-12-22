@@ -928,6 +928,7 @@ pub fn client_for(url: &str) -> reqwest::Client {
     if public {
         reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .redirect(crate::server::providers_admin::public_redirect_policy())
             .build()
             .unwrap_or_else(|_| crate::upstream::executor::explicit_egress_client())

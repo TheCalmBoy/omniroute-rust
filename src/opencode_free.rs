@@ -188,12 +188,12 @@ impl LaneWire {
     /// The free lane shape for a registry wire format, or `None` when the
     /// format has no verified free-lane shape (Gemini) — the body is then left
     /// untouched rather than guessed at.
-    pub fn from_format(format: crate::registry::Format) -> Option<Self> {
+    pub fn from_format(format: crate::registry::ProviderFormat) -> Option<Self> {
         match format {
-            crate::registry::Format::OpenAI => Some(Self::Chat),
-            crate::registry::Format::OpenAIResponses => Some(Self::Responses),
-            crate::registry::Format::Claude => Some(Self::Anthropic),
-            crate::registry::Format::Gemini => None,
+            crate::registry::ProviderFormat::OpenAI => Some(Self::Chat),
+            crate::registry::ProviderFormat::OpenAIResponses => Some(Self::Responses),
+            crate::registry::ProviderFormat::Claude => Some(Self::Anthropic),
+            crate::registry::ProviderFormat::Gemini => None,
         }
     }
 }
@@ -1451,16 +1451,7 @@ fn utc_date_line() -> String {
 /// Civil date for a count of days since the Unix epoch (Howard Hinnant's
 /// `civil_from_days`).
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (if month <= 2 { year + 1 } else { year }, month as u32, day as u32)
+    crate::time::civil_from_days(days)
 }
 
 /// The platform name the CLI puts in its `<env>` block.
@@ -1736,14 +1727,11 @@ pub fn snapshot() -> Arc<State> {
 }
 
 fn now_epoch_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 fn now_ms() -> u128 {
-    now_epoch_ms()
+    crate::time::now_ms_u128()
 }
 
 /// Is `at_ms` recent enough to still count as fresh? Drives the verified
@@ -2275,6 +2263,7 @@ pub fn spawn_background(data_dir: std::path::PathBuf, base: String, ttl_seconds:
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .connect_timeout(std::time::Duration::from_secs(10))
             // Same-origin redirects only: the default policy would
             // follow a cross-host redirect (potentially to a private

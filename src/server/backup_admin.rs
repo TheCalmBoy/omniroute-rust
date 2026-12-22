@@ -682,6 +682,11 @@ async fn sqlite_restore(
         )
     };
     let secrets = storage_secrets(headers)?;
+    let pre_restore_snapshot_id = if dry_run {
+        None
+    } else {
+        Some(pre_restore_snapshot(state)?)
+    };
     let data_dir = state.config.data_dir.clone();
     // Guard + temp file move into the blocking task: if the client
     // disconnects, the handler future is cancelled but the import keeps
@@ -715,6 +720,8 @@ async fn sqlite_restore(
             let mut value = serde_json::to_value(&report)
                 .map_err(|e| internal(format_args!("serialize import report: {e}")))?;
             value["format"] = serde_json::json!("sqlite");
+            value["pre_restore_snapshot_id"] =
+                serde_json::json!(pre_restore_snapshot_id);
             Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
         }
         Err(err) => {
@@ -834,6 +841,35 @@ fn reload_after_restore(state: &Arc<AppState>) {
     let _ = state.auth.is_default_password();
 }
 
+
+/// Snapshot the live documents before a restore replaces them, so a
+/// mistaken (or redacted) restore is one snapshot-restore away from
+/// undo instead of destroying live credentials. Full (unredacted)
+/// documents only — history.db is stripped so the snapshot stays
+/// small; it lives in the operator-only snapshot store at 0600.
+/// Failure refuses the restore: no snapshot, no overwrite.
+#[allow(clippy::result_large_err)]
+fn pre_restore_snapshot(state: &Arc<AppState>) -> Result<String, ApiError> {
+    let mut backup = backup::export(&state.config.data_dir, false).map_err(|e| {
+        ApiError::new(500, format!("pre-restore snapshot failed, restore refused: {e}"))
+    })?;
+    backup.history_db = None;
+    let snap = write_snapshot(&state.config.data_dir, &backup).map_err(|e| {
+        ApiError::new(
+            500,
+            format!("pre-restore snapshot failed, restore refused: {}", e.message),
+        )
+    })?;
+    // No prune here: pruning could delete the very snapshot being
+    // restored. The next manual/scheduled create prunes as usual.
+    state.audit(
+        "backup.pre_restore_snapshot",
+        format!("id={}", snap.id),
+        true,
+    );
+    Ok(snap.id)
+}
+
 fn report_json(r: &RestoreReport) -> serde_json::Value {
     serde_json::to_value(r).unwrap_or(serde_json::json!({}))
 }
@@ -897,6 +933,10 @@ pub async fn restore_upload(
             }),
         ))));
     }
+    // Validate first so a refused restore does not litter snapshots,
+    // then snapshot live state before overwriting it.
+    backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
+    let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
         .map_err(bad_request)?;
     reload_after_restore(&state);
@@ -910,6 +950,7 @@ pub async fn restore_upload(
             "format": "json",
             "ok": true,
             "restart_required": true,
+            "pre_restore_snapshot_id": pre_restore_snapshot_id,
             "report": report_json(&report),
         }),
     ))))
@@ -940,6 +981,8 @@ pub async fn restore_saved(
         })));
     }
     let _guard = ApplyGuard::acquire(&state.backup_apply)?;
+    backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
+    let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
     let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
         .map_err(bad_request)?;
     reload_after_restore(&state);
@@ -951,6 +994,7 @@ pub async fn restore_saved(
     Ok(Json(serde_json::json!({
         "ok": true,
         "restart_required": true,
+        "pre_restore_snapshot_id": pre_restore_snapshot_id,
         "report": report_json(&report),
     })))
 }

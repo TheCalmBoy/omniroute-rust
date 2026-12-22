@@ -22,6 +22,9 @@ permissions:
   contents: read
 
 env:
+  # Single toolchain pin for every job in this workflow
+  # (tauri-gui.yml is a separate workflow and pins its own).
+  RUST_TOOLCHAIN: "1.100.1"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   # Test builds do not need debuginfo; emitting and linking it is a
@@ -41,7 +44,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
@@ -49,9 +52,62 @@ jobs:
       # example is dead code nobody notices. (cargo test also builds
       # them; this step names the failure instead of burying it.)
       - name: Check examples compile
-        run: cargo check --locked --all-features --examples
+        run: cargo check --locked --examples
       - name: Run test suite
-        run: cargo test --locked --all-features
+        run: cargo test --locked
+
+  # Diff-scoped fmt/clippy ratchet (tools/lint_changed.py): the tree
+  # is not rustfmt-clean and clippy has pre-existing warnings, so
+  # whole-tree gates would be red on day one. This job fails only
+  # on NEW dirt: a file that was rustfmt-clean at the diff base and
+  # is dirty now, a dirty new file, or a clippy warning whose span
+  # lands on a changed line. Compile errors fail anywhere.
+  lint:
+    name: Lint (fmt/clippy ratchet)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
+      - name: Determine diff base
+        id: base
+        shell: bash
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base=""
+          if [[ -n "$PR_BASE" ]] && git cat-file -e "$PR_BASE^{commit}" 2>/dev/null; then
+            base="$PR_BASE"
+          elif [[ -n "$PUSH_BEFORE" && "$PUSH_BEFORE" != 0000000000000000000000000000000000000000 ]] && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+            base="$PUSH_BEFORE"
+          elif git rev-parse HEAD^ >/dev/null 2>&1; then
+            base="$(git rev-parse HEAD^)"
+          else
+            # No diff available: empty diff, errors still gate.
+            base="$(git rev-parse HEAD)"
+          fi
+          echo "base=$base" >> "$GITHUB_OUTPUT"
+          echo "diff base: $base"
+      - name: Lint gate self-test
+        run: python3 tools/lint_changed.py --self-test
+      - name: Clippy (all targets, JSON for the gate)
+        shell: bash
+        run: |
+          cargo clippy --locked --all-targets --message-format=json > clippy.json || true
+          test -s clippy.json
+      - name: Fmt/clippy ratchet on changed lines
+        run: python3 tools/lint_changed.py --base "${{ steps.base.outputs.base }}" --clippy-json clippy.json
 
   # Compile-check only: no Windows/macOS artifacts are shipped
   # (multi-platform release prep was explicitly rejected), but the
@@ -73,12 +129,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
       - name: Check gateway compiles (all targets)
-        run: cargo check --locked --all-features --all-targets
+        run: cargo check --locked --all-targets
 
   perf_gate:
     name: Heavy-load perf gate
@@ -91,12 +147,12 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
       - name: Build release binary
-        run: cargo build --release --locked --all-features
+        run: cargo build --release --locked
       # Pedro mandate 2026-12-19: every feature tested under heavy
       # load before release, on barely any resources. Seeds 250
       # accounts / 10k models / 35 combos / 400k history rows,
@@ -131,7 +187,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
@@ -154,7 +210,7 @@ jobs:
           PKGVER: ${{ steps.version.outputs.pkgver }}
         run: |
           # Bake the exact commit into --version (build.rs).
-          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" cargo build --release --locked --all-features
+          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" cargo build --release --locked
           mkdir -p dist/root dist/release
           install -m 755 target/release/omniroute dist/root/omniroute
           install -m 644 LICENSE THIRD-PARTY-NOTICES.md README.md packaging/arch/omniroute-rust.service packaging/arch/omniroute-rust.tmpfiles packaging/arch/omniroute-rust.install dist/root/
@@ -168,7 +224,7 @@ jobs:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}
           OMNIROUTE_BIN_SHA256: ${{ steps.archive.outputs.sha256 }}
           OMNIROUTE_BIN_SOURCE: file:///work/dist/${{ steps.archive.outputs.archive }}
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_BIN_SHA256 -e OMNIROUTE_BIN_SOURCE archlinux:base-devel bash packaging/arch/build-package.sh
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -v "$GITHUB_WORKSPACE/dist:/work/dist" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_BIN_SHA256 -e OMNIROUTE_BIN_SOURCE archlinux:base-devel bash packaging/arch/build-package.sh
       - name: Collect release assets
         env:
           PKGVER: ${{ steps.version.outputs.pkgver }}
@@ -299,7 +355,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          toolchain: 1.100.1
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - name: Verify vendored dashboard JS against pinned hashes
         run: cd src/server/dashboard_assets/vendor && sha256sum -c SHA256SUMS
       - name: Audit gateway dependencies

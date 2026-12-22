@@ -15,7 +15,9 @@ NotifyAccess=main
 # mkdir outside the sandbox (same user, no privileges gained);
 # UMask=0077 below does not apply to it, so set the mode here.
 ExecStartPre=+/usr/bin/mkdir -p %h/.omniroute-rust
-ExecStartPre=+/usr/bin/chmod 700 %h/.omniroute-rust
+# chmod only a real directory: a symlinked data dir must not
+# tighten the mode of whatever it points at.
+ExecStartPre=+/usr/bin/sh -c 'test ! -L "$1" && chmod 700 "$1" || true' sh %h/.omniroute-rust
 ExecStart=/usr/bin/omniroute serve
 Environment=OMNIROUTE_DATA_DIR=%h/.omniroute-rust
 # Host defaults to 127.0.0.1. For LAN access use a drop-in with

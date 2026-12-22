@@ -29,10 +29,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
 }
 
 fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 /// Render the status document. Split from the handler so the contract
@@ -125,7 +122,8 @@ fn status_body(state: &AppState, model: Option<&str>) -> Value {
         // How the decision router consumes the indices, so the dashboard
         // can explain a ranking without duplicating constants.
         "scoring": {
-            "strategy": "decision",
+            "strategy": "decision (collapsed to smart; quality term inactive)",
+            "active": false,
             "indexByRequest": {
                 "code": "coding",
                 "tools": "agentic",

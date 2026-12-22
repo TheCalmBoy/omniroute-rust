@@ -57,6 +57,18 @@ fn decode_gzip(bytes: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
 /// real upload on a slow link while closing the indefinite hold.
 const BODY_CHUNK_IDLE: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Minimum sustained body rate after a grace window (R27-G G6):
+/// dripping 1 byte every 29 s defeated the idle bound and held a
+/// connection permit indefinitely. Allowance = grace + bytes/rate,
+/// so a genuine slow upload (even 10 KB/s) never trips it, while a
+/// drip exhausts its grace and is cut with 408.
+const BODY_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+const BODY_MIN_RATE_BPS: u64 = 1024;
+
+fn body_allowance(received: usize) -> std::time::Duration {
+    BODY_GRACE + std::time::Duration::from_secs(received as u64 / BODY_MIN_RATE_BPS)
+}
+
 impl<S> FromRequest<S> for ApiBytes
 where
     S: Send + Sync,
@@ -103,8 +115,17 @@ where
             .map(|v| v.trim().to_ascii_lowercase());
         let mut body = req.into_body();
         let mut buf: Vec<u8> = Vec::with_capacity(declared.unwrap_or(0).min(cap));
+        let started = tokio::time::Instant::now();
         loop {
-            match tokio::time::timeout(BODY_CHUNK_IDLE, body.frame()).await {
+            let remaining = body_allowance(buf.len()).saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(ApiError::new(
+                    408,
+                    "request body read timed out (slow body)",
+                )
+                .into_response_for(format));
+            }
+            match tokio::time::timeout(BODY_CHUNK_IDLE.min(remaining), body.frame()).await {
                 Err(_) => {
                     return Err(ApiError::new(
                         408,
@@ -141,19 +162,15 @@ where
             Some("gzip") | Some("x-gzip") => {
                 // Decompressed size is capped at the same body
                 // limit: a zip bomb must not expand past the cap
-                // the compressed form was admitted under. Large
-                // bodies decode on a blocking thread, not a
-                // tokio worker.
-                let decoded = if bytes.len() > 64 * 1024 {
-                    let owned = bytes.clone();
-                    tokio::task::spawn_blocking(move || decode_gzip(&owned, cap))
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(std::io::Error::other(e.to_string()))
-                        })
-                } else {
-                    decode_gzip(&bytes, cap)
-                };
+                // the compressed form was admitted under. Decode
+                // always runs on a blocking thread: the old
+                // compressed-size threshold let a 7.9 KB bomb
+                // expanding to 8 MB burn 2.1 s on a tokio worker
+                // (R27-G G5); expansion ratio is unknowable upfront.
+                let owned = bytes.clone();
+                let decoded = tokio::task::spawn_blocking(move || decode_gzip(&owned, cap))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())));
                 match decoded {
                     Ok(out) if out.len() > cap => Err(
                         ApiError::request_too_large(cap, Some(out.len()))
@@ -182,6 +199,26 @@ where
 mod tests {
     use super::*;
     use crate::config::DEFAULT_MAX_BODY_BYTES;
+
+    #[test]
+    fn body_allowance_cuts_drips_but_not_slow_uploads() {
+        // 1 byte per 29 s: after grace, allowance barely grows.
+        assert!(body_allowance(3) < std::time::Duration::from_secs(61));
+        // 1 MB at 10 KB/s takes ~100 s; allowance is far beyond.
+        assert!(body_allowance(1024 * 1024) > std::time::Duration::from_secs(600));
+    }
+
+    #[test]
+    fn gzip_decode_caps_expansion() {
+        use std::io::Write as _;
+        let mut encoder =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&vec![b'x'; 1_000_000]).unwrap();
+        let bomb = encoder.finish().unwrap();
+        assert!(bomb.len() < 10_000, "high-ratio fixture");
+        let out = decode_gzip(&bomb, 100_000).unwrap();
+        assert_eq!(out.len(), 100_001, "decode stops at cap+1");
+    }
 
     #[test]
     fn over_limit_error_names_a_context_bound() {

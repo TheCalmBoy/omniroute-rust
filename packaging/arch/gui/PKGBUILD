@@ -2,7 +2,7 @@
 # OmniRoute desktop shell (Tauri). CI-internal recipe: builds from
 # the repo checkout, no source=() of its own (not an AUR package).
 #   cd packaging/arch/gui && makepkg -si
-# The gateway itself comes from omniroute-rust-bin, at least this
+# The gateway itself comes from either channel, at least this
 # version: shell and gateway ship as a pair, and a mismatched
 # gateway is a tray warning at best. (OMNIROUTE_BINARY can still
 # point the shell at a dev build.) This package is only the shell.
@@ -16,15 +16,14 @@ license=('MIT')
 # Direct ELF dependencies listed explicitly, not just the umbrella
 # packages that happen to pull them in today: if upstream splits a
 # package, pacman must see the breakage, not the dynamic loader.
-# Gateway: floor on omniroute-rust-bin, so a gateway downgrade
-# within the same pkgver is not blocked by an exact-pkgrel pin.
-# A versioned virtual 'omniroute' dep that either channel satisfies
-# lands later, once both channels provide it; until then the binary
-# repo's omniroute-rust does not, and this dep must name the real
-# package.
+# Gateway: versioned virtual 'omniroute' floor, provided by both
+# channels (omniroute-rust in the binary repo, omniroute-rust-bin
+# here), so this GUI installs against either. The floor is the
+# version, not an exact pkgrel, so a gateway downgrade within the
+# same pkgver is not blocked.
 depends=('webkit2gtk-4.1' 'javascriptcoregtk-4.1' 'gtk3' 'glib2' 'cairo'
          'gdk-pixbuf2' 'libayatana-appindicator' 'dbus' 'libsoup3'
-         'gcc-libs' 'glibc' 'hicolor-icon-theme' "omniroute-rust-bin>=$pkgver")
+         'gcc-libs' 'glibc' 'hicolor-icon-theme' "omniroute>=$pkgver")
 install=omniroute-rust-gui.install
 makedepends=('rust' 'cargo')
 options=('!lto')

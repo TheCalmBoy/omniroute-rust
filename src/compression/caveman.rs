@@ -50,23 +50,22 @@ pub static RULES: &[Rule] = &[
         // "no problem" is deliberately absent: it is a negation, and
         // dropping it from "there is no problem with X" inverts the
         // sentence. Keeping the standalone pleasantry costs two tokens.
-        r"(?<!make\s)(?<!be\s)\b(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|you'?re welcome)\b[,.!?\s]*",
+        // Sentence-initial / post-comma position only: mid-sentence
+        // "happy to pay" and "give thanks to" are verb phrases, and
+        // eating them broke ordinary sentences for a few tokens.
+        r"(?m)(?:^|(?<=[.!?]\s)|(?<=,\s))(i'?d be happy to|i would be happy to|i'?d be glad to|i would be glad to|glad to help|happy to|thank you|thanks|you'?re welcome)\b[,.!?\s]*",
         Action::Remove, All),
     rule_plain("polite_framing",
         r"\b(please|kindly|could you please|would you please|can you please|i would like you to|i want you to|i need you to)\b\s*",
         Action::Remove, All),
-    rule_plain("hedging",
-        // probably/possibly are modal hedges, not filler: removing
-        // them turns "it will probably work" into a certainty claim.
-        r"\b(it seems like|it appears that|i think that|i believe that)\b\s*",
-        Action::Remove, All),
+    // No hedging rule: "i think that" / "it seems like" are modal
+    // hedges; deleting them invents certainty the author did not claim.
     rule_all_map("verbose_instructions",
         r"\b(provide a detailed explanation of|give me a comprehensive explanation of|write an in-depth explanation of|create a thorough explanation of|provide a detailed|give me a comprehensive|write an in-depth|create a thorough|explain in detail)\b",
-        &[("provide a detailed explanation of", "explain "), ("give me a comprehensive explanation of", "explain "), ("write an in-depth explanation of", "explain "), ("create a thorough explanation of", "explain "), ("provide a detailed", "provide "), ("give me a comprehensive", "give "), ("write an in-depth", "write "), ("create a thorough", "create "), ("explain in detail", "explain ")],
+        &[("provide a detailed explanation of", "explain in detail "), ("give me a comprehensive explanation of", "explain comprehensively "), ("write an in-depth explanation of", "explain in depth "), ("create a thorough explanation of", "explain thoroughly "), ("provide a detailed", "provide detailed "), ("give me a comprehensive", "give comprehensive "), ("write an in-depth", "write in-depth "), ("create a thorough", "create thorough "), ("explain in detail", "explain in detail ")],
         All),
-    rule_plain("filler_adverbs",
-        r"(?<![a-z])\b(basically|essentially|actually|literally|simply)\b\s*",
-        Action::Remove, All),
+    // No filler-adverb rule: actually/simply/literally/essentially
+    // carry emphasis or scope ("not actually down, simply slow").
     rule_anchored("filler_phrases",
         r"^(i want to|i need to|i'?d like to|i'?m looking for)\b\s*",
         Action::Remove, User),
@@ -80,13 +79,9 @@ pub static RULES: &[Rule] = &[
         r"^(i am trying to|i am working on|i have been)\b\s*",
         Action::Remove, User),
     rule_plain("excessive_gratitude",
-        r"\b(thank you so much|thanks in advance|i really appreciate)\b[,.!?\s]*",
+        r"(?m)(?:^|(?<=[.!?]\s)|(?<=,\s))(thank you so much|thanks in advance|i really appreciate)\b[,.!?\s]*",
         Action::Remove, All),
     // ── Category 2: Context condensation ──────────────────────────────────
-    rule_all_map("explanatory_prefix",
-        r"\b(the function appears to be handling|the code seems to)\b",
-        &[("the function appears to be handling", "Function:"), ("the code seems to", "Code:")],
-        All),
     rule_plain("question_to_directive",
         r"\b(can you explain why|could you show me how|would you tell me|can you tell me)\b\s*",
         Action::Map(&[("can you explain why", "Explain why "), ("could you show me how", "Show how "), ("would you tell me", "Tell me "), ("can you tell me", "Tell me ")]),
@@ -121,9 +116,8 @@ pub static RULES: &[Rule] = &[
     rule_static("repeated_question",
         r"\b(same question as before|i asked this earlier|this is the same question)\b[,.]?\s*",
         "[same question] ", User),
-    rule_static("reestablished_context",
-        r"\b(going back to the code above|referring back to|returning to)\b\s*",
-        "Re: ", All),
+    // No reestablished-context rule: "returning to production will
+    // break X" is a conditional, not a heading; "Re:" deleted it.
     rule_static("summary_replacement",
         r"\b(to summarize what we'?ve discussed|in summary of our conversation|to recap)\b[,.]?\s*",
         "Summary: ", Assistant),
@@ -164,14 +158,11 @@ fn rule_keywords(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "pleasantries" => &["happy to", "thanks", "thank you", "glad to help", "glad to", "welcome"],
         "polite_framing" => &["please", "kindly", "could you please", "would you please", "can you please", "i would like you", "i want you", "i need you"],
-        "hedging" => &["it seems like", "it appears that", "i think that", "i believe that"],
         "verbose_instructions" => &["provide a detailed", "give me a comprehensive", "write an in-depth", "create a thorough", "explain in detail"],
-        "filler_adverbs" => &["basically", "essentially", "actually", "literally", "simply"],
         "redundant_openers" => &["hi there", "hello", "good morning", "hey"],
         "verbose_requests" => &["i was wondering", "would it be possible"],
         "self_reference" => &["i am trying to", "i am working on", "i have been"],
         "excessive_gratitude" => &["thank you so much", "thanks in advance", "i really appreciate"],
-        "explanatory_prefix" => &["the function appears to be handling", "the code seems to"],
         "question_to_directive" => &["can you explain why", "could you show me how", "would you tell me", "can you tell me"],
         "context_setup" => &["i have the following code", "here is my code", "below is the code"],
         "intent_clarification" => &["what i'm trying to do", "my objective is to", "what i need is", "i'm aiming to"],
@@ -182,7 +173,6 @@ fn rule_keywords(name: &str) -> Option<&'static [&'static str]> {
         "verbose_connectors" => &["furthermore", "additionally", "moreover", "in addition"],
         "repeated_context" => &["as we discussed earlier", "as mentioned before", "as previously stated", "as i said before"],
         "repeated_question" => &["same question as before", "i asked this earlier", "this is the same question"],
-        "reestablished_context" => &["going back to the code above", "referring back to", "returning to"],
         "summary_replacement" => &["to summarize", "in summary of our conversation", "to recap"],
         "filler_phrases" => &["i want to", "i need to", "i'd like to", "i'm looking for"],
         _ => return None,
@@ -792,6 +782,28 @@ mod roxy3_tests {
         );
         for word in ["Maybe it", "kind of", "very", "currently", "However", "sure"] {
             assert!(out.contains(word), "{word} lost: {out}");
+        }
+    }
+    #[test]
+    fn r27c_hedges_verb_phrases_and_detail_survive() {
+        let cfg = CavemanConfig::default();
+        let mut applied = Vec::new();
+        let out = apply_rules_to_text(
+            "I think that it is not broken. The users are happy to pay and they give thanks to the support team. Returning to production will break the cache. It is not actually down, it is simply slow. Please provide a detailed explanation of the outage with every timestamp included here.",
+            "user",
+            &cfg,
+            &mut applied,
+        );
+        for phrase in [
+            "I think that it is not broken",
+            "happy to pay",
+            "give thanks to the support team",
+            "Returning to production will break",
+            "not actually down",
+            "simply slow",
+            "in detail",
+        ] {
+            assert!(out.contains(phrase), "{phrase} lost: {out}");
         }
     }
     #[test]

@@ -37,7 +37,7 @@ async fn ts_parity_small_items() {
     let client = reqwest::Client::new();
     let mgmt = |req: reqwest::RequestBuilder| req.bearer_auth("test-key");
 
-    // --- strategy write validation: unknown 400, TS alias accepted ---
+    // --- strategy write validation: unknown/legacy 400, canonical accepted ---
     let r = mgmt(client.post(format!("{gw}/v1/combos/managed")))
         .json(&json!({"name": "bad-strategy", "strategy": "bogus",
                       "providers": ["alpha/m"]}))
@@ -51,12 +51,12 @@ async fn ts_parity_small_items() {
         "{body}"
     );
     let r = mgmt(client.post(format!("{gw}/v1/combos/managed")))
-        .json(&json!({"name": "cachey", "strategy": "cache-optimized",
+        .json(&json!({"name": "cachey", "strategy": "smart",
                       "providers": ["alpha/m"]}))
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 201, "cache-optimized alias must be accepted");
+    assert_eq!(r.status(), 201, "canonical smart must be accepted");
 
     // --- duplicate combo name: the caller's conflict, 409 not 500 ---
     let r = mgmt(client.post(format!("{gw}/v1/combos/managed")))

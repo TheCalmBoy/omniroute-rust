@@ -4,7 +4,7 @@ Reference: `diegosouzapw/OmniRoute` v3.8.x (shallow-clone analysis of the
 `open-sse/` gateway engine + `src/server` HTTP layer + `bin/cli`). The original
 project is ~14,400 files (Next.js desktop/PWA/UI, 352+ provider-specific web
 executors, MCP/A2A, etc.). This repository is a **Rust rewrite of the
-gateway core only** — not the whole product. Item-by-item comparison below; 中文版见 [docs/zh/PARITY.md](zh/PARITY.md)。
+gateway core only** — not the whole product. Item-by-item comparison below.
 
 ## 1. Endpoints
 
@@ -128,7 +128,7 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 
 | Item | Original | Rust |
 |---|---|---|
-| Strategy set | 21 (incl. fusion/pipeline/quota-share/context-relay) | **13 canonical**: priority, round-robin, fill-first, weighted, random, least-used, p2c, cost-optimized, context-optimized, lkgp, auto, smart (cache-aware account selection), decision (deterministic scorer, no decider model call, opt-in Artificial Analysis quality term); aliases incl. `failover`→priority, `usage`→least-used, `context`→context-optimized, `cache-optimized`/`quota-weighted`/`reset-aware`/`reset-window`→smart; unknown stored names→priority (new writes are validated) |
+| Strategy set | 21 (incl. fusion/pipeline/quota-share/context-relay) | **10 canonical**: priority, round-robin, weighted, random, least-used, p2c, cost-optimized, context-optimized, lkgp, smart (cache-aware account selection, affinity soft-capped); legacy names (fill-first/auto→priority, cache-optimized/quota-share/quota-weighted/reset-aware/decision→smart) migrate on read for saved combos, are rejected on write with the canonical name, and unknown strategies error explicitly; auto routers collapsed to `auto/best` + `auto/free` (legacy suffix ids migrate) |
 | `MAX_COMBO_DEPTH` | 3 (hard 10) | 3 / hard 10 ✅ |
 | `MAX_GLOBAL_ATTEMPTS` | 30 (hard 200) | 30 / hard 200 ✅ |
 | `MAX_FALLBACK_WAIT_MS` | 5000 | constant retained ✅ |

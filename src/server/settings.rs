@@ -517,12 +517,8 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     }
 
     let p = &settings.proxy_defaults;
-    if !crate::router::combo::is_known_strategy(&p.default_strategy) {
-        errors.push(format!(
-            "proxy_defaults.default_strategy: unknown strategy \"{}\" (expected one of {})",
-            p.default_strategy,
-            crate::router::combo::accepted_strategy_names()
-        ));
+    if let Some(error) = crate::router::combo::strategy_write_error(&p.default_strategy) {
+        errors.push(format!("proxy_defaults.default_strategy: {error}"));
     }
     if p.sticky_session_window_seconds > 86_400 {
         errors.push("proxy_defaults.sticky_session_window_seconds: must be at most 86400".into());
@@ -1025,6 +1021,23 @@ pub async fn patch_settings(
         return bad_request(errors.join("; "));
     }
     restore_untouched_inert_groups(&stored, &mut next, &patch);
+    // Setting the egress proxy to a new internal host arms an
+    // internal dial: operator-tier, like a pool proxy. An unchanged
+    // internal value (masked round-trip, unrelated edit) passes.
+    if let Err(e) = crate::server::admin::internal_dial_gate(
+        &state,
+        &headers,
+        stored.proxy_defaults.egress_proxy_url != next.proxy_defaults.egress_proxy_url,
+        next.proxy_defaults.egress_proxy_url.as_deref(),
+        "setting an internal egress proxy",
+    ) {
+        state.audit(
+            "settings.patch",
+            "internal egress proxy refused for admin key",
+            false,
+        );
+        return e.into();
+    }
 
     match store(&state).replace(next) {
         Ok(saved) => {
@@ -1147,6 +1160,20 @@ pub async fn replace_settings(
             return e.into();
         }
         state.audit("settings.show_full_api_keys", "enabled", true);
+    }
+    if let Err(e) = crate::server::admin::internal_dial_gate(
+        &state,
+        &headers,
+        stored.proxy_defaults.egress_proxy_url != incoming.proxy_defaults.egress_proxy_url,
+        incoming.proxy_defaults.egress_proxy_url.as_deref(),
+        "setting an internal egress proxy",
+    ) {
+        state.audit(
+            "settings.replace",
+            "internal egress proxy refused for admin key",
+            false,
+        );
+        return e.into();
     }
 
     match store(&state).replace(incoming) {
@@ -1743,5 +1770,79 @@ mod live_group_tests {
         assert!(next.compression_defaults.enabled, "touched group keeps its edit");
         assert!(next.group_live("compression_defaults"));
         assert!(!next.group_live("proxy_defaults"), "restore must not activate");
+    }
+
+    #[tokio::test]
+    async fn admin_key_cannot_set_internal_egress_proxy() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let patch = |headers: HeaderMap, url: &str| {
+            let state = state.clone();
+            let body = serde_json::json!({
+                "proxy_defaults": {"egress_proxy_url": url},
+            });
+            async move {
+                patch_settings(
+                    State(state),
+                    headers,
+                    axum::body::Bytes::from(body.to_string()),
+                )
+                .await
+                .status()
+            }
+        };
+        // Admin setting an internal egress: 403, nothing stored.
+        assert_eq!(
+            patch(admin_headers.clone(), "http://127.0.0.1:3128").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(store(&state).load().proxy_defaults.egress_proxy_url, None);
+        // Operator sets it; admin re-sending the unchanged value
+        // passes, admin retargeting to another internal host does not.
+        assert_eq!(
+            patch(op_headers.clone(), "http://127.0.0.1:3128").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            patch(admin_headers.clone(), "http://127.0.0.1:3128").await,
+            StatusCode::OK,
+            "unchanged internal egress edited by admin passes"
+        );
+        assert_eq!(
+            patch(admin_headers.clone(), "http://169.254.169.254:3128").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            store(&state).load().proxy_defaults.egress_proxy_url.as_deref(),
+            Some("http://127.0.0.1:3128"),
+            "refused retarget must not persist"
+        );
+        assert_eq!(
+            patch(op_headers, "http://169.254.169.254:3128").await,
+            StatusCode::OK
+        );
+        // A public egress stays admin-settable.
+        assert_eq!(
+            patch(admin_headers, "http://proxy.example.com:3128").await,
+            StatusCode::OK
+        );
     }
 }

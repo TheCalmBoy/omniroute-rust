@@ -1036,6 +1036,7 @@ pub fn load(data_dir: &std::path::Path) -> Vec<Candidate> {
 pub async fn refresh(data_dir: &std::path::Path) -> Result<Vec<Candidate>, String> {
     let client = reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .timeout(std::time::Duration::from_secs(30))
         .redirect(crate::server::providers_admin::public_redirect_policy())
         .build()
@@ -1433,10 +1434,7 @@ pub fn cached_verdict<'a>(
 // ── helpers ──────────────────────────────────────────────────────────────────
 
 pub fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 /// Registrable domain (last two labels) so `api.x.example` and `x.example`

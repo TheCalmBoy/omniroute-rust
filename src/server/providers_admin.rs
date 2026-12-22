@@ -50,8 +50,8 @@ pub struct ProviderConnection {
     /// Per-connection SSRF opt-in: may `base_url` point at an
     /// internal/loopback/LAN host (local Ollama/vLLM)? Only explicit
     /// `Some(true)` allows it; `None` (legacy/imported) is PublicOnly.
-    /// The store load migration stamps legacy internal records once,
-    /// with `allow_internal_inferred` provenance.
+    /// Legacy internal records are disabled at load until the operator
+    /// opts in explicitly; `allow_internal_inferred` marks that state.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "allowInternal")]
     pub allow_internal: Option<bool>,
     #[serde(
@@ -677,6 +677,51 @@ pub async fn validate_base_url_resolved(
     Ok(valid)
 }
 
+pub fn resolved_addrs_are_public(addrs: &[std::net::SocketAddr]) -> bool {
+    !addrs.is_empty()
+        && addrs
+            .iter()
+            .all(|addr| classify_host(&addr.ip().to_string()))
+}
+
+/// Dial-time DNS guard installed on every egress client: save-time
+/// validation alone loses to rebinding (public at save, private at
+/// dial). A public-looking name that resolves to any internal address
+/// is refused at dial; internal names/IP literals (an explicit
+/// allowInternal Ollama at 127.0.0.1 or `*.lan`) still resolve, since
+/// classify_host already judged them internal. Consequence: a public
+/// DDNS name pointing at a LAN address is refused even with
+/// allowInternal — use the LAN IP or an internal hostname instead.
+#[derive(Debug, Default)]
+pub struct PublicOnlyDnsResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> =
+                tokio::net::lookup_host((host.as_str(), 0))
+                    .await
+                    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                    .collect();
+            if classify_host(&host) && !resolved_addrs_are_public(&addrs) {
+                return Err(format!(
+                    "host {host} resolves to an internal address; refusing to dial"
+                )
+                .into());
+            }
+            if addrs.is_empty() {
+                return Err(format!("host {host} resolved to no addresses").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+pub fn public_only_dns_resolver() -> std::sync::Arc<PublicOnlyDnsResolver> {
+    std::sync::Arc::new(PublicOnlyDnsResolver)
+}
+
 /// Redirect policy for credential-free catalog fetches: at most three hops,
 /// http/https only, and every hop must stay on a publicly routable host, so
 /// a compromised or MITM'd catalog cannot bounce the gateway at an internal
@@ -896,6 +941,36 @@ pub struct ProviderConnectionStore {
     write_blocked: bool,
 }
 
+
+/// Legacy internal records never self-authorize: a missing opt-in, or
+/// one stamped `allow_internal_inferred` by an older build, is revoked
+/// and the connection disabled until the operator explicitly opts in.
+/// Returns how many records were revoked.
+fn revoke_inferred_internal_opt_ins(connections: &mut [ProviderConnection]) -> usize {
+    let mut revoked = 0usize;
+    for conn in connections.iter_mut() {
+        let internal = conn
+            .base_url
+            .as_deref()
+            .is_some_and(url_host_is_internal);
+        if conn.allow_internal.is_none() {
+            conn.allow_internal = Some(false);
+            conn.allow_internal_inferred = internal;
+            if internal {
+                conn.enabled = false;
+                revoked += 1;
+            }
+        } else if conn.allow_internal == Some(true) && conn.allow_internal_inferred {
+            conn.allow_internal = Some(false);
+            if internal {
+                conn.enabled = false;
+            }
+            revoked += 1;
+        }
+    }
+    revoked
+}
+
 impl ProviderConnectionStore {
     /// Rotate a connection's OAuth credentials, keeping its project binding.
     /// `Ok(false)` = no such connection. `Err` = rotated tokens are live in
@@ -1005,30 +1080,22 @@ impl ProviderConnectionStore {
                 }
             }
         }
-        let mut inferred = 0usize;
-        for conn in connections.iter_mut() {
-            if conn.allow_internal.is_none() {
-                let internal = conn
-                    .base_url
-                    .as_deref()
-                    .is_some_and(url_host_is_internal);
-                conn.allow_internal = Some(internal);
-                conn.allow_internal_inferred = internal;
-                if internal {
-                    inferred += 1;
-                }
-            }
-        }
+        let inferred = revoke_inferred_internal_opt_ins(&mut connections);
         if inferred > 0 {
             tracing::warn!(
                 inferred,
-                "provider-connections.json: legacy internal base_url(s) stamped allow_internal (inferred); review them in the dashboard"
+                "provider-connections.json: legacy internal base_url(s) had no explicit allow_internal opt-in; opt-in revoked and connection(s) disabled — re-enable in the dashboard with Allow internal address ticked if deliberate"
             );
+            if !crate::read_only_mode() {
+                eprintln!(
+                    "[SECURITY] WARNING: {inferred} legacy internal provider connection(s) disabled: no explicit allow_internal opt-in on record; re-enable in the dashboard with Allow internal address ticked if deliberate"
+                );
+            }
             if !crate::read_only_mode() && !write_blocked {
                 if let Ok(payload) = serde_json::to_string_pretty(&connections) {
                     if let Err(e) = write_private_json(&path, &payload) {
                         tracing::warn!(path = %path.display(), error = %e,
-                            "failed to persist allow_internal migration; it will repeat next boot");
+                            "failed to persist allow_internal revocation; it will repeat next boot");
                     }
                 }
             }
@@ -1065,11 +1132,10 @@ impl ProviderConnectionStore {
                 if let Ok(mut connections) =
                     serde_json::from_str::<Vec<ProviderConnection>>(&text)
                 {
-                    for conn in connections.iter_mut() {
-                        if conn.allow_internal.is_none() {
-                            conn.allow_internal = Some(false);
-                        }
-                    }
+                    // Same revocation as first load: a restore/import
+                    // landing legacy internal records must not re-arm
+                    // them through the reload path.
+                    revoke_inferred_internal_opt_ins(&mut connections);
                     *self.connections.write().unwrap_or_else(|e| e.into_inner()) =
                         connections;
                     self.generation
@@ -1698,9 +1764,9 @@ pub async fn provider_connection_extras_put(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    if state.provider_connections.get(&id).is_none() {
+    let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
-    }
+    };
     let extras = match parse_extras(&body) {
         Ok(e) => e,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -1710,6 +1776,23 @@ pub async fn provider_connection_extras_put(
     }
     if let Err(e) = reject_masked_header_values(&extras.headers) {
         return crate::errors::ApiError::new(400, e).into();
+    }
+    // Custom headers change internal request semantics (Host/auth):
+    // changing them on an opted-in internal connection is operator-tier.
+    let internal_conn = (conn.allow_internal_effective()
+        && conn.base_url.as_deref().is_some_and(url_host_is_internal))
+        || (conn.allow_internal_token_url
+            && conn.oauth.token_url().is_some_and(url_host_is_internal));
+    if internal_conn
+        && extras.headers != state.provider_connections.extras(&id).headers
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "changing headers on an internal provider endpoint",
+        ) {
+            return e.into();
+        }
     }
     let header_count = extras.headers.len();
     let timeout_ms = extras.timeout_ms;
@@ -2468,7 +2551,7 @@ mod allow_internal_tests {
     }
 
     #[test]
-    fn legacy_internal_record_migrates_with_inferred_provenance() {
+    fn legacy_internal_record_is_disabled_without_explicit_opt_in() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("provider-connections.json"),
@@ -2477,10 +2560,37 @@ mod allow_internal_tests {
         .unwrap();
         let store = ProviderConnectionStore::new(dir.path());
         let conn = store.get("c1").unwrap();
-        assert!(conn.allow_internal_effective());
+        assert!(!conn.allow_internal_effective());
         assert!(conn.allow_internal_inferred);
+        assert!(!conn.enabled);
         let text = std::fs::read_to_string(dir.path().join("provider-connections.json")).unwrap();
         assert!(text.contains("allow_internal_inferred"), "{text}");
+    }
+
+    #[test]
+    fn previously_inferred_opt_in_is_revoked_but_explicit_opt_in_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("provider-connections.json"),
+            r#"[{"id":"inferred","provider":"ollama","base_url":"http://127.0.0.1:11434/v1","enabled":true,"allow_internal":true,"allow_internal_inferred":true},{"id":"explicit","provider":"ollama","base_url":"http://127.0.0.1:11435/v1","enabled":true,"allow_internal":true}]"#,
+        )
+        .unwrap();
+        let store = ProviderConnectionStore::new(dir.path());
+        let inferred = store.get("inferred").unwrap();
+        assert!(!inferred.allow_internal_effective());
+        assert!(!inferred.enabled);
+        let explicit = store.get("explicit").unwrap();
+        assert!(explicit.allow_internal_effective());
+        assert!(explicit.enabled);
+    }
+
+    #[test]
+    fn dial_resolution_must_be_all_public() {
+        let public: std::net::SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let private: std::net::SocketAddr = "192.168.1.10:443".parse().unwrap();
+        assert!(resolved_addrs_are_public(&[public]));
+        assert!(!resolved_addrs_are_public(&[public, private]));
+        assert!(!resolved_addrs_are_public(&[]));
     }
 }
 

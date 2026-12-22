@@ -527,12 +527,42 @@ pub fn responses_response_to_chat(body: &Value, model: &str) -> Value {
         "created": body.get("created_at").cloned().unwrap_or_else(|| json!(now_unix())),
         "model": model,
         "choices": [{"index": 0, "message": message, "finish_reason": finish}],
-        "usage": {
-            "prompt_tokens": usage.get("input_tokens").cloned().unwrap_or(json!(0)),
-            "completion_tokens": usage.get("output_tokens").cloned().unwrap_or(json!(0)),
-            "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0)),
-        }
+        "usage": responses_usage_to_chat(&usage)
     })
+}
+
+
+/// Chat usage -> Responses usage, preserving cached/reasoning detail
+/// legs instead of dropping them at the dialect boundary.
+fn chat_usage_to_responses(usage: &Value) -> Value {
+    let mut out = json!({
+        "input_tokens": usage.get("prompt_tokens").cloned().unwrap_or(json!(0)),
+        "output_tokens": usage.get("completion_tokens").cloned().unwrap_or(json!(0)),
+        "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0)),
+    });
+    if let Some(cached) = usage.pointer("/prompt_tokens_details/cached_tokens") {
+        out["input_tokens_details"] = json!({"cached_tokens": cached});
+    }
+    if let Some(reasoning) = usage.pointer("/completion_tokens_details/reasoning_tokens") {
+        out["output_tokens_details"] = json!({"reasoning_tokens": reasoning});
+    }
+    out
+}
+
+/// Responses usage -> Chat usage, preserving cached/reasoning details.
+fn responses_usage_to_chat(usage: &Value) -> Value {
+    let mut out = json!({
+        "prompt_tokens": usage.get("input_tokens").cloned().unwrap_or(json!(0)),
+        "completion_tokens": usage.get("output_tokens").cloned().unwrap_or(json!(0)),
+        "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0)),
+    });
+    if let Some(cached) = usage.pointer("/input_tokens_details/cached_tokens") {
+        out["prompt_tokens_details"] = json!({"cached_tokens": cached});
+    }
+    if let Some(reasoning) = usage.pointer("/output_tokens_details/reasoning_tokens") {
+        out["completion_tokens_details"] = json!({"reasoning_tokens": reasoning});
+    }
+    out
 }
 
 /// Build the `response` skeleton shared by SSE events.
@@ -656,11 +686,7 @@ pub fn chat_response_to_responses(chat: &Value, model: &str) -> Value {
         "status": if incomplete_reason.is_some() { "incomplete" } else { "completed" },
         "model": model,
         "output": output,
-        "usage": {
-            "input_tokens": usage.get("prompt_tokens").cloned().unwrap_or(json!(0)),
-            "output_tokens": usage.get("completion_tokens").cloned().unwrap_or(json!(0)),
-            "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0)),
-        },
+        "usage": chat_usage_to_responses(&usage),
         "incomplete_details": incomplete_reason.map(|reason| json!({"reason": reason})).unwrap_or(Value::Null),
         "error": Value::Null,
     })
@@ -837,7 +863,7 @@ impl ResponsesToOpenaiStream {
                     Some(finish.to_string()),
                 );
                 if let Some(usage) = response.get("usage") {
-                    chunk["usage"] = json!({"prompt_tokens": usage.get("input_tokens").cloned().unwrap_or(json!(0)), "completion_tokens": usage.get("output_tokens").cloned().unwrap_or(json!(0)), "total_tokens": usage.get("total_tokens").cloned().unwrap_or(json!(0))});
+                    chunk["usage"] = responses_usage_to_chat(usage);
                 }
                 vec![chunk]
             }
@@ -1210,11 +1236,7 @@ impl ResponsesStreamState {
             }
             resp["output"] = Value::Array(output);
             if let Some(u) = self.usage.as_ref().or_else(|| chunk.get("usage")) {
-                resp["usage"] = json!({
-                    "input_tokens": u.get("prompt_tokens").cloned().unwrap_or(json!(0)),
-                    "output_tokens": u.get("completion_tokens").cloned().unwrap_or(json!(0)),
-                    "total_tokens": u.get("total_tokens").cloned().unwrap_or(json!(0)),
-                });
+                resp["usage"] = chat_usage_to_responses(u);
             }
             let event_type = if incomplete_reason.is_some() {
                 "response.incomplete"

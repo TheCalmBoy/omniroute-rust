@@ -8,7 +8,6 @@ mirror that navigation: it is a reduced, gateway-focused sidebar with
 hidden; 3 entries are external links: Docs, Issues, Changelog) over
 **38 registered pages**. There are no stub pages: upstream modules that
 were not ported have no page and their routes answer not-found.
-中文版见 [zh/PAGES.md](zh/PAGES.md)。
 
 An earlier version of this audit claimed 76 pages (34 data-backed + 42
 honest stubs) mirroring the upstream sidebar 1:1. That described a

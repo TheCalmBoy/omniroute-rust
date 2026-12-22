@@ -53,9 +53,24 @@ const MAX_ACCOUNT_STATS: usize = 4096;
 /// work that grows with stored state (soak p50 drift). Batch
 /// eviction amortizes the scan over the next batch of inserts.
 const EVICT_BATCH: usize = 256;
-const SAVE_THROTTLE_MS: u64 = 5_000;
+const SAVE_THROTTLE_MS: u64 = crate::SAVE_THROTTLE_MS;
 /// Assumed cache-read discount vs fresh ingestion, for savings estimates.
 const CACHE_READ_DISCOUNT: f64 = 0.9;
+/// Prefix tokens below which prompt cache is not worth pinning for
+/// (matches `affinity_bonus`): tiny identical prompts must spread,
+/// not herd onto one account with fabricated cache savings.
+pub const AFFINITY_MIN_PREFIX_TOKENS: u64 = 1_024;
+
+/// Soft cap on one account's share of affinity-eligible selections
+/// for a provider+model: halfway between fair share (1/n) and 100%.
+/// Cache warmth keeps winning below the cap; repeated identical
+/// system prompts cannot pin one account forever.
+pub fn affinity_cap_share(eligible: usize) -> f64 {
+    if eligible <= 1 {
+        return 1.0;
+    }
+    (1.0 + 1.0 / eligible as f64) / 2.0
+}
 
 /// How accounts are picked from the eligible pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -211,6 +226,9 @@ pub enum SelectionReason {
     AffinityBroken,
     /// Tiny/one-shot request: affinity deliberately not applied.
     Spread,
+    /// Pin existed but its account hit the affinity soft cap; the
+    /// conversation moved so one account cannot take 100%.
+    AffinityCapped,
     /// Legacy headroom mode.
     Headroom,
     /// Legacy round-robin mode.
@@ -233,6 +251,7 @@ impl SelectionReason {
             Self::NewConversation => "new-conversation",
             Self::AffinityBroken => "affinity-broken",
             Self::Spread => "spread",
+            Self::AffinityCapped => "affinity-capped",
             Self::Headroom => "headroom",
             Self::RoundRobin => "round-robin",
             Self::OnlyAccount => "only-account",
@@ -380,7 +399,7 @@ fn last_message_tokens(body: &Value) -> u64 {
 /// around 64k+. Log scale because cache value is proportional to tokens
 /// saved while headroom is a fraction.
 pub fn affinity_bonus(est_prefix_tokens: u64) -> f64 {
-    if est_prefix_tokens < 1_024 {
+    if est_prefix_tokens < AFFINITY_MIN_PREFIX_TOKENS {
         return 0.0;
     }
     ((est_prefix_tokens as f64 / 1_024.0).log2()).clamp(0.0, 6.0) * 0.55
@@ -468,6 +487,8 @@ struct SelectionStats {
     affinity_group_hits: u64,
     new_conversations: u64,
     affinity_broken: u64,
+    #[serde(default)]
+    affinity_capped: u64,
     spreads: u64,
     cold_ingest_tokens: u64,
     est_cache_saved_tokens: u64,
@@ -485,6 +506,10 @@ struct Persisted {
 struct Inner {
     pins: HashMap<String, Pin>,
     account_stats: HashMap<String, AccountStats>,
+    /// provider|model -> (affinity-eligible selections, per-account
+    /// affinity wins) in the current soft-cap window. In-memory only;
+    /// halved at 100 selections so the cap tracks recent share.
+    affinity_window: HashMap<String, (u64, HashMap<String, u64>)>,
     stats: SelectionStats,
     dirty: bool,
     last_save_ms: u64,
@@ -670,6 +695,11 @@ impl SelectionStore {
         now_ms: u64,
     ) {
         if config.affinity_ttl_seconds == 0 {
+            return;
+        }
+        if est_prefix_tokens < AFFINITY_MIN_PREFIX_TOKENS {
+            // No cache worth pinning: identical tiny prompts spread
+            // instead of herding, and no savings are fabricated.
             return;
         }
         let mut inner = self.lock();
@@ -881,6 +911,7 @@ impl SelectionStore {
             SelectionReason::NewConversation => inner.stats.new_conversations += 1,
             SelectionReason::AffinityBroken => inner.stats.affinity_broken += 1,
             SelectionReason::Spread => inner.stats.spreads += 1,
+            SelectionReason::AffinityCapped => inner.stats.affinity_capped += 1,
             _ => {}
         }
         inner.dirty = true;
@@ -978,8 +1009,12 @@ impl SelectionStore {
                 // same-org sibling still holds the shared cache warm and
                 // must keep its group bonus — stripping both sent the
                 // conversation cold when a warm sibling was available.
-                Warmth::Same if !pin_critical => score += bonus + config.hysteresis,
-                Warmth::Group => score += bonus * 0.9 + config.hysteresis * 0.5,
+                Warmth::Same if !pin_critical && bonus > 0.0 => {
+                    score += bonus + config.hysteresis
+                }
+                Warmth::Group if bonus > 0.0 => {
+                    score += bonus * 0.9 + config.hysteresis * 0.5
+                }
                 _ => {}
             }
             if pin.is_none() && bonus > 0.0 {
@@ -1004,14 +1039,95 @@ impl SelectionStore {
             })
             .map(|(i, _)| i)
             .unwrap_or(0);
-        // Epsilon exploration, deterministic 1-in-6: an unpinned tiny
-        // request (no cache at stake) periodically draws the
-        // least-sampled eligible account instead of the greedy winner.
-        // A score bonus alone never wins against a first-sample EWMA
-        // penalty, so the exiled account earned no second sample and
-        // stayed exiled (measured 120/120 draws to the sibling).
-        // Pinned/cache-warm and quota-critical accounts are exempt.
-        let index = if pin.is_none() && bonus == 0.0 && selections % 6 == 5 {
+        // Affinity soft cap: when the greedy winner is the pinned
+        // account and its recent affinity-win share for this
+        // provider+model is at/over the cap, move to the best cold
+        // account instead. Below the cap the cache win is preserved.
+        let cap_share = affinity_cap_share(accounts.len());
+        let mut capped = false;
+        let greedy_warm = pin.is_some() && bonus > 0.0 && warmth(&accounts[greedy]) != Warmth::Cold;
+        let index = if greedy_warm {
+            let window_key = format!("{provider}\u{1f}{model}");
+            let over_cap = {
+                let mut inner = self.lock();
+                if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
+                    && !inner.affinity_window.contains_key(&window_key)
+                {
+                    inner.affinity_window.clear();
+                }
+                let entry = inner.affinity_window.entry(window_key).or_default();
+                if entry.0 >= 100 {
+                    entry.0 /= 2;
+                    for wins in entry.1.values_mut() {
+                        *wins /= 2;
+                    }
+                }
+                let wins = entry
+                    .1
+                    .get(&accounts[greedy].account_key)
+                    .copied()
+                    .unwrap_or(0);
+                // Minimum sample before the cap can move a pin: below
+                // ~10 selections per eligible account the share is
+                // noise, and a lone session (necessarily at 100% of a
+                // tiny window) was capped off its cache within a few
+                // turns. The pin holds until the window is evidence.
+                let over = entry.0 >= 10 * accounts.len() as u64
+                    && (wins as f64) >= cap_share * (entry.0 as f64 + 1.0);
+                entry.0 += 1;
+                if !over {
+                    *entry
+                        .1
+                        .entry(accounts[greedy].account_key.clone())
+                        .or_default() += 1;
+                }
+                over
+            };
+            if over_cap {
+                let cold = accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, a)| {
+                        *i != greedy
+                            && warmth(a) == Warmth::Cold
+                            && a.headroom >= config.break_headroom_threshold
+                    })
+                    .max_by(|(_, a), (_, b)| {
+                        score(a)
+                            .partial_cmp(&score(b))
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then(b.last_used_ms.cmp(&a.last_used_ms))
+                            .then(b.index.cmp(&a.index))
+                    })
+                    .map(|(i, _)| i);
+                match cold {
+                    Some(cold) => {
+                        capped = true;
+                        // Credit the moved-to account in the window so
+                        // rotation spreads instead of bouncing back.
+                        let mut inner = self.lock();
+                        let entry = inner
+                            .affinity_window
+                            .entry(format!("{provider}\u{1f}{model}"))
+                            .or_default();
+                        *entry
+                            .1
+                            .entry(accounts[cold].account_key.clone())
+                            .or_default() += 1;
+                        cold
+                    }
+                    None => greedy,
+                }
+            } else {
+                greedy
+            }
+        } else if pin.is_none() && selections % 6 == 5 {
+            // Epsilon exploration, deterministic 1-in-6: an unpinned
+            // request periodically draws the least-sampled eligible
+            // account instead of the greedy winner — for normal
+            // (cache-sized) traffic too, not only tiny requests, or
+            // one slow first sample exiles an account from all real
+            // coding traffic. Pinned/quota-critical accounts exempt.
             accounts
                 .iter()
                 .enumerate()
@@ -1033,12 +1149,17 @@ impl SelectionStore {
         } else {
             greedy
         };
-        let reason = match (&pin, warmth(&accounts[index])) {
-            (Some(_), Warmth::Same) => SelectionReason::AffinityHit,
-            (Some(_), Warmth::Group) => SelectionReason::AffinityGroup,
-            (Some(_), Warmth::Cold) => SelectionReason::AffinityBroken,
-            (None, _) if bonus == 0.0 => SelectionReason::Spread,
-            (None, _) => SelectionReason::NewConversation,
+        let reason = if capped {
+            SelectionReason::AffinityCapped
+        } else {
+            match (&pin, warmth(&accounts[index])) {
+                (Some(_), Warmth::Same) if bonus > 0.0 => SelectionReason::AffinityHit,
+                (Some(_), Warmth::Group) if bonus > 0.0 => SelectionReason::AffinityGroup,
+                (Some(_), _) if bonus > 0.0 => SelectionReason::AffinityBroken,
+                _ if bonus == 0.0 => SelectionReason::Spread,
+                (None, _) => SelectionReason::NewConversation,
+                (Some(_), _) => SelectionReason::Spread,
+            }
         };
         (index, reason)
     }
@@ -1075,6 +1196,23 @@ impl SelectionStore {
             "pins": inner.pins.len(),
             "selections": stats.selections,
             "affinityHits": stats.affinity_hits,
+            "affinityCapped": stats.affinity_capped,
+            // Contract for Eli's quota/selection UI: why balancing
+            // looks uneven, in plain words, plus the numbers behind it.
+            "affinityShare": if stats.selections > 0 {
+                (stats.affinity_hits + stats.affinity_group_hits) as f64
+                    / stats.selections as f64
+            } else { 0.0 },
+            "affinityCap": {
+                "formula": "(1 + 1/eligible) / 2",
+                "shareFor2": affinity_cap_share(2),
+                "shareFor3": affinity_cap_share(3),
+            },
+            "balancingReason": if stats.affinity_hits + stats.affinity_group_hits > 0 {
+                json!("not balancing because affinity (prompt-cache pinning, soft-capped)")
+            } else {
+                Value::Null
+            },
             "affinityGroupHits": stats.affinity_group_hits,
             "affinityBroken": stats.affinity_broken,
             "newConversations": stats.new_conversations,
@@ -1177,6 +1315,49 @@ mod tests {
         assert_eq!(snap["pins"], 1);
     }
 
+
+    #[test]
+    fn affinity_soft_cap_stops_one_account_taking_everything() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        let pool = accounts(3, 0.9);
+        let k = key("same-system-prompt");
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 1_000);
+        let mut picks = std::collections::HashMap::new();
+        let mut capped = 0;
+        for i in 0..60 {
+            let (index, reason) =
+                store.select(&config, "p", "m", &k, 50_000, &pool, i, 2_000 + i as u64);
+            if reason == SelectionReason::AffinityCapped {
+                capped += 1;
+            }
+            *picks.entry(index).or_insert(0usize) += 1;
+            store.record_served(
+                &config, "p", "m", &k, &pool[index].account_key, 50_000, 2_000 + i as u64,
+            );
+        }
+        let top = picks.values().copied().max().unwrap_or(0);
+        assert!(top < 60, "one account took everything: {picks:?}");
+        assert!(top <= 45, "soft cap (2/3) not honoured: {picks:?}");
+        assert!(capped > 0, "cap never reported: {picks:?}");
+        let snap = store.snapshot_json(&config, 3_000);
+        assert!(snap["balancingReason"].as_str().unwrap().contains("affinity"), "{snap}");
+        assert!(snap["affinityCapped"].as_u64().unwrap() > 0, "{snap}");
+    }
+
+    #[test]
+    fn tiny_identical_prompts_do_not_pin_or_fabricate_savings() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        let k = key("tiny");
+        for i in 0..30 {
+            store.record_served(&config, "p", "m", &k, "conn-0", 29, 1_000 + i);
+        }
+        let snap = store.snapshot_json(&config, 2_000);
+        assert_eq!(snap["pins"], 0, "{snap}");
+        assert_eq!(snap["estCacheSavedTokens"], 0, "{snap}");
+    }
+
     #[test]
     fn same_conversation_stays_pinned_and_new_ones_spread() {
         let store = SelectionStore::default();
@@ -1213,8 +1394,11 @@ mod tests {
         let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 2_000);
         assert_eq!((index, reason), (0, SelectionReason::AffinityHit));
         // Same headroom gap, tiny prefix: affinity is worth nothing, move.
+        // Reason is Spread, not AffinityBroken: below the cache-worth
+        // floor affinity is deliberately not applied at all (tiny
+        // prompts must not pin), so nothing was "broken".
         let (index, reason) = store.select(&config, "p", "m", &k, 200, &pool, 0, 2_000);
-        assert_eq!((index, reason), (1, SelectionReason::AffinityBroken));
+        assert_eq!((index, reason), (1, SelectionReason::Spread));
     }
 
     #[test]

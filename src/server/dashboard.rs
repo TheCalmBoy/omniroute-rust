@@ -393,14 +393,43 @@ fn is_dashboard_route(path: &str) -> bool {
     DASHBOARD_SECTIONS.contains(&section)
 }
 
+/// Cache contract for embedded assets (R27-G G7, backend half; Eli's
+/// UI half appends the query): an asset URL carrying
+/// `?v=<BUILD_ID>` (exact build, exposed as `build_id` next to
+/// `version` in the stats payload) is immutable for a year — the
+/// shell stays `no-cache`, so a new build's shell references new
+/// URLs and stale assets are never reused. Unversioned or
+/// wrong-version URLs keep `no-cache` + ETag revalidation, and
+/// `sw.js` is never immutable (service workers must update).
+fn asset_cache_control(path: &str, query: Option<&str>) -> &'static str {
+    if path == "sw.js" {
+        return "no-cache";
+    }
+    let versioned = query.is_some_and(|q| {
+        q.split('&').any(|pair| {
+            pair.strip_prefix("v=").is_some_and(|v| v == crate::BUILD_ID)
+        })
+    });
+    if versioned {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
 /// Serve dashboard static assets (`/dashboard/{*path}`).
 ///
 /// Unknown sections fall through to the shell so client routes resolve; the
 /// client maps `/dashboard/<section>[/<item>]` to the right page, exactly as
 /// upstream's Next.js file tree does with `page.tsx` files.
-pub async fn asset(Path(path): Path<String>, headers: HeaderMap) -> axum::response::Response {
+pub async fn asset(
+    Path(path): Path<String>,
+    axum::extract::RawQuery(query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let cache_control = asset_cache_control(&path, query.as_deref());
     if let Some((_, pack)) = LOCALE_PACKS.iter().find(|(c, _)| format!("locale:{c}.json") == path || path == format!("locales/{c}.json")) {
-        return asset_response(&headers, "application/json", pack.as_bytes(), "no-cache");
+        return asset_response(&headers, "application/json", pack.as_bytes(), cache_control);
     }
     if path == "fonts/material-symbols-outlined.woff2" {
         return (
@@ -449,11 +478,15 @@ pub async fn asset(Path(path): Path<String>, headers: HeaderMap) -> axum::respon
         // Serve the shell so the JS can resolve the page, same as Next.js
         // serving `page.tsx`. A section we don't know is a true 404.
         _ if is_dashboard_route(&path) => return dashboard_shell(&headers),
+        // Unknown non-asset section: shell with 404 status so the
+        // client notfound page renders (raw JSON was unreachable UI).
         _ => {
-            return crate::errors::ApiError::not_found_unknown_route(&path).into()
+            let mut response = dashboard_shell(&headers);
+            *response.status_mut() = StatusCode::NOT_FOUND;
+            return response;
         }
     };
-    asset_response(&headers, ctype, body.as_bytes(), "no-cache")
+    asset_response(&headers, ctype, body.as_bytes(), cache_control)
 }
 
 /// `GET /` → dashboard redirect.
@@ -585,6 +618,7 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
         axum::Json(serde_json::json!({
             "pid": std::process::id(),
             "version": crate::VERSION,
+            "build_id": crate::BUILD_ID,
             // Counters below are boot-scoped, not lifetime totals;
             // scope is spelled out in `counters_scope` below.
             "open_fds": std::fs::read_dir("/proc/self/fd").map(|entries| entries.count()).ok(),
@@ -592,8 +626,9 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
             "requests": state.request_log_total.load(std::sync::atomic::Ordering::Relaxed),
             "failures": state.request_log_failures.load(std::sync::atomic::Ordering::Relaxed),
             "providers_with_keys": providers.len(),
+            "providers_with_keys_scope": "routable providers: keyed, OAuth, local/base-url connections, and the keyless OpenCode free lane (hasKey stays false for keyless rows in /v1/providers)",
             "models": models,
-            "models_scope": "routable models on providers with keys",
+            "models_scope": "sum of per-provider model rosters over routable providers (provider/model pairs; excludes auto/* combos, so it differs from the /v1/models list length by design)",
             "catalog_models": crate::model_catalog::model_count(),
             "catalog_models_scope": "distinct model ids in the models.dev catalog index",
             "counters_scope": "since process start (restart resets requests/failures)",
@@ -2183,6 +2218,18 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                         v["requiresBaseUrl"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.requires_base_url));
                         v["isLocal"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.is_local));
                         v["keyRequired"] = match reg.as_ref() { None => serde_json::Value::Null, Some(e) => serde_json::json!(e.auth_type != crate::registry::AuthType::Local) };
+                        // Honest seed classification: zero-model
+                        // providers are probe-able hints, catalog-only
+                        // rows are directory entries, neither fakes a
+                        // model list. Eli's catalog UI renders seedLabel.
+                        v["seedClassification"] = serde_json::json!(match reg.as_ref() {
+                            Some(e) => e.seed_classification(),
+                            None => "unregistered",
+                        });
+                        v["seedLabel"] = serde_json::json!(match reg.as_ref() {
+                            Some(e) => e.seed_label(),
+                            None => "Catalog directory entry — not a routable provider",
+                        });
                     }
                     v["connected"] = serde_json::json!(connected > 0);
                     v["hasKey"] = serde_json::json!(has_key);
@@ -2247,6 +2294,8 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                     &state, &c.provider, None, &node_models, c.api_type.as_deref(), true),
                 "enabled": c.enabled,
                 "hasKey": c.api_key.is_some() || c.oauth.access_token.is_some() || c.oauth.refresh_token.is_some(),
+                "seedClassification": "operator-supplied",
+                "seedLabel": "Operator-supplied endpoint — models come from the connection",
                 "models": node_models.clone(),
                 "stats": {
                     "total": 1,
@@ -2672,11 +2721,9 @@ pub async fn provider_connections_import(
                     crate::server::admin::inherit_sibling_endpoint(&state, &mut conn);
                 }
                 // Same default as single create: an entry without the
-                // flag is PublicOnly when new (sibling inheritance
-                // above may already have stamped the opt-in) and keeps
-                // the stored opt-in when the id is known. Without this
-                // an imported internal base was grandfathered as if it
-                // were a legacy stored record.
+                // flag is PublicOnly when new (a sibling's opt-in never
+                // spreads) and keeps the stored opt-in only when the
+                // same id already had it for the same endpoint.
                 if conn.allow_internal.is_none() {
                     conn.allow_internal = Some(
                         state
@@ -2697,6 +2744,16 @@ pub async fn provider_connections_import(
                     .provider_connections
                     .get(&conn.id)
                     .and_then(|existing| existing.priority);
+                let before_conn = state.provider_connections.get(&conn.id);
+                if let Err(e) = crate::server::admin::internal_arming_gate(
+                    &state,
+                    &headers,
+                    before_conn.as_ref(),
+                    &conn,
+                ) {
+                    errors.push(serde_json::json!({ "index": i, "error": e.message }));
+                    continue;
+                }
                 if let Err(e) = crate::server::admin::apply_connection(&state, &mut conn) {
                     errors.push(serde_json::json!({ "index": i, "error": e }));
                     continue;
@@ -3301,16 +3358,7 @@ fn iso_from_ms(ts_ms: u128) -> String {
 
 /// Days since the Unix epoch → (year, month, day) (Howard Hinnant's algorithm).
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
+    crate::time::civil_from_days(z)
 }
 
 /// `GET /v1/combos/managed` — config combos + dashboard-managed combos, tagged
@@ -3555,42 +3603,12 @@ pub async fn combo_presets(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    // The 17 built-in auto/* templates exactly as the original catalogues them:
-    // (id, strategy, display title, routing tags, optional system prompt hint)
-    // (id, strategy, title, tags, prompt hint)
+    // Two honest auto routers (collapsed 2026-12-22): the old
+    // fast/vision/coding/opus suffixes never changed the resolver.
+    // Legacy ids still resolve via migration in router::combo.
     type TemplateSpec<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], Option<&'a str>);
-    let templates_src: [TemplateSpec; 18] = [
-        ("auto/best-coding", "weighted", "Best Coding", &["coding", "premium", "balanced"],
-         Some("You are an expert coding assistant. Write clean, efficient, well-documented code.")),
-        ("auto/best-reasoning", "weighted", "Best Reasoning", &["reasoning_deep", "reasoning", "premium"],
-         Some("You are a deep reasoning assistant. Think carefully step by step.")),
-        ("auto/best-fast", "weighted", "Best Fast", &["fast", "fast", "balanced"], None),
-        ("auto/best-vision", "weighted", "Best Vision", &["vision", "premium", "balanced"], None),
-        ("auto/best-chat", "weighted", "Best Chat", &["chat", "balanced", "premium"], None),
-        ("auto/best-coding-fast", "weighted", "Best Coding Fast", &["coding", "fast", "fast", "balanced"], None),
-        ("auto/pro-coding", "priority", "Pro Coding", &["coding", "premium"],
-         Some("You are an expert coding assistant. Write clean, efficient, well-documented code.")),
-        ("auto/pro-reasoning", "priority", "Pro Reasoning", &["reasoning_deep", "premium"],
-         Some("You are a deep reasoning assistant. Think carefully step by step.")),
-        ("auto/pro-vision", "priority", "Pro Vision", &["vision", "premium"], None),
-        ("auto/pro-chat", "priority", "Pro Chat", &["chat", "premium"], None),
-        ("auto/pro-fast", "priority", "Pro Fast", &["fast", "fast"], None),
-        ("auto/coding", "weighted", "Coding", &["coding", "balanced", "fast", "premium"], None),
-        ("auto/fast", "weighted", "Fast", &["fast", "fast"], None),
-        ("auto/chat", "weighted", "Chat", &["chat", "balanced", "fast"], None),
-        ("auto/claude-opus", "priority", "Claude Opus",
-         &["reasoning_deep", "coding", "reasoning", "premium"], None),
-        ("auto/claude-sonnet", "priority", "Claude Sonnet",
-         &["coding", "reasoning", "chat", "premium", "balanced"], None),
-        // Both free ids resolve to the same discovered zero-cost roster *in
-        // score order*, so their templates must declare the same strategy:
-        // `weighted` would randomly drop the front of the chain
-        // (`order_candidates` takes the random pick as the head), i.e. throw
-        // away the best-scoring free model.
-        ("auto/best-free", "priority", "Best Free", &["coding", "chat", "fast", "free"],
-         Some("You are a helpful coding assistant. Write clean, efficient code.")),
-        // Same resolver as auto/best-free: the discovered zero-cost roster
-        // (OpenCode Zen free lane first), so a new free model needs no edit.
+    let templates_src: [TemplateSpec; 2] = [
+        ("auto/best", "priority", "Best", &["premium", "balanced"], None),
         ("auto/free", "priority", "Free Only", &["free", "coding", "chat"],
          Some("You are a helpful coding assistant. Write clean, efficient code.")),
     ];
@@ -5039,6 +5057,19 @@ fn asset_response_gzips_and_revalidates() {
             "{value} must stay raw"
         );
     }
+}
+
+#[test]
+fn versioned_asset_urls_are_immutable_unversioned_revalidate() {
+    let q = format!("v={}", crate::BUILD_ID);
+    assert_eq!(
+        asset_cache_control("app.js", Some(&q)),
+        "public, max-age=31536000, immutable"
+    );
+    assert_eq!(asset_cache_control("app.js", None), "no-cache");
+    assert_eq!(asset_cache_control("app.js", Some("v=stale-build")), "no-cache");
+    // Service worker never immutable, even versioned.
+    assert_eq!(asset_cache_control("sw.js", Some(&q)), "no-cache");
 }
 
 #[test]

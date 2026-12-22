@@ -27,6 +27,9 @@ pub struct OpenaiToClaudeStream {
     finished: bool,
     input_tokens: i64,
     output_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    pending_signature: Option<String>,
 }
 
 impl OpenaiToClaudeStream {
@@ -40,6 +43,16 @@ impl OpenaiToClaudeStream {
 
     pub fn translate(&mut self, chunk: &Value, end_stream: bool) -> Vec<(String, Value)> {
         let mut out: Vec<(String, Value)> = Vec::new();
+        // Usage first: a Claude upstream's message_start usage rides the
+        // first canonical chunk, and re-emitting it as zeros lost the
+        // cache split Anthropic clients bill from.
+        self.absorb_usage(chunk);
+        if self.finished {
+            // A finish_reason on a non-terminal chunk (mock-shaped
+            // Gemini) already closed the message; emitting further
+            // blocks/message_stop frames corrupts the Anthropic stream.
+            return out;
+        }
         if !self.started {
             self.started = true;
             let id = chunk
@@ -56,26 +69,13 @@ impl OpenaiToClaudeStream {
                         "id": msg_id, "type": "message", "role": "assistant",
                         "model": model, "content": [], "stop_reason": Value::Null,
                         "stop_sequence": Value::Null,
-                        "usage": {"input_tokens": 0, "output_tokens": 0}
+                        "usage": self.claude_usage()
                     }
                 }),
             ));
             out.push(("ping".into(), json!({"type": "ping"})));
         }
 
-        if let Some(u) = chunk.get("usage") {
-            if let Some(v) = u.get("prompt_tokens").and_then(|v| v.as_i64()) {
-                let cached = u
-                    .pointer("/prompt_tokens_details/cached_tokens")
-                    .and_then(|v| v.as_i64())
-                    .unwrap_or(0)
-                    .clamp(0, v.max(0));
-                self.input_tokens = v - cached;
-            }
-            if let Some(v) = u.get("completion_tokens").and_then(|v| v.as_i64()) {
-                self.output_tokens = v;
-            }
-        }
         if let Some(choice) = chunk.pointer("/choices/0") {
             let delta = choice.get("delta").cloned().unwrap_or(json!({}));
             if delta.get("content").and_then(|c| c.as_str()).is_some_and(|t| !t.is_empty())
@@ -158,6 +158,11 @@ impl OpenaiToClaudeStream {
                         json!({"type": "content_block_delta", "index": self.reasoning_index,
                                "delta": {"type": "signature_delta", "signature": sig}}),
                     ));
+                } else if !self.reasoning_started {
+                    // Signature rode the upstream block_start, before any
+                    // thinking text opened the block here: hold it for
+                    // the block close instead of dropping it.
+                    self.pending_signature = Some(sig.to_string());
                 }
             }
             if let Some(citations) = delta.get("annotations").or_else(|| delta.get("citations")) {
@@ -237,7 +242,7 @@ impl OpenaiToClaudeStream {
                     "message_delta".into(),
                     json!({"type": "message_delta",
                            "delta": {"stop_reason": stop, "stop_sequence": stop_sequence},
-                           "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens}}),
+                           "usage": self.claude_usage()}),
                 ));
                 out.push(("message_stop".into(), json!({"type": "message_stop"})));
                 self.finished = true;
@@ -250,7 +255,7 @@ impl OpenaiToClaudeStream {
                 "message_delta".into(),
                 json!({"type": "message_delta",
                        "delta": {"stop_reason": "end_turn", "stop_sequence": Value::Null},
-                       "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens}}),
+                       "usage": self.claude_usage()}),
             ));
             out.push(("message_stop".into(), json!({"type": "message_stop"})));
             self.finished = true;
@@ -258,8 +263,55 @@ impl OpenaiToClaudeStream {
         out
     }
 
+    fn absorb_usage(&mut self, chunk: &Value) {
+        let Some(u) = chunk.get("usage") else { return };
+        if let Some(v) = u.get("prompt_tokens").and_then(|v| v.as_i64()) {
+            let read = u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            let write = u
+                .pointer("/prompt_tokens_details/cache_creation_tokens")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                .max(0);
+            // Anthropic input_tokens is the fresh leg only; cache
+            // read/write ride beside it, never summed into it.
+            if u.get("prompt_tokens_details").is_some() {
+                self.cache_read_tokens = read;
+                self.cache_write_tokens = write;
+            }
+            self.input_tokens = (v - self.cache_read_tokens - self.cache_write_tokens).max(0);
+        }
+        if let Some(v) = u.get("completion_tokens").and_then(|v| v.as_i64()) {
+            self.output_tokens = v;
+        }
+    }
+
+    fn claude_usage(&self) -> Value {
+        let mut usage = json!({
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+        });
+        if self.cache_read_tokens > 0 {
+            usage["cache_read_input_tokens"] = json!(self.cache_read_tokens);
+        }
+        if self.cache_write_tokens > 0 {
+            usage["cache_creation_input_tokens"] = json!(self.cache_write_tokens);
+        }
+        usage
+    }
+
     fn close_reasoning(&mut self, out: &mut Vec<(String, Value)>) {
         if self.reasoning_started && !self.reasoning_closed {
+            if let Some(sig) = self.pending_signature.take() {
+                out.push((
+                    "content_block_delta".into(),
+                    json!({"type": "content_block_delta", "index": self.reasoning_index,
+                           "delta": {"type": "signature_delta", "signature": sig}}),
+                ));
+            }
             out.push((
                 "content_block_stop".into(),
                 json!({"type": "content_block_stop", "index": self.reasoning_index}),
@@ -354,14 +406,20 @@ impl ClaudeToOpenaiStream {
                     .pointer("/message/usage/cache_creation_input_tokens")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
+                self.output_tokens = data
+                    .pointer("/message/usage/output_tokens")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
                 let cid = self.cid();
-                vec![openai_chunk(
+                let mut chunk = openai_chunk(
                     &cid,
                     self.created,
                     &self.model,
                     json!({"role": "assistant", "content": ""}),
                     None,
-                )]
+                );
+                chunk["usage"] = self.openai_usage();
+                vec![chunk]
             }
             "content_block_start" => {
                 let idx = data.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
@@ -410,8 +468,22 @@ impl ClaudeToOpenaiStream {
                         None,
                     )];
                 }
+                let signature = data
+                    .pointer("/content_block/signature")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string);
                 self.block_type.insert(idx, btype);
-                Vec::new()
+                match signature {
+                    Some(sig) => vec![openai_chunk(
+                        &self.cid(),
+                        self.created,
+                        &self.model,
+                        json!({"signature": sig}),
+                        None,
+                    )],
+                    None => Vec::new(),
+                }
             }
             "content_block_delta" => {
                 let idx = data.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
@@ -527,6 +599,18 @@ impl ClaudeToOpenaiStream {
                 {
                     self.output_tokens = ot;
                 }
+                if let Some(cr) = data
+                    .pointer("/usage/cache_read_input_tokens")
+                    .and_then(|x| x.as_i64())
+                {
+                    self.cache_read_tokens = cr;
+                }
+                if let Some(cw) = data
+                    .pointer("/usage/cache_creation_input_tokens")
+                    .and_then(|x| x.as_i64())
+                {
+                    self.cache_write_tokens = cw;
+                }
                 Vec::new()
             }
             "message_stop" => {
@@ -534,18 +618,7 @@ impl ClaudeToOpenaiStream {
                 // and never sent, so streamed Claude turns reported no
                 // token usage to OpenAI clients (and prompt_tokens must
                 // include cache tokens, as in the non-streaming lane).
-                let prompt = self.input_tokens
-                    + self.cache_read_tokens
-                    + self.cache_write_tokens;
-                let mut usage = json!({
-                    "prompt_tokens": prompt,
-                    "completion_tokens": self.output_tokens,
-                    "total_tokens": prompt + self.output_tokens,
-                });
-                if self.cache_read_tokens > 0 {
-                    usage["prompt_tokens_details"] =
-                        json!({"cached_tokens": self.cache_read_tokens});
-                }
+                let usage = self.openai_usage();
                 let mut chunk = openai_chunk(
                     &self.cid(),
                     self.created,
@@ -576,6 +649,25 @@ impl ClaudeToOpenaiStream {
             }
             _ => Vec::new(),
         }
+    }
+
+    fn openai_usage(&self) -> Value {
+        let prompt = self.input_tokens + self.cache_read_tokens + self.cache_write_tokens;
+        let mut usage = json!({
+            "prompt_tokens": prompt,
+            "completion_tokens": self.output_tokens,
+            "total_tokens": prompt + self.output_tokens,
+        });
+        if self.cache_read_tokens > 0 || self.cache_write_tokens > 0 {
+            // cache_creation_tokens is the canonical carrier for the
+            // cache-write leg: without it history settled streamed
+            // Claude cache-write (the expensive kind) as zero.
+            usage["prompt_tokens_details"] = json!({
+                "cached_tokens": self.cache_read_tokens,
+                "cache_creation_tokens": self.cache_write_tokens,
+            });
+        }
+        usage
     }
 
     fn cid(&self) -> String {
@@ -846,6 +938,53 @@ mod api_compat_edge_tests {
         assert_eq!(stop[0]["usage"]["total_tokens"], 107);
         assert_eq!(
             stop[0]["usage"]["prompt_tokens_details"]["cached_tokens"], 95
+        );
+    }
+
+    #[test]
+    fn r27c_claude_stream_usage_roundtrips_cache_legs() {
+        // Upstream Anthropic stream -> canonical chunks -> Anthropic
+        // stream: input/cache_read/cache_creation must survive both
+        // legs, in message_start and message_delta alike.
+        let mut to_openai = ClaudeToOpenaiStream::new();
+        let mut to_claude = OpenaiToClaudeStream::new();
+        let mut events = Vec::new();
+        for data in [
+            json!({"type":"message_start","message":{"id":"msg_1","model":"claude-x",
+                "usage":{"input_tokens":200,"cache_creation_input_tokens":30,
+                         "cache_read_input_tokens":80,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,
+                "content_block":{"type":"thinking","thinking":"","signature":"sig-abc"}}),
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"thinking_delta","thinking":"plan"}}),
+            json!({"type":"content_block_delta","index":0,
+                "delta":{"type":"signature_delta","signature":"sig-abc"}}),
+            json!({"type":"content_block_start","index":1,
+                "content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,
+                "delta":{"type":"text_delta","text":"hi"}}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},
+                "usage":{"output_tokens":45}}),
+            json!({"type":"message_stop"}),
+        ] {
+            for chunk in to_openai.translate(&ev(data)) {
+                events.extend(to_claude.translate(&chunk, false));
+            }
+        }
+        let start = events.iter().find(|(n, _)| n == "message_start").unwrap();
+        assert_eq!(start.1["message"]["usage"]["input_tokens"], 200);
+        assert_eq!(start.1["message"]["usage"]["cache_read_input_tokens"], 80);
+        assert_eq!(start.1["message"]["usage"]["cache_creation_input_tokens"], 30);
+        let delta = events.iter().find(|(n, _)| n == "message_delta").unwrap();
+        assert_eq!(delta.1["usage"]["input_tokens"], 200);
+        assert_eq!(delta.1["usage"]["output_tokens"], 45);
+        assert_eq!(delta.1["usage"]["cache_read_input_tokens"], 80);
+        assert_eq!(delta.1["usage"]["cache_creation_input_tokens"], 30);
+        assert!(
+            events.iter().any(|(n, v)| n == "content_block_delta"
+                && v["delta"]["type"] == "signature_delta"
+                && v["delta"]["signature"] == "sig-abc"),
+            "thinking signature must survive: {events:?}"
         );
     }
 }

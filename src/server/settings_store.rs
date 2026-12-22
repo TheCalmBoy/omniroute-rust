@@ -123,6 +123,16 @@ impl SettingsStore {
         // A stored unknown strategy must not break boot (or poison every
         // later PATCH through validation): warn and fall back in memory.
         // The file is left untouched; the next successful write repairs it.
+        if let Some(canonical) =
+            crate::router::combo::legacy_strategy_migration(&settings.proxy_defaults.default_strategy)
+        {
+            tracing::warn!(
+                strategy = %settings.proxy_defaults.default_strategy,
+                canonical,
+                "stored default_strategy is a collapsed legacy name; migrating in memory"
+            );
+            settings.proxy_defaults.default_strategy = canonical.into();
+        }
         if !crate::router::combo::is_known_strategy(&settings.proxy_defaults.default_strategy) {
             tracing::warn!(
                 strategy = %settings.proxy_defaults.default_strategy,

@@ -654,7 +654,7 @@ pub fn gemini_response_to_openai(g: &Value, model: &str) -> Value {
                         text.push_str(t);
                     }
                 }
-                if let Some(media) = crate::translate::helpers::gemini_media_to_open_ai(part) {
+                if let Some(media) = crate::translate::helpers::gemini_media_to_openai(part) {
                     media_parts.push(media);
                 }
                 if let Some(fc) = part.get("functionCall") {
@@ -821,7 +821,7 @@ pub fn gemini_stream_to_openai_chunks(
                 }
                 chunks.push(openai_chunk_indexed(chunk_id, created, model, cand_index, delta, None));
             }
-            if let Some(media) = crate::translate::helpers::gemini_media_to_open_ai(part) {
+            if let Some(media) = crate::translate::helpers::gemini_media_to_openai(part) {
                 let mut delta = json!({"content": [media]});
                 if !state.role_sent {
                     delta["role"] = json!("assistant");

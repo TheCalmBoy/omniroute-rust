@@ -120,6 +120,10 @@ def seed(data_dir, accounts, models_per, history_rows, mock_port):
         "name": "loadmock",
         "api_key": "sk-load-mock",
         "baseUrl": f"http://127.0.0.1:{mock_port}/v1",
+        # Explicit internal opt-in: legacy records pointing at a
+        # loopback/LAN base without it are disabled at load
+        # (R27-A), which 404'd every chat task at warm-up.
+        "allowInternal": True,
         "models": ["load-model"],
         "synced_models": [],
         "enabled": True,

@@ -100,8 +100,9 @@ pub fn cloudflare_ai_base(base: Option<&str>, account_id: Option<&str>) -> Optio
 /// meaning "nothing stored" (parity `getOpenAICompatibleType`, upstream
 /// `open-sse/services/provider.ts:52-82`).
 ///
-/// Only `Responses` maps onto a distinct wire `Format`
-/// (`Format::OpenAIResponses`); everything else stays on `Format::OpenAI` for
+/// Only `Responses` maps onto a distinct wire `ProviderFormat`
+/// (`ProviderFormat::OpenAIResponses`); everything else stays on
+/// `ProviderFormat::OpenAI` for
 /// now, but the resolved value is kept on `RegistryEntry` so the URL builder
 /// can key off the embeddings / audio / images / custom-json endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -210,9 +211,12 @@ pub fn get_openai_compatible_type(
     StoredCompatApiType::Chat
 }
 
-/// Wire format spoken by the provider upstream.
+/// Wire format spoken by the provider upstream. Named distinctly
+/// from the inbound `crate::format::Format`: the two enums share
+/// variant names, so an unqualified `Format` was ambiguous at
+/// every import site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Format {
+pub enum ProviderFormat {
     OpenAI,
     OpenAIResponses,
     Claude,
@@ -253,13 +257,13 @@ pub fn build_openai_compatible_url(
     format!("{normalized}{path}")
 }
 
-impl Format {
+impl ProviderFormat {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Format::OpenAI => "openai",
-            Format::OpenAIResponses => "openai-responses",
-            Format::Claude => "claude",
-            Format::Gemini => "gemini",
+            ProviderFormat::OpenAI => "openai",
+            ProviderFormat::OpenAIResponses => "openai-responses",
+            ProviderFormat::Claude => "claude",
+            ProviderFormat::Gemini => "gemini",
         }
     }
 
@@ -273,6 +277,11 @@ impl Format {
         }
     }
 }
+
+/// Compatibility alias for the pre-rename name. The seed table in
+/// `build_static_registry` still spells `Format::…`; migrate those
+/// lines when the table is next touched, then delete this alias.
+pub type Format = ProviderFormat;
 
 /// Where the credential goes (parity with `authHeader` variants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,7 +304,7 @@ pub enum AuthType {
 pub struct RegistryEntry {
     pub id: String,
     pub aliases: Vec<String>,
-    pub format: Format,
+    pub format: ProviderFormat,
     pub base_url: String,
     pub auth_header: AuthHeader,
     pub auth_type: AuthType,
@@ -337,9 +346,38 @@ pub struct RegistryEntry {
     pub requires_base_url: bool,
 }
 
+impl RegistryEntry {
+    /// Honest seed classification for catalog surfaces: a provider with
+    /// no seeded models is a probe-able hint (add a credential, then
+    /// probe/sync discovers the real roster), never a fake model list.
+    /// Every registered provider classifies into exactly one of these;
+    /// `seed_classification_covers_every_provider` pins that.
+    pub fn seed_classification(&self) -> &'static str {
+        if !self.default_models.is_empty() {
+            "seeded"
+        } else if self.requires_base_url {
+            "operator-supplied"
+        } else {
+            "probeable-hint"
+        }
+    }
+
+    /// Human label for `seed_classification`, for catalog UIs to render
+    /// as-is instead of inventing copy per surface.
+    pub fn seed_label(&self) -> &'static str {
+        match self.seed_classification() {
+            "seeded" => "Seeded models",
+            "operator-supplied" => {
+                "Operator-supplied endpoint — set its base URL, then probe/sync to discover models"
+            }
+            _ => "No seeded models — add a key and probe/sync to discover models",
+        }
+    }
+}
+
 fn entry(
     id: &str,
-    format: Format,
+    format: ProviderFormat,
     base_url: &str,
     auth_header: AuthHeader,
     models: &[&str],
@@ -941,8 +979,6 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
     caps
 }
 
-/// Build the static registry table (146 plain-HTTP API-key providers extracted
-/// from the original ~240-entry registry; the rest need oauth/cookie/web
 /// Build the static registry table: HTTP API-key providers plus Codex and
 /// Antigravity subscription OAuth. Other providers may still need cookie/web
 /// executors, stdio/websocket transports, custom key headers or non-HTTP
@@ -988,7 +1024,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     e.url_suffix = "?beta=true";
     e.extra_headers
         .push(("anthropic-version".into(), "2023-06-01".into()));
-    e.aliases = vec!["claude".into(), "anthropic".into()];
+    e.aliases = vec!["claude".into()];
     v.push(e);
 
     let mut e = entry(
@@ -1011,7 +1047,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     // executors. Oauth here only bought the OAuth breaker profile
     // (fixed 60s rate-limit cooldown instead of honouring Retry-After).
     e.auth_type = AuthType::ApiKey;
-    e.aliases = vec!["gpt".into(), "openai".into()];
+    e.aliases = vec!["gpt".into()];
     v.push(e);
 
     let mut e = entry(
@@ -3938,8 +3974,11 @@ mod tests {
 
     /// No registry default model may be marked retired/discontinued in
     /// the free-catalog baseline unless allowlisted here with a reason.
-    /// The baseline flag records a free offer ending, which is not by
-    /// itself an upstream model retirement: paid catalog seeds stay,
+    /// Baseline `discontinued` = freeType discontinued = free offer
+    /// retired (tools/free-catalog/generate.py), NOT model gone.
+    /// Never prune seeds on that label alone (2026-12-22: 92 paid
+    /// seeds nearly deleted); prune needs model-level evidence.
+    /// Paid catalog seeds stay,
     /// but each such provider is named so a new one cannot slip in.
     /// The first default is the probe model, so it gets the stricter
     /// rule: when the baseline has any active model for the provider,
@@ -4030,6 +4069,37 @@ mod tests {
             .collect();
         for model in &groq.default_models {
             assert!(groq_active.contains(&model.as_str()), "groq/{model} not active in baseline");
+        }
+    }
+    /// Every registered provider carries an honest seed classification,
+    /// and zero-model providers are labelled probe-able hints (or
+    /// operator-supplied), never seeded. A new seed entry that fits no
+    /// class, or a label drift, fails here.
+    #[test]
+    fn seed_classification_covers_every_provider() {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for entry in static_registry() {
+            let class = entry.seed_classification();
+            assert!(
+                matches!(class, "seeded" | "probeable-hint" | "operator-supplied"),
+                "{} classified {class}",
+                entry.id
+            );
+            assert!(!entry.seed_label().is_empty(), "{} has no seed label", entry.id);
+            if entry.default_models.is_empty() {
+                assert_ne!(class, "seeded", "{} seeds nothing but claims seeded", entry.id);
+            } else {
+                assert_eq!(class, "seeded", "{} seeds models but is {class}", entry.id);
+            }
+            if entry.requires_base_url && entry.default_models.is_empty() {
+                assert_eq!(class, "operator-supplied", "{}", entry.id);
+            }
+            *counts.entry(class).or_default() += 1;
+        }
+        // All three classes are real today; a class emptying out means
+        // the label contract changed and catalog copy must follow.
+        for class in ["seeded", "probeable-hint", "operator-supplied"] {
+            assert!(counts.get(class).copied().unwrap_or(0) > 0, "no {class} providers");
         }
     }
 }

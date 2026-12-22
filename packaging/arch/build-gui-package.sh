@@ -55,6 +55,8 @@ runuser -u builder -- bash -c 'cd "$1" && makepkg --printsrcinfo > .SRCINFO' _ "
 # official repos; the release attaches both packages together.
 pacman -U --noconfirm -dd "$pkgfile"
 test -x /usr/bin/omniroute-gui
+# The shell must identify its build without launching the GUI.
+omniroute-gui --version | grep -E '^omniroute-gui [0-9]+\.[0-9]+\.[0-9]+$'
 test -f /usr/share/applications/omniroute-gui.desktop
 # The icon is a 512x512 PNG; it must land in the 512x512 slot.
 test -f /usr/share/icons/hicolor/512x512/apps/omniroute-gui.png

@@ -1260,8 +1260,5 @@ pub fn snapshot_for(credential: &str) -> Option<std::sync::Arc<crate::opencode_q
 
 /// Wall clock in ms.
 pub fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }

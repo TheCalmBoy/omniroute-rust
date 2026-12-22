@@ -300,7 +300,7 @@ fn usage_from_value_raw(v: &serde_json::Value) -> TokenUsage {
                 prompt,
                 completion,
                 cache_read: cached,
-                cache_write: 0,
+                cache_write: get(&details, "cache_creation_tokens"),
                 reasoning: get(&comp_details, "reasoning_tokens"),
                 neurons: u.get("neurons").and_then(|n| n.as_f64()).unwrap_or(0.0),
             };
@@ -1150,7 +1150,7 @@ impl AppState {
         capabilities
     }
 
-    pub fn format_for_model(&self, provider: &str, model: &str) -> crate::registry::Format {
+    pub fn format_for_model(&self, provider: &str, model: &str) -> crate::registry::ProviderFormat {
         let base = self.registry.format_for_model(provider, model);
         self.provider_connections.with_connections(|connections| {
             let mut format = base;
@@ -1162,7 +1162,7 @@ impl AppState {
                     if let Some(candidate) = metadata
                         .format
                         .as_deref()
-                        .and_then(crate::registry::Format::parse)
+                        .and_then(crate::registry::ProviderFormat::parse)
                     {
                         return candidate;
                     }
@@ -1170,13 +1170,80 @@ impl AppState {
                 if let Some(candidate) = connection
                     .api_type
                     .as_deref()
-                    .and_then(crate::registry::Format::parse)
+                    .and_then(crate::registry::ProviderFormat::parse)
                 {
                     format = candidate;
                 }
             }
             format
         })
+    }
+
+    /// Batch form of `capabilities_for_model` + `format_for_model` for
+    /// one provider's model list: ONE scan of the connection store
+    /// instead of two full scans (plus two lock acquisitions) per
+    /// model. At 500 connections x 20k models the per-model scans made
+    /// `/v1/models` rebuild superlinear (3.6-8.9 s, 762 MB HWM,
+    /// R27-G G3). Semantics match the per-model pair exactly:
+    /// metadata applies in connection order, the first metadata format
+    /// wins, else the last connection api_type, else registry format;
+    /// operator overrides apply last.
+    pub fn capabilities_and_formats_for_provider(
+        &self,
+        provider: &str,
+        models: &[String],
+    ) -> Vec<(crate::registry::ModelCapabilities, crate::registry::Format)> {
+        let mut caps: Vec<crate::registry::ModelCapabilities> = models
+            .iter()
+            .map(|m| crate::registry::capabilities(provider, m))
+            .collect();
+        let mut formats: Vec<Option<crate::registry::Format>> = vec![None; models.len()];
+        let mut api_type_format: Option<crate::registry::Format> = None;
+        let mut index: std::collections::HashMap<&str, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (i, m) in models.iter().enumerate() {
+            index.entry(m.as_str()).or_default().push(i);
+        }
+        self.provider_connections.with_connections(|connections| {
+            for connection in connections {
+                if !connection.enabled || connection.provider != provider {
+                    continue;
+                }
+                if let Some(candidate) = connection
+                    .api_type
+                    .as_deref()
+                    .and_then(crate::registry::Format::parse)
+                {
+                    api_type_format = Some(candidate);
+                }
+                for (model, metadata) in &connection.model_metadata {
+                    if let Some(indices) = index.get(model.as_str()) {
+                        for &i in indices {
+                            caps[i].apply_metadata(metadata);
+                            if formats[i].is_none() {
+                                formats[i] = metadata
+                                    .format
+                                    .as_deref()
+                                    .and_then(crate::registry::Format::parse);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        caps.into_iter()
+            .enumerate()
+            .map(|(i, mut capabilities)| {
+                let model = &models[i];
+                if let Some(metadata) = self.capability_overrides.get(provider, model) {
+                    capabilities.apply_metadata(&metadata);
+                }
+                let format = formats[i]
+                    .or(api_type_format)
+                    .unwrap_or_else(|| self.registry.format_for_model(provider, model));
+                (capabilities, format)
+            })
+            .collect()
     }
 
     pub fn model_is_hidden(&self, provider: &str, model: &str) -> bool {

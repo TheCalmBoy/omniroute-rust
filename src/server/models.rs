@@ -31,10 +31,33 @@ fn visible_combo_candidates(state: &AppState, name: &str) -> Vec<crate::router::
 }
 
 fn combo_capabilities(state: &AppState, name: &str) -> Vec<crate::registry::ModelCapabilities> {
-    visible_combo_candidates(state, name)
-        .iter()
-        .map(|candidate| state.capabilities_for_model(&candidate.provider, &candidate.model))
-        .collect()
+    candidates_capabilities(state, &visible_combo_candidates(state, name))
+}
+
+/// Capabilities for a candidate list with one connection-store scan
+/// per distinct provider (batch API), preserving candidate order.
+/// Per-candidate scans made auto/* combos O(candidates x connections).
+fn candidates_capabilities(
+    state: &AppState,
+    candidates: &[crate::router::combo::Candidate],
+) -> Vec<crate::registry::ModelCapabilities> {
+    let mut by_provider: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (i, candidate) in candidates.iter().enumerate() {
+        by_provider.entry(candidate.provider.as_str()).or_default().push(i);
+    }
+    let mut out: Vec<Option<crate::registry::ModelCapabilities>> =
+        (0..candidates.len()).map(|_| None).collect();
+    for (provider, indices) in by_provider {
+        let models: Vec<String> = indices.iter().map(|&i| candidates[i].model.clone()).collect();
+        for (slot, (caps, _format)) in indices
+            .into_iter()
+            .zip(state.capabilities_and_formats_for_provider(provider, &models))
+        {
+            out[slot] = Some(caps);
+        }
+    }
+    out.into_iter().map(|caps| caps.expect("every candidate resolved")).collect()
 }
 
 /// Vision/pdf/context for one combo from a single candidate resolve.
@@ -109,11 +132,11 @@ fn reasoning_compat(state: &AppState, provider: &str, model: &str, reasoning: bo
         return Value::Null;
     }
     match state.format_for_model(provider, model) {
-        crate::registry::Format::OpenAI if provider == "openrouter" => json!({
+        crate::registry::ProviderFormat::OpenAI if provider == "openrouter" => json!({
             "supportsReasoningEffort": true,
             "thinkingFormat": "openrouter"
         }),
-        crate::registry::Format::OpenAI => json!({
+        crate::registry::ProviderFormat::OpenAI => json!({
             "supportsReasoningEffort": true,
             "thinkingFormat": "openai"
         }),
@@ -169,8 +192,26 @@ fn models_etag(bytes: &[u8]) -> String {
     format!("\"{:016x}\"", hasher.finish())
 }
 
-fn models_response(headers: &HeaderMap, body: Vec<u8>, etag: &str) -> axum::response::Response {
+fn models_response(
+    headers: &HeaderMap,
+    body: bytes::Bytes,
+    etag: &str,
+    gzip: bool,
+) -> axum::response::Response {
+    // Bytes is reference-counted: serving the cached 14.8 MB body at
+    // 500 connections used to clone it per request (16 clients ->
+    // hundreds of MB transient, R27-G G3). Now a hit is an Arc bump.
     let mut resp = axum::response::Response::new(axum::body::Body::from(body));
+    resp.headers_mut().insert(
+        axum::http::header::VARY,
+        axum::http::HeaderValue::from_static("Accept-Encoding"),
+    );
+    if gzip {
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_ENCODING,
+            axum::http::HeaderValue::from_static("gzip"),
+        );
+    }
     resp.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
@@ -198,6 +239,42 @@ fn models_response(headers: &HeaderMap, body: Vec<u8>, etag: &str) -> axum::resp
     resp
 }
 
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|value| {
+            value.split(',').any(|token| {
+                let mut parts = token.split(';');
+                let name = parts.next().unwrap_or("").trim();
+                let q = parts
+                    .filter_map(|param| {
+                        let (key, value) = param.trim().split_once('=')?;
+                        key.trim()
+                            .eq_ignore_ascii_case("q")
+                            .then(|| value.trim().parse::<f32>().ok())
+                            .flatten()
+                    })
+                    .next()
+                    .unwrap_or(1.0);
+                name.eq_ignore_ascii_case("gzip") && q > 0.0
+            })
+        })
+}
+
+/// Gzip a models body for the cached variant. Only worth it above a
+/// small threshold; JSON model lists compress ~8-10x, turning the
+/// 14.8 MB / 500-connection body into ~1.5 MB on the wire.
+fn gzip_models_body(body: &[u8]) -> Option<bytes::Bytes> {
+    if body.len() < 16 * 1024 {
+        return None;
+    }
+    use std::io::Write as _;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(body).ok()?;
+    encoder.finish().ok().map(bytes::Bytes::from)
+}
+
 pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
     // `/v1/models` is part of the client-facing OpenAI contract. Dashboard
     // sessions may read it too, but ordinary client API keys (including SDKs,
@@ -207,7 +284,10 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             return e.into();
         }
     }
-    let mut data: Vec<Value> = Vec::new();
+    // Rows are pre-serialized JSON strings, not a Value tree: at
+    // 20k models the tree was several times the 14.8 MB body and a
+    // major share of the 762 MB rebuild HWM (R27-G G3).
+    let mut data: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     // A restricted key sees only its allow lists — the same verdict the request
     // path applies, so what a picker shows matches what it can actually call.
@@ -222,16 +302,47 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     let generation = state
         .models_cache_generation
         .load(std::sync::atomic::Ordering::SeqCst);
-    if let Some((at, body)) = state
-        .dashboard_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&cache_key)
-        .cloned()
-    {
+    // Scope the lookup: a MutexGuard temporary in an `if let`
+    // scrutinee lives for the whole block, and the gzip arm below
+    // locks dashboard_cache again — self-deadlock on every cache
+    // hit from a gzip client (the 30m CI test-suite timeouts).
+    let cached = {
+        state
+            .dashboard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+    };
+    if let Some((at, body)) = cached {
         if at.elapsed() < MODELS_CACHE_TTL {
+            if accepts_gzip(&headers) {
+                let gzip_key = format!("{cache_key}:gzip");
+                let cached_gzip = state
+                    .dashboard_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&gzip_key)
+                    .cloned()
+                    .filter(|(at, _)| at.elapsed() < MODELS_CACHE_TTL)
+                    .map(|(_, body)| body);
+                let gz = match cached_gzip {
+                    Some(gz) => Some(gz),
+                    None => gzip_models_body(&body).inspect(|gz| {
+                        state
+                            .dashboard_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(gzip_key, (std::time::Instant::now(), gz.clone()));
+                    }),
+                };
+                if let Some(gz) = gz {
+                    let etag = format!("\"{}-gzip\"", models_etag(&body).trim_matches('"'));
+                    return models_response(&headers, gz, &etag, true);
+                }
+            }
             let etag = models_etag(&body);
-            return models_response(&headers, body.to_vec(), &etag);
+            return models_response(&headers, body, &etag, false);
         }
     }
     let model_filter = |m: &str| -> bool {
@@ -257,9 +368,12 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     // default is the plain full-id check.
     let push_models = |id: &str,
                        models: Vec<String>,
-                       data: &mut Vec<Value>,
+                       data: &mut Vec<String>,
                        seen: &mut std::collections::HashSet<String>,
                        admitted: &dyn Fn(&str) -> bool| {
+        // Filter/dedupe first, then resolve capabilities+formats for
+        // the whole provider list in one connection-store scan.
+        let mut accepted: Vec<String> = Vec::new();
         for m in models {
             // Judge on the full `provider/model` id — the same shape the
             // request path and the allow list use. A bare allow-list entry
@@ -269,11 +383,14 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 continue;
             }
             let full = format!("{id}/{m}");
-            if !seen.insert(full.clone()) {
+            if !seen.insert(full) {
                 continue;
             }
-            let caps = state.capabilities_for_model(id, &m);
-            let model_format = state.format_for_model(id, &m);
+            accepted.push(m);
+        }
+        let resolved = state.capabilities_and_formats_for_provider(id, &accepted);
+        for (m, (caps, model_format)) in accepted.into_iter().zip(resolved) {
+            let full = format!("{id}/{m}");
             let free_lane = crate::opencode_free::is_free_lane_provider(id)
                 && crate::opencode_free::decide(&m, id).allowed;
             let free = free_lane || crate::router::combo::is_free_model_with(&merged_free, id, &m);
@@ -287,7 +404,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             } else {
                 format!("{prefix}/{m}")
             };
-            data.push(json!({
+            data.push(serde_json::to_string(&json!({
                 "id": full,
                 "object": "model",
                 "created": gateway_started_secs(),
@@ -320,7 +437,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "kind": caps.kind,
                 "free": free,
                 "freeLane": free_lane,
-            }));
+            })).unwrap_or_default());
         }
     };
     // One state-aware source of truth: this includes static config plus
@@ -436,10 +553,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             if candidates.is_empty() {
                 continue;
             }
-            let caps: Vec<crate::registry::ModelCapabilities> = candidates
-                .iter()
-                .map(|c| state.capabilities_for_model(&c.provider, &c.model))
-                .collect();
+            let caps = candidates_capabilities(&state, &candidates);
             let context_length = caps.iter().filter(|c| c.context_known).map(|c| c.context_window).max();
             let combo_vision = combo_tri_state(&caps, |c| {
                 c.vision_known.then_some(c.supports_vision)
@@ -457,7 +571,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             if combo_vision == Some(true) { input.push("image".into()); }
             if combo_pdf == Some(true) { input.push("pdf".into()); }
             let max_tokens = caps.iter().filter(|c| c.output_known).map(|c| c.max_output_tokens).max();
-            data.push(json!({
+            data.push(serde_json::to_string(&json!({
                 "id": name,
                 "object": "model",
                 "created": gateway_started_secs(),
@@ -484,12 +598,19 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 "supportsStructuredOutput": combo_tri_state(&caps, |c| c.supports_structured_output),
                 "supports_structured_output": combo_tri_state(&caps, |c| c.supports_structured_output),
                 "isCombo": true,
-            }));
+            })).unwrap_or_default());
         }
     }
-    let body = json!({"object": "list", "data": data});
-    let bytes = serde_json::to_vec(&body).unwrap_or_default();
+    let bytes = bytes::Bytes::from(format!(
+        "{{\"object\":\"list\",\"data\":[{}]}}",
+        data.join(",")
+    ));
     let etag = models_etag(&bytes);
+    let gz = if accepts_gzip(&headers) {
+        gzip_models_body(&bytes)
+    } else {
+        None
+    };
     {
         let mut cache = state
             .dashboard_cache
@@ -506,15 +627,24 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             == generation
         {
             cache.insert(
-            cache_key,
-                (
-                    std::time::Instant::now(),
-                    bytes::Bytes::copy_from_slice(&bytes),
-                ),
+                cache_key.clone(),
+                (std::time::Instant::now(), bytes.clone()),
             );
+            if let Some(gz) = &gz {
+                cache.insert(
+                    format!("{cache_key}:gzip"),
+                    (std::time::Instant::now(), gz.clone()),
+                );
+            }
         }
     }
-    models_response(&headers, bytes, &etag)
+    match gz {
+        Some(gz) => {
+            let gzip_etag = format!("\"{}-gzip\"", etag.trim_matches('"'));
+            models_response(&headers, gz, &gzip_etag, true)
+        }
+        None => models_response(&headers, bytes, &etag, false),
+    }
 }
 
 /// `GET /v1/models/{id}` — one model object from the same listing the
@@ -528,6 +658,7 @@ pub async fn get_one(
     // before the internal list call, then validate the row itself.
     let mut inner_headers = headers.clone();
     inner_headers.remove(axum::http::header::IF_NONE_MATCH);
+    inner_headers.remove(axum::http::header::ACCEPT_ENCODING);
     let resp = list(State(state), inner_headers).await.into_response();
     if resp.status() != axum::http::StatusCode::OK {
         return resp;
@@ -535,7 +666,7 @@ pub async fn get_one(
     let bytes = match axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await {
         Ok(b) => b,
         Err(_) => {
-            return crate::errors::ApiError::new(500, "model listing unavailable")
+            return crate::errors::ApiError::internal_error("model listing unavailable")
                 .into_response()
         }
     };
@@ -552,9 +683,9 @@ pub async fn get_one(
         .cloned();
     match found {
         Some(row) => {
-            let bytes = serde_json::to_vec(&row).unwrap_or_default();
+            let bytes = bytes::Bytes::from(serde_json::to_vec(&row).unwrap_or_default());
             let etag = models_etag(&bytes);
-            models_response(&headers, bytes, &etag)
+            models_response(&headers, bytes, &etag, false)
         }
         None => {
             let mut e = crate::errors::ApiError::new(
@@ -672,7 +803,9 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
     let mut data: Vec<Value> = Vec::new();
     for id in state.providers_with_keys() {
         let Some(entry) = state.registry.get(&id) else { continue };
-        let connected = state.api_key_for(&id).is_some()
+        let keyless = crate::opencode_free::is_free_lane_provider(&id);
+        let connected = keyless
+            || state.api_key_for(&id).is_some()
             || state
                 .provider_connections
                 .all_unmasked()
@@ -702,6 +835,9 @@ pub async fn providers(State(state): State<Arc<AppState>>, headers: HeaderMap) -
             "authType": format!("{:?}", entry.auth_type).to_lowercase(),
             "isLocal": entry.is_local,
             "hasKey": state.api_key_for(&id).is_some(),
+            "keyless": keyless,
+            "seedClassification": entry.seed_classification(),
+            "seedLabel": entry.seed_label(),
             "connected": connected,
             "inFlight": snapshot.as_ref().map(|(_, i, _)| *i).unwrap_or(0),
             "cooldownMs": snapshot.as_ref().map(|(_, _, c)| *c).unwrap_or(0),
@@ -828,10 +964,7 @@ pub async fn quotas(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
 }
 
 fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 /// Operator-facing label and `anonymous` flag for one budget bucket view.
@@ -1307,7 +1440,7 @@ fn account_quota_groups(state: &Arc<AppState>) -> Vec<Value> {
             let windows = state
                 .ratelimit
                 .observed_windows(&conn.provider, now_ms() as u64);
-            let learned = windows.iter().any(|w| !w["limitLower"].is_null());
+            let learned = windows.iter().any(|w| w["learned"] == true);
             rows.push(json!({
                 "credential": Value::Null,
                 "accounts": [{"account": if conn.name.is_empty() { conn.id.clone() } else { conn.name.clone() }, "connectionId": conn.id, "provider": conn.provider}],
@@ -1372,7 +1505,18 @@ pub async fn combos(State(state): State<Arc<AppState>>, headers: HeaderMap) -> i
         let combo_pdf = caps.iter().any(|cap| cap.supports_pdf);
         json!({
             "name": name,
-            "strategy": strategy.unwrap_or_else(|| "priority".into()),
+            // Stored spelling preserved verbatim; canonicalStrategy is
+            // what it routes as after legacy collapse, and
+            // strategyMigratedFrom names the legacy spelling when the
+            // two differ (Eli renders the migration, never a silent
+            // rewrite).
+            "strategy": strategy.clone().unwrap_or_else(|| "priority".into()),
+            "canonicalStrategy": crate::router::combo::normalize_strategy(
+                strategy.as_deref().unwrap_or("priority"),
+            ),
+            "strategyMigratedFrom": strategy
+                .as_deref()
+                .filter(|s| crate::router::combo::legacy_strategy_migration(s).is_some()),
             "providers": providers,
             "models": models,
             "targets": targets,
@@ -1654,7 +1798,7 @@ pub async fn compression_config_update(
     let b: CompressionUpdate = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
         Err(_) => {
-            return crate::errors::ApiError::new(400, "invalid JSON body").into();
+            return crate::errors::ApiError::bad_request("invalid JSON body").into();
         }
     };
     let mut errors: Vec<String> = Vec::new();
@@ -2035,7 +2179,7 @@ mod tests {
 
     #[test]
     fn models_etag_revalidates_weak_and_list_forms() {
-        let body = br#"{"object":"list","data":[]}"#.to_vec();
+        let body = bytes::Bytes::from_static(br#"{"object":"list","data":[]}"#);
         let etag = models_etag(&body);
         for header in [
             etag.clone(),
@@ -2048,7 +2192,7 @@ mod tests {
                 axum::http::header::IF_NONE_MATCH,
                 header.parse().unwrap(),
             );
-            let resp = models_response(&headers, body.clone(), &etag);
+            let resp = models_response(&headers, body.clone(), &etag, false);
             assert_eq!(resp.status(), axum::http::StatusCode::NOT_MODIFIED, "{header}");
         }
         let mut headers = axum::http::HeaderMap::new();
@@ -2057,9 +2201,27 @@ mod tests {
             "\"stale\"".parse().unwrap(),
         );
         assert_eq!(
-            models_response(&headers, body, &etag).status(),
+            models_response(&headers, body, &etag, false).status(),
             axum::http::StatusCode::OK
         );
+    }
+
+    #[test]
+    fn models_gzip_variant_only_for_large_bodies_and_gzip_clients() {
+        use super::{accepts_gzip, gzip_models_body};
+        assert!(gzip_models_body(b"small").is_none());
+        let large = vec![b'x'; 64 * 1024];
+        let gz = gzip_models_body(&large).expect("large body gzips");
+        assert!(gz.len() < large.len() / 10, "repetitive JSON compresses hard");
+        let mut headers = axum::http::HeaderMap::new();
+        assert!(!accepts_gzip(&headers));
+        headers.insert(axum::http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        assert!(accepts_gzip(&headers));
+        headers.insert(
+            axum::http::header::ACCEPT_ENCODING,
+            "gzip;q=0, br".parse().unwrap(),
+        );
+        assert!(!accepts_gzip(&headers), "q=0 refuses gzip");
     }
 
     #[test]

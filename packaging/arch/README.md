@@ -13,8 +13,10 @@ Two channels ship the same gateway; pick one, do not mix them:
 - **GitHub releases**: `omniroute-rust-bin` + `omniroute-rust-gui`
   attached to version tags, plus the Linux tarball. The two gateway
   packages conflict by name, so switching channels is a clean
-  replacement; each channel's GUI depends on that channel's gateway
-  package.
+  replacement. Both gateway packages provide the versioned virtual
+  `omniroute=$pkgver` and both GUIs depend on `omniroute>=$pkgver`, so
+  either channel's GUI installs against either channel's gateway —
+  mixing channels is no longer mutually uninstallable.
 
 ## Install from the binary repo
 

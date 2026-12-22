@@ -1284,7 +1284,7 @@ async fn auto_free_combo_routes_to_discovered_free_models_only() {
         .filter_map(|m| m["id"].as_str())
         .collect();
     assert!(ids.contains(&"auto/free"), "catalog: {ids:?}");
-    assert!(ids.contains(&"auto/best-free"), "catalog: {ids:?}");
+    assert!(!ids.contains(&"auto/best-free"), "legacy auto ids collapsed: {ids:?}");
 
     // A request to auto/free lands on the free-lane model, non-streaming.
     let resp = post_json(
@@ -2720,10 +2720,17 @@ async fn model_catalog_refresh_endpoint_updates_model_capabilities() {
             .unwrap(),
     );
 
-    // before the refresh the model is unknown to the catalog (open access:
-    // this state configures no gateway key)
-    let listed = client.get(format!("{gw}/v1/models")).send().await.unwrap();
-    assert_eq!(listed.status(), 200, "model listing reachable without a key");
+    // before the refresh the model is unknown to the catalog (operator
+    // session: inference requires a key or session, even for /v1/models)
+    let listed = client
+        .get(format!("{gw}/v1/models"))
+        .header("authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(listed.status(), 200, "model listing reachable with operator session");
+    let unauth = client.get(format!("{gw}/v1/models")).send().await.unwrap();
+    assert_eq!(unauth.status(), 401, "model listing refused without a key");
     let models: Value = listed.json().await.unwrap();
     let before = models["data"]
         .as_array()
@@ -2746,6 +2753,7 @@ async fn model_catalog_refresh_endpoint_updates_model_capabilities() {
 
     let models = client
         .get(format!("{gw}/v1/models"))
+        .header("authorization", format!("Bearer {token}"))
         .send()
         .await
         .unwrap()
@@ -3261,7 +3269,7 @@ async fn expired_api_keys_are_refused_everywhere() {
         .json(&json!({"model": "openai-compatible-beta/mock-model",
             "messages": [{"role": "user", "content": "hi"}]}))
         .send().await.unwrap().status();
-    assert_eq!(status, 401, "expiry must not reopen open access");
+    assert_eq!(status, 401, "expiry must not reopen inference");
 
     // An expired admin key loses management too.
     let admin = state.api_keys.create(
@@ -3844,7 +3852,8 @@ async fn models_catalog_and_count_tokens() {
         .collect();
     assert!(ids.iter().any(|i| i.starts_with("openai-compatible-beta/")), "catalog: {ids:?}");
     assert!(ids.iter().any(|i| i.contains("mock-model")), "catalog: {ids:?}");
-    assert!(ids.iter().any(|i| i == "auto/best-coding"), "built-in auto combos: {ids:?}");
+    assert!(ids.iter().any(|i| i == "auto/best") && ids.iter().any(|i| i == "auto/free"), "built-in auto combos: {ids:?}");
+    assert!(!ids.iter().any(|i| i == "auto/best-coding"), "legacy auto ids not advertised: {ids:?}");
 
     // count_tokens is a local estimation, no upstream
     let r = post_json(
@@ -4721,7 +4730,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     let model_ids: Vec<&str> = models["data"].as_array().unwrap().iter()
         .filter_map(|m| m["id"].as_str()).collect();
     assert!(model_ids.contains(&"my-chain") && model_ids.contains(&"coding-free"));
-    assert!(model_ids.contains(&"auto/best-coding"));
+    assert!(model_ids.contains(&"auto/best") && model_ids.contains(&"auto/free"));
     let my_chain = models["data"].as_array().unwrap().iter().find(|m| m["id"] == "my-chain").unwrap();
     // mock-model has no catalog/discovery/override source, so vision is
     // honestly unknown (null), never guessed from the provider family.
@@ -4769,15 +4778,15 @@ async fn dashboard_auth_and_api_keys_and_providers() {
         .header("authorization", format!("Bearer {token}"))
         .send().await.unwrap();
     let presets: Value = r.json().await.unwrap();
-    assert_eq!(presets["total"], 18, "auto-router templates");
+    assert_eq!(presets["total"], 2, "auto-router templates collapsed to best+free");
     // every template carries the catalogue metadata the page renders
     for t in presets["templates"].as_array().unwrap() {
         assert!(t["id"].as_str().unwrap().starts_with("auto/"), "id {t}");
         assert!(t["strategy"].is_string() && t["title"].is_string(), "strategy+title {t}");
         assert!(!t["tags"].as_array().unwrap().is_empty(), "tags {t}");
     }
-    assert!(presets["templates"].as_array().unwrap().iter().any(|t| t["id"] == "auto/best-coding" && t["prompt"].is_string()),
-            "best-coding carries its prompt hint");
+    assert!(presets["templates"].as_array().unwrap().iter().any(|t| t["id"] == "auto/free" && t["prompt"].is_string()),
+            "auto/free carries its prompt hint");
     // No sponsored preset rides along any more: the endpoint advertises the
     // auto-router templates only (the Kimi Coding preset and its banner were
     // removed deliberately, so its absence is the contract now).
@@ -5549,7 +5558,7 @@ async fn creating_a_connection_syncs_models_without_waiting_for_the_ttl() {
     let (mock_base, _seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config_for(dir.path(), &mock_base);
-    cfg.provider_sync_auto_update = false;
+    cfg.provider_sync_auto_update = true;
     let state = Arc::new(AppState::build(cfg));
     let app = omniroute_rust::server::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -5755,7 +5764,7 @@ async fn over_context_window_is_not_model_not_found() {
     let e = resp.json::<Value>().await.unwrap();
     assert_eq!(e["error"]["code"], "context_length_exceeded");
     let message = e["error"]["message"].as_str().unwrap();
-    assert!(message.contains("context window"), "{message}");
+    assert!(message.contains("maximum context length"), "{message}");
     assert!(message.contains("262144"), "{message}");
 
     // a genuinely unresolvable model keeps its 404

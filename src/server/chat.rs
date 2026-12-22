@@ -51,7 +51,7 @@ struct PassthroughCtx {
     endpoint: String,
     requester: Option<String>,
     /// Dashboard API-key id that admitted the request (`None` = master key
-    /// or open access). Passed to `log_request` for spend attribution and
+    /// or operator session). Passed to `log_request` for spend attribution and
     /// `noLog`, exactly like the chat funnel (#127).
     api_key_id: Option<String>,
     /// Estimated prompt tokens reserved at admission and settled when the
@@ -753,6 +753,109 @@ fn scope_allows(
     state.api_keys.admits_provider(&entry, provider)
 }
 
+/// OpenAI embeddings request -> Gemini embedContent/batchEmbedContents.
+/// Returns (sub-path, body, native model, is_batch).
+#[allow(clippy::result_large_err)]
+fn gemini_embedding_transform(
+    bytes: &[u8],
+) -> Result<(String, Bytes, String, bool), ApiError> {
+    let body: Value = serde_json::from_slice(bytes)
+        .map_err(|_| ApiError::invalid_param("body", "embeddings body must be JSON"))?;
+    let model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches("models/")
+        .to_string();
+    if model.is_empty() {
+        return Err(ApiError::invalid_param("model", "model is required"));
+    }
+    if body
+        .get("encoding_format")
+        .and_then(Value::as_str)
+        .is_some_and(|f| f != "float")
+    {
+        return Err(ApiError::unsupported_param("encoding_format", "Gemini"));
+    }
+    let texts: Vec<String> = match body.get("input") {
+        Some(Value::String(t)) if !t.is_empty() => vec![t.clone()],
+        Some(Value::Array(rows))
+            if !rows.is_empty()
+                && rows
+                    .iter()
+                    .all(|r| matches!(r, Value::String(t) if !t.is_empty())) =>
+        {
+            rows.iter()
+                .filter_map(|r| r.as_str().map(str::to_string))
+                .collect()
+        }
+        _ => {
+            return Err(ApiError::invalid_param(
+                "input",
+                "Gemini embeddings input must be a string or array of strings",
+            ))
+        }
+    };
+    let dimensions = body.get("dimensions").and_then(Value::as_u64);
+    let one = |text: &str| {
+        let mut req = serde_json::json!({
+            "model": format!("models/{model}"),
+            "content": {"parts": [{"text": text}]},
+        });
+        if let Some(d) = dimensions {
+            req["outputDimensionality"] = serde_json::json!(d);
+        }
+        req
+    };
+    let batch = texts.len() > 1;
+    let (sub, payload) = if batch {
+        (
+            format!("models/{model}:batchEmbedContents"),
+            serde_json::json!({"requests": texts.iter().map(|t| one(t)).collect::<Vec<_>>()}),
+        )
+    } else {
+        (format!("models/{model}:embedContent"), one(&texts[0]))
+    };
+    Ok((sub, Bytes::from(payload.to_string()), model, batch))
+}
+
+/// Gemini embedding response -> OpenAI embeddings shape. Usage is
+/// included only when Gemini reported it; never invented.
+fn gemini_embedding_response(body: &Value, model: &str, batch: bool) -> Option<Value> {
+    let vectors: Vec<Value> = if batch {
+        body.get("embeddings")?
+            .as_array()?
+            .iter()
+            .map(|e| e.get("values").cloned().unwrap_or(Value::Null))
+            .collect()
+    } else {
+        vec![body.pointer("/embedding/values")?.clone()]
+    };
+    if vectors.iter().any(Value::is_null) {
+        return None;
+    }
+    let data: Vec<Value> = vectors
+        .into_iter()
+        .enumerate()
+        .map(|(index, embedding)| {
+            serde_json::json!({"object": "embedding", "index": index, "embedding": embedding})
+        })
+        .collect();
+    let mut out = serde_json::json!({
+        "object": "list",
+        "data": data,
+        "model": model,
+    });
+    if let Some(total) = body
+        .pointer("/usageMetadata/totalTokenCount")
+        .and_then(Value::as_u64)
+    {
+        out["usage"] = serde_json::json!({"prompt_tokens": total, "total_tokens": total});
+    }
+    Some(out)
+}
+
 /// Required-field validation for aux surfaces, naming the parameter.
 /// Embeddings with no input used to embed "" with a 200.
 fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
@@ -817,6 +920,20 @@ fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
             need("voice", nonempty_str(body.get("voice")))
         }
         "batches" => {
+            // Anthropic message batches carry requests[] inline; the
+            // OpenAI shape carries input_file_id. Accepting only the
+            // latter made Claude batches uncreatable through the
+            // gateway even though the lane forwards them.
+            if let Some(requests) = body.get("requests") {
+                return need(
+                    "requests",
+                    matches!(requests, Value::Array(rows) if !rows.is_empty()
+                        && rows.iter().all(|r| {
+                            nonempty_str(r.get("custom_id"))
+                                && r.get("params").is_some_and(Value::is_object)
+                        })),
+                );
+            }
             need("input_file_id", nonempty_str(body.get("input_file_id")))?;
             need(
                 "endpoint",
@@ -1663,10 +1780,9 @@ async fn execute_search(
                         Some(&cand.provider),
                         last_account.clone(),
                         200,
-                        crate::state::TokenUsage {
-                            prompt: ctx.est_tokens,
-                            ..Default::default()
-                        },
+                        // Estimate settles quota above; history logs
+                        // unknown usage as unknown, not as a guess.
+                        crate::state::TokenUsage::default(),
                     );
                     state
                         .circuits
@@ -2741,10 +2857,7 @@ impl PassthroughGuard {
                     Some(&self.provider),
                     self.account.clone(),
                     self.status,
-                    crate::state::TokenUsage {
-                        prompt: self.ctx.est_tokens,
-                        ..Default::default()
-                    },
+                    crate::state::TokenUsage::default(),
                 );
             } else {
                 self.permit.release(usage.prompt, usage.completion);
@@ -2994,12 +3107,59 @@ async fn forward_passthrough_attempt(
     // Anthropic/Gemini-native providers have no OpenAI aux surface;
     // dialing {base}/embeddings there is a guaranteed nonsense 404
     // against the account. Refuse locally, naming the surface.
-    if matches!(entry.format, crate::registry::Format::Claude | crate::registry::Format::Gemini)
+    let gemini_embeddings = entry.format == crate::registry::ProviderFormat::Gemini
+        && (sub == "embeddings"
+            || (sub.starts_with("models/")
+                && (sub.contains(":embedContent")
+                    || sub.contains(":batchEmbedContents"))));
+    if matches!(entry.format, crate::registry::ProviderFormat::Claude | crate::registry::ProviderFormat::Gemini)
         && !sub.starts_with("batches")
+        && !sub.starts_with("messages/batches")
         && !sub.starts_with("files")
+        && !gemini_embeddings
     {
         ctx.log(&state, Some(&provider), None, 400, Default::default());
-        return ApiError::unsupported_param(&sub, entry.format.as_str()).into_response();
+        let mut error = ApiError::unsupported_param(&sub, entry.format.as_str());
+        error.message = format!(
+            "'/v1/{sub}' is not supported on the {} lane; choose a provider that offers it",
+            entry.format.as_str()
+        );
+        return error.into_response();
+    }
+    // Wire-shape translation for the two native aux surfaces that do
+    // exist: Anthropic batches live under /messages/batches, Gemini
+    // embeddings under models/{model}:embedContent. Both transforms
+    // are idempotent so sibling replay re-enters safely.
+    let mut sub = sub;
+    let mut bytes = bytes;
+    let mut gemini_embedding_model: Option<(String, bool)> = None;
+    if entry.format == crate::registry::Format::Claude
+        && (sub == "batches" || sub.starts_with("batches/"))
+    {
+        sub = format!("messages/{sub}");
+    }
+    if gemini_embeddings && sub != "embeddings" {
+        // Sibling replay of an already-transformed request.
+        let batch = sub.contains(":batchEmbedContents");
+        let model = sub
+            .trim_start_matches("models/")
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_string();
+        gemini_embedding_model = Some((model, batch));
+    } else if gemini_embeddings {
+        match gemini_embedding_transform(&bytes) {
+            Ok((new_sub, new_bytes, model, batch)) => {
+                sub = new_sub;
+                bytes = new_bytes;
+                gemini_embedding_model = Some((model, batch));
+            }
+            Err(e) => {
+                ctx.log(&state, Some(&provider), None, e.status, Default::default());
+                return e.into_response();
+            }
+        }
     }
     // Never dial a public provider keyless: a bare aux model resolving
     // to an unconfigured provider must 404 locally, not hit the real
@@ -3216,6 +3376,61 @@ async fn forward_passthrough_attempt(
                         .map(|v| (name.to_string(), v.to_string()))
                 })
                 .collect();
+            if let Some((model, batch)) = &gemini_embedding_model {
+                if status.is_success() {
+                    let idle = std::time::Duration::from_millis(
+                        state.effective_timeouts().stream_idle_ms.max(1),
+                    );
+                    let collected = tokio::time::timeout(idle, r.bytes()).await;
+                    let mut guard = PassthroughGuard {
+                        state: state.clone(),
+                        ctx,
+                        provider: provider.clone(),
+                        circuit_key,
+                        retry_after,
+                        account: account_label,
+                        status: status.as_u16(),
+                        permit,
+                        collected: Vec::new(),
+                        tail: Vec::new(),
+                        truncated: false,
+                        finished: false,
+                        completed: true,
+                    };
+                    return match collected {
+                        Ok(Ok(raw)) => {
+                            guard.observe(&raw);
+                            guard.finish();
+                            let parsed: Option<Value> =
+                                serde_json::from_slice(&raw).ok();
+                            let transformed = parsed
+                                .as_ref()
+                                .and_then(|v| gemini_embedding_response(v, model, *batch));
+                            let mut builder = axum::http::Response::builder()
+                                .status(status)
+                                .header("content-type", "application/json");
+                            for (name, value) in forward_response_headers {
+                                builder = builder.header(name, value);
+                            }
+                            builder
+                                .body(axum::body::Body::from(
+                                    transformed
+                                        .map(|v| v.to_string())
+                                        .unwrap_or_else(|| {
+                                            String::from_utf8_lossy(&raw).into_owned()
+                                        }),
+                                ))
+                                .unwrap()
+                        }
+                        _ => {
+                            guard.status = 502;
+                            guard.finish();
+                            ApiError::new(502, "upstream embeddings body read failed")
+                                .into_response()
+                        }
+                    };
+                }
+            }
             let guard = PassthroughGuard {
                 state: state.clone(),
                 ctx,
@@ -3318,9 +3533,10 @@ async fn forward_passthrough_attempt(
 #[cfg(test)]
 mod tests {
     use super::{
-        aux_url, extract_json_object_after, extract_multipart_model, multipart_field_count,
+        aux_url, extract_json_object_after, extract_multipart_model,
+        gemini_embedding_response, gemini_embedding_transform, multipart_field_count,
         multipart_has_field, native_model_for, rewrite_multipart_field,
-        search_combo_candidates, validate_aux_body,
+        search_combo_candidates, validate_aux_body, Value,
     };
     use serde_json::json;
 
@@ -3569,6 +3785,46 @@ mod tests {
         assert_eq!(e.param.as_deref(), Some("input"));
         let e = validate_aux_body("batches", &json!({})).unwrap_err();
         assert_eq!(e.param.as_deref(), Some("input_file_id"));
+    }
+
+    #[test]
+    fn r27c_anthropic_batches_and_gemini_embeddings_shapes() {
+        // Anthropic message-batch shape validates; malformed rows refuse.
+        assert!(validate_aux_body(
+            "batches",
+            &json!({"requests": [{"custom_id": "a", "params": {"model": "claude-x", "messages": []}}]})
+        )
+        .is_ok());
+        assert!(validate_aux_body(
+            "batches",
+            &json!({"requests": [{"params": {}}]})
+        )
+        .is_err());
+        // Gemini embeddings mapping, single and batch.
+        let (sub, body, model, batch) = gemini_embedding_transform(
+            br#"{"model":"text-embedding-004","input":"hi","dimensions":256}"#,
+        )
+        .unwrap();
+        assert_eq!(sub, "models/text-embedding-004:embedContent");
+        assert_eq!(model, "text-embedding-004");
+        assert!(!batch);
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["content"]["parts"][0]["text"], "hi");
+        assert_eq!(body["outputDimensionality"], 256);
+        let (sub, _, _, batch) = gemini_embedding_transform(
+            br#"{"model":"m","input":["a","b"]}"#,
+        )
+        .unwrap();
+        assert_eq!(sub, "models/m:batchEmbedContents");
+        assert!(batch);
+        let out = gemini_embedding_response(
+            &json!({"embedding": {"values": [0.1, 0.2]}}),
+            "m",
+            false,
+        )
+        .unwrap();
+        assert_eq!(out["data"][0]["embedding"][1], 0.2);
+        assert!(out.get("usage").is_none(), "usage must not be invented");
     }
 
     #[test]

@@ -3,8 +3,10 @@
 //!
 //! - PUBLIC (health etc.) — never here, routes are unprotected upstream.
 //! - INFERENCE (`/v1/chat|completions|messages|responses|...`): a Bearer key
-//!   is required when any key is configured (static `OMNIROUTE_API_KEY` or
-//!   dashboard-issued API keys); open access when none configured (dev).
+//!   (static `OMNIROUTE_API_KEY` or a dashboard-issued API key) or an
+//!   operator session is always required. A fresh install with no key
+//!   refuses inference with a clear error; the loopback dashboard/login
+//!   still works so the operator can create the first key.
 //! - MANAGEMENT (provider admin, logs, stats, settings, key CRUD):
 //!   accepted credentials = valid dashboard session token (`sess_*`) or an
 //!   `admin`-role API key or the static `OMNIROUTE_API_KEY`.
@@ -68,7 +70,7 @@ pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option
 
 /// Id of the dashboard API key that admitted an inference request, for
 /// spend attribution and `noLog` in `log_request`. `None` for the master
-/// key, an operator session, or open access. Resolved the same way
+/// key or an operator session. Resolved the same way
 /// `inference_requester` resolves its display name, so the log row's
 /// requester and its spend attribution can never disagree.
 pub fn inference_api_key_id(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
@@ -80,8 +82,8 @@ pub fn inference_api_key_id(state: &Arc<AppState>, headers: &HeaderMap) -> Optio
         .map(|entry| entry.id)
 }
 
-/// Inference authorization: admitted keys = managed enabled key, or the
-/// static master key; open access when none is configured (dev default).
+/// Inference authorization: admitted = operator session, managed enabled
+/// key, or the static master key. No key configured = no inference.
 pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
     if operator_session(state, headers) {
         return true;
@@ -98,10 +100,7 @@ pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
         }
         return false;
     }
-    // Open access only when keys were NEVER configured. Disabling,
-    // expiring, revoking, or corrupting every key must close inference,
-    // never silently reopen the gateway to everyone.
-    state.config.api_key.is_none() && !state.api_keys.ever_configured()
+    false
 }
 
 /// Effective client IP for lockout/default-password purposes. Forwarded
@@ -365,6 +364,14 @@ pub fn require_not_admin_key(
 pub fn require(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), crate::errors::ApiError> {
     if inference_allowed(state, headers) {
         Ok(())
+    } else if bearer(headers).is_none()
+        && state.config.api_key.is_none()
+        && !state.api_keys.ever_configured()
+    {
+        Err(crate::errors::ApiError::new(
+            401,
+            "no API key configured: inference requires an API key — create one on the dashboard API keys page (loopback login still works) or set OMNIROUTE_API_KEY to a real random key (16+ chars) and restart",
+        ))
     } else {
         Err(crate::errors::ApiError::new(401, "invalid or missing API key"))
     }
@@ -508,12 +515,18 @@ mod tests {
             Some("dashboard operator")
         );
         // A bogus session is not admitted, and an empty Bearer is
-        // treated as no credential (open-dev default applies).
+        // treated as no credential: a fresh install with no API key
+        // refuses inference (the operator session above still works,
+        // so the dashboard can create the first key).
         assert!(!inference_allowed(
             &state,
             &headers_with_bearer(Some("sess_bogus"))
         ));
-        assert!(inference_allowed(&state, &headers_with_bearer(Some(""))));
+        assert!(!inference_allowed(&state, &headers_with_bearer(Some(""))));
+        assert!(!inference_allowed(&state, &headers_with_bearer(None)));
+        let err = require(&state, &headers_with_bearer(None)).unwrap_err();
+        assert_eq!(err.status, 401);
+        assert!(err.message.contains("no API key configured"), "{}", err.message);
     }
 }
 
