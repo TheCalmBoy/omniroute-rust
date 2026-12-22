@@ -1931,6 +1931,11 @@ pub async fn proxies_enabled_put(
     let Some(enabled) = parsed.get("enabled").and_then(|v| v.as_bool()) else {
         return bad_request("enabled must be a boolean".to_string());
     };
+    if enabled != state.proxies.proxies_enabled() {
+        if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
     match state.proxies.set_proxies_enabled(enabled) {
         Ok(enabled) => {
             state.audit("proxy.enabled", format!("enabled={enabled}"), true);
@@ -1979,6 +1984,11 @@ pub async fn proxies_create(
     ) {
         state.audit("proxy.upsert", "internal pool proxy refused for admin key", false);
         return e.into();
+    }
+    if changed && proxy_affects_internal(&state, &candidate.id) {
+        if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
     }
     match state.proxies.upsert(proxy) {
         Ok(proxy) => {
@@ -2198,6 +2208,41 @@ fn id_list(body: &serde_json::Value, keys: &[&str]) -> Result<Option<Vec<String>
 /// creating one: an admin key must not route traffic through an
 /// internal exit the operator merely stored.
 #[allow(clippy::result_large_err)]
+/// Whether editing/deleting this pool proxy reroutes an internal
+/// connection (account pin, provider assignment, or global chain).
+fn proxy_affects_internal(state: &Arc<crate::server::AppState>, proxy_id: &str) -> bool {
+    let conns = state.provider_connections.all_unmasked();
+    let internal = |conn: &crate::server::providers_admin::ProviderConnection| {
+        crate::server::admin::internal_opted_in(state, conn)
+    };
+    let chain = state.proxies.upstream();
+    if chain.enabled
+        && chain.proxy_id.as_deref() == Some(proxy_id)
+        && conns.iter().any(&internal)
+    {
+        return true;
+    }
+    if state
+        .proxies
+        .provider_assignments()
+        .iter()
+        .any(|(provider, id)| {
+            id == proxy_id
+                && conns
+                    .iter()
+                    .any(|conn| conn.provider == *provider && internal(conn))
+        })
+    {
+        return true;
+    }
+    state.proxies.account_assignments().iter().any(|(conn_id, id)| {
+        id == proxy_id
+            && conns
+                .iter()
+                .any(|conn| conn.id == *conn_id && internal(conn))
+    })
+}
+
 fn pool_assignment_gate(
     state: &Arc<crate::server::AppState>,
     headers: &axum::http::HeaderMap,
@@ -2519,6 +2564,13 @@ pub async fn proxies_patch(
         );
         return e.into();
     }
+    if (changed || candidate.enabled != before.enabled)
+        && proxy_affects_internal(&state, &id)
+    {
+        if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
     match state.proxies.patch(&id, &patch) {
         Ok(proxy) => {
             state.audit("proxy.patch", format!("id={id}"), true);
@@ -2544,6 +2596,11 @@ pub async fn proxies_delete(
 ) -> Response {
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
+    }
+    if proxy_affects_internal(&state, &id) {
+        if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
     }
     let (deleted, unassigned_providers, upstream_disabled) = match state.proxies.remove(&id) {
         Ok(result) => result,
@@ -2660,11 +2717,21 @@ pub async fn upstream_put(
         Ok(chain) => chain,
         Err(error) => return bad_request(format!("invalid upstream chain: {error}")),
     };
-    if chain.enabled {
+    {
         let current = state.proxies.upstream();
         let cur = if current.enabled { current.proxy_id.as_deref() } else { None };
-        if let Err(e) = pool_assignment_gate(&state, &headers, chain.proxy_id.as_deref(), cur) {
-            return e.into();
+        let next = if chain.enabled { chain.proxy_id.as_deref() } else { None };
+        if chain.enabled {
+            if let Err(e) = pool_assignment_gate(&state, &headers, chain.proxy_id.as_deref(), cur) {
+                return e.into();
+            }
+        }
+        // Assigning, changing, or clearing the global chain reroutes
+        // every internal connection too.
+        if next != cur {
+            if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+                return e.into();
+            }
         }
     }
     let detail = format!(
@@ -2740,6 +2807,13 @@ pub async fn provider_proxy_put(
         state.proxies.provider_proxy(&provider).as_deref(),
     ) {
         return e.into();
+    }
+    if proxy_id.as_deref() != state.proxies.provider_proxy(&provider).as_deref() {
+        if let Err(e) =
+            crate::server::admin::internal_reroute_gate(&state, &headers, Some(&provider))
+        {
+            return e.into();
+        }
     }
     match state
         .proxies

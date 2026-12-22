@@ -625,6 +625,75 @@ fn rewrite_multipart_field(
     Some(out)
 }
 
+/// Mask secret-shaped text in multipart non-file fields (prompt,
+/// input, instructions, …) in place, byte-preserving elsewhere:
+/// file parts, boundaries, and headers are untouched. Routing fields
+/// (`model`, `purpose`) are excluded — masking a model id would
+/// break dispatch, and they are judged by scope checks already.
+/// Returns the (possibly rewritten) body and the redaction outcome
+/// for output masking/restore; block mode refuses here too.
+#[allow(clippy::result_large_err)]
+fn mask_multipart_text_fields(
+    state: &AppState,
+    headers: &HeaderMap,
+    bytes: &Bytes,
+    content_type: Option<&str>,
+) -> Result<(Bytes, Option<crate::server::secret_redaction::MaskOutcome>), ApiError> {
+    let parts: Vec<MultipartPart> = multipart_parts(bytes, content_type)
+        .into_iter()
+        .filter(|part| {
+            !part.is_file && !matches!(part.name.as_str(), "model" | "purpose")
+        })
+        .collect();
+    if parts.is_empty() {
+        let outcome = crate::server::secret_redaction::output_mask_outcome(state, headers)?;
+        return Ok((bytes.clone(), outcome));
+    }
+    // One object per field keeps the field-name context (a field
+    // named `api_key` masks its plain value) and duplicate names.
+    let mut body = Value::Array(
+        parts
+            .iter()
+            .map(|part| {
+                let value =
+                    String::from_utf8_lossy(&bytes[part.value_start..part.value_end])
+                        .into_owned();
+                let mut object = serde_json::Map::new();
+                object.insert(part.name.clone(), Value::String(value));
+                Value::Object(object)
+            })
+            .collect(),
+    );
+    let outcome =
+        crate::server::secret_redaction::mask_request(state, headers, &mut body, false)?;
+    let Some(outcome) = outcome else {
+        return Ok((bytes.clone(), None));
+    };
+    if !outcome.request_masked {
+        return Ok((bytes.clone(), Some(outcome)));
+    }
+    let masked: Vec<String> = body
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .zip(parts.iter())
+                .map(|(row, part)| {
+                    row.get(&part.name)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = bytes.to_vec();
+    // Rewrite back-to-front so earlier byte ranges stay valid.
+    for (part, value) in parts.iter().zip(masked.iter()).rev() {
+        out.splice(part.value_start..part.value_end, value.bytes());
+    }
+    Ok((Bytes::from(out), Some(outcome)))
+}
+
 /// Whether a multipart body carries a part with this field name.
 #[cfg(test)]
 fn multipart_has_field(body: &[u8], content_type: Option<&str>, field: &str) -> bool {
@@ -1124,9 +1193,22 @@ async fn passthrough(
             Err(e) => {
                 // Header-pinned garbage used to forward verbatim as
                 // application/json. These are JSON surfaces; only a
-                // multipart body may be non-JSON here.
+                // multipart body may be non-JSON here. Multipart text
+                // fields mask like JSON content, and the outcome
+                // drives output masking on the response.
                 if is_multipart {
-                    bytes
+                    match mask_multipart_text_fields(
+                        &state,
+                        &headers,
+                        &bytes,
+                        inbound_ct.as_deref(),
+                    ) {
+                        Ok((masked, outcome)) => {
+                            redaction = outcome;
+                            masked
+                        }
+                        Err(e) => return e.into(),
+                    }
                 } else {
                     return e.into();
                 }
@@ -1375,7 +1457,7 @@ fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
         crate::search::SearchKind::TinyFish,
     ] {
         let provider = kind.id();
-        if out.iter().any(|c| c.provider == provider || c.kind == kind) {
+        if out.iter().any(|c| c.provider == provider) {
             continue;
         }
         if let Some(api_key) = state.config.api_key_for(provider) {
@@ -1585,7 +1667,7 @@ fn expand_search_combo(
             .unwrap_or_else(|| spec_name.to_string());
         for candidate in all
             .iter()
-            .filter(|c| c.provider == provider || c.kind.id() == provider)
+            .filter(|c| search_candidate_matches_provider(c, &provider))
             .filter(|c| restriction.admits(c))
             .filter(|c| {
                 !state.model_is_hidden(&c.provider, "search")
@@ -1605,13 +1687,23 @@ fn expand_search_combo(
     }
 }
 
+/// A candidate answers to `provider` by identity, or by a kind alias
+/// derived from its own provider-id spelling (`tavily-search` answers
+/// to `tavily`). A kind from an explicit tag or base host never makes
+/// a differently-named connection answer to that provider.
+fn search_candidate_matches_provider(c: &SearchCandidate, provider: &str) -> bool {
+    c.provider == provider
+        || (crate::search::SearchKind::for_provider(&c.provider) == Some(c.kind)
+            && c.kind.id() == provider)
+}
+
 /// Whether `provider` can serve normalized search (known search
 /// provider, or a connection tagged/pointed at a search API).
 fn provider_is_search_capable(state: &AppState, provider: &str) -> bool {
     crate::search::SearchKind::for_provider(provider).is_some()
         || search_candidates(state)
             .iter()
-            .any(|c| c.provider == provider || c.kind.id() == provider)
+            .any(|c| search_candidate_matches_provider(c, provider))
 }
 
 fn search_ctx(
@@ -1940,10 +2032,7 @@ fn admit_search_candidates(
         }
         let admitted: Vec<SearchCandidate> = candidates
             .into_iter()
-            .filter(|c| {
-                entry.provider_access_allows(&c.provider)
-                    || entry.provider_access_allows(c.kind.id())
-            })
+            .filter(|c| entry.provider_access_allows(&c.provider))
             .collect();
         if admitted.is_empty() {
             return Err(crate::errors::ApiError::provider_not_allowed(
@@ -1958,16 +2047,14 @@ fn admit_search_candidates(
     let admitted: Vec<SearchCandidate> = candidates
         .into_iter()
         .filter(|c| {
-            (entry.provider_access_allows(&c.provider)
-                || entry.provider_access_allows(c.kind.id()))
+            // Provider identity only: a search kind derived from a tag
+            // or base host must never widen a key's provider scope to
+            // a differently-named connection.
+            entry.provider_access_allows(&c.provider)
                 && (state
-                .api_keys
-                .admits_model(&entry, &format!("{}/search", c.provider), false)
-                || state
                     .api_keys
-                    .admits_model(&entry, &format!("{}/search", c.kind.id()), false)
-                || state.api_keys.admits_provider(&entry, &c.provider)
-                || state.api_keys.admits_provider(&entry, c.kind.id()))
+                    .admits_model(&entry, &format!("{}/search", c.provider), false)
+                    || state.api_keys.admits_provider(&entry, &c.provider))
         })
         .collect();
     if admitted.is_empty() {
@@ -2106,7 +2193,7 @@ async fn passthrough_search_inner(
                     }
                     let candidates: Vec<SearchCandidate> = search_candidates(&state)
                         .into_iter()
-                        .filter(|c| c.provider == provider || c.kind.id() == provider)
+                        .filter(|c| search_candidate_matches_provider(c, &provider))
                         .collect();
                     return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, format!("{provider}/search"), &req)).await;
                 }
@@ -2215,7 +2302,7 @@ async fn passthrough_search_inner(
     }
     let mut candidates: Vec<SearchCandidate> = search_candidates(&state)
         .into_iter()
-        .filter(|c| c.provider == provider || c.kind.id() == provider)
+        .filter(|c| search_candidate_matches_provider(c, &provider))
         .collect();
     if candidates.is_empty() {
         // Known search provider named explicitly but nothing configured:
@@ -2313,7 +2400,24 @@ async fn passthrough_raw(
             // verbatim forward labelled application/json.
             Err(e) => return e.into(),
         }
+    } else if ct
+        .as_deref()
+        .is_some_and(|c| c.starts_with("multipart/form-data"))
+    {
+        match mask_multipart_text_fields(&state, &headers, &bytes, ct.as_deref()) {
+            Ok((masked, outcome)) => {
+                redaction = outcome;
+                masked
+            }
+            Err(e) => return e.into(),
+        }
     } else {
+        // Binary/non-JSON body: nothing to mask inbound, but the
+        // textual response still gets output masking.
+        match crate::server::secret_redaction::output_mask_outcome(&state, &headers) {
+            Ok(outcome) => redaction = outcome,
+            Err(e) => return e.into(),
+        }
         bytes
     };
     // `/audio/translations` is the one raw route that cannot relay the body
@@ -2563,7 +2667,15 @@ async fn passthrough_provider_path_body(
         &sub,
         est,
     );
-    forward_single_provider_owned(
+    // GET/list/content passthrough has no request body to mask, but
+    // the upstream response can still carry secret-shaped text
+    // (batch output, file metadata): output masking applies.
+    let redaction = match crate::server::secret_redaction::output_mask_outcome(&state, &headers)
+    {
+        Ok(outcome) => outcome,
+        Err(e) => return e.into(),
+    };
+    let response = forward_single_provider_owned(
         state,
         provider,
         full_sub,
@@ -2572,7 +2684,11 @@ async fn passthrough_provider_path_body(
         method,
         ctx,
     )
-    .await
+    .await;
+    match redaction {
+        Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+        None => response,
+    }
 }
 
 fn valid_resource_id(id: &str) -> Option<String> {
@@ -3671,12 +3787,112 @@ mod tests {
         })));
     }
     use super::{
-        aux_url, extract_json_object_after, extract_multipart_model,
+        admit_search_candidates, aux_url, extract_json_object_after, extract_multipart_model,
+        mask_multipart_text_fields, search_candidate_matches_provider, SearchCandidate,
         gemini_embedding_response, gemini_embedding_transform, multipart_field_count,
         multipart_has_field, native_model_for, rewrite_multipart_field,
         search_combo_candidates, validate_aux_body, Value,
     };
     use serde_json::json;
+
+    fn search_candidate(provider: &str) -> SearchCandidate {
+        SearchCandidate {
+            provider: provider.to_string(),
+            kind: crate::search::SearchKind::Tavily,
+            base_url: "https://api.tavily.com".into(),
+            api_key: Some("k".into()),
+            connection_id: format!("{provider}-conn"),
+            proxy_url: None,
+            oauth_connection: None,
+            quota_only: false,
+        }
+    }
+
+    #[test]
+    fn search_kind_tag_does_not_widen_provider_scope() {
+        // Custom `alpha` tagged searchProvider=tavily: a key allowed
+        // only `tavily` must not spend alpha's credential via
+        // search/auto, and alpha must not answer to `tavily`.
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let entry = state
+            .api_keys
+            .try_create_scoped(
+                "scoped", "default", None, vec![], vec![],
+                vec!["tavily".into()], false, false, false, None, None, false, None,
+            )
+            .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", entry.key).parse().unwrap(),
+        );
+        let alpha = search_candidate("alpha");
+        assert!(!search_candidate_matches_provider(&alpha, "tavily"));
+        assert!(search_candidate_matches_provider(
+            &search_candidate("tavily-search"),
+            "tavily"
+        ));
+        let admitted = admit_search_candidates(
+            &state,
+            &headers,
+            vec![alpha, search_candidate("tavily")],
+            true,
+            "search/auto",
+        )
+        .unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].provider, "tavily");
+        // Alpha alone: refused, not admitted via its kind.
+        assert!(admit_search_candidates(
+            &state,
+            &headers,
+            vec![search_candidate("alpha")],
+            true,
+            "search/auto",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn multipart_text_fields_mask_and_file_bytes_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        );
+        let mut config = crate::server::secret_redaction::SecretRedactionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.mode = "vault".into();
+        state.secret_redaction.replace(config).unwrap();
+        let secret = format!("{}-{}-{}", "sk-ant", "api03", "multipartleakvalue1234567890");
+        let body = format!(
+            "--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\
+             openai/whisper-1\r\n\
+             --X\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n\
+             use {secret} please\r\n\
+             --X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n\
+             \x00\x01rawfilebytes\r\n--X--\r\n"
+        );
+        let bytes = axum::body::Bytes::from(body.as_bytes().to_vec());
+        let (masked, outcome) = mask_multipart_text_fields(
+            &state,
+            &axum::http::HeaderMap::new(),
+            &bytes,
+            Some("multipart/form-data; boundary=X"),
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&masked);
+        assert!(!text.contains("multipartleakvalue"), "{text}");
+        assert!(text.contains("openai/whisper-1"), "{text}");
+        assert!(text.contains("rawfilebytes"), "{text}");
+        assert!(outcome.is_some_and(|o| o.output_cfg.is_some()));
+    }
 
     /// A realistic Whisper translation form: routing id + file part.
     fn form(model: &str) -> Vec<u8> {

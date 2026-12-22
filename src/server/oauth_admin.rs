@@ -26,6 +26,22 @@ fn connection_id_of(body: &Value) -> Result<String, ApiError> {
         .ok_or_else(|| ApiError::new(400, "missing required field: connectionId"))
 }
 
+/// OAuth start/complete dial the token endpoint and replace stored
+/// tokens: on an internal-effective connection that is operator/
+/// master tier, same as any other internal mutation. An admin key
+/// must not drive sign-in against a loopback token endpoint.
+#[allow(clippy::result_large_err)]
+fn internal_oauth_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    connection_id: &str,
+) -> Result<(), ApiError> {
+    if let Some(conn) = state.provider_connections.get(connection_id) {
+        crate::server::admin::internal_connection_mutation_gate(state, headers, &conn)?;
+    }
+    Ok(())
+}
+
 /// `POST /v1/oauth/start` `{connectionId}` → `{authorizeUrl,
 /// redirectUri, expiresAt}`. The dashboard opens `authorizeUrl` in
 /// the operator's browser and polls `/v1/oauth/status`.
@@ -45,6 +61,9 @@ pub async fn oauth_start(
         Ok(id) => id,
         Err(e) => return e.into(),
     };
+    if let Err(e) = internal_oauth_gate(&state, &headers, &connection_id) {
+        return e.into();
+    }
     match state.oauth.start_sign_in(&state, &connection_id) {
         Ok(start) => {
             state.audit(
@@ -93,6 +112,9 @@ pub async fn oauth_complete(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    if let Err(e) = internal_oauth_gate(&state, &headers, &connection_id) {
+        return e.into();
+    }
     match state
         .oauth
         .complete_sign_in_by_connection(&state, &connection_id, &code)

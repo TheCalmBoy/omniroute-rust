@@ -1208,6 +1208,64 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                 }
             }
         }
+        "secret-redaction.json" => {
+            // Legacy redacted exports nulled credential-shaped names
+            // regardless of type: `categories.passwords: null` (a
+            // boolean) and counter entries like `counters.password:
+            // null` made the whole backup unrestorable. Repair nulls
+            // to the config defaults; non-null values are untouched,
+            // and no credential is invented (this document holds
+            // settings/counters only).
+            let defaults = serde_json::to_value(
+                crate::server::secret_redaction::SecretRedactionConfig::default(),
+            )
+            .unwrap_or(serde_json::Value::Null);
+            let mut repaired = 0usize;
+            if let (Some(object), Some(default_object)) =
+                (value.as_object_mut(), defaults.as_object())
+            {
+                for (key, slot) in object.iter_mut() {
+                    if slot.is_null() {
+                        if let Some(default) = default_object.get(key) {
+                            *slot = default.clone();
+                            repaired += 1;
+                        }
+                    }
+                }
+                if let (Some(categories), Some(default_categories)) = (
+                    object.get_mut("categories").and_then(|v| v.as_object_mut()),
+                    default_object.get("categories").and_then(|v| v.as_object()),
+                ) {
+                    for (key, slot) in categories.iter_mut() {
+                        if slot.is_null() {
+                            if let Some(default) = default_categories.get(key) {
+                                *slot = default.clone();
+                                repaired += 1;
+                            }
+                        }
+                    }
+                }
+                if let Some(counters) =
+                    object.get_mut("counters").and_then(|v| v.as_object_mut())
+                {
+                    let before = counters.len();
+                    counters.retain(|_, v| v.as_u64().is_some());
+                    repaired += before - counters.len();
+                }
+                if let Some(overrides) =
+                    object.get_mut("overrides").and_then(|v| v.as_object_mut())
+                {
+                    let before = overrides.len();
+                    overrides.retain(|_, v| v.is_object());
+                    repaired += before - overrides.len();
+                }
+            }
+            if repaired > 0 {
+                warnings.push(format!(
+                    "secret-redaction.json: {repaired} redacted null field(s) repaired to defaults"
+                ));
+            }
+        }
         _ => {
             if clear_placeholder_recursive(&mut value) {
                 warnings.push(format!(
@@ -2031,6 +2089,26 @@ mod backup_tests {
         assert!(auth.contains("redacted_placeholder"), "{auth}");
         let proxies = std::fs::read_to_string(target.path().join("proxies.json")).unwrap();
         assert!(!proxies.contains("proxyuser"), "{proxies}");
+    }
+
+    #[test]
+    fn legacy_redacted_secret_redaction_nulls_repair_and_validate() {
+        let legacy = r#"{
+            "enabled": true, "mode": "vault", "storage": "ram",
+            "categories": {"provider_keys": true, "generic": true,
+                           "passwords": null, "pii": false},
+            "counters": {"openai": 3, "password": null, "generic": null},
+            "overrides": {"key_1": {"enabled": false, "mode": null}}
+        }"#;
+        let (repaired, warnings) =
+            sanitize_placeholders("secret-redaction.json", legacy).unwrap();
+        assert!(!warnings.is_empty());
+        validate_document("secret-redaction.json", &repaired).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        assert_eq!(value["categories"]["passwords"], true);
+        assert_eq!(value["counters"]["openai"], 3);
+        assert!(value["counters"].get("password").is_none());
+        assert_eq!(value["enabled"], true);
     }
 
     #[test]

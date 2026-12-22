@@ -1933,6 +1933,20 @@ pub async fn mask_request_off_worker(
     }
 }
 
+/// Output-only outcome for surfaces with no JSON request body to
+/// mask (multipart uploads, GET passthrough): seeds the vault the
+/// same way a clean JSON request would, so model/upstream output
+/// still gets masked and the caller's own labels still restore.
+/// Block mode refuses nothing here (no request content detected).
+#[allow(clippy::result_large_err)]
+pub fn output_mask_outcome(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Option<MaskOutcome>, ApiError> {
+    let mut empty = serde_json::json!({});
+    mask_request(state, headers, &mut empty, false)
+}
+
 /// Mask one inbound JSON body in place. `Err` is the block-mode refusal
 /// (types/counts only — the secret is never echoed back).
 pub fn mask_request(
@@ -1990,7 +2004,7 @@ pub fn mask_request(
     if detected {
         state.secret_redaction.record_detections(&vault.kinds);
     }
-    if mode == "block" {
+    if mode == "block" && detected {
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         for kind in &vault.kinds {
             *counts.entry(kind.as_str()).or_insert(0) += 1;
@@ -2125,7 +2139,8 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
             body,
             raw_pending: String::new(),
             queue: Vec::new(),
-            pending_text: String::new(),
+            pending: Vec::new(),
+            templates: Vec::new(),
             outbox: std::collections::VecDeque::new(),
             done: false,
             out_vault,
@@ -2181,27 +2196,49 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
     Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum DeltaKind {
-    OpenAiContent,
-    OpenAiToolArgs,
-    AnthropicText,
-    AnthropicInputJson,
-    ResponsesDelta,
-    ResponsesToolArgs,
+/// One text-bearing delta slot in an SSE event. A single event can
+/// carry several (content + reasoning, multiple tool calls, multiple
+/// choices); each is its own channel with its own holdback, keyed by
+/// choice/block/field identity so interleaved streams never merge.
+#[derive(Clone)]
+enum Slot {
+    OpenAi {
+        choice: usize,
+        field: &'static str,
+        call: Option<usize>,
+    },
+    Anthropic {
+        field: &'static str,
+    },
+    Responses,
+    Gemini {
+        candidate: usize,
+        part: usize,
+    },
+}
+
+#[derive(Clone)]
+struct Channel {
+    key: String,
+    slot: Slot,
+    tool_args: bool,
 }
 
 struct Queued {
     prefix: String,
     json: Value,
-    kind: DeltaKind,
+    channels: Vec<Channel>,
 }
 
 struct RestoreState {
     body: axum::body::Body,
     raw_pending: String,
     queue: Vec<Queued>,
-    pending_text: String,
+    /// Held (not yet safe to emit) text per channel, in first-seen order.
+    pending: Vec<(Channel, String)>,
+    /// Last event seen per channel, to synthesize a carrier event at
+    /// flush when held text remains but its events already drained.
+    templates: Vec<(Channel, String, Value)>,
     outbox: std::collections::VecDeque<bytes::Bytes>,
     done: bool,
     out_vault: Vault,
@@ -2225,93 +2262,392 @@ impl RestoreState {
             self.outbox.push_back(bytes::Bytes::from(event.to_string()));
             return;
         };
-        match delta_text(&json) {
-            Some((kind, text)) => {
-                // A new delta kind (content -> tool args) must not
-                // merge pending text across the boundary.
-                if self.queue.last().is_some_and(|q| q.kind != kind) {
-                    self.flush(outcome);
-                }
-                self.pending_text.push_str(&text);
-                self.queue.push(Queued { prefix, json, kind });
-                self.emit_safe(outcome);
+        let slots = extract_delta_slots(&json);
+        if slots.is_empty() {
+            self.flush(outcome);
+            // Terminal/complete events (output_item.done with full
+            // arguments, message_stop payloads) can carry labels
+            // and model-emitted secrets too; mask then restore
+            // structurally, honouring the tool-args flag.
+            let mut json = json;
+            self.mask_structural(&mut json, outcome);
+            self.outbox
+                .push_back(bytes::Bytes::from(format!("{prefix}data: {json}\n\n")));
+            return;
+        }
+        let mut channels = Vec::new();
+        for (channel, text) in slots {
+            match self.pending.iter_mut().find(|(c, _)| c.key == channel.key) {
+                Some((_, held)) => held.push_str(&text),
+                None => self.pending.push((channel.clone(), text)),
             }
-            None => {
-                self.flush(outcome);
-                // Terminal/complete events (output_item.done with full
-                // arguments, message_stop payloads) can carry labels
-                // and model-emitted secrets too; mask then restore
-                // structurally, honouring the tool-args flag.
-                let mut json = json;
-                if let Some(cfg) = &outcome.output_cfg {
-                    let taken = existing_labels(&json);
-                    mask_value(&mut json, cfg, &mut self.out_vault, &taken);
+            match self
+                .templates
+                .iter_mut()
+                .find(|(c, _, _)| c.key == channel.key)
+            {
+                Some((_, p, j)) => {
+                    *p = prefix.clone();
+                    *j = json.clone();
                 }
-                restore_value(&mut json, outcome, false);
+                None => self
+                    .templates
+                    .push((channel.clone(), prefix.clone(), json.clone())),
+            }
+            channels.push(channel);
+        }
+        self.queue.push(Queued {
+            prefix,
+            json,
+            channels,
+        });
+        self.emit_safe(outcome);
+    }
+
+    fn mask_structural(&mut self, json: &mut Value, outcome: &MaskOutcome) {
+        if let Some(cfg) = &outcome.output_cfg {
+            let taken = existing_labels(json);
+            mask_value(json, cfg, &mut self.out_vault, &taken);
+            if !self.out_vault.entries.is_empty() {
+                exact_mask_value(json, &mut self.out_vault);
+            }
+        }
+        restore_value(json, outcome, false);
+    }
+
+    /// Emit queued events with every byte of per-channel pending text
+    /// that cannot be the start of a split label/secret. Held suffixes
+    /// stay pending for the next delta on that channel.
+    fn emit_safe(&mut self, outcome: &MaskOutcome) {
+        let mut distribution: Vec<(String, String)> = Vec::new();
+        let mut any_safe = false;
+        for (channel, held) in self.pending.iter_mut() {
+            let hold = output_holdback(held, outcome, &self.out_vault);
+            let safe_len = held.len() - hold;
+            if safe_len == 0 {
+                continue;
+            }
+            any_safe = true;
+            let safe: String = held.drain(..safe_len).collect();
+            let restore = !channel.tool_args || outcome.restore_tool_args;
+            let transformed =
+                transform_output_text(&safe, outcome, &mut self.out_vault, restore);
+            distribution.push((channel.key.clone(), transformed));
+        }
+        if !any_safe {
+            return;
+        }
+        self.drain_queue(&distribution, outcome);
+    }
+
+    /// Emit everything queued plus any held text, restoring complete
+    /// labels in whatever remains (a partial label at a flush
+    /// boundary stays literal).
+    fn flush(&mut self, outcome: &MaskOutcome) {
+        if self.queue.is_empty() && self.pending.iter().all(|(_, t)| t.is_empty()) {
+            self.pending.clear();
+            return;
+        }
+        let mut distribution: Vec<(String, String)> = Vec::new();
+        for (channel, held) in self.pending.iter_mut() {
+            if held.is_empty() {
+                continue;
+            }
+            let text = std::mem::take(held);
+            let restore = !channel.tool_args || outcome.restore_tool_args;
+            let transformed =
+                transform_output_text(&text, outcome, &mut self.out_vault, restore);
+            distribution.push((channel.key.clone(), transformed));
+        }
+        self.pending.clear();
+        // Channels with held text but no queued carrier event (their
+        // events drained while the suffix was held) get a synthetic
+        // carrier from their last template, after the queued events.
+        let queued_keys: Vec<String> = self
+            .queue
+            .iter()
+            .flat_map(|q| q.channels.iter().map(|c| c.key.clone()))
+            .collect();
+        let orphaned: Vec<(String, String)> = distribution
+            .iter()
+            .filter(|(key, _)| !queued_keys.contains(key))
+            .cloned()
+            .collect();
+        self.drain_queue(&distribution, outcome);
+        for (key, text) in orphaned {
+            if let Some((channel, prefix, template)) =
+                self.templates.iter().find(|(c, _, _)| c.key == key).cloned()
+            {
+                let mut json = template;
+                for (other, _) in extract_delta_slots(&json) {
+                    set_slot_text(&mut json, &other.slot, "");
+                }
+                self.mask_structural(&mut json, outcome);
+                set_slot_text(&mut json, &channel.slot, &text);
                 self.outbox
                     .push_back(bytes::Bytes::from(format!("{prefix}data: {json}\n\n")));
             }
         }
     }
 
-    /// Emit queued delta events with every byte of pending text that
-    /// cannot be the start of a split label.
-    fn emit_safe(&mut self, outcome: &MaskOutcome) {
-        let hold = output_holdback(&self.pending_text, outcome, &self.out_vault);
-        let safe_len = self.pending_text.len() - hold;
-        if safe_len == 0 {
-            return;
-        }
-        let safe: String = self.pending_text.drain(..safe_len).collect();
-        let restore = self.queue_restore(outcome);
-        let transformed =
-            transform_output_text(&safe, outcome, &mut self.out_vault, restore);
-        self.drain_queue(&transformed);
-    }
-
-    /// Whether queued delta text gets label restore: content always,
-    /// tool arguments only when the operator left that on. Output
-    /// masking applies either way.
-    fn queue_restore(&self, outcome: &MaskOutcome) -> bool {
-        let is_tool = self.queue.last().is_some_and(|q| {
-            matches!(
-                q.kind,
-                DeltaKind::OpenAiToolArgs
-                    | DeltaKind::AnthropicInputJson
-                    | DeltaKind::ResponsesToolArgs
-            )
-        });
-        !is_tool || outcome.restore_tool_args
-    }
-
-    /// Emit everything queued, restoring complete labels in whatever text
-    /// remains (a partial label at a flush boundary stays literal).
-    fn flush(&mut self, outcome: &MaskOutcome) {
-        if self.queue.is_empty() {
-            self.pending_text.clear();
-            return;
-        }
-        let text = std::mem::take(&mut self.pending_text);
-        let restore = self.queue_restore(outcome);
-        let transformed =
-            transform_output_text(&text, outcome, &mut self.out_vault, restore);
-        self.drain_queue(&transformed);
-    }
-
-    fn drain_queue(&mut self, first_text: &str) {
-        let mut first = true;
+    fn drain_queue(&mut self, distribution: &[(String, String)], outcome: &MaskOutcome) {
+        let mut used: Vec<String> = Vec::new();
         for item in std::mem::take(&mut self.queue) {
             let Queued {
                 prefix,
                 mut json,
-                kind,
+                channels,
             } = item;
-            let text = if first { first_text } else { "" };
-            first = false;
-            set_delta_text(&mut json, kind, text);
+            // Blank the delta slots before the structural pass so it
+            // judges only sibling fields; slot text was transformed
+            // per channel already.
+            for channel in &channels {
+                set_slot_text(&mut json, &channel.slot, "");
+            }
+            self.mask_structural(&mut json, outcome);
+            for channel in &channels {
+                let text = if used.contains(&channel.key) {
+                    ""
+                } else {
+                    used.push(channel.key.clone());
+                    distribution
+                        .iter()
+                        .find(|(key, _)| *key == channel.key)
+                        .map(|(_, text)| text.as_str())
+                        .unwrap_or("")
+                };
+                set_slot_text(&mut json, &channel.slot, text);
+            }
             self.outbox
                 .push_back(bytes::Bytes::from(format!("{prefix}data: {json}\n\n")));
         }
+    }
+}
+
+/// Every text-bearing delta slot in one SSE event, with its text.
+/// Sibling fields (content beside reasoning, a second tool call, a
+/// second choice) are separate channels — judging only the first
+/// field let the rest pass verbatim, split secrets included.
+fn extract_delta_slots(json: &Value) -> Vec<(Channel, String)> {
+    let mut out: Vec<(Channel, String)> = Vec::new();
+    let mut push = |key: String, slot: Slot, tool_args: bool, text: &str| {
+        out.push((
+            Channel {
+                key,
+                slot,
+                tool_args,
+            },
+            text.to_string(),
+        ));
+    };
+    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
+        for (choice, row) in choices.iter().enumerate() {
+            if let Some(text) = row.get("text").and_then(Value::as_str) {
+                push(
+                    format!("oa:{choice}:text"),
+                    Slot::OpenAi {
+                        choice,
+                        field: "text",
+                        call: None,
+                    },
+                    false,
+                    text,
+                );
+            }
+            let Some(delta) = row.get("delta") else {
+                continue;
+            };
+            for field in ["content", "reasoning_content", "reasoning", "refusal"] {
+                if let Some(text) = delta.get(field).and_then(Value::as_str) {
+                    push(
+                        format!("oa:{choice}:{field}"),
+                        Slot::OpenAi {
+                            choice,
+                            field: match field {
+                                "content" => "content",
+                                "reasoning_content" => "reasoning_content",
+                                "reasoning" => "reasoning",
+                                _ => "refusal",
+                            },
+                            call: None,
+                        },
+                        false,
+                        text,
+                    );
+                }
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                for (call, entry) in calls.iter().enumerate() {
+                    if let Some(args) = entry
+                        .pointer("/function/arguments")
+                        .and_then(Value::as_str)
+                    {
+                        let index = entry
+                            .get("index")
+                            .and_then(Value::as_u64)
+                            .map(|i| i as usize)
+                            .unwrap_or(call);
+                        push(
+                            format!("oa:{choice}:tool:{index}"),
+                            Slot::OpenAi {
+                                choice,
+                                field: "arguments",
+                                call: Some(call),
+                            },
+                            true,
+                            args,
+                        );
+                    }
+                }
+            }
+            if let Some(args) = delta
+                .pointer("/function_call/arguments")
+                .and_then(Value::as_str)
+            {
+                push(
+                    format!("oa:{choice}:function_call"),
+                    Slot::OpenAi {
+                        choice,
+                        field: "function_call.arguments",
+                        call: None,
+                    },
+                    true,
+                    args,
+                );
+            }
+        }
+        return out;
+    }
+    if let Some(candidates) = json.get("candidates").and_then(Value::as_array) {
+        for (candidate, row) in candidates.iter().enumerate() {
+            if let Some(parts) = row
+                .pointer("/content/parts")
+                .and_then(Value::as_array)
+            {
+                for (part, entry) in parts.iter().enumerate() {
+                    if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                        push(
+                            format!("gemini:{candidate}:{part}"),
+                            Slot::Gemini { candidate, part },
+                            false,
+                            text,
+                        );
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    if let Some(delta) = json.get("delta") {
+        // Anthropic content_block_delta shapes.
+        let block = json.get("index").and_then(Value::as_u64).unwrap_or(0);
+        match delta.get("type").and_then(Value::as_str) {
+            Some("text_delta") => {
+                if let Some(text) = delta.get("text").and_then(Value::as_str) {
+                    push(
+                        format!("anthropic:{block}:text"),
+                        Slot::Anthropic { field: "text" },
+                        false,
+                        text,
+                    );
+                }
+                return out;
+            }
+            Some("thinking_delta") => {
+                if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
+                    push(
+                        format!("anthropic:{block}:thinking"),
+                        Slot::Anthropic { field: "thinking" },
+                        false,
+                        text,
+                    );
+                }
+                return out;
+            }
+            Some("input_json_delta") => {
+                if let Some(text) = delta.get("partial_json").and_then(Value::as_str) {
+                    push(
+                        format!("anthropic:{block}:input_json"),
+                        Slot::Anthropic {
+                            field: "partial_json",
+                        },
+                        true,
+                        text,
+                    );
+                }
+                return out;
+            }
+            _ => {}
+        }
+        // Responses: {"type":"response.*.delta","delta":"…"} — output
+        // text, reasoning summary/text, refusal, function arguments.
+        if let Some(text) = delta.as_str() {
+            let kind = json.get("type").and_then(Value::as_str).unwrap_or("");
+            let item = json
+                .get("item_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let output_index = json.get("output_index").and_then(Value::as_u64).unwrap_or(0);
+            let content_index = json
+                .get("content_index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            push(
+                format!("responses:{kind}:{item}:{output_index}:{content_index}"),
+                Slot::Responses,
+                kind == "response.function_call_arguments.delta",
+                text,
+            );
+        }
+    }
+    out
+}
+
+fn set_slot_text(json: &mut Value, slot: &Slot, text: &str) {
+    let target: Option<&mut Value> = match slot {
+        Slot::OpenAi {
+            choice,
+            field,
+            call,
+        } => {
+            let row = json
+                .get_mut("choices")
+                .and_then(Value::as_array_mut)
+                .and_then(|rows| rows.get_mut(*choice));
+            match (*field, call) {
+                ("text", _) => row.and_then(|r| r.get_mut("text")),
+                ("arguments", Some(call)) => row
+                    .and_then(|r| r.get_mut("delta"))
+                    .and_then(|d| d.get_mut("tool_calls"))
+                    .and_then(Value::as_array_mut)
+                    .and_then(|calls| calls.get_mut(*call))
+                    .and_then(|entry| entry.get_mut("function"))
+                    .and_then(|f| f.get_mut("arguments")),
+                ("function_call.arguments", _) => row
+                    .and_then(|r| r.get_mut("delta"))
+                    .and_then(|d| d.get_mut("function_call"))
+                    .and_then(|f| f.get_mut("arguments")),
+                (field, _) => row
+                    .and_then(|r| r.get_mut("delta"))
+                    .and_then(|d| d.get_mut(field)),
+            }
+        }
+        Slot::Anthropic { field } => json
+            .get_mut("delta")
+            .and_then(|d| d.get_mut(*field)),
+        Slot::Responses => json.get_mut("delta"),
+        Slot::Gemini { candidate, part } => json
+            .get_mut("candidates")
+            .and_then(Value::as_array_mut)
+            .and_then(|rows| rows.get_mut(*candidate))
+            .and_then(|row| row.get_mut("content"))
+            .and_then(|content| content.get_mut("parts"))
+            .and_then(Value::as_array_mut)
+            .and_then(|parts| parts.get_mut(*part))
+            .and_then(|entry| entry.get_mut("text")),
+    };
+    if let Some(slot) = target {
+        *slot = Value::String(text.to_string());
     }
 }
 
@@ -2469,117 +2805,6 @@ fn split_sse_event(event: &str) -> (String, Option<String>) {
         (prefix, None)
     } else {
         (prefix, Some(data.join("\n")))
-    }
-}
-
-fn delta_text(json: &Value) -> Option<(DeltaKind, String)> {
-    // OpenAI chat chunk: choices[0].delta.content (single-choice only;
-    // multi-choice chunks flush through unrestored rather than risk
-    // attributing text to the wrong choice).
-    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
-        if choices.len() == 1 {
-            let delta = choices[0].get("delta");
-            if let Some(content) = delta
-                .and_then(|d| d.get("content"))
-                .and_then(Value::as_str)
-                .filter(|c| !c.is_empty())
-            {
-                return Some((DeltaKind::OpenAiContent, content.to_string()));
-            }
-            // Streaming tool arguments: labels split across argument
-            // deltas were never restored, so agents received the label
-            // instead of the secret in the tool call.
-            if let Some(args) = delta
-                .and_then(|d| d.get("tool_calls"))
-                .and_then(Value::as_array)
-                .and_then(|calls| calls.first())
-                .and_then(|call| call.pointer("/function/arguments"))
-                .and_then(Value::as_str)
-            {
-                return Some((DeltaKind::OpenAiToolArgs, args.to_string()));
-            }
-            if let Some(content) = delta
-                .and_then(|d| d.get("content"))
-                .and_then(Value::as_str)
-            {
-                return Some((DeltaKind::OpenAiContent, content.to_string()));
-            }
-        }
-        return None;
-    }
-    // Anthropic: {"type":"content_block_delta","delta":{"type":"text_delta","text":…}}
-    if let Some(delta) = json.get("delta") {
-        if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
-            if let Some(text) = delta.get("text").and_then(Value::as_str) {
-                return Some((DeltaKind::AnthropicText, text.to_string()));
-            }
-        }
-        if delta.get("type").and_then(Value::as_str) == Some("input_json_delta") {
-            if let Some(text) = delta.get("partial_json").and_then(Value::as_str) {
-                return Some((DeltaKind::AnthropicInputJson, text.to_string()));
-            }
-        }
-        // Responses: {"type":"response.output_text.delta","delta":"…"}
-        if let Some(text) = delta.as_str() {
-            let kind = if json.get("type").and_then(Value::as_str)
-                == Some("response.function_call_arguments.delta")
-            {
-                DeltaKind::ResponsesToolArgs
-            } else {
-                DeltaKind::ResponsesDelta
-            };
-            return Some((kind, text.to_string()));
-        }
-    }
-    None
-}
-
-fn set_delta_text(json: &mut Value, kind: DeltaKind, text: &str) {
-    match kind {
-        DeltaKind::OpenAiContent => {
-            if let Some(slot) = json
-                .get_mut("choices")
-                .and_then(Value::as_array_mut)
-                .and_then(|c| c.first_mut())
-                .and_then(|c| c.get_mut("delta"))
-                .and_then(|d| d.get_mut("content"))
-            {
-                *slot = Value::String(text.to_string());
-            }
-        }
-        DeltaKind::OpenAiToolArgs => {
-            if let Some(slot) = json
-                .get_mut("choices")
-                .and_then(Value::as_array_mut)
-                .and_then(|c| c.first_mut())
-                .and_then(|c| c.get_mut("delta"))
-                .and_then(|d| d.get_mut("tool_calls"))
-                .and_then(Value::as_array_mut)
-                .and_then(|calls| calls.first_mut())
-                .and_then(|call| call.get_mut("function"))
-                .and_then(|f| f.get_mut("arguments"))
-            {
-                *slot = Value::String(text.to_string());
-            }
-        }
-        DeltaKind::AnthropicText => {
-            if let Some(slot) = json.get_mut("delta").and_then(|d| d.get_mut("text")) {
-                *slot = Value::String(text.to_string());
-            }
-        }
-        DeltaKind::AnthropicInputJson => {
-            if let Some(slot) = json
-                .get_mut("delta")
-                .and_then(|d| d.get_mut("partial_json"))
-            {
-                *slot = Value::String(text.to_string());
-            }
-        }
-        DeltaKind::ResponsesDelta | DeltaKind::ResponsesToolArgs => {
-            if let Some(slot) = json.get_mut("delta") {
-                *slot = Value::String(text.to_string());
-            }
-        }
     }
 }
 
@@ -3846,6 +4071,89 @@ mod output_redaction_tests {
         let text = body_text(restore_response(resp, outcome(vault, false))).await;
         assert!(text.contains("sk-proj-ownsecretvalue"), "label restored: {text}");
         assert!(!text.contains("toolleaked"), "tool-arg secret masked: {text}");
+    }
+
+    #[test]
+    fn block_mode_passes_clean_requests_and_refuses_detected() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let mut config = cfg();
+        config.mode = "block".into();
+        state.secret_redaction.replace(config).unwrap();
+        let headers = HeaderMap::new();
+        let mut clean = json!({"messages": [{"role": "user", "content": "hello there"}]});
+        assert!(
+            mask_request(&state, &headers, &mut clean, false).is_ok(),
+            "clean request must not be refused in block mode"
+        );
+        let secret = format!("{}-{}-{}", "sk-ant", "api03", "blockmodeleakvalue1234567890");
+        let mut dirty = json!({"messages": [{"role": "user",
+            "content": format!("key {secret}")}]});
+        let err = match mask_request(&state, &headers, &mut dirty, false) {
+            Ok(_) => panic!("detected secret must be refused in block mode"),
+            Err(e) => e,
+        };
+        assert_eq!(err.status, 400);
+        assert!(!err.message.contains("blockmodeleakvalue"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn stream_sibling_fields_and_second_tool_call_mask() {
+        // Content + reasoning_content + two tool calls in one event,
+        // secrets split across events in the sibling fields.
+        let prefix = ["sk-ant", "api03"].join("-");
+        let first = json!({"choices": [{"delta": {
+            "content": "hi ",
+            "reasoning_content": format!("think {prefix}-reason"),
+            "tool_calls": [
+                {"index": 0, "function": {"arguments": "{\"a\":1}"}},
+                {"index": 1, "function": {"arguments":
+                    format!("{{\"k\":\"{prefix}-secondtool")}}
+            ]
+        }}]});
+        let second = json!({"choices": [{"delta": {
+            "content": "there",
+            "reasoning_content": "leakvalue1234567890 done",
+            "tool_calls": [
+                {"index": 1, "function": {"arguments": "leakvalue1234567890\"}"}}
+            ]
+        }}]});
+        let events = format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n");
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("reasonleakvalue"), "{text}");
+        assert!(!text.contains("secondtoolleakvalue"), "{text}");
+        assert!(text.contains("hi"), "{text}");
+        assert!(text.contains("[DONE]"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn stream_thinking_and_responses_reasoning_mask() {
+        let prefix = ["sk-ant", "api03"].join("-");
+        let first = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta",
+                      "thinking": format!("plan {prefix}-thinking")}});
+        let second = json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta",
+                      "thinking": "leakvalue1234567890 ok"}});
+        let third = json!({"type": "response.reasoning_summary_text.delta",
+            "item_id": "r1", "output_index": 0, "content_index": 0,
+            "delta": format!("sum {prefix}-summaryleakvalue1234567890 done")});
+        let events = format!(
+            "event: content_block_delta\ndata: {first}\n\n\
+             event: content_block_delta\ndata: {second}\n\n\
+             data: {third}\n\n"
+        );
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
+        assert!(!text.contains("thinkingleakvalue"), "{text}");
+        assert!(!text.contains("summaryleakvalue"), "{text}");
     }
 
     #[test]

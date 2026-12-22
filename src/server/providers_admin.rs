@@ -1809,10 +1809,7 @@ pub async fn provider_connection_extras_put(
     // and a timeout change can strangle the local provider: changing
     // either on an opted-in internal connection is operator-tier,
     // same as any other mutation of that connection.
-    let internal_conn = (conn.allow_internal_effective()
-        && conn.base_url.as_deref().is_some_and(url_host_is_internal))
-        || (conn.allow_internal_token_url
-            && conn.oauth.token_url().is_some_and(url_host_is_internal));
+    let internal_conn = crate::server::admin::internal_opted_in(&state, &conn);
     let current_extras = state.provider_connections.extras(&id);
     if internal_conn
         && (extras.headers != current_extras.headers

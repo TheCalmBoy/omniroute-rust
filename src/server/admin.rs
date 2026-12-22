@@ -1424,28 +1424,60 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
 }
 
 
-/// A connection the operator opted into an internal endpoint: base URL
-/// under `allowInternal`, or OAuth token URL under
-/// `allowInternalTokenUrl`, actually pointing at an internal host.
+/// Effective base: the connection's own, else config/registry default
+/// (ollama/lmstudio defaults are loopback). The opt-in flag does not
+/// change where traffic actually dials, so internal classification
+/// must not depend on it: omitting `allowInternal` on an ollama
+/// create stamped `Some(false)` yet sync/inference still dialled
+/// 127.0.0.1:11434.
 pub(crate) fn effective_base_url<'a>(
     state: &'a Arc<AppState>,
     conn: &'a ProviderConnection,
 ) -> Option<String> {
-    conn.base_url.clone().filter(|u| !u.trim().is_empty()).or_else(|| {
-        state.registry.get(&conn.provider).map(|e| e.base_url.clone())
-    })
+    conn.base_url
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| state.base_url_for(&state.registry, &conn.provider))
 }
 
+/// Whether this connection's effective endpoints are internal,
+/// regardless of the allowInternal flags (see above). Covers base,
+/// OAuth token URL, and OAuth authorize URL.
 pub(crate) fn internal_opted_in(state: &Arc<AppState>, conn: &ProviderConnection) -> bool {
-    (conn.allow_internal_effective()
-        && effective_base_url(state, conn)
-            .as_deref()
-            .is_some_and(crate::server::providers_admin::url_host_is_internal))
-        || (conn.allow_internal_token_url
-            && conn
-                .oauth
-                .token_url()
-                .is_some_and(crate::server::providers_admin::url_host_is_internal))
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    effective_base_url(state, conn).as_deref().is_some_and(internal)
+        || conn.oauth.token_url().is_some_and(internal)
+        || conn
+            .oauth
+            .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
+            .is_some_and(internal)
+}
+
+/// Rerouting egress (provider/global/settings proxy assignment or
+/// clearing) for a connection whose effective endpoint is internal
+/// is operator/master tier: a public proxy in front of a loopback
+/// provider leaks its traffic and can strangle or redirect it.
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_reroute_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: Option<&str>,
+) -> Result<(), crate::errors::ApiError> {
+    let affected = state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|conn| {
+            provider.is_none_or(|p| conn.provider == p) && internal_opted_in(state, conn)
+        });
+    if affected {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "rerouting egress for an internal provider connection",
+        )?;
+    }
+    Ok(())
 }
 
 /// Admin API keys are scoped management automation: they must not arm
@@ -1469,16 +1501,7 @@ pub(crate) fn internal_arming_gate(
     after: &ProviderConnection,
 ) -> Result<(), crate::errors::ApiError> {
     let armed = |conn: &ProviderConnection| -> bool {
-        conn.enabled
-            && ((conn.allow_internal_effective()
-                && effective_base_url(state, conn)
-                    .as_deref()
-                    .is_some_and(crate::server::providers_admin::url_host_is_internal))
-                || (conn.allow_internal_token_url
-                    && conn
-                        .oauth
-                        .token_url()
-                        .is_some_and(crate::server::providers_admin::url_host_is_internal)))
+        conn.enabled && internal_opted_in(state, conn)
     };
     let newly_opted_in = (after.allow_internal_effective()
         && !before.is_some_and(|b| b.allow_internal_effective()))
@@ -1493,10 +1516,12 @@ pub(crate) fn internal_arming_gate(
     // Full endpoint-identity tuple: provider/kind/api-type/search/
     // account/proxy changes move the effective target too.
     let internal = crate::server::providers_admin::url_host_is_internal;
-    let base_internal = after.allow_internal_effective()
-        && effective_base_url(state, after).as_deref().is_some_and(internal);
-    let token_internal = after.allow_internal_token_url
-        && after.oauth.token_url().is_some_and(internal);
+    let base_internal = effective_base_url(state, after).as_deref().is_some_and(internal);
+    let token_internal = after.oauth.token_url().is_some_and(internal)
+        || after
+            .oauth
+            .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
+            .is_some_and(internal);
     let proxy_internal = after.proxy_url.as_deref().is_some_and(internal);
     let retargeted = before.is_some_and(|b| {
         (base_internal
@@ -1521,7 +1546,10 @@ pub(crate) fn internal_arming_gate(
         internal_opted_in(state, b)
             && serde_json::to_value(b).ok() != serde_json::to_value(after).ok()
     });
-    if newly_opted_in || newly_armed || retargeted || mutates_internal {
+    // Creating an internal-effective connection at all (even disabled:
+    // probe/test/sync dial disabled rows) is arming it.
+    let creates_internal = before.is_none() && internal_opted_in(state, after);
+    if newly_opted_in || newly_armed || retargeted || mutates_internal || creates_internal {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
@@ -5627,8 +5655,11 @@ mod tests {
         proxied.proxy_url = Some("http://127.0.0.1:3128".into());
         assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &proxied).is_err());
         assert!(internal_arming_gate(&state, &op_headers, Some(&conn), &proxied).is_ok());
+        // Omitting/clearing the opt-in does not disarm an internal
+        // effective base: creation still gates for admin keys.
         conn.allow_internal = Some(false);
-        assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_ok());
+        assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_err());
+        assert!(internal_arming_gate(&state, &op_headers, None, &conn).is_ok());
     }
 
     #[test]
@@ -5722,6 +5753,54 @@ mod tests {
         assert_eq!(internal_connection_mutation_gate(&state, &admin_headers, &conn).unwrap_err().status, 403);
         let mut renamed = conn.clone(); renamed.name = "pwned".into();
         assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &renamed).is_err());
+        // The Eli repro: no baseUrl, no allowInternal (create stamps
+        // Some(false)) still arms loopback via the registry default.
+        for flag in [None, Some(false)] {
+            let mut bare = conn.clone();
+            bare.allow_internal = flag;
+            assert!(internal_arming_gate(&state, &admin_headers, None, &bare).is_err());
+            bare.enabled = false;
+            assert!(internal_arming_gate(&state, &admin_headers, None, &bare).is_err());
+            assert_eq!(internal_connection_mutation_gate(&state, &admin_headers, &bare).unwrap_err().status, 403);
+        }
+        let lm = ProviderConnection {
+            id: "c2".into(), provider: "lmstudio".into(), base_url: None,
+            allow_internal: Some(false), enabled: true, ..Default::default()
+        };
+        assert!(internal_arming_gate(&state, &admin_headers, None, &lm).is_err());
+        // Rerouting egress for that internal connection (provider or
+        // global proxy assignment/clearing) is operator/master tier;
+        // an unrelated provider stays admin-automatable.
+        state.provider_connections.upsert(lm.clone()).unwrap();
+        assert_eq!(
+            internal_reroute_gate(&state, &admin_headers, Some("lmstudio"))
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(internal_reroute_gate(&state, &admin_headers, None).is_err());
+        assert!(internal_reroute_gate(&state, &admin_headers, Some("openai")).is_ok());
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(internal_reroute_gate(&state, &op_headers, None).is_ok());
+        // OAuth start/complete on an internal token endpoint gates
+        // through the same mutation gate.
+        let mut oauth_conn = lm.clone();
+        oauth_conn.id = "c3".into();
+        oauth_conn.provider = "custom".into();
+        oauth_conn.base_url = Some("https://api.example.com/v1".into());
+        oauth_conn.oauth.provider_specific_data =
+            Some(json!({ "tokenUrl": "http://127.0.0.1:8080/oauth/token" }));
+        assert_eq!(
+            internal_connection_mutation_gate(&state, &admin_headers, &oauth_conn)
+                .unwrap_err()
+                .status,
+            403
+        );
     }
 
     #[test]

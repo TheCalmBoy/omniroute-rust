@@ -1209,6 +1209,11 @@ pub async fn patch_settings(
         );
         return e.into();
     }
+    if stored.proxy_defaults.egress_proxy_url != next.proxy_defaults.egress_proxy_url {
+        if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
 
     match store(&state).replace(next) {
         Ok(saved) => {
@@ -1347,6 +1352,11 @@ pub async fn replace_settings(
             false,
         );
         return e.into();
+    }
+    if stored.proxy_defaults.egress_proxy_url != incoming.proxy_defaults.egress_proxy_url {
+        if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
     }
 
     match store(&state).replace(incoming) {

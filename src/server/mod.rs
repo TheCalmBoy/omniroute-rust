@@ -609,14 +609,17 @@ fn finalize_guard_response(
         ));
     // Authenticated management reads (settings, keys, logs, quotas…)
     // must never sit in a browser/proxy cache: a shared machine or a
-    // later logout would otherwise keep serving them. Handlers that
-    // set their own Cache-Control (downloads, reveal) keep it.
+    // later logout would otherwise keep serving them. Override, not
+    // or_insert: a handler's weaker private/max-age value (the
+    // dashboard cached_json shape) must not defeat this.
     if credentialed
         && matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
         && (path.starts_with("/v1/") || path == "/mcp")
     {
-        h.entry(axum::http::header::CACHE_CONTROL)
-            .or_insert(axum::http::HeaderValue::from_static("no-store"));
+        h.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
     }
     resp
 }
@@ -1082,6 +1085,17 @@ mod guard_response_tests {
             .await
             .unwrap();
         assert!(!resp.headers().contains_key("cache-control"));
+    }
+
+    #[test]
+    fn credentialed_get_overrides_weaker_cache_control() {
+        // cached_json's private/max-age must not defeat no-store.
+        let resp = axum::response::Response::builder()
+            .header("cache-control", "private, max-age=5")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = finalize_guard_response(resp, &axum::http::Method::GET, "/v1/history", true);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
     }
 
     #[tokio::test]

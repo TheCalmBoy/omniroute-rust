@@ -128,8 +128,14 @@ pub async fn combos_test(
                 )
                 .into();
             }
+            let mut value = value.clone();
+            if let Err(message) =
+                crate::server::combos_admin::canonicalize_combo_aliases(&mut value)
+            {
+                return ApiError::new(400, message).into();
+            }
             let combo_def: crate::server::combos_admin::ManagedCombo =
-                match serde_json::from_value(value.clone()) {
+                match serde_json::from_value(value) {
                     Ok(c) => c,
                     Err(e) => {
                         return ApiError::new(400, format!("invalid combo: {e}")).into();

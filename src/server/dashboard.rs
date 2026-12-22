@@ -102,7 +102,7 @@ fn cached_json(body: bytes::Bytes) -> axum::response::Response {
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "private, max-age=5"),
+            (header::CACHE_CONTROL, "no-store"),
             (header::HeaderName::from_static("x-omniroute-cache-ttl-seconds"), "5"),
         ],
         body,
@@ -3560,7 +3560,12 @@ pub async fn combos_upsert(
     // Reject fields the gateway does not honour (concurrency, per-step
     // timeouts, …) instead of silently dropping them: a saved control
     // that does nothing is worse than a 400 that says so.
-    let parsed_value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let mut parsed_value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    if let Some(value) = parsed_value.as_mut() {
+        if let Err(message) = crate::server::combos_admin::canonicalize_combo_aliases(value) {
+            return crate::errors::ApiError::new(400, message).into();
+        }
+    }
     // Distinguish "tags omitted" from "tags cleared": an omitting save
     // keeps the stored tags instead of wiping them (see ComboStore).
     let tags_present = parsed_value
@@ -3579,7 +3584,10 @@ pub async fn combos_upsert(
             .into();
         }
     }
-    let mut combo: crate::server::combos_admin::ManagedCombo = match serde_json::from_slice(&bytes) {
+    let mut combo: crate::server::combos_admin::ManagedCombo = match parsed_value
+        .map(serde_json::from_value)
+        .unwrap_or_else(|| serde_json::from_slice(&bytes))
+    {
         Ok(c) => c,
         Err(e) => return crate::errors::ApiError::new(400, format!("invalid combo: {e}")).into(),
     };
@@ -3653,10 +3661,13 @@ pub async fn combos_patch(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let patch: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+    let mut patch: serde_json::Value = match crate::parse_json_object_body(&bytes) {
         Ok(patch) => patch,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
+    if let Err(message) = crate::server::combos_admin::canonicalize_combo_aliases(&mut patch) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
     let Some(patch_object) = patch.as_object() else {
         return crate::errors::ApiError::new(400, "combo patch must be a JSON object").into();
     };
