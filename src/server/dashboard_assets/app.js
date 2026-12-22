@@ -5260,6 +5260,7 @@ async function bootAuth() {
     $('login-show').textContent = show ? 'Hide' : 'Show';
     $('login-show').setAttribute('aria-pressed', show ? 'true' : 'false');
     input.focus();
+  });
   $('login-password').addEventListener('input', () => {
     $('login-password').removeAttribute('aria-invalid');
     if (!loginLockUntil || Date.now() >= loginLockUntil) $('login-error').textContent = '';
