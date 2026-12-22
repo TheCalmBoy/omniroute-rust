@@ -92,28 +92,83 @@ const money = (v, cur) => {
 };
 
 const quotaTone = (left) => left == null ? '' : left < 10 ? 'err' : left < 25 ? 'warn' : '';
-const QuotaWindow = ({ kind, left, resets }) => {
+const fmtN = (v) => { const n = numOr(v); return n == null ? '—'
+  : n.toLocaleString('en-US', { maximumFractionDigits: 2 }); };
+/* One window as the backend seam states it. Remaining percent only
+   when reported (never derived from a learned floor or a ceiling);
+   a reported ceiling shows used/ceiling with remaining unknown; a
+   floor shows ≥floor. Anything else is unknown and collapses. */
+const windowDisplay = (w) => {
+  const name = w.name || '';
+  const kindLabel = { rpm: 'req/min', tpm: 'tok/min', rph: 'req/hour',
+    tph: 'tok/hour', rpd: 'req/day', tpd: 'tok/day', rpw: 'req/week',
+    tpw: 'tok/week', rp_month: 'req/month', tp_month: 'tok/month',
+    rps: 'req/sec', tps: 'tok/sec' }[name] || w.kind || name || 'window';
+  const limit = numOr(w.limit), used = numOr(w.used);
+  const remaining = numOr(w.remaining), floor = numOr(w.limitLower);
+  const floorOnly = floor != null && limit == null && numOr(w.limitUpper) == null;
+  let pct = floorOnly ? null : numOr(w.remainingPercent);
+  if (pct == null && !floorOnly && remaining != null && limit) {
+    pct = Math.min(100, Math.max(0, remaining / limit * 100));
+  }
+  if (pct != null) return { kind: kindLabel, left: pct, resets: w.resetsAtMs,
+    rank: 0, text: null,
+    note: remaining != null && limit != null
+      ? fmtN(remaining) + ' / ' + fmtN(limit) + (w.unit ? ' ' + w.unit : '') + ' left'
+      : null };
+  if (limit != null) return { kind: kindLabel, left: null, resets: w.resetsAtMs,
+    rank: 1, text: (used != null ? fmtN(used) + ' / ' : '') + fmtN(limit),
+    note: 'ceiling reported · remaining not reported' };
+  if (floorOnly) return { kind: kindLabel, left: null, resets: w.resetsAtMs,
+    rank: 2, text: '≥' + fmtN(floor),
+    note: 'learned floor · no ceiling known' };
+  if (remaining != null) return { kind: kindLabel, left: null,
+    resets: w.resetsAtMs, rank: 1, text: fmtN(remaining),
+    note: (w.unit ? w.unit + ' ' : '') + 'left · no total reported' };
+  return { kind: kindLabel, left: null, resets: w.resetsAtMs, rank: 3,
+    text: null, note: 'unknown' };
+};
+/* Lead with the binding window: lowest reported percent, then a
+   reported ceiling, then learned rpm/tpm floors. Unknown windows
+   collapse into one line instead of a wall of "— left". */
+const tileWindows = (windows) => {
+  const all = arr(windows).map(windowDisplay);
+  const known = all.filter((w) => w.rank < 3).sort((a, b) =>
+    a.rank - b.rank || ((a.left ?? 101) - (b.left ?? 101)));
+  const unknown = all.length - known.length;
+  return { shown: known.slice(0, 3), unknown,
+    hiddenKnown: Math.max(0, known.length - 3) };
+};
+const QuotaWindow = ({ kind, left, resets, text, note }) => {
   const v = numOr(left);
   const tone = quotaTone(v);
   return html`<div class="ui-quota-window">
     <div class="ui-quota-kind">${kind}</div>
-    <div class=${'ui-quota-left' + (tone ? ' ' + tone : '')}>${v == null ? '—' : fmtPct(v, 0)}<small> left</small></div>
-    <div class="ui-quota-meter" role="img" aria-label=${kind + ' ' + (v == null ? 'unknown' : fmtPct(v, 0) + ' left')}>
-      <div class=${tone} style=${'width:' + Math.max(0, Math.min(100, v ?? 0)) + '%'}></div>
-    </div>
-    <div class="ui-quota-reset">${untilLabel(resets)}</div>
+    <div class=${'ui-quota-left' + (tone ? ' ' + tone : '')}>${v != null
+      ? html`${fmtPct(v, 0)}<small> left</small>` : (text || '—')}</div>
+    ${v != null ? html`<div class="ui-quota-meter" role="img"
+      aria-label=${kind + ' ' + fmtPct(v, 0) + ' left'}>
+      <div class=${tone} style=${'width:' + Math.max(0, Math.min(100, v)) + '%'}></div>
+    </div>` : null}
+    <div class="ui-quota-reset">${note || untilLabel(resets)}</div>
+    ${note && resets ? html`<div class="ui-quota-reset">${untilLabel(resets)}</div>` : null}
   </div>`;
 };
 const QuotaTile = ({ title, meta, badge, error, windows }) => {
-  const worst = windows.map((w) => numOr(w.left)).filter((v) => v != null).sort((a, b) => a - b)[0] ?? null;
+  const { shown, unknown, hiddenKnown } = tileWindows(windows);
+  const worst = shown.map((w) => numOr(w.left)).filter((v) => v != null).sort((a, b) => a - b)[0] ?? null;
   const tone = quotaTone(worst);
   return html`<article class=${'ui-quota-tile' + (tone ? ' ' + tone : '')}>
     <div class="ui-quota-head"><span class="ui-quota-name" title=${title}>${title}</span>${badge || null}</div>
     ${meta ? html`<div class="ui-quota-meta">${meta}</div>` : null}
     ${error ? html`<div class="ui-quota-meta">${String(error).slice(0, 96)}</div>` : null}
-    ${windows.length
-      ? html`<div class="ui-quota-windows">${windows.map((w) => html`<${QuotaWindow} key=${w.kind} ...${w} />`)}</div>`
-      : html`<div class="ui-quota-meta">no window reading yet</div>`}
+    ${shown.length
+      ? html`<div class="ui-quota-windows">${shown.map((w, i) => html`<${QuotaWindow} key=${w.kind + i} ...${w} />`)}</div>`
+      : html`<div class="ui-quota-meta">no quota reading yet — unknown, not zero</div>`}
+    ${unknown || hiddenKnown ? html`<div class="ui-quota-meta">${[
+      hiddenKnown ? '+' + hiddenKnown + ' more window' + (hiddenKnown === 1 ? '' : 's') : null,
+      unknown ? unknown + ' window' + (unknown === 1 ? '' : 's') + ' unknown' : null,
+    ].filter(Boolean).join(' · ')} — see Quota</div>` : null}
   </article>`;
 };
 
@@ -202,6 +257,7 @@ function Overview() {
      500-row newest-first cap is unchanged. */
   const history = useHomeApi('/v1/history?days=2&limit=500', needEntries);
   const [showAllProviders, setShowAllProviders] = useState(false);
+  const [showAllQuota, setShowAllQuota] = useState(false);
   const [updatedAt, setUpdatedAt] = useState(0);
   const parts = [analytics, stats, providerStats, providers, quotas,
     accountQuotas, opencodeUsage, opencodeFree, lanes, cacheHealth,
@@ -288,6 +344,9 @@ function Overview() {
   const activeCount = healthRows.filter((r) => r._status === 'ok').length;
   const configuredCount = healthRows.filter((r) => r._status === 'configured').length;
   const cooldownCount = healthRows.filter((r) => r._status === 'cooldown').length;
+  const errorCount = healthRows.filter((r) => r._status === 'error').length;
+  const disabledCount = healthRows.filter((r) => r._status === 'disabled').length;
+  const isFreeLaneRow = (r) => ['opencode', 'opencode-zen'].includes(r.provider || r.id || r.name);
   const healthFromList = !statRows.length && listRows.length > 0;
   const inFlight = healthRows.reduce((s, r) =>
     s + numOr(r.in_flight ?? r.inFlight ?? r.concurrent, 0), 0);
@@ -298,13 +357,25 @@ function Overview() {
       label: arr(a.accounts).map((x) => x.account).filter(Boolean).join(', ') ||
         arr(a.providers).join(', ') || 'account',
       providers: arr(a.providers).join(', '),
-      windows: arr(a.windows), source: a.source, error: a.error,
+      windows: arr(a.windows).concat(
+        a.freeRequests && !arr(a.windows).some((w) => w && w.name === 'free models')
+          ? [{ kind: 'daily', name: 'free models', unit: 'requests',
+              used: a.freeRequests.used, limit: a.freeRequests.limit,
+              remaining: a.freeRequests.remaining }] : [],
+        (a.limit != null || a.limitRemaining != null)
+          && !arr(a.windows).some((w) => w && w.name === 'key limit')
+          ? [{ kind: a.limitReset || 'cap', name: 'key limit',
+              unit: String(a.currency || 'usd').toLowerCase(),
+              limit: a.limit, remaining: a.limitRemaining,
+              used: a.limit != null && a.limitRemaining != null
+                ? Math.max(0, a.limit - a.limitRemaining) : null }] : []),
+      source: a.source, error: a.error,
       balance: money(a.balance ?? a.manualBalance, a.currency),
       manual: a.balance == null && a.manualBalance != null,
       fetchedAtMs: numOr(a.fetchedAtMs),
     })));
   const lowestRemaining = accountRows.flatMap((a) => a.windows)
-    .map((w) => numOr(w.remainingPercent)).filter((v) => v != null)
+    .map((w) => windowDisplay(w).left).filter((v) => v != null)
     .sort((a, b) => a - b)[0] ?? null;
 
   const sub = opencodeUsage.data?.usage || lanes.data?.opencodeSubscription || null;
@@ -451,6 +522,10 @@ function Overview() {
     ? Math.max(0, numOr(quotaSummary.total, 0) - numOr(quotaSummary.critical, 0)
       - numOr(quotaSummary.warning, 0) - numOr(quotaSummary.healthy, 0))
     : 0;
+  const quotaAccountRows = arr(quotas.data?.accounts);
+  const quotaDisabled = quotaAccountRows.filter((a) => a
+    && (a.enabled === false || a.hasKey === false
+      || ['disabled', 'no-credential', 'not-connected'].includes(a.verdict))).length;
   const quotaStatusReason = [...new Set(arr(quotas.data?.accounts)
     .map((a) => a && typeof a.quotaStatus === 'string' ? a.quotaStatus.trim() : '')
     .filter(Boolean))][0] || null;
@@ -645,27 +720,41 @@ function Overview() {
             : (accountRows.length || subWindows.length)
               ? html`<div class="ui-quota-grid">
                   ${accountRows.slice()
-                    .sort((a, b) => (Math.min(...a.windows.map((w) => numOr(w.remainingPercent, 101)), 101) -
-                      Math.min(...b.windows.map((w) => numOr(w.remainingPercent, 101)), 101)))
-                    .slice(0, 6).map((a) => html`
+                    .sort((a, b) => {
+                      const rank = (x) => Math.min(...x.windows.map((w) => {
+                        const d = windowDisplay(w);
+                        return d.rank * 1000 + (d.left ?? 500);
+                      }), 9999);
+                      return rank(a) - rank(b);
+                    })
+                    .slice(0, showAllQuota ? accountRows.length : 6).map((a) => html`
                     <${QuotaTile} key=${a.label + a.providers} title=${a.label}
                       meta=${[a.providers, a.balance ? a.balance + (a.manual ? ' (manual)' : '') : null,
                         a.fetchedAtMs ? 'read ' + agoLabel(a.fetchedAtMs) : null].filter(Boolean).join(' · ')}
                       badge=${a.source && a.source !== 'upstream'
-                        ? html`<${Badge} tone="warn">${a.source}</${Badge}>` : null}
+                        ? html`<${Badge} tone=${a.source === 'error' ? 'err' : 'warn'}>${{ learned: 'learned ceiling', observed: 'observed floor', unknown: 'no reading', error: 'read failed' }[a.source] || a.source}</${Badge}>` : null}
                       error=${a.error}
-                      windows=${a.windows.map((w) => ({ kind: w.kind, left: w.remainingPercent, resets: w.resetsAtMs }))} />`)}
+                      windows=${a.windows} />`)}
                   ${subWindows.length ? html`
                     <${QuotaTile} title="OpenCode · subscription"
                       meta=${sub?.fetchedAtMs || sub?.fetched_at_ms
                         ? 'read ' + agoLabel(sub.fetchedAtMs ?? sub.fetched_at_ms) : null}
                       badge=${gatedMs > 0 ? html`<${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}
                       windows=${subWindows.map((w) => ({ kind: w.kind,
-                        left: w.used == null ? null : 100 - w.used, resets: w.resets }))} />` : null}
+                        remainingPercent: w.used == null ? null : 100 - w.used,
+                        resetsAtMs: w.resets }))} />` : null}
                 </div>
-                ${accountRows.length > 6
-                  ? html`<div class="ui-quota-meta" style="margin-top:8px">6 lowest of ${fmtExact(accountRows.length)} accounts</div>`
-                  : null}`
+                <div class="ui-quota-meta" style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <span>${showAllQuota || accountRows.length <= 6
+                    ? 'all ' + fmtExact(accountRows.length) + ' accounts with quota rows'
+                    : '6 most binding of ' + fmtExact(accountRows.length) + ' accounts with quota rows'}${quotaAccountRows.length
+                      ? ' · ' + fmtExact(quotaAccountRows.length) + ' configured accounts total'
+                        + (quotaDisabled ? ', incl. ' + fmtExact(quotaDisabled) + ' disabled/no credential (no reading rows)' : '')
+                      : ''}</span>
+                  ${accountRows.length > 6 ? html`<${Button} variant="ghost" sm
+                    icon=${showAllQuota ? 'expand_less' : 'expand_more'}
+                    onClick=${() => setShowAllQuota((v) => !v)}>${showAllQuota ? 'Show less' : 'Show all ' + fmtExact(accountRows.length)}</${Button}>` : null}
+                </div>`
               : html`<${Empty} icon="speed"
                     text=${accountQuotas.error
                       ? 'Account quota readings unavailable — that source failed to load.'
@@ -679,8 +768,10 @@ function Overview() {
             <${Badge} tone=${numOr(quotaSummary.warning,0) ? 'warn' : ''}>${fmtExact(quotaSummary.warning)} warning</${Badge}>
             <${Badge} tone=${numOr(quotaSummary.healthy,0) ? 'ok' : ''}>${fmtExact(quotaSummary.healthy)} healthy</${Badge}>
             ${quotaUnknown ? html`<${Badge}>${fmtExact(quotaUnknown)} unknown</${Badge}>` : null}
-            <${Badge}>${fmtExact(quotaSummary.total)} accounts</${Badge}>
+            <${Badge}>${fmtExact(quotaSummary.total)} accounts${quotaDisabled
+              ? ' incl. ' + fmtExact(quotaDisabled) + ' disabled/no credential' : ''}</${Badge}>
           </div>
+          <div class="ui-small ui-muted" style="margin-top:4px">Severity is the local per-minute cutoff only — learned ceilings/floors do not mint healthy or critical.</div>
           ${quotaStatusReason ? html`<div class="ui-small ui-muted" style="margin-top:8px"
               title=${quotaStatusReason}>${quotaStatusReason}</div>` : null}` : null}
         </${Card}>
@@ -789,7 +880,7 @@ function Overview() {
             ? html`<${Badge} tone="warn">unknown</${Badge}>`
             : noOwnProvider && builtInRows.length
               ? html`<${Badge} tone="warn">built-in free lane only · no provider of your own</${Badge}>`
-              : html`<${Badge}>${activeCount} active${configuredCount ? ` · ${configuredCount} configured` : ''}${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}</${Badge}>`}
+              : html`<${Badge}>${activeCount} active${configuredCount ? ` · ${configuredCount} configured, no traffic` : ''}${errorCount ? ` · ${errorCount} erroring` : ''}${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}${disabledCount ? ` · ${disabledCount} disabled/no key` : ''} · of ${healthRows.length} providers listed</${Badge}>`}
         actions=${html`<${Button} variant="ghost" sm icon="dns"
           onClick=${go('/dashboard/providers')}>Manage</${Button}>`}
         footer=${healthRows.length > 6
@@ -831,7 +922,7 @@ function Overview() {
                   <div style="display:flex;align-items:center;gap:8px;min-width:0">
                     <${Icon} name="dns" />
                     <span>${r.name || r.provider || r.id || '—'}</span>
-                    ${isBuiltInLane(r)
+                    ${(isBuiltInLane(r) || isFreeLaneRow(r))
                       ? html`<${Badge} tone="warn">built-in free lane</${Badge}>` : null}
                     ${numOr(r.in_flight ?? r.inFlight, 0) > 0
                       ? html`<${Badge} tone="accent">${r.in_flight ?? r.inFlight} in flight</${Badge}>` : null}
@@ -895,7 +986,7 @@ function Overview() {
                   <div style="min-width:0">
                     <div class="ui-mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
                       title=${r.model || ''}>${r.model || '—'}</div>
-                    <div class="ui-small ui-muted">${r.provider || '—'}${r.account ? ' · ' + r.account : ''}${r.combo ? ' · ' + r.combo : ''}</div>
+                    <div class="ui-small ui-muted">${(r.routing_info && r.routing_info.provider) || r.provider || '—'}${r.account ? ' · ' + r.account : ''}${r.combo ? ' · ' + r.combo : ''}${(r.is_fallback ?? (r.routing_info && r.routing_info.is_fallback)) === true ? ' · fallback' : ''}</div>
                   </div>`;
                 if (c.key === 'requester') return html`
                   <span class="ui-small" title=${r.requester || ''}>${r.requester || '—'}</span>`;

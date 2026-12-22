@@ -4363,7 +4363,7 @@ PAGES.playground = {
       <h2 style="margin:0">${esc(gw('title', 'Playground'))}</h2>
       <span class="muted small" id="pg-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small pg-intro">${esc(gw('description', 'Send a real request through this gateway (uses your configured providers)'))}</p>
+    <p class="muted small pg-intro">${esc(gw('description', 'Send a real request through this gateway. It goes to whichever provider serves the model you pick — including the built-in free lane if you pick one of its models.'))}</p>
     <div id="pg-state">${prim ? prim.stateLoading('Loading models') : ''}</div>
     <div class="pg-toolbar" role="toolbar" aria-label="${esc(gw('title', 'Playground'))}">
       <label for="pg-model">${esc(gw('model', 'model'))}</label>
@@ -4454,8 +4454,8 @@ PAGES.playground = {
       const mods = arr(m.modalities).length ? arr(m.modalities) : arr(m.input);
       if (mods.length) parts.push('input: ' + mods.map(String).join('+'));
       if (window.modelTagLabel) { const tl = window.modelTagLabel(m); if (tl) parts.push(tl); }
-      if (m.free || m.freeLane) parts.push('free lane');
-      if (m.isCombo) parts.push('combo');
+      if (m.free || m.freeLane) parts.push('built-in free lane — your prompt goes to that provider, not a local test');
+      if (m.isCombo) parts.push('combo — routes across providers, served-by shown after send');
       if (m.api) parts.push(String(m.api) + ' format');
       return parts.join(' · ');
     }
@@ -4512,15 +4512,18 @@ PAGES.playground = {
           || models[0];
         if (pick) {
           modelSel.value = pick.id;
-          pickNote = pick.isCombo ? 'default: combo' : (pick.free || pick.freeLane) ? 'default: free lane' : '';
+          pickNote = 'default: ' + pick.id + (pick.isCombo ? ' (combo)'
+            : (pick.free || pick.freeLane) ? ' (built-in free lane)' : '');
         }
       } catch (e) {}
       drawCaps();
       modelSel.disabled = !models.length;
       drawCaps();
       syncSend();
+      const nCombos = models.filter((m) => m.isCombo).length;
+      const nFree = models.filter((m) => !m.isCombo && (m.free || m.freeLane)).length;
       $('pg-summary').textContent = models.length
-        ? `${models.length} ${gw('model', 'model')}${models.length === 1 ? '' : 's'}${pickNote ? ' · ' + pickNote : ''}`
+        ? `${models.length} model ids (${nCombos} combos · ${nFree} built-in free lane · ${models.length - nCombos - nFree} provider models)${pickNote ? ' · ' + pickNote : ''}`
         : '—';
       state.innerHTML = models.length ? '' : (prim
         ? prim.stateEmpty('science', gw('noModels', 'no models') + ' — connect a provider first.')
@@ -4558,8 +4561,35 @@ PAGES.playground = {
       meta.textContent = '';
       setStatus(body.stream ? 'Streaming response…' : 'Sending…');
       const t0 = performance.now();
-      const finishMeta = (usage, comp) => {
-        meta.textContent = `— ${Math.round(performance.now() - t0)}ms · usage ${JSON.stringify(usage || {})} · compression ${comp || 'n/a'}`;
+      const finishMeta = (usage, comp, routing, headers) => {
+        const ri = obj(routing);
+        const provider = ri.provider
+          || (headers && headers.get('x-omniroute-serving-provider')) || null;
+        const fbRaw = ri.is_fallback != null ? ri.is_fallback
+          : (headers ? headers.get('x-omniroute-is-fallback') : null);
+        const isFallback = fbRaw === true || fbRaw === 'true' ? true
+          : fbRaw === false || fbRaw === 'false' ? false : null;
+        const u = obj(usage);
+        const tok = (v) => (Number.isFinite(Number(v)) && v != null
+          ? Number(v).toLocaleString('en-US') : null);
+        const usageText = usage
+          ? [tok(u.prompt_tokens ?? u.input_tokens) != null
+              ? tok(u.prompt_tokens ?? u.input_tokens) + ' in' : null,
+             tok(u.completion_tokens ?? u.output_tokens) != null
+              ? tok(u.completion_tokens ?? u.output_tokens) + ' out' : null,
+             tok(u.total_tokens) != null ? tok(u.total_tokens) + ' total' : null]
+              .filter(Boolean).join(' · ') || 'usage reported without token counts'
+          : 'usage not reported';
+        meta.textContent = [
+          provider ? 'served by ' + provider
+            + (ri.model ? ' · ' + ri.model : '')
+            + (isFallback === true ? ' · fallback' : isFallback === false ? ' · first candidate' : '')
+            : 'serving provider not reported',
+          Math.round(performance.now() - t0) + 'ms',
+          usageText + ' tokens',
+          'compression ' + (comp || 'not reported'),
+          'sent as dashboard session (no API key)',
+        ].join(' · ');
       };
       try {
         const r = await fetch('/v1/chat/completions', { method: 'POST', headers, body: JSON.stringify(body) });
@@ -4569,6 +4599,7 @@ PAGES.playground = {
           let raw = '';
           let text = '';
           let usage = null;
+          let routing = null;
           let pending = '';
           const feed = (chunk) => {
             raw += chunk;
@@ -4583,6 +4614,7 @@ PAGES.playground = {
               try {
                 const j = JSON.parse(payload);
                 if (obj(j).usage) usage = j.usage;
+                if (obj(j).routing_info) routing = j.routing_info;
                 text += chunkText(j);
               } catch { /* non-JSON frame: raw fallback below */ }
             }
@@ -4598,24 +4630,31 @@ PAGES.playground = {
           feed(dec.decode());
           if (pending.trim()) feed('\n');
           out.textContent = text || raw.slice(-4000) || '—';
-          finishMeta(usage, r.headers.get('x-omniroute-compression'));
+          finishMeta(usage, r.headers.get('x-omniroute-compression'), routing, r.headers);
           setStatus('Response complete.');
         } else {
           const rawText = await r.text();
           let j = null;
           try { j = JSON.parse(rawText); } catch { /* plain-text body */ }
           if (!r.ok) {
-            out.textContent = `HTTP ${r.status}\n` + (j ? JSON.stringify(j, null, 2) : rawText.slice(0, 4000));
-            setStatus(`Request failed: HTTP ${r.status}.`);
-            if (prim) prim.toast(`HTTP ${r.status}`, false);
+            const errMsg = (j && obj(j).error && (obj(obj(j).error).message || obj(j).error))
+              || (j && obj(j).detail) || '';
+            out.textContent = 'Request failed (HTTP ' + r.status + ')'
+              + (errMsg ? ': ' + errMsg : '')
+              + '\n\nRaw response:\n'
+              + (j ? JSON.stringify(j, null, 2) : rawText.slice(0, 4000));
+            meta.textContent = 'serving provider not reported · '
+              + Math.round(performance.now() - t0) + 'ms';
+            setStatus('Request failed — see the response for the reason.');
           } else if (j) {
             const txt = j?.choices?.[0]?.message?.content ?? JSON.stringify(j, null, 2);
             out.textContent = txt;
-            finishMeta(j.usage, r.headers.get('x-omniroute-compression'));
+            finishMeta(j.usage, r.headers.get('x-omniroute-compression'),
+              j.routing_info, r.headers);
             setStatus('Response complete.');
           } else {
             out.textContent = rawText || '—';
-            finishMeta(null, r.headers.get('x-omniroute-compression'));
+            finishMeta(null, r.headers.get('x-omniroute-compression'), null, r.headers);
             setStatus('Response complete.');
           }
         }

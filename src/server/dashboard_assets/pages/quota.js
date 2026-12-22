@@ -172,14 +172,28 @@
     return `<span class="ui-chip ${cls}"><span class="ui-dot ${cls}"></span>${esc(s || 'unknown')}</span>`;
   }
 
+  // "Reporting" means a remaining amount/percent or a balance was
+  // actually reported. A learned ceiling or observed floor is real
+  // information but it is not a remaining reading, so it gets its own
+  // bucket — "8 reporting · 8 unknown" was self-contradictory.
+  const acctHasRemaining = (r) => r.windows.some((w) => w.remaining != null || w.pct != null)
+    || r.balance != null || r.sharedBalance != null;
+  const acctLearnedOnly = (r) => !acctHasRemaining(r) && r.windows.length > 0;
+  const acctExcluded = (r) => r.enabled === false || r.hasKey === false
+    || r.providerVerdict === 'disabled' || r.providerVerdict === 'no-credential'
+    || r.providerVerdict === 'not-connected';
+
   function quotaCounts() {
-    const counts = { total: 0, critical: 0, warning: 0, healthy: 0, unknown: 0, reporting: 0, synthetic: 0 };
+    const counts = { total: 0, critical: 0, warning: 0, healthy: 0, unknown: 0,
+      reporting: 0, learnedOnly: 0, disabled: 0, synthetic: 0 };
     for (const g of buildProvidersCached()) {
       for (const r of g.rows) {
         if (r.synthetic) { counts.synthetic++; continue; }
         counts.total++;
-        counts[r.health] = (counts[r.health] || 0) + 1;
-        if (r.windows.length || r.balance != null || r.sharedBalance != null) counts.reporting++;
+        if (acctExcluded(r)) counts.disabled++;
+        else counts[r.health] = (counts[r.health] || 0) + 1;
+        if (acctHasRemaining(r)) counts.reporting++;
+        else if (acctLearnedOnly(r)) counts.learnedOnly++;
       }
     }
     return counts;
@@ -192,11 +206,14 @@
     const t = quotaCounts();
     const cell = (val, label, cls) => `<div class="pq-sum ${cls || ''}"><b>${Number(val) || 0}</b>${esc(label)}</div>`;
     return `<div class="pq-summary">
-      ${cell(t.total, 'accounts · ' + t.reporting + ' reporting' + (t.synthetic ? ' · ' + t.synthetic + ' synthetic not counted' : ''))}
+      ${cell(t.total, 'accounts · ' + t.reporting + ' with remaining reported'
+        + (t.learnedOnly ? ' · ' + t.learnedOnly + ' learned/observed only' : '')
+        + (t.synthetic ? ' · ' + t.synthetic + ' synthetic not counted' : ''))}
       ${cell(t.critical, 'critical', t.critical ? 'critical' : '')}
       ${cell(t.warning, 'warning', t.warning ? 'warning' : '')}
       ${cell(t.healthy, 'healthy', t.healthy ? 'healthy' : '')}
       ${cell(t.unknown, 'unknown')}
+      ${t.disabled ? cell(t.disabled, 'disabled / no credential — in the account total, excluded from severity') : ''}
     </div>`;
   }
 
@@ -337,10 +354,10 @@
         ${cell('Selections', fmtIntOrDash(s.selections))}
         ${cell('Affinity hit rate', pct == null ? '—' : pct + '%')}
         ${cell('Pinned conversations', fmtIntOrDash(s.pins))}
-        ${cell('Est. cache saved', s.estCacheSavedTokens == null ? '—' : fmtTok(s.estCacheSavedTokens) + ' tok')}
+        ${cell('Reported cache saved', s.estCacheSavedTokens == null ? '—' : fmtTok(s.estCacheSavedTokens) + ' tok')}
         ${cell('Tokens re-read cold', s.coldIngestTokens == null ? '—' : fmtTok(s.coldIngestTokens) + ' tok')}
       </div>
-      <div class="ui-small ui-muted">Affinity hits ${fmtIntOrDash(s.affinityHits)} · group hits ${fmtIntOrDash(s.affinityGroupHits)} ·
+      <div class="ui-small ui-muted">Cache savings are upstream-reported only${s.cacheSavedSource ? ' (' + esc(s.cacheSavedSource) + ')' : ''} — not an estimate. Affinity hits ${fmtIntOrDash(s.affinityHits)} · group hits ${fmtIntOrDash(s.affinityGroupHits)} ·
         pins broken for headroom ${fmtIntOrDash(s.affinityBroken)} · new conversations ${fmtIntOrDash(s.newConversations)} ·
         spreads ${fmtIntOrDash(s.spreads)} · pin TTL ${s.affinityTtlSeconds == null ? '—' : fmtInt(s.affinityTtlSeconds) + 's'} ·
         pin breaks below ${Math.round((Number(s.breakHeadroomThreshold) || 0) * 100)}% left · challenger margin ${esc(s.hysteresis == null || !Number.isFinite(Number(s.hysteresis)) ? '—' : s.hysteresis)}
@@ -445,13 +462,16 @@
     if (limit != null && limit <= 0) limit = null; // 0 is spelled "no limit"
     const usedRaw = finiteOrNull(w.used);
     const used = usedRaw == null ? null : Math.max(0, usedRaw);
+    // Seam: remaining/remainingPercent null means unknown — never
+    // derive them from used against a learned/provider-model ceiling
+    // (that ceiling is not this account's remaining budget, and a
+    // floor is not a ceiling). Only a reported remaining may pair
+    // with a reported limit to give a percent.
     let remaining = finiteOrNull(w.remaining);
-    if (remaining == null && limit != null && used != null) {
-      remaining = Math.max(0, limit - used);
-    }
+    const remainingReported = remaining != null;
     if (remaining != null) remaining = Math.max(0, remaining);
     let pct = finiteOrNull(w.remainingPercent);
-    if (pct == null && limit && remaining != null) pct = remaining / limit * 100;
+    if (pct == null && limit && remainingReported) pct = remaining / limit * 100;
     if (pct != null) pct = Math.min(100, Math.max(0, pct));
     const limitLower = finiteOrNull(w.limitLower);
     const limitUpper = finiteOrNull(w.limitUpper);
@@ -471,7 +491,9 @@
       unit: w.unit || '',
       used, limit, remaining, pct, resetsAtMs: finiteOrNull(w.resetsAtMs || w.resetAtMs),
       status: w.status || '', source: w.source || source, sharedKey: w.sharedKey || null,
-      estimated: !!w.estimated || learned, learned, floorOnly,
+      estimated: !!w.estimated || learned, learned, floorOnly, remainingReported,
+      limitScope: w.limitScope || null, usedScope: w.usedScope || null,
+      intervalScope: w.intervalScope || null,
       limitLower, limitUpper,
       confidence: finiteOrNull(w.confidence), samples: finiteOrNull(w.samples) };
   }
@@ -516,7 +538,8 @@
         row.windows[at] = w;
       } else if (w.sharedKey && !old.sharedKey) old.sharedKey = w.sharedKey;
       // Learned contract fields survive whichever source wins the row.
-      for (const f of ['limitLower', 'limitUpper', 'confidence', 'samples']) {
+      for (const f of ['limitLower', 'limitUpper', 'confidence', 'samples',
+        'limitScope', 'usedScope', 'intervalScope']) {
         if (row.windows[at][f] == null && w[f] != null) row.windows[at][f] = w[f];
       }
       const merged = row.windows[at];
@@ -551,6 +574,8 @@
       : row.worst <= 10 ? 'critical' : row.worst <= 25 ? 'warning' : 'healthy';
     if (fromPct && (!sev || SEV_ORDER[fromPct] < SEV_ORDER[sev])) sev = fromPct;
     if (row.verdict && row.verdict.indexOf('exhausted') === 0) sev = 'critical';
+    if ((row.providerVerdict === 'cooldown' || Number(row.cooldownMs) > 0)
+        && (!sev || sev === 'healthy')) sev = 'warning';
     row.health = sev || 'unknown';
     return row.health;
   }
@@ -598,7 +623,7 @@
         quotaStatus: typeof a.quotaStatus === 'string' ? a.quotaStatus : row.quotaStatus,
         concurrent: a.concurrent,
         cooldownMs: a.cooldownMs, format: a.format, authKind: a.authKind,
-        hasKey: a.hasKey, enabled: a.enabled, note: a.note,
+        hasKey: a.hasKey, enabled: a.enabled, note: a.note, providerVerdict: a.verdict || row.providerVerdict,
         overrideBalance: a.balance, currency: a.currency || row.currency, cutoff: Number(a.cutoff) || 0 });
       const g = groupOf(provider);
       g.editable = true;
@@ -809,6 +834,37 @@
       addWindows(row, a.windows, 'local');
     }
 
+    // B seam: learnedReadings are provider-level header readings
+    // (floor-only = observed here, not unknown); unknownProviders
+    // lists only providers where nothing is known. Attach readings
+    // to the provider group for display — never as a fake account,
+    // and never summed per account.
+    const up = d.upstreamQuota || {};
+    for (const lr of (Array.isArray(up.learnedReadings) ? up.learnedReadings : [])) {
+      if (!lr || !lr.provider) continue;
+      const g = groupOf(lr.provider);
+      g.learnedWindows = (Array.isArray(lr.windows) ? lr.windows : [])
+        .filter((w) => w && typeof w === 'object')
+        .map((w) => normWindow(w, lr.source || 'learned'));
+      g.learnedSource = lr.source || 'learned';
+      if (!g.rows.length) {
+        // Provider with a reading but no account row: one clearly
+        // labelled provider-level row, synthetic for counting so the
+        // account denominator stays honest.
+        g.rows.push({ provider: lr.provider, name: lr.provider,
+          connectionId: null, aliases: [], otherProviders: [],
+          sources: [lr.source || 'learned'], windows: [],
+          synthetic: true, providerLevel: true });
+      }
+    }
+    const unknownSet = new Set((Array.isArray(up.unknownProviders)
+      ? up.unknownProviders : []).map((u) => u && u.provider).filter(Boolean));
+    for (const g of groups.values()) {
+      g.nothingKnown = unknownSet.has(g.provider)
+        && !(g.learnedWindows && g.learnedWindows.length)
+        && !g.rows.some((r) => r.windows.length || r.balance != null);
+    }
+
     const list = [...groups.values()].filter((g) => g.rows.length);
     for (const g of list) {
       g.counts = { critical: 0, warning: 0, healthy: 0, unknown: 0 };
@@ -816,7 +872,8 @@
       const combined = new Map();
       const combinedShared = new Set();
       for (const row of g.rows) {
-        g.counts[rowHealth(row)]++;
+        const h = rowHealth(row);
+        if (!acctExcluded(row)) g.counts[h]++;
         if (row.concurrent != null) { g.flightKnown = true; g.flight += Number(row.concurrent) || 0; }
         if (Number(row.cooldownMs) > 0) {
           g.cooling++;
@@ -872,6 +929,26 @@
           }
           if (w.learned) c.learned = true;
           if (sharedSeen) { c.sharedAccounts = (c.sharedAccounts || 1) + 1; continue; }
+          // Reported ceiling with no reported remaining: the ceiling
+          // is provider/model-scoped, so summing it per account
+          // invents budget. Keep the binding (smallest) ceiling and
+          // sum only account-scoped used, once per account.
+          if (w.limit != null && w.remaining == null && w.pct == null) {
+            c.ceiling = c.ceiling == null ? w.limit : Math.min(c.ceiling, w.limit);
+            c.ceilingAccounts = (c.ceilingAccounts || 0) + 1;
+            if (w.used != null && w.usedScope !== 'provider') {
+              c.ceilingUsed = (c.ceilingUsed || 0) + w.used;
+              c.ceilingUsedKnown = true;
+            } else if (w.used != null) {
+              c.ceilingUsed = Math.max(c.ceilingUsed || 0, w.used);
+              c.ceilingUsedKnown = true;
+            }
+            if (w.confidence != null) {
+              c.ceilingConfidence = c.ceilingConfidence == null
+                ? w.confidence : Math.min(c.ceilingConfidence, w.confidence);
+            }
+            continue;
+          }
           if (w.sharedKey) c.sharedAccounts = c.sharedAccounts || 1;
           if (w.pct != null) {
             c.lowest = c.lowest == null ? w.pct : Math.min(c.lowest, w.pct);
@@ -998,7 +1075,8 @@
       c.sharedAccounts > 1 ? 'shared credential' : null]
       .filter(Boolean).join(' · ');
     let noReading = c.accounts - Math.max(0, (c.sharedAccounts || 1) - 1)
-      - summed - c.pcts.length - (c.unknownNums || 0) - (c.floorAccounts || 0);
+      - summed - c.pcts.length - (c.unknownNums || 0) - (c.floorAccounts || 0)
+      - (c.ceilingAccounts || 0);
     // Upstream readings name only reporting accounts; the rest of the
     // provider is no-reading, not zero (Cloudflare: 6 of 30 reporting).
     if (g && c.source === 'upstream reading') {
@@ -1009,12 +1087,21 @@
         ? 'lowest ' + Math.round(c.lowest) + '%' : null,
       c.pcts.length && numeric ? '+' + c.pcts.length + ' percent-only' : null,
       c.unknownNums ? c.unknownNums + ' usage unknown, not summed' : null,
+      c.ceiling != null && (numeric || remOnly || c.pcts.length)
+        ? 'upstream ceiling ' + fmtUnit(c.ceiling, c.unit, c.name) + ' also reported' : null,
       noReading > 0 ? '+' + noReading + ' no reading, not counted as 0' : null,
       reset ? (c.accounts > 1 ? 'earliest ' : '') + reset : null,
     ].filter(Boolean).join(' · ');
     let left = null; let tail;
     const unitTail = isMoneyUnit(c.unit, c.name) ? '' : c.unit ? ' ' + c.unit : '';
-    if (c.learnedFloor != null && !numeric && !remOnly && !c.pcts.length) {
+    if (c.ceiling != null && !numeric && !remOnly && !c.pcts.length) {
+      left = c.ceilingUsedKnown ? fmtUnit(c.ceilingUsed, c.unit, c.name) : null;
+      tail = '/ ' + fmtUnit(c.ceiling, c.unit, c.name) + unitTail
+        + ' used · ceiling reported upstream · remaining not reported'
+        + (c.ceilingAccounts > 1 ? ' · ceiling not summed across ' + c.ceilingAccounts + ' accounts' : '')
+        + (c.ceilingConfidence != null ? ' · ' + Math.round(c.ceilingConfidence * 100) + '% confidence' : '')
+        + (notes ? ' · ' + notes : '');
+    } else if (c.learnedFloor != null && !numeric && !remOnly && !c.pcts.length) {
       left = '≥' + fmtUnit(c.learnedFloor, c.unit, c.name);
       tail = 'learned' + unitTail + ' · no ceiling known'
         + (c.floorUsed != null ? ' · ' + fmtUnit(c.floorUsed, c.unit, c.name) + ' used' : '')
@@ -1062,6 +1149,16 @@
   // Balances are their own lines and never merge with free windows.
   function limitLines(g) {
     const lines = g.combined.map((c) => combinedLine(c, g));
+    // Provider-level learned/observed readings (learnedReadings)
+    // that no account row already shows: render ceiling/floor as-is.
+    for (const w of (g.learnedWindows || [])) {
+      const covered = g.combined.some((c) => c.kind === w.kind && c.unit === w.unit
+        && (c.ceiling != null || c.learnedFloor != null || c.numeric > 0 || c.pcts.length));
+      if (covered) continue;
+      const line = acctLine(w);
+      line.sub = [line.sub, 'provider-level'].filter(Boolean).join(' · ');
+      lines.push(line);
+    }
     // Your per-minute cutoff, unless the local per-minute window already
     // shows the same cap (the cutoff is that window's limit).
     const hasLocalPace = g.combined.some((c) => c.kind === 'per minute'
@@ -1167,6 +1264,16 @@
       tail = '/ ' + fmtUnit(w.limit, w.unit, w.name) + unitTail + ' left'
         + (w.used != null ? ' · ' + fmtUnit(w.used, w.unit, w.name) + ' used' : '')
         + (reset ? ' · ' + reset : '');
+    } else if (w.limit != null && w.used != null) {
+      // Real upstream ceiling, remaining not reported: show used
+      // against the ceiling, never a derived remaining/percent.
+      left = fmtUnit(w.used, w.unit, w.name);
+      tail = '/ ' + fmtUnit(w.limit, w.unit, w.name) + unitTail
+        + ' used · ceiling reported upstream · remaining not reported'
+        + (w.limitLower != null && w.limitLower !== w.limit
+          ? ' · floor ≥' + fmtUnit(w.limitLower, w.unit, w.name) : '')
+        + (w.confidence != null ? ' · ' + Math.round(w.confidence * 100) + '% confidence' : '')
+        + (reset ? ' · ' + reset : '');
     } else if (w.remaining != null) {
       left = fmtUnit(w.remaining, w.unit, w.name);
       tail = (unitTail.trim() ? unitTail.trim() + ' ' : '')
@@ -1174,7 +1281,7 @@
     } else if (w.pct != null) {
       tail = 'percent only' + (reset ? ' · ' + reset : '');
     } else if (w.limit != null) {
-      tail = 'usage unknown · limit ' + fmtUnit(w.limit, w.unit, w.name) + unitTail;
+      tail = 'usage unknown · ceiling ' + fmtUnit(w.limit, w.unit, w.name) + unitTail + ' · remaining not reported';
     } else {
       tail = 'no reading';
     }
@@ -1233,19 +1340,29 @@
   function providerHtml(g, shownRows) {
     const realRows = g.rows.filter((r) => !r.synthetic);
     const countRows = realRows.length ? realRows : g.rows;
+    const excluded = countRows.filter(acctExcluded).length;
     const counts = { critical: 0, warning: 0, healthy: 0, unknown: 0 };
-    for (const r of countRows) counts[r.health] = (counts[r.health] || 0) + 1;
+    for (const r of countRows) {
+      if (!acctExcluded(r)) counts[r.health] = (counts[r.health] || 0) + 1;
+    }
     const chips = ['critical', 'warning', 'healthy', 'unknown'].filter((k) => counts[k])
-      .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}"><span class="ui-dot ${SEV_CLS[k] || ''}"></span>${counts[k]} ${k}</span>`).join('');
+      .map((k) => `<span class="ui-chip ${SEV_CLS[k] || ''}"><span class="ui-dot ${SEV_CLS[k] || ''}"></span>${counts[k]} ${k}</span>`).join('')
+      + (excluded ? `<span class="ui-chip">${excluded} disabled/no credential</span>` : '');
     const freshest = Math.max(0, ...g.rows.map((r) => Number(r.fetchedAtMs) || 0));
-    const reporting = countRows.filter(acctReporting).length;
+    const reporting = countRows.filter(acctHasRemaining).length;
+    const learnedOnly = countRows.filter(acctLearnedOnly).length;
     const slug = g.provider.replace(/^anthropic-compatible-cc-|^anthropic-compatible-|^openai-compatible-/, '');
     const syntheticOnly = !realRows.length && g.rows.some((r) => r.synthetic);
     const meta = [syntheticOnly ? 'built-in lane — not a configured provider' : null,
       slug !== g.provider ? g.provider : null,
-      countRows.length + ' account' + (countRows.length === 1 ? '' : 's'),
-      reporting && reporting !== countRows.length ? reporting + ' reporting' : null,
-      countRows.length - reporting ? (countRows.length - reporting) + ' no reading' : null,
+      g.rows.some((r) => r.providerLevel) && !realRows.length
+        ? 'provider-level reading — not an account'
+        : countRows.length + ' account' + (countRows.length === 1 ? '' : 's'),
+      reporting ? reporting + ' with remaining reported' : null,
+      learnedOnly ? learnedOnly + ' learned/observed only' : null,
+      countRows.length - reporting - learnedOnly > 0
+        ? (countRows.length - reporting - learnedOnly) + ' no reading' : null,
+      excluded ? excluded + ' disabled/no credential (excluded from severity)' : null,
       g.flightKnown && g.flight ? g.flight + ' in flight' : null,
       g.cooling ? g.cooling + ' cooling · max ' + Math.round(g.maxCooldown / 1000) + 's' : null,
       freshest ? 'read ' + relTime(freshest) : null,
@@ -1314,6 +1431,7 @@
     const totalRows = groups.reduce((x, g) => x + g.rows.filter((r) => !r.synthetic).length, 0);
     const shownRows = visibleGroups.reduce((x, v) => x + v.rows.filter((r) => !r.synthetic).length, 0);
     const hasSignal = (g) => limitLines(g).length > 0 || g.counts.critical || g.counts.warning
+      || (g.learnedWindows && g.learnedWindows.length > 0)
       || g.rows.some((r) => r.error);
     const known = visibleGroups.filter(({ g }) => hasSignal(g));
     const unknown = visibleGroups.filter(({ g }) => !hasSignal(g));
@@ -1330,7 +1448,7 @@
           const n = rows.filter((r) => !r.synthetic).length || rows.length;
           return `<div class="pq-unknown-row"><span class="pq-provider-mark" aria-hidden="true">${esc(slug.slice(0, 2))}</span>
             <span style="min-width:0"><b title="${esc(g.provider)}">${esc(slug)}</b>
-            <span class="pq-meta">${slug !== g.provider ? esc(g.provider) + ' · ' : ''}${n} account${n === 1 ? '' : 's'} · no quota reading reported</span></span>
+            <span class="pq-meta">${slug !== g.provider ? esc(g.provider) + ' · ' : ''}${n} account${n === 1 ? '' : 's'} · ${g.nothingKnown ? 'nothing known — no reading, no learned limit' : 'no quota reading reported'}</span></span>
             <span class="pq-acts"><button class="ui-btn ghost sm" data-act="accounts" data-group="${esc(g.provider)}">Accounts</button></span></div>`;
         }).join('')}</div>` : ''}
       </section>` : '';
@@ -1341,7 +1459,7 @@
       + unknownHtml
       + `<p class="pq-foot">Every row: <b>left / total</b>, bar, <b>% left</b> — same columns on every provider. Slow limits first, per-minute pace last. Unknown is —, never 0%. Striped ≈ is an estimate. Free and paid are never added together.</p>`
       + `<div class="ui-small ui-muted">${visibleGroups.length} of ${groups.length} providers · `
-      + `${shownRows} of ${totalRows} accounts</div>`
+      + `${shownRows} of ${totalRows} accounts (synthetic/free-lane rows not counted)</div>`
       + (known.length > shownKnown.length
         ? `<div><button class="ui-btn ghost" data-act="list-more">Show ${Math.min(50, known.length - shownKnown.length)} more providers</button></div>`
         : ''));
@@ -1559,11 +1677,11 @@
     const unknown = rows.filter((r) => !acctReporting(r));
     const statusReasons = [...new Set(rows.map((r) => r.quotaStatus).filter(Boolean))];
     const body = `
-      <div class="ui-small ui-muted">${rows.length} account${rows.length === 1 ? '' : 's'} · reporting first${rows.length !== g.rows.length ? ' · filtered from ' + g.rows.length : ''}</div>
+      <div class="ui-small ui-muted">${rows.length} account${rows.length === 1 ? '' : 's'} · accounts with readings first (remaining reported, or learned ceiling/floor)${rows.length !== g.rows.length ? ' · filtered from ' + g.rows.length : ''}</div>
       <div class="pq-sumbox">${rowsHtml(g, 0)}</div>
       ${statusReasons.map((r) => `<div class="ui-small ui-muted">${esc(r)}</div>`).join('')}
       ${reporting.length ? `<div>${reporting.map(acctRowHtml).join('')}</div>`
-        : '<div class="ui-muted ui-small">No account is reporting quota.</div>'}
+        : '<div class="ui-muted ui-small">No account has a quota reading.</div>'}
       ${unknown.length ? `<div class="pq-group">
         <div class="pq-group-head"><b>${unknown.length} account${unknown.length === 1 ? '' : 's'} · no reading</b>
           <button class="ui-btn ghost sm" data-act="unknown-accts" aria-expanded="false">Show ${unknown.length}</button></div>

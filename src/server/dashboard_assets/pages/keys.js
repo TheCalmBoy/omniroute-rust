@@ -313,6 +313,9 @@ label.keys-opt {
 .keys-epcard-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .keys-epcard-title { font-size: var(--fs-4); font-weight: 550; min-width: 0; line-height: 1.3; }
 .keys-epcard-meta { font-size: var(--fs-1); color: var(--color-text-muted); font-variant-numeric: tabular-nums; }
+.keys-epcard.is-unservable { opacity: .62; }
+.keys-prov-bar { padding: var(--sp-2) var(--sp-4); border-bottom: 1px solid var(--table-cell-border); display: grid; gap: 6px; }
+.keys-prov-list { display: flex; flex-wrap: wrap; gap: 4px 14px; max-height: 96px; overflow-y: auto; }
 .keys-epcard-head .ui-iconbtn { margin-left: auto; flex: none; }
 .keys-epcard-url {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -745,6 +748,10 @@ label.keys-opt {
   function openScopePicker(opts) {
     const selModels = new Set(opts.models || []);
     const selCombos = new Set(opts.combos || []);
+    // Per-key provider access is independent of model access mode
+    // (and applies to admin keys): empty = all providers, non-empty
+    // = only those. It stays editable in every mode.
+    const selProviders = new Set((opts.providers || []).map((v) => String(v).toLowerCase()));
     // Admin keys cannot be restricted (backend 400s); never offer it.
     let mode = (!opts.admin && opts.mode === 'restricted') ? 'restricted' : 'all';
     let catalog = opts.catalog || null;
@@ -784,6 +791,16 @@ label.keys-opt {
            No logging for this key
          </label>
          <span class="ui-help">Empty limit = no cap. A reached limit blocks priced requests until the day/week resets; unpriced models are not counted.</span>
+       </div>
+       <div class="keys-prov-bar">
+         <div style="display:flex;gap:8px;align-items:baseline;flex-wrap:wrap">
+           <span class="ui-eyebrow">Providers this key may use</span>
+           <span class="ui-muted ui-small" id="ks-pcount" role="status"></span>
+           <button type="button" class="ui-btn ghost sm" id="ks-prov-clear">Allow all providers</button>
+         </div>
+         <div class="keys-prov-list" id="ks-providers"></div>
+         <span class="ui-help">None selected = every provider. Selecting any restricts this key to only those providers, on top of the model access below (both must allow a request). Applies to admin keys too.</span>
+         <span class="ui-help" id="ks-prov-warn" role="status"></span>
        </div>
        <div class="keys-cols" id="ks-cols">
          <div class="keys-col">
@@ -834,6 +851,9 @@ label.keys-opt {
       const modelsEl = qs(m, '#ks-models');
       const combosEl = qs(m, '#ks-combos');
       const chipsEl = qs(m, '#ks-chips');
+      const providersEl = qs(m, '#ks-providers');
+      const pcountEl = qs(m, '#ks-pcount');
+      const pwarnEl = qs(m, '#ks-prov-warn');
       const countEl = qs(m, '#ks-count');
       const mcountEl = qs(m, '#ks-mcount');
       const ccountEl = qs(m, '#ks-ccount');
@@ -893,6 +913,38 @@ label.keys-opt {
             : '');
         hintEl.classList.toggle('warn', empty || isAdmin);
         drawChips();
+      }
+
+      function providerIds() {
+        return ((catalog && catalog.providers) || [])
+          .map((prov) => prov && prov.provider).filter(Boolean);
+      }
+      function drawProviders() {
+        const known = providerIds();
+        const knownSet = new Set(known.map((v) => String(v).toLowerCase()));
+        const unknown = Array.from(selProviders).filter((v) => !knownSet.has(v)).sort();
+        if (!catalog) {
+          providersEl.innerHTML = '<span class="ui-muted ui-small">Loading providers…</span>';
+        } else if (catalog.__error) {
+          providersEl.innerHTML = '<span class="ui-muted ui-small">Provider list could not be loaded — saved provider access is kept as-is.</span>'
+            + Array.from(selProviders).sort().map((id) =>
+              `<label class="keys-opt"><input type="checkbox" data-kind="provider" value="${esc(id)}" checked><span class="m">${esc(id)}</span></label>`).join('');
+        } else if (!known.length && !unknown.length) {
+          providersEl.innerHTML = '<span class="ui-muted ui-small">No providers in the catalog yet — this key can use every provider once one exists.</span>';
+        } else {
+          providersEl.innerHTML = known.map((id) => {
+            const low = String(id).toLowerCase();
+            return `<label class="keys-opt"><input type="checkbox" data-kind="provider" value="${esc(low)}"${selProviders.has(low) ? ' checked' : ''}><span class="m">${esc(id)}</span></label>`;
+          }).join('') + unknown.map((id) =>
+            `<label class="keys-opt"><input type="checkbox" data-kind="provider" value="${esc(id)}" checked><span class="m">${esc(id)}</span><span class="ui-chip warn">not in catalog</span></label>`).join('');
+        }
+        pcountEl.textContent = selProviders.size
+          ? 'only ' + selProviders.size + ' provider' + (selProviders.size === 1 ? '' : 's')
+          : 'all providers';
+        pwarnEl.textContent = (catalog && !catalog.__error && unknown.length)
+          ? 'Warning: ' + unknown.join(', ') + ' not in the catalog — kept, not blocked. Requests to it are denied until a provider with that id exists.'
+          : '';
+        pwarnEl.classList.toggle('warn', !!(catalog && !catalog.__error && unknown.length));
       }
 
       function drawChips() {
@@ -1035,12 +1087,14 @@ label.keys-opt {
       function applyFilter() {
         drawModels();
         drawCombos();
+        drawProviders();
         syncModeControls();
       }
 
       function draw() {
         drawModels();
         drawCombos();
+        drawProviders();
         syncModeControls();
         refresh();
       }
@@ -1052,9 +1106,11 @@ label.keys-opt {
       m.addEventListener('change', (e) => {
         const input = e.target.closest('input[data-kind]');
         if (!input) return;
-        const set = input.dataset.kind === 'combo' ? selCombos : selModels;
+        const set = input.dataset.kind === 'combo' ? selCombos
+          : input.dataset.kind === 'provider' ? selProviders : selModels;
         if (input.checked) set.add(input.value);
         else set.delete(input.value);
+        if (input.dataset.kind === 'provider') drawProviders();
         refresh();
       });
 
@@ -1081,6 +1137,12 @@ label.keys-opt {
         selCombos.clear();
         modelRowsFor = null;
         draw();
+      });
+
+      qs(m, '#ks-prov-clear').addEventListener('click', () => {
+        selProviders.clear();
+        drawProviders();
+        refresh();
       });
 
       const bareEl = qs(m, '#ks-bare');
@@ -1135,6 +1197,7 @@ label.keys-opt {
             mode,
             models: Array.from(selModels).sort(),
             combos: Array.from(selCombos).sort(),
+            providers: Array.from(selProviders).sort(),
             expiresAtMs,
             dailyUsageLimitUsd: readLimit('#ks-daily-limit'),
             weeklyUsageLimitUsd: readLimit('#ks-weekly-limit'),
@@ -1175,6 +1238,7 @@ label.keys-opt {
   const scopeMode = (k) => (String(k.modelAccessMode || 'all') === 'restricted' ? 'restricted' : 'all');
   const allowedModels = (k) => (Array.isArray(k.allowedModels) ? k.allowedModels : []);
   const allowedCombos = (k) => (Array.isArray(k.allowedCombos) ? k.allowedCombos : []);
+  const allowedProviders = (k) => (Array.isArray(k.allowedProviders) ? k.allowedProviders : []);
   const scopeCount = (k) => allowedModels(k).length + allowedCombos(k).length;
 
   // Spend caps are enforced server-side (security.rs spend_limit_exceeded:
@@ -1185,10 +1249,11 @@ label.keys-opt {
   const capOf = (k) => {
     const dailyLimit = numOrNull(k.dailyUsageLimitUsd);
     const weeklyLimit = numOrNull(k.weeklyUsageLimitUsd);
-    const dailySpent = numOrNull(k.dailySpentUsd) || 0;
-    const weeklySpent = numOrNull(k.weeklySpentUsd) || 0;
-    const dailyHit = dailyLimit != null && dailySpent >= dailyLimit;
-    const weeklyHit = weeklyLimit != null && weeklySpent >= weeklyLimit;
+    // Null spent is unknown, never $0.00.
+    const dailySpent = numOrNull(k.dailySpentUsd);
+    const weeklySpent = numOrNull(k.weeklySpentUsd);
+    const dailyHit = dailyLimit != null && dailySpent != null && dailySpent >= dailyLimit;
+    const weeklyHit = weeklyLimit != null && weeklySpent != null && weeklySpent >= weeklyLimit;
     return { dailyLimit, weeklyLimit, dailySpent, weeklySpent, dailyHit, weeklyHit,
              capped: dailyHit || weeklyHit, hasLimit: dailyLimit != null || weeklyLimit != null };
   };
@@ -1221,29 +1286,38 @@ label.keys-opt {
   function limitsLine(k) {
     const c = capOf(k);
     const parts = [];
-    if (c.dailyLimit != null) parts.push(`<span class="${c.dailyHit ? 'is-capped' : ''}">${esc(usd(c.dailySpent))} of ${esc(usd(c.dailyLimit))} today</span>`);
-    if (c.weeklyLimit != null) parts.push(`<span class="${c.weeklyHit ? 'is-capped' : ''}">${esc(usd(c.weeklySpent))} of ${esc(usd(c.weeklyLimit))} this week</span>`);
-    if (!c.hasLimit && Number(k.cost_usd) > 0) parts.push(esc(usd(k.cost_usd)) + ' spent in total');
-    if (Number(k.total_requests) > 0 && !(Number(k.cost_usd) > 0) && !(Number(k.unpricedRequests) > 0)) {
+    if (c.dailyLimit != null) parts.push(`<span class="${c.dailyHit ? 'is-capped' : ''}">${c.dailySpent == null ? 'spend unknown' : esc(usd(c.dailySpent))} of ${esc(usd(c.dailyLimit))} today</span>`);
+    if (c.weeklyLimit != null) parts.push(`<span class="${c.weeklyHit ? 'is-capped' : ''}">${c.weeklySpent == null ? 'spend unknown' : esc(usd(c.weeklySpent))} of ${esc(usd(c.weeklyLimit))} this week</span>`);
+    const cost = numOrNull(k.cost_usd);
+    const totalReq = numOrNull(k.total_requests);
+    if (!c.hasLimit && cost != null && cost > 0) parts.push(esc(usd(cost)) + ' spent in total');
+    if (!c.hasLimit && cost == null && totalReq != null && totalReq > 0) {
+      parts.push(esc('total spend unknown'));
+    }
+    if (totalReq != null && totalReq > 0 && !(cost > 0) && !(Number(k.unpricedRequests) > 0)) {
       parts.push(esc('no priced spend recorded'));
     }
     if (k.noLog) parts.push(esc('no logging — requests with this key leave no log row'));
-    const unpriced = Number(k.unpricedRequests) || 0;
-    if (unpriced > 0) {
+    const unpriced = numOrNull(k.unpricedRequests);
+    if (unpriced != null && unpriced > 0) {
       parts.push(esc('cost not tracked for ' + unpriced + (unpriced === 1 ? ' unpriced request' : ' unpriced requests')
-        + (c.hasLimit ? ', not counted toward the limit' : '')));
+        + (c.hasLimit ? ' — not counted toward the limit, and unpriced models may be blocked while a spend limit is set' : '')));
     }
     return parts.length ? `<div class="keys-limits">${parts.join(' · ')}</div>` : '';
   }
 
   function scopeChip(k) {
+    const provs = allowedProviders(k);
+    const provChip = provs.length
+      ? ` <span class="ui-chip accent" title="${esc('Only these providers: ' + provs.join(', '))}">providers: ${provs.length}</span>`
+      : '';
     if (scopeMode(k) === 'restricted') {
       const n = scopeCount(k);
       const title = allowedModels(k).length + ' ' + cw('models', 'models') + ' · ' +
         allowedCombos(k).length + ' ' + cw('combos', 'combos');
-      return `<span class="ui-chip accent" title="${esc(title)}">${esc(aw('restrictedShort', 'restricted'))} (${n})</span>`;
+      return `<span class="ui-chip accent" title="${esc(title)}">${esc(aw('restrictedShort', 'restricted'))} (${n})</span>${provChip}`;
     }
-    return `<span class="ui-chip" title="${esc(aw('allModelsHint', 'Every model and combo is reachable'))}">${esc(aw('allShort', 'all'))}</span>`;
+    return `<span class="ui-chip" title="${esc(aw('allModelsHint', 'Every model and combo is reachable'))}">${esc(aw('allShort', 'all'))} models</span>${provChip}`;
   }
 
   function keyRow(k) {
@@ -1279,8 +1353,8 @@ label.keys-opt {
       <td class="keys-created ui-muted ui-small"><span class="keys-cell-lbl">${esc(cw('created', 'created'))}</span> <span class="ui-num">${esc(fmtDate(k.created_at_ms))}</span></td>
       <td class="keys-expires ui-small"><span class="keys-cell-lbl">${esc(aw('expires', 'expires'))}</span> ${expiryCell(k)}</td>
       <td class="keys-used">
-        <span class="ui-num"><span class="keys-cell-lbl">${esc(aw('lastUsed', 'last used'))}</span> ${esc(!k.last_used_at_ms && Number(k.total_requests) > 0 ? 'not recorded' : fmtAgo(k.last_used_at_ms))}</span>
-        <small class="ui-num"> · ${fmtInt(k.total_requests)} ${esc(aw('reqShort', 'req'))}</small>
+        <span class="ui-num"><span class="keys-cell-lbl">${esc(aw('lastUsed', 'last used'))}</span> ${esc(!k.last_used_at_ms && numOrNull(k.total_requests) > 0 ? 'not recorded' : fmtAgo(k.last_used_at_ms))}</span>
+        <small class="ui-num"> · ${numOrNull(k.total_requests) == null ? '—' : fmtInt(k.total_requests)} ${esc(aw('reqShort', 'req'))}${numOrNull(k.total_requests) == null ? ' (unknown)' : ''}</small>
       </td>
       <td class="keys-a">
         <div class="keys-actions">
@@ -1446,7 +1520,10 @@ label.keys-opt {
       return all.filter((k) => {
         if (filter !== 'all' && bucketOf(k) !== filter) return false;
         if (fRole !== 'any' && String(k.role || 'default') !== fRole) return false;
-        if (fAccess !== 'any' && scopeMode(k) !== fAccess) return false;
+        if (fAccess !== 'any') {
+          const restricted = scopeMode(k) === 'restricted' || allowedProviders(k).length > 0;
+          if ((fAccess === 'restricted') !== restricted) return false;
+        }
         if (!needle) return true;
         return String(k.name || '').toLowerCase().indexOf(needle) >= 0
           || String(k.key || '').toLowerCase().indexOf(needle) >= 0
@@ -1506,7 +1583,7 @@ label.keys-opt {
           `<tr><td colspan="7" class="ui-statecell">
              <div class="ui-empty">
                ${ICON('vpn_key')}
-               <div>${esc(aw('emptyKeys', 'No API keys yet.'))}</div>
+               <div>${esc(aw('emptyKeys', 'No API keys yet.'))} Inference is refused until you create the first key.</div>
                <button type="button" class="ui-btn ghost" data-empty-new>${ICON('add')}${esc(aw('create', 'Create key'))}</button>
              </div>
            </td></tr>`;
@@ -1547,8 +1624,9 @@ label.keys-opt {
       pageNo = win.page;
       tbody.innerHTML = win.rows.map(keyRow).join('');
       pagerEl.innerHTML = window.ui.pager(win, 'API key pages');
-      foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys') +
-        ' · ' + aw('revealNote', 'revealing a secret is audited');
+      foot.textContent = rows.length + ' of ' + all.length + ' ' + cw('keys', 'keys')
+        + ' matching filters · ' + all.filter((k) => allowedProviders(k).length).length
+        + ' provider-restricted · ' + aw('revealNote', 'revealing a secret is audited');
       restoreFocus();
     }
 
@@ -1745,6 +1823,7 @@ label.keys-opt {
         mode: scopeMode(k),
         models: allowedModels(k),
         combos: allowedCombos(k),
+        providers: allowedProviders(k),
         expiresAtMs: expiryMs(k),
         dailyUsageLimitUsd: numOrNull(k.dailyUsageLimitUsd),
         weeklyUsageLimitUsd: numOrNull(k.weeklyUsageLimitUsd),
@@ -1752,12 +1831,15 @@ label.keys-opt {
         catalog: catalogCache,
         loadCatalog: () => loadCatalog(false),
         loadCatalogForce: () => loadCatalog(true),
-        onSave: async ({ mode, models, combos, expiresAtMs, dailyUsageLimitUsd, weeklyUsageLimitUsd, noLog }) => {
+        onSave: async ({ mode, models, combos, providers, expiresAtMs, dailyUsageLimitUsd, weeklyUsageLimitUsd, noLog }) => {
           // expiresAtMs must ride with the scoping fields: the PATCH handler
           // only applies update_fields (name/type/expiresAtMs) when a scoping
           // field is present. null clears the expiry server-side.
           await patchKey(k.id, {
             model_access_mode: mode, allowed_models: models, allowed_combos: combos,
+            // Always send provider access ([] clears to all): omitting
+            // it would silently keep the old restriction.
+            allowed_providers: providers || [],
             expiresAtMs: expiresAtMs == null ? null : expiresAtMs,
             dailyUsageLimitUsd, weeklyUsageLimitUsd, noLog,
           });
@@ -1820,7 +1902,7 @@ label.keys-opt {
                 <button type="button" data-role="default" aria-pressed="true">${esc(aw('roleStandard', 'Standard'))}</button>
                 <button type="button" data-role="admin" aria-pressed="false">${esc(aw('roleAdmin', 'Admin'))}</button>
               </div>
-              <span class="ui-help" id="kc-role-help">${esc(aw('roleHelp', 'Admin keys bypass model access.'))}</span>
+              <span class="ui-help" id="kc-role-help">${esc(aw('roleHelp', 'Admin keys bypass model access. Provider access can still restrict any key after creating it.'))}</span>
             </div>
             <div class="ui-field">
               <span>${esc(aw('accessMode', 'Model access'))}</span>
@@ -1894,6 +1976,7 @@ label.keys-opt {
                   modelAccessMode: mode,
                   allowedModels: [],
                   allowedCombos: [],
+                  allowedProviders: [],
                   // Create stores expiresAtMs atomically (admin.rs
                   // parse_expires_at_ms); no follow-up PATCH window where
                   // the key is live without its expiry.
@@ -1912,7 +1995,7 @@ label.keys-opt {
                 title: aw('secretTitle', 'Your new key'),
                 secret: created.key,
                 id: created.id,
-                canScope: scopeMode(created) === 'restricted',
+                canScope: true, // provider access applies to every key, admin included
                 note,
               });
             } catch (e) {
@@ -2101,7 +2184,8 @@ label.keys-opt {
     const title = EP_TITLES[e.id] || String(e.id || '').replace(/-/g, ' ');
     let desc = EP_DESC[e.id] || '';
     const url = rootUrl + (e.path || '');
-    const models = Number(e.models || 0);
+    const models = e.models == null || !Number.isFinite(Number(e.models))
+      ? null : Number(e.models);
     // The catalogue count is not always models: for media/search schemes the
     // server counts connected providers that offer the capability.
     const providerCounted = ['search', 'embeddings', 'images-generations', 'images-edits',
@@ -2109,15 +2193,34 @@ label.keys-opt {
       'audio-transcriptions', 'audio-translations', 'audio-speech',
       'speech-to-text', 'text-to-speech', 'ocr'].includes(e.id);
     let meta = '';
+    let unservable = false;
     if (e.id === 'search') {
       desc = 'POST a query, or use model search/auto in chat.';
-      meta = models > 0
-        ? fmtInt(models) + (models === 1 ? ' search provider connected' : ' search providers connected')
-        : 'No search provider connected yet — connect one on Providers first.';
+      meta = models == null ? 'Search provider count not reported.'
+        : models > 0
+          ? fmtInt(models) + (models === 1 ? ' search provider connected' : ' search providers connected')
+          : 'No search provider connected yet — connect one on Providers first.';
+      unservable = models === 0;
+    } else if (e.id === 'count-tokens') {
+      meta = models == null
+        ? 'Counts tokens for chat models — model count not reported.'
+        : 'Counts tokens for the same ' + fmtInt(models) + ' chat model ids — not a separate model pool.';
+      unservable = models === 0;
+    } else if (models == null) {
+      meta = (providerCounted ? 'Provider' : 'Model') + ' count not reported — availability unknown.';
     } else if (models > 0) {
-      meta = fmtInt(models) + ' ' + (providerCounted ? (models === 1 ? 'provider' : 'providers') : cw('models', 'models'));
+      meta = fmtInt(models) + ' ' + (providerCounted
+        ? (models === 1 ? 'connected provider can serve this' : 'connected providers can serve this')
+        : cw('models', 'models') + ' routable');
+    } else if (['ocr', 'rerank', 'moderations', 'batches', 'files'].includes(e.id)) {
+      // Backend reports a hard-coded 0 for these, not a measured
+      // count — do not present it as "nothing can serve this".
+      meta = 'Serving providers are not counted for this endpoint — availability unknown.';
+    } else {
+      meta = 'No connected provider can serve this yet — the route exists, requests will fail until one is connected.';
+      unservable = true;
     }
-    return `<article class="keys-epcard" data-ep="${esc(e.id)}">
+    return `<article class="keys-epcard${unservable ? ' is-unservable' : ''}" data-ep="${esc(e.id)}">
       <div class="keys-epcard-head">
         <span class="keys-epcard-title">${esc(title)}</span>
         <button type="button" class="ui-iconbtn" data-copy-url="${esc(url)}"

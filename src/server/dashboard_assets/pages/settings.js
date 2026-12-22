@@ -1045,7 +1045,7 @@ main#page:has(#st-page) { overflow-x: visible; }
           <${SwitchField} id="sys-rs-cool" label="Cooling down only"
             checked=${onlyCool} onChange=${setOnlyCool} />
           <${Spacer} />
-          <span class="ui-small ui-muted" role="status">${rows.length} of ${all.length} providers</span>
+          <span class="ui-small ui-muted" role="status">${rows.length} of ${all.length} providers with circuit state — disabled/unconfigured providers are not listed here</span>
         <//>
         ${load.error ? html`<${ErrorBox} message=${load.error} onRetry=${load.reload} />`
         : load.loading && !load.data ? html`<${Skeleton} rows=${6} label="Loading resilience" />`
@@ -1054,7 +1054,7 @@ main#page:has(#st-page) { overflow-x: visible; }
           <${PartError} message=${d.modelCooldownsError} onRetry=${load.reload} />
           <div class="sys-kpis">
             <${Kpi} icon="ac_unit" label="Cooling down" value=${cooling.length}
-              tone=${cooling.length ? 'warn' : null} sub=${'of ' + all.length + ' providers'} />
+              tone=${cooling.length ? 'warn' : null} sub=${'of ' + all.length + ' providers with circuit state (disabled excluded)'} />
             <${Kpi} icon="hourglass_top" label="In-flight" value=${fmtExact(inflight)} sub="across providers" />
           </div>
           <${Card} title="Provider cooldowns">
