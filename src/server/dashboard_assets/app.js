@@ -611,12 +611,14 @@ const NAV = [
   { hideTitle: true, items: [
     { id: 'home', p: 'home', k: 'home', icon: 'home', label: 'Home', sub: 'Gateway status' },
   ]},
+  // Setup-first order (Pedro 2026-12-22, reorder only — no entry merged
+  // or hidden): add a provider, create a client key, then connect.
   { title: 'Gateway', k: 'gatewaySection', items: [
-    { id: 'endpoints', p: 'endpoints', k: 'endpoints', icon: 'api', label: 'Endpoints', sub: 'Served AI surface · connect a client' },
-    { id: 'api-manager', p: 'apikeys', k: 'apiManager', icon: 'vpn_key', label: 'API Manager', sub: 'Client API keys' },
     { id: 'providers', p: 'providers', k: 'providers', icon: 'dns', label: 'Providers', sub: 'Connections · catalog' },
-    { id: 'proxies', p: 'proxies', k: 'proxies', icon: 'lan', label: 'Proxies', sub: 'Egress pool' },
+    { id: 'api-manager', p: 'apikeys', k: 'apiManager', icon: 'vpn_key', label: 'API Manager', sub: 'Client API keys' },
+    { id: 'endpoints', p: 'endpoints', k: 'endpoints', icon: 'api', label: 'Endpoints', sub: 'Served AI surface · connect a client' },
     { id: 'combos', p: 'combos', k: 'combos', icon: 'layers', label: 'Combos', sub: 'Routing chains · live cascade' },
+    { id: 'proxies', p: 'proxies', k: 'proxies', icon: 'lan', label: 'Proxies', sub: 'Egress pool' },
     { id: 'context-settings', p: 'compression', k: 'compressionMerged', icon: 'compress', label: 'Compression', sub: 'Modes, engines & savings' },
   ]},
   { title: 'Quota & cost', k: 'quotaCostSection', items: [
@@ -639,8 +641,8 @@ const NAV = [
     { id: 'batch', p: 'batch', k: 'batch', icon: 'view_list', label: 'Batch', sub: 'Jobs · upload files' },
   ]},
   { title: 'Settings', k: 'settingsSection', items: [
-    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'General', sub: 'Limits, auth, appearance & sidebar', subKey: 'sidebar.settingsGeneralSubtitle' },
     { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Security', sub: 'Password & auth' },
+    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'General', sub: 'Limits, auth, appearance & sidebar', subKey: 'sidebar.settingsGeneralSubtitle' },
     { id: 'settings-storage', p: 'backup', k: 'settingsBackup', icon: 'backup', label: 'Backup & Restore', sub: 'Snapshots, export & restore' },
   ]},
   { title: 'Help', k: 'helpSection', items: [
@@ -5009,6 +5011,19 @@ function showLogin(need) {
   $('logout').classList.toggle('hidden', need);
 }
 function showDefaultBanner(need) { $('default-pw-banner').style.display = need ? 'flex' : 'none'; }
+// Re-read auth state and repaint only the banner. Used after login:
+// bootAuth ran before login (using_default_password is false then), so
+// without this the default-password warning missed the first login and
+// only appeared after a reload. A failed re-check keeps the app shown —
+// the login just succeeded; never bounce back to the login screen here.
+async function refreshDefaultBanner() {
+  try {
+    const r = await fetchTimed('/v1/auth/me', {}, 6000);
+    if (!r.ok) return;
+    const me = await r.json();
+    showDefaultBanner(me.using_default_password === true);
+  } catch { /* keep current banner state */ }
+}
 
 // ── auth boot (single writer of the login overlay) ──
 // The session cookie (Path=/) rides along automatically; the stored Bearer
@@ -5043,6 +5058,7 @@ async function bootAuth() {
     const left = Math.max(0, Math.ceil((loginLockUntil - Date.now()) / 1000));
     $('login-btn').disabled = loginBusy || left > 0;
     $('login-password').disabled = left > 0;
+    $('login-show').disabled = left > 0;
     if (left > 0) {
       $('login-error').textContent = 'Too many failed attempts \u2014 try again in ' + fmtWait(left) + '.';
       if (!loginLockTimer) loginLockTimer = setInterval(paintLoginLock, 500);
@@ -5084,7 +5100,9 @@ async function bootAuth() {
         // Cookie-only: ignore v.token, never store it in localStorage.
         if (window.__apiCache) window.__apiCache.clear();
         $('login-error').textContent = '';
+        $('login-password').removeAttribute('aria-invalid');
         showLogin(false);
+        await refreshDefaultBanner();
         const ui = await window.__backendUi.reload().catch(() => null);
         const gatewayLang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
         if (gatewayLang && gatewayLang !== storeGet('omniroute_locale')) {
@@ -5096,6 +5114,7 @@ async function bootAuth() {
         loginLockUntil = Date.now() + (await loginWaitSeconds(r)) * 1000;
       } else {
         const v = await r.json().catch(() => null);
+        $('login-password').setAttribute('aria-invalid', 'true');
         $('login-error').textContent = r.status === 401 ? 'invalid password'
           : (v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status);
       }
@@ -5103,6 +5122,14 @@ async function bootAuth() {
     finally { loginBusy = false; paintLoginLock(); }
   });
   $('login-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('login-btn').click(); });
+  $('login-show').addEventListener('click', () => {
+    const input = $('login-password');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    $('login-show').textContent = show ? 'Hide' : 'Show';
+    $('login-show').setAttribute('aria-pressed', show ? 'true' : 'false');
+    input.focus();
+  });
   $('logout').classList.add('hidden');
   $('logout').addEventListener('click', async () => {
     try { await fetch('/v1/auth/logout', { method: 'POST' }); } catch {}
@@ -5111,6 +5138,9 @@ async function bootAuth() {
     try { const ks = await caches.keys(); await Promise.all(ks.filter((k) => k.startsWith('omniroute-dashboard-')).map((k) => caches.delete(k))); } catch {}
     if (window.__apiCache) window.__apiCache.clear();
     if (window.__backendUi) window.__backendUi.invalidate();
+    showDefaultBanner(false);
+    if ($('cur-pw')) $('cur-pw').value = '';
+    if ($('new-pw')) $('new-pw').value = '';
     showLogin(true);
   });
   $('sidebar-toggle').addEventListener('click', () => { $('sidebar').classList.toggle('hidden'); });
@@ -5122,13 +5152,14 @@ async function bootAuth() {
     // form must send what was actually typed. Hardcoding 'CHANGEME' here made
     // the button untestable by design: it could only ever fail with 401.
     const cur = ($('cur-pw') && $('cur-pw').value) || '';
+    if (!cur) { $('pw-msg').innerHTML = '<span class="s-err">enter the current password first</span>'; return; }
     try {
       const r = await fetchTimed('/v1/auth/change-password', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ current_password: cur, new_password: np }),
       }, 30000);
-      if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; }
+      if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; if ($('cur-pw')) $('cur-pw').value = ''; }
       else {
         const v = await r.json().catch(() => null);
         $('pw-msg').innerHTML = '<span class="s-err">change failed: '

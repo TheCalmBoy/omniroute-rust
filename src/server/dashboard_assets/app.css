@@ -371,13 +371,19 @@ html[data-theme="light"] .s-err { color: var(--bad); }
 }
 .login-card h2 { text-transform: none; letter-spacing: -0.01em; font-size: 18px; color: var(--color-text-main); margin: 0 0 4px; }
 .login-card input { width: 100%; margin: 12px 0; }
+.login-label { display: block; margin-top: 14px; font-size: 13px; font-weight: 500; }
+.login-row { display: flex; align-items: center; gap: 8px; }
+.login-row input { flex: 1; min-width: 0; min-height: 40px; }
+.login-row .mini { flex: 0 0 auto; min-height: 40px; }
+.login-hint { margin: 0 0 14px; }
+.login-card .save { min-height: 40px; }
+/* In normal flow inside #main, below the topbar: a fixed banner painted
+   over the sidebar brand, topbar and log-out control (F-05). */
 #default-pw-banner {
-  position: fixed;
-  top: 0; left: 0; right: 0;
   background: #4a2f00;
   color: #ffd37a;
   padding: 8px 16px;
-  z-index: 40;
+  border-bottom: 1px solid rgba(255, 157, 61, 0.35);
   font-size: 13px;
   display: none;
   align-items: center;

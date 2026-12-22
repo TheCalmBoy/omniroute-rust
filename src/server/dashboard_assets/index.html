@@ -55,8 +55,10 @@
       <button id="logout" class="icon-btn hidden" title="log out" aria-label="Log out"><span class="material-symbols-outlined" aria-hidden="true">logout</span></button>
     </header>
     <div id="default-pw-banner" role="region" aria-label="Default password warning"><span aria-hidden="true">⚠</span> The default admin password is still active —
+      <label class="sr-only" for="cur-pw">Current admin password</label>
+      <input type="password" id="cur-pw" placeholder="current password" autocomplete="current-password" style="width:min(170px,calc(100vw - 32px))">
       <label class="sr-only" for="new-pw">New admin password (minimum 8 characters)</label>
-      <input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" style="width:min(190px,calc(100vw - 32px));margin:0 8px">
+      <input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" style="width:min(190px,calc(100vw - 32px))">
       <button id="pw-change" class="mini">change now</button>
       <span id="pw-msg" role="status" aria-live="polite"></span>
     </div>
@@ -66,10 +68,14 @@
 <div id="login-screen" style="display:none">
   <div class="login-card">
     <h2>OmniRoute</h2>
-    <p class="muted small">Log in</p>
+    <p class="muted small">Log in to this gateway's dashboard</p>
     <form id="login-form">
-    <label class="sr-only" for="login-password">Admin password</label>
-    <input type="password" id="login-password" placeholder="admin password" autocomplete="current-password">
+    <label class="login-label" for="login-password">Admin password</label>
+    <div class="login-row">
+      <input type="password" id="login-password" placeholder="Admin password" autocomplete="current-password" aria-describedby="login-hint">
+      <button class="mini" id="login-show" type="button" aria-pressed="false">Show</button>
+    </div>
+    <p class="muted small login-hint" id="login-hint">First run? The default password is in the install message. Locked out or forgot it? Run <code>omniroute reset-password</code> on the host.</p>
     <button class="save" id="login-btn" type="submit">Log in</button>
     </form>
     <p id="login-error" class="s-err" role="alert"></p>

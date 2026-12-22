@@ -193,6 +193,8 @@ function Overview() {
   const lanes = useHomeApi('/v1/quotas');
   const cacheHealth = useHomeApi('/v1/cache/health');
   const comboHealth = useHomeApi('/v1/combo-health');
+  const authMe = useHomeApi('/v1/auth/me');
+  const gatewaySettings = useHomeApi('/v1/settings');
   /* days counts whole UTC days (1 = today UTC): east of UTC the last
      hour of traffic is still "yesterday" for the first hours after local
      midnight, so days=1 read zero every night. Fetch 2 UTC days and let
@@ -203,7 +205,7 @@ function Overview() {
   const [updatedAt, setUpdatedAt] = useState(0);
   const parts = [analytics, stats, providerStats, providers, quotas,
     accountQuotas, opencodeUsage, opencodeFree, lanes, cacheHealth,
-    comboHealth, history];
+    comboHealth, history, authMe, gatewaySettings];
   const anyLoading = parts.some((r) => r.loading);
   const reloadAll = () => { parts.forEach((r) => r.reload()); };
   /* The stamp advances when a load cycle settles with at least the core
@@ -336,7 +338,48 @@ function Overview() {
     return members.length && members.some((m) => m.reachable === false);
   });
 
+  /* First-run setup state. Each flag is only true on a known reading:
+     a failed/loading fetch is unknown, never "fine" and never "broken".
+     api_auth 'open' means no enabled key and no env key, and inference
+     is refused (401) in that state. The built-in OpenCode free lane is
+     seeded, not a provider the user added. */
+  const builtInIds = new Set(listRows
+    .filter((r) => (r.keyless === true || r.builtIn === true) && r.hasKey !== true)
+    .map((r) => r.id || r.provider || r.name));
+  // Traffic rows carry no keyless flag, so match them by provider id too.
+  const isBuiltInLane = (r) => r.hasKey !== true
+    && (r.keyless === true || r.builtIn === true
+      || builtInIds.has(r.id || r.provider || r.name));
+  const builtInRows = listRows.filter(isBuiltInLane);
+  const ownProviders = listRows.filter((r) => !isBuiltInLane(r));
+  const defaultPassword = authMe.data?.using_default_password === true;
+  const noApiKey = gatewaySettings.data?.api_auth === 'open';
+  const noOwnProvider = !!providers.data && ownProviders.length === 0;
+  const setupNeeded = defaultPassword || noApiKey || noOwnProvider;
+  const setupChecking = !setupNeeded && [authMe, gatewaySettings, providers]
+    .some((r) => r.loading && !r.data && !r.error);
+
   const attention = [];
+  if (defaultPassword) {
+    attention.push({ tone: 'err', icon: 'lock',
+      text: 'The default admin password is still active',
+      sub: 'change it before anyone else can reach this dashboard',
+      action: { label: 'Change password', path: '/dashboard/settings/security' } });
+  }
+  if (noOwnProvider) {
+    attention.push({ tone: 'err', icon: 'dns',
+      text: 'No provider of your own yet',
+      sub: builtInRows.length
+        ? 'only the built-in OpenCode free lane is available — add a provider account to use your own models'
+        : 'add a provider account so the gateway has models to call',
+      action: { label: 'Add a provider', path: '/dashboard/providers' } });
+  }
+  if (noApiKey) {
+    attention.push({ tone: 'err', icon: 'key',
+      text: 'Inference is refused — no API key yet',
+      sub: 'model calls get 401 until you create an API key',
+      action: { label: 'Create an API key', path: '/dashboard/api-manager' } });
+  }
   for (const r of healthRows) {
     if (r._status === 'cooldown') {
       attention.push({ tone: 'warn', icon: 'schedule',
@@ -393,7 +436,8 @@ function Overview() {
     ['account quotas', accountQuotas], ['OpenCode usage', opencodeUsage],
     ['OpenCode free lane', opencodeFree], ['quota lanes', lanes],
     ['cache health', cacheHealth], ['combo health', comboHealth],
-    ['recent history', history],
+    ['recent history', history], ['sign-in state', authMe],
+    ['gateway settings', gatewaySettings],
   ].filter(([, r]) => r.failed).map(([name]) => name);
   const attentionUnknown = failedParts.length > 0;
   /* First paint is not an all-clear: while a part has neither data nor
@@ -441,6 +485,44 @@ function Overview() {
   };
   const grid2 = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:12px';
 
+  const attentionCard = html`
+    <${Card} title="Needs attention"
+      chip=${attention.length
+        ? html`<${Badge} tone="warn">${attention.length}</${Badge}>`
+        : attentionUnknown
+          ? html`<${Badge} tone="warn">unknown</${Badge}>`
+          : attentionLoading
+            ? html`<${Badge}>checking</${Badge}>`
+            : html`<${Badge} tone="ok">clear</${Badge}>`}>
+      ${attention.length
+        ? html`<div class="ui-stack">
+            ${attention.slice(0, 6).map((a, i) => html`
+              <div key=${i} style="display:flex;gap:8px;align-items:flex-start">
+                <${Icon} name=${a.icon} />
+                <div style="min-width:0">
+                  <div>${a.text}</div>
+                  <div class="ui-small ui-muted">${a.sub}</div>
+                </div>
+                <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
+                  ${a.action ? html`<${Button} variant="ghost" sm
+                    onClick=${go(a.action.path)}>${a.action.label}</${Button}>` : null}
+                  <${Badge} tone=${a.tone}>${a.tone === 'err' ? 'error' : 'warning'}</${Badge}>
+                </span>
+              </div>`)}
+            ${attention.length > 6
+              ? html`<div class="ui-small ui-muted">+${fmtExact(attention.length - 6)} more</div>`
+              : null}
+          </div>`
+        : attentionUnknown
+          ? html`<${Empty} icon="help"
+              text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load.'} />`
+          : attentionLoading
+            ? html`<${Empty} icon="hourglass_top"
+                text="Checking providers, quotas and recent errors…" />`
+            : html`<${Empty} icon="check_circle"
+                text="Nothing needs attention." />`}
+    </${Card}>`;
+
   return html`
     <div class="ui-page">
       <${PageHeader} title="Overview"
@@ -450,9 +532,20 @@ function Overview() {
           .filter(Boolean).join(' · ') || null}
         actions=${html`
           <${Button} icon="refresh" onClick=${reloadAll}>Refresh</${Button}>
-          <${Button} variant="primary" icon="play_arrow" onClick=${go('/dashboard/playground')}>
-            Send a test
-          </${Button}>`} />
+          ${setupNeeded
+            ? html`<${Button} variant="primary"
+                icon=${noOwnProvider ? 'add' : noApiKey ? 'key' : 'lock'}
+                onClick=${go(noOwnProvider ? '/dashboard/providers'
+                  : noApiKey ? '/dashboard/api-manager'
+                  : '/dashboard/settings/security')}>
+                ${noOwnProvider ? 'Add a provider'
+                  : noApiKey ? 'Create an API key' : 'Change password'}
+              </${Button}>`
+            : html`<${Button} variant="primary" icon="play_arrow"
+                disabled=${setupChecking || null}
+                onClick=${go('/dashboard/playground')}>
+                ${setupChecking ? 'Checking setup…' : 'Send a test'}
+              </${Button}>`}`} />
 
       ${analytics.error
         ? html`<${ErrorBox} message=${'Could not load usage — ' + analytics.error}
@@ -465,6 +558,8 @@ function Overview() {
               ') — those sections are unknown, not clear.'}
             onRetry=${reloadAll} />`
         : null}
+
+      ${setupNeeded ? attentionCard : null}
 
       <div class="ui-kpi-grid" aria-label="Live traffic">
         ${history.loading && !history.data
@@ -531,7 +626,11 @@ function Overview() {
                 </${CompactStatSection}>
               </div>`
             : html`<${Empty} icon="analytics"
-                text=${analytics.error ? 'Usage unavailable — analytics failed to load.' : 'No usage yet.'} />`}
+                text=${analytics.error ? 'Usage unavailable — analytics failed to load.'
+                  : setupNeeded
+                    ? 'No usage yet — finish setup above first.'
+                      + (noApiKey ? ' Inference is refused until an API key exists.' : '')
+                    : 'No usage yet.'} />`}
       </${Card}>
 
       <div style=${grid2}>
@@ -572,7 +671,9 @@ function Overview() {
                       ? 'Account quota readings unavailable — that source failed to load.'
                       : accountQuotas.loading
                         ? 'Reading account quotas…'
-                        : 'No account quota readings yet.'} />`}
+                        : setupNeeded
+                          ? 'No account quota readings yet — add a provider account first.'
+                          : 'No account quota readings yet.'} />`}
           ${quotaSummary ? html`<div class="ui-quota-severity" aria-label="Local window severity">
             <${Badge} tone=${numOr(quotaSummary.critical,0) ? 'err' : ''}>${fmtExact(quotaSummary.critical)} critical</${Badge}>
             <${Badge} tone=${numOr(quotaSummary.warning,0) ? 'warn' : ''}>${fmtExact(quotaSummary.warning)} warning</${Badge}>
@@ -628,38 +729,7 @@ function Overview() {
           </div>
         </${Card}>
 
-        <${Card} title="Needs attention"
-          chip=${attention.length
-            ? html`<${Badge} tone="warn">${attention.length}</${Badge}>`
-            : attentionUnknown
-              ? html`<${Badge} tone="warn">unknown</${Badge}>`
-              : attentionLoading
-                ? html`<${Badge}>checking</${Badge}>`
-                : html`<${Badge} tone="ok">clear</${Badge}>`}>
-          ${attention.length
-            ? html`<div class="ui-stack">
-                ${attention.slice(0, 6).map((a, i) => html`
-                  <div key=${i} style="display:flex;gap:8px;align-items:flex-start">
-                    <${Icon} name=${a.icon} />
-                    <div style="min-width:0">
-                      <div>${a.text}</div>
-                      <div class="ui-small ui-muted">${a.sub}</div>
-                    </div>
-                    <span style="margin-left:auto"><${Badge} tone=${a.tone}>${a.tone === 'err' ? 'error' : 'warning'}</${Badge}></span>
-                  </div>`)}
-                ${attention.length > 6
-                  ? html`<div class="ui-small ui-muted">+${fmtExact(attention.length - 6)} more</div>`
-                  : null}
-              </div>`
-            : attentionUnknown
-              ? html`<${Empty} icon="help"
-                  text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load.'} />`
-              : attentionLoading
-                ? html`<${Empty} icon="hourglass_top"
-                    text="Checking providers, quotas and recent errors…" />`
-                : html`<${Empty} icon="check_circle"
-                    text="Nothing needs attention." />`}
-        </${Card}>
+        ${setupNeeded ? null : attentionCard}
       </div>
 
       <${Card} title="Quick actions">
@@ -717,7 +787,9 @@ function Overview() {
           ? html`<${Badge}>checking</${Badge}>`
           : providerStats.error && providers.error && !healthRows.length
             ? html`<${Badge} tone="warn">unknown</${Badge}>`
-            : html`<${Badge}>${activeCount} active${configuredCount ? ` · ${configuredCount} configured` : ''}${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}</${Badge}>`}
+            : noOwnProvider && builtInRows.length
+              ? html`<${Badge} tone="warn">built-in free lane only · no provider of your own</${Badge}>`
+              : html`<${Badge}>${activeCount} active${configuredCount ? ` · ${configuredCount} configured` : ''}${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}</${Badge}>`}
         actions=${html`<${Button} variant="ghost" sm icon="dns"
           onClick=${go('/dashboard/providers')}>Manage</${Button}>`}
         footer=${healthRows.length > 6
@@ -759,6 +831,8 @@ function Overview() {
                   <div style="display:flex;align-items:center;gap:8px;min-width:0">
                     <${Icon} name="dns" />
                     <span>${r.name || r.provider || r.id || '—'}</span>
+                    ${isBuiltInLane(r)
+                      ? html`<${Badge} tone="warn">built-in free lane</${Badge}>` : null}
                     ${numOr(r.in_flight ?? r.inFlight, 0) > 0
                       ? html`<${Badge} tone="accent">${r.in_flight ?? r.inFlight} in flight</${Badge}>` : null}
                   </div>`;
@@ -787,6 +861,9 @@ function Overview() {
                   }
                   if (r._status === 'disabled') {
                     return html`<span class="ui-small ui-muted">${r.hasKey === false || r.has_key === false ? 'no key configured' : 'disabled'}</span>`;
+                  }
+                  if (isBuiltInLane(r)) {
+                    return html`<span class="ui-small ui-muted">built-in free lane — not your provider</span>`;
                   }
                   return html`<span class="ui-small ui-muted">${r._status === 'configured'
                     ? 'configured — no traffic in window' : 'ready'}</span>`;

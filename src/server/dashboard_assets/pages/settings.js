@@ -1364,6 +1364,11 @@ main#page:has(#st-page) { overflow-x: visible; }
         } finally { setCorsBusy(false); }
       }
       const valid = cur.length > 0 && next.length >= 8 && next !== cur;
+      // api_auth 'open' = no enabled API key and no env key. Inference
+      // is refused (401) in that state, not served without a key.
+      const inferenceState = d.settings.api_auth === 'key-required' ? 'required'
+        : d.settings.api_auth === 'open' ? 'refused'
+        : arr(d.keys).some((k) => k && k.enabled) ? 'required' : 'unknown';
       async function change() {
         if (!valid || busy) return;
         setBusy(true); setMsg(null);
@@ -1384,6 +1389,8 @@ main#page:has(#st-page) { overflow-x: visible; }
               : detail || ('Failed (HTTP ' + r.status + ').'));
           }
           setCur(''); setNext('');
+          const banner = document.getElementById('default-pw-banner');
+          if (banner) banner.style.display = 'none';
           setMsg({ ok: true, text: 'Password updated.' });
           try { toast('Password changed'); } catch (e) {}
           load.reload();
@@ -1399,8 +1406,9 @@ main#page:has(#st-page) { overflow-x: visible; }
           ${(d.partErrors || []).map((m) => html`<${PartError} key=${m} message=${m} onRetry=${load.reload} />`)}
           ${d.me.using_default_password ? html`<div class="ui-error" role="alert">
             <span>The default admin password is still active. Change it below.</span></div>` : null}
-          ${d.settings.api_auth === 'open' ? html`<div class="ui-error" role="alert">
-            <span>Inference is open: anyone who can reach this gateway can call models without a key. Create an API key to require one.</span></div>` : null}
+          ${inferenceState === 'refused' ? html`<div class="ui-error" role="alert">
+            <span>Inference is refused: no API key is configured yet, so model calls get 401.
+              <a href="/dashboard/api-manager">Create an API key</a> to allow them.</span></div>` : null}
           <div class="sys-grid">
             <${Card} title="Admin password">
               <form class="sys-form" onSubmit=${(e) => { e.preventDefault(); change(); }}>
@@ -1432,8 +1440,10 @@ main#page:has(#st-page) { overflow-x: visible; }
                 ['Signed in via', d.me.method === 'session' ? 'dashboard session' : d.me.method === 'api-key' ? 'admin API key' : d.me.method === 'open' ? 'no credential presented' : d.me.method],
                 ['Default password', d.me.using_default_password == null ? '—'
                   : d.me.using_default_password ? 'still active' : 'changed'],
-                ['Inference auth', d.settings.api_auth === 'key-required' ? 'API key required'
-                  : d.settings.api_auth === 'open' ? 'open — no key needed until you create one' : d.settings.api_auth],
+                ['Inference auth', inferenceState === 'required' ? 'API key required'
+                  : inferenceState === 'refused'
+                    ? 'refused — no API key configured yet, model calls get 401'
+                    : 'unknown — gateway settings could not be loaded'],
               ]} />
             <//>
           </div>
