@@ -1381,6 +1381,28 @@ pub(crate) fn internal_arming_gate(
     Ok(())
 }
 
+/// Same tier for the other internal dials an admin key could arm: a
+/// pool proxy or the settings egress proxy pointing at an internal
+/// host is dialled by traffic/probes once assigned, so creating or
+/// retargeting one to an internal host requires an operator session
+/// or the master key. An unchanged internal value (a rename, an
+/// enable toggle, a masked round-trip) stays allowed for admin keys.
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_dial_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    changed: bool,
+    after_url: Option<&str>,
+    what: &str,
+) -> Result<(), crate::errors::ApiError> {
+    if changed
+        && after_url.is_some_and(crate::server::providers_admin::url_host_is_internal)
+    {
+        crate::server::auth::require_not_admin_key(state, headers, what)?;
+    }
+    Ok(())
+}
+
 /// `POST /v1/provider-connections` — add/upsert
 /// {provider, name?, apiKey?, baseUrl?, apiType?, models?, enabled?}.
 pub async fn provider_connections_create(
