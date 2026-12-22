@@ -2035,6 +2035,9 @@ pub fn mask_request(
 }
 
 fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
+    if !outcome.restore {
+        return;
+    }
     match value {
         Value::String(s) => {
             if !in_tool_args || outcome.restore_tool_args {
