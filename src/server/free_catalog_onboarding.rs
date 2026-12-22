@@ -1562,6 +1562,18 @@ async fn run(
         if let Err(message) = validate_combo(&probe_combo) {
             return err(400, message);
         }
+        // Onboarding combo creation is a combo write: the same
+        // internal-routing gate as POST /v1/combos/managed. A
+        // caller-chosen name must not hijack an internal combo,
+        // bare model or provider, nor append to/enable one.
+        if let Err(e) = crate::server::dashboard::combo_write_gate(
+            &state,
+            &headers,
+            existing_combo.as_ref(),
+            Some(&probe_combo),
+        ) {
+            return e.into();
+        }
     }
 
     let discovery_json = json!({
@@ -2051,6 +2063,30 @@ async fn run(
             return err(400, format!("{message} (rolled back)"));
         }
         let created = prior_combo.is_none();
+        // Re-gate at commit under the gate-apply lock against the
+        // combo as it stands now: an operator edit (or internal
+        // creation) during probing must not be overwritten by
+        // this stale merge.
+        let _gate = crate::server::admin::gate_apply_lock();
+        let fresh_combo = state.combos.get(&combo_name);
+        if serde_json::to_value(&fresh_combo).ok()
+            != serde_json::to_value(&prior_combo).ok()
+        {
+            rollback(&state, None);
+            return err(
+                409,
+                format!("combo '{combo_name}' changed during onboarding; retry (rolled back)"),
+            );
+        }
+        if let Err(e) = crate::server::dashboard::combo_write_gate(
+            &state,
+            &headers,
+            fresh_combo.as_ref(),
+            Some(&combo),
+        ) {
+            rollback(&state, None);
+            return e.into();
+        }
         let saved = match state.combos.try_upsert(combo) {
             Ok(saved) => saved,
             Err(e) => {

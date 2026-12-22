@@ -620,6 +620,7 @@ pub async fn update_put(
     if changes.is_empty() {
         return crate::errors::ApiError::new(400, "no prefix changes supplied").into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     {
         let touches = changes.iter().any(|(provider, prefix)| {
             let provider = provider.trim();

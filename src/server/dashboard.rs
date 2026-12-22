@@ -2721,6 +2721,7 @@ pub async fn provider_connections_import(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let body: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into(),
@@ -3579,7 +3580,7 @@ fn unknown_combo_target_warnings(
 /// tier; public-only combos and byte-identical re-saves stay
 /// admin-automatable.
 #[allow(clippy::result_large_err)]
-fn combo_write_gate(
+pub(crate) fn combo_write_gate(
     state: &Arc<AppState>,
     headers: &HeaderMap,
     before: Option<&crate::server::combos_admin::ManagedCombo>,
@@ -3604,14 +3605,21 @@ fn combo_write_gate(
     // first by the router and reroutes that name to its targets,
     // even when every target is public.
     let name_shadows = |c: &crate::server::combos_admin::ManagedCombo| {
+        let normalized = crate::server::admin::normalize_model_spec(&c.name);
         c.enabled
             && (!c.providers.is_empty() || !c.targets.is_empty())
             && (crate::server::admin::model_spec_touches_internal(state, &c.name)
                 // Managed combos win over config combos, provider
                 // ids and aliases: claiming any of those names is
-                // operator-config sabotage even if public.
-                || state.config.combos.iter().any(|other| other.name == c.name)
-                || state.registry.contains(&c.name)
+                // operator-config sabotage even if public. Judged
+                // on the normalized name: `llama-local[1m]` claims
+                // the `llama-local` request.
+                || state.config.combos.iter().any(|other| {
+                    crate::server::admin::normalize_model_spec(&other.name)
+                        == normalized
+                })
+                || state.registry.contains(&normalized)
+                || state.model_aliases.resolve(&normalized).is_some()
                 || state.model_aliases.resolve(&c.name).is_some())
     };
     let touches = before.is_some_and(|c| {
@@ -3695,6 +3703,7 @@ pub async fn combos_upsert(
         return crate::errors::ApiError::new(400, message).into();
     }
     combo.name = combo.name.trim().to_string();
+    let _gate = crate::server::admin::gate_apply_lock();
     state.combos.preserve_omitted_tags(&mut combo, tags_present);
     let existing = if combo.id.is_empty() {
         state.combos.get(&combo.name)
@@ -3796,6 +3805,7 @@ pub async fn combos_patch(
             .into();
         }
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let Some(existing) = state.combos.get(&id) else {
         return crate::errors::ApiError::new(
             404,
@@ -3891,6 +3901,7 @@ pub async fn combos_delete(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     if let Some(existing) = state.combos.get(&id) {
         if let Err(e) = combo_write_gate(&state, &headers, Some(&existing), None) {
             return e.into();
@@ -4142,6 +4153,7 @@ pub async fn provider_quotas_upsert(
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
+    let _gate = crate::server::admin::gate_apply_lock();
     let before_quota = state
         .quota_overrides
         .list()
@@ -4802,19 +4814,24 @@ pub async fn custom_system_prompt_set(
         .filter(|p| !p.is_empty())
         .map(str::to_string);
     // Gateway-wide injection into every request: operator/master
-    // to set or clear; unchanged round-trip stays admin-ok.
-    if value != state.custom_system_prompt() {
-        if let Err(e) = crate::server::auth::require_not_admin_key(
-            &state,
-            &headers,
-            "changing the gateway-wide custom system prompt",
-        ) {
-            return e.into();
+    // to set or clear; unchanged round-trip stays admin-ok. The
+    // compare and the set are one checked write under the prompt
+    // lock, so a stale admin no-op cannot undo an operator edit.
+    let admin_credential =
+        crate::server::auth::is_admin_key_credential(&state, &headers);
+    match state.set_custom_system_prompt_checked(value.clone(), admin_credential) {
+        Ok(()) => {}
+        Err(None) => {
+            return crate::errors::ApiError::new(
+                403,
+                "changing the gateway-wide custom system prompt requires an operator session or the master key",
+            )
+            .into();
         }
-    }
-    if let Err(e) = state.set_custom_system_prompt(value.clone()) {
-        state.audit("settings.custom_system_prompt", "persist failed", false);
-        return crate::errors::ApiError::new(500, e).into();
+        Err(Some(e)) => {
+            state.audit("settings.custom_system_prompt", "persist failed", false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
     }
     state.audit("settings.custom_system_prompt", if value.is_some() { "set" } else { "cleared" }, true);
     (

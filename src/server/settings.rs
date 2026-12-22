@@ -901,6 +901,56 @@ fn require_password_reconfirm(
     }
 }
 
+/// Free-lane opt-in is operator consent, not admin automation:
+/// enabling it (from no-choice or off), or clearing an explicit
+/// choice back to no-choice where grandfathering/env can turn it
+/// on, requires an operator session or the master key. Turning
+/// it explicitly off stays admin-automatable. An internal
+/// configured dial makes any toggle operator-tier.
+fn free_lane_consent_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    stored: &Settings,
+    next: &Settings,
+) -> Option<Response> {
+    let before = stored.free_lane.enabled;
+    let after = next.free_lane.enabled;
+    if before == after {
+        return None;
+    }
+    let prior_use = state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|c| c.enabled && c.free_lane_account)
+        || crate::opencode_free::prior_use_evidence(
+            &state.config.data_dir,
+            &state.config.opencode_free_session_memo_file,
+        );
+    let eff = |choice: Option<bool>| {
+        crate::opencode_free::resolve_opt_in(
+            state.config.opencode_free_enabled,
+            choice,
+            prior_use,
+        )
+        .enabled
+    };
+    let consent_conversion = (after == Some(true) && before != Some(true))
+        || (before.is_some() && after.is_none())
+        || (eff(after) && !eff(before));
+    let internal_dial = crate::server::admin::free_lane_dial_is_internal(state, "opencode");
+    if consent_conversion || internal_dial {
+        return crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "changing the free-lane opt-in",
+        )
+        .err()
+        .map(Into::into);
+    }
+    None
+}
+
 /// `PATCH /v1/settings` accepts.
 ///
 /// `GET /v1/settings` answers the runtime rate/thinking configuration instead
@@ -1147,16 +1197,48 @@ fn settings_routing_gate(
     let compression_changes =
         eff_stored.compression_defaults != eff_next.compression_defaults
             || eff_stored.prompt_cache != eff_next.prompt_cache;
+    // Provider timeouts are hot-applied to every dial, internal
+    // included: any effective change, either direction, is
+    // operator-tier (a tighten can strangle a local provider, a
+    // loosen can pin workers on it).
+    let provider_timeouts_change =
+        eff_stored.provider_defaults != eff_next.provider_defaults;
     // Unfreezing a live group reverts it to boot config on
     // restart; seeded comparison cannot see that, so the
-    // transition itself is operator-tier for these groups.
-    let unfreezes_disarm = ["log_retention", "runtime_limits", "compression_defaults", "prompt_cache"]
+    // transition itself is operator-tier for every live group.
+    let unfreezes_disarm = LIVE_GROUPS
         .iter()
         .any(|group| stored.group_live(group) && !next.group_live(group));
+    // Freeze-by-no-op: a write whose effective values are
+    // unchanged but that marks an inert group live converts
+    // env/boot control into stored control. That conversion is
+    // the operator's, even when the values round-trip. A value
+    // change that freezes is judged by the change gates above
+    // (tightening stays admin-automatable).
+    let group_unchanged = |group: &str| match group {
+        "compression_defaults" => {
+            eff_stored.compression_defaults == eff_next.compression_defaults
+        }
+        "prompt_cache" => eff_stored.prompt_cache == eff_next.prompt_cache,
+        "proxy_defaults" => eff_stored.proxy_defaults == eff_next.proxy_defaults,
+        "provider_defaults" => {
+            eff_stored.provider_defaults == eff_next.provider_defaults
+        }
+        "log_retention" => eff_stored.log_retention == eff_next.log_retention,
+        "runtime_limits" => eff_stored.runtime_limits == eff_next.runtime_limits,
+        _ => false,
+    };
+    let freezes_noop = LIVE_GROUPS.iter().any(|group| {
+        !stored.group_live(group) && next.group_live(group) && group_unchanged(group)
+    });
     let disarm = if retention_shrinks {
         Some("shrinking log retention (prunes stored history)")
     } else if limits_loosen {
         Some("loosening runtime rate/concurrency/thinking limits")
+    } else if provider_timeouts_change {
+        Some("changing provider timeouts")
+    } else if freezes_noop {
+        Some("freezing settings groups that were under boot-config control")
     } else if compression_changes || unfreezes_disarm {
         Some("changing gateway-wide compression/retention/limits settings")
     } else {
@@ -1265,6 +1347,7 @@ pub async fn patch_settings(
     // Serialise the whole read-modify-write: without the lock two concurrent
     // PATCHes merge onto the same base and the second write drops the first.
     let _guard = super::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
 
     // Validate the *result*, not just the patch: merge first onto a scratch
     // copy so a patch cannot produce an internally inconsistent document.
@@ -1393,16 +1476,8 @@ pub async fn patch_settings(
         }
     }
 
-    if stored.free_lane.enabled != next.free_lane.enabled
-        && crate::server::admin::free_lane_dial_is_internal(&state, "opencode")
-    {
-        if let Err(e) = crate::server::auth::require_not_admin_key(
-            &state,
-            &headers,
-            "toggling the free lane with an internal configured dial",
-        ) {
-            return e.into();
-        }
+    if let Some(response) = free_lane_consent_gate(&state, &headers, &stored, &next) {
+        return response;
     }
     if let Some(response) = settings_routing_gate(&state, &headers, &stored, &next) {
         return response;
@@ -1499,6 +1574,7 @@ pub async fn replace_settings(
     incoming.mark_all_groups_live();
 
     let _guard = super::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
 
     // A full replace built from a GET response carries the masked egress
     // URL; that mask means "keep the stored secret", not a new credential.
@@ -1573,16 +1649,8 @@ pub async fn replace_settings(
         }
     }
 
-    if stored.free_lane.enabled != incoming.free_lane.enabled
-        && crate::server::admin::free_lane_dial_is_internal(&state, "opencode")
-    {
-        if let Err(e) = crate::server::auth::require_not_admin_key(
-            &state,
-            &headers,
-            "toggling the free lane with an internal configured dial",
-        ) {
-            return e.into();
-        }
+    if let Some(response) = free_lane_consent_gate(&state, &headers, &stored, &incoming) {
+        return response;
     }
     if let Some(response) = settings_routing_gate(&state, &headers, &stored, &incoming) {
         return response;

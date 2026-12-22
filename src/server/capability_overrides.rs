@@ -449,6 +449,7 @@ fn merge_handler(
             return crate::errors::ApiError::new(400, format!("invalid override: {e}")).into()
         }
     };
+    let _gate = crate::server::admin::gate_apply_lock();
     {
         let provider = value
             .get("provider")
@@ -498,6 +499,7 @@ pub async fn remove_delete(
             return crate::errors::ApiError::new(400, format!("invalid delete body: {e}")).into()
         }
     };
+    let _gate = crate::server::admin::gate_apply_lock();
     if let Some(response) =
         capability_gate(&state, &headers, request.provider.as_deref().unwrap_or("*"))
     {

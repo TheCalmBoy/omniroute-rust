@@ -160,6 +160,7 @@ pub async fn reset_post(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let _gate = crate::server::admin::gate_apply_lock();
     // A connection id names its provider; resolve it so the limiter
     // reset and the audit row carry the full scope even when the
     // caller sent only the id. Unknown ids still reset by id (the

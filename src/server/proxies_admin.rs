@@ -924,8 +924,15 @@ impl ProxyStore {
         }
     }
 
-    fn lock_writes(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.write_lock.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_writes(
+        &self,
+    ) -> (
+        crate::server::admin::GateApplyGuard,
+        std::sync::MutexGuard<'_, ()>,
+    ) {
+        let gate = crate::server::admin::gate_apply_lock();
+        let guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        (gate, guard)
     }
 
     fn snapshot(&self) -> StoreFile {
@@ -950,6 +957,7 @@ impl ProxyStore {
     /// Every record, unmasked. Only the egress layer may use this: it needs the
     /// credentials to dial.
     pub fn reload(&self) {
+        let _guard = self.lock_writes();
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
                 if let Ok(value) = serde_json::from_str::<StoreFile>(&text) {
@@ -1931,6 +1939,7 @@ pub async fn proxies_enabled_put(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let parsed: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return bad_request(format!("invalid JSON body: {e}")),
@@ -1988,6 +1997,7 @@ pub async fn proxies_create(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let proxy: Proxy = match serde_json::from_slice(&body) {
         Ok(proxy) => proxy,
         Err(error) => return bad_request(format!("invalid proxy: {error}")),
@@ -2349,6 +2359,7 @@ pub async fn proxies_distribute(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let body: serde_json::Value = match crate::parse_json_object_body(&body) {
         Ok(body) => body,
         Err(error) => return bad_request(error),
@@ -2589,6 +2600,7 @@ pub async fn proxies_patch(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let Some(before) = state.proxies.get(&id) else {
         return not_found(format!("proxy '{id}' not found"));
     };
@@ -2677,6 +2689,7 @@ pub async fn proxies_delete(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     if proxy_affects_internal(&state, &id) {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
@@ -2820,6 +2833,7 @@ pub async fn upstream_put(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let chain: UpstreamChain = match serde_json::from_slice(&body) {
         Ok(chain) => chain,
         Err(error) => return bad_request(format!("invalid upstream chain: {error}")),
@@ -2911,6 +2925,7 @@ pub async fn provider_proxy_put(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let body: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(body) => body,
         Err(error) => return bad_request(format!("invalid body: {error}")),
@@ -2966,7 +2981,7 @@ pub async fn provider_proxy_put(
                 ),
                 true,
             );
-            provider_proxy_get(State(state), headers, Path(provider)).await
+            { drop(_gate); provider_proxy_get(State(state), headers, Path(provider)).await }
         }
         Err(error) => {
             state.audit(
@@ -3015,6 +3030,7 @@ pub async fn account_proxy_put(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let body: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(body) => body,
         Err(error) => return bad_request(format!("invalid body: {error}")),
@@ -3088,7 +3104,7 @@ pub async fn account_proxy_put(
                 ),
                 true,
             );
-            account_proxy_get(State(state), headers, Path(connection_id)).await
+            { drop(_gate); account_proxy_get(State(state), headers, Path(connection_id)).await }
         }
         Err(error) => {
             state.audit(

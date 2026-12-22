@@ -991,6 +991,7 @@ impl ProviderConnectionStore {
         id: &str,
         oauth: crate::oauth::OAuthCredentials,
     ) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = connections.iter_mut().find(|c| c.id == id) else {
@@ -1011,6 +1012,7 @@ impl ProviderConnectionStore {
         id: &str,
         project: String,
     ) -> Result<Option<crate::oauth::OAuthCredentials>, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = connections.iter_mut().find(|c| c.id == id) else {
@@ -1136,6 +1138,7 @@ impl ProviderConnectionStore {
     }
 
     pub fn reload(&self) {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
@@ -1271,6 +1274,7 @@ impl ProviderConnectionStore {
     /// here too so no caller can overwrite a secret with its own mask.
     pub fn set_extras(&self, id: &str, extras: ConnectionExtras) -> Result<(), String> {
         reject_masked_header_values(&extras.headers)?;
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         // Same write-lock discipline as `upsert` (see there).
         let mut stored = self.extras.write().unwrap_or_else(|e| e.into_inner());
@@ -1298,6 +1302,7 @@ impl ProviderConnectionStore {
         models: &[String],
         selector: &BatchVisibilitySelector,
     ) -> Result<Vec<BatchVisibilityOutcome>, BatchVisibilityError> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let targets: Vec<usize> = match selector {
@@ -1383,6 +1388,7 @@ impl ProviderConnectionStore {
     /// Other providers keep their positions in the file. The in-memory
     /// list is only replaced after the persist succeeds.
     pub fn reorder(&self, provider: &str, ids: &[String]) -> Result<(), String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let current: Vec<String> = connections
@@ -1441,6 +1447,7 @@ impl ProviderConnectionStore {
     }
 
     pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         // Hold the write lock across snapshot + persist + swap: creates
         // spawn an immediate model sync that upserts too, and two
@@ -1463,6 +1470,7 @@ impl ProviderConnectionStore {
     /// Create uses this so a double-submit/import collision 409s
     /// instead of silently clobbering the existing account.
     pub fn insert_new(&self, conn: ProviderConnection) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         if connections.iter().any(|x| x.id == conn.id) {
@@ -1484,6 +1492,7 @@ impl ProviderConnectionStore {
         expected: Option<&ProviderConnection>,
         conn: ProviderConnection,
     ) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let current = connections.iter().find(|x| x.id == conn.id);
@@ -1513,6 +1522,7 @@ impl ProviderConnectionStore {
         &self,
         expected: &ProviderConnection,
     ) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let unchanged = connections
@@ -1542,6 +1552,7 @@ impl ProviderConnectionStore {
     /// accounts must not clone + rewrite the whole store per account.
     /// All-or-nothing — a persist failure changes nothing.
     pub fn upsert_many(&self, conns: Vec<ProviderConnection>) -> Result<(), String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let mut snapshot = connections.clone();
@@ -1560,6 +1571,7 @@ impl ProviderConnectionStore {
     /// Remove the connection and everything keyed to it, so a re-created id
     /// does not inherit a dead account's headers.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         // Same write-lock discipline as `upsert` (see there).
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
@@ -1858,6 +1870,7 @@ pub async fn provider_connection_extras_put(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };

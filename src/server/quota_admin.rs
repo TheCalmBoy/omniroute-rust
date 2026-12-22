@@ -910,6 +910,7 @@ pub async fn limits_put(
     };
     // Serialize against pool CRUD / onboarding edits: the preserved
     // pools must be the ones live at write time, not at parse time.
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     if preserve_pools {
         limits.pools = state.quota.limits().pools;
@@ -1039,6 +1040,7 @@ pub async fn pools_post(
     if let Err(message) = validate_pool_members(&state, std::slice::from_ref(&pool)) {
         return crate::errors::ApiError::new(400, message).into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let created = !limits.pools.iter().any(|existing| existing.id == pool.id);
@@ -1115,6 +1117,7 @@ pub async fn pool_patch(
                 .into()
         }
     };
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let Some(existing) = limits.pools.iter().find(|pool| pool.id == id).cloned() else {
@@ -1179,6 +1182,7 @@ pub async fn pool_delete(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     if let Some(existing) = limits.pools.iter().find(|pool| pool.id == id) {
@@ -1291,6 +1295,7 @@ pub async fn reset_post(
         )
         .into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let connection_id = text("connection_id").or_else(|| text("connectionId"));
     let explicit_provider = text("provider");
     if let Some(pool_id) = text("pool_id").or_else(|| text("poolId")) {
@@ -1538,12 +1543,22 @@ pub async fn provider_selection_put(
             .into()
         }
     };
+    // Same write lock as settings PATCH/POST: serialise the
+    // read-modify-write so a concurrent settings edit cannot lose (or
+    // be lost by) this override. The gate judges the stored
+    // document under that lock (not the derived live config) and
+    // the gate-apply lock, so a stale admin no-op cannot land
+    // after an operator change or internal-connection creation.
+    let _guard = crate::server::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
+    let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
     {
-        let current = state
-            .selection_config
-            .read()
-            .map(|c| c.provider_mode(&provider_id))
-            .unwrap_or(None);
+        let current = store
+            .load()
+            .selection
+            .provider_modes
+            .get(&provider_id)
+            .copied();
         if let Some(response) = quota_gate(
             &state,
             &headers,
@@ -1554,11 +1569,6 @@ pub async fn provider_selection_put(
             return response;
         }
     }
-    // Same write lock as settings PATCH/POST: serialise the
-    // read-modify-write so a concurrent settings edit cannot lose (or
-    // be lost by) this override.
-    let _guard = crate::server::settings_store::write_lock().await;
-    let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
     let saved = store.update(|doc| match mode {
         Some(mode) => {
             doc.selection

@@ -2200,4 +2200,277 @@ mod block339_tests {
         assert_eq!(status(resp), 403, "stale noop re-enable");
         assert!(!state.api_keys.by_id(&victim.id).unwrap().enabled);
     }
+
+    #[tokio::test]
+    async fn admin_narrow_residuals_closed() {
+        let (dir, state, admin_headers, op_headers) = setup();
+        // 1. Context-suffix identity: alias target/name and combo
+        // name judge as the base name, every spelling, weighted
+        // and doubled.
+        for body in [
+            r#"{"alias":"a1","target":"llama-local[1m]"}"#,
+            r#"{"alias":"a2","target":"llama-local:1m"}"#,
+            r#"{"alias":"a3","target":"llama-local:-1m"}"#,
+            r#"{"alias":"a4","target":"llama-local[1m][1m]"}"#,
+            r#"{"alias":"llama-local[1m]","target":"openai/gpt-5"}"#,
+            r#"{"alias":"a5","target":"ollama/llama-local[1m]=2"}"#,
+        ] {
+            let resp = crate::server::model_aliases::aliases_put(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "suffix alias {body}");
+        }
+        for name in ["llama-local[1m]", "llama-local:1m"] {
+            let resp = crate::server::dashboard::combos_upsert(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(format!(
+                    r#"{{"name":"{name}","providers":["openai/gpt-5"]}}"#
+                )),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "suffix combo {name}");
+            assert!(state.combos.get(name).is_none(), "state unchanged");
+        }
+        // Public suffix spelling stays admin-automatable.
+        let resp = crate::server::model_aliases::aliases_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"alias":"pub","target":"openai/gpt-5[1m]"}"#),
+        )
+        .await;
+        assert!((200..300).contains(&status(resp)), "public suffix alias");
+
+        // 2. Provider timeouts: any effective change operator,
+        // tighten included; unfreeze operator.
+        for body in [
+            r#"{"provider_defaults":{"request_timeout_ms":1000}}"#,
+            r#"{"provider_defaults":{"request_timeout_ms":3600000}}"#,
+            r#"{"timeouts_ms":{"request":1000}}"#,
+        ] {
+            let resp = crate::server::settings::patch_settings(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "timeout admin {body}");
+        }
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"provider_defaults":{"request_timeout_ms":30000}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "timeout operator");
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"unfreeze_groups":["provider_defaults"]}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "unfreeze provider admin");
+
+        // 3. Consent conversion: free-lane and sync enable are
+        // operator; explicit disable stays admin; clearing an
+        // explicit choice is operator.
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"free_lane":{"enabled":true}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "free lane enable admin");
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"free_lane":{"enabled":true}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "free lane enable operator");
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"free_lane":{"enabled":null}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "free lane clear admin");
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"free_lane":{"enabled":false}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "free lane disable admin");
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"free_lane":{"enabled":null}}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "free lane clear-off admin");
+        let resp = crate::server::free_catalog_sync_admin::sync_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":true}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "sync enable admin");
+        let resp = crate::server::free_catalog_sync_admin::sync_settings(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":true}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "sync enable operator");
+        let resp = crate::server::free_catalog_sync_admin::sync_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "sync disable admin");
+
+        // 4. Freeze-by-no-op: compression round-trip while the
+        // groups are inert is operator; once live, admin no-op ok.
+        let resp = crate::server::models::compression_config_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "compression freeze noop admin");
+        let store = crate::server::settings_store::SettingsStore::new(dir.path());
+        assert!(
+            !store.load().group_live("compression_defaults"),
+            "live_groups unchanged on 403"
+        );
+        let resp = crate::server::models::compression_config_update(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "compression freeze operator");
+        let resp = crate::server::models::compression_config_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "compression noop admin once live");
+
+        // 5. Stale no-ops judge current state: prompt and
+        // selection.
+        let resp = crate::server::dashboard::custom_system_prompt_set(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"prompt":"one"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        let resp = crate::server::dashboard::custom_system_prompt_set(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"prompt":"one"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "prompt noop admin");
+        let resp = crate::server::dashboard::custom_system_prompt_set(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"prompt":"two"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        let resp = crate::server::dashboard::custom_system_prompt_set(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"prompt":"one"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "prompt stale noop admin");
+        assert_eq!(state.custom_system_prompt().as_deref(), Some("two"));
+
+        let resp = crate::server::quota_admin::provider_selection_put(
+            State(state.clone()),
+            op_headers.clone(),
+            Path("ollama".to_string()),
+            axum::body::Bytes::from(r#"{"mode":"smart"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "selection operator");
+        let resp = crate::server::quota_admin::provider_selection_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("ollama".to_string()),
+            axum::body::Bytes::from(r#"{"mode":"smart"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "selection noop admin");
+        let resp = crate::server::quota_admin::provider_selection_put(
+            State(state.clone()),
+            op_headers.clone(),
+            Path("ollama".to_string()),
+            axum::body::Bytes::from(r#"{"mode":"round-robin"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        let resp = crate::server::quota_admin::provider_selection_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("ollama".to_string()),
+            axum::body::Bytes::from(r#"{"mode":"smart"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "selection stale noop admin");
+
+        // Bare-model heuristic identity: claude-* routes to
+        // anthropic even when the id is no seed model.
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "c-anthropic-local".into(),
+                provider: "anthropic".into(),
+                name: "local anthropic".into(),
+                base_url: Some("http://127.0.0.1:9998/v1".into()),
+                allow_internal: Some(true),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let resp = crate::server::model_aliases::aliases_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"alias":"heur","target":"claude-unknown-xyz"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "bare heuristic alias admin");
+    }
+
+    #[tokio::test]
+    async fn admin_replace_unchanged_freeze_refused() {
+        let (dir, state, admin_headers, _op_headers) = setup();
+        let store = crate::server::settings_store::SettingsStore::new(dir.path());
+        let mut doc = store.load();
+        crate::server::settings::seed_inert_groups(&state, &mut doc);
+        let body = serde_json::to_vec(&doc).unwrap();
+        let resp = crate::server::settings::replace_settings(
+            State(state.clone()),
+            admin_headers,
+            axum::body::Bytes::from(body),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "replace unchanged freeze admin");
+        assert!(
+            store.load().live_groups.is_empty(),
+            "live_groups unchanged on 403"
+        );
+    }
 }

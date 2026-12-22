@@ -12,6 +12,70 @@ use axum::response::IntoResponse;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// Serialises a management gate decision with the write it judges,
+/// and with every write that can change the internal-connection set
+/// the decision reads (connection/proxy store mutations take it at
+/// the store layer). Without it an admin routing change judged
+/// public could land after an operator creates an internal
+/// connection and silently reroute it, and a stale admin no-op
+/// could land after an operator tightening and undo it. Reentrant
+/// per thread: handlers hold it across read+gate+apply while the
+/// store mutations inside re-acquire it as a no-op. Never hold it
+/// across an `.await` or a network probe; lock order is settings
+/// write lock, then this, then store locks.
+pub(crate) struct GateApplyGuard {
+    _inner: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for GateApplyGuard {
+    fn drop(&mut self) {
+        GATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+thread_local! {
+    static GATE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn gate_apply_lock() -> GateApplyGuard {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let depth = GATE_DEPTH.with(|d| d.get());
+    GATE_DEPTH.with(|d| d.set(depth + 1));
+    let inner = if depth == 0 {
+        Some(
+            LOCK.get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    } else {
+        None
+    };
+    GateApplyGuard { _inner: inner }
+}
+
+/// Judge a model spec by the identity routing uses: the `[1m]` /
+/// `:1m` / `:-1m` context suffix and a trailing `=weight` are not
+/// part of the name, in either order, repeated. An alias or combo
+/// named `llama-local[1m]` claims the `llama-local` request, so the
+/// gate must see `llama-local`.
+pub(crate) fn normalize_model_spec(spec: &str) -> String {
+    let mut current = spec.trim().to_string();
+    loop {
+        let weighted = current
+            .rsplit_once('=')
+            .filter(|(_, suffix)| suffix.trim().parse::<f64>().is_ok())
+            .map(|(head, _)| head.trim().to_string());
+        let next = match weighted {
+            Some(head) => head,
+            None => crate::model::strip_context_window_suffix(&current).0,
+        };
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+}
+
 // ── auth ────────────────────────────────────────────────────────────────
 
 /// `; Secure` when the request reached us over HTTPS through a trusted
@@ -1744,7 +1808,8 @@ pub(crate) fn internal_connection_touched(state: &AppState, connection_id: &str)
 }
 
 pub(crate) fn internal_provider_touched(state: &AppState, provider: &str) -> bool {
-    let token = provider.trim();
+    let normalized = normalize_model_spec(provider);
+    let token = normalized.trim();
     if token.is_empty() {
         return false;
     }
@@ -1772,26 +1837,19 @@ pub(crate) fn internal_provider_touched(state: &AppState, provider: &str) -> boo
     })
 }
 
-fn spec_head(spec: &str) -> &str {
-    let spec = spec.trim();
-    let bare = spec
-        .rsplit_once('=')
-        .filter(|(_, suffix)| suffix.trim().parse::<f64>().is_ok())
-        .map(|(head, _)| head)
-        .unwrap_or(spec);
-    let bare = bare.strip_prefix("combo/").unwrap_or(bare);
-    let bare = bare.strip_prefix("search/").unwrap_or(bare);
-    bare.split('/').next().unwrap_or(bare).trim()
+fn spec_head(spec: &str) -> String {
+    let bare = spec_bare(spec);
+    let bare = bare.strip_prefix("search/").unwrap_or(&bare);
+    bare.split('/').next().unwrap_or(bare).trim().to_string()
 }
 
-fn spec_bare(spec: &str) -> &str {
-    let spec = spec.trim();
-    let bare = spec
-        .rsplit_once('=')
-        .filter(|(_, suffix)| suffix.trim().parse::<f64>().is_ok())
-        .map(|(head, _)| head)
-        .unwrap_or(spec);
-    bare.strip_prefix("combo/").unwrap_or(bare).trim()
+fn spec_bare(spec: &str) -> String {
+    let normalized = normalize_model_spec(spec);
+    normalized
+        .strip_prefix("combo/")
+        .unwrap_or(&normalized)
+        .trim()
+        .to_string()
 }
 
 pub(crate) fn model_spec_touches_internal(state: &AppState, spec: &str) -> bool {
@@ -1803,7 +1861,8 @@ fn model_spec_touches_internal_seen(
     spec: &str,
     seen: &mut Vec<String>,
 ) -> bool {
-    let spec = spec.trim();
+    let normalized = normalize_model_spec(spec);
+    let spec = normalized.as_str();
     if spec.is_empty() || seen.iter().any(|s| s == spec) {
         return false;
     }
@@ -1815,7 +1874,8 @@ fn model_spec_touches_internal_seen(
             return true;
         }
     }
-    let bare = spec_bare(spec);
+    let bare_owned = spec_bare(spec);
+    let bare = bare_owned.as_str();
     if (bare == "auto" || bare.starts_with("auto/") || spec.trim().starts_with("search/"))
         && any_internal_connection(state)
     {
@@ -1831,12 +1891,22 @@ fn model_spec_touches_internal_seen(
     // Nested combo by name (managed wins, config fallback), whether
     // spelled bare or combo/<name>.
     let combo_name = bare;
-    if let Some(combo) = state.combos.get(combo_name) {
+    if let Some(combo) = state
+        .combos
+        .list()
+        .into_iter()
+        .find(|c| normalize_model_spec(&c.name) == combo_name)
+    {
         if combo_touches_internal_seen(state, &combo, seen) {
             return true;
         }
     }
-    if let Some(combo) = state.config.combos.iter().find(|c| c.name == combo_name) {
+    if let Some(combo) = state
+        .config
+        .combos
+        .iter()
+        .find(|c| normalize_model_spec(&c.name) == combo_name)
+    {
         let specs = combo
             .providers
             .iter()
@@ -1850,12 +1920,20 @@ fn model_spec_touches_internal_seen(
             return true;
         }
     }
-    if internal_provider_touched(state, spec_head(spec)) {
+    if internal_provider_touched(state, &spec_head(spec)) {
         return true;
     }
     // Bare model (no provider head that resolves): an internal
     // connection serving that model id is a candidate.
     let model = bare.rsplit('/').next().unwrap_or(bare);
+    // Bare-model heuristics route claude-*/gpt-*/gemini-*/llama-3*
+    // and friends to a fixed provider even when the exact id is no
+    // seed/declared model: judge that provider too.
+    if let Some((provider, _)) = crate::model::resolve_bare_model(bare) {
+        if internal_provider_touched(state, provider) {
+            return true;
+        }
+    }
     // Router bare-model identity is models_for_provider: registry
     // seeds + config credential/tuning models + synced/declared
     // connection models. Checking connection lists only let an
@@ -1899,10 +1977,11 @@ fn combo_touches_internal_seen(
     combo: &crate::server::combos_admin::ManagedCombo,
     seen: &mut Vec<String>,
 ) -> bool {
-    if seen.iter().any(|s| s == &combo.name) {
+    let combo_name = normalize_model_spec(&combo.name);
+    if seen.iter().any(|s| s == &combo_name) {
         return false;
     }
-    seen.push(combo.name.clone());
+    seen.push(combo_name);
     for target in &combo.targets {
         if target
             .connection_id
@@ -1931,6 +2010,8 @@ pub(crate) fn combo_name_referenced_by_internal(
     name: &str,
     exclude_id: &str,
 ) -> bool {
+    let name_owned = normalize_model_spec(name);
+    let name = name_owned.as_str();
     let references = |spec: &str| {
         let bare = spec_bare(spec);
         bare == name || spec_head(spec) == name && !bare.contains('/')
@@ -2355,6 +2436,15 @@ pub async fn provider_connections_create(
         );
         return crate::errors::ApiError::new(400, e).into();
     }
+    // Re-gate at commit under the gate-apply lock: the DNS
+    // validation above awaited, and the before-row may have
+    // changed (or an internal connection been created) since
+    // the first gate judged it.
+    let _gate = gate_apply_lock();
+    let before_now = state.provider_connections.get(&conn.id);
+    if let Err(e) = internal_arming_gate(&state, &headers, before_now.as_ref(), &conn) {
+        return e.into();
+    }
     match state.provider_connections.insert_new(conn.clone()) {
         Ok(true) => {}
         Ok(false) => {
@@ -2667,8 +2757,26 @@ pub async fn provider_connections_update(
         );
         return crate::errors::ApiError::new(400, e).into();
     }
-    if let Err(e) = state.provider_connections.upsert(conn.clone()) {
-        return crate::errors::ApiError::new(500, e).into();
+    // Checked write: the merge base was read before the DNS
+    // validation await; a concurrent operator edit must not be
+    // silently overwritten by this stale merge.
+    let _gate = gate_apply_lock();
+    if let Err(e) = internal_arming_gate(&state, &headers, Some(&before), &conn) {
+        return e.into();
+    }
+    match state
+        .provider_connections
+        .upsert_if_unchanged(Some(&before), conn.clone())
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return crate::errors::ApiError::new(
+                409,
+                format!("connection '{}' changed concurrently; retry", conn.id),
+            )
+            .into();
+        }
+        Err(e) => return crate::errors::ApiError::new(500, e).into(),
     }
     if before.api_key != conn.api_key || before.base_url != conn.base_url {
         // New credential/endpoint: the old auth/credits verdict and the
@@ -3351,6 +3459,7 @@ pub async fn provider_connections_batch_models_visibility(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = gate_apply_lock();
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(body) => body,
         Err(e) => {
@@ -3487,6 +3596,7 @@ pub async fn provider_connections_reorder(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = gate_apply_lock();
     let body: Value = match crate::parse_json_object_body(&bytes) {
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -3569,6 +3679,7 @@ pub async fn provider_connections_delete(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = gate_apply_lock();
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
@@ -5854,6 +5965,7 @@ pub async fn provider_connection_model_delete(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = gate_apply_lock();
     let Some(mut conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };

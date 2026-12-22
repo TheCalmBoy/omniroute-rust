@@ -85,9 +85,25 @@ pub async fn sync_settings(
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
         return ApiError::new(400, "expected {\"enabled\": true|false}").into();
     };
-    if enabled != free_catalog_sync::load_state(&state.config.data_dir).enabled {
+    // Compare and set under one lock: a stale admin no-op
+    // (enabled:true while already on) must not land after an
+    // operator disables sync and silently re-enable it.
+    let _gate = crate::server::admin::gate_apply_lock();
+    let current = free_catalog_sync::load_state(&state.config.data_dir).enabled;
+    if enabled != current {
         if let Err(e) = internal_source_gate(&state, &headers) {
             return e;
+        }
+        // Enabling sync is operator consent to fetch and stage an
+        // external overlay; disabling stays admin-automatable.
+        if enabled {
+            if let Err(e) = crate::server::auth::require_not_admin_key(
+                &state,
+                &headers,
+                "enabling free-catalog sync",
+            ) {
+                return e.into();
+            }
         }
     }
     match free_catalog_sync::set_enabled(&state.config.data_dir, enabled) {
@@ -159,6 +175,7 @@ pub async fn sync_apply(
     if let Err(e) = internal_source_gate(&state, &headers) {
         return e;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     match free_catalog_sync::apply(&state.config.data_dir, preview_id) {
         Ok(pending) => {
             state.audit(

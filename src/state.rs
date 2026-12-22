@@ -2611,6 +2611,41 @@ impl AppState {
             load_custom_system_prompt(&self.config.data_dir);
     }
 
+    /// Checked set for management writes: compare, persist and
+    /// publish under the write lock, so a stale admin no-op
+    /// cannot land after an operator change and undo it.
+    /// `Err(None)` = admin key tried to change it; `Err(Some(e))`
+    /// = persist failure.
+    pub fn set_custom_system_prompt_checked(
+        &self,
+        value: Option<String>,
+        admin_credential: bool,
+    ) -> Result<(), Option<String>> {
+        let mut slot = self
+            .system_prompt
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if admin_credential && *slot != value {
+            return Err(None);
+        }
+        let path = custom_prompt_path(&self.config.data_dir);
+        match &value {
+            Some(v) => crate::write_secret_file(&path, v)
+                .map_err(|e| Some(format!("failed to persist custom system prompt: {e}")))?,
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(Some(format!(
+                        "failed to delete custom system prompt file: {e}"
+                    )))
+                }
+            },
+        }
+        *slot = value;
+        Ok(())
+    }
+
     /// Persist the gateway-wide system prompt (empty/None clears it).
     pub fn set_custom_system_prompt(&self, value: Option<String>) -> Result<(), String> {
         let path = custom_prompt_path(&self.config.data_dir);

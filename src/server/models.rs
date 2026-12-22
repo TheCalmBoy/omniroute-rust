@@ -2346,6 +2346,15 @@ pub async fn compression_config_update(
             .into_response();
     }
 
+    // Settings write lock first, then the config lock, held
+    // through persist and the settings mirror: compare, gate,
+    // persist and mirror are one atomic section, so a stale
+    // admin no-op cannot land after an operator edit (or an
+    // operator unfreeze) and undo/re-freeze it. Settings PATCH
+    // takes the same order (settings lock, then config read in
+    // seeding), so this cannot deadlock against it.
+    let _settings_guard = crate::server::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
     let applied;
     let previous;
     if let Ok(mut c) = state.compression_config.write() {
@@ -2465,15 +2474,35 @@ pub async fn compression_config_update(
         // Gateway-wide compression (incl. dump dir writing
         // originals to an arbitrary path) is operator/master to
         // change; an admin key may only round-trip it unchanged.
-        if serde_json::to_value(&applied).ok() != serde_json::to_value(&previous).ok()
-            && crate::server::auth::is_admin_key_credential(&state, &headers)
-        {
-            *c = previous.clone();
-            return crate::errors::ApiError::new(
-                403,
-                "changing gateway-wide compression settings requires an operator session or the master key",
+        if crate::server::auth::is_admin_key_credential(&state, &headers) {
+            if serde_json::to_value(&applied).ok()
+                != serde_json::to_value(&previous).ok()
+            {
+                *c = previous.clone();
+                return crate::errors::ApiError::new(
+                    403,
+                    "changing gateway-wide compression settings requires an operator session or the master key",
+                )
+                .into();
+            }
+            // Freeze-by-no-op: the mirror below marks the
+            // compression/prompt-cache groups live. An unchanged
+            // admin round-trip must not convert boot-config
+            // control of inert groups into stored control.
+            let doc = crate::server::settings_store::SettingsStore::new(
+                &state.config.data_dir,
             )
-            .into();
+            .load();
+            if !doc.group_live("compression_defaults")
+                || !doc.group_live("prompt_cache")
+            {
+                *c = previous.clone();
+                return crate::errors::ApiError::new(
+                    403,
+                    "freezing compression settings that were under boot-config control requires an operator session or the master key",
+                )
+                .into();
+            }
         }
     } else {
         return (
@@ -2504,9 +2533,9 @@ pub async fn compression_config_update(
     // Keep settings.json compression_defaults in step: a later settings
     // save applies that group live, and must not revert this edit.
     {
-        // Same write lock as settings PATCH/POST: this read-modify-write
-        // must not clobber (or be clobbered by) a concurrent settings edit.
-        let _guard = crate::server::settings_store::write_lock().await;
+        // The settings write lock is already held (taken before
+        // the config lock above): this read-modify-write cannot
+        // clobber, or be clobbered by, a concurrent settings edit.
         let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
         let mut doc = store.load();
         // Pre-seed snapshot: seeding replaces every inert group for

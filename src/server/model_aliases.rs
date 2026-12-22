@@ -248,6 +248,7 @@ pub async fn aliases_put(
             "body must carry {alias, target} or {aliases: {alias: target|null}}".to_string(),
         );
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     {
         let current = state.model_aliases.all();
         let touches = edits.iter().any(|(alias, target)| {
@@ -266,7 +267,8 @@ pub async fn aliases_put(
                 })
                 || current.iter().any(|(other_alias, other_target)| {
                     other_alias != alias
-                        && (other_target == alias
+                        && (crate::server::admin::normalize_model_spec(other_target)
+                            == crate::server::admin::normalize_model_spec(alias)
                             || crate::server::admin::model_spec_touches_internal(
                                 &state,
                                 other_target,
@@ -283,7 +285,9 @@ pub async fn aliases_put(
             return e.into();
         }
     }
-    match state.model_aliases.apply(&edits) {
+    let applied = state.model_aliases.apply(&edits);
+    drop(_gate);
+    match applied {
         Ok(count) => {
             state.audit(
                 "model_aliases.update",
