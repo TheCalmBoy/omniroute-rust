@@ -831,8 +831,14 @@ fn require_password_reconfirm(
     if open_dev {
         return Ok(());
     }
-    let session = crate::server::auth::session_token(headers)
-        .filter(|t| state.auth.session_valid(t));
+    let session = if crate::server::auth::ambiguous_credentials(headers)
+        || crate::server::auth::explicit_api_key_bearer(headers)
+    {
+        None
+    } else {
+        crate::server::auth::session_token(headers)
+            .filter(|t| state.auth.session_valid(t))
+    };
     if session.is_none() {
         return Err((
             StatusCode::FORBIDDEN,
@@ -843,14 +849,23 @@ fn require_password_reconfirm(
             .into_response());
     }
     let now = crate::server::security::now_ms();
-    if !state.auth.reconfirm_allowed(now) {
-        return Err((
+    if let Some(wait) = state.auth.reconfirm_retry_after(now) {
+        let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             axum::Json(serde_json::json!({
-                "error": "too many failed password confirmations; try again later"
+                "error": format!(
+                    "too many failed password confirmations; try again in {wait} seconds"
+                ),
+                "retry_after_seconds": wait,
             })),
         )
-            .into_response());
+            .into_response();
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_str(&wait.to_string())
+                .unwrap_or(axum::http::HeaderValue::from_static("60")),
+        );
+        return Err(resp);
     }
     match current_password {
         Some(pw) if state.auth.verify(pw) => {
@@ -893,9 +908,116 @@ pub async fn settings_document(
     (StatusCode::OK, axum::Json(view(&settings))).into_response()
 }
 
+/// Translate the flat `GET /v1/settings` shape into grouped patch
+/// fields, in place.
+///
+/// `GET /v1/settings` answers flat runtime fields (`rate_rpm`,
+/// `thinking_mode`, `timeouts_ms`, …) while PATCH takes groups, so
+/// the natural read-modify-write round-trip used to 400 with
+/// "unknown settings group 'rate_rpm'". The grouped document shape
+/// (`GET /v1/settings/document`) already round-trips; this makes
+/// the flat shape round-trip too instead of silently dropping or
+/// refusing fields the gateway itself just emitted. A flat field
+/// that disagrees with the same field spelled in its group is a
+/// 400 (ambiguous), an equal duplicate is dropped, and `api_auth`
+/// — derived state, not a setting — must match the current value
+/// or the patch is refused naming it.
+fn translate_flat_settings_patch(
+    raw: &mut serde_json::Value,
+    current_api_auth: &str,
+) -> Result<(), String> {
+    let Some(object) = raw.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(api_auth) = object.remove("api_auth") {
+        if api_auth.as_str() != Some(current_api_auth) {
+            return Err(format!(
+                "api_auth is derived from the configured keys (currently \"{current_api_auth}\") and cannot be set directly"
+            ));
+        }
+    }
+    fn insert_mapped(
+        object: &mut serde_json::Map<String, serde_json::Value>,
+        group: &str,
+        field: &str,
+        value: serde_json::Value,
+        source: &str,
+    ) -> Result<(), String> {
+        let entry = object
+            .entry(group.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(group_object) = entry.as_object_mut() else {
+            return Err(format!("settings group '{group}' must be an object"));
+        };
+        match group_object.get(field) {
+            Some(existing) if *existing != value => Err(format!(
+                "{source} and {group}.{field} disagree; send only one spelling"
+            )),
+            Some(_) => Ok(()),
+            None => {
+                group_object.insert(field.to_string(), value);
+                Ok(())
+            }
+        }
+    }
+    const FLAT_RUNTIME: &[&str] = &[
+        "rate_rpm",
+        "rate_min_interval_ms",
+        "rate_concurrent_requests",
+        "rate_max_wait_ms",
+        "thinking_mode",
+        "thinking_budget",
+    ];
+    for field in FLAT_RUNTIME {
+        if let Some(value) = object.remove(*field) {
+            insert_mapped(object, "runtime_limits", field, value, field)?;
+        }
+    }
+    if let Some(value) = object.remove("compression_default_mode") {
+        insert_mapped(
+            object,
+            "compression_defaults",
+            "default_mode",
+            value,
+            "compression_default_mode",
+        )?;
+    }
+    if let Some(timeouts) = object.remove("timeouts_ms") {
+        let Some(timeouts) = timeouts.as_object() else {
+            return Err("timeouts_ms must be an object".to_string());
+        };
+        for (key, value) in timeouts {
+            let (group, field) = match key.as_str() {
+                "request" => ("provider_defaults", "request_timeout_ms"),
+                "connect" => ("provider_defaults", "connect_timeout_ms"),
+                "stream_idle" => ("provider_defaults", "stream_idle_timeout_ms"),
+                "sse_heartbeat" => ("provider_defaults", "heartbeat_ms"),
+                "stream_readiness" => ("runtime_limits", "stream_readiness_timeout_ms"),
+                "stream_readiness_max" => {
+                    ("runtime_limits", "stream_readiness_max_timeout_ms")
+                }
+                "disconnect_grace" => ("runtime_limits", "disconnect_grace_ms"),
+                other => {
+                    return Err(format!("unknown timeouts_ms field '{other}'"));
+                }
+            };
+            insert_mapped(
+                object,
+                group,
+                field,
+                value.clone(),
+                &format!("timeouts_ms.{key}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// `PATCH /v1/settings` — merge the supplied fields into the persisted
-/// document. Unknown keys are ignored (serde default), present-but-invalid
-/// values are rejected with a 400 before anything is written.
+/// document. Unknown keys are rejected, present-but-invalid
+/// values are rejected with a 400 before anything is written. Both
+/// the grouped document shape and the flat `GET /v1/settings` shape
+/// are accepted (see [`translate_flat_settings_patch`]).
 pub async fn patch_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -904,6 +1026,25 @@ pub async fn patch_settings(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    // Flat GET shape -> grouped patch shape, before any validation,
+    // so GET /v1/settings -> PATCH /v1/settings round-trips.
+    let bytes = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(mut raw) => {
+            let current_api_auth =
+                if state.config.api_key.is_some()
+                    || !state.api_keys.list().iter().all(|k| !k.enabled)
+                {
+                    "key-required"
+                } else {
+                    "open"
+                };
+            if let Err(e) = translate_flat_settings_patch(&mut raw, current_api_auth) {
+                return bad_request(e);
+            }
+            axum::body::Bytes::from(serde_json::to_vec(&raw).unwrap_or_default())
+        }
+        Err(_) => bytes,
+    };
     // An explicit null for a non-nullable field deserialises to
     // "absent" and would silently keep the stored value while the
     // save reports success (and marks the group live). Clearing a
@@ -1121,7 +1262,9 @@ pub async fn replace_settings(
                     return bad_request(format!("unknown settings field '{key}'"));
                 }
             }
-            let missing: Vec<&str> = KNOWN[1..10]
+            // Every group, free_lane included: omitting it used to
+            // silently reset the free-lane opt-in to no-choice.
+            let missing: Vec<&str> = KNOWN[1..11]
                 .iter()
                 .copied()
                 .filter(|group| !object.contains_key(*group))
@@ -1555,6 +1698,62 @@ mod settings_patch_tests {
         // Old documents without the group load as no-choice.
         let old: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(old.free_lane.enabled, None);
+    }
+
+    #[test]
+    fn flat_get_shape_translates_to_grouped_patch() {
+        // The exact shape GET /v1/settings emits must PATCH back.
+        let mut raw = serde_json::json!({
+            "rate_rpm": 120,
+            "rate_min_interval_ms": 10,
+            "rate_concurrent_requests": 4,
+            "rate_max_wait_ms": 1000,
+            "compression_default_mode": "standard",
+            "thinking_mode": "auto",
+            "thinking_budget": null,
+            "api_auth": "key-required",
+            "timeouts_ms": {
+                "request": 30000, "connect": 5000, "stream_idle": 60000,
+                "stream_readiness": 100, "stream_readiness_max": 200,
+                "sse_heartbeat": 15000, "disconnect_grace": 300
+            }
+        });
+        translate_flat_settings_patch(&mut raw, "key-required").unwrap();
+        assert_eq!(raw["runtime_limits"]["rate_rpm"], 120);
+        assert_eq!(raw["runtime_limits"]["thinking_budget"], serde_json::Value::Null);
+        assert_eq!(raw["runtime_limits"]["stream_readiness_timeout_ms"], 100);
+        assert_eq!(raw["runtime_limits"]["disconnect_grace_ms"], 300);
+        assert_eq!(raw["compression_defaults"]["default_mode"], "standard");
+        assert_eq!(raw["provider_defaults"]["request_timeout_ms"], 30000);
+        assert_eq!(raw["provider_defaults"]["heartbeat_ms"], 15000);
+        assert!(raw.get("api_auth").is_none(), "derived field dropped: {raw}");
+        assert!(raw.get("timeouts_ms").is_none(), "{raw}");
+        // And the translated shape deserialises as a patch + applies.
+        let patch: SettingsPatch = serde_json::from_value(raw).unwrap();
+        let mut doc = Settings::default();
+        apply_patch(&mut doc, &patch).unwrap();
+        assert_eq!(doc.runtime_limits.rate_rpm, 120);
+        assert_eq!(doc.provider_defaults.request_timeout_ms, 30000);
+
+        // api_auth that disagrees with reality is refused, not ignored.
+        let mut raw = serde_json::json!({"api_auth": "open"});
+        let err = translate_flat_settings_patch(&mut raw, "key-required").unwrap_err();
+        assert!(err.contains("api_auth"), "{err}");
+        // Flat vs grouped disagreement is ambiguous: refuse.
+        let mut raw = serde_json::json!({
+            "rate_rpm": 1, "runtime_limits": {"rate_rpm": 2}
+        });
+        assert!(translate_flat_settings_patch(&mut raw, "open").is_err());
+        // Equal duplicate (document round-trip timeouts) is dropped.
+        let mut raw = serde_json::json!({
+            "provider_defaults": {"request_timeout_ms": 30000},
+            "timeouts_ms": {"request": 30000}
+        });
+        translate_flat_settings_patch(&mut raw, "open").unwrap();
+        assert_eq!(raw["provider_defaults"]["request_timeout_ms"], 30000);
+        // Unknown timeouts key is loud.
+        let mut raw = serde_json::json!({"timeouts_ms": {"bogus": 1}});
+        assert!(translate_flat_settings_patch(&mut raw, "open").is_err());
     }
 
     #[test]

@@ -132,6 +132,26 @@ pub fn inference_url(url: &str) -> Option<String> {
     })
 }
 
+/// Chat base implied by an operator-configured
+/// `OMNIROUTE_OPENCODE_FREE_URL`, or `None` when it is unset/default
+/// (the registry inference base then applies). The directory fetch
+/// already honoured the configured URL (`{url}/v1/models`) while
+/// free-lane chat silently dialled the real upstream — an operator
+/// pointing the lane at a mirror/mock still leaked chat traffic to
+/// opencode.ai. A configured base gets `/v1` appended unless it
+/// already ends with it, mirroring the directory shape.
+pub fn configured_chat_base(configured: &str) -> Option<String> {
+    let base = configured.trim().trim_end_matches('/');
+    if base.is_empty() || base == ZEN_BASE_URL {
+        return None;
+    }
+    if base.ends_with("/v1") {
+        Some(base.to_string())
+    } else {
+        Some(format!("{base}/v1"))
+    }
+}
+
 /// Providers that share the Zen free lane.
 pub fn is_free_lane_provider(provider: &str) -> bool {
     matches!(provider, "opencode" | "opencode-zen")
@@ -1077,9 +1097,17 @@ pub fn bootstrap_sessions(data_dir: &std::path::Path, file_name: &str) -> usize 
         return 0;
     };
     let Ok(file) = serde_json::from_str::<SessionFile>(&text) else {
+        // Quarantine: starting empty is right, but the next save
+        // would overwrite the corrupt bytes with no copy left.
+        let quarantined = if crate::read_only_mode() {
+            None
+        } else {
+            crate::quarantine_corrupt_file(&path).ok()
+        };
         tracing::warn!(
             path = %path.display(),
-            "opencode free lane: session memo file is unreadable; starting empty"
+            quarantined = quarantined.as_ref().map(|q| q.display().to_string()),
+            "opencode free lane: session memo file is corrupt; quarantined, starting empty"
         );
         return 0;
     };
@@ -1996,7 +2024,21 @@ pub async fn refresh(client: &reqwest::Client, base: &str) -> Result<usize, Stri
 pub fn bootstrap(data_dir: &std::path::Path) -> usize {
     let path = data_dir.join(CACHE_FILE);
     let Ok(text) = std::fs::read_to_string(&path) else { return 0 };
-    let Ok(cache) = serde_json::from_str::<CacheFile>(&text) else { return 0 };
+    let Ok(cache) = serde_json::from_str::<CacheFile>(&text) else {
+        if !crate::read_only_mode() {
+            match crate::quarantine_corrupt_file(&path) {
+                Ok(q) => tracing::warn!(
+                    path = %path.display(), quarantined = %q.display(),
+                    "opencode free lane: roster cache is corrupt; quarantined"
+                ),
+                Err(e) => tracing::warn!(
+                    path = %path.display(), error = %e,
+                    "opencode free lane: roster cache is corrupt and quarantine failed"
+                ),
+            }
+        }
+        return 0;
+    };
     let count = cache.live.len();
     write_state(|state| {
         if !cache.live.is_empty() {
@@ -2902,6 +2944,20 @@ mod tests {
         );
         let counter = raw & 0xfff;
         assert!(counter <= 63, "counter {counter} must be in the accepted window");
+    }
+
+    #[test]
+    fn configured_chat_base_only_for_operator_set_url() {
+        assert_eq!(configured_chat_base(ZEN_BASE_URL), None);
+        assert_eq!(configured_chat_base(""), None);
+        assert_eq!(
+            configured_chat_base("http://127.0.0.1:9999/zen").as_deref(),
+            Some("http://127.0.0.1:9999/zen/v1")
+        );
+        assert_eq!(
+            configured_chat_base("https://mirror.example/v1/").as_deref(),
+            Some("https://mirror.example/v1")
+        );
     }
 
     #[test]

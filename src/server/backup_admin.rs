@@ -309,6 +309,16 @@ fn prune_snapshots(data_dir: &Path, keep: usize) -> Vec<String> {
 fn write_snapshot(data_dir: &Path, backup: &Backup) -> Result<Snapshot, ApiError> {
     let dir = snapshot_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| ApiError::new(500, format!("create backups dir: {e}")))?;
+    // Snapshots can carry full credentials: the directory itself is
+    // owner+group only (0770), never world-traversable, even if an
+    // earlier build or a loose umask created it wider. Snapshot
+    // files themselves stay 0600 via `write_secret_file`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770))
+            .map_err(|e| ApiError::new(500, format!("restrict backups dir permissions: {e}")))?;
+    }
 
     let id = new_snapshot_id(backup.created_at_ms);
     let text = serde_json::to_string_pretty(backup)
@@ -1145,5 +1155,32 @@ mod apply_guard_tests {
         drop(guard_a);
         let _again = ApplyGuard::acquire(&a).expect("released gate re-acquires");
         drop(guard_b);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod backups_dir_mode_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn write_snapshot_restricts_backups_dir_to_0770() {
+        let dir = tempfile::tempdir().unwrap();
+        // Pre-create world-traversable, as a loose umask/older build could.
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::set_permissions(&backups, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let backup = Backup {
+            format_version: 1,
+            mode: "redacted".into(),
+            created_at_ms: 1,
+            app_version: "test".into(),
+            files: Vec::new(),
+            history_db: None,
+            complete: false,
+        };
+        write_snapshot(dir.path(), &backup).unwrap();
+        let mode = std::fs::metadata(&backups).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o770, "backups dir must be owner+group only");
     }
 }

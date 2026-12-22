@@ -779,7 +779,10 @@ impl AppState {
         }
         let upstream = UpstreamClient::new(&config);
         let mut proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);
-        let mut egress_throttles = EgressThrottles::new(60, 350);
+        let mut egress_throttles = EgressThrottles::new(
+            60,
+            crate::config::DEFAULT_RATE_MIN_INTERVAL_MS,
+        );
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
         let compression = config.compression.clone();
@@ -1354,6 +1357,12 @@ impl AppState {
         }
         let mut no_log = false;
         if let Some(key_id) = entry.api_key_id.as_deref() {
+            // The one place a key's request count moves: this
+            // funnel runs exactly once per completed/logged
+            // request. Counting at auth time (the old `touch`)
+            // charged spend-limit/validation/scope rejections —
+            // which never reach here — as requests made.
+            self.api_keys.record_request(key_id);
             if let Some(key) = self.api_keys.by_id(key_id) {
                 no_log = key.no_log;
                 // Settle spend for routed attempts even when the stream
@@ -3561,6 +3570,11 @@ mod tests {
         };
         state.log_request(entry(Some(key.id.clone())));
         assert!(state.request_log_snapshot(10).is_empty());
+        assert_eq!(
+            state.api_keys.by_id(&key.id).unwrap().total_requests,
+            1,
+            "a logged request counts once even for a noLog key"
+        );
         state.log_request(entry(None));
         assert_eq!(state.request_log_snapshot(10).len(), 1);
     }

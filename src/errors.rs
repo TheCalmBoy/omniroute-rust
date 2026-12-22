@@ -11,7 +11,7 @@ pub fn error_type_for(status: u16) -> (&'static str, &'static str) {
         400 => ("invalid_request_error", "bad_request"),
         401 => ("authentication_error", "invalid_api_key"),
         402 => ("payment_required", "payment_required"),
-        403 => ("insufficient_quota", "insufficient_quota"),
+        403 => ("permission_error", "permission_denied"),
         404 => ("invalid_request_error", "model_not_found"),
         405 => ("invalid_request_error", "method_not_allowed"),
         408 => ("invalid_request_error", "request_timeout"),
@@ -39,7 +39,7 @@ pub fn default_error_message(status: u16) -> &'static str {
         400 => "The request was malformed or missing required parameters.",
         401 => "Authentication failed: invalid or missing credentials.",
         402 => "Payment required: the provider account has no active billing.",
-        403 => "Quota or permission denied for this request.",
+        403 => "Permission denied for this request.",
         404 => "The requested resource or model was not found.",
         405 => "The method is not allowed for this route.",
         408 => "The request timed out.",
@@ -139,6 +139,16 @@ impl ApiError {
         Self::new(403, message)
     }
 
+    /// A real quota/spend exhaustion (429): the only gateway-minted
+    /// `insufficient_quota`, so clients branching on it never see it
+    /// for a mere permission refusal.
+    pub fn insufficient_quota(message: impl Into<String>) -> Self {
+        let mut e = Self::new(429, message);
+        e.etype = "insufficient_quota".into();
+        e.code = "insufficient_quota".into();
+        e
+    }
+
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(404, message)
     }
@@ -188,8 +198,9 @@ impl ApiError {
     /// A restricted API key asked for a model/combm outside its allow list.
     ///
     /// Its own type so clients can distinguish "your key may not call this"
-    /// from a quota/plan error (a bare 403 maps to `insufficient_quota`,
-    /// which reads as a billing problem and sends agents retry-looping).
+    /// from a quota/plan error (a bare 403 is `permission_denied`;
+    /// `insufficient_quota` is reserved for actual quota verdicts, or
+    /// clients read a permission refusal as a billing problem).
     pub fn model_not_allowed(key_name: &str, model: &str) -> Self {
         let mut e = Self::new(
             403,
@@ -851,9 +862,10 @@ fn contains_word_bounded(haystack: &str, phrase: &str) -> bool {
 /// Matched case-insensitively against either the upstream
 /// `structuredError.code` (our `ApiError.code`) or `structuredError.type` (our
 /// `ApiError.etype`), and only after the 402/429/403 status gate. Note that
-/// `insufficient_quota` and `quota_exhausted` are the codes a bare 403/429
-/// already carries, so an upstream that merely relays our own taxonomy is
-/// terminal too - which is the point.
+/// `insufficient_quota`/`quota_exhausted` only ever arrive as an
+/// upstream's own structured verdict (a bare gateway 403 is
+/// `permission_denied`), so matching them cannot turn a permission
+/// refusal into a terminal quota park.
 const TERMINAL_QUOTA_CODES: [&str; 5] = [
     "billing_hard_limit_reached",
     "credits_exhausted",
@@ -894,7 +906,7 @@ mod tests {
         assert_eq!(error_type_for(401).0, "authentication_error");
         assert_eq!(error_type_for(401).1, "invalid_api_key");
         assert_eq!(error_type_for(429).0, "rate_limit_error");
-        assert_eq!(error_type_for(403).1, "insufficient_quota");
+        assert_eq!(error_type_for(403), ("permission_error", "permission_denied"));
         assert_eq!(error_type_for(503).1, "service_unavailable");
         assert_eq!(error_type_for(404).1, "model_not_found");
     }
@@ -1132,13 +1144,14 @@ mod tests {
 
     #[test]
     fn anthropic_shape_uses_anthropic_types_and_keeps_the_code() {
-        // 403 maps to OpenAI `insufficient_quota`; Anthropic clients must see
-        // `permission_error` in the `{"type":"error",...}` envelope instead.
+        // A bare 403 is a permission refusal, never `insufficient_quota`
+        // (reserved for real quota verdicts); Anthropic clients see
+        // `permission_error` in the `{"type":"error",...}` envelope.
         let v = ApiError::new(403, "denied").to_json_for(Format::Claude);
         assert_eq!(v["type"], "error");
         assert_eq!(v["error"]["type"], "permission_error");
         assert_eq!(v["error"]["message"], "denied");
-        assert_eq!(v["error"]["code"], "insufficient_quota");
+        assert_eq!(v["error"]["code"], "permission_denied");
         // 404 is `not_found_error` even though the gateway taxonomy calls
         // it `invalid_request_error`.
         let v = ApiError::new(404, "model not found: x").to_json_for(Format::Claude);

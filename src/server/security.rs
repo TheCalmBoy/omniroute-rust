@@ -440,7 +440,11 @@ pub struct AuthStore {
     /// Corrupt/unreadable auth record at boot: login is locked (random
     /// unknown password), the corrupt bytes were quarantined, and only
     /// `reset-password` / env password recovers. Never CHANGEME.
-    load_error: Option<String>,
+    /// Cleared when recovery actually happens (env password at boot,
+    /// an external reset picked up from disk, a password change) —
+    /// a stale error kept login at 503 forever after the operator
+    /// had already fixed it.
+    load_error: std::sync::Mutex<Option<String>>,
     write_blocked: bool,
     read_only: bool,
     /// Concurrent PBKDF2 verifications admitted; excess gets 429 instead
@@ -494,7 +498,7 @@ impl AuthStore {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 corrupt = true;
                 load_error = Some(format!(
-                    "dashboard-auth.json cannot be read ({e}); dashboard login is locked until it is repaired or reset"
+                    "dashboard-auth.json cannot be read ({e}); dashboard login is locked until `omniroute reset-password` (or OMNIROUTE_ADMIN_PASSWORD is set)"
                 ));
                 None
             }
@@ -523,6 +527,7 @@ impl AuthStore {
         // saving is the disk write and salt churn, not the KDF.) A
         // changed env password still wins immediately.
         let mut record_unchanged = false;
+        let env_password_present = env_password.is_some();
         let record = match env_password {
             Some(pw) => match existing {
                 Some(rec) if rec.verify_password(&pw) && !rec.needs_kdf_upgrade() => {
@@ -563,6 +568,11 @@ impl AuthStore {
                 eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
             }
         }
+        if env_password_present {
+            // The env password is a working credential: the corrupt
+            // record it replaced must not keep login locked at 503.
+            load_error = None;
+        }
         if record.is_redacted_placeholder() && load_error.is_none() {
             load_error = Some(
                 "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set"
@@ -584,7 +594,7 @@ impl AuthStore {
             record_data_dir: Some(data_dir.to_path_buf()),
             login_lockout: std::sync::Mutex::new(LoginLockout::default()),
             reconfirm_failures: std::sync::Mutex::new((0, 0)),
-            load_error,
+            load_error: std::sync::Mutex::new(load_error),
             write_blocked,
             read_only,
             verify_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -593,8 +603,15 @@ impl AuthStore {
         }
     }
 
-    pub fn load_error(&self) -> Option<&str> {
-        self.load_error.as_deref()
+    pub fn load_error(&self) -> Option<String> {
+        self.load_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn clear_load_error(&self) {
+        *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Admit one password verification, bounding concurrent PBKDF2 work.
@@ -689,6 +706,12 @@ impl AuthStore {
                         // not survive it, or a reset would not evict a
                         // hijacked session.
                         self.sessions.clear();
+                        if !rec.is_redacted_placeholder() {
+                            // Recovery landed on disk: login is no
+                            // longer locked, so the boot-time 503
+                            // must stop.
+                            self.clear_load_error();
+                        }
                     }
                     *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
                     return rec;
@@ -766,6 +789,7 @@ impl AuthStore {
         }
         *cache = rec;
         drop(cache);
+        self.clear_load_error();
         self.sessions
             .retain(|token, _| keep_session.is_some_and(|k| session_key(k) == *token));
         Ok(())
@@ -819,7 +843,7 @@ impl AuthStore {
                 retry = Some(retry.map_or(wait, |r| r.max(wait)));
             }
         }
-        retry.map(|wait| ((wait / 1000).max(1)) as u64)
+        retry.map(|wait| (wait.div_ceil(1000).max(1)) as u64)
     }
 
     /// Atomically admit one login attempt: refuse with retry-after
@@ -916,19 +940,25 @@ impl AuthStore {
     /// 5 wrong confirmations within 15 minutes lock the gate for 15
     /// minutes from the tripping failure.
     pub fn reconfirm_allowed(&self, now_ms: u128) -> bool {
+        self.reconfirm_retry_after(now_ms).is_none()
+    }
+
+    /// Seconds until password re-confirmation is admitted again, so
+    /// the 429 body can name the wait (clients that ignore the
+    /// `Retry-After` header otherwise retry blindly).
+    pub fn reconfirm_retry_after(&self, now_ms: u128) -> Option<u64> {
         const WINDOW_MS: u128 = 15 * 60 * 1000;
         const MAX_FAILS: u32 = 5;
-        let mut failures = self
+        let failures = self
             .reconfirm_failures
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if failures.0 >= MAX_FAILS && now_ms.saturating_sub(failures.1) < WINDOW_MS {
-            return false;
+            let wait = WINDOW_MS - now_ms.saturating_sub(failures.1);
+            Some((wait.div_ceil(1000).max(1)) as u64)
+        } else {
+            None
         }
-        if now_ms.saturating_sub(failures.1) > WINDOW_MS {
-            *failures = (0, now_ms);
-        }
-        true
     }
 
     pub fn record_failed_reconfirm(&self, now_ms: u128) {
@@ -1064,6 +1094,21 @@ pub struct ApiKeyStore {
     /// the estimated maximum so a concurrent burst cannot all pass a cap
     /// none of them has been charged for yet.
     spend_reservations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f64>>>,
+    /// Key ids with a rotate currently in flight. Parallel rotates
+    /// each mint a secret but only the last persists as valid, so
+    /// every earlier caller walks away holding a dead secret it
+    /// believes is live. The loser must get a 409 and retry, not a
+    /// silently-invalidated secret.
+    rotate_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// Why a rotate did not happen.
+#[derive(Debug)]
+pub enum RotateError {
+    /// Another rotate of the same key is in flight (HTTP 409).
+    Conflict,
+    /// Persistence failed; the old secret is still live (HTTP 500).
+    Persist(String),
 }
 
 /// RAII spend reservation: dropping releases the held amount. Settlement
@@ -1300,6 +1345,7 @@ impl ApiKeyStore {
             write_blocked,
             read_only,
             spend_reservations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            rotate_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1649,13 +1695,30 @@ impl ApiKeyStore {
     }
 
     /// Rotate the secret of one key (parity: the row's rotate action).
-    pub fn rotate(&self, id: &str) -> Result<Option<ApiKeyEntry>, String> {
-        self.mutate(|keys| {
+    /// A concurrent rotate of the same key loses with
+    /// [`RotateError::Conflict`] instead of minting a secret the
+    /// winner immediately invalidates.
+    pub fn rotate(&self, id: &str) -> Result<Option<ApiKeyEntry>, RotateError> {
+        {
+            let mut in_flight = self
+                .rotate_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !in_flight.insert(id.to_string()) {
+                return Err(RotateError::Conflict);
+            }
+        }
+        let result = self.mutate(|keys| {
             let entry = keys.iter_mut().find(|x| x.id == id)?;
             entry.key = format!("sk-or-{}", random_hex(32));
             entry.last_used_at_ms = None;
             Some(entry.clone())
-        })
+        });
+        self.rotate_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        result.map_err(RotateError::Persist)
     }
 
     /// Patch name / type / expiry (PATCH parity beyond `enabled`).
@@ -1901,19 +1964,44 @@ impl ApiKeyStore {
         }
     }
 
-    /// Record one authenticated use. In-memory counters update on every
-    /// call; the file rewrite is throttled (see
-    /// [`TOUCH_PERSIST_INTERVAL_MS`]) and generation-ordered, so the hot
-    /// path neither fsyncs per request nor can roll disk state back.
+    /// Record one authenticated use: `last_used_at_ms` only.
+    /// `total_requests` is NOT counted here — auth runs before
+    /// validation, spend-limit and scope verdicts, so counting at
+    /// touch charged every pre-dispatch rejection (empty
+    /// messages, spend cap reached, model not allowed) as a
+    /// request the key supposedly made, and management calls with
+    /// an admin key inflated the inference count too. The count
+    /// lives in [`Self::record_request`], called once per logged
+    /// request from `log_request`. In-memory state updates on
+    /// every call; the file rewrite is throttled (see
+    /// [`TOUCH_PERSIST_INTERVAL_MS`]) and generation-ordered, so
+    /// the hot path neither fsyncs per request nor can roll disk
+    /// state back.
     pub fn touch(&self, key: &str) {
+        self.touch_inner(Some(key), None, false);
+    }
+
+    /// Count one completed/logged inference request against a key
+    /// (by id, as `log_request` carries it). Pre-dispatch
+    /// rejections never reach the log funnel and never count.
+    pub fn record_request(&self, id: &str) {
+        self.touch_inner(None, Some(id), true);
+    }
+
+    fn touch_inner(&self, key: Option<&str>, id: Option<&str>, count: bool) {
         let now = now_ms() as u64;
         let snapshot = {
             let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = keys.iter_mut().find(|x| crate::constant_time_eq(&x.key, key)) else {
+            let Some(entry) = keys.iter_mut().find(|x| {
+                key.is_some_and(|k| crate::constant_time_eq(&x.key, k))
+                    || id.is_some_and(|i| x.id == i)
+            }) else {
                 return;
             };
             entry.last_used_at_ms = Some(now as u128);
-            entry.total_requests += 1;
+            if count {
+                entry.total_requests += 1;
+            }
             let generation = self
                 .generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -2404,7 +2492,8 @@ mod auth_tests {
         let reloaded = ApiKeyStore::new(dir.path());
         assert_eq!(reloaded.list().len(), 9, "disk must hold every key");
         let seed_after = reloaded.by_key(&seed.key).unwrap();
-        assert_eq!(seed_after.total_requests, 100, "every touch counted");
+        assert_eq!(seed_after.total_requests, 0, "auth touches never count as requests");
+        assert!(seed_after.last_used_at_ms.is_some(), "touch still stamps last use");
     }
 
     #[test]
@@ -2438,15 +2527,20 @@ mod auth_tests {
             std::sync::atomic::Ordering::SeqCst,
         );
         store.touch(&created.key);
+        store.record_request(&created.id);
         let on_disk = ApiKeyStore::new(dir.path());
         assert_eq!(
             on_disk.by_key(&created.key).unwrap().total_requests,
             0,
-            "throttled touch stays off disk"
+            "throttled counters stay off disk"
         );
         store.flush().unwrap();
         let on_disk = ApiKeyStore::new(dir.path());
-        assert_eq!(on_disk.by_key(&created.key).unwrap().total_requests, 1);
+        assert_eq!(
+            on_disk.by_key(&created.key).unwrap().total_requests,
+            1,
+            "one logged request counts once; the auth touch does not"
+        );
     }
 
     #[test]
@@ -2740,6 +2834,28 @@ mod auth_tests {
     }
 
     #[test]
+    fn corrupt_auth_503_names_reset_and_clears_on_recovery() {
+        // Env password at boot is a working credential: no stale 503.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("dashboard-auth.json"), "garbage").unwrap();
+        let auth = AuthStore::new(dir.path(), Some("env-password".into()));
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        assert!(auth.verify("env-password"));
+
+        // Without env: locked, and the error names the recovery.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("dashboard-auth.json"), "garbage").unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        let err = auth.load_error().expect("corrupt record locks login");
+        assert!(err.contains("omniroute reset-password"), "{err}");
+        // External reset-password while running clears the lock
+        // without a restart.
+        reset_password(dir.path(), "recovered-password").unwrap();
+        assert!(auth.verify("recovered-password"));
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+    }
+
+    #[test]
     fn roxy_crafted_auth_record_rejected() {
         let mut rec = DashboardAuth {
             salt: "s".into(),
@@ -2901,5 +3017,42 @@ mod g4_lockout_tests {
             assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
         }
         assert!(auth.reserve_login_attempt(identity, now, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod rotate_race_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_rotate_loser_conflicts_instead_of_minting_a_dead_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store
+            .try_create("k", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        // Simulate the winner still being in flight.
+        store
+            .rotate_in_flight
+            .lock()
+            .unwrap()
+            .insert(created.id.clone());
+        assert!(matches!(
+            store.rotate(&created.id),
+            Err(RotateError::Conflict)
+        ));
+        // The live secret is untouched by the losing attempt.
+        assert!(store.matches_enabled(&created.key));
+        store
+            .rotate_in_flight
+            .lock()
+            .unwrap()
+            .remove(&created.id);
+        let rotated = store.rotate(&created.id).unwrap().unwrap();
+        assert_ne!(rotated.key, created.key);
+        assert!(store.matches_enabled(&rotated.key));
+        assert!(!store.matches_enabled(&created.key));
+        // Unknown id still 404s (None), not a conflict.
+        assert!(store.rotate("key_missing").unwrap().is_none());
     }
 }

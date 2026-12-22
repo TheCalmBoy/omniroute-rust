@@ -267,6 +267,31 @@ impl OAuthClientConfig {
             missing.join(", ")
         )))
     }
+
+    /// Boot-time degradation notices for enabled connections whose
+    /// OAuth client is missing. One such connection (added before
+    /// the write-time gate, restored from a backup, or the env var
+    /// dropped since) must degrade that provider only — refusing to
+    /// start bricked the whole gateway over one account. The
+    /// connection stays stored and enabled; its requests fail with
+    /// the refresh error until the client is configured.
+    pub fn boot_warnings(
+        &self,
+        connections: &[crate::server::providers_admin::ProviderConnection],
+    ) -> Vec<String> {
+        connections
+            .iter()
+            .filter(|conn| conn.enabled)
+            .filter_map(|conn| {
+                self.validate_connection(conn).err().map(|e| {
+                    format!(
+                        "connection '{}' (provider '{}') cannot refresh its OAuth token: {}; that provider is degraded until the client is configured, other providers are unaffected",
+                        conn.id, conn.provider, e.message
+                    )
+                })
+            })
+            .collect()
+    }
 }
 
 /// How long a started sign-in may sit in the browser before its
@@ -324,6 +349,19 @@ impl OAuthRuntime {
 
     pub fn validate_provider(&self, provider: &str) -> Result<(), ApiError> {
         self.clients.validate_provider(provider)
+    }
+
+    /// Write-time gate for connection create/update: an enabled
+    /// connection carrying OAuth tokens but no usable client (env or
+    /// per-connection metadata) can never refresh, and storing it
+    /// used to brick the next boot. Refuse it where it is added,
+    /// naming the missing variable, instead.
+    #[allow(clippy::result_large_err)]
+    pub fn validate_connection(
+        &self,
+        conn: &crate::server::providers_admin::ProviderConnection,
+    ) -> Result<(), ApiError> {
+        self.clients.validate_connection(conn)
     }
 
     /// Begin a sign-in for an existing connection. The connection row
@@ -1223,6 +1261,30 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("ANTIGRAVITY_OAUTH_CLIENT_ID"));
         assert!(!err.message.contains("ANTIGRAVITY_OAUTH_CLIENT_SECRET"));
+    }
+
+    #[test]
+    fn boot_warnings_degrade_one_provider_instead_of_bricking() {
+        let no_env = OAuthClientConfig::default();
+        let mut disabled = conn("codex", token());
+        disabled.id = "off".into();
+        disabled.enabled = false;
+        let warnings = no_env.boot_warnings(&[
+            conn("codex", token()),
+            disabled,
+            conn("openai", OAuthCredentials::default()),
+        ]);
+        // Only the enabled codex connection warns, naming the missing
+        // variable; boot continues for everything else.
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("CODEX_OAUTH_CLIENT_ID"), "{}", warnings[0]);
+        assert!(warnings[0].contains("degraded"), "{}", warnings[0]);
+        // With the client configured there is nothing to warn about.
+        let configured = OAuthClientConfig {
+            codex_client_id: Some("env-id".into()),
+            ..Default::default()
+        };
+        assert!(configured.boot_warnings(&[conn("codex", token())]).is_empty());
     }
 
     #[test]

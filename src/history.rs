@@ -619,6 +619,17 @@ impl HistoryWriter {
 
         apply_pending_restore(&dir);
 
+        // A history.db that is not a SQLite file at all (truncated
+        // copy, wrong file restored) can never open; leaving it in
+        // place meant JSONL fallback on every boot forever.
+        // Quarantine it (bytes preserved) and start a fresh database.
+        // A valid-header database that fails for another reason
+        // (locked, newer schema, corrupt pages) is NOT moved: those
+        // may be recoverable or belong to a newer build.
+        if !crate::read_only_mode() {
+            quarantine_non_sqlite_history_db(&dir);
+        }
+
         match start_sqlite(&dir, retention_days, &counters) {
             Ok(store) => {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(CHANNEL_CAPACITY);
@@ -1650,6 +1661,48 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
 /// Boot sequence for SQLite mode: open, schema, import legacy JSONL,
 /// retention. Any error sends the caller to the JSONL fallback with the
 /// legacy files still in place.
+/// Quarantine `history.db` (plus WAL/SHM sidecars) when it exists,
+/// is non-empty, and does not carry the SQLite file header. Returns
+/// true when a file was moved. An empty file is left alone (SQLite
+/// treats it as a fresh database).
+fn quarantine_non_sqlite_history_db(dir: &Path) -> bool {
+    use std::io::Read as _;
+    let path = dir.join(DB_FILE);
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    let read = file.read(&mut header).unwrap_or(0);
+    drop(file);
+    if read == 0 || (read == 16 && &header == b"SQLite format 3\0") {
+        return false;
+    }
+    match crate::quarantine_corrupt_file(&path) {
+        Ok(q) => {
+            tracing::error!(
+                path = %path.display(),
+                quarantined = %q.display(),
+                "history.db is not a SQLite database; quarantined, starting fresh"
+            );
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = dir.join(format!("{DB_FILE}{suffix}"));
+                if sidecar.exists() {
+                    let _ = crate::quarantine_corrupt_file(&sidecar);
+                }
+            }
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "history.db is not a SQLite database and quarantine failed"
+            );
+            false
+        }
+    }
+}
+
 fn start_sqlite(
     dir: &Path,
     retention_days: u64,
@@ -4446,12 +4499,20 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_database_falls_back_to_jsonl() {
+    fn corrupt_database_is_quarantined_and_restarts_fresh() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(DB_FILE), b"not a database at all").unwrap();
         let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
-        assert_eq!(w.backend(), Backend::Jsonl);
-        assert_eq!(w.stats().backend, "jsonl");
+        // Not a SQLite file at all: quarantined (bytes preserved)
+        // and a fresh database starts, instead of JSONL fallback on
+        // every boot forever.
+        assert_eq!(w.backend(), Backend::Sqlite);
+        assert_eq!(w.stats().backend, "sqlite");
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt-"));
+        assert!(quarantined, "corrupt history.db must be quarantined");
         w.record(&entry(now_ms(), 200, 3, 4));
         w.flush();
         let recs = w.recent(2);

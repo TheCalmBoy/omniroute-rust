@@ -613,16 +613,41 @@ pub fn load_layer(path: &Path) -> Result<Option<CatalogFile>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
-    let file: CatalogFile =
-        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    if file.schema_version != 1 {
-        return Err(format!(
-            "{}: unsupported schemaVersion {} (expected 1)",
-            path.display(),
-            file.schema_version
-        ));
+    let parsed: Result<CatalogFile, String> = serde_json::from_str(&text)
+        .map_err(|e| e.to_string())
+        .and_then(|file: CatalogFile| {
+            if file.schema_version != 1 {
+                Err(format!(
+                    "unsupported schemaVersion {} (expected 1)",
+                    file.schema_version
+                ))
+            } else {
+                Ok(file)
+            }
+        });
+    match parsed {
+        Ok(file) => Ok(Some(file)),
+        Err(e) => {
+            // Quarantine instead of merely ignoring: the next local
+            // edit/sync would overwrite the corrupt bytes, destroying
+            // the operator's overrides with no copy left. Read-only
+            // mode never moves files.
+            if crate::read_only_mode() {
+                return Err(format!("{}: {e}; read-only mode left it untouched", path.display()));
+            }
+            match crate::quarantine_corrupt_file(path) {
+                Ok(q) => Err(format!(
+                    "{}: {e}; corrupt file quarantined to {}",
+                    path.display(),
+                    q.display()
+                )),
+                Err(qe) => Err(format!(
+                    "{}: {e}; quarantine failed ({qe})",
+                    path.display()
+                )),
+            }
+        }
     }
-    Ok(Some(file))
 }
 
 /// Merge baseline + optional overlay + optional local file from a data dir.
@@ -1798,6 +1823,21 @@ mod tests {
         assert_eq!(merged.warnings.len(), 2, "{:?}", merged.warnings);
         assert!(!merged.providers.is_empty(), "baseline still served");
         assert!(!merged.has_overlay && !merged.has_local);
+        // Corrupt layers are quarantined, not left for the next
+        // edit/sync to overwrite without a copy.
+        assert!(!dir.path().join(OVERLAY_FILE).exists());
+        assert!(!dir.path().join(LOCAL_FILE).exists());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .count();
+        assert_eq!(quarantined, 2);
+        assert!(
+            merged.warnings.iter().all(|w| w.contains("quarantined")),
+            "{:?}",
+            merged.warnings
+        );
     }
     #[test]
     fn derived_tags_capabilities_and_key_requirement_never_guess() {

@@ -1110,7 +1110,7 @@ async fn passthrough(
                     .await;
                 match outcome {
                     Ok(outcome) => {
-                        let forwarded = if outcome.is_some() {
+                        let forwarded = if outcome.as_ref().is_some_and(|o| o.request_masked) {
                             Bytes::from(body.to_string())
                         } else {
                             bytes.clone()
@@ -2014,7 +2014,7 @@ pub async fn passthrough_search(
             .await;
             match outcome {
                 Ok(outcome) => {
-                    let forwarded = if outcome.is_some() {
+                    let forwarded = if outcome.as_ref().is_some_and(|o| o.request_masked) {
                         Bytes::from(body.to_string())
                     } else {
                         bytes.0.clone()
@@ -2298,7 +2298,7 @@ async fn passthrough_raw(
                     .await;
                 match outcome {
                     Ok(outcome) => {
-                        let forwarded = if outcome.is_some() {
+                        let forwarded = if outcome.as_ref().is_some_and(|o| o.request_masked) {
                             Bytes::from(body.to_string())
                         } else {
                             bytes.clone()

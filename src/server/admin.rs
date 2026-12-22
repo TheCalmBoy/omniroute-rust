@@ -78,9 +78,13 @@ pub async fn login(
     // burst must not overshoot the lockout threshold while PBKDF2
     // verifications are in flight. Settled exactly once below.
     if let Err(retry_after) = state.auth.reserve_login_attempt(client, now, exempt_global) {
+        // Name the wait in the body too: dashboard/clients that
+        // ignore `Retry-After` otherwise retry blindly.
         let mut resp: axum::response::Response = crate::errors::ApiError::new(
             429,
-            "too many failed login attempts; try again later",
+            format!(
+                "too many failed login attempts; try again in {retry_after} seconds"
+            ),
         )
         .into();
         resp.headers_mut().insert(
@@ -209,8 +213,16 @@ pub async fn change_password(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
-    let session = crate::server::auth::session_token(&headers)
-        .filter(|t| state.auth.session_valid(t));
+    // An explicit API-key Bearer decides alone: it cannot rotate the
+    // password by riding a valid session cookie.
+    let session = if crate::server::auth::ambiguous_credentials(&headers)
+        || crate::server::auth::explicit_api_key_bearer(&headers)
+    {
+        None
+    } else {
+        crate::server::auth::session_token(&headers)
+            .filter(|t| state.auth.session_valid(t))
+    };
     let open_dev = state.config.api_key.is_none()
         && state.api_keys.list().iter().all(|k| !k.enabled)
         && !state.auth.login_enabled;
@@ -257,12 +269,20 @@ pub async fn change_password(
     // stale literal "CHANGEME" would let a hijacked session rotate the password.
     if !state.auth.is_default_password() {
         let now = crate::server::security::now_ms();
-        if !state.auth.reconfirm_allowed(now) {
-            return crate::errors::ApiError::new(
+        if let Some(wait) = state.auth.reconfirm_retry_after(now) {
+            let mut resp: axum::response::Response = crate::errors::ApiError::new(
                 429,
-                "too many failed password confirmations; try again later",
+                format!(
+                    "too many failed password confirmations; try again in {wait} seconds"
+                ),
             )
             .into();
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_str(&wait.to_string())
+                    .unwrap_or(axum::http::HeaderValue::from_static("60")),
+            );
+            return resp;
         }
         if !state.auth.try_begin_verify() {
             return crate::errors::ApiError::new(429, "too many concurrent verifications").into();
@@ -1767,6 +1787,20 @@ pub async fn provider_connections_create(
             return crate::errors::ApiError::new(400, format!("invalid baseUrl: {e}")).into();
         }
     }
+    // An enabled OAuth connection with tokens but no client (env or
+    // metadata) can never refresh and used to brick the next boot;
+    // refuse it here, naming the missing variable. A disabled draft
+    // may still be stored and repaired before enabling.
+    if conn.enabled {
+        if let Err(e) = state.oauth.validate_connection(&conn) {
+            state.audit(
+                "provider_connection.upsert",
+                format!("provider={} id={} rejected: {}", conn.provider, conn.id, e.message),
+                false,
+            );
+            return e.into();
+        }
+    }
     if let Err(e) = apply_connection(&state, &mut conn) {
         state.audit(
             "provider_connection.upsert",
@@ -2061,6 +2095,22 @@ pub async fn provider_connections_update(
         .await
         {
             return crate::errors::ApiError::new(400, format!("invalid baseUrl: {e}")).into();
+        }
+    }
+    // Same write-time OAuth gate as create, scoped to patches that
+    // can create the brick: storing tokens, or enabling. An unrelated
+    // edit (rename, hide a model) on a pre-existing degraded
+    // connection stays possible, and disabling always passes.
+    let touches_oauth_or_enable = body.get("oauth").is_some()
+        || body.get("enabled").and_then(|v| v.as_bool()) == Some(true);
+    if conn.enabled && touches_oauth_or_enable {
+        if let Err(e) = state.oauth.validate_connection(&conn) {
+            state.audit(
+                "provider_connection.update",
+                format!("id={} rejected: {}", conn.id, e.message),
+                false,
+            );
+            return e.into();
         }
     }
     if let Err(e) = apply_connection(&state, &mut conn) {
@@ -3708,6 +3758,16 @@ pub async fn probe_connection_with_model_budget(
 
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
+    // Same rule as chat dispatch: a configured free-lane URL is the
+    // dial target unless the connection pins its own base.
+    let base = if free_lane
+        && conn.base_url.as_deref().is_none_or(|b| b.trim().is_empty())
+    {
+        crate::opencode_free::configured_chat_base(&state.config.opencode_free_url)
+            .or(base)
+    } else {
+        base
+    };
     let key = if free_lane {
         // Fence: only an operator-designated free account's key may ride
         // the client-shaped lane; any other connection probes anonymous.
@@ -5403,12 +5463,21 @@ pub async fn api_keys_rotate(
             state.audit("api_key.rotate", format!("id={id}"), true);
             (
                 axum::http::StatusCode::OK,
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
                 axum::Json(json!({ "api_key": key_json(&entry, &entry.key) })),
             )
                 .into_response()
         }
         Ok(None) => crate::errors::ApiError::new(404, "api key not found").into(),
-        Err(e) => {
+        Err(crate::server::security::RotateError::Conflict) => {
+            state.audit("api_key.rotate", format!("id={id} conflict"), false);
+            crate::errors::ApiError::new(
+                409,
+                "another rotate of this API key is in flight; retry to get the live secret",
+            )
+            .into()
+        }
+        Err(crate::server::security::RotateError::Persist(e)) => {
             state.audit("api_key.rotate", format!("id={id} persist failed"), false);
             crate::errors::ApiError::new(500, e).into()
         }

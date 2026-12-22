@@ -428,19 +428,26 @@ pub async fn asset(
     headers: HeaderMap,
 ) -> axum::response::Response {
     let cache_control = asset_cache_control(&path, query.as_deref());
+    // The PWA manifest's `start_url`/`scope` are `/dashboard/`, so
+    // the trailing-slash path (empty wildcard) must serve the
+    // shell with 200 — it used to fall through to the unknown-
+    // section branch and 404, breaking install/launch.
+    if path.is_empty() {
+        return dashboard_shell(&headers);
+    }
     if let Some((_, pack)) = LOCALE_PACKS.iter().find(|(c, _)| format!("locale:{c}.json") == path || path == format!("locales/{c}.json")) {
         return asset_response(&headers, "application/json", pack.as_bytes(), cache_control);
     }
     if path == "fonts/material-symbols-outlined.woff2" {
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "font/woff2"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
+        // Through asset_response like every other embedded asset:
+        // the hand-rolled response carried no ETag, so revalidation
+        // could never 304 and the ~4MB font re-downloaded whole.
+        return asset_response(
+            &headers,
+            "font/woff2",
             MATERIAL_SYMBOLS_WOFF2,
-        )
-            .into_response();
+            "public, max-age=31536000, immutable",
+        );
     }
     let (ctype, body): (&str, &str) = match path.as_str() {
         "app.css" => ("text/css; charset=utf-8", APP_CSS),
@@ -482,6 +489,16 @@ pub async fn asset(
         // client notfound page renders (raw JSON was unreachable UI).
         _ => {
             let mut response = dashboard_shell(&headers);
+            // A matching If-None-Match made the shell a bodyless
+            // 304; overwriting just the status produced a bodyless
+            // 404 carrying the shell ETag, poisoning the cache
+            // entry for a route that does not exist. Unknown routes
+            // always serve the full shell page as their 404 body,
+            // validator-free.
+            if response.status() != StatusCode::OK {
+                response.headers_mut().remove(header::ETAG);
+                *response.body_mut() = axum::body::Body::from(INDEX_HTML);
+            }
             *response.status_mut() = StatusCode::NOT_FOUND;
             return response;
         }
@@ -3358,7 +3375,11 @@ fn usage_analytics_body(
             "range": range.label,
             "windowStart": range.window_ms.map(|w| iso_from_ms(now_ms.saturating_sub(w))),
             "windowEnd": iso_from_ms(now_ms),
-            "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days },
+            // historyDropped: records the writer dropped this
+            // process lifetime — analytics totals undercount by
+            // that much, and the payload must say so instead of
+            // presenting a silently short total as exact.
+            "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days, "historyDropped": state.history_stats().dropped },
             "byApiKeyScope": "lifetime",
     });
     body
@@ -3480,6 +3501,52 @@ fn managed_combos_body(state: &AppState) -> Vec<serde_json::Value> {
     out
 }
 
+/// Step targets naming a provider this gateway does not know (not a
+/// registered provider, not another combo, not an `auto/*` router).
+/// Such a combo is still stored — pre-provisioning a chain before
+/// adding the provider, and importing one from another install, are
+/// legitimate — but it resolves to nothing until the provider
+/// exists, so the save response must say so instead of a bare 201
+/// that reads as "this works".
+fn unknown_combo_target_warnings(
+    state: &AppState,
+    combo: &crate::server::combos_admin::ManagedCombo,
+) -> Vec<String> {
+    let mut specs: Vec<String> = combo
+        .targets
+        .iter()
+        .map(|t| t.target.clone())
+        .collect();
+    if specs.is_empty() {
+        // Legacy spelling: `providers` are the targets; `models` are
+        // model names the combo claims, not targets.
+        specs.extend(combo.providers.iter().cloned());
+    }
+    let mut warnings = Vec::new();
+    for spec in specs {
+        let spec = spec.trim();
+        let bare = spec
+            .rsplit_once('=')
+            .map(|(head, _)| head)
+            .filter(|head| !head.is_empty())
+            .unwrap_or(spec);
+        let bare = bare.strip_prefix("combo/").unwrap_or(bare);
+        let head = bare.split('/').next().unwrap_or(bare);
+        if head.is_empty()
+            || crate::server::combos_admin::is_reserved_combo_name(bare)
+            || state.registry.contains(head)
+            || state.combos.get(bare).is_some()
+            || state.config.combos.iter().any(|c| c.name == bare)
+        {
+            continue;
+        }
+        warnings.push(format!(
+            "target '{spec}' names unknown provider/combo '{head}'; it will not resolve until that provider or combo exists"
+        ));
+    }
+    warnings
+}
+
 /// `POST /v1/combos/managed` — create/update a dashboard combo.
 pub async fn combos_upsert(
     State(state): State<Arc<AppState>>,
@@ -3560,14 +3627,22 @@ pub async fn combos_upsert(
         .map(|candidate| format!("{}/{}", candidate.provider, candidate.model))
         .collect();
     state.audit("combo.upsert", format!("name={}", saved.name), true);
+    let warnings = unknown_combo_target_warnings(&state, &saved);
     (
         StatusCode::CREATED,
-        axum::Json(serde_json::json!({ "combo": saved, "resolved": resolved, "expansionTruncated": expansion_truncated })),
+        axum::Json(serde_json::json!({ "combo": saved, "resolved": resolved, "expansionTruncated": expansion_truncated, "warnings": warnings })),
     )
         .into_response()
 }
 
-/// `PATCH /v1/combos/managed/{id}` — toggle a managed combo.
+/// `PATCH /v1/combos/managed/{id}` — merge the supplied fields into
+/// a managed combo (toggle, rename, reorder `targets`, retag, …).
+///
+/// This used to honour only `enabled` and answer 200 `{ok:true}` for
+/// everything else: a reorder or rename PATCH silently did nothing,
+/// and a PATCH against a nonexistent id without `enabled` also
+/// "succeeded". Now every known field applies, unknown fields are a
+/// 400, an empty patch is a 400, and a missing combo is a 404.
 pub async fn combos_patch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3582,23 +3657,116 @@ pub async fn combos_patch(
         Ok(patch) => patch,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
-    if let Some(enabled) = patch.get("enabled").and_then(|e| e.as_bool()) {
-        match state.combos.set_enabled(&id, enabled) {
-            Ok(true) => {}
-            Ok(false) => {
-                return crate::errors::ApiError::new(404, "combo not found (config combos are read-only)").into();
-            }
-            Err(e) => {
-                state.audit("combo.toggle", format!("id={id} persist failed"), false);
-                return crate::errors::ApiError::new(500, e).into();
+    let Some(patch_object) = patch.as_object() else {
+        return crate::errors::ApiError::new(400, "combo patch must be a JSON object").into();
+    };
+    if patch_object.is_empty() {
+        return crate::errors::ApiError::new(
+            400,
+            "combo patch is empty; name at least one field to change",
+        )
+        .into();
+    }
+    let unknown = crate::server::combos_admin::unknown_combo_fields(&patch);
+    if !unknown.is_empty() {
+        return crate::errors::ApiError::new(
+            400,
+            format!(
+                "unknown combo field(s): {} (the gateway does not honour them; remove them instead of saving a control that does nothing)",
+                unknown.join(", ")
+            ),
+        )
+        .into();
+    }
+    // The id in the path is the identity; a body id naming a
+    // different combo is a caller mistake, not a move.
+    if let Some(body_id) = patch.get("id").and_then(|v| v.as_str()) {
+        if !body_id.is_empty() && body_id != id {
+            return crate::errors::ApiError::new(
+                400,
+                format!("combo patch id '{body_id}' does not match path id '{id}'"),
+            )
+            .into();
+        }
+    }
+    let Some(existing) = state.combos.get(&id) else {
+        return crate::errors::ApiError::new(
+            404,
+            "combo not found (config combos are read-only)",
+        )
+        .into();
+    };
+    // Merge top-level fields onto the stored combo, then run the
+    // same validation + pin checks as a full save, so a PATCH can
+    // never store a shape POST would refuse.
+    let mut merged = match serde_json::to_value(&existing) {
+        Ok(value) => value,
+        Err(e) => {
+            return crate::errors::ApiError::new(500, format!("combo serialise failed: {e}"))
+                .into()
+        }
+    };
+    if let Some(merged_object) = merged.as_object_mut() {
+        for (key, value) in patch_object {
+            if key != "id" {
+                merged_object.insert(key.clone(), value.clone());
             }
         }
-        state.invalidate_models_cache();
-        state.audit("combo.toggle", format!("id={id} enabled={enabled}"), true);
+        // Legacy `providers` patch without `targets`: the stored
+        // structured steps would otherwise win in normalize() and
+        // the patch would silently do nothing. The caller named the
+        // member list in legacy spelling, so it replaces the steps.
+        if patch_object.contains_key("providers") && !patch_object.contains_key("targets") {
+            merged_object.insert("targets".to_string(), serde_json::json!([]));
+        }
     }
+    let mut combo: crate::server::combos_admin::ManagedCombo =
+        match serde_json::from_value(merged) {
+            Ok(combo) => combo,
+            Err(e) => {
+                return crate::errors::ApiError::new(400, format!("invalid combo patch: {e}"))
+                    .into()
+            }
+        };
+    combo.id = existing.id.clone();
+    combo.created_at_ms = existing.created_at_ms;
+    if let Err(message) = crate::server::combos_admin::validate_combo(&combo) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
+    if let Err(message) = crate::server::combos_admin::validate_combo_pins(
+        &combo,
+        |pin| {
+            state
+                .provider_connections
+                .get(pin)
+                .map(|connection| connection.provider)
+        },
+        |provider| state.registry.contains(provider),
+    ) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
+    combo.name = combo.name.trim().to_string();
+    let saved = match state.combos.try_upsert(combo) {
+        Ok(saved) => saved,
+        Err(crate::server::combos_admin::ComboUpsertError::DuplicateName(e)) => {
+            state.audit("combo.patch", "duplicate name", false);
+            return crate::errors::ApiError::new(409, e).into();
+        }
+        Err(e) => {
+            state.audit("combo.patch", format!("id={id} persist failed"), false);
+            return crate::errors::ApiError::new(500, e.to_string()).into();
+        }
+    };
+    state.invalidate_models_cache();
+    state.audit(
+        "combo.patch",
+        format!("id={id} name={} enabled={}", saved.name, saved.enabled),
+        true,
+    );
+    let warnings = unknown_combo_target_warnings(&state, &saved);
     (
         StatusCode::OK,
-        axum::Json(serde_json::json!({ "ok": true })),
+        axum::Json(serde_json::json!({ "ok": true, "combo": saved, "warnings": warnings })),
     )
         .into_response()
 }
@@ -5138,6 +5306,57 @@ fn versioned_asset_urls_are_immutable_unversioned_revalidate() {
     assert_eq!(asset_cache_control("app.js", Some("v=stale-build")), "no-cache");
     // Service worker never immutable, even versioned.
     assert_eq!(asset_cache_control("sw.js", Some(&q)), "no-cache");
+}
+
+#[tokio::test]
+async fn pwa_start_url_and_font_etag_revalidate() {
+    // Manifest start_url is /dashboard/ (empty wildcard path):
+    // the shell, 200 — not the unknown-section 404.
+    let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    assert_eq!(manifest["start_url"], "/dashboard/");
+    let resp = asset(
+        Path(String::new()),
+        axum::extract::RawQuery(None),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().contains_key(header::ETAG));
+
+    // The font carries an ETag and 304s on revalidation like
+    // every other embedded asset.
+    let resp = asset(
+        Path("fonts/material-symbols-outlined.woff2".to_string()),
+        axum::extract::RawQuery(None),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+    let resp = asset(
+        Path("fonts/material-symbols-outlined.woff2".to_string()),
+        axum::extract::RawQuery(None),
+        headers,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+    // Unknown section with a matching shell ETag: a real 404 page,
+    // never a bodyless 404 carrying the shell validator.
+    let shell = dashboard_shell(&HeaderMap::new());
+    let shell_etag = shell.headers()[header::ETAG].to_str().unwrap().to_string();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_NONE_MATCH, shell_etag.parse().unwrap());
+    let resp = asset(
+        Path("no-such-section".to_string()),
+        axum::extract::RawQuery(None),
+        headers,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(!resp.headers().contains_key(header::ETAG));
 }
 
 #[test]

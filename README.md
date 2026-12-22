@@ -260,7 +260,7 @@ names that promised distinct semantics (`cache-optimized`,
 (`smart` or `priority`): saved combos keep routing through that
 migration and keep their stored spelling, new writes must use the
 canonical name, and an unknown strategy is an explicit error, never
-silent `priority`. Rate limiting defaults to 60 RPM / 350 ms min interval / 6
+silent `priority`. Rate limiting defaults to 60 RPM / 200 ms min interval / 6
 concurrent per connection (API-key providers; local lanes exempt) and
 **queues** requests up to `RATE_LIMIT_MAX_WAIT_MS` instead of failing fast.
 A bare model name is only ever served by that model (a combo declaring it
@@ -500,7 +500,7 @@ variables the code actually reads are listed.
 | `SSE_HEARTBEAT_INTERVAL_MS` | 15000 | Heartbeat keepalive |
 | `RATE_LIMIT_MAX_WAIT_MS` | 30000 | Max queue wait on the rate gate (same name as the original) |
 | `OMNIROUTE_REQUESTS_PER_MINUTE` | 60 | Rate limit RPM |
-| `OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS` | 350 | Rate limit min interval |
+| `OMNIROUTE_MIN_TIME_BETWEEN_REQUESTS_MS` | 200 | Rate limit min interval |
 | `OMNIROUTE_CONCURRENT_REQUESTS` | 6 | Per-connection concurrency cap |
 | `RATE_LIMIT_AUTO_ENABLE_API_KEY` | true | Auto-enable the rate limiter for api-key providers |
 | `OMNIROUTE_CIRCUIT_BREAKER_{OAUTH,API_KEY,LOCAL}_THRESHOLD` / `_RESET_MS` | per profile | Circuit-breaker threshold/reset overrides per auth profile |
@@ -522,7 +522,7 @@ variables the code actually reads are listed.
 | `OMNIROUTE_OPENCODE_FREE_ENABLED` | unset | Built-in free-lane opt-in pin: `true` enables egress to opencode.ai, `false` disables it; unset leaves the choice to the dashboard setting (`free_lane.enabled`), then grandfathered prior use, else off |
 | `OMNIROUTE_OPENCODE_FREE_AUTOUPDATE` | true | Discover the anonymous OpenCode Zen free roster from the live directory (only while the lane is opted in) |
 | `OMNIROUTE_OPENCODE_FREE_TTL_SECONDS` | 43200 | Live-directory refresh cadence (12h) |
-| `OMNIROUTE_OPENCODE_FREE_URL` | https://opencode.ai/zen | Zen base used by the free-lane discovery |
+| `OMNIROUTE_OPENCODE_FREE_URL` | https://opencode.ai/zen | Zen base used by free-lane discovery and free-lane chat (a connection's own base URL still wins) |
 | `OMNIROUTE_OPENCODE_FREE_CREDENTIAL_MODE` | auto | Free-lane credential mode: `auto` rotates the managed account keys and falls back to `public`, `key` also uses the env/config key, `public` forces the anonymous credential |
 | `OMNIROUTE_OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT` | 200 | Local UTC-day request ceiling per managed account — a self-imposed local cap, not an upstream quota (OpenCode publishes none); tightened per window by the learned ceiling |
 | `OMNIROUTE_OPENCODE_FREE_DAILY_LIMIT_PUBLIC` | 200 | Local UTC-day request ceiling of the anonymous `public` credential (local cap, not an upstream quota) |

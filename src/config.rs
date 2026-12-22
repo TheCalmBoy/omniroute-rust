@@ -77,11 +77,12 @@ pub fn is_usable_base_url(value: &str) -> bool {
         && !value.contains("adb-0000000000000000")
 }
 
-// Rate limit defaults (parity: DEFAULT_API_LIMITS in `open-sse/config/constants.ts`
-// — 60 RPM / 350ms min interval / 6 concurrent, applied to api-key providers;
-// local providers bypass the interval limiter).
+// Rate limit defaults (upstream DEFAULT_API_LIMITS: 60 RPM / 350ms min
+// interval / 6 concurrent, applied to api-key providers; local providers
+// bypass the interval limiter). Pedro's call 2026-12-22: the min-interval
+// default is 200ms here, not upstream's 350ms.
 pub const DEFAULT_RATE_RPM: u64 = 60;
-pub const DEFAULT_RATE_MIN_INTERVAL_MS: u64 = 350;
+pub const DEFAULT_RATE_MIN_INTERVAL_MS: u64 = 200;
 pub const DEFAULT_RATE_CONCURRENCY: i64 = 6;
 pub const DEFAULT_RATE_MAX_WAIT_MS: u64 = 30_000; // RATE_LIMIT_MAX_WAIT_MS parity
 

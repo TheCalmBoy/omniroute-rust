@@ -936,7 +936,11 @@ fn error_retry_after(err: &ApiError) -> Option<Duration> {
         let ms = if signal.retry_after_ms.is_some() { ms.max(1_000) } else { ms };
         return Some(Duration::from_millis(ms));
     }
-    signal.retry_after_ms.map(Duration::from_millis)
+    // No usable reset (absent, or already past): the raw
+    // Retry-After still floors at a beat, never "retry now".
+    signal
+        .retry_after_ms
+        .map(|ms| Duration::from_millis(ms.max(1_000)))
 }
 
 /// Combo retry delay honouring Retry-After: never retry sooner than the
@@ -1330,14 +1334,18 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                     .pointer("/function/name")
                     .or_else(|| tc.get("name"))
                     .and_then(Value::as_str)
-                    .filter(|n| !n.is_empty());
+                    .filter(|n| !n.trim().is_empty());
                 match ty {
                     "auto" | "none" => (true, false),
                     "any" | "required" => (true, true),
-                    // Empty/missing name = auto (normalized below);
-                    // rejecting it 400'd a request translation maps
-                    // to auto in every lane.
-                    "function" | "tool" => (true, name.is_some()),
+                    // A named-tool choice with an empty/missing/
+                    // whitespace name names nothing: 400 naming
+                    // tool_choice, like the upstream APIs, instead
+                    // of silently rewriting it to auto — the client
+                    // asked for a specific tool and must learn its
+                    // request was malformed, not get auto behaviour
+                    // behind a 200.
+                    "function" | "tool" => (name.is_some(), true),
                     "allowed_tools" => (
                         tc.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()),
                         true,
@@ -1837,25 +1845,15 @@ fn normalize_tool_message_ids(body: &mut Value) {
     }
 }
 
-/// Empty-name tool_choice (`""`, `{type:function,function:{name:""}}`,
-/// `{type:tool,name:""}`) means auto. Rewrite it once at the funnel so
-/// passthrough lanes never forward the empty name upstream to be
-/// rejected there, and translated lanes see the same verdict.
+/// Empty-string tool_choice (`""`) is a client spelling of auto.
+/// Rewrite it once at the funnel so passthrough lanes never forward
+/// it upstream to be rejected there. A named-tool object with an
+/// empty name is different — that is a malformed request and
+/// `validate_chat_request` 400s it before this runs.
 fn normalize_empty_tool_choice(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else { return };
     let empty = match obj.get("tool_choice") {
         Some(Value::String(s)) => s.is_empty(),
-        Some(Value::Object(tc)) => {
-            matches!(
-                tc.get("type").and_then(Value::as_str).unwrap_or(""),
-                "function" | "tool"
-            ) && tc
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .or_else(|| tc.get("name"))
-                .and_then(Value::as_str)
-                .is_none_or(|n| n.is_empty())
-        }
         _ => false,
     };
     if empty {
@@ -6669,11 +6667,24 @@ async fn try_candidate(
         match &account {
             // An account attempt uses its own base or the provider
             // config/registry default — never the overlay base, which
-            // names a sibling account.
+            // names a sibling account. On the free lane an
+            // operator-configured OMNIROUTE_OPENCODE_FREE_URL sits
+            // between the two: chat must dial the same base the
+            // directory fetch uses, not silently leak to the real
+            // upstream.
             Some(a) => a
                 .base_url
                 .clone()
                 .filter(|b| !b.trim().is_empty())
+                .or_else(|| {
+                    if free_lane {
+                        crate::opencode_free::configured_chat_base(
+                            &state.config.opencode_free_url,
+                        )
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| {
                     // Compatible-family registry base names a sibling
                     // connection; only the account's own base may serve.
@@ -6683,7 +6694,16 @@ async fn try_candidate(
                         state.config.base_url_for(&state.registry, &cand.provider)
                     }
                 }),
-            None => state.base_url_for(&state.registry, &cand.provider),
+            None => {
+                if free_lane {
+                    crate::opencode_free::configured_chat_base(
+                        &state.config.opencode_free_url,
+                    )
+                    .or_else(|| state.base_url_for(&state.registry, &cand.provider))
+                } else {
+                    state.base_url_for(&state.registry, &cand.provider)
+                }
+            }
         },
     ) {
         Ok(v) => v,
@@ -10666,7 +10686,7 @@ mod tests {
         ];
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
         assert_eq!(chosen.status, 403);
-        assert_eq!(chosen.code, "insufficient_quota");
+        assert_eq!(chosen.code, "permission_denied");
     }
 
     #[test]
@@ -10679,7 +10699,7 @@ mod tests {
         )];
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
         assert_eq!(chosen.status, 403);
-        assert_eq!(chosen.etype, "insufficient_quota");
+        assert_eq!(chosen.etype, "permission_error");
         assert_eq!(chosen.code, "quota_exhausted");
         assert_eq!(chosen.message, "Subscription quota exhausted");
     }
@@ -13954,23 +13974,43 @@ mod reasoning_only_output {
     }
 
     #[test]
-    fn empty_tool_choice_is_auto_not_400() {
+    fn empty_tool_choice_string_is_auto_but_empty_name_is_400() {
+        // "" alone is a spelling of auto.
+        let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": ""});
+        assert!(validate_chat_request(Format::OpenAI, &body).is_ok(), "{body}");
+        normalize_empty_tool_choice(&mut body);
+        assert_eq!(body["tool_choice"], "auto", "{body}");
+        // A named-tool object with an empty/missing/whitespace name
+        // names nothing: 400 naming tool_choice, never silent auto.
         for tc in [
-            json!(""),
             json!({"type": "function", "function": {"name": ""}}),
+            json!({"type": "function", "function": {"name": "  "}}),
             json!({"type": "tool", "name": ""}),
             json!({"type": "function"}),
+            json!({"type": "tool"}),
         ] {
-            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f"}}],
                 "tool_choice": tc});
-            assert!(validate_chat_request(Format::OpenAI, &body).is_ok(), "{body}");
-            normalize_empty_tool_choice(&mut body);
-            assert_eq!(body["tool_choice"], "auto", "{body}");
+            let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
+            assert_eq!(e.status, 400, "{body}");
+            assert_eq!(e.param.as_deref(), Some("tool_choice"), "{body}");
         }
         // A named choice is untouched.
         let mut body = json!({"tool_choice": {"type": "function", "function": {"name": "f"}}});
         normalize_empty_tool_choice(&mut body);
         assert_eq!(body["tool_choice"]["function"]["name"], "f");
+    }
+
+    #[test]
+    fn empty_messages_is_400_on_chat_and_messages() {
+        for format in [Format::OpenAI, Format::Claude] {
+            let body = json!({"model": "m", "messages": []});
+            let e = validate_chat_request(format, &body).unwrap_err();
+            assert_eq!(e.status, 400, "{format:?}");
+            assert_eq!(e.param.as_deref(), Some("messages"), "{format:?}");
+        }
     }
 
     #[test]

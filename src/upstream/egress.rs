@@ -532,7 +532,7 @@ pub struct EgressThrottle {
 
 impl Default for EgressThrottle {
     fn default() -> Self {
-        Self { rpm: 60, min_interval_ms: 350 }
+        Self { rpm: 60, min_interval_ms: crate::config::DEFAULT_RATE_MIN_INTERVAL_MS }
     }
 }
 
