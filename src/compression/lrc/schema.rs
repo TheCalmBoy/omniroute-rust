@@ -133,7 +133,7 @@ fn truncate_description(v: &mut Value) {
                 if let Some(idx) = cut.rfind(". ") {
                     if idx >= 80 {
                         cut.truncate(idx + 1);
-                        replace = Some(cut);
+                        replace = Some(cut.clone());
                     }
                 }
                 if replace.is_none() {

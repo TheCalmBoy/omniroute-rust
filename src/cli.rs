@@ -639,7 +639,11 @@ async fn serve_with_limits(
                     tokio::pin!(conn);
                     let result = tokio::select! {
                         r = &mut conn => r,
-                        _ = shutdown_rx.wait_for(|v| *v) => {
+                        _ = async {
+                            while !*shutdown_rx.borrow() {
+                                if shutdown_rx.changed().await.is_err() { break; }
+                            }
+                        } => {
                             conn.as_mut().graceful_shutdown();
                             conn.await
                         }
