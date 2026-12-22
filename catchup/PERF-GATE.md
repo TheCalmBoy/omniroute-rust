@@ -132,3 +132,4 @@ peak 143 / settled 124MB, test suite green, PR mergeable clean.
 
 - 2026-12-22: integration head ae17585 perf job hit 20m timeout and macos queued-cancelled; retriggering CI once to distinguish flake from regression.
 - 2026-12-22 root cause: per-request INFO log (partition D) filled load_perf undrained stdout PIPE (64KB) mid-hammer; gateway threads blocked on log writes. Harness now logs to a file. Local full-scale: 1104 req/1.7s, RSS peak 101MB, import 41.8s at scale 3, PASSED.
+- 2026-12-22 d68ef06 CI: perf/windows/macos/supply green, test suite red once (green on ae17585+9fded19, local cargo test all-features exit 0, 1416 lib tests). Retriggering; no actions-write on PAT for rerun-failed-jobs.
