@@ -69,12 +69,15 @@ impl AttemptBudget {
     }
 }
 
-/// Supported strategy ids (for /v1 + validation). `failover` is an accepted
-/// alias of `priority`; see [`STRATEGY_ALIASES`] for the TS-parity names.
-pub const STRATEGIES: [&str; 13] = [
+/// Canonical strategy ids (for /v1 + validation). Collapsed to honest
+/// names (Pedro, 2026-12-22): the smart family is just `smart`, and
+/// declared-order routing is just `priority`. Legacy spellings live in
+/// [`LEGACY_STRATEGY_ALIASES`] and migrate on read/import; they are
+/// rejected on write with the canonical name in the error, and a saved
+/// combo's stored spelling is never silently rewritten.
+pub const STRATEGIES: [&str; 10] = [
     "priority",
     "round-robin",
-    "fill-first",
     "weighted",
     "random",
     "least-used",
@@ -82,23 +85,18 @@ pub const STRATEGIES: [&str; 13] = [
     "cost-optimized",
     "context-optimized",
     "lkgp",
-    "auto",
     "smart",
-    "decision",
 ];
 
-/// Accepted alias -> canonical strategy. The TS gateway names
-/// `cache-optimized` (prompt-cache affinity), `quota-weighted` (weight by
-/// remaining quota) and `reset-aware`/`reset-window` (order by quota reset)
-/// describe scoring inputs the fork's `smart` selection already combines at
-/// account level (cache affinity + quota headroom + load + latency), so they
-/// alias to `smart` rather than silently degrading to `priority` as unknown
-/// names used to. This is an approximation, not the TS engine: candidate
-/// ordering does not see per-account reset times (see catchup/TS-PARITY.md).
-/// `context-optimized` is a real canonical strategy here (largest context
-/// window first), with the TS `context` spelling as its alias.
-pub const STRATEGY_ALIASES: [(&str, &str); 13] = [
+/// Legacy alias -> canonical strategy. These names promised distinct
+/// quota/reset/cache/decision/fill-first/auto semantics the gateway
+/// never had (all were `smart` or declared order), so they collapse
+/// onto what they actually did. Stored combos keep routing through
+/// this migration; new writes must use the canonical name.
+pub const LEGACY_STRATEGY_ALIASES: [(&str, &str); 18] = [
     ("failover", "priority"),
+    ("fill-first", "priority"),
+    ("auto", "priority"),
     ("roundrobin", "round-robin"),
     ("rr", "round-robin"),
     ("usage", "least-used"),
@@ -107,39 +105,60 @@ pub const STRATEGY_ALIASES: [(&str, &str); 13] = [
     ("last-known-good", "lkgp"),
     ("cache-optimized", "smart"),
     ("quota-weighted", "smart"),
+    ("quota-share", "smart"),
     ("reset-aware", "smart"),
     ("reset-window", "smart"),
+    ("weekly-reset", "smart"),
+    ("reset-window-order", "smart"),
+    ("decision", "smart"),
     ("strict-random", "random"),
-    ("quota-share", "smart"),
 ];
 
-/// Built-in auto-router model ids exposed by the original dashboard/catalog.
-pub const AUTO_COMBO_NAMES: [&str; 18] = [
-    "auto/best-coding",
-    "auto/best-reasoning",
-    "auto/best-fast",
-    "auto/best-vision",
-    "auto/best-chat",
-    "auto/best-coding-fast",
-    "auto/pro-coding",
-    "auto/pro-reasoning",
-    "auto/pro-vision",
-    "auto/pro-chat",
-    "auto/pro-fast",
-    "auto/coding",
-    "auto/fast",
-    "auto/chat",
-    "auto/claude-opus",
-    "auto/claude-sonnet",
-    "auto/best-free",
-    "auto/free",
+/// Back-compat name for the alias table.
+pub const STRATEGY_ALIASES: [(&str, &str); 18] = LEGACY_STRATEGY_ALIASES;
+
+/// Built-in auto-router model ids: exactly two honest routers.
+/// `auto/best` = widest-context model per keyed provider;
+/// `auto/free` = zero-cost roster only.
+pub const AUTO_COMBO_NAMES: [&str; 2] = ["auto/best", "auto/free"];
+
+/// Legacy auto ids -> canonical. The suffixes (fast/vision/coding/
+/// opus/...) never changed the resolver, so they collapse onto
+/// `auto/best`; the free spellings onto `auto/free`. Requests and
+/// combo steps naming a legacy id migrate at resolve time; listings
+/// and presets only advertise the canonical two.
+pub const LEGACY_AUTO_COMBO_NAMES: [(&str, &str); 17] = [
+    ("auto/best-coding", "auto/best"),
+    ("auto/best-reasoning", "auto/best"),
+    ("auto/best-fast", "auto/best"),
+    ("auto/best-vision", "auto/best"),
+    ("auto/best-chat", "auto/best"),
+    ("auto/best-coding-fast", "auto/best"),
+    ("auto/pro-coding", "auto/best"),
+    ("auto/pro-reasoning", "auto/best"),
+    ("auto/pro-vision", "auto/best"),
+    ("auto/pro-chat", "auto/best"),
+    ("auto/pro-fast", "auto/best"),
+    ("auto/coding", "auto/best"),
+    ("auto/fast", "auto/best"),
+    ("auto/chat", "auto/best"),
+    ("auto/claude-opus", "auto/best"),
+    ("auto/claude-sonnet", "auto/best"),
+    ("auto/best-free", "auto/free"),
 ];
 
-/// Auto ids that mean "zero-cost models only". They share one resolver: the
-/// original catalogued `auto/best-free` but the generic `auto/*` branch picked
-/// the first model of every provider, which happily routed a "free" request to
-/// a paid model. Following the zero-cost classification keeps the promise as
-/// rosters change.
+/// Canonical auto id for a canonical or legacy spelling.
+pub fn canonical_auto_name(name: &str) -> Option<&'static str> {
+    if let Some(canonical) = AUTO_COMBO_NAMES.iter().find(|id| **id == name) {
+        return Some(canonical);
+    }
+    LEGACY_AUTO_COMBO_NAMES
+        .iter()
+        .find(|(legacy, _)| *legacy == name)
+        .map(|(_, canonical)| *canonical)
+}
+
+/// Auto ids that mean "zero-cost models only" (canonical + legacy).
 pub const AUTO_FREE_COMBO_NAMES: [&str; 2] = ["auto/best-free", "auto/free"];
 
 /// Upper bound on the free chain: enough for the discovered Zen roster plus a
@@ -148,59 +167,87 @@ pub const AUTO_FREE_COMBO_NAMES: [&str; 2] = ["auto/best-free", "auto/free"];
 /// [`MAX_GLOBAL_ATTEMPTS`] anyway).
 pub const AUTO_FREE_MAX_CANDIDATES: usize = 12;
 
-/// Canonical strategy for a known id or alias, `None` for anything else.
-/// Write paths (combo upsert, settings) reject `None` with a 400 so a typo
-/// cannot silently become `priority`; stored config from before this check
-/// (or hand-edited) still boots via [`normalize_strategy`]'s fallback.
+/// Canonical strategy for a known id or legacy alias, `None` for
+/// anything else. Write paths reject legacy spellings (see
+/// [`legacy_strategy_migration`]) and unknown names with a 400 so a
+/// typo cannot silently become `priority`; stored config still boots
+/// via [`normalize_strategy`]'s fallback.
 pub fn try_normalize_strategy(s: &str) -> Option<&'static str> {
     let key = s.trim().to_ascii_lowercase();
     if let Some(canonical) = STRATEGIES.iter().find(|id| **id == key) {
         return Some(canonical);
     }
-    // TS spellings of the reset-window family.
-    let key = match key.as_str() {
-        "weekly-reset" | "reset-window-order" => "reset-window".to_string(),
-        _ => key,
-    };
-    STRATEGY_ALIASES
+    LEGACY_STRATEGY_ALIASES
         .iter()
         .find(|(alias, _)| *alias == key)
         .map(|(_, canonical)| *canonical)
 }
 
-/// Is this a strategy id/alias the gateway will honour as written?
+/// Is this a canonical strategy id, as new writes must spell it?
+pub fn is_canonical_strategy(s: &str) -> bool {
+    let key = s.trim().to_ascii_lowercase();
+    STRATEGIES.contains(&key.as_str())
+}
+
+/// If `s` is a legacy spelling, the canonical name it collapsed to.
+pub fn legacy_strategy_migration(s: &str) -> Option<&'static str> {
+    let key = s.trim().to_ascii_lowercase();
+    if STRATEGIES.contains(&key.as_str()) {
+        return None;
+    }
+    LEGACY_STRATEGY_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == key)
+        .map(|(_, canonical)| *canonical)
+}
+
+/// Write-path validation message for a strategy, `None` when the
+/// spelling is canonical. Legacy names get an explicit migration
+/// error naming the honest replacement; unknown names are rejected
+/// outright — never silently ordered as `priority`.
+pub fn strategy_write_error(s: &str) -> Option<String> {
+    if is_canonical_strategy(s) {
+        return None;
+    }
+    match legacy_strategy_migration(s) {
+        Some(canonical) => Some(format!(
+            "strategy \"{}\" was collapsed to \"{canonical}\"; save it as \"{canonical}\"",
+            s.trim()
+        )),
+        None => Some(format!(
+            "unknown strategy \"{}\" (expected one of {})",
+            s.trim(),
+            accepted_strategy_names()
+        )),
+    }
+}
+
+/// Is this a strategy id/alias the gateway will honour as written
+/// (canonical or legacy-stored)?
 pub fn is_known_strategy(s: &str) -> bool {
     try_normalize_strategy(s).is_some()
 }
 
-/// Every accepted spelling, for validation error messages.
+/// Every canonical spelling, for validation error messages.
 pub fn accepted_strategy_names() -> String {
-    let mut names: Vec<&str> = STRATEGIES.to_vec();
-    names.extend(STRATEGY_ALIASES.iter().map(|(alias, _)| *alias));
-    names.join("|")
+    STRATEGIES.join("|")
 }
 
-/// Alias table parity: `failover`→priority, `usage`→least-used, `rr`→round-robin…
-///
 /// Unknown names fall back to `priority` here on purpose: this is the
 /// *stored-config* path (combos.json / omniroute.toml written before
 /// write-time validation, or by hand), and a bad stored name must warn at
 /// load and keep the gateway booting, never fail startup. New writes are
-/// rejected earlier via [`try_normalize_strategy`].
+/// rejected earlier via [`strategy_write_error`], and a named combo
+/// whose stored strategy is unknown fails explicitly at resolve time
+/// (see `unknown_strategy_combo`).
 pub fn normalize_strategy(s: &str) -> &'static str {
     try_normalize_strategy(s).unwrap_or("priority")
 }
 
 /// Whether a strategy id/alias keeps a fixed candidate order (the
 /// dashboard's "deterministic" category) rather than scoring candidates.
-/// Judged on the canonical id, so aliases (`failover`, `rr`,
-/// `roundrobin`) label exactly like the strategy they route as; unknown
-/// stored names fall back to `priority` routing, hence deterministic.
 pub fn is_deterministic_strategy(s: &str) -> bool {
-    matches!(
-        normalize_strategy(s),
-        "priority" | "round-robin" | "fill-first"
-    )
+    matches!(normalize_strategy(s), "priority" | "round-robin")
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -902,16 +949,18 @@ fn group_context_window(state: &AppState, group: &StepGroup) -> i64 {
 }
 
 fn group_cost(group: &StepGroup) -> u64 {
-    // Model price when known (blended $/1M scaled), else provider tier.
+    // Known price in milli-$/1M (ceil, so sub-$0.001 never truncates
+    // to free; a stated $0 stays 0). Unknown price sorts after every
+    // known price, ordered by provider tier: the old tier*10000 scale
+    // made an unknown tier-1 look like $10/1M, so known-expensive
+    // models lost to unknown ones.
     group
         .candidates
         .iter()
-        .map(|c| match model_cost(&c.provider, &c.model) {
-            Some(cost) => cost
-                .blended_per_1m()
-                .map(|price| (price * 1000.0) as u64)
-                .unwrap_or_else(|| provider_cost(&c.provider) * 10_000),
-            None => provider_cost(&c.provider) * 10_000,
+        .map(|c| match model_cost(&c.provider, &c.model).and_then(|cost| cost.blended_per_1m()) {
+            Some(price) if price > 0.0 => ((price * 1000.0).ceil() as u64).max(1),
+            Some(_) => 0,
+            None => 1_000_000_000 + provider_cost(&c.provider) * 1000,
         })
         .min()
         .unwrap_or(u64::MAX)
@@ -927,11 +976,18 @@ fn explore_equal_load(state: &AppState, sub: &mut [StepGroup], cursor_key: &str)
     if preview_only() || sub.len() < 2 {
         return;
     }
-    if group_load(state, &sub[1]) > group_load(state, &sub[0]) {
+    if next_rr_offset(&format!("explore:{cursor_key}"), 8) != 7 {
         return;
     }
-    if next_rr_offset(&format!("explore:{cursor_key}"), 8) == 7 {
-        sub.swap(0, 1);
+    // Rotate the explore target over every non-head candidate: swapping
+    // only the runner-up exiled candidate C forever (the winner became
+    // most-recent head, the runner-up swapped in 1-in-8, C never led).
+    let target = 1 + next_rr_offset(
+        &format!("explore-target:{cursor_key}"),
+        (sub.len() - 1) as u64,
+    ) as usize;
+    if group_load(state, &sub[target]) <= group_load(state, &sub[0]) {
+        sub.swap(0, target);
     }
 }
 
@@ -1002,7 +1058,11 @@ fn order_groups_with_features(
                 // chain, not merely swapped between two sampled slots — otherwise
                 // the busiest candidate keeps its declared position and the
                 // load-balancing never reaches the dispatch order.
-                let score = |g: &StepGroup| (load(g), group_last_success(state, g));
+                // Tiebreak least-recently-successful: most-recent-wins herded
+                // (winner refreshed, loser never did and stayed exiled).
+                let score = |g: &StepGroup| {
+                    (load(g), std::cmp::Reverse(group_last_success(state, g)))
+                };
                 let lighter = if a != b && score(&sub[a]) > score(&sub[b]) {
                     b
                 } else {
@@ -1077,6 +1137,10 @@ fn order_groups_with_features(
                 let stale = elapsed > 600_000_000_000u128;
                 (stale, if stale { 0 } else { elapsed }, group_load(state, g))
             });
+            // All-stale used to mean priority forever with no explore.
+            if sub.iter().all(|g| group_last_success(state, g) > 600_000_000_000u128) {
+                explore_equal_load(state, &mut sub, cursor_key);
+            }
         }
         "cost-optimized" => {
             sub.sort_by_key(group_cost);
@@ -1132,10 +1196,9 @@ fn order_groups_with_features(
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
             sub = scored.into_iter().map(|(_, _, group)| group).collect();
         }
-        // `decision` with no request features (dashboard preview, stored
-        // config read) or no signal fails open to the `smart` ordering
-        // below: it must never block or invent a preference.
-        "smart" | "decision" => {
+        // `decision` collapsed to `smart` (legacy migration in
+        // normalize_strategy), so this arm is the whole smart family.
+        "smart" => {
             // Candidate-level half of smart selection: prefer idle, cheap,
             // recently-successful providers. Account-level cache affinity /
             // quota headroom scoring happens in admit_account.
@@ -1148,7 +1211,7 @@ fn order_groups_with_features(
             });
             explore_equal_load(state, &mut sub, cursor_key);
         }
-        // priority / fill-first / auto → keep declared order
+        // priority (incl. legacy fill-first/auto) → declared order
         _ => {}
     }
     for (slot, idx) in slots.iter().enumerate() {
@@ -1537,7 +1600,7 @@ fn expand_groups_budgeted(
             _ => weight,
         };
 
-        if !is_provider && AUTO_COMBO_NAMES.contains(&spec_name) {
+        if !is_provider && canonical_auto_name(spec_name).is_some() {
             if depth >= MAX_COMBO_DEPTH {
                 tracing::warn!(combo = %combo_name, step = %spec, "combo step exceeds the nesting depth; skipped");
                 continue;
@@ -1545,8 +1608,8 @@ fn expand_groups_budgeted(
             // The scored free roster's order *is* its ranking: mark those
             // candidates so the enclosing combo's strategy cannot rotate or
             // shuffle them away (only this step, not the whole combo).
-            let roster_locked = AUTO_FREE_COMBO_NAMES.contains(&spec_name);
-            let roster = auto_candidates(state, spec_name, fit);
+            let roster_locked = canonical_auto_name(spec_name) == Some("auto/free");
+            let roster = auto_candidates(state, canonical_auto_name(spec_name).unwrap_or(spec_name), fit);
             let roster_len = roster.len().max(1) as f64;
             for mut candidate in roster {
                 if *budget == 0 {
@@ -2056,7 +2119,7 @@ pub fn is_combo_target(state: &AppState, model_str: &str) -> bool {
     // it too); without this a restricted key's model allow list could be
     // escalated into a combo grant, or an allowed combo refused.
     let name = model_str.strip_prefix("combo/").unwrap_or(model_str);
-    if AUTO_COMBO_NAMES.contains(&name) {
+    if canonical_auto_name(name).is_some() {
         return true;
     }
     state
@@ -2065,6 +2128,29 @@ pub fn is_combo_target(state: &AppState, model_str: &str) -> bool {
         .iter()
         .any(|c| c.enabled && c.name == name)
         || state.config.combos.iter().any(|c| c.name == name)
+}
+
+/// Stored strategy of the combo this request names, when it is not a
+/// known (canonical or legacy) spelling. Dispatch must fail with an
+/// explicit error naming it, never silently order as `priority`.
+pub fn unknown_strategy_for(state: &AppState, model_str: &str) -> Option<String> {
+    let requested = model_str.strip_prefix("combo/").unwrap_or(model_str);
+    let strategy = state
+        .combos
+        .list()
+        .into_iter()
+        .find(|c| c.enabled && c.name == requested)
+        .and_then(|c| c.strategy)
+        .or_else(|| {
+            state
+                .config
+                .combos
+                .iter()
+                .find(|c| c.name == requested)
+                .and_then(|c| c.strategy.clone())
+        })?;
+    let trimmed = strategy.trim();
+    (!trimmed.is_empty() && !is_known_strategy(trimmed)).then(|| trimmed.to_string())
 }
 
 pub fn resolve_candidates(state: &AppState, model_str: &str) -> Vec<Candidate> {
@@ -2107,8 +2193,8 @@ pub fn resolve_candidates_with_features(
     // the original's scoring/radar service, so use the first effective model
     // from each usable provider as a deterministic candidate pool rather than
     // treating `auto` as an unknown provider.
-    if AUTO_COMBO_NAMES.contains(&model_str) {
-        let candidates = auto_candidates(state, model_str, fit);
+    if let Some(canonical) = canonical_auto_name(model_str) {
+        let candidates = auto_candidates(state, canonical, fit);
         if !candidates.is_empty() {
             return order_candidates(state, "priority", candidates);
         }
@@ -2596,6 +2682,29 @@ mod load_order_tests {
         assert!(b <= 8, "exploration swamped the greedy head: {heads:?}");
     }
 
+
+    #[test]
+    fn smart_exploration_reaches_candidate_c() {
+        let state = AppState::for_tests(Vec::new(), None);
+        // A/B recently successful (smart heads), C never: explore must
+        // rotate to C, not only swap the runner-up forever.
+        state.circuits.record_success("explore-a");
+        state.circuits.record_success("explore-b");
+        let mut heads = std::collections::HashMap::new();
+        for _ in 0..64 {
+            let out = order_candidates(
+                &state,
+                "smart",
+                vec![cand("explore-a"), cand("explore-b"), cand("explore-c")],
+            );
+            *heads.entry(out[0].provider.clone()).or_insert(0usize) += 1;
+        }
+        assert!(
+            heads.get("explore-c").copied().unwrap_or(0) >= 1,
+            "candidate C exiled forever: {heads:?}"
+        );
+    }
+
     #[test]
     fn lkgp_prefers_the_most_recent_success() {
         let state = crate::state::AppState::for_tests(Vec::new(), None);
@@ -2744,10 +2853,10 @@ mod tests {
 
     #[test]
     fn deterministic_label_follows_strategy_aliases() {
-        for s in ["priority", "failover", "round-robin", "rr", "roundrobin", " RR ", "fill-first"] {
+        for s in ["priority", "failover", "round-robin", "rr", "roundrobin", " RR ", "fill-first", "auto"] {
             assert!(is_deterministic_strategy(s), "{s}");
         }
-        for s in ["smart", "cache-optimized", "quota-weighted", "reset-aware", "usage", "least-used", "context", "cost", "random", "auto", "decision", "weighted"] {
+        for s in ["smart", "cache-optimized", "quota-weighted", "reset-aware", "usage", "least-used", "context", "cost", "random", "decision", "weighted"] {
             assert!(!is_deterministic_strategy(s), "{s}");
         }
     }
@@ -2779,10 +2888,24 @@ mod tests {
     }
 
     #[test]
-    fn decision_is_canonical_and_fusion_stays_rejected() {
-        assert_eq!(try_normalize_strategy("decision"), Some("decision"));
-        assert_eq!(try_normalize_strategy(" Decision "), Some("decision"));
+    fn decision_collapsed_to_smart_and_fusion_stays_rejected() {
+        // Pedro collapse: decision/quota-*/fill-first/auto are legacy
+        // spellings migrating to what they actually did; writes must
+        // use the canonical name and get an explicit migration error.
+        assert_eq!(try_normalize_strategy("decision"), Some("smart"));
+        assert_eq!(try_normalize_strategy(" Decision "), Some("smart"));
         assert!(is_known_strategy("decision"));
+        assert!(!is_canonical_strategy("decision"));
+        assert!(strategy_write_error("decision").unwrap().contains("smart"));
+        assert!(strategy_write_error("quota-share").unwrap().contains("smart"));
+        assert!(strategy_write_error("fill-first").unwrap().contains("priority"));
+        assert!(strategy_write_error("smart").is_none());
+        assert!(strategy_write_error("bogus").unwrap().contains("unknown strategy"));
+        assert_eq!(canonical_auto_name("auto/best-fast"), Some("auto/best"));
+        assert_eq!(canonical_auto_name("auto/claude-opus"), Some("auto/best"));
+        assert_eq!(canonical_auto_name("auto/best-free"), Some("auto/free"));
+        assert_eq!(canonical_auto_name("auto/best"), Some("auto/best"));
+        assert_eq!(canonical_auto_name("auto/nope"), None);
         // The fan-out strategies remain unknown on write: accepting them
         // would silently approximate a multi-call dispatch.
         assert_eq!(try_normalize_strategy("fusion"), None);
@@ -3053,7 +3176,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_ordering_stamps_reasons_and_keeps_ineligible_as_fallback() {
+    fn legacy_decision_orders_as_smart_without_decision_reasons() {
         let state = AppState::for_tests(Vec::new(), None);
         let cand = |provider: &str, model: &str| Candidate {
             provider: provider.into(),
@@ -3083,28 +3206,15 @@ mod tests {
             ],
             Some(&features),
         );
-        assert_eq!(ordered.len(), 2, "ineligible candidates are kept, not dropped");
-        assert_eq!(ordered[0].model, "gpt-4o");
+        assert_eq!(ordered.len(), 2, "candidates are kept, not dropped");
         assert!(
-            ordered[0]
-                .decision_reason
-                .as_deref()
-                .is_some_and(|r| r.starts_with("decision:") && r.contains("vision")),
-            "{:?}",
-            ordered[0].decision_reason
-        );
-        assert!(
-            ordered[1]
-                .decision_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("no-vision")),
-            "{:?}",
-            ordered[1].decision_reason
+            ordered.iter().all(|c| c.decision_reason.is_none()),
+            "collapsed decision must not stamp decision reasons: {ordered:?}"
         );
     }
 
     #[test]
-    fn decision_fails_open_to_smart_without_signal() {
+    fn legacy_decision_matches_smart_order() {
         let state = AppState::for_tests(Vec::new(), None);
         let cand = |provider: &str| Candidate {
             provider: provider.into(),
@@ -3171,7 +3281,7 @@ mod tests {
     }
 
     #[test]
-    fn decision_combo_resolves_by_content() {
+    fn legacy_decision_combo_resolves_as_smart() {
         let state = AppState::for_tests(Vec::new(), None);
         managed_combo_with_strategy(
             &state,
@@ -3183,33 +3293,10 @@ mod tests {
                 "openrouter/qwen3-coder-free".into(),
             ],
         );
-        assert!(any_decision_combo(&state));
-        let vision = RequestFeatures {
-            needs_vision: true,
-            ..Default::default()
-        };
-        let ordered =
-            resolve_candidates_with_features(&state, "decide", None, Some(&vision));
-        assert_eq!(ordered[0].model, "gpt-4o", "{ordered:?}");
-        let code = RequestFeatures {
-            code: true,
-            has_tools: true,
-            ..Default::default()
-        };
-        let ordered = resolve_candidates_with_features(&state, "decide", None, Some(&code));
-        assert_eq!(ordered[0].model, "qwen3-coder-free", "{ordered:?}");
-        assert!(
-            ordered[0]
-                .decision_reason
-                .as_deref()
-                .is_some_and(|r| r.contains("code") && r.contains("free")),
-            "{:?}",
-            ordered[0].decision_reason
-        );
-        // Without features, decision fails open to smart ordering:
-        // idle + cheapest first, so the free model heads the chain.
+        assert!(!any_decision_combo(&state), "decision collapsed to smart");
         let preview = resolve_candidates(&state, "decide");
-        assert_eq!(preview[0].model, "qwen3-coder-free", "{preview:?}");
+        assert_eq!(preview[0].model, "qwen3-coder-free", "smart: idle + cheapest first: {preview:?}");
+        assert!(preview.iter().all(|c| c.decision_reason.is_none()));
     }
 
     #[test]

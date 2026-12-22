@@ -46,7 +46,7 @@ const USAGE_RETENTION_MS: u64 = 32 * 86_400_000;
 /// Bounds older than this are widened once on access (tier may have moved).
 const STALE_BOUND_MS: u64 = 30 * 86_400_000;
 const PROBE_CLAIM_MS: u64 = 30_000;
-const SAVE_THROTTLE_MS: u64 = 5_000;
+const SAVE_THROTTLE_MS: u64 = crate::SAVE_THROTTLE_MS;
 /// Adaptive fallback ladder when no authoritative reset is given.
 const ADAPTIVE_STEPS_MS: [u64; 6] = [10_000, 30_000, 60_000, 180_000, 600_000, 1_200_000];
 
@@ -176,6 +176,25 @@ impl RateLimitSignal {
         // Belt and braces: no signal bans longer than a month.
         until.map(|u| u.min(now_ms.saturating_add(31 * 86_400_000)))
     }
+
+    /// Cooldown expiry capped at the stated bucket's own window: a
+    /// minute bucket claiming a reset/Retry-After an hour out is a
+    /// lying or broken header and must not brick the account for
+    /// 15min+ (the old `window.max(900s)` cap did exactly that),
+    /// while a daily bucket's stated day-long wait is honoured in
+    /// full. With no stated dimension the anti-brick cap is 900s.
+    pub fn capped_cooldown_until_ms(&self, now_ms: u64) -> Option<u64> {
+        let until = self.cooldown_until_ms(now_ms)?;
+        let cap_ms = self
+            .buckets
+            .iter()
+            .find(|b| b.remaining == Some(0))
+            .and_then(|b| b.dimension)
+            .or(self.dimension)
+            .map(|dim| dim.window_ms())
+            .unwrap_or(900_000);
+        Some(until.min(now_ms.saturating_add(cap_ms)))
+    }
 }
 
 fn parse_u64(value: &str) -> Option<u64> {
@@ -233,13 +252,7 @@ fn parse_duration_ms(value: &str) -> Option<u64> {
 /// Days from civil date (Howard Hinnant's algorithm, inverse of the
 /// `civil_from_days` used for formatting elsewhere in the crate).
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = ((m + 9) % 12) as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    crate::time::days_from_civil(y, m, d)
 }
 
 /// Parse an IMF-fixdate HTTP-date (`Wed, 21 Oct 2015 07:28:00 GMT`) to epoch ms.
@@ -448,9 +461,11 @@ pub fn parse_signal<'a>(
             signal.dimension = Some(dim);
             signal.limit = limit;
             signal.remaining = remaining;
-            if remaining == Some(0) {
-                signal.reset_at_ms = signal.reset_at_ms.or(reset);
-            }
+            // The stated reset is honoured even when remaining was not
+            // decremented to 0: a truthful 429 whose bucket still
+            // claims headroom must cool until its reset (3s), not the
+            // 120s circuit default.
+            signal.reset_at_ms = signal.reset_at_ms.or(reset);
         }
     }
     parse_body_signal(body, body_text, &mut signal);
@@ -635,6 +650,11 @@ struct Cooldown {
     /// claim lapses.
     probe_until_ms: u64,
     reason: String,
+    /// Stated by the provider (Retry-After / reset / remaining=0),
+    /// not inferred by the adaptive ladder. Drives the honest
+    /// `blockedByEstimate` flag instead of a hardcoded true.
+    #[serde(default)]
+    authoritative: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -644,6 +664,13 @@ struct UsageEvent {
     /// Requests this entry represents: 1 live, more after a restart
     /// restores an aggregated bucket.
     count: u64,
+    /// Cumulative count/tokens including this event, over the key's
+    /// whole retained deque history. Window sums become a binary
+    /// search + prefix difference instead of an O(events) scan per
+    /// success (20k cap: 5-6x p50, 2.8x CPU, R27-G G1). Absolute, not
+    /// deque-relative, so front-pruning never invalidates them.
+    cum_count: u64,
+    cum_tokens: u64,
 }
 
 /// Persisted usage bucket: events aggregated at a resolution that coarsens
@@ -761,10 +788,23 @@ fn restore_usage(inner: &mut Inner, usage: HashMap<String, Vec<UsageBucket>>, no
                 } else {
                     bucket.at_ms
                 };
-                Some(UsageEvent { at_ms, tokens: bucket.tokens, count: bucket.count })
+                Some(UsageEvent {
+                    at_ms,
+                    tokens: bucket.tokens,
+                    count: bucket.count,
+                    cum_count: 0,
+                    cum_tokens: 0,
+                })
             })
             .collect();
         events.make_contiguous().sort_by_key(|e| e.at_ms);
+        let (mut cum_count, mut cum_tokens) = (0u64, 0u64);
+        for event in events.iter_mut() {
+            cum_count = cum_count.saturating_add(event.count);
+            cum_tokens = cum_tokens.saturating_add(event.tokens);
+            event.cum_count = cum_count;
+            event.cum_tokens = cum_tokens;
+        }
         if let Some(last) = events.back() {
             inner.last_used_ms.insert(key.clone(), last.at_ms);
         }
@@ -922,23 +962,53 @@ impl SmartRateLimiter {
     }
 
     /// Window usage snapshot for one key+model across every dimension.
+    /// Events are time-ordered (push clamps to the deque tail, restore
+    /// sorts), so each window is a binary search for its first event
+    /// plus a prefix-sum difference: O(log n) per dimension instead of
+    /// walking up to MAX_EVENTS_PER_KEY events under the global lock on
+    /// every success. Semantics match the old scan exactly: an event
+    /// counts when `now - at < window` (future events count, age 0).
     fn snapshot(inner: &Inner, key: &(String, String, String), now_ms: u64) -> HashMap<Dimension, u64> {
         let mut out: HashMap<Dimension, u64> =
             Dimension::all().into_iter().map(|d| (d, 0)).collect();
         let Some(events) = inner.usage.get(key) else { return out };
-        // Single reverse pass: an event contributes to every window wider
-        // than its age. Windows are nested (s < m < h < d < w < month).
-        for event in events.iter().rev() {
-            let age = now_ms.saturating_sub(event.at_ms);
-            if age >= Dimension::RpMonth.window_ms() {
-                break;
-            }
-            for dim in Dimension::all() {
-                if age < dim.window_ms() {
-                    *out.get_mut(&dim).unwrap() +=
-                        if dim.is_tokens() { event.tokens } else { event.count };
+        let Some(last) = events.back() else { return out };
+        for dim in Dimension::all() {
+            // First index with at_ms > now - window (saturating: a
+            // window wider than now includes everything from 0).
+            let cutoff = now_ms.saturating_sub(dim.window_ms());
+            let (mut lo, mut hi) = (0usize, events.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if events[mid].at_ms <= cutoff && now_ms >= dim.window_ms() {
+                    lo = mid + 1;
+                } else if now_ms < dim.window_ms() {
+                    hi = 0;
+                    break;
+                } else {
+                    hi = mid;
                 }
             }
+            let (before_count, before_tokens) = if lo == 0 {
+                // Everything counts, but pruned prefix sums are
+                // absolute: subtract the deque head's predecessors.
+                match events.front() {
+                    Some(first) => (
+                        first.cum_count.saturating_sub(first.count),
+                        first.cum_tokens.saturating_sub(first.tokens),
+                    ),
+                    None => (0, 0),
+                }
+            } else {
+                let prev = &events[lo - 1];
+                (prev.cum_count, prev.cum_tokens)
+            };
+            let value = if dim.is_tokens() {
+                last.cum_tokens.saturating_sub(before_tokens)
+            } else {
+                last.cum_count.saturating_sub(before_count)
+            };
+            out.insert(dim, value);
         }
         out
     }
@@ -1033,11 +1103,21 @@ impl SmartRateLimiter {
                 inner.snapshot_cache.remove(&victim);
             }
         }
-        inner
-            .usage
-            .entry(key.clone())
-            .or_default()
-            .push_back(UsageEvent { at_ms: now_ms, tokens, count: 1 });
+        {
+            let events = inner.usage.entry(key.clone()).or_default();
+            // Monotonic per key: a backwards clock step must not break
+            // the time ordering snapshot's binary search relies on.
+            // Clamping to the tail is conservative (usage lingers).
+            let (at_ms, cum_count, cum_tokens) = match events.back() {
+                Some(last) => (
+                    now_ms.max(last.at_ms),
+                    last.cum_count.saturating_add(1),
+                    last.cum_tokens.saturating_add(tokens),
+                ),
+                None => (now_ms, 1, tokens),
+            };
+            events.push_back(UsageEvent { at_ms, tokens, count: 1, cum_count, cum_tokens });
+        }
         Self::prune_usage(&mut inner, &key, now_ms);
         inner.last_used_ms.insert(key.clone(), now_ms);
         let usage = Self::snapshot(&inner, &key, now_ms);
@@ -1080,9 +1160,19 @@ impl SmartRateLimiter {
             for (dim, limit) in pins {
                 let observed = usage[&dim];
                 let interval = estimate.dims.entry(dim).or_default();
-                if limit == 0 || limit < observed {
+                if limit == 0 || limit < observed || limit < interval.lower {
+                    // A stated limit below the proven floor contradicts
+                    // successes the provider already allowed: pinning it
+                    // let alternating lying limits (2,3,2,3...) lower the
+                    // floor and arm pacing from success headers alone.
                     interval.contradictions += 1;
-                } else if interval.lower != limit || interval.upper != Some(limit) {
+                } else if interval.lower == limit && interval.upper == Some(limit) {
+                    // Corroborating pin: count it, so a header-exact
+                    // interval earns pacing/headroom trust from repeated
+                    // truthful headers instead of waiting for a real 429.
+                    interval.samples += 1;
+                    interval.updated_at_ms = now_ms;
+                } else {
                     interval.lower = limit;
                     interval.upper = Some(limit);
                     interval.samples += 1;
@@ -1094,7 +1184,7 @@ impl SmartRateLimiter {
             for bucket in &signal.buckets {
                 if bucket.remaining == Some(0) {
                     if let (Some(dim), Some(reset)) = (bucket.dimension, bucket.reset_at_ms) {
-                        let cap = now_ms.saturating_add(dim.window_ms().max(900_000));
+                        let cap = now_ms.saturating_add(dim.window_ms());
                         let until = reset.min(cap);
                         if until > now_ms {
                             let entry = inner.cooldowns.entry(key.clone()).or_insert(Cooldown {
@@ -1103,6 +1193,7 @@ impl SmartRateLimiter {
                                 level: 0,
                                 probe_until_ms: 0,
                                 reason: dim.name().to_string(),
+                                authoritative: true,
                             });
                             entry.until_ms = entry.until_ms.max(until);
                             remaining_cooldown_set = true;
@@ -1210,7 +1301,15 @@ impl SmartRateLimiter {
             let observed = usage[&dim];
             let interval = estimate.dims.entry(dim).or_default();
             Self::widen_if_stale(interval, now_ms);
-            if let Some(limit) = signal.limit.filter(|limit| *limit > 0) {
+            // signal.limit belongs to the bucket that stated it. Applying
+            // it to a heuristically attributed dimension pinned the
+            // requests limit (10) onto TPM as [10,10] tokens.
+            let stated_limit = if binding_dimension == Some(dim) {
+                signal.limit.filter(|limit| *limit > 0)
+            } else {
+                None
+            };
+            if let Some(limit) = stated_limit {
                 interval.lower = limit;
                 interval.upper = Some(limit);
             } else {
@@ -1243,11 +1342,11 @@ impl SmartRateLimiter {
             if let (Some(dim), Some(limit)) = (bucket.dimension, bucket.limit) {
                 if limit > 0 && !attributed_dims.contains(&dim) {
                     let interval = estimate.dims.entry(dim).or_default();
-                    if usage[&dim] <= limit
-                        && (interval.lower != limit || interval.upper != Some(limit))
-                    {
-                        interval.lower = limit;
-                        interval.upper = Some(limit);
+                    if usage[&dim] <= limit && limit >= interval.lower {
+                        if interval.lower != limit || interval.upper != Some(limit) {
+                            interval.lower = limit;
+                            interval.upper = Some(limit);
+                        }
                         interval.samples += 1;
                         interval.updated_at_ms = now_ms;
                     }
@@ -1269,14 +1368,7 @@ impl SmartRateLimiter {
                 }
             })
             .unwrap_or(0);
-        let explicit_until = signal.cooldown_until_ms(now_ms).map(|until| {
-            // A minute-window reset an hour out is a lying/broken
-            // header: bound it so one sample cannot brick the model.
-            let cap_ms = attributed
-                .map(|dim| dim.window_ms().max(900_000))
-                .unwrap_or(900_000);
-            until.min(now_ms.saturating_add(cap_ms))
-        });
+        let explicit_until = signal.capped_cooldown_until_ms(now_ms);
         let until = explicit_until
             .unwrap_or_else(|| now_ms.saturating_add(ADAPTIVE_STEPS_MS[level]));
         // A later adaptive verdict must not shorten a standing
@@ -1301,6 +1393,7 @@ impl SmartRateLimiter {
                 level,
                 probe_until_ms: 0,
                 reason: attributed.map(|d| d.name().to_string()).unwrap_or_default(),
+                authoritative: explicit_until.is_some(),
             },
         );
         inner.dirty = true;
@@ -1573,14 +1666,54 @@ impl SmartRateLimiter {
     /// usage, for quota surfaces: a provider actively sending
     /// rate-limit headers must not render as fake-empty/zero.
     pub fn observed_windows(&self, provider: &str, now_ms: u64) -> Vec<Value> {
+        self.observed_windows_scoped(provider, None, now_ms)
+    }
+
+    /// Per-account observed windows: `used` counts only this account's
+    /// events. Copying the provider total into every account row made
+    /// dashboards triple-count multi-account providers.
+    pub fn observed_windows_for_account(
+        &self,
+        provider: &str,
+        account: &str,
+        now_ms: u64,
+    ) -> Vec<Value> {
+        self.observed_windows_scoped(provider, Some(account), now_ms)
+    }
+
+    /// Longest live learned cooldown for one account across models
+    /// (0 = usable), so usage verdicts stop claiming `allowed` while
+    /// the account is learned-cooling.
+    pub fn cooldown_remaining_for_account(
+        &self,
+        provider: &str,
+        account: &str,
+        now_ms: u64,
+    ) -> u64 {
+        let inner = self.lock();
+        inner
+            .cooldowns
+            .iter()
+            .filter(|((p, _, a), _)| p == provider && a == account)
+            .map(|(_, c)| c.until_ms.saturating_sub(now_ms))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn observed_windows_scoped(
+        &self,
+        provider: &str,
+        account: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<Value> {
         let inner = self.lock();
         let mut out = Vec::new();
         for dim in Dimension::all() {
             let mut requests = 0u64;
             let mut tokens = 0u64;
             let mut seen = false;
-            for ((p, _, _), events) in inner.usage.iter() {
-                if p != provider {
+            for ((p, _, a), events) in inner.usage.iter() {
+                if p != provider || account.is_some_and(|want| want != a) {
                     continue;
                 }
                 for event in events {
@@ -1591,16 +1724,24 @@ impl SmartRateLimiter {
                     }
                 }
             }
+            // The binding learned interval for this dimension: the
+            // tightest stated ceiling across models, not the smallest
+            // lower bound (a usage floor is not a limit).
             let interval = inner
                 .estimates
                 .iter()
                 .filter(|((p, _), _)| p == provider)
                 .filter_map(|(_, e)| e.dims.get(&dim))
-                .min_by_key(|i| i.lower);
+                .min_by_key(|i| i.upper.unwrap_or(u64::MAX));
             if !seen && interval.is_none() {
                 continue;
             }
             let used = if dim.is_tokens() { tokens } else { requests };
+            // Contract for dashboard consumers: `limit` is the stated
+            // ceiling (`limitUpper`) or null — never the lower bound
+            // dressed as a limit. `learned` is true only when a real
+            // ceiling exists; a bare floor is `observed`.
+            let learned = interval.is_some_and(|i| i.upper.is_some());
             out.push(serde_json::json!({
                 "name": match dim {
                     Dimension::RpMonth => "rp_month",
@@ -1609,11 +1750,13 @@ impl SmartRateLimiter {
                 },
                 "unit": if dim.is_tokens() { "tokens" } else { "requests" },
                 "used": used,
+                "limit": interval.and_then(|i| i.upper),
                 "limitLower": interval.map(|i| i.lower),
                 "limitUpper": interval.and_then(|i| i.upper),
                 "confidence": interval.map(|i| (i.confidence() * 1000.0).round() / 1000.0),
                 "samples": interval.map(|i| i.samples),
-                "source": if interval.is_some() { "learned" } else { "observed" },
+                "learned": learned,
+                "source": if learned { "learned" } else { "observed" },
             }));
         }
         out
@@ -1680,7 +1823,7 @@ impl SmartRateLimiter {
                     "probeClaimed": c.probe_until_ms > now_ms,
                     "level": c.level,
                     "reason": c.reason,
-                    "blockedByEstimate": true,
+                    "blockedByEstimate": !c.authoritative,
                     "estimateConfidence": Dimension::from_name(&c.reason)
                         .and_then(|dim| {
                             inner
@@ -2083,6 +2226,37 @@ mod tests {
             .any(|e| e.file_name().to_string_lossy().contains("corrupt"));
         assert!(quarantined);
     }
+    #[test]
+    fn snapshot_prefix_sums_match_brute_force_at_cap() {
+        // G1: snapshot is prefix-sum + binary search; it must agree
+        // with the old O(events) scan at every window edge, including
+        // after front-pruning past the 20k cap.
+        let limiter = SmartRateLimiter::new(None);
+        let base = 1_700_000_000_000u64;
+        for i in 0..25_000u64 {
+            limiter.record_success("p", "m", "a", i % 97, None, base + i * 137_000);
+        }
+        let key = ("p".to_string(), "m".to_string(), "a".to_string());
+        let inner = limiter.lock();
+        assert_eq!(inner.usage[&key].len(), MAX_EVENTS_PER_KEY);
+        for now in [
+            base,
+            base + 60_000,
+            base + 25_000 * 137_000,
+            base + 25_000 * 137_000 + 86_400_000,
+            base + 40 * 86_400_000,
+        ] {
+            let snap = SmartRateLimiter::snapshot(&inner, &key, now);
+            for dim in Dimension::all() {
+                let brute: u64 = inner.usage[&key]
+                    .iter()
+                    .filter(|e| now.saturating_sub(e.at_ms) < dim.window_ms())
+                    .map(|e| if dim.is_tokens() { e.tokens } else { e.count })
+                    .sum();
+                assert_eq!(snap[&dim], brute, "dim {dim:?} now {now}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2127,10 +2301,104 @@ mod roxy3_tests {
         );
         limiter.record_rate_limited("p", "m", "a", 10, &signal, now);
         let cooling = limiter.cooldown_remaining_ms("p", "m", "a", now);
-        assert!(cooling <= 900_000, "cooldown {cooling}ms bricks past cap");
+        assert!(cooling <= 60_000, "minute bucket cooldown {cooling}ms exceeds its window");
         limiter.reset(Some("p"), None, now);
         assert_eq!(limiter.cooldown_remaining_ms("p", "m", "a", now), 0);
         assert!(limiter.snapshot_json(now)["models"].as_array().unwrap().is_empty());
+    }
+
+
+    #[test]
+    fn truthful_429_does_not_pin_requests_limit_onto_tpm() {
+        // rpm10/tpm1000, remaining not decremented, reset 3s: the 11th
+        // request 429s. Attribution may guess tpm, but the stated
+        // requests limit (10) must never become a TPM ceiling, and the
+        // cooldown honours the stated 3s reset, not 120s.
+        let limiter = SmartRateLimiter::new(None);
+        let now = 1_700_000_000_000;
+        let headers = [
+            ("x-ratelimit-limit-requests", "10"),
+            ("x-ratelimit-remaining-requests", "5"),
+            ("x-ratelimit-reset-requests", "3s"),
+            ("x-ratelimit-limit-tokens", "1000"),
+            ("x-ratelimit-remaining-tokens", "500"),
+            ("x-ratelimit-reset-tokens", "3s"),
+        ];
+        for i in 0..10 {
+            let sig = parse_signal(headers, None, "", now + i);
+            limiter.record_success("p", "m", "a", 100, Some(&sig), now + i);
+        }
+        let sig = parse_signal(headers, None, "", now + 100);
+        let until = limiter.record_rate_limited("p", "m", "a", 100, &sig, now + 100);
+        assert!(until <= now + 100 + 3_100, "cooldown until {until} ignores stated 3s reset");
+        let tpm = limiter.interval("p", "m", Dimension::Tpm).unwrap();
+        assert_ne!(tpm.upper, Some(10), "requests limit pinned onto tpm: {tpm:?}");
+        assert_eq!(tpm.lower, 1000, "{tpm:?}");
+    }
+
+    #[test]
+    fn corroborating_header_pins_arm_headroom_without_a_429() {
+        let limiter = SmartRateLimiter::new(None);
+        let now = 1_700_000_000_000;
+        let headers = [
+            ("x-ratelimit-limit-requests", "10"),
+            ("x-ratelimit-remaining-requests", "9"),
+            ("x-ratelimit-limit-tokens", "1000"),
+            ("x-ratelimit-remaining-tokens", "900"),
+        ];
+        for i in 0..5 {
+            let sig = parse_signal(headers, None, "", now + i);
+            limiter.record_success("p", "m", "a", 100, Some(&sig), now + i);
+        }
+        let rpm = limiter.interval("p", "m", Dimension::Rpm).unwrap();
+        assert!(rpm.samples >= 3, "corroborating pins not counted: {rpm:?}");
+        let headroom = limiter.headroom("p", "m", "a", |_| None, now + 10);
+        assert!(headroom < 0.6, "headroom {headroom} ignores header-exact limit");
+    }
+
+    #[test]
+    fn alternating_lying_limits_cannot_lower_proven_floor() {
+        let limiter = SmartRateLimiter::new(None);
+        let now = 1_700_000_000_000;
+        for (i, limit) in ["2", "3", "2", "3", "2", "3"].iter().enumerate() {
+            let sig = parse_signal(
+                [("x-ratelimit-limit-requests", *limit), ("x-ratelimit-remaining-requests", "1")],
+                None, "", now + i as u64,
+            );
+            limiter.record_success("p", "m", "a", 10, Some(&sig), now + i as u64);
+        }
+        let rpm = limiter.interval("p", "m", Dimension::Rpm).unwrap();
+        assert!(rpm.lower >= 3, "lying pin lowered floor: {rpm:?}");
+        assert!(rpm.contradictions >= 1, "{rpm:?}");
+    }
+
+    #[test]
+    fn observed_windows_contract_and_per_account_used() {
+        let limiter = SmartRateLimiter::new(None);
+        let now = 1_700_000_000_000;
+        let sig = parse_signal(
+            [("x-ratelimit-limit-requests", "10"), ("x-ratelimit-remaining-requests", "6")],
+            None, "", now,
+        );
+        for i in 0..4 {
+            limiter.record_success("p", "m", "a", 10, Some(&sig), now + i);
+        }
+        for i in 0..2 {
+            limiter.record_success("p", "m", "b", 10, None, now + i);
+        }
+        let a = limiter.observed_windows_for_account("p", "a", now + 10);
+        let rpm = a.iter().find(|w| w["name"] == "rpm").unwrap();
+        assert_eq!(rpm["used"], 4, "{rpm}");
+        assert_eq!(rpm["limit"], 10, "{rpm}");
+        assert_eq!(rpm["limitUpper"], 10, "{rpm}");
+        assert_eq!(rpm["learned"], true, "{rpm}");
+        assert!(rpm["confidence"].is_number(), "{rpm}");
+        // A dimension with only a usage floor: limit stays null.
+        let rpd = a.iter().find(|w| w["name"] == "rpd").unwrap();
+        assert!(rpd["limit"].is_null() && rpd["limitUpper"].is_null(), "{rpd}");
+        assert_eq!(rpd["learned"], false, "{rpd}");
+        let b = limiter.observed_windows_for_account("p", "b", now + 10);
+        assert_eq!(b.iter().find(|w| w["name"] == "rpm").unwrap()["used"], 2);
     }
 
     #[test]

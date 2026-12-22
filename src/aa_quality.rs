@@ -523,10 +523,7 @@ fn budget_path(data_dir: &Path) -> PathBuf {
 }
 
 fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 /// UTC day number (days since the epoch) for the daily budget window.
@@ -683,6 +680,7 @@ pub fn bootstrap(data_dir: &Path) -> usize {
 pub async fn refresh(api_key: &str, data_dir: &Path) -> Result<usize, String> {
     let client = reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         // The key must only ever reach artificialanalysis.ai: refuse
         // redirects rather than following one with the header attached.
         .redirect(reqwest::redirect::Policy::none())

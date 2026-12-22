@@ -1078,6 +1078,7 @@ pub fn explicit_egress_client() -> Client {
     with_extra_ca(
         Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .redirect(same_origin_redirect_policy())
             .user_agent(DEFAULT_USER_AGENT),
     )
@@ -1105,6 +1106,7 @@ impl UpstreamClient {
     fn build_client(connect_timeout_ms: u64, request_timeout_ms: u64) -> Client {
         with_extra_ca(Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .redirect(same_origin_redirect_policy())
             .user_agent(DEFAULT_USER_AGENT)
             .pool_max_idle_per_host(DIRECT_POOL_MAX_IDLE_PER_HOST)

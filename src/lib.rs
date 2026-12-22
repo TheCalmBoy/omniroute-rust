@@ -39,12 +39,18 @@ pub mod server;
 pub mod service_control;
 pub mod sse;
 pub mod state;
+pub mod time;
 pub mod translate;
 pub mod upstream;
 pub mod upstream_quota;
 pub mod usage_probe;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Minimum interval between throttled state-file saves. Was
+/// defined identically in router::{quota,ratelimit,selection};
+/// one value so the three stores cannot drift apart.
+pub const SAVE_THROTTLE_MS: u64 = 5_000;
 
 /// Exact build identity baked by build.rs (packaging-provided id or
 /// git commit). Two package builds of one semver must be tellable

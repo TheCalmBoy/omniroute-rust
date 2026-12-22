@@ -987,6 +987,54 @@ pub fn apply_owned_if_wins(
     applied
 }
 
+
+/// Exact-scope no-op guard (R27-G G4): engines taxed every request
+/// even when the body held nothing in their scope (rtk on prose:
+/// p50 29 -> 73 ms, zero savings). A cheap role/length scan decides
+/// whether the engine could possibly act; when it cannot, the stage
+/// is skipped with zero-savings stats instead of cloning and
+/// re-estimating the whole body to learn that. Scope mirrors each
+/// engine exactly, so savings behaviour is unchanged:
+/// - rtk acts only on tool/function string content;
+/// - standard acts only on `compress_roles` (system filtered when
+///   preserved) at/above `min_message_length`, last user protected;
+/// - lrc buckets span tools/reasoning/old text, so no exact cheap
+///   scope exists; it always runs (its tool-dump win is measured).
+fn stage_cannot_act(body: &Value, config: &CompressionConfig, mode: CompressionMode) -> bool {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return true;
+    };
+    match mode {
+        CompressionMode::Rtk => !messages.iter().any(|m| {
+            matches!(m.get("role").and_then(Value::as_str), Some("tool" | "function"))
+                && m.get("content").and_then(Value::as_str).is_some_and(|t| !t.is_empty())
+        }),
+        CompressionMode::Standard => {
+            let cfg = config.caveman_config();
+            let protected_last_user = messages
+                .iter()
+                .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"));
+            !messages.iter().enumerate().any(|(idx, m)| {
+                let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+                cfg.compress_roles.iter().any(|r| r == role)
+                    && Some(idx) != protected_last_user
+                    && match m.get("content") {
+                        Some(Value::String(text)) => text.len() >= cfg.min_message_length,
+                        // Array content: joined length decides in the
+                        // engine; any text part is a conservative
+                        // "could act" (never skip a real candidate).
+                        Some(Value::Array(parts)) => parts.iter().any(|part| {
+                            part.get("type").and_then(Value::as_str) == Some("text")
+                                && part.get("text").and_then(Value::as_str).is_some()
+                        }),
+                        _ => false,
+                    }
+            })
+        }
+        CompressionMode::Lrc | CompressionMode::Off => false,
+    }
+}
+
 /// Outcome of one stage over an owned body.
 struct StageOutcome {
     body: Value,
@@ -1012,6 +1060,23 @@ fn run_stage(
     // The auto-trigger probe already measured the original body; stats
     // reuse that number instead of walking it a second time.
     let original_tokens = estimated.unwrap_or_else(|| estimate_body_tokens(&body));
+    if stage_cannot_act(&body, config, stage.mode) {
+        return StageOutcome {
+            body,
+            stats: Some(CompressionStats::compute(
+                original_tokens,
+                original_tokens,
+                Vec::new(),
+                Vec::new(),
+            )),
+            lrc_profile: None,
+            lrc_violations: 0,
+            lrc_never_worse: false,
+            reverted: false,
+            original_tokens,
+            compressed_tokens: original_tokens,
+        };
+    }
     let mut lrc_profile: Option<lrc::Profile> = None;
     let mut lrc_violations: usize = 0;
     let mut lrc_never_worse: bool = false;
@@ -1962,5 +2027,34 @@ mod tests {
                 "mode `{mode}` grew the request: {before} -> {after}"
             );
         }
+    }
+
+    #[test]
+    fn out_of_scope_bodies_skip_rtk_and_standard_engines() {
+        // G4: prose-only body has no rtk scope; body must come back
+        // byte-identical with zero-savings stats.
+        let prose = json!({"messages": [
+            {"role": "user", "content": "please explain this at length ".repeat(50)},
+            {"role": "assistant", "content": "a long prose answer ".repeat(50)},
+        ]});
+        assert!(stage_cannot_act(&prose, &config(), CompressionMode::Rtk));
+        let applied = apply(&prose, &config(), Some("rtk"));
+        assert_eq!(applied.body, prose);
+        let stats = applied.stats.expect("stats reported");
+        assert_eq!(stats.original_tokens, stats.compressed_tokens);
+        // Tool content is rtk scope: never skipped.
+        let tool = json!({"messages": [
+            {"role": "tool", "content": "line\n".repeat(100)},
+        ]});
+        assert!(!stage_cannot_act(&tool, &config(), CompressionMode::Rtk));
+        // Standard: only the protected last user message -> no scope.
+        let mut std_config = config();
+        std_config.default_mode = CompressionMode::Standard;
+        let single = json!({"messages": [
+            {"role": "user", "content": "the live instruction ".repeat(50)},
+        ]});
+        assert!(stage_cannot_act(&single, &std_config, CompressionMode::Standard));
+        // LRC has no exact cheap scope: always runs.
+        assert!(!stage_cannot_act(&prose, &config(), CompressionMode::Lrc));
     }
 }

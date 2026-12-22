@@ -1087,8 +1087,19 @@ impl CircuitStore {
                 if key.starts_with("cool:")
                     || key.starts_with("ban:")
                     || key.starts_with("mcool-acc:")
-                    || key.starts_with("probe:")
                 {
+                    continue;
+                }
+                // Half-open probe claims for the reset scope clear too:
+                // a stale claim must not keep the unbricked provider
+                // single-flighted for another minute.
+                if let Some(rest) = key.strip_prefix("probe:") {
+                    let probe_provider = rest.split('|').next().unwrap_or(rest);
+                    if provider.is_none_or(|want| want == probe_provider)
+                        && e.probe_claim_until.is_some()
+                    {
+                        e.probe_claim_until = None;
+                    }
                     continue;
                 }
                 let (entry_provider, entry_connection) = match key.split_once('#') {
@@ -1111,6 +1122,7 @@ impl CircuitStore {
                     e.backoff_level = 0;
                     e.failures.clear();
                     e.penalty_at = None;
+                    e.probe_claim_until = None;
                     e.ban_step = None;
                     e.banned_at = None;
                     cleared += 1;

@@ -10,9 +10,10 @@ depends=('gcc-libs' 'glibc')
 # Channel identity: the binary repo ships the same gateway as
 # 'omniroute-rust', this recipe as 'omniroute-rust-bin'; conflict
 # with it by name so switching channels is a clean replacement,
-# not a file clash. Versioned virtual provides land later, with
-# both channels providing them together.
-provides=('omniroute')
+# not a file clash. Both channels provide the versioned virtual
+# 'omniroute' so either channel's GUI (depends omniroute>=$pkgver)
+# is satisfiable by either channel's gateway.
+provides=("omniroute=$pkgver")
 conflicts=('omniroute' 'omniroute-rust')
 install=omniroute-rust.install
 options=('!strip')

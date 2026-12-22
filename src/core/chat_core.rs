@@ -7,7 +7,7 @@
 
 use crate::errors::{has_terminal_quota_code, has_terminal_quota_text, ApiError, FailureKind};
 use crate::format::Format;
-use crate::registry::{Format as ProvFormat, RegistryEntry};
+use crate::registry::{ProviderFormat as ProvFormat, RegistryEntry};
 use crate::router::combo::{self, AttemptBudget};
 use crate::router::quota::{Permit, Verdict};
 use crate::sse::{
@@ -817,19 +817,28 @@ fn spend_estimate_usd(
     Some(worst)
 }
 
-/// Upstream Retry-After carried on an error, as a duration.
+/// Cooldown the upstream actually stated, as a duration: max of
+/// Retry-After and bucket reset, capped at the stated bucket's own
+/// window (a minute bucket claiming an hour must not brick 15min; a
+/// daily bucket's day is honoured). Falls back to the raw
+/// Retry-After clamp when no signal was parsed.
 fn error_retry_after(err: &ApiError) -> Option<Duration> {
-    err.rate_limit
-        .as_ref()
-        .and_then(|signal| signal.retry_after_ms)
-        .map(Duration::from_millis)
+    let signal = err.rate_limit.as_ref()?;
+    let now = crate::router::quota::now_ms();
+    if let Some(until) = signal.capped_cooldown_until_ms(now) {
+        let ms = until.saturating_sub(now);
+        // Retry-After: 0 still means "wait a beat", not "retry now".
+        let ms = if signal.retry_after_ms.is_some() { ms.max(1_000) } else { ms };
+        return Some(Duration::from_millis(ms));
+    }
+    signal.retry_after_ms.map(Duration::from_millis)
 }
 
 /// Combo retry delay honouring Retry-After: never retry sooner than the
 /// upstream asked, clamped to the same ceiling as cooldowns.
 fn effective_retry_delay_ms(configured_ms: u64, err: &ApiError) -> u64 {
     let retry_after_ms = error_retry_after(err)
-        .map(|d| crate::router::circuit::clamp_retry_after(d).as_millis() as u64)
+        .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     configured_ms.max(retry_after_ms)
 }
@@ -1435,33 +1444,88 @@ fn unsupported_param_for_wire(
             }
         }
     }
-    // Gemini schema weakening: additionalProperties cannot be enforced
-    // by the protobuf Schema; refuse instead of silently widening.
+    // Gemini schema weakening: a schema-valued additionalProperties
+    // cannot be enforced by the protobuf Schema; refuse instead of
+    // silently widening. The boolean spellings are fine:
+    // additionalProperties:false is the OpenAI strict-tools spelling
+    // every agent harness emits, Gemini functionDeclarations are
+    // already closed-ish, and sanitize_tool_schema strips the keyword
+    // before it reaches the wire. Refusing it made the whole Gemini
+    // lane unusable for strict tool schemas.
     if wire == ProvFormat::Gemini {
-        fn has_additional(v: &Value, depth: usize) -> bool {
-            if depth > 16 {
+        fn has_schema_additional(v: &Value, depth: usize, keys_are_names: bool) -> bool {
+            if depth > 128 {
                 return false;
             }
             match v {
-                Value::Object(m) => {
-                    // Even additionalProperties:false (the OpenAI
-                    // strict-tools spelling) cannot be enforced by
-                    // Gemini; dropping it silently widens the schema.
-                    // Refuse this lane so failover can honour it.
-                    m.contains_key("additionalProperties")
-                        || m.values().any(|x| has_additional(x, depth + 1))
-                }
-                Value::Array(a) => a.iter().any(|x| has_additional(x, depth + 1)),
+                Value::Object(m) => m.iter().any(|(k, x)| {
+                    if !keys_are_names
+                        && k == "additionalProperties"
+                        && !x.is_boolean()
+                    {
+                        return true;
+                    }
+                    // Under properties/$defs/... the keys are parameter
+                    // names: a property literally named
+                    // additionalProperties is not the keyword.
+                    let child_names = matches!(
+                        k.as_str(),
+                        "properties"
+                            | "patternProperties"
+                            | "$defs"
+                            | "definitions"
+                            | "dependentSchemas"
+                    );
+                    has_schema_additional(x, depth + 1, child_names)
+                }),
+                Value::Array(a) => a
+                    .iter()
+                    .any(|x| has_schema_additional(x, depth + 1, false)),
                 _ => false,
             }
         }
-        if body.get("tools").is_some_and(|t| has_additional(t, 0))
-            || body
-                .pointer("/response_format/json_schema/schema")
-                .is_some_and(|t| has_additional(t, 0))
-        {
+        for (param, schema) in [
+            ("tools", body.get("tools")),
+            (
+                "response_format",
+                body.pointer("/response_format/json_schema/schema"),
+            ),
+        ] {
+            if schema.is_some_and(|t| has_schema_additional(t, 0, false)) {
+                let mut e = ApiError::unsupported_param(param, lane);
+                e.message = format!(
+                    "schema keyword 'additionalProperties' with a schema value in '{param}' is not supported on the {lane} lane; use additionalProperties:false or choose a model that supports it"
+                );
+                return Some(e);
+            }
+        }
+    }
+    // Anthropic server tools (web_search_20250305, ...) have no OpenAI/
+    // Gemini equivalent; forwarding them verbatim made the upstream
+    // reject the whole request with its own opaque error. Refuse here,
+    // naming tools, so failover can pick a Claude lane.
+    if format == Format::Claude && wire != ProvFormat::Claude {
+        let has_server_tool = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| {
+                tools.iter().any(|t| {
+                    t.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|ty| ty != "custom" && ty != "function")
+                })
+            });
+        if has_server_tool {
             return Some(ApiError::unsupported_param("tools", lane));
         }
+    }
+    // background:true asks for an async Responses run this gateway does
+    // not implement; answering synchronously with a completed response
+    // silently broke the honour-or-400 rule.
+    if format == Format::OpenAIResponses
+        && body.get("background").and_then(Value::as_bool) == Some(true)
+    {
+        return Some(ApiError::unsupported_param("background", lane));
     }
     // Anthropic metadata accepts only user_id; other keys were dropped.
     if wire == ProvFormat::Claude && format != Format::Claude {
@@ -1701,6 +1765,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let decision_features = combo::any_decision_combo(&state).then(|| {
         combo::request_features(&req.body, req.reasoning_effort.as_deref(), request_fit)
     });
+    if let Some(strategy) = combo::unknown_strategy_for(&state, &req.model_str) {
+        let e = ApiError::new(
+            400,
+            format!(
+                "combo '{}' has unknown strategy \"{strategy}\"; fix the combo strategy (expected one of {})",
+                req.model_str,
+                combo::accepted_strategy_names()
+            ),
+        );
+        return e.into_response_for(req.inbound_format);
+    }
     let mut candidates = combo::resolve_candidates_with_features(
         &state,
         &req.model_str,
@@ -3019,7 +3094,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // attempt count and skipped-candidate reasons are operator internals
     // (logged below), not part of the API error contract.
     let message = if quota_gated {
-        format!("quota exhausted ({})", quota_gate.reason())
+        // reason() already carries the "quota exhausted (...)" framing;
+        // wrapping it again double-nested the message.
+        quota_gate.reason()
     } else if let Some(e) = &terminal {
         // A subscription-quota skip is user-actionable (wait for reset /
         // pick another model), unlike the other skipped-candidate
@@ -3043,7 +3120,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         lanes
             .iter()
             .filter_map(|(_, e)| error_retry_after(e))
-            .map(|d| crate::router::circuit::clamp_retry_after(d).as_millis() as i64)
+            .map(|d| d.as_millis() as i64)
             .max()
             .unwrap_or(0)
     } else if quota_gated {
@@ -3661,6 +3738,21 @@ fn request_contains_type(body: &Value, types: &[&str]) -> bool {
         }
     }
     contains_requested_type(body.get("messages").unwrap_or(body), types)
+}
+
+/// Prompt estimate for client-facing synthesized usage: message/system
+/// text plus tool definitions (real prompt tokens), not the serialized
+/// request scaffolding — counting JSON keys reported prompt 41 for
+/// "hi". Quota reservation keeps the conservative full-body estimate.
+fn req_prompt_estimate(req: &ChatRequest) -> u64 {
+    let mut tokens = request_prompt_tokens(&req.body);
+    if let Some(system) = req.body.get("system") {
+        tokens += crate::compression::estimate::estimate_value_tokens_official(system).max(0);
+    }
+    if let Some(tools) = req.body.get("tools") {
+        tokens += crate::compression::estimate::estimate_value_tokens_official(tools).max(0);
+    }
+    tokens.max(1) as u64
 }
 
 /// The request body's token estimate: the value computed once in
@@ -4769,10 +4861,7 @@ async fn free_warm_retry(
 }
 
 fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 /// The verdict when the request-wide attempt cap is spent before a
@@ -6485,22 +6574,37 @@ async fn try_candidate(
         // otherwise the client treats the request as malformed and gives up
         // instead of shrinking the conversation and retrying.
         if is_context_length_refusal(status, &text) {
+            // Keep the upstream's own message and numbers: rewriting it
+            // with estimate.max(window + 1) invented both figures
+            // ("estimated 262145 is larger than the 262144 window" for
+            // an upstream that said 200000 > 128000). The gateway
+            // estimate rides along labelled as an estimate, and the
+            // window is named only when it is actually known.
             let estimate = conservative_prompt_tokens(&req.body);
-            // Report this candidate's real window: passing 0 produced the
-            // self-contradictory "estimated 1 tokens is larger than the 0
-            // token context window".
-            let window = state
-                .capabilities_for_model(&cand.provider, &cand.model)
-                .context_window;
-            // The upstream is the authority that the request did not fit, so
-            // keep the reported size above the window even when the estimate
-            // came in under it: "estimated 900k is larger than 1M" reads as a
-            // bug to whoever has to act on it.
-            return TryResult::Next(ApiError::context_window_exceeded(
-                estimate.max(window + 1),
-                window,
-                &cand.model,
-            ));
+            let caps = state.capabilities_for_model(&cand.provider, &cand.model);
+            let upstream_msg = crate::upstream::executor::upstream_error_with_text(
+                status,
+                body_json.clone(),
+                Some(&text),
+            )
+            .message
+            .chars()
+            .take(300)
+            .collect::<String>();
+            let mut message = format!(
+                "{upstream_msg} (gateway estimate: {estimate} prompt tokens for '{}'",
+                cand.model
+            );
+            if caps.context_known {
+                message.push_str(&format!(
+                    "; known context window: {} tokens",
+                    caps.context_window
+                ));
+            }
+            message.push_str("). Reduce the conversation context and retry.");
+            let mut error = ApiError::new(400, message);
+            error.code = "context_length_exceeded".to_string();
+            return TryResult::Next(error);
         }
         // An over-window prompt often arrives as a bare "Invalid request".
         // Shape problems always carry a specific `[invalid_value] ...` detail,
@@ -6525,16 +6629,23 @@ async fn try_candidate(
                 caps.max_output_tokens,
             );
             if generic_400_is_size_refusal(required, required_full, caps.context_window) {
-                // The upstream proved the request does not fit, so the
-                // honest lower bound is the window itself; keep the
-                // reported estimate above it rather than printing a
-                // self-contradictory "estimated X is larger than Y".
-                let reported = estimate.max(caps.context_window + 1);
-                return TryResult::Next(ApiError::context_window_exceeded(
-                    reported,
-                    caps.context_window,
-                    &cand.model,
-                ));
+                // No invented numbers: report the estimate as an
+                // estimate and the window only when known, without
+                // forcing the estimate above the window.
+                let mut message = format!(
+                    "Request exceeds the model context window: gateway estimate {estimate} prompt tokens for '{}'",
+                    cand.model
+                );
+                if caps.context_known {
+                    message.push_str(&format!(
+                        "; known context window: {} tokens",
+                        caps.context_window
+                    ));
+                }
+                message.push_str(". Reduce the conversation context and retry.");
+                let mut error = ApiError::new(400, message);
+                error.code = "context_length_exceeded".to_string();
+                return TryResult::Next(error);
             }
         }
         let mut error = crate::upstream::executor::upstream_error_with_text(
@@ -6601,7 +6712,7 @@ async fn try_candidate(
                     req.model_str.clone(),
                     cand.combo.clone(),
                     account_label.clone(),
-                    req_body_tokens(&req),
+                    req_prompt_estimate(&req),
                     ctx.started,
                     ctx.tokens_saved + post_tx.tokens_saved,
                     ctx.compressed || post_tx.tokens_saved > 0,
@@ -6624,10 +6735,12 @@ async fn try_candidate(
                     entry.auth_type,
                     ctx.spend_reservation.clone(),
                     ctx.inflight_guard.clone(),
+                    // OpenAI spec default is false: usage chunks are
+                    // opt-in, never sent unrequested.
                     req.body
                         .pointer("/stream_options/include_usage")
                         .and_then(Value::as_bool)
-                        != Some(false),
+                        == Some(true),
                 ),
                 None,
                 post_tx.clone(),
@@ -6651,7 +6764,7 @@ async fn try_candidate(
                     }
                     let mut u = crate::state::usage_from_value(&full);
                     if u.is_zero() {
-                        u = synthesized_usage(req_body_tokens(&req), &reply_text_of(&full));
+                        u = synthesized_usage(req_prompt_estimate(&req), &reply_text_of(&full));
                         tracing::warn!(
                             prompt = u.prompt,
                             completion = u.completion,
@@ -6711,7 +6824,7 @@ async fn try_candidate(
             {
                 let mut u = crate::state::usage_from_value(&upstream_json);
                 if u.is_zero() {
-                    u = synthesized_usage(req_body_tokens(&req), &reply_text_of(&upstream_json));
+                    u = synthesized_usage(req_prompt_estimate(&req), &reply_text_of(&upstream_json));
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, stream = true,
                         prompt = u.prompt, completion = u.completion,
@@ -6728,9 +6841,10 @@ async fn try_candidate(
                     &upstream_json,
                     &cand.model,
                 );
+                normalize_usage_numbers(&mut reply);
                 let mut u = crate::state::usage_from_value(&upstream_json);
                 if u.is_zero() {
-                    u = synthesized_usage(req_body_tokens(&req), &reply_text_of(&upstream_json));
+                    u = synthesized_usage(req_prompt_estimate(&req), &reply_text_of(&upstream_json));
                     tracing::warn!(
                         provider = %cand.provider, model = %cand.model, stream = false,
                         prompt = u.prompt, completion = u.completion,
@@ -7321,6 +7435,13 @@ pub fn chat_chunk_to_completions(chunk: &Value) -> Value {
             out["usage"] = u.clone();
         }
     }
+    for key in ["logprobs", "system_fingerprint"] {
+        if let Some(v) = chunk.get(key) {
+            if !v.is_null() {
+                out[key] = v.clone();
+            }
+        }
+    }
     out
 }
 
@@ -7415,8 +7536,12 @@ impl UpstreamSource {
                 if ev.data.trim() == DONE_MARKER {
                     Vec::new()
                 } else {
+                    // Non-object chunks ([1,2,3], "just a string") are
+                    // not chat chunks; forwarding them verbatim throws
+                    // in strict SDK chunk iteration.
                     serde_json::from_str::<Value>(&ev.data)
                         .ok()
+                        .filter(Value::is_object)
                         .into_iter()
                         .collect()
                 }
@@ -7426,6 +7551,9 @@ impl UpstreamSource {
                 let Ok(data) = serde_json::from_str::<Value>(&ev.data) else {
                     return Vec::new();
                 };
+                if !data.is_object() {
+                    return Vec::new();
+                }
                 // Cloud Code wraps native Gemini payloads in `response`.
                 let data = data.get("response").unwrap_or(&data);
                 gemini_stream_to_openai_chunks(data, model, chunk_id, *created, state)
@@ -7651,6 +7779,59 @@ async fn send_downstream(
     }
 }
 
+/// Coerce float usage counts (11.0) to integers in place: history
+/// already logs them correctly, but strict clients expecting ints
+/// choke on the verbatim float spelling.
+fn normalize_usage_numbers(chunk: &mut Value) {
+    fn fix(v: &mut Value) {
+        if let Some(f) = v.as_f64() {
+            if v.is_i64() || v.is_u64() {
+                return;
+            }
+            if f.is_finite() && f >= 0.0 {
+                *v = json!(f as u64);
+            }
+        }
+    }
+    if let Some(usage) = chunk.get_mut("usage").and_then(Value::as_object_mut) {
+        for key in [
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "input_tokens",
+            "output_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ] {
+            if let Some(v) = usage.get_mut(key) {
+                fix(v);
+            }
+        }
+        for details_key in ["prompt_tokens_details", "completion_tokens_details"] {
+            if let Some(details) = usage
+                .get_mut(details_key)
+                .and_then(Value::as_object_mut)
+            {
+                for v in details.values_mut() {
+                    fix(v);
+                }
+            }
+        }
+    }
+}
+
+fn chunk_has_finish(chunk: &Value) -> bool {
+    chunk
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(|choices| {
+            choices.iter().any(|c| {
+                c.get("finish_reason")
+                    .is_some_and(|f| !f.is_null())
+            })
+        })
+}
+
 /// Merge a later (possibly partial) stream usage chunk into the
 /// accumulated usage: nonzero fields win, zeros never erase counts an
 /// earlier chunk already reported.
@@ -7773,6 +7954,10 @@ fn stream_response_pump(
         // not answered, and forwarding those frames makes the turn look
         // successful downstream (the live instance logged 32k of them).
         let mut saw_output = false;
+        // A finish_reason chunk or the wire's terminal marker: without
+        // either, EOF after output is a truncated answer, not a
+        // complete one, and must not close as clean [DONE].
+        let mut saw_finish = false;
         // Frames held back until the stream proves it carries output: usage
         // and role frames arrive before the first token, and replaying them
         // for a stream that then dies would leak a half-turn to the client.
@@ -7914,12 +8099,25 @@ fn stream_response_pump(
                         // the pump finishes now instead of waiting out a
                         // full idle window for a close that may never come.
                         let terminal = up.is_terminal(&ev);
+                        if terminal {
+                            saw_finish = true;
+                        }
                         for mut chunk in up.translate(&ev, &model) {
+                            normalize_usage_numbers(&mut chunk);
+                            if chunk_has_finish(&chunk) {
+                                saw_finish = true;
+                            }
                             if value_has_output(&chunk) {
                                 progress_chunks += 1;
                             }
                             let u = crate::state::usage_from_value(&chunk);
-                            if !include_usage {
+                            // include_usage is an OpenAI stream_options
+                            // knob; Claude/Responses usage is protocol,
+                            // not opt-in, and stripping it zeroed their
+                            // message_delta/completed usage.
+                            if !include_usage
+                                && matches!(inbound, Format::OpenAI | Format::Completions)
+                            {
                                 if let Some(obj) = chunk.as_object_mut() {
                                     obj.remove("usage");
                                 }
@@ -7953,7 +8151,7 @@ fn stream_response_pump(
                                     // answering at all.
                                     buffered_bytes = buffered_bytes
                                         .saturating_add(json_len(&chunk));
-                                    if buffered.len() >= 64
+                                    if buffered.len() >= 4096
                                         || buffered_bytes > crate::sse::MAX_SSE_EVENT_BYTES
                                     {
                                         failure = Some((
@@ -8026,6 +8224,18 @@ fn stream_response_pump(
                     break;
                 }
             }
+        }
+
+        if failure.is_none()
+            && !timed_out
+            && upstream_status == 200
+            && saw_output
+            && !saw_finish
+        {
+            failure = Some((
+                "upstream_stream_truncated",
+                "upstream stream ended without a finish reason".to_string(),
+            ));
         }
 
         // Retention cap or upstream error event: same honest signal as
@@ -8234,7 +8444,9 @@ fn stream_response_pump(
                     "omniroute_estimated": true
                 }
             });
-            if include_usage {
+            if include_usage
+                || matches!(inbound, Format::Claude | Format::OpenAIResponses)
+            {
                 for frame in down.emit(&usage_chunk) {
                     let _ = send_downstream(&tx, frame, disconnect_grace).await;
                 }
@@ -8333,6 +8545,7 @@ async fn accumulate_stream_json(
     let stream_started = std::time::Instant::now();
     let mut last_progress = stream_started;
     let mut saw_output = false;
+    let mut saw_finish = false;
     let mut eof_flushed = false;
 
     // Nothing is downstream yet on this path, so expiry is a plain 504 the
@@ -8389,7 +8602,13 @@ async fn accumulate_stream_json(
                 return Err(ApiError::new(502, message));
             }
             let terminal = up.is_terminal(&ev);
+            if terminal {
+                saw_finish = true;
+            }
             for chunk in up.translate(&ev, &model) {
+                if chunk_has_finish(&chunk) {
+                    saw_finish = true;
+                }
                 if up.overflowed() {
                     return Err(ApiError::new(
                         502,
@@ -8415,6 +8634,12 @@ async fn accumulate_stream_json(
                 break 'fold;
             }
         }
+    }
+    if saw_output && !saw_finish {
+        return Err(ApiError::new(
+            502,
+            "upstream stream ended without a finish reason",
+        ));
     }
     Ok(acc.finish())
 }
@@ -9216,7 +9441,7 @@ mod tests {
 
     #[test]
     fn responses_shape_is_kept_only_for_command_code_chat_configured() {
-        use crate::registry::Format as RegistryFormat;
+        use crate::registry::ProviderFormat as RegistryFormat;
 
         assert_eq!(
             keep_responses_shape_for_command_code(
@@ -10680,7 +10905,7 @@ mod strip_historical_reasoning_tests {
         mark_system_cacheable, normalize_tool_content, sort_tool_definitions,
         strip_historical_reasoning,
     };
-    use crate::registry::Format as ProvFormat;
+    use crate::registry::ProviderFormat as ProvFormat;
     use serde_json::json;
 
     /// A past turn's chain-of-thought must not reach the upstream: models
@@ -10847,7 +11072,7 @@ mod strip_historical_reasoning_tests {
 #[cfg(test)]
 mod normalize_assistant_tool_calls_for_chat_tests {
     use super::normalize_assistant_tool_calls_for_chat;
-    use crate::registry::Format as ProvFormat;
+    use crate::registry::ProviderFormat as ProvFormat;
     use serde_json::json;
 
     #[test]
@@ -11021,7 +11246,7 @@ mod strip_stateful_history_tests {
     use super::openrouter_body_is_missing_model;
     use super::strip_stateful_history;
     use crate::errors::ApiError;
-    use crate::registry::{Format as ProvFormat, Registry, RegistryEntry};
+    use crate::registry::{ProviderFormat as ProvFormat, Registry, RegistryEntry};
     use serde_json::{json, Value};
 
     /// The stateful assistant-history shape an agent client replays: a Responses
@@ -13094,9 +13319,32 @@ mod reasoning_only_output {
             {"type":"image_url","image_url":{"url":"data:image/svg+xml;base64,AA==","detail":"high"}}]}]});
         assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Claude, "anthropic", &svg).is_some());
         assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, "gemini", &svg).is_some());
+        // Strict tool schema (additionalProperties:false) is accepted
+        // on the Gemini lane; only a schema-valued additionalProperties
+        // refuses, naming the actual parameter.
         let schema = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
             "tools":[{"type":"function","function":{"name":"f","parameters":
-                {"type":"object","additionalProperties":false}}}]});
-        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, "gemini", &schema).is_some());
+                {"type":"object","additionalProperties":false,
+                 "properties":{"additionalProperties":{"type":"string"}}}}}]});
+        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, "gemini", &schema).is_none());
+        let schema_valued = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":
+                {"type":"object","additionalProperties":{"type":"string"}}}}]});
+        let e = unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, "gemini", &schema_valued).unwrap();
+        assert_eq!(e.param.as_deref(), Some("tools"));
+        assert!(e.message.contains("additionalProperties"), "{}", e.message);
+        let rf = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "response_format":{"type":"json_schema","json_schema":{"name":"x","schema":
+                {"type":"object","additionalProperties":{"type":"string"}}}}});
+        let e = unsupported_param_for_wire(Format::OpenAI, ProvFormat::Gemini, "gemini", &rf).unwrap();
+        assert_eq!(e.param.as_deref(), Some("response_format"));
+        // Anthropic server tools refuse cross-wire; background:true 400s.
+        let server_tool = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"web_search_20250305","name":"web_search"}]});
+        assert!(unsupported_param_for_wire(Format::Claude, ProvFormat::OpenAI, "openai", &server_tool).is_some());
+        assert!(unsupported_param_for_wire(Format::Claude, ProvFormat::Claude, "anthropic", &server_tool).is_none());
+        let bg = json!({"model":"m","input":"hi","background":true});
+        let e = unsupported_param_for_wire(Format::OpenAIResponses, ProvFormat::OpenAI, "openai", &bg).unwrap();
+        assert_eq!(e.param.as_deref(), Some("background"));
     }
 }

@@ -20,6 +20,7 @@ pub fn error_type_for(status: u16) -> (&'static str, &'static str) {
         413 => ("invalid_request_error", "context_length_exceeded"),
         422 => ("invalid_request_error", "unprocessable_entity"),
         429 => ("rate_limit_error", "rate_limit_exceeded"),
+        529 => ("overloaded_error", "overloaded_error"),
         499 => ("invalid_request_error", "client_disconnected"),
         501 => ("server_error", "not_implemented"),
         500 => ("server_error", "internal_error"),
@@ -116,6 +117,54 @@ impl ApiError {
             upstream_request_id: None,
             details: None,
         }
+    }
+
+
+    /// Named constructors for the common statuses. Prefer these over
+    /// `ApiError::new(<magic number>, …)` at call sites: the status
+    /// cannot drift from the intent the name states, and a typo'd
+    /// number no longer compiles into a wrong-but-plausible error.
+    /// Each is exactly `Self::new(status, message)` — same type/code
+    /// mapping, same bounding — so migrating a call site is a pure
+    /// rename. Migrate fix-when-touching; do not sweep the tree.
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(400, message)
+    }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(401, message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(403, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(404, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(409, message)
+    }
+
+    pub fn unprocessable_entity(message: impl Into<String>) -> Self {
+        Self::new(422, message)
+    }
+
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self::new(429, message)
+    }
+
+    pub fn internal_error(message: impl Into<String>) -> Self {
+        Self::new(500, message)
+    }
+
+    pub fn bad_gateway(message: impl Into<String>) -> Self {
+        Self::new(502, message)
+    }
+
+    pub fn service_unavailable(message: impl Into<String>) -> Self {
+        Self::new(503, message)
     }
 
     /// 400 naming the offending/unsupported request parameter.
@@ -338,6 +387,8 @@ impl ApiError {
         match format {
             Format::Claude => json!({
                 "type": "error",
+                // Anthropic puts request_id at the top level.
+                "request_id": self.request_id,
                 "error": {
                     "type": anthropic_error_type(self.status, &self.etype),
                     "message": self.message,
@@ -997,6 +1048,32 @@ mod tests {
                 !has_terminal_quota_code(code, etype),
                 "expected ({code:?}, {etype:?}) not to be a terminal quota code"
             );
+        }
+    }
+
+
+    #[test]
+    fn named_constructors_match_magic_number_new() {
+        // Migration to a named constructor must be a pure rename:
+        // status, type, code and message identical to ApiError::new.
+        let cases: [(ApiError, u16); 10] = [
+            (ApiError::bad_request("m"), 400),
+            (ApiError::unauthorized("m"), 401),
+            (ApiError::forbidden("m"), 403),
+            (ApiError::not_found("m"), 404),
+            (ApiError::conflict("m"), 409),
+            (ApiError::unprocessable_entity("m"), 422),
+            (ApiError::too_many_requests("m"), 429),
+            (ApiError::internal_error("m"), 500),
+            (ApiError::bad_gateway("m"), 502),
+            (ApiError::service_unavailable("m"), 503),
+        ];
+        for (named, status) in cases {
+            let magic = ApiError::new(status, "m");
+            assert_eq!(named.status, status);
+            assert_eq!(named.etype, magic.etype);
+            assert_eq!(named.code, magic.code);
+            assert_eq!(named.message, magic.message);
         }
     }
 

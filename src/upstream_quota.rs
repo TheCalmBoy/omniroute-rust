@@ -1430,6 +1430,15 @@ async fn call(
         .header("user-agent", "omniroute-rust")
         .timeout(std::time::Duration::from_secs(20));
     for (k, v) in headers {
+        // Egress/relay headers ride along, but never over the lane's
+        // own authorization/accept/user-agent (credential drift twin
+        // of the opencode_quota guard).
+        if ["authorization", "accept", "user-agent"]
+            .iter()
+            .any(|own| k.eq_ignore_ascii_case(own))
+        {
+            continue;
+        }
         req = req.header(k, v);
     }
     if let Some(body) = body {

@@ -1751,10 +1751,7 @@ fn mask_proxy_url_error(error: &reqwest::Error) -> String {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    crate::time::now_ms()
 }
 
 // ── HTTP surface ──────────────────────────────────────────────────────────────

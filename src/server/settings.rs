@@ -517,12 +517,8 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     }
 
     let p = &settings.proxy_defaults;
-    if !crate::router::combo::is_known_strategy(&p.default_strategy) {
-        errors.push(format!(
-            "proxy_defaults.default_strategy: unknown strategy \"{}\" (expected one of {})",
-            p.default_strategy,
-            crate::router::combo::accepted_strategy_names()
-        ));
+    if let Some(error) = crate::router::combo::strategy_write_error(&p.default_strategy) {
+        errors.push(format!("proxy_defaults.default_strategy: {error}"));
     }
     if p.sticky_session_window_seconds > 86_400 {
         errors.push("proxy_defaults.sticky_session_window_seconds: must be at most 86400".into());

@@ -24,18 +24,18 @@
 - Defaults: `127.0.0.1:20129`, data dir `~/.omniroute-rust`. Data dir override: `OMNIROUTE_DATA_DIR`, then `DATA_DIR` (first wins) — except a `DATA_DIR` pointing at the TypeScript gateway's dir (`~/.omniroute` or any dir with `storage.sqlite`) is ignored with a warning, so a TS-exported `DATA_DIR` cannot import TS providers into a fresh Rust install. Nothing seeds provider connections: a fresh data dir starts with zero. Never point a local or benchmark run at the live data dir.
 - `omniroute stop` reads `$DATA_DIR/omniroute.pid`; set the same data dir as the process you intend to stop.
 - Config layering (first wins): process environment, then `.env` in `$DATA_DIR` -> `~/.omniroute-rust` -> cwd (`OMNIROUTE_ADMIN_PASSWORD`/`OMNIROUTE_HISTORY_RETENTION_DAYS` are process-env only); credentials in `$DATA_DIR/provider-credentials.json`, tuning in `$DATA_DIR/omniroute.toml`. Do not create `.env` in the repo.
-- `/v1/*` requires a Bearer key when `OMNIROUTE_API_KEY` or a dashboard-issued key is configured; management endpoints use a dashboard `sess_*` session or an admin key. The first dashboard password is `CHANGEME` until changed (`OMNIROUTE_ADMIN_PASSWORD` can pin it); it only logs in from loopback, real passwords persist as PBKDF2-HMAC-SHA256, and startup warns when inference is open (no API key). Every request passes a Host allowlist (`OMNIROUTE_ALLOWED_HOSTS` for extra names; a syntactic Bearer header does not skip it) plus a cross-origin CSRF guard. Change it; never commit or echo it.
+- `/v1/*` inference always requires a Bearer key (`OMNIROUTE_API_KEY` or a dashboard-issued key) or an operator session — a fresh install with no key refuses inference while loopback dashboard/login still works; management endpoints use a dashboard `sess_*` session or an admin key. The first dashboard password is `CHANGEME` until changed (`OMNIROUTE_ADMIN_PASSWORD` can pin it); it only logs in from loopback, real passwords persist as PBKDF2-HMAC-SHA256, and startup warns when no API key is configured yet or `OMNIROUTE_ADMIN_PASSWORD` pins the password. Every request passes a Host allowlist (`OMNIROUTE_ALLOWED_HOSTS` for extra names; a syntactic Bearer header does not skip it) plus a cross-origin CSRF guard. Change it; never commit or echo it.
 
 ## Deploy
 
-- `deploy/README.md` documents the service; unit template `deploy/omniroute-rust.service`, service name `omniroute-rust`.
+- `packaging/arch/README.md` documents install/service operation; unit templates `packaging/arch/omniroute-rust.service` (packaged) and `deploy/omniroute-rust.service` (WSL example), service name `omniroute-rust`.
 - The repo template is a WSL user-service example; do not assume it matches the live host's unit or paths. Inspect the live unit before changing it.
 - Production host/IP, SSH port, and credentials are out-of-band. Never write them into the repo, commit messages, tests, examples, or this file. Build release, install the binary, restart the service, then check `/healthz` and `/dashboard`.
 
 ## Git and privacy
 
 - Check `git config user.name` / `user.email` before committing and use the repository owner's configured identity. Never commit with a machine-local identity such as `user@local` or `user@hostname`.
-- Conventional Commits in English, imperative: `type(scope): summary` (for example `fix(opencode): ...`). Put the reason in the body. One logical change per commit; run `cargo test` first. Docs may be bilingual (`README_zh.md`, `docs/zh/`), but commit messages stay English.
+- Conventional Commits in English, imperative: `type(scope): summary` (for example `fix(opencode): ...`). Put the reason in the body. One logical change per commit; run `cargo test` first. Docs are English-only (owner decision, 2026-12-22); do not add translated copies that drift.
 - Version lives in `Cargo.toml`; release tags are `vX.Y.Z`. Do not bump the version or add/move tags unless asked.
 - The repository is public. Treat every commit, tag, branch, PR, issue, test fixture, and example as public.
 - Never commit or paste production IPs/hostnames, SSH ports, deployment URLs, tokens, cookies, API keys, provider credentials, dashboard sessions/password hashes, `$DATA_DIR` contents, or request logs containing secrets. Use `<gateway-host>`, `<ssh-port>`, `<api-key>` placeholders.

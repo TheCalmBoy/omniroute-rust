@@ -100,8 +100,9 @@ pub fn cloudflare_ai_base(base: Option<&str>, account_id: Option<&str>) -> Optio
 /// meaning "nothing stored" (parity `getOpenAICompatibleType`, upstream
 /// `open-sse/services/provider.ts:52-82`).
 ///
-/// Only `Responses` maps onto a distinct wire `Format`
-/// (`Format::OpenAIResponses`); everything else stays on `Format::OpenAI` for
+/// Only `Responses` maps onto a distinct wire `ProviderFormat`
+/// (`ProviderFormat::OpenAIResponses`); everything else stays on
+/// `ProviderFormat::OpenAI` for
 /// now, but the resolved value is kept on `RegistryEntry` so the URL builder
 /// can key off the embeddings / audio / images / custom-json endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -210,9 +211,12 @@ pub fn get_openai_compatible_type(
     StoredCompatApiType::Chat
 }
 
-/// Wire format spoken by the provider upstream.
+/// Wire format spoken by the provider upstream. Named distinctly
+/// from the inbound `crate::format::Format`: the two enums share
+/// variant names, so an unqualified `Format` was ambiguous at
+/// every import site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Format {
+pub enum ProviderFormat {
     OpenAI,
     OpenAIResponses,
     Claude,
@@ -253,13 +257,13 @@ pub fn build_openai_compatible_url(
     format!("{normalized}{path}")
 }
 
-impl Format {
+impl ProviderFormat {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Format::OpenAI => "openai",
-            Format::OpenAIResponses => "openai-responses",
-            Format::Claude => "claude",
-            Format::Gemini => "gemini",
+            ProviderFormat::OpenAI => "openai",
+            ProviderFormat::OpenAIResponses => "openai-responses",
+            ProviderFormat::Claude => "claude",
+            ProviderFormat::Gemini => "gemini",
         }
     }
 
@@ -273,6 +277,11 @@ impl Format {
         }
     }
 }
+
+/// Compatibility alias for the pre-rename name. The seed table in
+/// `build_static_registry` still spells `Format::…`; migrate those
+/// lines when the table is next touched, then delete this alias.
+pub type Format = ProviderFormat;
 
 /// Where the credential goes (parity with `authHeader` variants).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,7 +304,7 @@ pub enum AuthType {
 pub struct RegistryEntry {
     pub id: String,
     pub aliases: Vec<String>,
-    pub format: Format,
+    pub format: ProviderFormat,
     pub base_url: String,
     pub auth_header: AuthHeader,
     pub auth_type: AuthType,
@@ -337,9 +346,38 @@ pub struct RegistryEntry {
     pub requires_base_url: bool,
 }
 
+impl RegistryEntry {
+    /// Honest seed classification for catalog surfaces: a provider with
+    /// no seeded models is a probe-able hint (add a credential, then
+    /// probe/sync discovers the real roster), never a fake model list.
+    /// Every registered provider classifies into exactly one of these;
+    /// `seed_classification_covers_every_provider` pins that.
+    pub fn seed_classification(&self) -> &'static str {
+        if !self.default_models.is_empty() {
+            "seeded"
+        } else if self.requires_base_url {
+            "operator-supplied"
+        } else {
+            "probeable-hint"
+        }
+    }
+
+    /// Human label for `seed_classification`, for catalog UIs to render
+    /// as-is instead of inventing copy per surface.
+    pub fn seed_label(&self) -> &'static str {
+        match self.seed_classification() {
+            "seeded" => "Seeded models",
+            "operator-supplied" => {
+                "Operator-supplied endpoint — set its base URL, then probe/sync to discover models"
+            }
+            _ => "No seeded models — add a key and probe/sync to discover models",
+        }
+    }
+}
+
 fn entry(
     id: &str,
-    format: Format,
+    format: ProviderFormat,
     base_url: &str,
     auth_header: AuthHeader,
     models: &[&str],
@@ -941,8 +979,6 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
     caps
 }
 
-/// Build the static registry table (146 plain-HTTP API-key providers extracted
-/// from the original ~240-entry registry; the rest need oauth/cookie/web
 /// Build the static registry table: HTTP API-key providers plus Codex and
 /// Antigravity subscription OAuth. Other providers may still need cookie/web
 /// executors, stdio/websocket transports, custom key headers or non-HTTP
@@ -988,7 +1024,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     e.url_suffix = "?beta=true";
     e.extra_headers
         .push(("anthropic-version".into(), "2023-06-01".into()));
-    e.aliases = vec!["claude".into(), "anthropic".into()];
+    e.aliases = vec!["claude".into()];
     v.push(e);
 
     let mut e = entry(
@@ -1011,7 +1047,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     // executors. Oauth here only bought the OAuth breaker profile
     // (fixed 60s rate-limit cooldown instead of honouring Retry-After).
     e.auth_type = AuthType::ApiKey;
-    e.aliases = vec!["gpt".into(), "openai".into()];
+    e.aliases = vec!["gpt".into()];
     v.push(e);
 
     let mut e = entry(
@@ -1034,7 +1070,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.z.ai/api/coding/paas/v4/chat/completions",
         AuthHeader::Bearer,
-        &["glm-4.6", "glm-4.5", "glm-4.5-air", "glm-4.5-flash"],
+        &["glm-4.6", "glm-4.5", "glm-4.5-air"],
     );
     e.aliases = vec!["zhipu".into(), "bigmodel".into()];
     v.push(e);
@@ -1080,7 +1116,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://openrouter.ai/api/v1",
         AuthHeader::Bearer,
-        &["openrouter/free", "auto"],
+        &["openrouter/free"],
     );
     e.extra_headers.push((
         "HTTP-Referer".into(),
@@ -1266,7 +1302,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     // and a representable key header (bearer/authorization/x-api-key/none). Deliberately
     // excluded: oauth/cookie/web executors, stdio/websocket bases, custom key headers
     // (oneminai/ideogram), and unsupported formats (cursor/kiro/clova/magnific-image/custom).
-    let mut e = entry("agentrouter", Format::Claude, "https://agentrouter.org/v1/messages", AuthHeader::XApiKey, &["gpt-5.6-sol", "claude-opus-4-8", "claude-opus-5"]);
+    let mut e = entry("agentrouter", Format::Claude, "https://agentrouter.org/v1/messages", AuthHeader::XApiKey, &["gpt-5.6-sol"]);
     e.extra_headers.push(("anthropic-version".into(), "2023-06-01".into()));
     e.chat_path = Some("".into());
     v.push(e);
@@ -1275,7 +1311,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://apihub.agnes-ai.com/v1/chat/completions",
         AuthHeader::Bearer,
-        &["agnes-2.0-flash", "agnes-2.5-flash"],
+        &[],
     ));
     v.push(entry(
         "ai21",
@@ -1332,15 +1368,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.airforce/v1/chat/completions",
         AuthHeader::Bearer,
-        &[
-            "x-ai/grok-3",
-            "x-ai/grok-2-1212",
-            "anthropic/claude-3.7-sonnet",
-            "qwen/qwen3-32b",
-            "moonshot/kimi-k2.6",
-            "google/gemini-2.5-flash",
-            "deepseek/deepseek-v3",
-        ],
+        &[],
     );
     e.aliases = vec!["af".into()];
     v.push(e);
@@ -1359,7 +1387,6 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         &[
             "Baichuan4-Turbo",
             "Baichuan4-Air",
-            "Baichuan4",
             "Baichuan3-Turbo",
             "Baichuan3-Turbo-128k",
         ],
@@ -1378,7 +1405,6 @@ fn build_static_registry() -> Vec<RegistryEntry> {
             "ernie-4.5-turbo-vl",
             "ernie-4.5-21b-a3b",
             "ernie-4.5-0.3b",
-            "ernie-4.0-8k",
             "ernie-4.0-turbo-128k",
             "ernie-4.0-turbo-8k",
             "ernie-3.5-8k",
@@ -1414,39 +1440,8 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         AuthHeader::Bearer,
         &[
             "auto:free",
-            "claude-opus-4.7",
-            "claude-sonnet-4.6",
-            "claude-haiku-4.5",
-            "gpt-5.5",
-            "gpt-5.4",
-            "gpt-5.4-mini",
-            "gpt-5.4-nano",
-            "grok-4.3",
-            "grok-4.20",
-            "gemini-3.1-pro-preview",
-            "gemini-3-flash-preview",
-            "gemini-3.1-flash-lite-preview",
-            "gemma-4-31b-it",
-            "gemma-4-26b-a4b-it",
-            "deepseek-v3.2",
-            "kimi-k2.6",
-            "kimi-k2.5",
-            "glm-5.1",
-            "glm-5",
-            "mimo-v2.5-pro",
-            "mimo-v2.5",
             "minimax-m3",
-            "minimax-m2.7",
-            "minimax-m2.5",
-            "llama-4-maverick",
-            "llama-4-scout",
-            "llama-3.3-70b-instruct",
-            "qwen3.6-plus",
-            "mistral-large-2512",
-            "mistral-medium-3.1",
-            "mistral-small-2603",
-            "nemotron-3-super-120b-a12b",
-        ],
+            ],
     );
     e.aliases = vec!["bzl".into()];
     v.push(e);
@@ -1476,30 +1471,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.bluesminds.com/v1/chat/completions",
         AuthHeader::Bearer,
-        &[
-            "gpt-4o",
-            "gpt-4o-mini",
-            "gpt-4.1",
-            "gpt-4.1-mini",
-            "gpt-4.1-nano",
-            "claude-sonnet-4-5",
-            "claude-haiku-4-5",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-exp",
-            "deepseek-reasoner",
-            "deepseek-chat",
-            "qwen-plus",
-            "qwen-turbo",
-            "kimi-k2",
-            "kimi-k2-thinking",
-            "glm-4.7",
-            "glm-4-flash",
-            "minimax-m2.5",
-            "claude-opus-4-5",
-            "gemini-2.5-pro",
-            "grok-3",
-            "qwen-max",
-        ],
+        &[],
     );
     e.aliases = vec!["bm".into()];
     v.push(e);
@@ -1524,7 +1496,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.cerebras.ai/v1/chat/completions",
         AuthHeader::Bearer,
-        &["gpt-oss-120b", "gemma-4-31b", "zai-glm-4.7"],
+        &["gpt-oss-120b", "gemma-4-31b"],
     ));
     v.push(entry(
         "charm-hyper",
@@ -1803,14 +1775,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://router.huggingface.co/v1/chat/completions",
         AuthHeader::Bearer,
-        &[
-            "meta-llama/llama-3.1-8b-instruct",
-            "meta-llama/llama-3.2-11b-instruct",
-            "mistralai/mistral-7b-instruct",
-            "google/gemma-2-9b-it",
-            "Qwen/Qwen2.5-7B-Instruct",
-            "deepseek-ai/DeepSeek-V3",
-        ],
+        &[],
     );
     e.aliases = vec!["hf".into()];
     v.push(e);
@@ -1819,16 +1784,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.hyperbolic.xyz/v1/chat/completions",
         AuthHeader::Bearer,
-        &[
-            "Qwen/QwQ-32B",
-            "deepseek-ai/DeepSeek-R1",
-            "deepseek-ai/DeepSeek-V3",
-            "meta-llama/Llama-3.3-70B-Instruct",
-            "meta-llama/Llama-3.2-3B-Instruct",
-            "Qwen/Qwen2.5-72B-Instruct",
-            "Qwen/Qwen2.5-Coder-32B-Instruct",
-            "NousResearch/Hermes-3-Llama-3.1-70B",
-        ],
+        &[],
     );
     e.aliases = vec!["hyp".into()];
     v.push(e);
@@ -1839,7 +1795,6 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         AuthHeader::Bearer,
         &[
             "4.0Ultra",
-            "generalv3.5",
             "max-32k",
             "generalv3",
             "pro-128k",
@@ -1961,7 +1916,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.longcat.chat/openai/v1/chat/completions",
         AuthHeader::Bearer,
-        &["LongCat-2.0"],
+        &[],
     );
     e.aliases = vec!["lc".into()];
     v.push(e);
@@ -2113,7 +2068,6 @@ fn build_static_registry() -> Vec<RegistryEntry> {
             "deepseek-ai/deepseek-v4-flash-0731",
             "meta/muse-glimmer-30b",
             "poolside/laguna-xs-2.1",
-            "google/gemma-4-31b-it",
             "google/diffusiongemma-26b-a4b-it",
             "nvidia/nemotron-3-ultra-550b-a55b",
             "nvidia/nemotron-3-super-120b-a12b",
@@ -2258,7 +2212,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.reka.ai/v1/chat/completions",
         AuthHeader::Bearer,
-        &["reka-flash-3", "reka-flash", "reka-edge-2603"],
+        &["reka-flash"],
     ));
     let mut e = entry(
         "sambanova",
@@ -2325,7 +2279,6 @@ fn build_static_registry() -> Vec<RegistryEntry> {
             "step-3.5-flash",
             "step-3.5-flash-2603",
             "step-1o-turbo-vision",
-            "step-1v",
         ],
     ));
     v.push(entry(
@@ -2657,11 +2610,7 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         Format::OpenAI,
         "https://api.mistral.ai/v1",
         AuthHeader::Bearer,
-        &[
-            "mistral-large-latest",
-            "mistral-small-latest",
-            "codestral-latest",
-        ],
+        &[],
     ));
 
     v.push(entry(
@@ -3936,44 +3885,17 @@ mod tests {
         );
     }
 
-    /// No registry default model may be marked retired/discontinued in
-    /// the free-catalog baseline unless allowlisted here with a reason.
-    /// The baseline flag records a free offer ending, which is not by
-    /// itself an upstream model retirement: paid catalog seeds stay,
-    /// but each such provider is named so a new one cannot slip in.
-    /// The first default is the probe model, so it gets the stricter
-    /// rule: when the baseline has any active model for the provider,
-    /// the probe default must not be a discontinued one.
+    /// No registry seed model may be marked discontinued in the
+    /// free-catalog baseline. Discontinued seeds were pruned (owner
+    /// decision): a provider whose seeds all went is a probe-able
+    /// hint, not a stale model list. This fails when a baseline
+    /// refresh retires a seeded model, so seeds get gardened instead
+    /// of drifting.
     #[test]
-    fn no_registry_default_model_is_retired_in_baseline() {
-        const ALLOWLIST: &[(&str, &str)] = &[
-            ("agentrouter", "claude seeds are paid catalog rows; gpt-5.6-sol probes first"),
-            ("agnes", "paid provider; baseline retired the free offer, no active baseline model"),
-            ("api-airforce", "aggregator paid catalog seeds; free offer discontinued"),
-            ("baichuan", "Baichuan4 seed kept for paid keys; free offer discontinued"),
-            ("baidu", "ernie-4.0-8k seed kept for paid keys; free offer discontinued"),
-            ("bazaarlink", "aggregator paid catalog seeds; auto:free probes first"),
-            ("bluesminds", "aggregator paid catalog seeds; free offer discontinued"),
-            ("cerebras", "zai-glm-4.7 seed kept behind active gpt-oss-120b probe default"),
-            ("glm", "glm-4.5-flash seed kept for paid keys; free offer discontinued"),
-            ("huggingface", "router catalog seeds; free offer discontinued"),
-            ("hyperbolic", "paid provider catalog seeds; free offer discontinued"),
-            ("iflytek", "generalv3.5 seed kept for paid keys; 4.0Ultra probes first"),
-            ("longcat", "paid provider; baseline retired the free offer, no active baseline model"),
-            ("mistral", "mistral-*-latest are live paid ids; free offer discontinued"),
-            ("nvidia", "gemma seed kept behind active defaults; free offer discontinued"),
-            ("openrouter", "auto is the paid router; probes special-case it to openrouter/free"),
-            ("reka", "paid provider catalog seeds; free offer discontinued"),
-            ("stepfun", "step-1v seed kept behind current step-3.x defaults"),
-        ];
+    fn no_registry_seed_model_is_discontinued_in_baseline() {
         let baseline = crate::free_catalog::baseline();
         let mut discontinued: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut has_active: HashMap<&str, bool> = HashMap::new();
         for provider in &baseline.providers {
-            has_active.insert(
-                provider.id.as_str(),
-                provider.models.iter().any(|m| m.status == "active" && m.disabled_by.is_none()),
-            );
             discontinued.insert(
                 provider.id.as_str(),
                 provider
@@ -3984,52 +3906,50 @@ mod tests {
                     .collect(),
             );
         }
-        let mut allowlist_used: Vec<&str> = Vec::new();
         for entry in static_registry() {
             let Some(retired) = discontinued.get(entry.id.as_str()) else {
                 continue;
             };
-            for (index, model) in entry.default_models.iter().enumerate() {
-                if !retired.contains(&model.as_str()) {
-                    continue;
-                }
+            for model in &entry.default_models {
                 assert!(
-                    ALLOWLIST.iter().any(|(id, _)| *id == entry.id),
-                    "{}/{model} is discontinued in the baseline and not allowlisted",
-                    entry.id
-                );
-                if !allowlist_used.contains(&entry.id.as_str()) {
-                    allowlist_used.push(entry.id.as_str());
-                }
-                assert!(
-                    index > 0 || !has_active.get(entry.id.as_str()).copied().unwrap_or(false),
-                    "{}/{model} is the probe default but discontinued while the baseline has an active model",
+                    !retired.contains(&model.as_str()),
+                    "{}/{model} is discontinued in the baseline; prune the seed",
                     entry.id
                 );
             }
         }
-        for (id, reason) in ALLOWLIST {
-            assert!(!reason.is_empty(), "{id} allowlist entry needs a reason");
+    }
+
+    /// Every registered provider carries an honest seed classification,
+    /// and zero-model providers are labelled probe-able hints (or
+    /// operator-supplied), never seeded. A new seed entry that fits no
+    /// class, or a label drift, fails here.
+    #[test]
+    fn seed_classification_covers_every_provider() {
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for entry in static_registry() {
+            let class = entry.seed_classification();
             assert!(
-                allowlist_used.contains(&id),
-                "{id} allowlisted but no longer seeds a discontinued default; drop the entry"
+                matches!(class, "seeded" | "probeable-hint" | "operator-supplied"),
+                "{} classified {class}",
+                entry.id
             );
+            assert!(!entry.seed_label().is_empty(), "{} has no seed label", entry.id);
+            if entry.default_models.is_empty() {
+                assert_ne!(class, "seeded", "{} seeds nothing but claims seeded", entry.id);
+            } else {
+                assert_eq!(class, "seeded", "{} seeds models but is {class}", entry.id);
+            }
+            if entry.requires_base_url && entry.default_models.is_empty() {
+                assert_eq!(class, "operator-supplied", "{}", entry.id);
+            }
+            *counts.entry(class).or_default() += 1;
         }
-        // Groq's retired llamas are the regression this guards: every
-        // groq default must be an active baseline model.
-        let groq = static_registry().iter().find(|e| e.id == "groq").unwrap();
-        let groq_active: Vec<&str> = baseline
-            .providers
-            .iter()
-            .find(|p| p.id == "groq")
-            .unwrap()
-            .models
-            .iter()
-            .filter(|m| m.status == "active")
-            .map(|m| m.id.as_str())
-            .collect();
-        for model in &groq.default_models {
-            assert!(groq_active.contains(&model.as_str()), "groq/{model} not active in baseline");
+        // All three classes are real today; a class emptying out means
+        // the label contract changed and catalog copy must follow.
+        for class in ["seeded", "probeable-hint", "operator-supplied"] {
+            assert!(counts.get(class).copied().unwrap_or(0) > 0, "no {class} providers");
         }
     }
+
 }

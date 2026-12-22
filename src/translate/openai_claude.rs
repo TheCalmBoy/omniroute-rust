@@ -126,10 +126,20 @@ pub fn claude_request_to_openai(body: &Value) -> Value {
     if let Some(thinking) = body.get("thinking") {
         match thinking.get("type").and_then(|v| v.as_str()) {
             Some("enabled") => {
-                out["reasoning"] = json!({
+                let mut reasoning = json!({
                     "enabled": true,
                     "max_tokens": thinking.get("budget_tokens").cloned().unwrap_or(json!(1024)),
                 });
+                // Effort and budget are independent knobs; dropping
+                // effort when a budget was present lost the depth ask.
+                if let Some(effort) = body
+                    .pointer("/output_config/effort")
+                    .and_then(Value::as_str)
+                {
+                    reasoning["effort"] = json!(effort);
+                    out["reasoning_effort"] = json!(effort);
+                }
+                out["reasoning"] = reasoning;
             }
             // Adaptive thinking (newer Claude models) carries its depth in
             // `output_config.effort`, not a token budget; dropping it turned
@@ -483,11 +493,33 @@ pub fn flatten_content(v: &Value) -> String {
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        Value::Object(_) => v
-            .get("text")
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .to_string(),
+        Value::Object(_) => {
+            if let Some(text) = v.get("text").and_then(|t| t.as_str()) {
+                return text.to_string();
+            }
+            // Server-tool results (web_search_tool_result & kin) carry
+            // a content array of titled links, no text field: flatten
+            // to title/url lines instead of dropping the result.
+            match v.get("content") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .filter_map(|item| {
+                        let title = item.get("title").and_then(|t| t.as_str());
+                        let url = item.get("url").and_then(|t| t.as_str());
+                        let text = item.get("text").and_then(|t| t.as_str());
+                        match (title, url, text) {
+                            (Some(t), Some(u), _) => Some(format!("{t} ({u})")),
+                            (_, Some(u), _) => Some(u.to_string()),
+                            (_, _, Some(t)) => Some(t.to_string()),
+                            _ => None,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Some(other) => flatten_content(other),
+                None => String::new(),
+            }
+        }
         _ => String::new(),
     }
 }
@@ -572,12 +604,20 @@ pub fn openai_response_to_claude(oai: &Value, model: &str) -> Value {
         .and_then(Value::as_i64)
         .unwrap_or(0)
         .clamp(0, prompt_tokens.max(0));
+    let cache_write_tokens = usage
+        .pointer("/prompt_tokens_details/cache_creation_tokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        .clamp(0, (prompt_tokens - cached_tokens).max(0));
     let mut claude_usage = json!({
-        "input_tokens": prompt_tokens - cached_tokens,
+        "input_tokens": prompt_tokens - cached_tokens - cache_write_tokens,
         "output_tokens": usage.get("completion_tokens").cloned().unwrap_or(json!(0)),
     });
     if cached_tokens > 0 {
         claude_usage["cache_read_input_tokens"] = json!(cached_tokens);
+    }
+    if cache_write_tokens > 0 {
+        claude_usage["cache_creation_input_tokens"] = json!(cache_write_tokens);
     }
     let id = oai
         .get("id")
@@ -1331,8 +1371,11 @@ pub fn claude_response_to_openai(cl: &Value, model: &str) -> Value {
         "completion_tokens": output,
         "total_tokens": prompt_tokens + output,
     });
-    if cache_read > 0 {
-        openai_usage["prompt_tokens_details"] = json!({"cached_tokens": cache_read});
+    if cache_read > 0 || cache_write > 0 {
+        openai_usage["prompt_tokens_details"] = json!({
+            "cached_tokens": cache_read,
+            "cache_creation_tokens": cache_write,
+        });
     }
     let id = cl
         .get("id")

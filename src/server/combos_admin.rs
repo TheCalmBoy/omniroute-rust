@@ -130,11 +130,8 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
     // turns this into a 400); combos already on disk keep booting through
     // the load-time warn + `priority` fallback.
     if let Some(strategy) = combo.strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !crate::router::combo::is_known_strategy(strategy) {
-            return Err(format!(
-                "unknown strategy \"{strategy}\" (expected one of {})",
-                crate::router::combo::accepted_strategy_names()
-            ));
+        if let Some(error) = crate::router::combo::strategy_write_error(strategy) {
+            return Err(error);
         }
     }
     if let Some(description) = &combo.description {
@@ -433,8 +430,9 @@ pub struct ManagedCombo {
     /// Operator note shown on the combo row (display only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
-    /// priority | round-robin | fill-first | weighted | random | least-used |
-    /// p2c | cost-optimized | lkgp | auto
+    /// priority | round-robin | weighted | random | least-used | p2c |
+    /// cost-optimized | context-optimized | lkgp | smart (legacy
+    /// spellings in stored rows migrate at routing time)
     #[serde(default)]
     pub strategy: Option<String>,
     /// `provider` or `provider/model` entries, in failover order
@@ -1022,11 +1020,19 @@ mod validation_tests {
         bad.strategy = Some("bogus".into());
         let err = validate_combo(&bad).expect_err("unknown strategy must be rejected");
         assert!(err.contains("unknown strategy"), "{err}");
-        // TS-parity aliases and canonical names pass.
-        for ok in ["cache-optimized", "quota-weighted", "reset-aware", "context-optimized", "smart", "decision"] {
+        // Canonical names pass; collapsed legacy names are rejected
+        // with the honest replacement named (saved combos keep
+        // routing through migration, writes must spell it canonically).
+        for ok in ["context-optimized", "smart", "priority", "round-robin"] {
             let mut good = combo("coding", vec![step("alpha/m")]);
             good.strategy = Some(ok.into());
             assert!(validate_combo(&good).is_ok(), "{ok}");
+        }
+        for legacy in ["cache-optimized", "quota-share", "decision", "fill-first", "auto"] {
+            let mut old = combo("coding", vec![step("alpha/m")]);
+            old.strategy = Some(legacy.into());
+            let err = validate_combo(&old).expect_err("legacy strategy must be rejected on write");
+            assert!(err.contains("collapsed"), "{legacy}: {err}");
         }
         // Fusion stays rejected: it is a multi-call dispatch, not a name
         // this gateway can honour by ordering alone.

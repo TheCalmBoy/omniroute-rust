@@ -1286,7 +1286,10 @@ pub async fn provider_connections_list(
 /// background cadence. A dashboard connection starts with an empty model list,
 /// so the operator would otherwise see no models until the next TTL round.
 pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnection) {
-    if !conn.enabled {
+    // OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE=false means no dialing without
+    // being asked: the immediate create/edit sync honours it too, not
+    // just the periodic background round. Manual sync-models remains.
+    if !conn.enabled || !state.config.provider_sync_auto_update {
         return;
     }
     let state = state.clone();
@@ -1302,6 +1305,48 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
             }
         }
     });
+}
+
+
+/// Admin API keys are scoped management automation: they must not arm
+/// an internal (loopback/LAN/metadata) provider endpoint. Creating or
+/// enabling a connection with `allowInternal`/`allowInternalTokenUrl`
+/// newly true — or newly enabling an already-opted-in internal
+/// connection — requires an operator session or the master key, the
+/// same tier as minting keys. Editing an already-armed connection
+/// without changing that state stays allowed.
+pub(crate) fn internal_arming_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    before: Option<&ProviderConnection>,
+    after: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    fn armed(conn: &ProviderConnection) -> bool {
+        conn.enabled
+            && ((conn.allow_internal_effective()
+                && conn
+                    .base_url
+                    .as_deref()
+                    .is_some_and(crate::server::providers_admin::url_host_is_internal))
+                || (conn.allow_internal_token_url
+                    && conn
+                        .oauth
+                        .token_url()
+                        .is_some_and(crate::server::providers_admin::url_host_is_internal)))
+    }
+    let newly_opted_in = (after.allow_internal_effective()
+        && !before.is_some_and(|b| b.allow_internal_effective()))
+        || (after.allow_internal_token_url
+            && !before.is_some_and(|b| b.allow_internal_token_url));
+    let newly_armed = armed(after) && !before.is_some_and(armed);
+    if newly_opted_in || newly_armed {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "allowing an internal provider endpoint (allowInternal)",
+        )?;
+    }
+    Ok(())
 }
 
 /// `POST /v1/provider-connections` — add/upsert
@@ -1397,10 +1442,8 @@ pub async fn provider_connections_create(
     if conn.id.is_empty() {
         conn.id = format!("conn-{}", crate::server::security::random_id(8));
     }
-    let previous_provider = state
-        .provider_connections
-        .get(&conn.id)
-        .map(|c| c.provider);
+    let before_conn = state.provider_connections.get(&conn.id);
+    let previous_provider = before_conn.as_ref().map(|c| c.provider.clone());
     let is_new = previous_provider.is_none();
     if is_new {
         // Priority is stamped only by the reorder endpoint; a create body
@@ -1410,24 +1453,12 @@ pub async fn provider_connections_create(
     if is_new {
         inherit_hidden_models(&state, &mut conn, requested_hidden);
         inherit_sibling_endpoint(&state, &mut conn);
-        // New connections are PublicOnly unless the operator explicitly
-        // opted into an internal base (or inherited a sibling endpoint
-        // that already carries that opt-in).
+        // New connections are PublicOnly unless this request explicitly
+        // opts into an internal base. A sibling's opt-in never spreads:
+        // one operator-approved internal endpoint must not silently
+        // authorize clones of it.
         if conn.allow_internal.is_none() {
-            conn.allow_internal = Some(
-                conn.base_url
-                    .as_deref()
-                    .is_some_and(crate::server::providers_admin::url_host_is_internal)
-                    && state
-                        .provider_connections
-                        .all_unmasked()
-                        .iter()
-                        .any(|other| {
-                            other.provider == conn.provider
-                                && other.base_url == conn.base_url
-                                && other.allow_internal_effective()
-                        }),
-            );
+            conn.allow_internal = Some(false);
         }
     } else {
         if let Some(explicit) = requested_hidden {
@@ -1455,6 +1486,9 @@ pub async fn provider_connections_create(
         } else {
             conn.allow_internal_inferred = false;
         }
+    }
+    if let Err(e) = internal_arming_gate(&state, &headers, before_conn.as_ref(), &conn) {
+        return e.into();
     }
     if let Some(base) = conn.base_url.clone() {
         if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
@@ -1731,6 +1765,9 @@ pub async fn provider_connections_update(
         || before.chat_path != conn.chat_path
         || before.model_list != conn.model_list
         || before.enabled != conn.enabled;
+    if let Err(e) = internal_arming_gate(&state, &headers, Some(&before), &conn) {
+        return e.into();
+    }
     if let Some(base) = conn.base_url.clone() {
         if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
             &base,
@@ -1873,12 +1910,8 @@ pub(crate) fn inherit_sibling_endpoint(state: &Arc<AppState>, conn: &mut Provide
     if blank(&conn.chat_path) {
         conn.chat_path = pick(&|s| s.chat_path.clone());
     }
-    if conn.allow_internal.is_none() {
-        conn.allow_internal = siblings
-            .iter()
-            .find(|s| s.base_url == conn.base_url)
-            .map(|s| s.allow_internal_effective());
-    }
+    // The endpoint shape inherits; the internal opt-in does not. The
+    // caller stamps PublicOnly unless this request explicitly opted in.
 }
 
 /// Register/refresh a connection in the live registry + credential overlay.
@@ -1930,6 +1963,27 @@ pub fn apply_connection(
                 ));
             }
         }
+    }
+    // Cloudflare Workers AI: the registry base is an {account_id}
+    // placeholder, so a connection without an account id (in baseUrl
+    // or the accountId field) can only fail later at sync/chat. Refuse
+    // an enabled save up front, like the requires-base-url siblings;
+    // a disabled draft may still be stored stepwise and repaired.
+    if conn.enabled
+        && state
+            .registry
+            .get(&conn.provider)
+            .is_some_and(|e| e.id == "cloudflare-ai")
+        && crate::registry::cloudflare_ai_base(
+            conn.base_url.as_deref(),
+            conn.account_id.as_deref(),
+        )
+        .is_none()
+    {
+        return Err(
+            "provider 'cloudflare-ai' needs its account id before saving: set the accountId field or a baseUrl like https://api.cloudflare.com/client/v4/accounts/<account-id>/ai/v1"
+                .to_string(),
+        );
     }
     if let Some(base) = conn.base_url.as_deref() {
         let policy = if conn.enabled {
@@ -2774,7 +2828,7 @@ fn positive_i64(value: Option<&serde_json::Value>) -> Option<i64> {
 }
 
 fn metadata_from_model(
-    format: crate::registry::Format,
+    format: crate::registry::ProviderFormat,
     value: &serde_json::Value,
 ) -> crate::registry::ModelMetadata {
     let limit = value.get("limit");
@@ -2911,14 +2965,14 @@ fn metadata_from_model(
 
 /// Parse ids and the optional capability records returned by `/models`.
 pub(crate) fn parse_models_list_with_metadata(
-    format: crate::registry::Format,
+    format: crate::registry::ProviderFormat,
     body: &serde_json::Value,
 ) -> (
     Vec<String>,
     std::collections::HashMap<String, crate::registry::ModelMetadata>,
 ) {
     let mut metadata = std::collections::HashMap::new();
-    if format == crate::registry::Format::Gemini {
+    if format == crate::registry::ProviderFormat::Gemini {
         let models: Vec<(String, serde_json::Value)> = body
             .get("models")
             .and_then(|m| m.as_array())
@@ -3066,7 +3120,7 @@ fn probe_wire_entry(
     provider: &str,
     model: &str,
     entry: &crate::registry::RegistryEntry,
-) -> (crate::registry::RegistryEntry, crate::registry::Format) {
+) -> (crate::registry::RegistryEntry, crate::registry::ProviderFormat) {
     let format = state.format_for_model(provider, model);
     let mut wire_entry = entry.clone();
     wire_entry.format = format;
@@ -3084,21 +3138,21 @@ fn probe_wire_entry(
 /// probe then reports a broken connection that is in fact healthy.
 const PROBE_MAX_TOKENS: u32 = 256;
 
-fn probe_body(format: crate::registry::Format, model: &str) -> Value {
+fn probe_body(format: crate::registry::ProviderFormat, model: &str) -> Value {
     match format {
-        crate::registry::Format::Claude => json!({
+        crate::registry::ProviderFormat::Claude => json!({
             "model": model, "stream": false, "max_tokens": PROBE_MAX_TOKENS,
             "messages": [{"role": "user", "content": "ping"}]
         }),
-        crate::registry::Format::Gemini => json!({
+        crate::registry::ProviderFormat::Gemini => json!({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
             "generationConfig": {"maxOutputTokens": PROBE_MAX_TOKENS}
         }),
-        crate::registry::Format::OpenAIResponses => json!({
+        crate::registry::ProviderFormat::OpenAIResponses => json!({
             "model": model, "stream": false, "max_output_tokens": PROBE_MAX_TOKENS,
             "input": "ping"
         }),
-        crate::registry::Format::OpenAI => json!({
+        crate::registry::ProviderFormat::OpenAI => json!({
             "model": model, "stream": false, "max_tokens": PROBE_MAX_TOKENS,
             "messages": [{"role": "user", "content": "ping"}]
         }),
@@ -3403,7 +3457,7 @@ pub async fn probe_connection_with_model(
 /// answer it can inspect for a bare status.
 fn sanitize_non_stream_probe_options(
     body: &mut serde_json::Value,
-    _wire_format: crate::registry::Format,
+    _wire_format: crate::registry::ProviderFormat,
 ) {
     if let Some(obj) = body.as_object_mut() {
         obj.insert("stream".to_string(), serde_json::Value::Bool(false));
@@ -4023,7 +4077,7 @@ pub async fn provider_connections_sync_models(
         }
     };
     let format = if subscription {
-        crate::registry::Format::OpenAI
+        crate::registry::ProviderFormat::OpenAI
     } else {
         entry.format
     };
@@ -4504,6 +4558,49 @@ mod tests {
     }
 
     #[test]
+    fn admin_key_cannot_arm_internal_endpoint_but_operator_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let mut conn = ProviderConnection {
+            id: "c1".into(),
+            provider: "ollama".into(),
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            allow_internal: Some(true),
+            enabled: true,
+            ..Default::default()
+        };
+        let err = internal_arming_gate(&state, &admin_headers, None, &conn).unwrap_err();
+        assert_eq!(err.status, 403);
+        // Operator session passes; already-armed edit by admin key passes;
+        // enabling a disabled opted-in connection does not.
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(internal_arming_gate(&state, &op_headers, None, &conn).is_ok());
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &conn).is_ok());
+        let mut disabled = conn.clone();
+        disabled.enabled = false;
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&disabled), &conn).is_err());
+        conn.allow_internal = Some(false);
+        assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_ok());
+    }
+
+    #[test]
     fn batch_visibility_body_parsing_is_strict() {
         let ok = parse_batch_visibility(&json!({
             "action": "hide",
@@ -4742,7 +4839,7 @@ mod tests {
 
     #[test]
     fn cloudflare_catalogue_parses_chat_tasks_only() {
-        use crate::registry::Format;
+        use crate::registry::ProviderFormat as Format;
         let body = serde_json::json!({"success": true, "result": [
             {"name": "@cf/meta/llama-3.1-8b-instruct-fp8-fast",
              "task": {"name": "Text Generation"},
@@ -4823,7 +4920,7 @@ mod tests {
 
     #[test]
     fn models_list_parses_all_three_wire_shapes() {
-        use crate::registry::Format;
+        use crate::registry::ProviderFormat as Format;
         let openai = serde_json::json!({"data": [{"id": "a"}, {"id": "b"}, {}]});
         assert_eq!(parse_models_list_with_metadata(Format::OpenAI, &openai).0, vec!["a", "b"]);
         let claude = serde_json::json!({"data": [{"id": "c"}]});
@@ -4835,7 +4932,7 @@ mod tests {
 
     #[test]
     fn models_list_preserves_provider_capability_metadata() {
-        use crate::registry::Format;
+        use crate::registry::ProviderFormat as Format;
         let body = serde_json::json!({"data": [{
             "id": "custom-long",
             "contextWindow": 1048576,
@@ -4860,7 +4957,7 @@ mod tests {
 
     #[test]
     fn models_list_parses_output_tools_and_structured_metadata() {
-        use crate::registry::Format;
+        use crate::registry::ProviderFormat as Format;
         // models.dev-shaped modalities object + explicit flags.
         let body = serde_json::json!({"data": [{
             "id": "painter",
@@ -5369,9 +5466,9 @@ mod tests {
     #[test]
     fn probe_body_allows_a_reasoning_model_to_answer() {
         for format in [
-            crate::registry::Format::OpenAI,
-            crate::registry::Format::Claude,
-            crate::registry::Format::OpenAIResponses,
+            crate::registry::ProviderFormat::OpenAI,
+            crate::registry::ProviderFormat::Claude,
+            crate::registry::ProviderFormat::OpenAIResponses,
         ] {
             let body = probe_body(format, "m");
             let used = body
@@ -5384,7 +5481,7 @@ mod tests {
                 "probe budget must leave room for reasoning, got {used} for {format:?}"
             );
         }
-        let gemini = probe_body(crate::registry::Format::Gemini, "m");
+        let gemini = probe_body(crate::registry::ProviderFormat::Gemini, "m");
         let used = gemini
             .pointer("/generationConfig/maxOutputTokens")
             .and_then(|t| t.as_u64())
@@ -5424,6 +5521,32 @@ mod tests {
             allow_internal_inferred: false,
             allow_internal_token_url: false,
         }
+    }
+
+    #[test]
+    fn cloudflare_without_account_id_is_refused_at_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let mut conn = ProviderConnection {
+            id: "c-cf".into(),
+            provider: "cloudflare-ai".into(),
+            api_key: Some("fake-key".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        let err = apply_connection(&state, &mut conn)
+            .expect_err("enabled cloudflare-ai without account id must be refused");
+        assert!(err.contains("accountId"), "{err}");
+        // With the account id field it saves; disabled drafts may be
+        // stored stepwise without one.
+        conn.account_id = Some("abc123".into());
+        apply_connection(&state, &mut conn).expect("accountId makes it saveable");
+        conn.account_id = None;
+        conn.enabled = false;
+        apply_connection(&state, &mut conn).expect("disabled draft may be stored");
     }
 
     /// compat-placeholder-base-url-rejection (`requireCompatibleBaseUrl` parity):

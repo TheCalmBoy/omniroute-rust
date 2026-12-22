@@ -214,7 +214,7 @@ fn strip_data_uri(s: &str) -> &str {
 /// Gemini part -> OpenAI content block. Inline media becomes a data URI; file
 /// media keeps its URI. Dispatch is on the mime prefix, so video and audio stay
 /// first-class instead of being coerced to `image_url`.
-pub fn gemini_media_to_open_ai(part: &Value) -> Option<Value> {
+pub fn gemini_media_to_openai(part: &Value) -> Option<Value> {
     let (inline, raw) = media_data(part);
     let raw = raw?.as_object()?;
     let mime = raw

@@ -13,6 +13,11 @@ services:
     build:
       context: .
       dockerfile: Containerfile
+      args:
+        # Bake the build identity into --version: export
+        # OMNIROUTE_BUILD_ID=$(git rev-parse --short=12 HEAD) before
+        # building, or the binary honestly reports "unknown".
+        OMNIROUTE_BUILD_ID: "${OMNIROUTE_BUILD_ID:-}"
     image: localhost/omniroute-rust:latest
     container_name: omniroute
     restart: unless-stopped

@@ -15,7 +15,7 @@
 //! Credentials: `$DATA_DIR/provider-credentials.json` (same schema as the
 //! original) + `<PROVIDER>_API_KEY` env vars. Runtime tuning: `$DATA_DIR/omniroute.toml`.
 
-use crate::registry::{AuthType, Format, Registry};
+use crate::registry::{AuthType, ProviderFormat, Registry};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,6 +29,39 @@ pub fn is_usable_api_key(value: &str) -> bool {
         && !value.contains("placeholder")
         && !value.contains("change-me")
         && !value.contains("changeme")
+}
+
+pub fn is_usable_master_key(value: &str) -> bool {
+    let value = value.trim();
+    if value.chars().count() < 16 || !is_usable_api_key(value) {
+        return false;
+    }
+    let lower = value.to_ascii_lowercase();
+    if lower.contains("...") || lower.contains("xxx") || lower.contains("***") {
+        return false;
+    }
+    let body = lower.strip_prefix("sk-").unwrap_or(&lower);
+    let mut chars = body.chars();
+    match chars.next() {
+        Some(first) => chars.any(|c| c != first),
+        None => false,
+    }
+}
+
+pub fn usable_master_key(value: Option<String>) -> Option<String> {
+    match value {
+        Some(key) if is_usable_master_key(&key) => Some(key.trim().to_string()),
+        Some(key) if !key.trim().is_empty() => {
+            tracing::warn!(
+                "OMNIROUTE_API_KEY is a placeholder or too short (<16 chars, repeated/xxx/... pattern); treating it as unset — inference is NOT closed by it, set a real random master key"
+            );
+            eprintln!(
+                "[SECURITY] WARNING: OMNIROUTE_API_KEY is a placeholder or too short; treating it as unset — set a real random master key (16+ chars)"
+            );
+            None
+        }
+        _ => None,
+    }
 }
 
 pub fn is_usable_base_url(value: &str) -> bool {
@@ -96,8 +129,9 @@ pub struct ProviderTuning {
 #[derive(Debug, Clone, Default, serde::Deserialize, serde::Serialize)]
 pub struct ComboConfig {
     pub name: String,
-    /// strategy id (priority|round-robin|fill-first|weighted|random|
-    /// least-used|p2c|cost-optimized|auto|lkgp|...)
+    /// strategy id (priority|round-robin|weighted|random|least-used|
+    /// p2c|cost-optimized|context-optimized|lkgp|smart; legacy
+    /// spellings migrate)
     pub strategy: Option<String>,
     /// entries are `provider` or `provider/model`
     pub providers: Vec<String>,
@@ -1052,8 +1086,23 @@ impl Config {
             TomlFile::default()
         };
 
+        // An explicitly set but invalid PORT must fail loudly: silently
+        // falling back to 20129 leaves every client dialing the port
+        // the operator asked for while the gateway listens elsewhere.
+        let env_port = match (port_override, env_get("PORT")) {
+            (None, Some(raw)) => Some(
+                raw.trim()
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("invalid PORT {raw:?}: expected 1..=65535")
+                    })?,
+            ),
+            _ => None,
+        };
         let port = port_override
-            .or_else(|| env_num(&env_get, "PORT"))
+            .or(env_port)
             .or(toml_file.server.port)
             .unwrap_or(DEFAULT_PORT);
 
@@ -1272,7 +1321,7 @@ impl Config {
             port,
             max_body_bytes,
             data_dir,
-            api_key: env_get("OMNIROUTE_API_KEY"),
+            api_key: usable_master_key(env_get("OMNIROUTE_API_KEY")),
             // Both spellings work for the timeout group: the bare upstream
             // names and the OMNIROUTE_-prefixed forms every other knob
             // uses. The prefixed form wins when both are set.
@@ -1536,10 +1585,10 @@ impl Config {
             .unwrap_or(AuthType::ApiKey)
     }
 
-    pub fn format_for(&self, reg: &Registry, provider: &str) -> Format {
+    pub fn format_for(&self, reg: &Registry, provider: &str) -> ProviderFormat {
         reg.get(provider)
             .map(|e| e.format)
-            .unwrap_or(Format::OpenAI)
+            .unwrap_or(ProviderFormat::OpenAI)
     }
 }
 
@@ -1566,6 +1615,17 @@ pub fn known_provider_ids() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_master_keys_are_unset() {
+        for bad in ["sk-...", "sk-xxxx-xxxx-xxxx", "sk-aaaaaaaaaaaaaaaa", "short", "your-api-key-here-1234"] {
+            assert!(!is_usable_master_key(bad), "{bad}");
+            assert_eq!(usable_master_key(Some(bad.to_string())), None, "{bad}");
+        }
+        assert!(is_usable_master_key("sk-live-9f27c1a84bd04e2f"));
+        assert_eq!(usable_master_key(None), None);
+        assert_eq!(usable_master_key(Some("  ".into())), None);
+    }
 
     #[test]
     fn env_file_parsing() {
@@ -1620,7 +1680,7 @@ mod tests {
         let env_path = dir.path().join(".env");
         std::fs::write(
             &env_path,
-            "OMNIROUTE_API_KEY=sk-master\nZAI_API_KEY=z-key\nPORT=21234\n",
+            "OMNIROUTE_API_KEY=sk-master-test-key-0123456789\nZAI_API_KEY=z-key\nPORT=21234\n",
         )
         .unwrap();
         // Pin the process-env layer to empty: ambient variables would
@@ -1629,8 +1689,24 @@ mod tests {
         let cfg = Config::load_with_process_env(dir.path().to_path_buf(), None, &|_| None)
             .unwrap();
         assert_eq!(cfg.port, 21234);
-        assert_eq!(cfg.api_key.as_deref(), Some("sk-master"));
+        assert_eq!(cfg.api_key.as_deref(), Some("sk-master-test-key-0123456789"));
         assert_eq!(cfg.api_key_for("zai").as_deref(), Some("z-key"));
+    }
+
+    #[test]
+    fn invalid_port_env_fails_instead_of_falling_back() {
+        let dir = tempfile::tempdir().unwrap();
+        for raw in ["99999", "0", "abc"] {
+            let env = |k: &str| (k == "PORT").then(|| raw.to_string());
+            let err = Config::load_with_process_env(dir.path().to_path_buf(), None, &env)
+                .unwrap_err();
+            assert!(err.to_string().contains("invalid PORT"), "{raw}: {err}");
+        }
+        // An explicit --port override wins and the env value is unused.
+        let env = |k: &str| (k == "PORT").then(|| "99999".to_string());
+        let cfg = Config::load_with_process_env(dir.path().to_path_buf(), Some(20130), &env)
+            .unwrap();
+        assert_eq!(cfg.port, 20130);
     }
 
     #[test]

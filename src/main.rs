@@ -47,20 +47,24 @@ enum Command {
     },
     /// Show gateway status (pid + health)
     Status {
-        #[arg(long, default_value_t = omniroute_rust::config::DEFAULT_PORT)]
-        port: u16,
+        /// TCP port (defaults: --port > pidfile > PORT env > 20129)
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Stop a running gateway (pidfile)
     Stop,
     /// List models from a running gateway
     Models {
-        #[arg(long, default_value_t = omniroute_rust::config::DEFAULT_PORT)]
-        port: u16,
+        /// TCP port (defaults: --port > pidfile > PORT env > 20129)
+        #[arg(long)]
+        port: Option<u16>,
     },
-    /// List providers from a running gateway
+    /// List providers from a running gateway (needs management auth:
+    /// OMNIROUTE_API_KEY set to the master key, or an admin key)
     Providers {
-        #[arg(long, default_value_t = omniroute_rust::config::DEFAULT_PORT)]
-        port: u16,
+        /// TCP port (defaults: --port > pidfile > PORT env > 20129)
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Show configured combos (from the local config file)
     Combos,

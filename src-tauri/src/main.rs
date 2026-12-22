@@ -128,6 +128,7 @@ fn port() -> (u16, Option<String>) {
 /// margin. The shell pins this exact value into the child's environment
 /// so a `.env` layer cannot make the gateway drain longer than the
 /// shell waits before SIGKILL.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn stop_grace(raw: Option<&str>) -> Duration {
     let secs = raw
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -606,6 +607,11 @@ impl Supervisor {
         };
         if let Some(mut child) = child {
             if owned {
+                // SIGTERM via kill(1) is Unix-only; on other platforms
+                // there is no graceful signal to send a child we own,
+                // so fall through to the wait + hard kill below instead
+                // of shelling a command that cannot exist there.
+                #[cfg(unix)]
                 if Command::new("kill")
                     .arg("-TERM")
                     .arg(child.id().to_string())
@@ -614,11 +620,17 @@ impl Supervisor {
                 {
                     eprintln!("[omniroute-gui] kill -TERM {} failed", child.id());
                 }
+                // No signal was sent off Unix, so waiting out the
+                // drain grace there only hangs quit before the hard
+                // kill; go straight to it.
+                #[cfg(unix)]
                 let grace = stop_grace(
                     std::env::var("OMNIROUTE_SHUTDOWN_GRACE_SECONDS")
                         .ok()
                         .as_deref(),
                 );
+                #[cfg(not(unix))]
+                let grace = Duration::ZERO;
                 let deadline = Instant::now() + grace;
                 while Instant::now() < deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
@@ -1008,7 +1020,19 @@ fn show_window(app: &tauri::AppHandle) {
 }
 
 fn main() {
-    let hidden = std::env::args().any(|a| a == "--hidden");
+    // Identity flags answer without launching the GUI, so a bug report
+    // can name the shell build (parity with the gateway's --version).
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("omniroute-gui {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("omniroute-gui {} — OmniRoute desktop shell", env!("CARGO_PKG_VERSION"));
+        println!("usage: omniroute-gui [--hidden] [--version] [--help]");
+        return;
+    }
+    let hidden = args.iter().any(|a| a == "--hidden");
     let (port, port_warning) = port();
     if let Some(w) = &port_warning {
         eprintln!("[omniroute-gui] {w}");

@@ -170,5 +170,5 @@ agent 请求的绝大部分体积是**历史**，而历史有三类「更廉价�
 |---|---|
 | [`docs/reports/lrc-benchmark-2026-10-22.md`](reports/lrc-benchmark-2026-10-22.md) | 真实语料实测：各档节省率、门禁通过率、语料构成 |
 | [`docs/reports/compression-strategy-2026-10-22.md`](reports/compression-strategy-2026-10-22.md) | 压缩策略总纲：对标 rtk、既有六档体检、上限论证 |
-| [`docs/BENCHMARK.md`](BENCHMARK.md) / [`docs/zh/BENCHMARK.md`](zh/BENCHMARK.md) | 网关吞吐/延迟基准 |
+| [`docs/BENCHMARK.md`](BENCHMARK.md) | 网关吞吐/延迟基准 |
 | [`docs/PARITY.md`](PARITY.md) | 与上游 OmniRoute 的功能对等表 |

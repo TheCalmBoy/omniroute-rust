@@ -132,5 +132,11 @@ pub async fn count_tokens(
     let tokens =
         crate::compression::estimate::estimate_value_tokens_official(&Value::Object(subset))
             .max(1);
-    (axum::http::StatusCode::OK, axum::Json(json!({ "input_tokens": tokens }))).into_response()
+    // Labelled estimate: this is a local count, not Anthropic's exact
+    // count_tokens answer, and the client must be able to tell.
+    (
+        axum::http::StatusCode::OK,
+        axum::Json(json!({ "input_tokens": tokens, "omniroute_estimated": true })),
+    )
+        .into_response()
 }

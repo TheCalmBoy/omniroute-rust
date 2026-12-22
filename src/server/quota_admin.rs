@@ -261,7 +261,9 @@ fn usage_rows(
         // inventing traffic the tracker never recorded.
         // Untracked is null, never fake zero; observed header/usage
         // windows fill the aggregate when no local budget tracks it.
-        let observed = ratelimit.observed_windows(provider, now);
+        // Per-account observed usage: provider totals copied into
+        // every row triple-counted multi-account providers.
+        let observed = ratelimit.observed_windows_for_account(provider, connection_id, now);
         let observed_used = |limit: &str| {
             observed
                 .iter()
@@ -277,7 +279,14 @@ fn usage_rows(
                 None => Value::Null,
             }
         };
+        let learned_cooling_ms =
+            ratelimit.cooldown_remaining_for_account(provider, connection_id, now);
         let (verdict, retry_after_ms) = match tracker.check(provider, connection_id, now) {
+            // Local budget allows but a learned/header cooldown is
+            // live: say so instead of `allowed`.
+            Verdict::Allowed if learned_cooling_ms > 0 => {
+                ("learned-cooling".to_string(), learned_cooling_ms)
+            }
             Verdict::Allowed => ("allowed".to_string(), 0),
             Verdict::Exhausted {
                 limit,
@@ -318,18 +327,37 @@ fn usage_rows(
                         "name": name, "kind": kind, "unit": unit,
                         "used": used_v, "limit": limit_v, "remaining": remaining,
                         "remainingPercent": if limit_v > 0.0 { (remaining / limit_v * 100.0).clamp(0.0, 100.0) } else { 100.0 },
+                        "limitLower": Value::Null,
+                        "limitUpper": Value::Null,
+                        "confidence": Value::Null,
+                        "learned": false,
                         "source": "local",
                     }))
                 }).collect()
             }
             None => Vec::new(),
         };
-        // Learned/header windows the local budgets do not cover.
+        // Learned windows: only a real stated ceiling (limitUpper)
+        // becomes a limit window — a usage floor presented as `limit`
+        // fabricated 12 limits from 10 requests. Contract fields
+        // (limitUpper incl. null, confidence, learned flag) survive
+        // the merge: when a local budget already covers the binding
+        // window, the learned fields merge into that one row instead
+        // of a duplicate row or a silent drop.
         for window in &observed {
-            if window["limitLower"].is_null() {
+            if window["learned"] != true {
                 continue;
             }
-            if windows.iter().any(|w| w["name"] == window["name"]) {
+            if let Some(existing) = windows
+                .iter_mut()
+                .find(|w| w["name"] == window["name"])
+            {
+                if let Some(object) = existing.as_object_mut() {
+                    object.insert("limitLower".into(), window["limitLower"].clone());
+                    object.insert("limitUpper".into(), window["limitUpper"].clone());
+                    object.insert("confidence".into(), window["confidence"].clone());
+                    object.insert("learned".into(), json!(true));
+                }
                 continue;
             }
             windows.push(json!({
@@ -337,11 +365,13 @@ fn usage_rows(
                 "kind": "learned",
                 "unit": window["unit"],
                 "used": window["used"],
-                "limit": window["limitLower"],
+                "limit": window["limitUpper"],
+                "limitLower": window["limitLower"],
                 "limitUpper": window["limitUpper"],
                 "remaining": Value::Null,
                 "remainingPercent": Value::Null,
                 "confidence": window["confidence"],
+                "learned": true,
                 "source": "learned",
             }));
         }
@@ -618,8 +648,12 @@ fn parse_pool(raw: &Value) -> Result<QuotaPool, String> {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct LimitsDoc {
+    /// Echoed by GET for the page; accepted and ignored on PUT so a
+    /// round-tripped document is not refused.
+    #[allow(dead_code)]
+    units: Option<Value>,
     #[serde(alias = "provider_defaults")]
     provider_defaults: BTreeMap<String, Value>,
     windows: BTreeMap<String, Value>,
@@ -632,13 +666,18 @@ struct LimitsDoc {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 struct AccountDoc {
     provider: Option<String>,
     #[allow(dead_code)] // echoed for readability; the roster is authoritative
     name: Option<String>,
     limits: Option<Value>,
     windows: Option<Value>,
+    /// Echoed by GET; accepted and ignored on PUT (round-trip).
+    /// A wrong-shape `accounts: {id: {rpm: 2}}` is now a 400 naming
+    /// the unknown field instead of a silently dropped cap.
+    #[allow(dead_code)]
+    inherits: Option<bool>,
 }
 
 /// Turn the page's document into the tracker's, refusing anything that would
@@ -1128,6 +1167,14 @@ pub async fn reset_post(
         connection_id.as_deref(),
         crate::router::quota::now_ms(),
     );
+    // The escape hatch must escape: circuit cooldowns/breakers for
+    // the same scope clear too, or a lying header keeps the account
+    // bricked after reset (learned state cleared, dispatch still 503).
+    let circuits_cleared = state.circuits.reset_cooldowns(
+        provider.as_deref(),
+        None,
+        connection_id.as_deref(),
+    );
     state.audit(
         "quota.reset",
         format!(
@@ -1143,8 +1190,9 @@ pub async fn reset_post(
             "reset": cleared,
             "provider": provider,
             "connection_id": connection_id,
-            "systems_reset": ["quota_counters", "learned_rate_limits"],
-            "systems_not_reset": ["upstream_anchors", "api_key_spend", "provider_cutoffs_config", "circuit_cooldowns"],
+            "circuits_cleared": circuits_cleared,
+            "systems_reset": ["quota_counters", "learned_rate_limits", "circuit_cooldowns"],
+            "systems_not_reset": ["upstream_anchors", "api_key_spend", "provider_cutoffs_config"],
         })),
     )
         .into_response()
@@ -1370,7 +1418,7 @@ pub async fn upstream_get(
     let mut unknown: Vec<Value> = Vec::new();
     for provider in state.providers_with_keys() {
         let windows = state.ratelimit.observed_windows(&provider, now_u64);
-        if windows.iter().any(|w| !w["limitLower"].is_null()) {
+        if windows.iter().any(|w| w["learned"] == true) {
             learned.push(json!({"provider": provider, "source": "learned", "windows": windows}));
         } else if !readings
             .iter()
@@ -1467,6 +1515,22 @@ mod tests {
         let error =
             doc_from(r#"{ "provider_defaults": { "openai": { "notALimit": 1 } } }"#).unwrap_err();
         assert!(error.contains("unknown limit"), "{error}");
+    }
+
+
+    #[test]
+    fn wrong_shape_account_override_is_refused_not_dropped() {
+        // accounts:{id:{rpm:2}} used to parse as an empty override,
+        // silently dropping the cap (and wiping provider defaults).
+        let error = doc_from(r#"{ "accounts": { "conn-1": { "rpm": 2 } } }"#).unwrap_err();
+        assert!(error.contains("rpm"), "{error}");
+        let error = doc_from(r#"{ "bogus_top_level": {} }"#).unwrap_err();
+        assert!(error.contains("bogus_top_level"), "{error}");
+        // GET round-trip fields stay accepted.
+        assert!(doc_from(
+            r#"{ "units": ["tokens"], "accounts": { "conn-1": { "provider": "openai", "inherits": true } } }"#
+        )
+        .is_ok());
     }
 
     #[test]

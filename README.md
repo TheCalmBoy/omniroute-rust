@@ -13,7 +13,7 @@ simply has no pages for them instead of faking data. See
 [Parity, honestly](#parity-honestly) and [docs/PARITY.md](docs/PARITY.md) for
 the item-by-item comparison.
 
-> 中文文档：[README_zh.md](README_zh.md) · Docs:
+> Docs:
 > [PARITY](docs/PARITY.md) · [PAGES](docs/PAGES.md) ·
 > [BENCHMARK](docs/BENCHMARK.md) · [free-provider catalog](docs/free-provider-catalog.md) ·
 > [upstream quota](docs/upstream-quota.md) · [search & OAuth](docs/search-oauth.md) ·
@@ -105,11 +105,13 @@ your own machine, reachable only by you:
 - **Binds `127.0.0.1:20129` by default.** Changing `HOST`/`--host` to
   `0.0.0.0` exposes it to your network; do that only behind the protections
   below.
-- **Inference is open when no key is configured.** If neither
-  `OMNIROUTE_API_KEY` nor any dashboard-issued API key exists, anyone who can
-  reach the port can spend your provider quota. Startup warns loudly when
-  inference is open. Set `OMNIROUTE_API_KEY` (or issue keys in the dashboard)
-  before binding beyond loopback.
+- **Inference requires an API key.** With neither `OMNIROUTE_API_KEY` nor a
+  dashboard-issued API key, inference (including `/v1/models` and the free
+  lane) is refused with a clear error; the loopback dashboard/login still
+  works so you can create the first key on the API keys page. Placeholder
+  master keys (`sk-...`, `xxx`, repeated characters, under 16 chars) are
+  treated as unset with a loud warning. An operator dashboard session can
+  still call inference (the Playground).
 - **Dashboard password starts as `CHANGEME`** until changed (a banner nags
   until then), and the default only logs in from loopback — remote
   default-password login is refused. Real passwords persist as
@@ -120,6 +122,13 @@ your own machine, reachable only by you:
   allowlisted `Host` (loopback, private/link-local IPs, the bind host,
   CORS-origin hosts, or `OMNIROUTE_ALLOWED_HOSTS`); cross-origin
   state-changing requests are refused unless CORS-allowlisted.
+- **Provider base URLs are public-only by default.** Internal/loopback/LAN
+  endpoints need the per-connection *Allow internal address* opt-in (operator
+  session or master key only; admin API keys cannot arm one, and the opt-in
+  never spreads to sibling accounts or legacy records). At dial time a
+  public hostname resolving to an internal address is refused (DNS
+  rebinding), so a public DDNS name pointing at your LAN will not work even
+  with the opt-in — use the LAN IP or an internal hostname.
 - **No TLS termination.** The gateway speaks plain HTTP. For anything beyond
   loopback, put it behind a TLS-terminating reverse proxy (Caddy, nginx,
   Tailscale, …) and keep the gateway itself on loopback. Session cookies and
@@ -153,7 +162,12 @@ Implemented (gateway core):
   `/v1/responses`, `/v1/models`, embeddings/rerank/moderations; Anthropic
   `/v1/messages` (+ `count_tokens`, a local estimate); image/audio/video/
   music/OCR/files/batches as single-provider passthrough; `/v1/search`.
-  Streaming SSE with stateful OpenAI↔Claude↔Gemini chunk translation.
+  Anthropic message batches (`requests[]`) forward to `/messages/batches`;
+  Gemini embeddings map to `embedContent`/`batchEmbedContents`.
+  Streaming SSE with stateful OpenAI↔Claude↔Gemini chunk translation;
+  stream usage chunks are opt-in (`stream_options.include_usage`, spec
+  default off), and a stream that ends without a finish reason is
+  reported as truncated, not as a clean completion.
 - Combo routing with fallback, circuit breakers, rate-limit queueing,
   quota tracking (local counters, learned limits, shared pools, and
   upstream quota probes where the provider exposes them).
@@ -193,20 +207,27 @@ you add a connection pointing at your local server), the
 Dynamic `openai-compatible-*` / `anthropic-compatible-*` families cover
 arbitrary compatible endpoints. A registered provider does nothing until you
 give it a credential; the dashboard's 352-entry catalog is a directory of
-what *could* be connected, not 352 working integrations.
+what *could* be connected, not 352 working integrations. Providers with no
+seeded models are labelled as such (`seedClassification: "probeable-hint"`,
+or `"operator-supplied"` for local gateways, in `/v1/provider-catalog` and
+`/v1/providers`): add a key and probe/sync discovers the real roster —
+seed lists are never padded with discontinued or guessed models.
 
 **Combos** chain providers/models (steps may also be other combos or
-`auto/*` virtual combos, depth- and cycle-checked) under one of **13
-canonical strategies**: `priority` (failover), `round-robin`, `fill-first`,
-`weighted`, `random`, `least-used`, `p2c`, `cost-optimized`,
-`context-optimized`, `lkgp`, `auto`, `smart`, `decision`. `smart` is
-cache-aware account selection (session/prefix cache affinity + quota
-headroom + load + latency, hard filters first); `decision` is a
-deterministic scorer over request features with an opt-in Artificial
-Analysis quality term. Original names like `cache-optimized`,
-`quota-weighted` and `reset-aware` are accepted as **aliases of `smart`** —
-an approximation, not the original engines; they do not see per-account
-reset times. Rate limiting defaults to 60 RPM / 350 ms min interval / 6
+`auto/*` virtual combos — exactly two, `auto/best` and `auto/free`;
+legacy suffix ids migrate to them — depth- and cycle-checked) under one
+of **10 canonical strategies**: `priority`, `round-robin`, `weighted`,
+`random`, `least-used`, `p2c`, `cost-optimized`, `context-optimized`,
+`lkgp`, `smart`. `smart` is cache-aware account selection
+(session/prefix cache affinity, soft-capped so one account cannot take
+100%, + quota headroom + load + latency, hard filters first). Legacy
+names that promised distinct semantics (`cache-optimized`,
+`quota-share`, `quota-weighted`, `reset-aware`, `decision`,
+`fill-first`, `auto`, …) collapsed onto what they actually did
+(`smart` or `priority`): saved combos keep routing through that
+migration and keep their stored spelling, new writes must use the
+canonical name, and an unknown strategy is an explicit error, never
+silent `priority`. Rate limiting defaults to 60 RPM / 350 ms min interval / 6
 concurrent per connection (API-key providers; local lanes exempt) and
 **queues** requests up to `RATE_LIMIT_MAX_WAIT_MS` instead of failing fast.
 A bare model name is only ever served by that model (a combo declaring it
@@ -220,7 +241,9 @@ offline install whose price catalog has never refreshed, the refusal says
 so and names the fix.
 
 **Free-provider catalog:** an embedded baseline (123 providers / 782 models
-at last generation) merged with an opt-in sync overlay and your local
+at last generation, of which 95 providers / 460 models are active and the
+rest are discontinued rows kept for provenance) merged with an opt-in sync
+overlay and your local
 overrides. It is a hint, not a promise: onboarding discovers models with
 *your* key and probes them before trusting catalog claims, and free-tier
 terms change without notice. See
@@ -291,6 +314,15 @@ omniroute doctor              # config/credentials checkup
 omniroute reset-password [--password X | --password-stdin]
 # Global flags: --output json|table, --api-key, --base-url
 ```
+
+`status`/`models`/`providers` find the running gateway by `--port`, then
+the pidfile's recorded port, then `PORT`, then 20129. `providers` needs
+management auth: set `OMNIROUTE_API_KEY` to the master key (or pass an
+admin key); a dashboard login session cannot be used from the CLI.
+`doctor` exits non-zero on real problems — including a non-loopback bind
+still on the default `CHANGEME` password, group/world-readable secret
+files, an invalid `PORT`, and stored credentials for unknown providers
+or with empty keys.
 
 ## Configuration
 

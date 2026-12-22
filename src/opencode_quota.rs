@@ -220,10 +220,7 @@ pub(crate) fn serial_test_guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 pub fn now_ms() -> u128 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    crate::time::now_ms_u128()
 }
 
 /// Build the usage URL from a provider base (`https://opencode.ai/zen/go/v1`).
@@ -739,6 +736,7 @@ pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
             .no_proxy()
+            .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .redirect(crate::upstream::executor::same_origin_redirect_policy())
             .connect_timeout(std::time::Duration::from_secs(10))
             .build()

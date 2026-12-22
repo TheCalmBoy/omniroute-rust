@@ -156,8 +156,7 @@ pub fn is_subscription_provider(provider: &str) -> bool {
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default().as_millis() as u64
+    crate::time::now_ms()
 }
 
 /// A lock belongs to an account, not a provider: Codex refresh tokens are

@@ -3,8 +3,7 @@
 > Source: `/tmp/omniroute-src` (shallow clone of v3.8.x). The gateway engine
 > lives in `open-sse/`; the HTTP layer is the Next.js App Router
 > (`src/app/api/v1/**`) behind the authz proxy (`src/proxy.ts`); the CLI is
-> `bin/`. This spec drove the Rust rewrite; 中文版见
-> [docs/zh/ORIGINAL-SPEC.md](zh/ORIGINAL-SPEC.md)。
+> `bin/`. This spec drove the Rust rewrite.
 
 ## 1. HTTP API surface
 

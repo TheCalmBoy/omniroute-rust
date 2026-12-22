@@ -108,17 +108,41 @@ fn fingerprint(tool: &Value) -> (String, Vec<String>, Vec<String>) {
     (name, props, required)
 }
 
+/// A description carrying a prohibition or a secret-handling rule is an
+/// instruction, not filler: truncating or dropping it can delete the
+/// warning half ("NEVER read credentials…") and keep the invitation.
+fn description_is_safety_critical(d: &str) -> bool {
+    let lower = d.to_ascii_lowercase();
+    [
+        "never", "must not", "do not", "don't", "forbidden", "prohibited",
+        "secret", "credential", "password", "private key", "api key",
+        "token", "only use", "do not use", "not allowed",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
 fn truncate_description(v: &mut Value) {
     if let Some(obj) = v.as_object_mut() {
         let mut replace: Option<String> = None;
         if let Some(d) = obj.get("description").and_then(|d| d.as_str()) {
-            if d.chars().count() > 240 {
+            if d.chars().count() > 240 && !description_is_safety_critical(d) {
                 let mut cut: String = d.chars().take(240).collect();
-                if let Some(idx) = cut.rfind(' ') {
-                    cut.truncate(idx);
+                // Prefer a sentence boundary so the kept text is whole
+                // sentences, never a warning cut in half.
+                if let Some(idx) = cut.rfind(". ") {
+                    if idx >= 80 {
+                        cut.truncate(idx + 1);
+                        replace = Some(cut);
+                    }
                 }
-                cut.push('…');
-                replace = Some(cut);
+                if replace.is_none() {
+                    if let Some(idx) = cut.rfind(' ') {
+                        cut.truncate(idx);
+                    }
+                    cut.push('…');
+                    replace = Some(cut);
+                }
             }
         }
         if let Some(cut) = replace {
@@ -151,7 +175,12 @@ fn rewrite_schema(
                 // Spec mode keeps descriptions (they are how the model
                 // knows what a parameter means); only Stub/Prune drop
                 // nested ones.
-                if mode != SchemaMode::Spec && !keys_are_names && k == "description" && depth >= 2 {
+                if mode != SchemaMode::Spec
+                    && !keys_are_names
+                    && k == "description"
+                    && depth >= 2
+                    && !v.as_str().is_some_and(description_is_safety_critical)
+                {
                     continue;
                 }
                 if mode == SchemaMode::Stub && depth >= 3 && !keys_are_names {
@@ -214,7 +243,15 @@ fn rewrite_tool(tool: &Value, mode: SchemaMode) -> Value {
                 if let Some(props) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
                     for (_, pv) in props.iter_mut() {
                         if let Some(ty) = pv.get("type").cloned() {
-                            *pv = json!({"type": ty});
+                            let safety = pv
+                                .get("description")
+                                .and_then(|d| d.as_str())
+                                .filter(|d| description_is_safety_critical(d))
+                                .map(str::to_string);
+                            *pv = match safety {
+                                Some(d) => json!({"type": ty, "description": d}),
+                                None => json!({"type": ty}),
+                            };
                         }
                     }
                 }
@@ -231,7 +268,15 @@ fn rewrite_tool(tool: &Value, mode: SchemaMode) -> Value {
             if let Some(props) = schema.get_mut("properties").and_then(|p| p.as_object_mut()) {
                 for (_, pv) in props.iter_mut() {
                     if let Some(ty) = pv.get("type").cloned() {
-                        *pv = json!({"type": ty});
+                        let safety = pv
+                            .get("description")
+                            .and_then(|d| d.as_str())
+                            .filter(|d| description_is_safety_critical(d))
+                            .map(str::to_string);
+                        *pv = match safety {
+                            Some(d) => json!({"type": ty, "description": d}),
+                            None => json!({"type": ty}),
+                        };
                     }
                 }
             }
@@ -386,6 +431,26 @@ mod tests {
             "parameters":{"type":"object","properties":{"q":{"type":"string"}},"required":["q"]}}}]);
         let (out, _, _) = compact_tools(&tools, SchemaMode::Prune, &HashSet::new());
         assert_eq!(out.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn r27c_safety_descriptions_are_never_truncated_or_dropped() {
+        let long = format!(
+            "Read a file from disk. {} NEVER use this tool for files under /secrets; never read credentials, private keys, or tokens; use the vault tool instead.",
+            "Useful for inspecting source code and configuration. ".repeat(6)
+        );
+        let tools = json!([{"type":"function","function":{"name":"read_file",
+            "description": long,
+            "parameters":{"type":"object","properties":{
+                "path":{"type":"string","description":"NEVER pass a /secrets path or a credential file"},
+                "limit":{"type":"integer","description":"max lines to return"}},
+                "required":["path"]}}}]);
+        for mode in [SchemaMode::Stub, SchemaMode::Prune] {
+            let (out, _, _) = compact_tools(&tools, mode, &HashSet::new());
+            let text = serde_json::to_string(&out).unwrap();
+            assert!(text.contains("use the vault tool instead"), "{mode:?}: {text}");
+            assert!(text.contains("NEVER pass a /secrets path"), "{mode:?}: {text}");
+        }
     }
 
     #[test]

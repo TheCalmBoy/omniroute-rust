@@ -68,7 +68,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::free_catalog::{merged_from_data_dir, today_iso, CatalogModel};
-use crate::registry::{AuthHeader, AuthType, Format, RegistryEntry, StoredCompatApiType};
+use crate::registry::{AuthHeader, AuthType, ProviderFormat, RegistryEntry, StoredCompatApiType};
 use crate::router::quota::{LimitSet, PoolMember, QuotaLimits, QuotaPool};
 use crate::server::combos_admin::{validate_combo, ComboTarget, ManagedCombo};
 use crate::server::free_catalog_admin::{
@@ -571,7 +571,7 @@ fn probe_entry(
     RegistryEntry {
         id: connection_provider.to_string(),
         aliases: Vec::new(),
-        format: Format::OpenAI,
+        format: ProviderFormat::OpenAI,
         base_url: base_url.to_string(),
         auth_header: AuthHeader::Bearer,
         auth_type: AuthType::ApiKey,
@@ -590,21 +590,21 @@ fn probe_entry(
     }
 }
 
-fn probe_body(format: Format, model: &str, max_tokens: u32) -> Value {
+fn probe_body(format: ProviderFormat, model: &str, max_tokens: u32) -> Value {
     match format {
-        Format::Claude => json!({
+        ProviderFormat::Claude => json!({
             "model": model, "stream": false, "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": "ping"}]
         }),
-        Format::Gemini => json!({
+        ProviderFormat::Gemini => json!({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
             "generationConfig": {"maxOutputTokens": max_tokens}
         }),
-        Format::OpenAIResponses => json!({
+        ProviderFormat::OpenAIResponses => json!({
             "model": model, "stream": false, "max_output_tokens": max_tokens,
             "input": "ping"
         }),
-        Format::OpenAI => json!({
+        ProviderFormat::OpenAI => json!({
             "model": model, "stream": false, "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": "ping"}]
         }),
@@ -1058,6 +1058,15 @@ async fn run(
         Err(message) => return err(400, message),
     };
     let dry_run = preview_only || req.dry_run;
+    if req.allow_internal && !dry_run {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "allowing an internal provider endpoint (allowInternal)",
+        ) {
+            return e.into();
+        }
+    }
 
     let merged = merged_from_data_dir(&state.config.data_dir);
     let Some(provider) = merged.providers.iter().find(|p| p.id == catalog_id) else {

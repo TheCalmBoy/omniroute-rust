@@ -484,6 +484,12 @@ async fn restore_writes_the_document_and_reports_written_files() {
         written.iter().any(|x| x.as_str() == Some("settings.json")),
         "written should list settings.json: {v}"
     );
+    // The live state was auto-snapshotted before the overwrite, and
+    // that snapshot carries the pre-restore settings.
+    let snap_id = v["pre_restore_snapshot_id"].as_str().expect("snapshot id");
+    let snap_text =
+        std::fs::read_to_string(gw._dir.path().join("backups").join(snap_id)).unwrap();
+    assert!(snap_text.contains(r#"{\"a\":1}"#), "{snap_text}");
 }
 
 #[tokio::test]
