@@ -13,6 +13,14 @@
 //! once after a 401 rejection, persists rotated tokens through
 //! `update_oauth`, and surfaces failures instead of retry-looping or
 //! silently locking the account out. Secrets are never logged.
+//!
+//! Sign-in (acquisition) is the authorization-code flow with PKCE
+//! (S256) and a loopback redirect, for generic connections carrying
+//! `authorizeUrl`/`tokenUrl`/`clientId` metadata and for the two
+//! subscription providers (built-in authorize/token endpoints,
+//! operator-registered client — no client credentials are bundled).
+//! Pending flows live in memory only: single-use `state`, 10-minute
+//! TTL, one per connection. See docs/subscription-providers.md.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -261,10 +269,51 @@ impl OAuthClientConfig {
     }
 }
 
+/// How long a started sign-in may sit in the browser before its
+/// `state` stops being accepted at the callback.
+pub const SIGN_IN_TTL_MS: u64 = 600_000;
+/// Bound on simultaneous pending sign-ins (memory-only state an
+/// authenticated operator creates; the cap is a backstop, not a quota).
+const MAX_PENDING_FLOWS: usize = 16;
+
+/// One in-flight sign-in. Holds the PKCE verifier and a snapshot of
+/// the client configuration the operator consented to, so editing the
+/// connection mid-flow cannot redirect the code exchange elsewhere.
+/// Never serialized, never logged.
+struct PendingFlow {
+    connection_id: String,
+    verifier: String,
+    redirect_uri: String,
+    token_url: String,
+    client_id: String,
+    client_secret: Option<String>,
+    basic_auth: bool,
+    scope: Option<String>,
+    audience: Option<String>,
+    expires_at_ms: u64,
+}
+
+/// What `start_sign_in` hands the dashboard: open `authorize_url` in
+/// the operator's browser; the provider redirects back to
+/// `redirect_uri` (the URI to register in the OAuth client).
+pub struct SignInStart {
+    pub authorize_url: String,
+    pub redirect_uri: String,
+    pub expires_at_ms: u64,
+}
+
+/// A completed sign-in, for audit/pool refresh in the handler layer.
+pub struct SignInComplete {
+    pub connection_id: String,
+    pub provider: String,
+}
+
 #[derive(Default)]
 pub struct OAuthRuntime {
     locks: dashmap::DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     clients: OAuthClientConfig,
+    /// Pending sign-ins keyed by their `state` value.
+    pending: dashmap::DashMap<String, PendingFlow>,
 }
 
 impl OAuthRuntime {
@@ -275,6 +324,379 @@ impl OAuthRuntime {
 
     pub fn validate_provider(&self, provider: &str) -> Result<(), ApiError> {
         self.clients.validate_provider(provider)
+    }
+
+    /// Begin a sign-in for an existing connection. The connection row
+    /// is the configuration carrier (authorize/token URLs and client
+    /// in `oauth.providerSpecificData`, or the subscription built-ins
+    /// plus env client); starting a flow stores nothing on it.
+    pub fn start_sign_in(
+        &self,
+        state: &Arc<AppState>,
+        connection_id: &str,
+    ) -> Result<SignInStart, ApiError> {
+        let conn = state
+            .provider_connections
+            .get(connection_id)
+            .ok_or_else(|| {
+                ApiError::new(404, format!("connection '{connection_id}' not found"))
+            })?;
+        let resolved = self.resolve_sign_in(&conn)?;
+        crate::server::providers_admin::validate_base_url(
+            &resolved.token_url,
+            conn.token_ssrf_policy(),
+        )
+        .map_err(|e| ApiError::new(400, format!("OAuth token endpoint refused: {e}")))?;
+        let redirect_uri = resolve_redirect_uri(&conn, state.config.port)?;
+        let flow_state = random_urlsafe(32);
+        let verifier = random_urlsafe(32);
+        let expires_at_ms = now_ms().saturating_add(SIGN_IN_TTL_MS);
+        self.prune_pending();
+        // One pending flow per connection: restarting sign-in retires
+        // the previous browser tab's state instead of racing it.
+        self.pending
+            .retain(|_, flow| flow.connection_id != connection_id);
+        if self.pending.len() >= MAX_PENDING_FLOWS {
+            return Err(ApiError::new(
+                429,
+                "too many sign-ins already in progress; finish or wait for one to expire",
+            ));
+        }
+        let authorize_url = build_authorize_url(
+            &resolved,
+            &redirect_uri,
+            &flow_state,
+            &pkce_challenge(&verifier),
+        );
+        self.pending.insert(
+            flow_state,
+            PendingFlow {
+                connection_id: connection_id.to_string(),
+                verifier,
+                redirect_uri: redirect_uri.clone(),
+                token_url: resolved.token_url,
+                client_id: resolved.client_id,
+                client_secret: resolved.client_secret,
+                basic_auth: resolved.basic_auth,
+                scope: resolved.scope,
+                audience: resolved.audience,
+                expires_at_ms,
+            },
+        );
+        Ok(SignInStart {
+            authorize_url,
+            redirect_uri,
+            expires_at_ms,
+        })
+    }
+
+    /// Expiry of the pending sign-in for a connection, if one is live.
+    pub fn pending_sign_in(&self, connection_id: &str) -> Option<u64> {
+        self.prune_pending();
+        self.pending
+            .iter()
+            .find(|entry| entry.value().connection_id == connection_id)
+            .map(|entry| entry.value().expires_at_ms)
+    }
+
+    /// Callback leg: consume the flow named by `state` and exchange
+    /// the authorization code. The state is removed before the
+    /// exchange, so a replayed callback finds nothing.
+    pub async fn complete_sign_in_by_state(
+        &self,
+        state: &Arc<AppState>,
+        flow_state: &str,
+        code: &str,
+    ) -> Result<SignInComplete, ApiError> {
+        let (_, flow) = self.pending.remove(flow_state).ok_or_else(|| {
+            ApiError::new(
+                400,
+                "unknown or expired sign-in state; start sign-in again from the dashboard",
+            )
+        })?;
+        self.exchange_code(state, flow, code).await
+    }
+
+    /// Manual-paste leg: same exchange, addressed by connection
+    /// (management-authenticated by the caller) for browsers that
+    /// cannot reach the gateway's loopback callback.
+    pub async fn complete_sign_in_by_connection(
+        &self,
+        state: &Arc<AppState>,
+        connection_id: &str,
+        code: &str,
+    ) -> Result<SignInComplete, ApiError> {
+        self.prune_pending();
+        let key = self
+            .pending
+            .iter()
+            .find(|entry| entry.value().connection_id == connection_id)
+            .map(|entry| entry.key().clone())
+            .ok_or_else(|| {
+                ApiError::new(
+                    400,
+                    "no sign-in in progress for this connection; start sign-in first",
+                )
+            })?;
+        let (_, flow) = self.pending.remove(&key).ok_or_else(|| {
+            ApiError::new(400, "sign-in already completed or expired; start again")
+        })?;
+        self.exchange_code(state, flow, code).await
+    }
+
+    fn prune_pending(&self) {
+        let now = now_ms();
+        self.pending.retain(|_, flow| flow.expires_at_ms > now);
+    }
+
+    fn resolve_sign_in(
+        &self,
+        conn: &crate::server::providers_admin::ProviderConnection,
+    ) -> Result<ResolvedSignIn, ApiError> {
+        let oauth = &conn.oauth;
+        let builtin_authorize = match conn.provider.as_str() {
+            "codex" => Some("https://auth.openai.com/oauth/authorize"),
+            "antigravity" => Some("https://accounts.google.com/o/oauth2/v2/auth"),
+            _ => None,
+        };
+        let builtin_token = match conn.provider.as_str() {
+            "codex" => Some("https://auth.openai.com/oauth/token"),
+            "antigravity" => Some("https://oauth2.googleapis.com/token"),
+            _ => None,
+        };
+        let authorize_url = oauth
+            .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
+            .map(str::to_string)
+            .or_else(|| builtin_authorize.map(str::to_string))
+            .ok_or_else(|| {
+                ApiError::new(422, format!(
+                    "connection '{}' has no OAuth authorize URL: set oauth.providerSpecificData.authorizeUrl (and tokenUrl/clientId) before sign-in",
+                    conn.id
+                ))
+            })?;
+        validate_authorize_url(&authorize_url)?;
+        let token_url = oauth
+            .token_url()
+            .map(str::to_string)
+            .or_else(|| builtin_token.map(str::to_string))
+            .ok_or_else(|| {
+                ApiError::new(422, format!(
+                    "connection '{}' has no OAuth token URL: set oauth.providerSpecificData.tokenUrl before sign-in",
+                    conn.id
+                ))
+            })?;
+        let client_id = oauth
+            .metadata_str_any(&["clientId", "client_id"])
+            .map(str::to_string)
+            .or_else(|| match conn.provider.as_str() {
+                "codex" => self.clients.codex_client_id.clone(),
+                "antigravity" => self.clients.antigravity_client_id.clone(),
+                _ => None,
+            })
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| {
+                let env_hint = match conn.provider.as_str() {
+                    "codex" => " or CODEX_OAUTH_CLIENT_ID",
+                    "antigravity" => " or ANTIGRAVITY_OAUTH_CLIENT_ID",
+                    _ => "",
+                };
+                ApiError::new(422, format!(
+                    "connection '{}' has no OAuth client id: set oauth.providerSpecificData.clientId{env_hint} (register your own authorized OAuth client; no built-in client credentials are supplied)",
+                    conn.id
+                ))
+            })?;
+        let client_secret = oauth
+            .metadata_str_any(&["clientSecret", "client_secret"])
+            .map(str::to_string)
+            .or_else(|| match conn.provider.as_str() {
+                "antigravity" => self.clients.antigravity_client_secret.clone(),
+                _ => None,
+            })
+            .filter(|v| !v.trim().is_empty());
+        let basic_auth = matches!(
+            oauth
+                .metadata_str_any(&["tokenAuthMethod", "token_auth_method"])
+                .map(|v| v.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("basic") | Some("client_secret_basic")
+        );
+        if basic_auth && client_secret.is_none() {
+            return Err(ApiError::new(422,
+                "OAuth tokenAuthMethod=basic requires clientSecret in oauth.providerSpecificData"));
+        }
+        let scope = oauth
+            .metadata_str("scope")
+            .map(str::to_string)
+            .or_else(|| match conn.provider.as_str() {
+                // offline_access is what makes OpenAI issue a refresh
+                // token at all; without it sign-in would strand the
+                // account at first expiry.
+                "codex" => Some("openid profile email offline_access".to_string()),
+                _ => None,
+            });
+        // Extra authorize parameters: operator metadata wins over the
+        // built-in defaults, core flow parameters always win over both.
+        let mut authorize_params: Vec<(String, String)> = Vec::new();
+        if conn.provider == "antigravity" {
+            // Google only issues a refresh token with offline access
+            // and a consent prompt on re-authorization.
+            authorize_params.push(("access_type".into(), "offline".into()));
+            authorize_params.push(("prompt".into(), "consent".into()));
+        }
+        if let Some(extra) = oauth
+            .provider_specific_data
+            .as_ref()
+            .and_then(|data| data.get("authorizeParams"))
+            .and_then(Value::as_object)
+        {
+            for (key, value) in extra {
+                if let Some(value) = value.as_str() {
+                    authorize_params.retain(|(k, _)| k != key);
+                    authorize_params.push((key.clone(), value.to_string()));
+                }
+            }
+        }
+        Ok(ResolvedSignIn {
+            authorize_url,
+            token_url,
+            client_id,
+            client_secret,
+            basic_auth,
+            scope,
+            audience: oauth.metadata_str("audience").map(str::to_string),
+            authorize_params,
+        })
+    }
+
+    async fn exchange_code(
+        &self,
+        state: &Arc<AppState>,
+        flow: PendingFlow,
+        code: &str,
+    ) -> Result<SignInComplete, ApiError> {
+        if flow.expires_at_ms <= now_ms() {
+            return Err(ApiError::new(
+                400,
+                "sign-in expired before the provider answered; start sign-in again",
+            ));
+        }
+        if code.trim().is_empty() {
+            return Err(ApiError::new(400, "missing authorization code"));
+        }
+        let conn = state
+            .provider_connections
+            .get(&flow.connection_id)
+            .ok_or_else(|| ApiError::new(404, "OAuth connection no longer exists"))?;
+        crate::server::providers_admin::validate_base_url(
+            &flow.token_url,
+            conn.token_ssrf_policy(),
+        )
+        .map_err(|e| ApiError::new(400, format!("OAuth token endpoint refused: {e}")))?;
+        let mut form = vec![
+            ("grant_type", "authorization_code".to_string()),
+            ("code", code.to_string()),
+            ("redirect_uri", flow.redirect_uri.clone()),
+            ("code_verifier", flow.verifier.clone()),
+        ];
+        let mut headers = vec![
+            ("accept".into(), "application/json".into()),
+            ("content-type".into(), "application/x-www-form-urlencoded".into()),
+        ];
+        if flow.basic_auth {
+            let secret = flow.client_secret.as_deref().ok_or_else(|| {
+                ApiError::new(422, "OAuth tokenAuthMethod=basic requires a client secret")
+            })?;
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{secret}", flow.client_id));
+            headers.push(("authorization".into(), format!("Basic {encoded}")));
+        } else {
+            form.push(("client_id", flow.client_id.clone()));
+            if let Some(secret) = &flow.client_secret {
+                form.push(("client_secret", secret.clone()));
+            }
+        }
+        if let Some(scope) = &flow.scope {
+            form.push(("scope", scope.clone()));
+        }
+        if let Some(audience) = &flow.audience {
+            form.push(("audience", audience.clone()));
+        }
+        // Same egress dispatch as refresh: the code exchange is
+        // credential traffic for this account and must not leave
+        // around its proxy pin/chain/relay.
+        let response = crate::upstream::subscription::dispatch(
+            state,
+            &conn.provider,
+            &flow.connection_id,
+            conn.proxy_url.as_deref(),
+            &flow.token_url,
+            reqwest::Method::POST,
+            headers,
+            Some(bytes::Bytes::from(form_body(&form))),
+            state.config.request_timeout_ms,
+            "OAuth token endpoint unavailable",
+        )
+        .await?;
+        let status = response.status();
+        if !status.is_success() {
+            // Do not surface the server body: it may echo the code or
+            // client credentials.
+            return Err(ApiError::new(
+                if status.as_u16() == 429 {
+                    429
+                } else if status.is_server_error() {
+                    502
+                } else {
+                    401
+                },
+                "OAuth code exchange rejected; check the client registration (redirect URI must match exactly) and start sign-in again",
+            ));
+        }
+        let text = response
+            .text_capped(crate::upstream::executor::MAX_CONTROL_BODY_BYTES)
+            .await
+            .map_err(|_| ApiError::new(502, "Invalid OAuth token response"))?;
+        let tokens: Value = parse_token_response(&text)
+            .ok_or_else(|| ApiError::new(502, "Invalid OAuth token response"))?;
+        let mut oauth = conn.oauth.clone();
+        oauth.access_token = Some(
+            tokens
+                .get("access_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ApiError::new(502, "OAuth response missing access token")
+                })?
+                .to_string(),
+        );
+        // Providers that omit a refresh token on re-consent (Google
+        // without a consent prompt) leave the stored one valid;
+        // wiping it would strand the account at first expiry.
+        if let Some(refresh) = tokens
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            oauth.refresh_token = Some(refresh.to_string());
+        }
+        if let Some(id_token) = tokens.get("id_token").and_then(Value::as_str) {
+            oauth.id_token = Some(id_token.to_string());
+        }
+        oauth.expires_at = Some(token_expiry_ms(&tokens, now_ms()));
+        match state.provider_connections.update_oauth(&flow.connection_id, oauth) {
+            Ok(true) => Ok(SignInComplete {
+                connection_id: flow.connection_id,
+                provider: conn.provider,
+            }),
+            Ok(false) => Err(ApiError::new(404, "OAuth connection no longer exists")),
+            // Unlike refresh, sign-in must not claim success for
+            // tokens that will not survive a restart.
+            Err(e) => Err(ApiError::new(
+                500,
+                format!("signed in but the credentials could not be persisted: {e}"),
+            )),
+        }
     }
 
     pub async fn credentials(
@@ -481,6 +903,170 @@ impl OAuthRuntime {
     }
 }
 
+struct ResolvedSignIn {
+    authorize_url: String,
+    token_url: String,
+    client_id: String,
+    client_secret: Option<String>,
+    basic_auth: bool,
+    scope: Option<String>,
+    audience: Option<String>,
+    authorize_params: Vec<(String, String)>,
+}
+
+/// CSPRNG bytes as base64url-no-pad (43 chars for 32 bytes: a valid
+/// PKCE verifier and an unguessable `state`).
+fn random_urlsafe(bytes: usize) -> String {
+    use base64::Engine as _;
+    use ring::rand::SecureRandom as _;
+    let mut buf = vec![0u8; bytes];
+    ring::rand::SystemRandom::new()
+        .fill(&mut buf)
+        .expect("system RNG available");
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(buf)
+}
+
+/// RFC 7636 S256: base64url(SHA-256(verifier)).
+fn pkce_challenge(verifier: &str) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(sha2::Sha256::digest(verifier.as_bytes()))
+}
+
+fn query_encode(value: &str, out: &mut String) {
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+}
+
+fn build_authorize_url(
+    resolved: &ResolvedSignIn,
+    redirect_uri: &str,
+    flow_state: &str,
+    challenge: &str,
+) -> String {
+    const CORE: &[&str] = &[
+        "response_type",
+        "client_id",
+        "redirect_uri",
+        "state",
+        "code_challenge",
+        "code_challenge_method",
+        "scope",
+        "audience",
+    ];
+    let mut params: Vec<(&str, &str)> = vec![
+        ("response_type", "code"),
+        ("client_id", &resolved.client_id),
+        ("redirect_uri", redirect_uri),
+        ("state", flow_state),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+    ];
+    if let Some(scope) = &resolved.scope {
+        params.push(("scope", scope));
+    }
+    if let Some(audience) = &resolved.audience {
+        params.push(("audience", audience));
+    }
+    let extra: Vec<(&str, &str)> = resolved
+        .authorize_params
+        .iter()
+        .filter(|(key, _)| !CORE.contains(&key.as_str()))
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    params.extend(extra);
+    let separator = if resolved.authorize_url.contains('?') {
+        '&'
+    } else {
+        '?'
+    };
+    let mut url = resolved.authorize_url.clone();
+    for (index, (key, value)) in params.iter().enumerate() {
+        url.push(if index == 0 { separator } else { '&' });
+        query_encode(key, &mut url);
+        url.push('=');
+        query_encode(value, &mut url);
+    }
+    url
+}
+
+/// The authorize URL is opened in the operator's browser, not dialled
+/// by the gateway, but it still must be a real web endpoint: https,
+/// or http on loopback for a local identity provider. Anything else
+/// (javascript:, data:, plain-http remote) is refused before a
+/// dashboard ever renders it as a link.
+fn validate_authorize_url(url: &str) -> Result<(), ApiError> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace()) {
+        return Err(ApiError::new(422, "OAuth authorizeUrl is empty or malformed"));
+    }
+    if trimmed.starts_with("https://") && trimmed.len() > "https://".len() {
+        return Ok(());
+    }
+    if is_loopback_http(trimmed) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        422,
+        "OAuth authorizeUrl must be https (or http on loopback for a local provider)",
+    ))
+}
+
+fn is_loopback_http(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or_default());
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Default redirect is the gateway's own loopback callback — the URI
+/// the operator registers in their OAuth client. A metadata override
+/// (provider-registered exact URI) must still be https or loopback
+/// http: an authorization code must never be sent to a plain-http
+/// remote host because a connection row said so.
+fn resolve_redirect_uri(
+    conn: &crate::server::providers_admin::ProviderConnection,
+    port: u16,
+) -> Result<String, ApiError> {
+    match conn
+        .oauth
+        .metadata_str_any(&["redirectUri", "redirect_uri"])
+    {
+        Some(uri) => {
+            let uri = uri.trim();
+            if (uri.starts_with("https://") && uri.len() > "https://".len())
+                || is_loopback_http(uri)
+            {
+                Ok(uri.to_string())
+            } else {
+                Err(ApiError::new(
+                    422,
+                    "OAuth redirectUri must be https or http on loopback",
+                ))
+            }
+        }
+        None => Ok(format!("http://127.0.0.1:{port}/v1/oauth/callback")),
+    }
+}
+
 /// Token endpoints answer JSON, except the long tail that still
 /// answers form-encoded. Accept both; anything else is invalid.
 fn parse_token_response(text: &str) -> Option<Value> {
@@ -560,8 +1146,9 @@ fn form_body(form: &[(&str, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        form_body, parse_token_response, token_expiry_ms, OAuthClientConfig,
-        OAuthCredentials,
+        build_authorize_url, form_body, parse_token_response, pkce_challenge,
+        resolve_redirect_uri, token_expiry_ms, validate_authorize_url,
+        OAuthClientConfig, OAuthCredentials, ResolvedSignIn,
     };
     use crate::server::providers_admin::ProviderConnection;
     use serde_json::json;
@@ -679,6 +1266,70 @@ mod tests {
         let form = parse_token_response("access_token=a%2Bb&expires_in=60").unwrap();
         assert_eq!(form["access_token"], "a+b");
         assert!(parse_token_response("not a token response").is_none());
+    }
+
+    #[test]
+    fn pkce_challenge_matches_rfc7636_vector() {
+        assert_eq!(
+            pkce_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+    }
+
+    #[test]
+    fn authorize_url_carries_core_params_and_escapes_values() {
+        let resolved = ResolvedSignIn {
+            authorize_url: "https://auth.example.test/authorize?tenant=acme".into(),
+            token_url: "https://auth.example.test/token".into(),
+            client_id: "client id&x".into(),
+            client_secret: None,
+            basic_auth: false,
+            scope: Some("openid offline_access".into()),
+            audience: None,
+            authorize_params: vec![
+                ("prompt".into(), "consent".into()),
+                // Core parameters cannot be overridden by metadata.
+                ("state".into(), "forged".into()),
+            ],
+        };
+        let url = build_authorize_url(
+            &resolved,
+            "http://127.0.0.1:20129/v1/oauth/callback",
+            "state-1",
+            "challenge-1",
+        );
+        assert!(url.starts_with("https://auth.example.test/authorize?tenant=acme&"));
+        assert!(url.contains("response_type=code"));
+        assert!(url.contains("client_id=client%20id%26x"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A20129%2Fv1%2Foauth%2Fcallback"));
+        assert!(url.contains("state=state-1"));
+        assert!(!url.contains("forged"));
+        assert!(url.contains("code_challenge=challenge-1&code_challenge_method=S256"));
+        assert!(url.contains("scope=openid%20offline_access"));
+        assert!(url.contains("prompt=consent"));
+    }
+
+    #[test]
+    fn authorize_and_redirect_urls_are_scheme_fenced() {
+        assert!(validate_authorize_url("https://auth.example.test/authorize").is_ok());
+        assert!(validate_authorize_url("http://127.0.0.1:8080/authorize").is_ok());
+        assert!(validate_authorize_url("http://auth.example.test/authorize").is_err());
+        assert!(validate_authorize_url("javascript:alert(1)").is_err());
+
+        let mut oauth = OAuthCredentials::default();
+        assert_eq!(
+            resolve_redirect_uri(&conn("custom", oauth.clone()), 20129).unwrap(),
+            "http://127.0.0.1:20129/v1/oauth/callback"
+        );
+        oauth.provider_specific_data =
+            Some(json!({"redirectUri": "http://evil.example.test/cb"}));
+        assert!(resolve_redirect_uri(&conn("custom", oauth.clone()), 20129).is_err());
+        oauth.provider_specific_data =
+            Some(json!({"redirectUri": "https://gw.example.test/v1/oauth/callback"}));
+        assert_eq!(
+            resolve_redirect_uri(&conn("custom", oauth), 20129).unwrap(),
+            "https://gw.example.test/v1/oauth/callback"
+        );
     }
 
     #[test]

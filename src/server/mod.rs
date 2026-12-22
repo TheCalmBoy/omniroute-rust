@@ -28,6 +28,7 @@ pub mod dashboard;
 pub mod health;
 pub mod mcp;
 pub mod messages;
+pub mod oauth_admin;
 pub mod misc;
 pub mod models;
 pub mod settings;
@@ -194,6 +195,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/provider-connections/{id}/sync-models", post(admin::provider_connections_sync_models))
         .route("/v1/provider-connections/{id}/models", get(admin::provider_connections_models))
         .route("/v1/provider-connections/{id}/models/{*model}", delete(admin::provider_connection_model_delete))
+        // OAuth sign-in (authorization-code + PKCE): start/complete/status
+        // are management-gated in the handlers; the callback is the
+        // provider's browser redirect, gated by single-use state.
+        .route("/v1/oauth/start", post(oauth_admin::oauth_start))
+        .route("/v1/oauth/complete", post(oauth_admin::oauth_complete))
+        .route("/v1/oauth/status", get(oauth_admin::oauth_status))
+        .route("/v1/oauth/callback", get(oauth_admin::oauth_callback))
         .route("/v1/provider-catalog", get(dashboard::provider_catalog))
         .route("/v1/providers/test-batch", post(dashboard::providers_test_batch))
         .route("/v1/free-tiers", get(dashboard::free_tiers))

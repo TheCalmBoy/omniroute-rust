@@ -108,7 +108,11 @@ refresh token plus token-endpoint metadata on the connection
   API (status only: presence, expiry, token URL, client id) and never
   logged. Backup export redacts `providerSpecificData` wholesale.
 
-Honest limits: no login/import flows (you paste tokens obtained
-elsewhere), no per-provider quirks beyond the metadata above, and
-providers whose refresh needs a browser/cookie session are out of
-scope.
+Sign-in: a generic connection can also acquire its tokens through
+the built-in authorization-code + PKCE flow — set
+`providerSpecificData.authorizeUrl` alongside `tokenUrl`/`clientId`,
+then `POST /v1/oauth/start` (see
+[subscription-providers.md](subscription-providers.md#browser-sign-in)).
+Honest limits: no device-code flow, no per-provider quirks beyond
+the metadata above, and providers whose refresh needs a
+browser/cookie session are out of scope.
