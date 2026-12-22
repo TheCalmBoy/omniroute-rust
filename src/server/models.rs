@@ -302,13 +302,19 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     let generation = state
         .models_cache_generation
         .load(std::sync::atomic::Ordering::SeqCst);
-    if let Some((at, body)) = state
-        .dashboard_cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&cache_key)
-        .cloned()
-    {
+    // Scope the lookup: a MutexGuard temporary in an `if let`
+    // scrutinee lives for the whole block, and the gzip arm below
+    // locks dashboard_cache again — self-deadlock on every cache
+    // hit from a gzip client (the 30m CI test-suite timeouts).
+    let cached = {
+        state
+            .dashboard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+    };
+    if let Some((at, body)) = cached {
         if at.elapsed() < MODELS_CACHE_TTL {
             if accepts_gzip(&headers) {
                 let gzip_key = format!("{cache_key}:gzip");

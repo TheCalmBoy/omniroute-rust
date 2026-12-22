@@ -5558,7 +5558,7 @@ async fn creating_a_connection_syncs_models_without_waiting_for_the_ttl() {
     let (mock_base, _seen) = spawn_mock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = test_config_for(dir.path(), &mock_base);
-    cfg.provider_sync_auto_update = false;
+    cfg.provider_sync_auto_update = true;
     let state = Arc::new(AppState::build(cfg));
     let app = omniroute_rust::server::build_router(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
