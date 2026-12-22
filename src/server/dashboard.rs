@@ -478,8 +478,12 @@ pub async fn asset(
         // Serve the shell so the JS can resolve the page, same as Next.js
         // serving `page.tsx`. A section we don't know is a true 404.
         _ if is_dashboard_route(&path) => return dashboard_shell(&headers),
+        // Unknown non-asset section: shell with 404 status so the
+        // client notfound page renders (raw JSON was unreachable UI).
         _ => {
-            return crate::errors::ApiError::not_found_unknown_route(&path).into()
+            let mut response = dashboard_shell(&headers);
+            *response.status_mut() = StatusCode::NOT_FOUND;
+            return response;
         }
     };
     asset_response(&headers, ctype, body.as_bytes(), cache_control)
