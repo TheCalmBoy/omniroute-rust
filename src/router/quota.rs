@@ -3285,14 +3285,15 @@ mod tests {
         drop(held);
     }
     #[test]
+    #[allow(clippy::field_reassign_with_default)]
     fn rolling_retry_after_never_exceeds_its_window() {
         // Newest-bucket departure is the worst case: span is one
         // bucket past the window, so the raw exit quoted window +
         // bucket width (60.1s for rpm, 24h10m for rpd, 7d1h for rpw).
         for (set, limit, window_ms) in [
-            ({ let mut s = LimitSet::default(); s.rpm = Some(1); s }, "rpm", 60_000),
-            ({ let mut s = LimitSet::default(); s.rpd = Some(1); s }, "rpd", 86_400_000),
-            ({ let mut s = LimitSet::default(); s.rpw = Some(1); s }, "rpw", 604_800_000),
+            (LimitSet { rpm: Some(1), ..Default::default() }, "rpm", 60_000),
+            (LimitSet { rpd: Some(1), ..Default::default() }, "rpd", 86_400_000),
+            (LimitSet { rpw: Some(1), ..Default::default() }, "rpw", 604_800_000),
         ] {
             let tracker = tracker_for(set);
             let now = ts(2026, 6, 15, 12, 0, 0);
