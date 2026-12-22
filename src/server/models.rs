@@ -149,7 +149,7 @@ fn reasoning_compat(state: &AppState, provider: &str, model: &str, reasoning: bo
 /// ids are `provider/model`. Managed dashboard connections contribute their
 /// manual + synced models (minus per-connection hidden models), so a provider
 /// added purely through the UI is routable by model id.
-/// Serialized `/v1/models` bodies live in `state.dashboard_cache`
+/// Serialized `/v1/models` bodies live in `state.models_cache`
 /// under `models:<scope>` keys (per-state, so tests/other gateways in
 /// the same process never see each other's catalog). Rebuilding cost
 /// ~10ms CPU per request (registry scans, capability resolution,
@@ -185,20 +185,85 @@ fn presented_input(caps: &crate::registry::ModelCapabilities) -> Vec<String> {
         .collect()
 }
 
-/// Serialize one `/v1/models` row dropping top-level null-valued
-/// keys: unknown tri-state fields were ~15 `"key":null` pairs per row
-/// (~700 B/model at 500 connections). Absent and null read the same
-/// to JSON consumers (`m.contextLength ?? m.contextWindow`); nested
-/// nulls (reasoningEfforts.off) are meaningful and kept.
-fn model_row_json(row: Value) -> String {
-    let row = match row {
-        Value::Object(mut map) => {
-            map.retain(|_, v| !v.is_null());
-            Value::Object(map)
+/// One cached `/v1/models` body for a key scope, with everything a
+/// hit needs so serving never re-derives it: the ETag (rehashing
+/// 14 MB per hit made even a 304 cost ~6 ms), an id/gatewayId index
+/// into the body (so `GET /v1/models/{id}` slices one row instead
+/// of parsing the whole list into a `Value` tree — +114 MB HWM for
+/// a 715-byte answer), and lazily compressed variants.
+pub struct ModelsCacheEntry {
+    stored_at: std::time::Instant,
+    body: bytes::Bytes,
+    etag: String,
+    index: std::collections::HashMap<String, (u32, u32)>,
+    index_bytes: usize,
+    variants: tokio::sync::Mutex<std::collections::HashMap<&'static str, bytes::Bytes>>,
+}
+
+impl ModelsCacheEntry {
+    pub(crate) fn new(body: bytes::Bytes, index: std::collections::HashMap<String, (u32, u32)>) -> Self {
+        let index_bytes = index.keys().map(|k| k.len() + 48).sum();
+        let etag = models_etag(&body);
+        Self {
+            stored_at: std::time::Instant::now(),
+            body,
+            etag,
+            index,
+            index_bytes,
+            variants: tokio::sync::Mutex::new(std::collections::HashMap::new()),
         }
-        other => other,
-    };
-    serde_json::to_string(&row).unwrap_or_default()
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.stored_at.elapsed() < MODELS_CACHE_TTL
+    }
+
+    /// Retained bytes for the cache budget: body + index + any
+    /// compressed variants already built.
+    pub(crate) fn byte_len(&self) -> usize {
+        let variants = self
+            .variants
+            .try_lock()
+            .map(|v| v.values().map(|b| b.len()).sum::<usize>())
+            .unwrap_or(0);
+        self.body.len() + self.index_bytes + variants
+    }
+
+    fn row(&self, id: &str) -> Option<bytes::Bytes> {
+        let &(offset, len) = self.index.get(id)?;
+        Some(self.body.slice(offset as usize..(offset + len) as usize))
+    }
+}
+
+/// Models-cache bounds. Previously the count bound (64 scopes,
+/// drop-all) had no byte bound: 64 restricted-key scopes could
+/// retain ~950 MB of bodies. 64 MiB across scopes evicts the
+/// oldest scope's *copy* — a miss rebuilds, no data or feature is
+/// lost. A single scope larger than the budget is still cached
+/// (evicting it would rebuild on every poll, strictly worse).
+const MODELS_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MODELS_CACHE_MAX_SCOPES: usize = 64;
+
+fn evict_models_cache(
+    cache: &mut std::collections::HashMap<String, Arc<ModelsCacheEntry>>,
+    keep: &str,
+    max_bytes: usize,
+    max_scopes: usize,
+) {
+    while cache.len() > 1
+        && (cache.len() > max_scopes
+            || cache.values().map(|e| e.byte_len()).sum::<usize>() > max_bytes)
+    {
+        let Some(oldest) = cache
+            .iter()
+            .filter(|(key, _)| key.as_str() != keep)
+            .min_by_key(|(_, entry)| entry.stored_at)
+            .map(|(key, _)| key.clone())
+        else {
+            break;
+        };
+        cache.remove(&oldest);
+    }
 }
 
 fn models_etag(bytes: &[u8]) -> String {
@@ -212,7 +277,7 @@ fn models_response(
     headers: &HeaderMap,
     body: bytes::Bytes,
     etag: &str,
-    gzip: bool,
+    encoding: Option<&str>,
 ) -> axum::response::Response {
     // Bytes is reference-counted: serving the cached 14.8 MB body at
     // 500 connections used to clone it per request (16 clients ->
@@ -222,11 +287,11 @@ fn models_response(
         axum::http::header::VARY,
         axum::http::HeaderValue::from_static("Accept-Encoding"),
     );
-    if gzip {
-        resp.headers_mut().insert(
-            axum::http::header::CONTENT_ENCODING,
-            axum::http::HeaderValue::from_static("gzip"),
-        );
+    if let Some(encoding) = encoding {
+        if let Ok(value) = axum::http::HeaderValue::from_str(encoding) {
+            resp.headers_mut()
+                .insert(axum::http::header::CONTENT_ENCODING, value);
+        }
     }
     resp.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
@@ -255,112 +320,391 @@ fn models_response(
     resp
 }
 
-fn accepts_gzip(headers: &HeaderMap) -> bool {
-    headers
-        .get(axum::http::header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|value| {
-            value.split(',').any(|token| {
-                let mut parts = token.split(';');
-                let name = parts.next().unwrap_or("").trim();
-                let q = parts
-                    .filter_map(|param| {
-                        let (key, value) = param.trim().split_once('=')?;
-                        key.trim()
-                            .eq_ignore_ascii_case("q")
-                            .then(|| value.trim().parse::<f32>().ok())
-                            .flatten()
-                    })
-                    .next()
-                    .unwrap_or(1.0);
-                name.eq_ignore_ascii_case("gzip") && q > 0.0
-            })
-        })
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModelsEncoding {
+    Identity,
+    Gzip,
+    Brotli,
 }
 
-/// Gzip a models body for the cached variant. Only worth it above a
-/// small threshold; JSON model lists compress ~8-10x, turning the
-/// 14.8 MB / 500-connection body into ~1.5 MB on the wire.
-fn gzip_models_body(body: &[u8]) -> Option<bytes::Bytes> {
+impl ModelsEncoding {
+    fn name(self) -> Option<&'static str> {
+        match self {
+            ModelsEncoding::Identity => None,
+            ModelsEncoding::Gzip => Some("gzip"),
+            ModelsEncoding::Brotli => Some("br"),
+        }
+    }
+}
+
+/// Negotiate `br`/`gzip` by q-value (higher wins, tie prefers
+/// brotli, q=0 excludes). Identity always remains available, so no
+/// client loses the plain body it could read before.
+fn negotiate_encoding(headers: &HeaderMap) -> ModelsEncoding {
+    let Some(value) = headers
+        .get(axum::http::header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return ModelsEncoding::Identity;
+    };
+    let mut gzip_q = 0.0f32;
+    let mut br_q = 0.0f32;
+    for token in value.split(',') {
+        let mut parts = token.split(';');
+        let name = parts.next().unwrap_or("").trim();
+        let q = parts
+            .filter_map(|param| {
+                let (key, value) = param.trim().split_once('=')?;
+                key.trim()
+                    .eq_ignore_ascii_case("q")
+                    .then(|| value.trim().parse::<f32>().ok())
+                    .flatten()
+            })
+            .next()
+            .unwrap_or(1.0);
+        if name.eq_ignore_ascii_case("gzip") {
+            gzip_q = gzip_q.max(q);
+        } else if name.eq_ignore_ascii_case("br") {
+            br_q = br_q.max(q);
+        }
+    }
+    if br_q > 0.0 && br_q >= gzip_q {
+        ModelsEncoding::Brotli
+    } else if gzip_q > 0.0 {
+        ModelsEncoding::Gzip
+    } else {
+        ModelsEncoding::Identity
+    }
+}
+
+/// Compress a models body for the cached variant. Only above a
+/// small threshold. Gzip level 6 (was fast/1: ~38% larger on the
+/// wire) and brotli quality 5 (~73% smaller than the old gzip) —
+/// the cost is paid once per body, single-flighted, on a blocking
+/// thread, and only when a client actually asks for that encoding.
+fn compress_models_body(body: &[u8], encoding: ModelsEncoding) -> Option<bytes::Bytes> {
     if body.len() < 16 * 1024 {
         return None;
     }
     use std::io::Write as _;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    encoder.write_all(body).ok()?;
-    encoder.finish().ok().map(bytes::Bytes::from)
+    match encoding {
+        ModelsEncoding::Identity => None,
+        ModelsEncoding::Gzip => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+            encoder.write_all(body).ok()?;
+            encoder.finish().ok().map(bytes::Bytes::from)
+        }
+        ModelsEncoding::Brotli => {
+            let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+            encoder.write_all(body).ok()?;
+            Some(bytes::Bytes::from(encoder.into_inner()))
+        }
+    }
 }
 
-pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+/// Typed `/v1/models` provider row, serialised directly into the
+/// final body buffer. Field order and null-dropping match the old
+/// `json!` + retain-non-null path byte for byte (asserted in
+/// tests); unknown tri-state fields are absent, never null —
+/// absent and null read the same to JSON consumers
+/// (`m.contextLength ?? m.contextWindow`), and ~15 `"key":null`
+/// pairs per row were ~700 B/model at 500 connections. Nested
+/// nulls (reasoningEfforts.off) are meaningful and kept.
+#[derive(serde::Serialize)]
+struct ProviderModelRow<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    #[serde(rename = "createdKnown")]
+    created_known: bool,
+    owned_by: &'a str,
+    #[serde(rename = "gatewayId")]
+    gateway_id: &'a str,
+    prefix: &'a str,
+    name: &'a str,
+    provider: &'a str,
+    api: &'a str,
+    #[serde(rename = "contextLength", skip_serializing_if = "Option::is_none")]
+    context_length: Option<i64>,
+    #[serde(rename = "contextWindow", skip_serializing_if = "Option::is_none")]
+    context_window: Option<i64>,
+    #[serde(rename = "maxOutputTokens", skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<i64>,
+    #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<i64>,
+    #[serde(rename = "supportsReasoning", skip_serializing_if = "Option::is_none")]
+    supports_reasoning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<bool>,
+    #[serde(rename = "supportsThinking", skip_serializing_if = "Option::is_none")]
+    supports_thinking: Option<bool>,
+    #[serde(rename = "reasoningEfforts", skip_serializing_if = "Option::is_none")]
+    reasoning_efforts: Option<Value>,
+    #[serde(rename = "thinkingLevels", skip_serializing_if = "Option::is_none")]
+    thinking_levels: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compat: Option<Value>,
+    #[serde(rename = "supportsVision", skip_serializing_if = "Option::is_none")]
+    supports_vision: Option<bool>,
+    #[serde(rename = "supportsPdf", skip_serializing_if = "Option::is_none")]
+    supports_pdf: Option<bool>,
+    modalities: &'a [String],
+    input: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<Value>,
+    #[serde(rename = "supportsTools", skip_serializing_if = "Option::is_none")]
+    supports_tools_camel: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supports_tools: Option<bool>,
+    #[serde(
+        rename = "supportsStructuredOutput",
+        skip_serializing_if = "Option::is_none"
+    )]
+    supports_structured_output_camel: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supports_structured_output: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'a str>,
+    free: bool,
+    #[serde(rename = "freeLane")]
+    free_lane: bool,
+    #[serde(rename = "builtIn")]
+    built_in: bool,
+    #[serde(rename = "providerLabel", skip_serializing_if = "Option::is_none")]
+    provider_label: Option<&'static str>,
+}
+
+/// Typed combo row; same byte-identity contract as the provider row.
+#[derive(serde::Serialize)]
+struct ComboModelRow<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    #[serde(rename = "createdKnown")]
+    created_known: bool,
+    owned_by: &'static str,
+    name: &'a str,
+    provider: &'static str,
+    #[serde(rename = "contextLength", skip_serializing_if = "Option::is_none")]
+    context_length: Option<i64>,
+    #[serde(rename = "contextWindow", skip_serializing_if = "Option::is_none")]
+    context_window: Option<i64>,
+    #[serde(rename = "maxOutputTokens", skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<i64>,
+    #[serde(rename = "maxTokens", skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<i64>,
+    #[serde(rename = "supportsReasoning", skip_serializing_if = "Option::is_none")]
+    supports_reasoning: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning: Option<bool>,
+    #[serde(rename = "supportsThinking", skip_serializing_if = "Option::is_none")]
+    supports_thinking: Option<bool>,
+    #[serde(rename = "reasoningEfforts")]
+    reasoning_efforts: Value,
+    #[serde(rename = "thinkingLevels")]
+    thinking_levels: &'a [String],
+    #[serde(rename = "supportsVision", skip_serializing_if = "Option::is_none")]
+    supports_vision: Option<bool>,
+    #[serde(rename = "supportsPdf", skip_serializing_if = "Option::is_none")]
+    supports_pdf: Option<bool>,
+    modalities: &'a [String],
+    input: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<Value>,
+    #[serde(rename = "supportsTools", skip_serializing_if = "Option::is_none")]
+    supports_tools_camel: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supports_tools: Option<bool>,
+    #[serde(
+        rename = "supportsStructuredOutput",
+        skip_serializing_if = "Option::is_none"
+    )]
+    supports_structured_output_camel: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supports_structured_output: Option<bool>,
+    #[serde(rename = "isCombo")]
+    is_combo: bool,
+}
+
+/// Append one row to the body buffer and index it under each of its
+/// lookup keys (id, gatewayId). First row wins a key, matching the
+/// old linear find over the parsed list.
+fn push_model_row<T: serde::Serialize>(
+    buf: &mut Vec<u8>,
+    index: &mut std::collections::HashMap<String, (u32, u32)>,
+    keys: &[&str],
+    row: &T,
+) {
+    if !buf.ends_with(b"[") {
+        buf.push(b',');
+    }
+    let offset = buf.len();
+    let _ = serde_json::to_writer(&mut *buf, row);
+    let span = (offset as u32, (buf.len() - offset) as u32);
+    for key in keys {
+        index.entry((*key).to_string()).or_insert(span);
+    }
+}
+
+fn models_auth(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Result<(), axum::response::Response> {
     // `/v1/models` is part of the client-facing OpenAI contract. Dashboard
     // sessions may read it too, but ordinary client API keys (including SDKs,
     // OpenAI SDKs and other model pickers) must not need the admin role.
-    if crate::server::auth::management_allowed(&state, &headers).is_err() {
-        if let Err(e) = crate::server::auth::require(&state, &headers) {
-            return e.into();
+    if crate::server::auth::management_allowed(state, headers).is_err() {
+        if let Err(e) = crate::server::auth::require(state, headers) {
+            return Err(e.into());
         }
     }
-    // Rows are pre-serialized JSON strings, not a Value tree: at
-    // 20k models the tree was several times the 14.8 MB body and a
-    // major share of the 762 MB rebuild HWM (R27-G G3).
-    let mut data: Vec<String> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // A restricted key sees only its allow lists — the same verdict the request
-    // path applies, so what a picker shows matches what it can actually call.
-    let access = crate::server::auth::model_access_entry(&state, &headers);
-    let cache_key = match &access {
+    Ok(())
+}
+
+fn models_cache_key(
+    access: &Option<crate::server::security::ApiKeyEntry>,
+) -> String {
+    match access {
         Some(entry) => format!(
             "models:{}|{:?}|{:?}|{:?}",
             entry.id, entry.allowed_models, entry.allowed_combos, entry.allowed_providers
         ),
         None => "models:all".to_string(),
-    };
-    let generation = state
-        .models_cache_generation
-        .load(std::sync::atomic::Ordering::SeqCst);
-    // Scope the lookup: a MutexGuard temporary in an `if let`
-    // scrutinee lives for the whole block, and the gzip arm below
-    // locks dashboard_cache again — self-deadlock on every cache
-    // hit from a gzip client (the 30m CI test-suite timeouts).
-    let cached = {
+    }
+}
+
+/// Fresh cached entry for a scope, rebuilding single-flight on
+/// expiry: one rebuild runs on a blocking thread (the ~0.5 s CPU
+/// rebuild used to stall a tokio worker and every concurrent
+/// picker rebuilt its own copy), waiters share the result.
+async fn models_entry(
+    state: &Arc<AppState>,
+    access: Option<crate::server::security::ApiKeyEntry>,
+    cache_key: String,
+) -> Arc<ModelsCacheEntry> {
+    let fresh = |state: &Arc<AppState>| {
         state
-            .dashboard_cache
+            .models_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&cache_key)
+            .filter(|entry| entry.is_fresh())
             .cloned()
     };
-    if let Some((at, body)) = cached {
-        if at.elapsed() < MODELS_CACHE_TTL {
-            if accepts_gzip(&headers) {
-                let gzip_key = format!("{cache_key}:gzip");
-                let cached_gzip = state
-                    .dashboard_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(&gzip_key)
-                    .cloned()
-                    .filter(|(at, _)| at.elapsed() < MODELS_CACHE_TTL)
-                    .map(|(_, body)| body);
-                let gz = match cached_gzip {
-                    Some(gz) => Some(gz),
-                    None => gzip_models_body(&body).inspect(|gz| {
-                        state
-                            .dashboard_cache
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(gzip_key, (std::time::Instant::now(), gz.clone()));
-                    }),
-                };
-                if let Some(gz) = gz {
-                    let etag = format!("\"{}-gzip\"", models_etag(&body).trim_matches('"'));
-                    return models_response(&headers, gz, &etag, true);
+    if let Some(entry) = fresh(state) {
+        return entry;
+    }
+    let _guard = state.models_rebuild_lock.lock().await;
+    if let Some(entry) = fresh(state) {
+        return entry;
+    }
+    let generation = state
+        .models_cache_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let reserve = state
+        .models_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .map(|entry| entry.body.len())
+        .unwrap_or(0);
+    state
+        .models_build_count
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let st = state.clone();
+    let built = tokio::task::spawn_blocking(move || build_models_body(&st, &access, reserve))
+        .await;
+    let (body, index) = match built {
+        Ok(built) => built,
+        Err(e) => {
+            tracing::warn!(error = %e, "models rebuild panicked");
+            (
+                bytes::Bytes::from_static(br#"{"object":"list","data":[]}"#),
+                std::collections::HashMap::new(),
+            )
+        }
+    };
+    let entry = Arc::new(ModelsCacheEntry::new(body, index));
+    // An invalidation during the rebuild wins: do not reinsert
+    // bytes built from pre-invalidation state.
+    if state
+        .models_cache_generation
+        .load(std::sync::atomic::Ordering::SeqCst)
+        == generation
+    {
+        let mut cache = state
+            .models_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.insert(cache_key.clone(), entry.clone());
+        evict_models_cache(
+            &mut cache,
+            &cache_key,
+            MODELS_CACHE_MAX_BYTES,
+            MODELS_CACHE_MAX_SCOPES,
+        );
+    }
+    entry
+}
+
+async fn models_entry_response(
+    headers: &HeaderMap,
+    entry: &Arc<ModelsCacheEntry>,
+) -> axum::response::Response {
+    let encoding = negotiate_encoding(headers);
+    if let Some(name) = encoding.name() {
+        if entry.body.len() >= 16 * 1024 {
+            // Single-flight per entry: concurrent first-gzip/brotli
+            // clients used to each compress the whole body.
+            let mut variants = entry.variants.lock().await;
+            let variant = match variants.get(name) {
+                Some(variant) => Some(variant.clone()),
+                None => {
+                    let body = entry.body.clone();
+                    let compressed =
+                        tokio::task::spawn_blocking(move || compress_models_body(&body, encoding))
+                            .await
+                            .ok()
+                            .flatten();
+                    if let Some(compressed) = &compressed {
+                        variants.insert(name, compressed.clone());
+                    }
+                    compressed
                 }
+            };
+            drop(variants);
+            if let Some(variant) = variant {
+                let etag = format!("\"{}-{name}\"", entry.etag.trim_matches('"'));
+                return models_response(headers, variant, &etag, Some(name));
             }
-            let etag = models_etag(&body);
-            return models_response(&headers, body, &etag, false);
         }
     }
+    models_response(headers, entry.body.clone(), &entry.etag, None)
+}
+
+pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> impl IntoResponse {
+    if let Err(resp) = models_auth(&state, &headers) {
+        return resp;
+    }
+    // A restricted key sees only its allow lists — the same verdict the request
+    // path applies, so what a picker shows matches what it can actually call.
+    let access = crate::server::auth::model_access_entry(&state, &headers);
+    let cache_key = models_cache_key(&access);
+    let entry = models_entry(&state, access, cache_key).await;
+    models_entry_response(&headers, &entry).await
+}
+
+/// Build the serialised list body + row index for one scope.
+/// Rows write directly into the final buffer (reserved to the
+/// previous body's length): the old path held a `Vec<String>` of
+/// rows plus the joined body plus a `format!` copy — ~2x body
+/// transient and 20k String/Value allocations per rebuild.
+fn build_models_body(
+    state: &AppState,
+    access: &Option<crate::server::security::ApiKeyEntry>,
+    reserve: usize,
+) -> (bytes::Bytes, std::collections::HashMap<String, (u32, u32)>) {
     let model_filter = |m: &str| -> bool {
         access
             .as_ref()
@@ -375,38 +719,46 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
     };
     // Prefix resolution depends only on the provider id; computing the
     // known-id list per model made listing quadratic in imported models.
-    let known = crate::server::provider_prefixes::known_provider_ids(&state);
+    let known = crate::server::provider_prefixes::known_provider_ids(state);
     let merged_free = crate::free_catalog::merged_free_set(&state.config.data_dir);
     let prefix_cache: std::cell::RefCell<std::collections::HashMap<String, String>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
+    let mut buf: Vec<u8> = Vec::with_capacity(reserve.max(64 * 1024));
+    buf.extend_from_slice(br#"{"object":"list","data":["#);
+    let mut index: std::collections::HashMap<String, (u32, u32)> =
+        std::collections::HashMap::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     // `admitted` lets a segment decide the verdict for a model id itself (the
     // free-lane segment needs the union of both provider spellings); the
     // default is the plain full-id check.
     let push_models = |id: &str,
-                       models: Vec<String>,
-                       data: &mut Vec<String>,
-                       seen: &mut std::collections::HashSet<String>,
-                       admitted: &dyn Fn(&str) -> bool| {
+                           models: Vec<String>,
+                           buf: &mut Vec<u8>,
+                           index: &mut std::collections::HashMap<String, (u32, u32)>,
+                           seen: &mut std::collections::HashSet<String>,
+                           admitted: &dyn Fn(&str) -> bool| {
         // Filter/dedupe first, then resolve capabilities+formats for
         // the whole provider list in one connection-store scan.
         let mut accepted: Vec<String> = Vec::new();
+        let mut fulls: Vec<String> = Vec::new();
         for m in models {
             // Judge on the full `provider/model` id — the same shape the
             // request path and the allow list use. A bare allow-list entry
             // matches via the id's model half; a provider-qualified entry must
-            // match this provider exactly.
-            if !admitted(&format!("{id}/{m}")) {
+            // match this provider exactly. Built once, reused for the
+            // seen set, the row id and the index (was formatted 3x).
+            let full = format!("{id}/{m}");
+            if !admitted(&full) {
                 continue;
             }
-            let full = format!("{id}/{m}");
-            if !seen.insert(full) {
+            if !seen.insert(full.clone()) {
                 continue;
             }
             accepted.push(m);
+            fulls.push(full);
         }
         let resolved = state.capabilities_and_formats_for_provider(id, &accepted);
-        for (m, (caps, model_format)) in accepted.into_iter().zip(resolved) {
-            let full = format!("{id}/{m}");
+        for ((m, full), (caps, model_format)) in accepted.into_iter().zip(fulls).zip(resolved) {
             let free_lane = crate::opencode_free::is_free_lane_provider(id)
                 && crate::opencode_free::decide(&m, id).allowed;
             let free = free_lane || crate::router::combo::is_free_model_with(&merged_free, id, &m);
@@ -420,48 +772,50 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             } else {
                 format!("{prefix}/{m}")
             };
-            data.push(model_row_json(json!({
-                "id": full,
-                "object": "model",
-                "created": gateway_started_secs(),
-                "createdKnown": false,
-                "owned_by": id,
-                "gatewayId": gateway_id,
-                "prefix": prefix,
-                "name": m,
-                "provider": id,
-                "api": model_format.as_str(),
-                "contextLength": caps.context_known.then_some(caps.context_window),
-                "contextWindow": caps.context_known.then_some(caps.context_window),
-                "maxOutputTokens": caps.output_known.then_some(caps.max_output_tokens),
-                "maxTokens": caps.output_known.then_some(caps.max_output_tokens),
-                "supportsReasoning": caps.reasoning_known.then_some(caps.supports_reasoning),
-                "reasoning": caps.reasoning_known.then_some(caps.supports_reasoning),
-                "supportsThinking": caps.reasoning_known.then_some(caps.supports_reasoning),
-                "reasoningEfforts": if caps.reasoning_known { efforts_json(&caps.reasoning_efforts) } else { Value::Null },
-                "thinkingLevels": caps.reasoning_known.then(|| caps.reasoning_efforts.clone()),
-                "compat": reasoning_compat(&state, id, &m, caps.supports_reasoning),
-                "supportsVision": caps.vision_known.then_some(caps.supports_vision),
-                "supportsPdf": caps.pdf_known.then_some(caps.supports_pdf),
-                "modalities": presented_input(&caps),
-                "input": presented_input(&caps),
-                "output": output_json(&caps.output),
-                "supportsTools": caps.supports_tools,
-                "supports_tools": caps.supports_tools,
-                "supportsStructuredOutput": caps.supports_structured_output,
-                "supports_structured_output": caps.supports_structured_output,
-                "kind": caps.kind,
-                "free": free,
-                "freeLane": free_lane,
+            let input = presented_input(&caps);
+            let compat = reasoning_compat(state, id, &m, caps.supports_reasoning);
+            let output = output_json(&caps.output);
+            let row = ProviderModelRow {
+                id: &full,
+                object: "model",
+                created: gateway_started_secs(),
+                created_known: false,
+                owned_by: id,
+                gateway_id: &gateway_id,
+                prefix: &prefix,
+                name: &m,
+                provider: id,
+                api: model_format.as_str(),
+                context_length: caps.context_known.then_some(caps.context_window),
+                context_window: caps.context_known.then_some(caps.context_window),
+                max_output_tokens: caps.output_known.then_some(caps.max_output_tokens),
+                max_tokens: caps.output_known.then_some(caps.max_output_tokens),
+                supports_reasoning: caps.reasoning_known.then_some(caps.supports_reasoning),
+                reasoning: caps.reasoning_known.then_some(caps.supports_reasoning),
+                supports_thinking: caps.reasoning_known.then_some(caps.supports_reasoning),
+                reasoning_efforts: caps
+                    .reasoning_known
+                    .then(|| efforts_json(&caps.reasoning_efforts)),
+                thinking_levels: caps.reasoning_known.then_some(caps.reasoning_efforts.as_slice()),
+                compat: (!compat.is_null()).then_some(compat),
+                supports_vision: caps.vision_known.then_some(caps.supports_vision),
+                supports_pdf: caps.pdf_known.then_some(caps.supports_pdf),
+                modalities: &input,
+                input: &input,
+                output: (!output.is_null()).then_some(output),
+                supports_tools_camel: caps.supports_tools,
+                supports_tools: caps.supports_tools,
+                supports_structured_output_camel: caps.supports_structured_output,
+                supports_structured_output: caps.supports_structured_output,
+                kind: caps.kind.as_deref(),
+                free,
+                free_lane,
                 // Built-in lane, not a provider the operator added: every
                 // surface presenting this row must label it as such.
-                "builtIn": free_lane,
-                "providerLabel": if free_lane {
-                    Value::String(crate::opencode_free::BUILT_IN_LABEL.to_string())
-                } else {
-                    Value::Null
-                },
-            })));
+                built_in: free_lane,
+                provider_label: free_lane.then_some(crate::opencode_free::BUILT_IN_LABEL),
+            };
+            push_model_row(buf, index, &[&full, &gateway_id], &row);
         }
     };
     // One state-aware source of truth: this includes static config plus
@@ -545,14 +899,21 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                 })
             };
             let models: Vec<String> = models.into_iter().filter(|m| extra_filter(m)).collect();
-            push_models(&id, models, &mut data, &mut seen, &|full: &str| {
-                // `extra_filter` already proved the allow list admits this
-                // model under some lane spelling; do not re-judge it here on
-                // the single presented id.
-                extra_filter(full.rsplit_once('/').map(|(_, m)| m).unwrap_or(full))
-            });
+            push_models(
+                &id,
+                models,
+                &mut buf,
+                &mut index,
+                &mut seen,
+                &|full: &str| {
+                    // `extra_filter` already proved the allow list admits this
+                    // model under some lane spelling; do not re-judge it here on
+                    // the single presented id.
+                    extra_filter(full.rsplit_once('/').map(|(_, m)| m).unwrap_or(full))
+                },
+            );
         } else {
-            push_models(&id, models, &mut data, &mut seen, &model_filter);
+            push_models(&id, models, &mut buf, &mut index, &mut seen, &model_filter);
         }
     }
     // Combos are first-class model ids for OpenAI-compatible clients. Include
@@ -573,13 +934,13 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             }
             // Resolve once: candidates, capabilities and context all derive
             // from this single scan (auto/* resolves scan the whole catalog).
-            let candidates = visible_combo_candidates(&state, &name);
+            let candidates = visible_combo_candidates(state, &name);
             if candidates.is_empty() {
                 continue;
             }
             // A combo whose every candidate sits on a provider outside
             // this key's list would 403 at call time; don't list it.
-            if let Some(entry) = &access {
+            if let Some(entry) = access {
                 if !entry.allowed_providers.is_empty()
                     && !candidates
                         .iter()
@@ -588,7 +949,7 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
                     continue;
                 }
             }
-            let caps = candidates_capabilities(&state, &candidates);
+            let caps = candidates_capabilities(state, &candidates);
             let context_length = caps.iter().filter(|c| c.context_known).map(|c| c.context_window).max();
             let combo_vision = combo_tri_state(&caps, |c| {
                 c.vision_known.then_some(c.supports_vision)
@@ -606,121 +967,68 @@ pub async fn list(State(state): State<Arc<AppState>>, headers: HeaderMap) -> imp
             if combo_vision == Some(true) { input.push("image".into()); }
             if combo_pdf == Some(true) { input.push("pdf".into()); }
             let max_tokens = caps.iter().filter(|c| c.output_known).map(|c| c.max_output_tokens).max();
-            data.push(model_row_json(json!({
-                "id": name,
-                "object": "model",
-                "created": gateway_started_secs(),
-                "createdKnown": false,
-                "owned_by": "combo",
-                "name": name,
-                "provider": "combo",
-                "contextLength": context_length,
-                "contextWindow": context_length,
-                "maxOutputTokens": max_tokens,
-                "maxTokens": max_tokens,
-                "supportsReasoning": combo_reasoning,
-                "reasoning": combo_reasoning,
-                "supportsThinking": combo_reasoning,
-                "reasoningEfforts": efforts_json(&efforts),
-                "thinkingLevels": efforts,
-                "supportsVision": combo_vision,
-                "supportsPdf": combo_pdf,
-                "modalities": input.clone(),
-                "input": input,
-                "output": output_json(&combo_output(&caps)),
-                "supportsTools": combo_tri_state(&caps, |c| c.supports_tools),
-                "supports_tools": combo_tri_state(&caps, |c| c.supports_tools),
-                "supportsStructuredOutput": combo_tri_state(&caps, |c| c.supports_structured_output),
-                "supports_structured_output": combo_tri_state(&caps, |c| c.supports_structured_output),
-                "isCombo": true,
-            })));
+            let output = output_json(&combo_output(&caps));
+            let row = ComboModelRow {
+                id: &name,
+                object: "model",
+                created: gateway_started_secs(),
+                created_known: false,
+                owned_by: "combo",
+                name: &name,
+                provider: "combo",
+                context_length,
+                context_window: context_length,
+                max_output_tokens: max_tokens,
+                max_tokens,
+                supports_reasoning: combo_reasoning,
+                reasoning: combo_reasoning,
+                supports_thinking: combo_reasoning,
+                reasoning_efforts: efforts_json(&efforts),
+                thinking_levels: &efforts,
+                supports_vision: combo_vision,
+                supports_pdf: combo_pdf,
+                modalities: &input,
+                input: &input,
+                output: (!output.is_null()).then_some(output),
+                supports_tools_camel: combo_tri_state(&caps, |c| c.supports_tools),
+                supports_tools: combo_tri_state(&caps, |c| c.supports_tools),
+                supports_structured_output_camel: combo_tri_state(&caps, |c| {
+                    c.supports_structured_output
+                }),
+                supports_structured_output: combo_tri_state(&caps, |c| {
+                    c.supports_structured_output
+                }),
+                is_combo: true,
+            };
+            push_model_row(&mut buf, &mut index, &[&name], &row);
         }
     }
-    let bytes = bytes::Bytes::from(format!(
-        "{{\"object\":\"list\",\"data\":[{}]}}",
-        data.join(",")
-    ));
-    let etag = models_etag(&bytes);
-    let gz = if accepts_gzip(&headers) {
-        gzip_models_body(&bytes)
-    } else {
-        None
-    };
-    {
-        let mut cache = state
-            .dashboard_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if cache.keys().filter(|k| k.starts_with("models:")).count() > 64 {
-            cache.retain(|k, _| !k.starts_with("models:"));
-        }
-        // An invalidation during the rebuild wins: do not reinsert
-        // bytes built from pre-invalidation state.
-        if state
-            .models_cache_generation
-            .load(std::sync::atomic::Ordering::SeqCst)
-            == generation
-        {
-            cache.insert(
-                cache_key.clone(),
-                (std::time::Instant::now(), bytes.clone()),
-            );
-            if let Some(gz) = &gz {
-                cache.insert(
-                    format!("{cache_key}:gzip"),
-                    (std::time::Instant::now(), gz.clone()),
-                );
-            }
-        }
+    buf.extend_from_slice(b"]}");
+    if buf.capacity() > buf.len() + 256 * 1024 {
+        buf.shrink_to_fit();
     }
-    match gz {
-        Some(gz) => {
-            let gzip_etag = format!("\"{}-gzip\"", etag.trim_matches('"'));
-            models_response(&headers, gz, &gzip_etag, true)
-        }
-        None => models_response(&headers, bytes, &etag, false),
-    }
+    (bytes::Bytes::from(buf), index)
 }
 
 /// `GET /v1/models/{id}` — one model object from the same listing the
 /// caller may see (allow-list filtered), or a documented 404.
+/// Served by slicing the indexed row out of the cached body: no
+/// whole-list parse, no second copy of the listing.
 pub async fn get_one(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> impl IntoResponse {
-    // The list validator must not answer for one model: strip it
-    // before the internal list call, then validate the row itself.
-    let mut inner_headers = headers.clone();
-    inner_headers.remove(axum::http::header::IF_NONE_MATCH);
-    inner_headers.remove(axum::http::header::ACCEPT_ENCODING);
-    let resp = list(State(state), inner_headers).await.into_response();
-    if resp.status() != axum::http::StatusCode::OK {
+    if let Err(resp) = models_auth(&state, &headers) {
         return resp;
     }
-    let bytes = match axum::body::to_bytes(resp.into_body(), 64 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => {
-            return crate::errors::ApiError::internal_error("model listing unavailable")
-                .into_response()
-        }
-    };
-    let parsed: Value = serde_json::from_slice(&bytes).unwrap_or(json!({}));
-    let found = parsed
-        .get("data")
-        .and_then(Value::as_array)
-        .and_then(|rows| {
-            rows.iter().find(|row| {
-                row.get("id").and_then(Value::as_str) == Some(id.as_str())
-                    || row.get("gatewayId").and_then(Value::as_str) == Some(id.as_str())
-            })
-        })
-        .cloned();
-    match found {
+    let access = crate::server::auth::model_access_entry(&state, &headers);
+    let cache_key = models_cache_key(&access);
+    let entry = models_entry(&state, access, cache_key).await;
+    match entry.row(&id) {
         Some(row) => {
-            let bytes = bytes::Bytes::from(serde_json::to_vec(&row).unwrap_or_default());
-            let etag = models_etag(&bytes);
-            models_response(&headers, bytes, &etag, false)
+            let etag = models_etag(&row);
+            models_response(&headers, row, &etag, None)
         }
         None => {
             let mut e = crate::errors::ApiError::new(
@@ -2259,23 +2567,432 @@ pub async fn settings(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 
 #[cfg(test)]
 mod tests {
+    use super::{json, Value};
+
+    /// Oracle for the pre-G5 row path: `json!` Value, drop top-level
+    /// nulls, serialise. Typed rows must match it byte for byte —
+    /// that identity is what makes direct serialization "free".
+    fn oracle_row(row: Value) -> String {
+        let row = match row {
+            Value::Object(mut map) => {
+                map.retain(|_, v| !v.is_null());
+                Value::Object(map)
+            }
+            other => other,
+        };
+        serde_json::to_string(&row).unwrap_or_default()
+    }
 
     #[test]
-    fn r30f_model_row_drops_top_level_nulls_only() {
-        use super::{json, model_row_json, Value};
-        let row = model_row_json(json!({
-            "id": "p/m", "object": "model", "contextLength": null,
-            "maxOutputTokens": null, "kind": null, "free": false,
-            "reasoningEfforts": {"off": null, "low": "low"}
+    fn b2g5_typed_rows_are_byte_identical_to_json_oracle() {
+        use super::{ComboModelRow, ProviderModelRow};
+        let input = vec!["text".to_string()];
+        let efforts = vec!["off".to_string(), "low".to_string()];
+        let typed = ProviderModelRow {
+            id: "prov/model\"x",
+            object: "model",
+            created: 123,
+            created_known: false,
+            owned_by: "prov",
+            gateway_id: "p/model\"x",
+            prefix: "p",
+            name: "model\"x",
+            provider: "prov",
+            api: "openai",
+            context_length: None,
+            context_window: None,
+            max_output_tokens: Some(4096),
+            max_tokens: Some(4096),
+            supports_reasoning: Some(true),
+            reasoning: Some(true),
+            supports_thinking: Some(true),
+            reasoning_efforts: Some(super::efforts_json(&efforts)),
+            thinking_levels: Some(&efforts),
+            compat: None,
+            supports_vision: None,
+            supports_pdf: Some(false),
+            modalities: &input,
+            input: &input,
+            output: None,
+            supports_tools_camel: None,
+            supports_tools: None,
+            supports_structured_output_camel: Some(true),
+            supports_structured_output: Some(true),
+            kind: None,
+            free: false,
+            free_lane: false,
+            built_in: false,
+            provider_label: None,
+        };
+        let oracle = oracle_row(json!({
+            "id": "prov/model\"x", "object": "model", "created": 123,
+            "createdKnown": false, "owned_by": "prov",
+            "gatewayId": "p/model\"x", "prefix": "p", "name": "model\"x",
+            "provider": "prov", "api": "openai",
+            "contextLength": null, "contextWindow": null,
+            "maxOutputTokens": 4096, "maxTokens": 4096,
+            "supportsReasoning": true, "reasoning": true,
+            "supportsThinking": true,
+            "reasoningEfforts": {"off": null, "low": "low"},
+            "thinkingLevels": ["off", "low"],
+            "compat": null, "supportsVision": null, "supportsPdf": false,
+            "modalities": ["text"], "input": ["text"], "output": null,
+            "supportsTools": null, "supports_tools": null,
+            "supportsStructuredOutput": true,
+            "supports_structured_output": true,
+            "kind": null, "free": false, "freeLane": false, "builtIn": false,
         }));
-        let v: Value = serde_json::from_str(&row).unwrap();
-        assert!(v.get("contextLength").is_none());
-        assert!(v.get("kind").is_none());
-        assert_eq!(v["free"], false);
-        assert!(v["reasoningEfforts"].get("off").is_some(), "nested null kept");
-        // Oracle: the three dropped null pairs are exactly their bytes.
-        assert!(!row.contains("null,\"maxOutputTokens\"") && row.len() < 120, "{row}");
+        assert_eq!(serde_json::to_string(&typed).unwrap(), oracle);
+
+        let combo = ComboModelRow {
+            id: "auto/fast",
+            object: "model",
+            created: 123,
+            created_known: false,
+            owned_by: "combo",
+            name: "auto/fast",
+            provider: "combo",
+            context_length: Some(1000),
+            context_window: Some(1000),
+            max_output_tokens: None,
+            max_tokens: None,
+            supports_reasoning: None,
+            reasoning: None,
+            supports_thinking: None,
+            reasoning_efforts: super::efforts_json(&[]),
+            thinking_levels: &[],
+            supports_vision: Some(true),
+            supports_pdf: None,
+            modalities: &input,
+            input: &input,
+            output: Some(json!(["text"])),
+            supports_tools_camel: Some(false),
+            supports_tools: Some(false),
+            supports_structured_output_camel: None,
+            supports_structured_output: None,
+            is_combo: true,
+        };
+        let oracle = oracle_row(json!({
+            "id": "auto/fast", "object": "model", "created": 123,
+            "createdKnown": false, "owned_by": "combo",
+            "name": "auto/fast", "provider": "combo",
+            "contextLength": 1000, "contextWindow": 1000,
+            "maxOutputTokens": null, "maxTokens": null,
+            "supportsReasoning": null, "reasoning": null,
+            "supportsThinking": null, "reasoningEfforts": {},
+            "thinkingLevels": [], "supportsVision": true,
+            "supportsPdf": null, "modalities": ["text"],
+            "input": ["text"], "output": ["text"],
+            "supportsTools": false, "supports_tools": false,
+            "supportsStructuredOutput": null,
+            "supports_structured_output": null, "isCombo": true,
+        }));
+        assert_eq!(serde_json::to_string(&combo).unwrap(), oracle);
     }
+
+    #[test]
+    fn b2g5_index_slices_rows_by_id_and_gateway_id() {
+        use super::{push_model_row, ModelsCacheEntry};
+        let mut buf = br#"{"object":"list","data":["#.to_vec();
+        let mut index = std::collections::HashMap::new();
+        push_model_row(
+            &mut buf,
+            &mut index,
+            &["prov/a\"b", "p/a\"b"],
+            &json!({"id": "prov/a\"b", "gatewayId": "p/a\"b"}),
+        );
+        push_model_row(
+            &mut buf,
+            &mut index,
+            &["prov/c", "p/a\"b"],
+            &json!({"id": "prov/c", "gatewayId": "p/a\"b"}),
+        );
+        buf.extend_from_slice(b"]}");
+        let entry = ModelsCacheEntry::new(bytes::Bytes::from(buf), index);
+        assert_eq!(
+            entry.row("prov/a\"b").unwrap(),
+            bytes::Bytes::from_static(br#"{"id":"prov/a\"b","gatewayId":"p/a\"b"}"#)
+        );
+        // First row wins a shared gatewayId, matching the old
+        // linear find over the parsed list.
+        assert_eq!(entry.row("p/a\"b").unwrap(), entry.row("prov/a\"b").unwrap());
+        assert!(entry.row("prov/missing").is_none());
+    }
+
+    #[test]
+    fn b2g5_encoding_negotiation_and_compression_sizes() {
+        use super::{compress_models_body, negotiate_encoding, ModelsEncoding};
+        let negotiate = |value: Option<&str>| {
+            let mut headers = axum::http::HeaderMap::new();
+            if let Some(value) = value {
+                headers.insert(axum::http::header::ACCEPT_ENCODING, value.parse().unwrap());
+            }
+            negotiate_encoding(&headers)
+        };
+        assert_eq!(negotiate(None), ModelsEncoding::Identity);
+        assert_eq!(negotiate(Some("gzip")), ModelsEncoding::Gzip);
+        assert_eq!(negotiate(Some("br, gzip")), ModelsEncoding::Brotli);
+        assert_eq!(negotiate(Some("gzip;q=0, br")), ModelsEncoding::Brotli);
+        assert_eq!(negotiate(Some("br;q=0, gzip;q=0")), ModelsEncoding::Identity);
+        assert_eq!(negotiate(Some("br;q=0.5, gzip;q=0.9")), ModelsEncoding::Gzip);
+        assert_eq!(negotiate(Some("deflate")), ModelsEncoding::Identity);
+
+        assert!(compress_models_body(b"small", ModelsEncoding::Gzip).is_none());
+        assert!(compress_models_body(b"small", ModelsEncoding::Brotli).is_none());
+        // Synthetic models body, same populated data for every
+        // variant: brotli-5 < gzip-6 < gzip-fast (the old level).
+        let mut body = String::from("{\"object\":\"list\",\"data\":[");
+        for i in 0..2000 {
+            if i > 0 {
+                body.push(',');
+            }
+            body.push_str(&format!(
+                "{{\"id\":\"prov{i}/model-{i}\",\"object\":\"model\",\"created\":1,\"owned_by\":\"prov{i}\",\"contextLength\":262144,\"supportsTools\":true,\"free\":false}}",
+                i = i % 500
+            ));
+        }
+        body.push_str("]}");
+        let gzip6 = compress_models_body(body.as_bytes(), ModelsEncoding::Gzip).unwrap();
+        let brotli = compress_models_body(body.as_bytes(), ModelsEncoding::Brotli).unwrap();
+        let gzip_fast = {
+            use std::io::Write as _;
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(body.as_bytes()).unwrap();
+            enc.finish().unwrap()
+        };
+        assert!(
+            gzip6.len() < gzip_fast.len(),
+            "gzip-6 {} < gzip-fast {}",
+            gzip6.len(),
+            gzip_fast.len()
+        );
+        assert!(
+            brotli.len() < gzip6.len(),
+            "brotli {} < gzip-6 {}",
+            brotli.len(),
+            gzip6.len()
+        );
+        // Round-trip: brotli variant decodes to the identity body.
+        let mut decoded = Vec::new();
+        {
+            use std::io::Read as _;
+            brotli::Decompressor::new(&brotli[..], 4096)
+                .read_to_end(&mut decoded)
+                .unwrap();
+        }
+        assert_eq!(decoded, body.as_bytes());
+    }
+
+    #[test]
+    fn b2g5_models_cache_byte_bound_evicts_oldest_scope_not_newest() {
+        use super::{evict_models_cache, ModelsCacheEntry};
+        let mut cache: std::collections::HashMap<String, std::sync::Arc<ModelsCacheEntry>> =
+            std::collections::HashMap::new();
+        for scope in 0..8 {
+            cache.insert(
+                format!("models:{scope}"),
+                std::sync::Arc::new(ModelsCacheEntry::new(
+                    bytes::Bytes::from(vec![b'x'; 1024 * 1024]),
+                    std::collections::HashMap::new(),
+                )),
+            );
+            // Distinct stored_at ordering without sleeping: eviction
+            // picks min stored_at; equal instants still evict down
+            // to budget, which is the invariant under test.
+            evict_models_cache(&mut cache, &format!("models:{scope}"), 3 * 1024 * 1024, 64);
+        }
+        let total: usize = cache.values().map(|e| e.byte_len()).sum();
+        assert!(total <= 3 * 1024 * 1024, "total {total} over budget");
+        assert!(cache.contains_key("models:7"), "newest scope kept");
+        // A single scope over budget is kept (rebuild-per-poll is
+        // strictly worse); eviction bounds copies, never the data.
+        let mut single: std::collections::HashMap<String, std::sync::Arc<ModelsCacheEntry>> =
+            std::collections::HashMap::new();
+        single.insert(
+            "models:all".to_string(),
+            std::sync::Arc::new(ModelsCacheEntry::new(
+                bytes::Bytes::from(vec![b'x'; 8 * 1024 * 1024]),
+                std::collections::HashMap::new(),
+            )),
+        );
+        evict_models_cache(&mut single, "models:all", 1024, 64);
+        assert_eq!(single.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn b2g5_models_rebuild_is_single_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let before = state
+            .models_build_count
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let st = state.clone();
+            handles.push(tokio::spawn(async move {
+                super::models_entry(&st, None, "models:all".to_string()).await
+            }));
+        }
+        let mut etags = Vec::new();
+        for handle in handles {
+            etags.push(handle.await.unwrap().etag.clone());
+        }
+        assert!(etags.iter().all(|e| e == &etags[0]), "waiters share one body");
+        let builds = state
+            .models_build_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+        assert_eq!(builds, 1, "16 concurrent cold calls, one rebuild");
+    }
+
+    /// Reproducible before/after on the same populated synthetic
+    /// data (500 providers x 40 models, the reporter's shape).
+    /// Ignored: prints measurements, asserts only ordering. Run:
+    /// cargo test -j2 b2g5_perf_measurement -- --ignored --nocapture
+    /// Savings overlap (single-flight, get_one, eviction all cut
+    /// the same peak) — do not add them.
+    #[test]
+    #[ignore]
+    fn b2g5_perf_measurement() {
+        use super::{
+            compress_models_body, push_model_row, ModelsCacheEntry, ModelsEncoding,
+            ProviderModelRow,
+        };
+        // Same populated data both paths: 500 providers x 40
+        // models, full-width rows. Strings pre-built once so the
+        // comparison is serialization, not fixture formatting.
+        let ids: Vec<String> = (0..20_000)
+            .map(|i| format!("prov{}/model-{}", i / 40, i % 40))
+            .collect();
+        let gws: Vec<String> = (0..20_000)
+            .map(|i| format!("p{}/model-{}", i / 40, i % 40))
+            .collect();
+        let provs: Vec<String> = (0..500).map(|i| format!("prov{i}")).collect();
+        let input = vec!["text".to_string()];
+        // Old path: per-row json! Value, drop nulls, String, join,
+        // format! copy — two full bodies alive at once.
+        let t = std::time::Instant::now();
+        let strings: Vec<String> = ids
+            .iter()
+            .zip(&gws)
+            .enumerate()
+            .map(|(i, (id, gw))| {
+                oracle_row(json!({
+                    "id": id, "object": "model", "created": 1,
+                    "createdKnown": false, "owned_by": provs[i / 40],
+                    "gatewayId": gw, "prefix": format!("p{}", i / 40),
+                    "name": format!("model-{}", i % 40),
+                    "provider": provs[i / 40], "api": "openai",
+                    "contextLength": null, "contextWindow": null,
+                    "maxOutputTokens": null, "maxTokens": null,
+                    "supportsReasoning": null, "reasoning": null,
+                    "supportsThinking": null, "reasoningEfforts": null,
+                    "thinkingLevels": null, "compat": null,
+                    "supportsVision": null, "supportsPdf": null,
+                    "modalities": ["text"], "input": ["text"],
+                    "output": null, "supportsTools": null,
+                    "supports_tools": null,
+                    "supportsStructuredOutput": null,
+                    "supports_structured_output": null, "kind": null,
+                    "free": false, "freeLane": false, "builtIn": false,
+                }))
+            })
+            .collect();
+        let old_body = format!("{{\"object\":\"list\",\"data\":[{}]}}", strings.join(","));
+        let old_build = t.elapsed();
+        drop(strings);
+        // New path: typed rows direct into one reserved buffer,
+        // index built as rows land.
+        let t = std::time::Instant::now();
+        let mut buf = Vec::with_capacity(old_body.len());
+        buf.extend_from_slice(br#"{"object":"list","data":["#);
+        let mut index = std::collections::HashMap::new();
+        for (i, (id, gw)) in ids.iter().zip(&gws).enumerate() {
+            let prefix = format!("p{}", i / 40);
+            let name = format!("model-{}", i % 40);
+            let row = ProviderModelRow {
+                id,
+                object: "model",
+                created: 1,
+                created_known: false,
+                owned_by: &provs[i / 40],
+                gateway_id: gw,
+                prefix: &prefix,
+                name: &name,
+                provider: &provs[i / 40],
+                api: "openai",
+                context_length: None,
+                context_window: None,
+                max_output_tokens: None,
+                max_tokens: None,
+                supports_reasoning: None,
+                reasoning: None,
+                supports_thinking: None,
+                reasoning_efforts: None,
+                thinking_levels: None,
+                compat: None,
+                supports_vision: None,
+                supports_pdf: None,
+                modalities: &input,
+                input: &input,
+                output: None,
+                supports_tools_camel: None,
+                supports_tools: None,
+                supports_structured_output_camel: None,
+                supports_structured_output: None,
+                kind: None,
+                free: false,
+                free_lane: false,
+                built_in: false,
+                provider_label: None,
+            };
+            push_model_row(&mut buf, &mut index, &[id, gw], &row);
+        }
+        buf.extend_from_slice(b"]}");
+        let new_build = t.elapsed();
+        assert_eq!(buf, old_body.as_bytes(), "byte-identical body");
+        // get_one old: full Value parse + find. New: index slice.
+        let t = std::time::Instant::now();
+        let parsed: Value = serde_json::from_slice(&buf).unwrap();
+        let found = parsed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "prov250/model-20")
+            .cloned();
+        let old_get_one = t.elapsed();
+        assert!(found.is_some());
+        drop(parsed);
+        let entry = ModelsCacheEntry::new(bytes::Bytes::from(buf.clone()), index);
+        let t = std::time::Instant::now();
+        let row = entry.row("prov250/model-20").unwrap();
+        let new_get_one = t.elapsed();
+        assert!(row.len() < 512);
+        let gzip_fast = {
+            use std::io::Write as _;
+            let mut enc =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&buf).unwrap();
+            enc.finish().unwrap()
+        };
+        let gzip6 = compress_models_body(&buf, ModelsEncoding::Gzip).unwrap();
+        let brotli = compress_models_body(&buf, ModelsEncoding::Brotli).unwrap();
+        eprintln!(
+            "body={} old_build={old_build:?} new_build={new_build:?} \
+             old_get_one={old_get_one:?} new_get_one={new_get_one:?} \
+             gzip_fast={} gzip6={} brotli5={} index_bytes_est={}",
+            buf.len(),
+            gzip_fast.len(),
+            gzip6.len(),
+            brotli.len(),
+            entry.byte_len() - entry.body.len()
+        );
+    }
+
     use super::{
         account_quota_windows, budget_credential_label, context_length_for, models_etag,
         models_response, next_utc_midnight_ms, CompressionUpdate,
@@ -2296,7 +3013,7 @@ mod tests {
                 axum::http::header::IF_NONE_MATCH,
                 header.parse().unwrap(),
             );
-            let resp = models_response(&headers, body.clone(), &etag, false);
+            let resp = models_response(&headers, body.clone(), &etag, None);
             assert_eq!(resp.status(), axum::http::StatusCode::NOT_MODIFIED, "{header}");
         }
         let mut headers = axum::http::HeaderMap::new();
@@ -2305,27 +3022,9 @@ mod tests {
             "\"stale\"".parse().unwrap(),
         );
         assert_eq!(
-            models_response(&headers, body, &etag, false).status(),
+            models_response(&headers, body, &etag, None).status(),
             axum::http::StatusCode::OK
         );
-    }
-
-    #[test]
-    fn models_gzip_variant_only_for_large_bodies_and_gzip_clients() {
-        use super::{accepts_gzip, gzip_models_body};
-        assert!(gzip_models_body(b"small").is_none());
-        let large = vec![b'x'; 64 * 1024];
-        let gz = gzip_models_body(&large).expect("large body gzips");
-        assert!(gz.len() < large.len() / 10, "repetitive JSON compresses hard");
-        let mut headers = axum::http::HeaderMap::new();
-        assert!(!accepts_gzip(&headers));
-        headers.insert(axum::http::header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-        assert!(accepts_gzip(&headers));
-        headers.insert(
-            axum::http::header::ACCEPT_ENCODING,
-            "gzip;q=0, br".parse().unwrap(),
-        );
-        assert!(!accepts_gzip(&headers), "q=0 refuses gzip");
     }
 
     #[test]

@@ -5005,6 +5005,37 @@ fn dashboard_aggregate_cache_is_entry_and_byte_bounded() {
 }
 
 #[test]
+fn b2g5_dashboard_eviction_cannot_flush_models_cache() {
+    // Regression: models bodies shared dashboard_cache, whose
+    // 4 MiB aggregate budget evicted the 14 MB models entry on any
+    // analytics put, forcing a full rebuild per picker poll.
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    state.models_cache.lock().unwrap().insert(
+        "models:all".to_string(),
+        std::sync::Arc::new(crate::server::models::ModelsCacheEntry::new(
+            bytes::Bytes::from(vec![b'x'; 14 * 1024 * 1024]),
+            std::collections::HashMap::new(),
+        )),
+    );
+    for generation in 0..64 {
+        dashboard_cache_put(
+            &state,
+            format!("usage-analytics:{generation}"),
+            bytes::Bytes::from(vec![b'y'; 256 * 1024]),
+        );
+    }
+    assert!(
+        state.models_cache.lock().unwrap().contains_key("models:all"),
+        "aggregate eviction must not touch the models cache"
+    );
+    // And invalidation clears models only, not aggregates.
+    state.invalidate_models_cache();
+    assert!(state.models_cache.lock().unwrap().is_empty());
+    assert!(!state.dashboard_cache.lock().unwrap().is_empty());
+}
+
+#[test]
 fn asset_response_gzips_and_revalidates() {
     use std::io::Read as _;
     let body: &'static [u8] = APP_JS.as_bytes();

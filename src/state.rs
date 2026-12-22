@@ -468,6 +468,21 @@ pub struct AppState {
     pub dashboard_cache: std::sync::Mutex<
         std::collections::HashMap<String, (std::time::Instant, bytes::Bytes)>,
     >,
+    /// Serialised `/v1/models` bodies per key scope, with their own
+    /// byte budget. Separate from `dashboard_cache` by construction:
+    /// sharing one map let a 947-byte analytics aggregate evict the
+    /// 14 MB models body (dashboard budget is 4 MiB total), forcing
+    /// a full rebuild on the next picker poll (batch-2 G5).
+    pub models_cache: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<crate::server::models::ModelsCacheEntry>>,
+    >,
+    /// Single-flight lock for models rebuilds: one rebuild runs, the
+    /// rest wait and share its bytes. Without it a TTL expiry under
+    /// 32 concurrent pickers rebuilt 32 times (~200 MB HWM).
+    pub models_rebuild_lock: tokio::sync::Mutex<()>,
+    /// Total models rebuilds this process (diagnostics + the
+    /// single-flight test's oracle).
+    pub models_build_count: std::sync::atomic::AtomicU64,
     /// Bumped on every models-cache invalidation so a rebuild that
     /// started before the invalidation cannot reinsert stale bytes.
     pub models_cache_generation: std::sync::atomic::AtomicU64,
@@ -870,6 +885,9 @@ impl AppState {
             compression_config: std::sync::RwLock::new(compression),
             request_log: std::sync::Mutex::new(std::collections::VecDeque::new()),
             dashboard_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            models_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            models_rebuild_lock: tokio::sync::Mutex::new(()),
+            models_build_count: std::sync::atomic::AtomicU64::new(0),
             models_cache_generation: std::sync::atomic::AtomicU64::new(0),
             audit_log: std::sync::Mutex::new(audit_log),
             model_aggregates: std::sync::Mutex::new(model_aggregates),
@@ -1810,10 +1828,10 @@ impl AppState {
     pub fn invalidate_models_cache(&self) {
         self.models_cache_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.dashboard_cache
+        self.models_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|key, _| !key.starts_with("models:"));
+            .clear();
     }
 
     /// All accounts of a provider, in stable order (empty when the provider is
