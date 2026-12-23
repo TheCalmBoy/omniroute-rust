@@ -1,9 +1,10 @@
 # Codex and Antigravity subscription accounts
 
-The Rust gateway supports existing OAuth credentials for `codex` and
-`antigravity`. This is independent of OpenAI API-key billing and Google Gemini
-API keys. Browser/device OAuth login and npm SQLite migration are not implemented
-by this change.
+The Rust gateway supports OAuth credentials for `codex` and
+`antigravity`, acquired either by pasting existing tokens or through the
+built-in browser sign-in flow below. This is independent of OpenAI API-key
+billing and Google Gemini API keys. Device-code login and npm SQLite
+migration are not implemented.
 
 ## Terms and account risk
 
@@ -28,8 +29,10 @@ fallbacks. Configure the process environment before starting the server:
 Startup fails with the missing variable names when an enabled subscription
 account lacks its provider's client configuration. API-key-only deployments do
 not require these variables. Accounts added later fail clearly at first OAuth
-use if their provider was not configured. Account metadata cannot override OAuth
-client IDs or secrets. Never commit the environment values or print them in logs.
+use if their provider was not configured. Per-connection
+`oauth.providerSpecificData.clientId`/`clientSecret` metadata also satisfies
+the requirement, field by field. Never commit the environment values or
+print them in logs.
 
 For Google, create a project and configure consent and an OAuth client in the
 [Google Auth Platform](https://console.cloud.google.com/auth/clients), following
@@ -58,7 +61,7 @@ The existing authenticated `/v1/provider-connections` create/update APIs accept:
   (`workspaceId` for Codex, `projectId` for Antigravity)
 
 The Providers account form also accepts existing tokens, expiry and project or
-workspace ID. It does **not** perform a new browser sign-in. Management list
+workspace ID. Management list
 responses expose token presence and expiry, not token contents. The connection
 store is plaintext (like its existing API keys); Unix writes use mode 0600.
 On Windows protect the data directory with a user-only ACL, and do not put it in
@@ -68,6 +71,44 @@ A model not present in the seed catalog can be explicitly listed on a connection
 Subscription providers do not expose the standard API-key `/v1/models` route.
 Discovery uses Codex's authenticated catalog and Antigravity's native
 `fetchAvailableModels` endpoint; discovery failures preserve the saved catalog.
+
+## Browser sign-in
+
+Sign-in is the standard authorization-code flow with PKCE (S256) and a
+loopback redirect, using your own registered OAuth client (above) — no
+client credentials are bundled, and sign-in cannot make a client eligible
+for a vendor backend that rejects it. Register this exact redirect URI in
+your OAuth client (Google desktop clients accept any loopback port; web
+clients need the exact URI):
+
+```
+http://127.0.0.1:20129/v1/oauth/callback
+```
+
+(use your gateway port if it differs). The flow, for an existing connection:
+
+1. `POST /v1/oauth/start` `{"connectionId": "<id>"}` (management auth)
+   returns `{authorizeUrl, redirectUri, expiresAt}`. Open `authorizeUrl`
+   in your browser and approve. Codex defaults to scope
+   `openid profile email offline_access`; Antigravity requests Google
+   offline access with a consent prompt so a refresh token is issued.
+   Per-connection `oauth.providerSpecificData` may override `scope`,
+   `audience`, `authorizeUrl`, `tokenUrl`, `redirectUri` (https or
+   loopback only) and extra `authorizeParams`.
+2. The provider redirects to the loopback callback; the gateway exchanges
+   the code (through the account's egress, like refresh), stores the
+   tokens, and answers a static "Signed in" page. `state` is single-use
+   and expires after 10 minutes; pending flows are memory-only.
+3. `GET /v1/oauth/status?connectionId=<id>` reports `pending` plus token
+   presence for polling. If the browser cannot reach the gateway's
+   loopback (gateway on another host), paste the code instead:
+   `POST /v1/oauth/complete` `{"connectionId": "<id>", "code": "<code>"}`.
+
+The same flow serves generic OAuth connections: set
+`oauth.providerSpecificData.authorizeUrl`, `tokenUrl` and `clientId`
+(plus `clientSecret`/`scope` as the provider requires) on the connection,
+then start sign-in. Reconnecting an account whose refresh failed is the
+same start call on the existing connection.
 
 ## Refresh and execution
 
@@ -101,7 +142,7 @@ configuration.
 
 This is not complete feature parity with npm OmniRoute: native Codex WebSocket /
 app-server transports, automatic version discovery, provider quota dashboards,
-new OAuth sign-in and every npm-specific routing strategy are outside this change.
+device-code login and every npm-specific routing strategy are outside this change.
 
 ## Combos
 

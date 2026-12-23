@@ -102,7 +102,7 @@ fn cached_json(body: bytes::Bytes) -> axum::response::Response {
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/json"),
-            (header::CACHE_CONTROL, "private, max-age=5"),
+            (header::CACHE_CONTROL, "no-store"),
             (header::HeaderName::from_static("x-omniroute-cache-ttl-seconds"), "5"),
         ],
         body,
@@ -428,19 +428,26 @@ pub async fn asset(
     headers: HeaderMap,
 ) -> axum::response::Response {
     let cache_control = asset_cache_control(&path, query.as_deref());
+    // The PWA manifest's `start_url`/`scope` are `/dashboard/`, so
+    // the trailing-slash path (empty wildcard) must serve the
+    // shell with 200 — it used to fall through to the unknown-
+    // section branch and 404, breaking install/launch.
+    if path.is_empty() {
+        return dashboard_shell(&headers);
+    }
     if let Some((_, pack)) = LOCALE_PACKS.iter().find(|(c, _)| format!("locale:{c}.json") == path || path == format!("locales/{c}.json")) {
         return asset_response(&headers, "application/json", pack.as_bytes(), cache_control);
     }
     if path == "fonts/material-symbols-outlined.woff2" {
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "font/woff2"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
+        // Through asset_response like every other embedded asset:
+        // the hand-rolled response carried no ETag, so revalidation
+        // could never 304 and the ~4MB font re-downloaded whole.
+        return asset_response(
+            &headers,
+            "font/woff2",
             MATERIAL_SYMBOLS_WOFF2,
-        )
-            .into_response();
+            "public, max-age=31536000, immutable",
+        );
     }
     let (ctype, body): (&str, &str) = match path.as_str() {
         "app.css" => ("text/css; charset=utf-8", APP_CSS),
@@ -482,6 +489,16 @@ pub async fn asset(
         // client notfound page renders (raw JSON was unreachable UI).
         _ => {
             let mut response = dashboard_shell(&headers);
+            // A matching If-None-Match made the shell a bodyless
+            // 304; overwriting just the status produced a bodyless
+            // 404 carrying the shell ETag, poisoning the cache
+            // entry for a route that does not exist. Unknown routes
+            // always serve the full shell page as their 404 body,
+            // validator-free.
+            if response.status() != StatusCode::OK {
+                response.headers_mut().remove(header::ETAG);
+                *response.body_mut() = axum::body::Body::from(INDEX_HTML);
+            }
             *response.status_mut() = StatusCode::NOT_FOUND;
             return response;
         }
@@ -1494,10 +1511,10 @@ pub async fn logs_export(
         }
     };
     if format == "csv" {
-        let mut out = String::from("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream\n");
+        let mut out = String::from("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream,is_fallback\n");
         for r in &rows {
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
+                "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
                 csv_cell(&r.id),
                 r.ts_ms,
                 csv_cell(&r.model),
@@ -1510,7 +1527,8 @@ pub async fn logs_export(
                 r.completion_tokens,
                 r.tokens_saved,
                 r.compressed,
-                r.stream
+                r.stream,
+                r.is_fallback.map_or("", |v| if v { "true" } else { "false" })
             ));
         }
         return (
@@ -2268,6 +2286,8 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
             let kind = match custom_kind {
                 Some(crate::registry::CustomProviderKind::ClaudeCode) => "claudeCode",
                 Some(crate::registry::CustomProviderKind::Anthropic) => "anthropic",
+                Some(crate::registry::CustomProviderKind::Gemini) => "gemini",
+                Some(crate::registry::CustomProviderKind::Responses) => "responses",
                 _ => "openai",
             };
             let mut node_models = if c.enabled {
@@ -2427,10 +2447,35 @@ pub async fn providers_test_batch(
             .into_response();
     }
     let mut results = Vec::new();
-    for conn in targets.iter().take(200) {
-        let (ok, latency, detail) = crate::server::admin::probe_connection(&state, conn).await;
+    for stale in targets.iter().take(200) {
+        // Re-read per item: designation during a prior sibling's
+        // probe must not leave this gate reading a stale clone.
+        let Some(conn) = state.provider_connections.get(&stale.id) else {
+            continue;
+        };
+        let conn = &conn;
+        if crate::server::admin::internal_connection_probe_gate(&state, &headers, conn).is_err() {
+            results.push(serde_json::json!({
+                "provider": conn.provider,
+                "connectionId": conn.id,
+                "connectionName": if conn.name.is_empty() { conn.provider.clone() } else { conn.name.clone() },
+                "valid": false,
+                "skipped": true,
+                "verdict": "inconclusive",
+                "failureClass": {"type": "not_proven"},
+                "latencyMs": 0,
+                "error": "internal provider connection not probed for an admin API key",
+                "diagnosis": {"type": "not_proven"},
+                "statusCode": null,
+            }));
+            continue;
+        }
+        let (ok, latency, detail, verdict) =
+            crate::server::admin::probe_connection(&state, conn).await;
         if let Some(entry) = state.registry.get(&conn.provider) {
-            crate::server::admin::record_probe_verdict(&state, conn, ok, &detail, entry.auth_type);
+            crate::server::admin::record_test_verdict(
+                &state, conn, ok, &detail, verdict, entry.auth_type,
+            );
         }
         let dtype = if ok {
             serde_json::Value::Null
@@ -2452,7 +2497,8 @@ pub async fn providers_test_batch(
             "connectionId": conn.id,
             "connectionName": if conn.name.is_empty() { conn.provider.clone() } else { conn.name.clone() },
             "valid": ok,
-            "failureClass": if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
+            "verdict": verdict,
+            "failureClass": if verdict == "valid_quota" { serde_json::json!("rate_limited") } else if verdict == "inconclusive" { serde_json::json!("not_proven") } else if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
             "latencyMs": latency,
             "error": if ok { serde_json::Value::Null } else { serde_json::Value::String(detail.clone()) },
             "diagnosis": dtype,
@@ -2636,17 +2682,32 @@ pub async fn provider_connections_test_all(
         return e.into();
     }
     let mut results = Vec::new();
-    for conn in state.provider_connections.all_unmasked() {
+    for stale in state.provider_connections.all_unmasked() {
+        let Some(conn) = state.provider_connections.get(&stale.id) else {
+            continue;
+        };
         if !conn.enabled {
             continue;
         }
-        let (ok, latency, detail) = crate::server::admin::probe_connection(&state, &conn).await;
+        if crate::server::admin::internal_connection_probe_gate(&state, &headers, &conn).is_err() {
+            results.push(serde_json::json!({
+                "id": conn.id, "provider": conn.provider, "ok": false,
+                "skipped": true, "verdict": "inconclusive",
+                "failureClass": "not_proven", "latency_ms": 0,
+                "detail": "internal provider connection not probed for an admin API key",
+            }));
+            continue;
+        }
+        let (ok, latency, detail, verdict) =
+            crate::server::admin::probe_connection(&state, &conn).await;
         if let Some(entry) = state.registry.get(&conn.provider) {
-            crate::server::admin::record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
+            crate::server::admin::record_test_verdict(
+                &state, &conn, ok, &detail, verdict, entry.auth_type,
+            );
         }
         results.push(serde_json::json!({
-            "id": conn.id, "provider": conn.provider, "ok": ok,
-            "failureClass": if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
+            "id": conn.id, "provider": conn.provider, "ok": ok, "verdict": verdict,
+            "failureClass": if verdict == "valid_quota" { serde_json::json!("rate_limited") } else if verdict == "inconclusive" { serde_json::json!("not_proven") } else if ok { serde_json::Value::Null } else { serde_json::json!(crate::server::admin::classify_test_failure(crate::server::admin::status_from_detail(&detail), &detail)) },
             "latency_ms": latency, "detail": detail,
         }));
     }
@@ -2669,6 +2730,7 @@ pub async fn provider_connections_import(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let body: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(e) => return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into(),
@@ -2681,11 +2743,30 @@ pub async fn provider_connections_import(
         .unwrap_or_default();
     let mut imported = 0usize;
     let mut errors = Vec::new();
+    // Duplicate ids inside one payload: the second entry must not
+    // silently overwrite the first while both count as imported.
+    // (An id already in the store is restore/upsert semantics.)
+    let mut seen_ids = std::collections::HashSet::new();
     for (i, item) in list.iter().enumerate() {
         match serde_json::from_value::<crate::server::providers_admin::ProviderConnection>(item.clone()) {
             Ok(mut conn) => {
                 if conn.provider.is_empty() {
                     errors.push(serde_json::json!({"index": i, "error": "missing provider"}));
+                    continue;
+                }
+                if let Some(oauth) = item.get("oauth") {
+                    if let Err(e) =
+                        crate::server::admin::validate_oauth_write_shape(oauth)
+                    {
+                        errors.push(serde_json::json!({"index": i, "error": e}));
+                        continue;
+                    }
+                }
+                if !conn.id.is_empty() && !seen_ids.insert(conn.id.clone()) {
+                    errors.push(serde_json::json!({
+                        "index": i,
+                        "error": format!("duplicate connection id '{}' in import payload", conn.id),
+                    }));
                     continue;
                 }
                 if conn.name.is_empty() {
@@ -2754,6 +2835,15 @@ pub async fn provider_connections_import(
                     errors.push(serde_json::json!({ "index": i, "error": e.message }));
                     continue;
                 }
+                if let Err(e) = crate::server::admin::free_lane_designation_gate(
+                    &state,
+                    &headers,
+                    before_conn.as_ref(),
+                    &conn,
+                ) {
+                    errors.push(serde_json::json!({ "index": i, "error": e.message }));
+                    continue;
+                }
                 if let Err(e) = crate::server::admin::apply_connection(&state, &mut conn) {
                     errors.push(serde_json::json!({ "index": i, "error": e }));
                     continue;
@@ -2767,7 +2857,7 @@ pub async fn provider_connections_import(
                 // Bulk-add/import accounts start with no synced models,
                 // exactly like a single create: kick the same immediate
                 // sync or they sit model-less until the background cadence.
-                crate::server::admin::spawn_connection_sync(&state, conn);
+                crate::server::admin::spawn_connection_sync(&state, &headers, conn);
                 imported += 1;
             }
             Err(e) => errors.push(serde_json::json!({"index": i, "error": e.to_string()})),
@@ -2862,6 +2952,7 @@ pub struct AnalyticsRow<'a> {
     pub neurons: f64,
     pub stream: bool,
     pub selection_reason: Option<&'a str>,
+    pub is_fallback: Option<bool>,
 }
 
 impl<'a> From<&'a crate::history::HistoryRecord> for AnalyticsRow<'a> {
@@ -2890,6 +2981,7 @@ impl<'a> From<&'a crate::history::HistoryRecord> for AnalyticsRow<'a> {
             neurons: r.neurons,
             stream: r.stream,
             selection_reason: r.selection_reason.as_deref(),
+            is_fallback: r.is_fallback,
         }
     }
 }
@@ -2920,6 +3012,7 @@ impl<'a> From<&'a crate::state::RequestLogEntry> for AnalyticsRow<'a> {
             neurons: e.neurons,
             stream: e.stream,
             selection_reason: e.selection_reason.as_deref(),
+            is_fallback: e.is_fallback,
         }
     }
 }
@@ -2952,6 +3045,7 @@ impl AnalyticsRow<'_> {
             neurons: self.neurons,
             stream: self.stream,
             selection_reason: self.selection_reason.map(str::to_string),
+            is_fallback: self.is_fallback,
             request_id: String::new(),
         }
     }
@@ -2982,6 +3076,7 @@ impl AnalyticsRow<'_> {
         self.neurons.to_bits().hash(&mut h);
         self.stream.hash(&mut h);
         self.selection_reason.hash(&mut h);
+        self.is_fallback.hash(&mut h);
         h.finish()
     }
 }
@@ -3324,7 +3419,11 @@ fn usage_analytics_body(
             "range": range.label,
             "windowStart": range.window_ms.map(|w| iso_from_ms(now_ms.saturating_sub(w))),
             "windowEnd": iso_from_ms(now_ms),
-            "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days },
+            // historyDropped: records the writer dropped this
+            // process lifetime — analytics totals undercount by
+            // that much, and the payload must say so instead of
+            // presenting a silently short total as exact.
+            "source": { "durable": durable_count, "ringOnly": ring_only_count, "retentionDays": state.history_stats().retention_days, "historyDropped": state.history_stats().dropped },
             "byApiKeyScope": "lifetime",
     });
     body
@@ -3446,6 +3545,125 @@ fn managed_combos_body(state: &AppState) -> Vec<serde_json::Value> {
     out
 }
 
+/// Step targets naming a provider this gateway does not know (not a
+/// registered provider, not another combo, not an `auto/*` router).
+/// Such a combo is still stored — pre-provisioning a chain before
+/// adding the provider, and importing one from another install, are
+/// legitimate — but it resolves to nothing until the provider
+/// exists, so the save response must say so instead of a bare 201
+/// that reads as "this works".
+fn unknown_combo_target_warnings(
+    state: &AppState,
+    combo: &crate::server::combos_admin::ManagedCombo,
+) -> Vec<String> {
+    let mut specs: Vec<String> = combo
+        .targets
+        .iter()
+        .map(|t| t.target.clone())
+        .collect();
+    if specs.is_empty() {
+        // Legacy spelling: `providers` are the targets; `models` are
+        // model names the combo claims, not targets.
+        specs.extend(combo.providers.iter().cloned());
+    }
+    let mut warnings = Vec::new();
+    for spec in specs {
+        let spec = spec.trim();
+        let bare = spec
+            .rsplit_once('=')
+            .map(|(head, _)| head)
+            .filter(|head| !head.is_empty())
+            .unwrap_or(spec);
+        let bare = bare.strip_prefix("combo/").unwrap_or(bare);
+        let head = bare.split('/').next().unwrap_or(bare);
+        if head.is_empty()
+            || crate::server::combos_admin::is_reserved_combo_name(bare)
+            || state.registry.contains(head)
+            || state.combos.get(bare).is_some()
+            || state.config.combos.iter().any(|c| c.name == bare)
+        {
+            continue;
+        }
+        warnings.push(format!(
+            "target '{spec}' names unknown provider/combo '{head}'; it will not resolve until that provider or combo exists"
+        ));
+    }
+    warnings
+}
+
+
+/// Internal-routing gate for combo writes: a changed combo that
+/// touches an internal connection/provider before or after (or is
+/// referenced by an internal-touching combo/alias) is operator
+/// tier; public-only combos and byte-identical re-saves stay
+/// admin-automatable.
+#[allow(clippy::result_large_err)]
+pub(crate) fn combo_write_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    before: Option<&crate::server::combos_admin::ManagedCombo>,
+    after: Option<&crate::server::combos_admin::ManagedCombo>,
+) -> Result<(), crate::errors::ApiError> {
+    let changed = match (before, after) {
+        (Some(b), Some(a)) => {
+            let mut a = a.clone();
+            if a.id.is_empty() { a.id = b.id.clone(); }
+            a.created_at_ms = b.created_at_ms;
+            if !a.targets.is_empty() { a.providers = a.member_specs(); }
+            serde_json::to_value(b).ok() != serde_json::to_value(&a).ok()
+        }
+        (None, None) => false,
+        _ => true,
+    };
+    if !changed {
+        return Ok(());
+    }
+    // The name itself is a routing claim: a combo named for an
+    // internal bare model, provider, or config combo is claimed
+    // first by the router and reroutes that name to its targets,
+    // even when every target is public.
+    let name_shadows = |c: &crate::server::combos_admin::ManagedCombo| {
+        let normalized = crate::server::admin::normalize_model_spec(&c.name);
+        c.enabled
+            && (!c.providers.is_empty() || !c.targets.is_empty())
+            && (crate::server::admin::model_spec_touches_internal(state, &c.name)
+                // Managed combos win over config combos, provider
+                // ids and aliases: claiming any of those names is
+                // operator-config sabotage even if public. Judged
+                // on the normalized name: `llama-local[1m]` claims
+                // the `llama-local` request.
+                || state.config.combos.iter().any(|other| {
+                    crate::server::admin::normalize_model_spec(&other.name)
+                        == normalized
+                })
+                || state.registry.contains(&normalized)
+                // Any spelling alias resolution could claim is
+                // sabotage prevention (combo names route exact-only).
+                || crate::server::admin::spec_spellings(&c.name)
+                    .iter()
+                    .any(|sp| state.model_aliases.resolve(sp).is_some()))
+    };
+    let touches = before.is_some_and(|c| {
+        crate::server::admin::combo_touches_internal(state, c)
+            || name_shadows(c)
+            || crate::server::admin::combo_name_referenced_by_internal(state, &c.name, &c.id)
+    }) || after.is_some_and(|c| {
+        crate::server::admin::combo_touches_internal(state, c)
+            || name_shadows(c)
+            || crate::server::admin::combo_name_referenced_by_internal(
+                state,
+                &c.name,
+                before.map(|b| b.id.as_str()).unwrap_or(&c.id),
+            )
+    });
+    crate::server::admin::internal_routing_gate(
+        state,
+        headers,
+        touches,
+        "changing routing for an internal provider connection",
+    )
+}
+
 /// `POST /v1/combos/managed` — create/update a dashboard combo.
 pub async fn combos_upsert(
     State(state): State<Arc<AppState>>,
@@ -3459,7 +3677,12 @@ pub async fn combos_upsert(
     // Reject fields the gateway does not honour (concurrency, per-step
     // timeouts, …) instead of silently dropping them: a saved control
     // that does nothing is worse than a 400 that says so.
-    let parsed_value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    let mut parsed_value = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+    if let Some(value) = parsed_value.as_mut() {
+        if let Err(message) = crate::server::combos_admin::canonicalize_combo_aliases(value) {
+            return crate::errors::ApiError::new(400, message).into();
+        }
+    }
     // Distinguish "tags omitted" from "tags cleared": an omitting save
     // keeps the stored tags instead of wiping them (see ComboStore).
     let tags_present = parsed_value
@@ -3478,7 +3701,10 @@ pub async fn combos_upsert(
             .into();
         }
     }
-    let mut combo: crate::server::combos_admin::ManagedCombo = match serde_json::from_slice(&bytes) {
+    let mut combo: crate::server::combos_admin::ManagedCombo = match parsed_value
+        .map(serde_json::from_value)
+        .unwrap_or_else(|| serde_json::from_slice(&bytes))
+    {
         Ok(c) => c,
         Err(e) => return crate::errors::ApiError::new(400, format!("invalid combo: {e}")).into(),
     };
@@ -3498,7 +3724,16 @@ pub async fn combos_upsert(
         return crate::errors::ApiError::new(400, message).into();
     }
     combo.name = combo.name.trim().to_string();
+    let _gate = crate::server::admin::gate_apply_lock();
     state.combos.preserve_omitted_tags(&mut combo, tags_present);
+    let existing = if combo.id.is_empty() {
+        state.combos.get(&combo.name)
+    } else {
+        state.combos.get(&combo.id)
+    };
+    if let Err(e) = combo_write_gate(&state, &headers, existing.as_ref(), Some(&combo)) {
+        return e.into();
+    }
     let saved = match state.combos.try_upsert(combo) {
         Ok(saved) => saved,
         Err(crate::server::combos_admin::ComboUpsertError::DuplicateName(e)) => {
@@ -3526,14 +3761,22 @@ pub async fn combos_upsert(
         .map(|candidate| format!("{}/{}", candidate.provider, candidate.model))
         .collect();
     state.audit("combo.upsert", format!("name={}", saved.name), true);
+    let warnings = unknown_combo_target_warnings(&state, &saved);
     (
         StatusCode::CREATED,
-        axum::Json(serde_json::json!({ "combo": saved, "resolved": resolved, "expansionTruncated": expansion_truncated })),
+        axum::Json(serde_json::json!({ "combo": saved, "resolved": resolved, "expansionTruncated": expansion_truncated, "warnings": warnings })),
     )
         .into_response()
 }
 
-/// `PATCH /v1/combos/managed/{id}` — toggle a managed combo.
+/// `PATCH /v1/combos/managed/{id}` — merge the supplied fields into
+/// a managed combo (toggle, rename, reorder `targets`, retag, …).
+///
+/// This used to honour only `enabled` and answer 200 `{ok:true}` for
+/// everything else: a reorder or rename PATCH silently did nothing,
+/// and a PATCH against a nonexistent id without `enabled` also
+/// "succeeded". Now every known field applies, unknown fields are a
+/// 400, an empty patch is a 400, and a missing combo is a 404.
 pub async fn combos_patch(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3544,27 +3787,127 @@ pub async fn combos_patch(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let patch: serde_json::Value = match crate::parse_json_object_body(&bytes) {
+    let mut patch: serde_json::Value = match crate::parse_json_object_body(&bytes) {
         Ok(patch) => patch,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
-    if let Some(enabled) = patch.get("enabled").and_then(|e| e.as_bool()) {
-        match state.combos.set_enabled(&id, enabled) {
-            Ok(true) => {}
-            Ok(false) => {
-                return crate::errors::ApiError::new(404, "combo not found (config combos are read-only)").into();
-            }
-            Err(e) => {
-                state.audit("combo.toggle", format!("id={id} persist failed"), false);
-                return crate::errors::ApiError::new(500, e).into();
+    if let Err(message) = crate::server::combos_admin::canonicalize_combo_aliases(&mut patch) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
+    let Some(patch_object) = patch.as_object() else {
+        return crate::errors::ApiError::new(400, "combo patch must be a JSON object").into();
+    };
+    if patch_object.is_empty() {
+        return crate::errors::ApiError::new(
+            400,
+            "combo patch is empty; name at least one field to change",
+        )
+        .into();
+    }
+    let unknown = crate::server::combos_admin::unknown_combo_fields(&patch);
+    if !unknown.is_empty() {
+        return crate::errors::ApiError::new(
+            400,
+            format!(
+                "unknown combo field(s): {} (the gateway does not honour them; remove them instead of saving a control that does nothing)",
+                unknown.join(", ")
+            ),
+        )
+        .into();
+    }
+    // The id in the path is the identity; a body id naming a
+    // different combo is a caller mistake, not a move.
+    if let Some(body_id) = patch.get("id").and_then(|v| v.as_str()) {
+        if !body_id.is_empty() && body_id != id {
+            return crate::errors::ApiError::new(
+                400,
+                format!("combo patch id '{body_id}' does not match path id '{id}'"),
+            )
+            .into();
+        }
+    }
+    let _gate = crate::server::admin::gate_apply_lock();
+    let Some(existing) = state.combos.get(&id) else {
+        return crate::errors::ApiError::new(
+            404,
+            "combo not found (config combos are read-only)",
+        )
+        .into();
+    };
+    // Merge top-level fields onto the stored combo, then run the
+    // same validation + pin checks as a full save, so a PATCH can
+    // never store a shape POST would refuse.
+    let mut merged = match serde_json::to_value(&existing) {
+        Ok(value) => value,
+        Err(e) => {
+            return crate::errors::ApiError::new(500, format!("combo serialise failed: {e}"))
+                .into()
+        }
+    };
+    if let Some(merged_object) = merged.as_object_mut() {
+        for (key, value) in patch_object {
+            if key != "id" {
+                merged_object.insert(key.clone(), value.clone());
             }
         }
-        state.invalidate_models_cache();
-        state.audit("combo.toggle", format!("id={id} enabled={enabled}"), true);
+        // Legacy `providers` patch without `targets`: the stored
+        // structured steps would otherwise win in normalize() and
+        // the patch would silently do nothing. The caller named the
+        // member list in legacy spelling, so it replaces the steps.
+        if patch_object.contains_key("providers") && !patch_object.contains_key("targets") {
+            merged_object.insert("targets".to_string(), serde_json::json!([]));
+        }
     }
+    let mut combo: crate::server::combos_admin::ManagedCombo =
+        match serde_json::from_value(merged) {
+            Ok(combo) => combo,
+            Err(e) => {
+                return crate::errors::ApiError::new(400, format!("invalid combo patch: {e}"))
+                    .into()
+            }
+        };
+    combo.id = existing.id.clone();
+    combo.created_at_ms = existing.created_at_ms;
+    if let Err(message) = crate::server::combos_admin::validate_combo(&combo) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
+    if let Err(message) = crate::server::combos_admin::validate_combo_pins(
+        &combo,
+        |pin| {
+            state
+                .provider_connections
+                .get(pin)
+                .map(|connection| connection.provider)
+        },
+        |provider| state.registry.contains(provider),
+    ) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
+    combo.name = combo.name.trim().to_string();
+    if let Err(e) = combo_write_gate(&state, &headers, Some(&existing), Some(&combo)) {
+        return e.into();
+    }
+    let saved = match state.combos.try_upsert(combo) {
+        Ok(saved) => saved,
+        Err(crate::server::combos_admin::ComboUpsertError::DuplicateName(e)) => {
+            state.audit("combo.patch", "duplicate name", false);
+            return crate::errors::ApiError::new(409, e).into();
+        }
+        Err(e) => {
+            state.audit("combo.patch", format!("id={id} persist failed"), false);
+            return crate::errors::ApiError::new(500, e.to_string()).into();
+        }
+    };
+    state.invalidate_models_cache();
+    state.audit(
+        "combo.patch",
+        format!("id={id} name={} enabled={}", saved.name, saved.enabled),
+        true,
+    );
+    let warnings = unknown_combo_target_warnings(&state, &saved);
     (
         StatusCode::OK,
-        axum::Json(serde_json::json!({ "ok": true })),
+        axum::Json(serde_json::json!({ "ok": true, "combo": saved, "warnings": warnings })),
     )
         .into_response()
 }
@@ -3578,6 +3921,12 @@ pub async fn combos_delete(
     use axum::response::IntoResponse as _;
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
+    }
+    let _gate = crate::server::admin::gate_apply_lock();
+    if let Some(existing) = state.combos.get(&id) {
+        if let Err(e) = combo_write_gate(&state, &headers, Some(&existing), None) {
+            return e.into();
+        }
     }
     match state.combos.remove(&id) {
         Ok(true) => {
@@ -3825,12 +4174,13 @@ pub async fn provider_quotas_upsert(
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
-    let mut o = state
+    let _gate = crate::server::admin::gate_apply_lock();
+    let before_quota = state
         .quota_overrides
         .list()
         .into_iter()
-        .find(|x| x.provider == provider)
-        .unwrap_or_default();
+        .find(|x| x.provider == provider);
+    let mut o = before_quota.clone().unwrap_or_default();
     o.provider = provider.clone();
     // Absent = keep, explicit null = clear, value = replace — for every
     // field the drawer sends (it sends null for emptied currency/note,
@@ -3932,6 +4282,19 @@ pub async fn provider_quotas_upsert(
     })();
     if let Err(message) = patched {
         return crate::errors::ApiError::new(400, message).into();
+    }
+    {
+        let mut after = o.clone();
+        after.updated_at_ms = before_quota.as_ref().map(|b| b.updated_at_ms).unwrap_or(0);
+        let changed = serde_json::to_value(&before_quota).ok() != serde_json::to_value(&after).ok();
+        if let Err(e) = crate::server::admin::internal_routing_gate(
+            &state,
+            &headers,
+            changed && crate::server::admin::internal_provider_touched(&state, &provider),
+            "changing quota cutoff for an internal provider connection",
+        ) {
+            return e.into();
+        }
     }
     let saved = match state.quota_overrides.try_upsert(o) {
         Ok(saved) => saved,
@@ -4471,9 +4834,25 @@ pub async fn custom_system_prompt_set(
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .map(str::to_string);
-    if let Err(e) = state.set_custom_system_prompt(value.clone()) {
-        state.audit("settings.custom_system_prompt", "persist failed", false);
-        return crate::errors::ApiError::new(500, e).into();
+    // Gateway-wide injection into every request: operator/master
+    // to set or clear; unchanged round-trip stays admin-ok. The
+    // compare and the set are one checked write under the prompt
+    // lock, so a stale admin no-op cannot undo an operator edit.
+    let admin_credential =
+        crate::server::auth::is_admin_key_credential(&state, &headers);
+    match state.set_custom_system_prompt_checked(value.clone(), admin_credential) {
+        Ok(()) => {}
+        Err(None) => {
+            return crate::errors::ApiError::new(
+                403,
+                "changing the gateway-wide custom system prompt requires an operator session or the master key",
+            )
+            .into();
+        }
+        Err(Some(e)) => {
+            state.audit("settings.custom_system_prompt", "persist failed", false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
     }
     state.audit("settings.custom_system_prompt", if value.is_some() { "set" } else { "cleared" }, true);
     (
@@ -4515,6 +4894,7 @@ mod observability_tests {
             neurons: 0.0,
             stream: ts % 3 == 0,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         }
     }
@@ -4846,6 +5226,7 @@ mod combo_log_filter_tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         }
     }
@@ -4917,6 +5298,7 @@ mod combo_attribution_tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         }
     }
@@ -4996,6 +5378,37 @@ fn dashboard_aggregate_cache_is_entry_and_byte_bounded() {
 }
 
 #[test]
+fn b2g5_dashboard_eviction_cannot_flush_models_cache() {
+    // Regression: models bodies shared dashboard_cache, whose
+    // 4 MiB aggregate budget evicted the 14 MB models entry on any
+    // analytics put, forcing a full rebuild per picker poll.
+    let dir = tempfile::tempdir().unwrap();
+    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+    state.models_cache.lock().unwrap().insert(
+        "models:all".to_string(),
+        std::sync::Arc::new(crate::server::models::ModelsCacheEntry::new(
+            bytes::Bytes::from(vec![b'x'; 14 * 1024 * 1024]),
+            std::collections::HashMap::new(),
+        )),
+    );
+    for generation in 0..64 {
+        dashboard_cache_put(
+            &state,
+            format!("usage-analytics:{generation}"),
+            bytes::Bytes::from(vec![b'y'; 256 * 1024]),
+        );
+    }
+    assert!(
+        state.models_cache.lock().unwrap().contains_key("models:all"),
+        "aggregate eviction must not touch the models cache"
+    );
+    // And invalidation clears models only, not aggregates.
+    state.invalidate_models_cache();
+    assert!(state.models_cache.lock().unwrap().is_empty());
+    assert!(!state.dashboard_cache.lock().unwrap().is_empty());
+}
+
+#[test]
 fn asset_response_gzips_and_revalidates() {
     use std::io::Read as _;
     let body: &'static [u8] = APP_JS.as_bytes();
@@ -5070,6 +5483,57 @@ fn versioned_asset_urls_are_immutable_unversioned_revalidate() {
     assert_eq!(asset_cache_control("app.js", Some("v=stale-build")), "no-cache");
     // Service worker never immutable, even versioned.
     assert_eq!(asset_cache_control("sw.js", Some(&q)), "no-cache");
+}
+
+#[tokio::test]
+async fn pwa_start_url_and_font_etag_revalidate() {
+    // Manifest start_url is /dashboard/ (empty wildcard path):
+    // the shell, 200 — not the unknown-section 404.
+    let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+    assert_eq!(manifest["start_url"], "/dashboard/");
+    let resp = asset(
+        Path(String::new()),
+        axum::extract::RawQuery(None),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(resp.headers().contains_key(header::ETAG));
+
+    // The font carries an ETag and 304s on revalidation like
+    // every other embedded asset.
+    let resp = asset(
+        Path("fonts/material-symbols-outlined.woff2".to_string()),
+        axum::extract::RawQuery(None),
+        HeaderMap::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+    let resp = asset(
+        Path("fonts/material-symbols-outlined.woff2".to_string()),
+        axum::extract::RawQuery(None),
+        headers,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+    // Unknown section with a matching shell ETag: a real 404 page,
+    // never a bodyless 404 carrying the shell validator.
+    let shell = dashboard_shell(&HeaderMap::new());
+    let shell_etag = shell.headers()[header::ETAG].to_str().unwrap().to_string();
+    let mut headers = HeaderMap::new();
+    headers.insert(header::IF_NONE_MATCH, shell_etag.parse().unwrap());
+    let resp = asset(
+        Path("no-such-section".to_string()),
+        axum::extract::RawQuery(None),
+        headers,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(!resp.headers().contains_key(header::ETAG));
 }
 
 #[test]
@@ -5191,6 +5655,7 @@ fn analytics_test_entry(
         neurons: 0.0,
         stream: false,
         selection_reason: None,
+        is_fallback: None,
         request_id: String::new(),
     }
 }

@@ -5,6 +5,7 @@ const CACHE = "omniroute-dashboard-v155";
 // vendor imports and icon font. Every path here is served by dashboard.rs.
 const SHELL = [
   "/dashboard",
+  "/dashboard/",
   "/dashboard/app.css",
   "/dashboard/app.js",
   "/dashboard/ui/ui.css",

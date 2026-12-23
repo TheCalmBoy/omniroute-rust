@@ -288,7 +288,8 @@ jobs:
       - name: Build and verify the Arch GUI package
         env:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e OMNIROUTE_PKGVER archlinux:base-devel bash packaging/arch/build-gui-package.sh
+          OMNIROUTE_BUILD_ID: ${{ github.sha }}
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_BUILD_ID archlinux:base-devel bash packaging/arch/build-gui-package.sh
       - name: Collect GUI release assets
         env:
           PKGVER: ${{ steps.version.outputs.pkgver }}

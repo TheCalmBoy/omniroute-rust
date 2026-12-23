@@ -136,6 +136,7 @@ impl PassthroughCtx {
             neurons: usage.neurons,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         });
     }
@@ -157,11 +158,12 @@ fn admit_passthrough(
     est_tokens: u64,
 ) -> Result<std::sync::Arc<crate::router::quota::Permit>, (u64, &'static str)> {
     use crate::router::quota::Verdict;
-    match state.quota.try_acquire_with_reservation(
+    match state.quota.try_acquire_with_token_reserve(
         provider,
         quota_key,
         crate::router::quota::now_ms(),
-        est_tokens,
+        // Passthrough estimate is prompt-side only; no declared output.
+        crate::router::quota::TokenReserve::declared(est_tokens, 0),
     ) {
         Ok(permit) => Ok(permit),
         Err(Verdict::Exhausted { retry_after_ms, limit }) => Err((retry_after_ms, limit)),
@@ -323,7 +325,7 @@ async fn run(
         .map(str::to_string);
     let req = ChatRequest {
         inbound_format: inbound,
-        api_key: crate::server::auth::bearer_of(&headers),
+        api_key: crate::server::auth::inference_key_of(&headers),
         body,
         model_str: model,
         stream,
@@ -336,6 +338,7 @@ async fn run(
         compression_pipeline_ran: false,
         body_tokens: 0,
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
+        require_parameters: false,
     };
     let response = handle_chat(state, req).await;
     match redaction {
@@ -622,6 +625,75 @@ fn rewrite_multipart_field(
     Some(out)
 }
 
+/// Mask secret-shaped text in multipart non-file fields (prompt,
+/// input, instructions, …) in place, byte-preserving elsewhere:
+/// file parts, boundaries, and headers are untouched. Routing fields
+/// (`model`, `purpose`) are excluded — masking a model id would
+/// break dispatch, and they are judged by scope checks already.
+/// Returns the (possibly rewritten) body and the redaction outcome
+/// for output masking/restore; block mode refuses here too.
+#[allow(clippy::result_large_err)]
+fn mask_multipart_text_fields(
+    state: &AppState,
+    headers: &HeaderMap,
+    bytes: &Bytes,
+    content_type: Option<&str>,
+) -> Result<(Bytes, Option<crate::server::secret_redaction::MaskOutcome>), ApiError> {
+    let parts: Vec<MultipartPart> = multipart_parts(bytes, content_type)
+        .into_iter()
+        .filter(|part| {
+            !part.is_file && !matches!(part.name.as_str(), "model" | "purpose")
+        })
+        .collect();
+    if parts.is_empty() {
+        let outcome = crate::server::secret_redaction::output_mask_outcome(state, headers)?;
+        return Ok((bytes.clone(), outcome));
+    }
+    // One object per field keeps the field-name context (a field
+    // named `api_key` masks its plain value) and duplicate names.
+    let mut body = Value::Array(
+        parts
+            .iter()
+            .map(|part| {
+                let value =
+                    String::from_utf8_lossy(&bytes[part.value_start..part.value_end])
+                        .into_owned();
+                let mut object = serde_json::Map::new();
+                object.insert(part.name.clone(), Value::String(value));
+                Value::Object(object)
+            })
+            .collect(),
+    );
+    let outcome =
+        crate::server::secret_redaction::mask_request(state, headers, &mut body, false)?;
+    let Some(outcome) = outcome else {
+        return Ok((bytes.clone(), None));
+    };
+    if !outcome.request_masked {
+        return Ok((bytes.clone(), Some(outcome)));
+    }
+    let masked: Vec<String> = body
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .zip(parts.iter())
+                .map(|(row, part)| {
+                    row.get(&part.name)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut out = bytes.to_vec();
+    // Rewrite back-to-front so earlier byte ranges stay valid.
+    for (part, value) in parts.iter().zip(masked.iter()).rev() {
+        out.splice(part.value_start..part.value_end, value.bytes());
+    }
+    Ok((Bytes::from(out), Some(outcome)))
+}
+
 /// Whether a multipart body carries a part with this field name.
 #[cfg(test)]
 fn multipart_has_field(body: &[u8], content_type: Option<&str>, field: &str) -> bool {
@@ -738,6 +810,11 @@ fn scope_allows(
     let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
         return true;
     };
+    // Provider access is a hard gate before any model logic: a bare
+    // allowed model must not admit an excluded provider.
+    if !entry.provider_access_allows(provider) {
+        return false;
+    }
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty() && *m != provider) {
         let parsed = state.parse_model(model);
         let native = if parsed.provider.as_deref() == Some(provider) {
@@ -751,6 +828,27 @@ fn scope_allows(
             || state.api_keys.admits_model(&entry, model, false);
     }
     state.api_keys.admits_provider(&entry, provider)
+}
+
+/// Honest denial for a scope check: provider-scope when the key's
+/// provider list excludes this provider, model-scope otherwise.
+fn scope_denied_error(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: &str,
+    label: &str,
+) -> crate::errors::ApiError {
+    match crate::server::auth::model_access_entry(state, headers) {
+        Some(entry) if !entry.provider_access_allows(provider) => {
+            crate::errors::ApiError::provider_not_allowed(
+                &entry.name,
+                label,
+                &entry.allowed_providers,
+            )
+        }
+        Some(entry) => crate::errors::ApiError::model_not_allowed(&entry.name, label),
+        None => crate::errors::ApiError::model_not_allowed("", label),
+    }
 }
 
 /// OpenAI embeddings request -> Gemini embedContent/batchEmbedContents.
@@ -856,6 +954,34 @@ fn gemini_embedding_response(body: &Value, model: &str, batch: bool) -> Option<V
     Some(out)
 }
 
+
+/// OpenAI embeddings response shape: `data[]` of numeric vectors (or
+/// base64 strings when the client asked for that encoding). A chat
+/// completion answering an embeddings call used to pass through as a
+/// 200 embeddings response; shape is checked before delivery.
+fn valid_embeddings_response(body: &Value) -> bool {
+    let Some(data) = body.get("data").and_then(Value::as_array) else {
+        return false;
+    };
+    !data.is_empty()
+        && data.iter().all(|item| {
+            let vector_ok = match item.get("embedding") {
+                Some(Value::Array(values)) => {
+                    !values.is_empty()
+                        && values
+                            .iter()
+                            .all(|v| v.as_f64().is_some_and(f64::is_finite))
+                }
+                Some(Value::String(encoded)) => !encoded.trim().is_empty(),
+                _ => false,
+            };
+            vector_ok
+                && item
+                    .get("index")
+                    .is_none_or(|index| index.as_u64().is_some())
+        })
+}
+
 /// Required-field validation for aux surfaces, naming the parameter.
 /// Embeddings with no input used to embed "" with a 200.
 fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
@@ -957,6 +1083,26 @@ fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
     }
 }
 
+/// Built-in free-lane opt-in for aux passthrough surfaces: naming a
+/// free-lane model here is egress to opencode.ai exactly like chat.
+fn free_lane_passthrough_refusal(
+    state: &AppState,
+    provider: &str,
+    model: Option<&str>,
+) -> Option<ApiError> {
+    if state.free_lane_enabled() || !crate::opencode_free::is_free_lane_provider(provider) {
+        return None;
+    }
+    let native = model
+        .map(|m| m.strip_prefix(&format!("{provider}/")).unwrap_or(m))
+        .unwrap_or_default();
+    if crate::opencode_free::decide(native, provider).allowed {
+        Some(ApiError::free_lane_opt_in_required())
+    } else {
+        None
+    }
+}
+
 async fn passthrough(
     state: Arc<AppState>,
     headers: HeaderMap,
@@ -996,12 +1142,16 @@ async fn passthrough(
             .ok()
             .and_then(|b| b.get("model").and_then(|m| m.as_str()).map(str::to_string))
             .or_else(|| extract_multipart_model(&bytes, inbound_ct.as_deref()));
+        if let Some(e) =
+            free_lane_passthrough_refusal(&state, &provider, body_model.as_deref())
+        {
+            return e.into();
+        }
         if !scope_allows(&state, &headers, &provider, body_model.as_deref()) {
-            let name = crate::server::auth::model_access_entry(&state, &headers)
-                .map(|e| e.name)
-                .unwrap_or_default();
-            return crate::errors::ApiError::model_not_allowed(
-                &name,
+            return scope_denied_error(
+                &state,
+                &headers,
+                &provider,
                 body_model.as_deref().unwrap_or(&provider),
             )
             .into();
@@ -1029,7 +1179,7 @@ async fn passthrough(
                     .await;
                 match outcome {
                     Ok(outcome) => {
-                        let forwarded = if outcome.is_some() {
+                        let forwarded = if outcome.as_ref().is_some_and(|o| o.request_masked) {
                             Bytes::from(body.to_string())
                         } else {
                             bytes.clone()
@@ -1043,9 +1193,22 @@ async fn passthrough(
             Err(e) => {
                 // Header-pinned garbage used to forward verbatim as
                 // application/json. These are JSON surfaces; only a
-                // multipart body may be non-JSON here.
+                // multipart body may be non-JSON here. Multipart text
+                // fields mask like JSON content, and the outcome
+                // drives output masking on the response.
                 if is_multipart {
-                    bytes
+                    match mask_multipart_text_fields(
+                        &state,
+                        &headers,
+                        &bytes,
+                        inbound_ct.as_deref(),
+                    ) {
+                        Ok((masked, outcome)) => {
+                            redaction = outcome;
+                            masked
+                        }
+                        Err(e) => return e.into(),
+                    }
                 } else {
                     return e.into();
                 }
@@ -1123,6 +1286,9 @@ async fn passthrough(
     let Some(provider) = parsed.provider else {
         return ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header").into();
     };
+    if let Some(e) = free_lane_passthrough_refusal(&state, &provider, Some(&parsed.model)) {
+        return e.into();
+    }
     // Same allow-list verdict as the chat funnel, judged on the full
     // `provider/model` id the dispatch will use.
     if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
@@ -1130,7 +1296,7 @@ async fn passthrough(
             .api_keys
             .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
         {
-            return crate::errors::ApiError::model_not_allowed(&entry.name, &model).into();
+            return scope_denied_error(&state, &headers, &provider, &model).into();
         }
     }
     let (mut body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
@@ -1291,7 +1457,7 @@ fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
         crate::search::SearchKind::TinyFish,
     ] {
         let provider = kind.id();
-        if out.iter().any(|c| c.provider == provider || c.kind == kind) {
+        if out.iter().any(|c| c.provider == provider) {
             continue;
         }
         if let Some(api_key) = state.config.api_key_for(provider) {
@@ -1501,11 +1667,13 @@ fn expand_search_combo(
             .unwrap_or_else(|| spec_name.to_string());
         for candidate in all
             .iter()
-            .filter(|c| c.provider == provider || c.kind.id() == provider)
+            .filter(|c| search_candidate_matches_provider(c, &provider))
             .filter(|c| restriction.admits(c))
             .filter(|c| {
-                !state.model_is_hidden(&c.provider, "search")
-                    && !state.model_is_hidden(&c.provider, &parsed.model)
+                !search_candidate_identity_ids(c).iter().any(|id| {
+                        state.model_is_hidden(id, "search")
+                            || state.model_is_hidden(id, &parsed.model)
+                    })
             })
         {
             let mut candidate = candidate.clone();
@@ -1521,13 +1689,31 @@ fn expand_search_combo(
     }
 }
 
+/// A candidate answers to `provider` by identity, or by a kind alias
+/// derived from its own provider-id spelling (`tavily-search` answers
+/// to `tavily`). A kind from an explicit tag or base host never makes
+/// a differently-named connection answer to that provider.
+fn search_candidate_identity_ids(c: &SearchCandidate) -> Vec<&str> {
+    let mut ids = vec![c.provider.as_str()];
+    if crate::search::SearchKind::for_provider(&c.provider) == Some(c.kind)
+        && c.kind.id() != c.provider
+    {
+        ids.push(c.kind.id());
+    }
+    ids
+}
+
+fn search_candidate_matches_provider(c: &SearchCandidate, provider: &str) -> bool {
+    search_candidate_identity_ids(c).contains(&provider)
+}
+
 /// Whether `provider` can serve normalized search (known search
 /// provider, or a connection tagged/pointed at a search API).
 fn provider_is_search_capable(state: &AppState, provider: &str) -> bool {
     crate::search::SearchKind::for_provider(provider).is_some()
         || search_candidates(state)
             .iter()
-            .any(|c| c.provider == provider || c.kind.id() == provider)
+            .any(|c| search_candidate_matches_provider(c, provider))
 }
 
 fn search_ctx(
@@ -1844,29 +2030,60 @@ fn admit_search_candidates(
     unscoped: bool,
     label: &str,
 ) -> Result<Vec<SearchCandidate>, axum::response::Response> {
-    if unscoped {
-        return Ok(candidates);
-    }
     let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
         return Ok(candidates);
     };
+    if unscoped {
+        // Naming the whole route waives the model list, never the
+        // provider list: search/auto must not fail over to a search
+        // provider this key may not use.
+        if entry.allowed_providers.is_empty() {
+            return Ok(candidates);
+        }
+        let admitted: Vec<SearchCandidate> = candidates
+            .into_iter()
+            .filter(|c| {
+                search_candidate_identity_ids(c)
+                    .iter()
+                    .any(|id| entry.provider_access_allows(id))
+            })
+            .collect();
+        if admitted.is_empty() {
+            return Err(crate::errors::ApiError::provider_not_allowed(
+                &entry.name,
+                label,
+                &entry.allowed_providers,
+            )
+            .into());
+        }
+        return Ok(admitted);
+    }
     let admitted: Vec<SearchCandidate> = candidates
         .into_iter()
         .filter(|c| {
-            state
-                .api_keys
-                .admits_model(&entry, &format!("{}/search", c.provider), false)
-                || state
-                    .api_keys
-                    .admits_model(&entry, &format!("{}/search", c.kind.id()), false)
-                || state.api_keys.admits_provider(&entry, &c.provider)
-                || state.api_keys.admits_provider(&entry, c.kind.id())
+            // Provider identity only: a search kind derived from a tag
+            // or base host must never widen a key's provider scope to
+            // a differently-named connection.
+            search_candidate_identity_ids(c).iter().any(|id| {
+                entry.provider_access_allows(id)
+                    && (state
+                        .api_keys
+                        .admits_model(&entry, &format!("{id}/search"), false)
+                        || state.api_keys.admits_provider(&entry, id))
+            })
         })
         .collect();
     if admitted.is_empty() {
-        return Err(
-            crate::errors::ApiError::model_not_allowed(&entry.name, label).into(),
-        );
+        let e = if entry.allowed_providers.is_empty() {
+            crate::errors::ApiError::model_not_allowed(&entry.name, label)
+        } else {
+            crate::errors::ApiError::provider_not_allowed(
+                &entry.name,
+                label,
+                &entry.allowed_providers,
+            )
+        };
+        return Err(e.into());
     }
     Ok(admitted)
 }
@@ -1900,7 +2117,7 @@ pub async fn passthrough_search(
             .await;
             match outcome {
                 Ok(outcome) => {
-                    let forwarded = if outcome.is_some() {
+                    let forwarded = if outcome.as_ref().is_some_and(|o| o.request_masked) {
                         Bytes::from(body.to_string())
                     } else {
                         bytes.0.clone()
@@ -1982,18 +2199,17 @@ async fn passthrough_search_inner(
                         return r;
                     }
                     if !scope_allows(&state, &headers, &provider, Some("search")) {
-                        let name = crate::server::auth::model_access_entry(&state, &headers)
-                            .map(|e| e.name)
-                            .unwrap_or_default();
-                        return crate::errors::ApiError::model_not_allowed(
-                            &name,
+                        return scope_denied_error(
+                            &state,
+                            &headers,
+                            &provider,
                             &format!("{provider}/search"),
                         )
                         .into();
                     }
                     let candidates: Vec<SearchCandidate> = search_candidates(&state)
                         .into_iter()
-                        .filter(|c| c.provider == provider || c.kind.id() == provider)
+                        .filter(|c| search_candidate_matches_provider(c, &provider))
                         .collect();
                     return execute_search(state.clone(), candidates, req.clone(), search_ctx(&state, &headers, format!("{provider}/search"), &req)).await;
                 }
@@ -2097,13 +2313,12 @@ async fn passthrough_search_inner(
             .api_keys
             .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
         {
-            return crate::errors::ApiError::model_not_allowed(&entry.name, &model)
-                .into();
+            return scope_denied_error(&state, &headers, &provider, &model).into();
         }
     }
     let mut candidates: Vec<SearchCandidate> = search_candidates(&state)
         .into_iter()
-        .filter(|c| c.provider == provider || c.kind.id() == provider)
+        .filter(|c| search_candidate_matches_provider(c, &provider))
         .collect();
     if candidates.is_empty() {
         // Known search provider named explicitly but nothing configured:
@@ -2151,11 +2366,10 @@ async fn passthrough_raw(
         Err(e) => return e.into(),
     };
     if !scope_allows(&state, &headers, &provider, model.as_deref()) {
-        let name = crate::server::auth::model_access_entry(&state, &headers)
-            .map(|e| e.name)
-            .unwrap_or_default();
-        return crate::errors::ApiError::model_not_allowed(
-            &name,
+        return scope_denied_error(
+            &state,
+            &headers,
+            &provider,
             model.as_deref().unwrap_or(&provider),
         )
         .into();
@@ -2187,7 +2401,7 @@ async fn passthrough_raw(
                     .await;
                 match outcome {
                     Ok(outcome) => {
-                        let forwarded = if outcome.is_some() {
+                        let forwarded = if outcome.as_ref().is_some_and(|o| o.request_masked) {
                             Bytes::from(body.to_string())
                         } else {
                             bytes.clone()
@@ -2202,7 +2416,24 @@ async fn passthrough_raw(
             // verbatim forward labelled application/json.
             Err(e) => return e.into(),
         }
+    } else if ct
+        .as_deref()
+        .is_some_and(|c| c.starts_with("multipart/form-data"))
+    {
+        match mask_multipart_text_fields(&state, &headers, &bytes, ct.as_deref()) {
+            Ok((masked, outcome)) => {
+                redaction = outcome;
+                masked
+            }
+            Err(e) => return e.into(),
+        }
     } else {
+        // Binary/non-JSON body: nothing to mask inbound, but the
+        // textual response still gets output masking.
+        match crate::server::secret_redaction::output_mask_outcome(&state, &headers) {
+            Ok(outcome) => redaction = outcome,
+            Err(e) => return e.into(),
+        }
         bytes
     };
     // `/audio/translations` is the one raw route that cannot relay the body
@@ -2437,10 +2668,7 @@ async fn passthrough_provider_path_body(
         }
     };
     if !scope_allows(&state, &headers, &provider, None) {
-        let name = crate::server::auth::model_access_entry(&state, &headers)
-            .map(|e| e.name)
-            .unwrap_or_default();
-        return crate::errors::ApiError::model_not_allowed(&name, &provider).into();
+        return scope_denied_error(&state, &headers, &provider, &provider).into();
     }
     let full_sub = match query.filter(|q| !q.is_empty()) {
         Some(q) => format!("{sub}?{q}"),
@@ -2455,7 +2683,15 @@ async fn passthrough_provider_path_body(
         &sub,
         est,
     );
-    forward_single_provider_owned(
+    // GET/list/content passthrough has no request body to mask, but
+    // the upstream response can still carry secret-shaped text
+    // (batch output, file metadata): output masking applies.
+    let redaction = match crate::server::secret_redaction::output_mask_outcome(&state, &headers)
+    {
+        Ok(outcome) => outcome,
+        Err(e) => return e.into(),
+    };
+    let response = forward_single_provider_owned(
         state,
         provider,
         full_sub,
@@ -2464,7 +2700,11 @@ async fn passthrough_provider_path_body(
         method,
         ctx,
     )
-    .await
+    .await;
+    match redaction {
+        Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+        None => response,
+    }
 }
 
 fn valid_resource_id(id: &str) -> Option<String> {
@@ -3376,8 +3616,7 @@ async fn forward_passthrough_attempt(
                         .map(|v| (name.to_string(), v.to_string()))
                 })
                 .collect();
-            if let Some((model, batch)) = &gemini_embedding_model {
-                if status.is_success() {
+            if (gemini_embedding_model.is_some() || sub == "embeddings") && status.is_success() {
                     let idle = std::time::Duration::from_millis(
                         state.effective_timeouts().stream_idle_ms.max(1),
                     );
@@ -3400,12 +3639,30 @@ async fn forward_passthrough_attempt(
                     return match collected {
                         Ok(Ok(raw)) => {
                             guard.observe(&raw);
-                            guard.finish();
                             let parsed: Option<Value> =
                                 serde_json::from_slice(&raw).ok();
-                            let transformed = parsed
-                                .as_ref()
-                                .and_then(|v| gemini_embedding_response(v, model, *batch));
+                            let transformed = match (&gemini_embedding_model, &parsed) {
+                                (Some((model, batch)), Some(v)) => {
+                                    gemini_embedding_response(v, model, *batch)
+                                }
+                                (None, Some(v)) if valid_embeddings_response(v) => {
+                                    Some(v.clone())
+                                }
+                                _ => None,
+                            };
+                            let Some(transformed) = transformed.filter(|v| {
+                                valid_embeddings_response(v)
+                            }) else {
+                                guard.status = 502;
+                                guard.finish();
+                                let mut error = ApiError::new(
+                                    502,
+                                    "upstream returned an invalid embeddings response shape",
+                                );
+                                error.code = "upstream_invalid_response".to_string();
+                                return error.into_response();
+                            };
+                            guard.finish();
                             let mut builder = axum::http::Response::builder()
                                 .status(status)
                                 .header("content-type", "application/json");
@@ -3413,13 +3670,7 @@ async fn forward_passthrough_attempt(
                                 builder = builder.header(name, value);
                             }
                             builder
-                                .body(axum::body::Body::from(
-                                    transformed
-                                        .map(|v| v.to_string())
-                                        .unwrap_or_else(|| {
-                                            String::from_utf8_lossy(&raw).into_owned()
-                                        }),
-                                ))
+                                .body(axum::body::Body::from(transformed.to_string()))
                                 .unwrap()
                         }
                         _ => {
@@ -3429,7 +3680,6 @@ async fn forward_passthrough_attempt(
                                 .into_response()
                         }
                     };
-                }
             }
             let guard = PassthroughGuard {
                 state: state.clone(),
@@ -3532,13 +3782,151 @@ async fn forward_passthrough_attempt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn embeddings_shape_validation_rejects_chat_completion() {
+        assert!(super::valid_embeddings_response(&serde_json::json!({
+            "object": "list",
+            "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}]
+        })));
+        assert!(super::valid_embeddings_response(&serde_json::json!({
+            "data": [{"index": 0, "embedding": "aGVsbG8="}]
+        })));
+        assert!(!super::valid_embeddings_response(&serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "hi"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1}
+        })));
+        assert!(!super::valid_embeddings_response(&serde_json::json!({
+            "data": []
+        })));
+        assert!(!super::valid_embeddings_response(&serde_json::json!({
+            "data": [{"index": 0, "embedding": []}]
+        })));
+    }
     use super::{
-        aux_url, extract_json_object_after, extract_multipart_model,
+        admit_search_candidates, aux_url, extract_json_object_after, extract_multipart_model,
+        mask_multipart_text_fields, search_candidate_matches_provider, SearchCandidate,
         gemini_embedding_response, gemini_embedding_transform, multipart_field_count,
         multipart_has_field, native_model_for, rewrite_multipart_field,
         search_combo_candidates, validate_aux_body, Value,
     };
     use serde_json::json;
+
+    fn search_candidate(provider: &str) -> SearchCandidate {
+        SearchCandidate {
+            provider: provider.to_string(),
+            kind: crate::search::SearchKind::Tavily,
+            base_url: "https://api.tavily.com".into(),
+            api_key: Some("k".into()),
+            connection_id: format!("{provider}-conn"),
+            proxy_url: None,
+            oauth_connection: None,
+            quota_only: false,
+        }
+    }
+
+    #[test]
+    fn search_kind_tag_does_not_widen_provider_scope() {
+        // Custom `alpha` tagged searchProvider=tavily: a key allowed
+        // only `tavily` must not spend alpha's credential via
+        // search/auto, and alpha must not answer to `tavily`.
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let entry = state
+            .api_keys
+            .try_create_scoped(
+                "scoped", "default", None, vec![], vec![],
+                vec!["tavily".into()], false, false, false, None, None, false, None,
+            )
+            .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", entry.key).parse().unwrap(),
+        );
+        let alpha = search_candidate("alpha");
+        assert!(!search_candidate_matches_provider(&alpha, "tavily"));
+        assert!(search_candidate_matches_provider(
+            &search_candidate("tavily-search"),
+            "tavily"
+        ));
+        let admitted = admit_search_candidates(
+            &state,
+            &headers,
+            vec![alpha, search_candidate("tavily-search")],
+            true,
+            "search/auto",
+        )
+        .unwrap();
+        assert_eq!(admitted.len(), 1);
+        assert_eq!(admitted[0].provider, "tavily-search");
+        // Combo/scoped admission accepts either identity spelling.
+        assert_eq!(
+            admit_search_candidates(
+                &state,
+                &headers,
+                vec![search_candidate("tavily-search")],
+                false,
+                "tavily/search",
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        // A mismatched explicit kind does not create an Exa identity.
+        let mut mismatched = search_candidate("tavily-search");
+        mismatched.kind = crate::search::SearchKind::Exa;
+        assert!(!search_candidate_matches_provider(&mismatched, "exa"));
+        assert!(search_candidate_matches_provider(&mismatched, "tavily-search"));
+        // Alpha alone: refused, not admitted via its kind.
+        assert!(admit_search_candidates(
+            &state,
+            &headers,
+            vec![search_candidate("alpha")],
+            true,
+            "search/auto",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn multipart_text_fields_mask_and_file_bytes_survive() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        );
+        let mut config = crate::server::secret_redaction::SecretRedactionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        config.mode = "vault".into();
+        state.secret_redaction.replace(config).unwrap();
+        let secret = format!("{}-{}-{}", "sk-ant", "api03", "multipartleakvalue1234567890");
+        let body = format!(
+            "--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n\
+             openai/whisper-1\r\n\
+             --X\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\n\
+             use {secret} please\r\n\
+             --X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\n\r\n\
+             \x00\x01rawfilebytes\r\n--X--\r\n"
+        );
+        let bytes = axum::body::Bytes::from(body.as_bytes().to_vec());
+        let (masked, outcome) = mask_multipart_text_fields(
+            &state,
+            &axum::http::HeaderMap::new(),
+            &bytes,
+            Some("multipart/form-data; boundary=X"),
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&masked);
+        assert!(!text.contains("multipartleakvalue"), "{text}");
+        assert!(text.contains("openai/whisper-1"), "{text}");
+        assert!(text.contains("rawfilebytes"), "{text}");
+        assert!(outcome.is_some_and(|o| o.output_cfg.is_some()));
+    }
 
     /// A realistic Whisper translation form: routing id + file part.
     fn form(model: &str) -> Vec<u8> {
@@ -3550,6 +3938,24 @@ mod tests {
               Content-Type: audio/mpeg\r\n\r\n\x00\x01\x02\r\n--X--\r\n",
         );
         b
+    }
+
+    #[test]
+    fn provider_access_hard_gates_bare_model_passthrough() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let key = state.api_keys.try_create_scoped(
+            "scoped", "user", Some("restricted"),
+            vec!["gpt-x".into()], vec![], vec!["anthropic".into()],
+            false, false, false, None, None, false, None,
+        ).unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", key.key).parse().unwrap());
+        assert!(!super::scope_allows(&state, &headers, "openai", Some("gpt-x")));
+        assert!(super::scope_allows(&state, &headers, "anthropic", Some("gpt-x")));
     }
 
     #[test]

@@ -757,6 +757,10 @@ pub struct GeminiStreamState {
     pub tool_count: i64,
     pub finish: Option<String>,
     pub usage: Option<Value>,
+    /// Candidate indices whose finish chunk already went downstream:
+    /// an upstream repeating finishReason per chunk must not emit a
+    /// `stop` finish after every chunk.
+    pub finished_indices: Vec<usize>,
 }
 
 /// Convert one gemini streaming payload into openai chat chunk values.
@@ -845,7 +849,12 @@ pub fn gemini_stream_to_openai_chunks(
                 chunks.push(openai_chunk_indexed(chunk_id, created, model, cand_index, delta, None));
             }
         }
-        if let Some(fr) = cand.get("finishReason").and_then(|f| f.as_str()) {
+        if let Some(fr) = cand
+            .get("finishReason")
+            .and_then(|f| f.as_str())
+            .filter(|_| !state.finished_indices.contains(&cand_index))
+        {
+            state.finished_indices.push(cand_index);
             // Gemini says STOP for tool-call turns too.
             let finish = if fr == "STOP" && state.tool_count > 0 {
                 "tool_calls"
@@ -1357,6 +1366,24 @@ mod api_compat_edge_tests {
         assert_eq!(last["usage"]["completion_tokens"], 10);
         assert_eq!(last["usage"]["total_tokens"], 13);
         assert_eq!(st.finish.as_deref(), Some("tool_calls"));
+    }
+
+    #[test]
+    fn r30f_stream_repeated_finish_reason_emits_one_finish_chunk() {
+        let mut st = GeminiStreamState::default();
+        let mut finishes = 0;
+        for text in ["a", "b", "c"] {
+            let chunks = gemini_stream_to_openai_chunks(&json!({
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}]
+            }), "m", "id1", 0, &mut st);
+            finishes += chunks
+                .iter()
+                .filter(|c| !c["choices"][0]["finish_reason"].is_null())
+                .count();
+            // Content still flows after the first finish marker.
+            assert!(chunks.iter().any(|c| c["choices"][0]["delta"]["content"] == text));
+        }
+        assert_eq!(finishes, 1);
     }
 
     #[test]

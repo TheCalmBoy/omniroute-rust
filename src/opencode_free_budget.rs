@@ -1933,9 +1933,17 @@ pub fn bootstrap(data_dir: &Path) -> usize {
         return 0;
     };
     let Ok(file) = serde_json::from_str::<BudgetFile>(&text) else {
+        // Quarantine: a fresh window is right, but the next save
+        // would overwrite the corrupt bytes with no copy left.
+        let quarantined = if crate::read_only_mode() {
+            None
+        } else {
+            crate::quarantine_corrupt_file(&path).ok()
+        };
         tracing::warn!(
             path = %path.display(),
-            "opencode free lane: budget file is unreadable; starting a fresh window"
+            quarantined = quarantined.as_ref().map(|q| q.display().to_string()),
+            "opencode free lane: budget file is corrupt; quarantined, starting a fresh window"
         );
         return 0;
     };

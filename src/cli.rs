@@ -20,6 +20,10 @@ struct PidRecord {
     start_ticks: Option<u64>,
     exe: Option<String>,
     port: Option<u16>,
+    /// Bind host the running gateway was started with, so `doctor`
+    /// can judge the actual `--host` bind instead of only the
+    /// config/env value it can see.
+    host: Option<String>,
     instance: Option<String>,
     stop_token: Option<String>,
 }
@@ -39,6 +43,7 @@ fn parse_pid_record(text: &str) -> Option<PidRecord> {
         start_ticks,
         exe,
         port: None,
+        host: None,
         instance: None,
         stop_token: None,
     };
@@ -47,6 +52,7 @@ fn parse_pid_record(text: &str) -> Option<PidRecord> {
             if let Some((key, value)) = field.split_once('=') {
                 match key {
                     "port" => record.port = value.parse().ok(),
+                    "host" => record.host = Some(value.to_string()),
                     "instance" => record.instance = Some(value.to_string()),
                     "stop_token" => record.stop_token = Some(value.to_string()),
                     _ => {}
@@ -138,7 +144,7 @@ fn verify_pid_identity(record: &PidRecord) -> Result<(), String> {
     }
 }
 
-fn write_pid_file(port: u16, stop_token: &str) {
+fn write_pid_file(port: u16, host: &str, stop_token: &str) {
     let pid = std::process::id();
     let start = proc_start_ticks(pid as i32).unwrap_or(0);
     let exe = std::env::current_exe()
@@ -147,7 +153,7 @@ fn write_pid_file(port: u16, stop_token: &str) {
     let instance = crate::server::health::instance_id();
     let _ = crate::write_secret_file(
         &pid_file(),
-        &format!("{pid} {start} {exe}\nport={port} instance={instance} stop_token={stop_token}\n"),
+        &format!("{pid} {start} {exe}\nport={port} host={host} instance={instance} stop_token={stop_token}\n"),
     );
 }
 
@@ -216,9 +222,34 @@ fn pid_alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// Process state letter from a `/proc/<pid>/stat` line (field 3,
+/// the first token after the parenthesised comm).
+#[cfg(any(target_os = "linux", test))]
+fn proc_state_from_stat(stat: &str) -> Option<char> {
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+#[cfg(target_os = "linux")]
+fn proc_is_zombie(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| proc_state_from_stat(&stat))
+        // Z = zombie (exited, parent has not reaped), X/x = dead.
+        // `kill -0` succeeds for a zombie, so an idle gateway
+        // started from a shell/Tauri parent that never wait()ed
+        // made `omniroute stop` wait the full grace and then
+        // false-fail "still running" on a process that had
+        // already exited cleanly.
+        .is_some_and(|state| matches!(state, 'Z' | 'X' | 'x'))
+}
+
 #[cfg(not(windows))]
 fn pid_alive(pid: i32) -> bool {
     if pid <= 1 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if proc_is_zombie(pid) {
         return false;
     }
     // signal 0 checks existence without side effects
@@ -231,6 +262,21 @@ fn pid_alive(pid: i32) -> bool {
         .unwrap_or(false)
 }
 
+/// Is the pidfile's process still the one running? Alive, not a
+/// zombie, and (where the record carries it) the same start time:
+/// a pid reused by an unrelated process during the stop wait is
+/// the gateway having stopped, not the gateway still running.
+fn pid_still_ours(record: &PidRecord) -> bool {
+    if !pid_alive(record.pid) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(expected) = record.start_ticks.filter(|ticks| *ticks > 0) {
+        return proc_start_ticks(record.pid) == Some(expected);
+    }
+    true
+}
+
 /// Startup security warnings: no inference key yet, an env-pinned
 /// dashboard password, and the default password on a shared bind —
 /// the operator hears about each at boot, not after an incident.
@@ -241,10 +287,7 @@ pub fn startup_security_warnings(
     using_default_password: bool,
     password_env_pinned: bool,
 ) -> Vec<String> {
-    let loopback_bind = host
-        .parse::<std::net::IpAddr>()
-        .map(|ip| ip.is_loopback())
-        .unwrap_or(host.eq_ignore_ascii_case("localhost"));
+    let loopback_bind = crate::is_loopback_bind_host(host);
     let mut warnings = Vec::new();
     if !has_master_key && !has_enabled_api_keys {
         warnings.push(
@@ -264,6 +307,69 @@ pub fn startup_security_warnings(
     warnings
 }
 
+/// Proxy environment variables present at boot. Every HTTP client
+/// in the gateway is built `.no_proxy()` (an inherited proxy must
+/// never silently carry credentialed upstream traffic), so an
+/// operator who set `HTTPS_PROXY` expecting egress through it gets
+/// direct dials instead — say so at boot. Names only: values may
+/// embed proxy credentials and are never logged.
+pub fn ignored_proxy_env_warning(present: &[&str]) -> Option<String> {
+    if present.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{} set in the environment but ignored: this gateway never inherits a proxy from the environment (direct egress unless a proxy is configured in the dashboard); unset it or configure the proxy there",
+        present.join(", ")
+    ))
+}
+
+/// Bind the configured host. `localhost` binds BOTH loopback
+/// families explicitly: resolving it and taking the first result
+/// silently bound IPv6-only on dual-stack hosts, refusing the
+/// documented `127.0.0.1` address with a cheerful log line. A
+/// family that cannot bind (e.g. IPv6 disabled) is warned about,
+/// never silent; both failing is an error. Any other host binds
+/// exactly as named — no widening to sibling addresses.
+async fn bind_listeners(
+    host: &str,
+    port: u16,
+) -> anyhow::Result<Vec<tokio::net::TcpListener>> {
+    if host.trim().trim_end_matches('.').eq_ignore_ascii_case("localhost") {
+        let mut listeners = Vec::new();
+        let mut errors = Vec::new();
+        for ip in [
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+        ] {
+            match tokio::net::TcpListener::bind((ip, port)).await {
+                Ok(listener) => listeners.push(listener),
+                Err(e) => errors.push(format!("{ip}: {e}")),
+            }
+        }
+        if listeners.is_empty() {
+            return Err(anyhow!(
+                "bind localhost:{port} failed on both loopback families ({})",
+                errors.join("; ")
+            ));
+        }
+        for error in &errors {
+            tracing::warn!(
+                "bind localhost:{port}: one loopback family unavailable ({error}); serving on the other only"
+            );
+        }
+        return Ok(listeners);
+    }
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .context(format!("bind {addr}"))?;
+    Ok(vec![listener])
+}
+
 /// `serve` — start the gateway in the foreground (records a pidfile).
 pub async fn serve(
     port: Option<u16>,
@@ -276,24 +382,28 @@ pub async fn serve(
     }
     if let Some(key) = crate::config::usable_master_key(api_key) {
         // `serve --api-key` must actually close inference (it was parsed
-        // globally and ignored, leaving inference open). argv is visible
-        // in `ps`; OMNIROUTE_API_KEY is the preferred channel.
-        eprintln!("[SECURITY] WARNING: --api-key on the command line is visible in process listings; prefer OMNIROUTE_API_KEY");
+        // globally and ignored, leaving inference open). The argv
+        // visibility warning lives in main, which can tell argv from
+        // the OMNIROUTE_API_KEY env fill clap merges into this value:
+        // warning here told env users to do what they already did.
         config.api_key = Some(key);
     }
     // Data-dir lock + bind BEFORE any state side effects (auth rewrite,
     // history restore, background jobs): a second instance or a port
     // conflict must fail without touching the running gateway's state.
     let _data_dir_lock = acquire_data_dir_lock(&config.data_dir)?;
-    let addr = format!("{}:{}", config.host, config.port);
-    let listener = tokio::net::TcpListener::bind(&addr)
-        .await
-        .context(format!("bind {addr}"))?;
+    let listeners = bind_listeners(&config.host, config.port).await?;
+    let bound_addrs = listeners
+        .iter()
+        .filter_map(|l| l.local_addr().ok())
+        .map(|a| a.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
     let stop_token = crate::server::security::random_id(64);
     crate::service_control::set_stop_token(Some(stop_token.clone()));
-    write_pid_file(config.port, &stop_token);
-    // Validate before background tasks or binding a port. API-key-only users
-    // do not need subscription OAuth clients; enabled subscription accounts do.
+    write_pid_file(config.port, &config.host, &stop_token);
+    // OAuth clients are read before background tasks start.
+    // API-key-only users do not need subscription OAuth clients.
     let clients = crate::oauth::OAuthClientConfig::from_env();
     let connections = crate::server::providers_admin::ProviderConnectionStore::new(&config.data_dir);
     // Provenance, up front: which data dir this process owns and how
@@ -305,9 +415,13 @@ pub async fn serve(
         connections = connections.all_unmasked().len(),
         "data dir resolved"
     );
-    for connection in connections.all_unmasked().into_iter().filter(|c| c.enabled) {
-        clients.validate_connection(&connection)
-            .map_err(|e| anyhow::anyhow!("{}", e.message))?;
+    // A stored enabled OAuth connection whose client env var is
+    // missing degrades that one provider; it must not refuse the
+    // whole boot (the write-time gate now prevents creating one,
+    // but restores/imports/older stores can still carry it).
+    for warning in clients.boot_warnings(&connections.all_unmasked()) {
+        tracing::warn!("[OAUTH] {warning}");
+        eprintln!("[OAUTH] WARNING: {warning}");
     }
     std::fs::create_dir_all(&config.data_dir).ok();
     // Model capabilities: load the on-disk catalog (or the built-in snapshot),
@@ -346,15 +460,42 @@ pub async fn serve(
         config.data_dir.clone(),
         config.free_catalog_sync_url.clone(),
     );
-    // OpenCode Zen free lane: warm the roster from the on-disk snapshot (so a
-    // cold boot answers immediately) and keep the live directory fresh.
+    // OpenCode Zen built-in free lane: opt-in only. Resolve the verdict
+    // BEFORE any dial — a fresh install must not contact opencode.ai at
+    // boot. The roster snapshot is local disk (no egress); the background
+    // loop itself checks the gate before every fetch, so a dashboard
+    // opt-in starts discovery without a restart.
     let free_cached = crate::opencode_free::bootstrap(&config.data_dir);
-    if config.opencode_free_auto_update {
+    let boot_settings =
+        crate::server::settings_store::SettingsStore::new(&config.data_dir).load();
+    let boot_opt_in = crate::opencode_free::resolve_opt_in(
+        config.opencode_free_enabled,
+        boot_settings.free_lane.enabled,
+        crate::opencode_free::prior_use_evidence(
+            &config.data_dir,
+            &config.opencode_free_session_memo_file,
+        ),
+    );
+    crate::opencode_free::set_background_enabled(
+        boot_opt_in.enabled && config.opencode_free_auto_update,
+    );
+    if boot_opt_in.enabled {
         tracing::info!(
-            "opencode free lane: {} cached ids; refreshing from {}",
+            "opencode free lane: enabled ({}); {} cached ids{}",
+            boot_opt_in.source,
             free_cached,
-            crate::redact_url_for_log(&config.opencode_free_url)
+            if config.opencode_free_auto_update {
+                "; refreshing the live directory"
+            } else {
+                "; auto-update off"
+            }
         );
+    } else {
+        tracing::info!(
+            "opencode free lane: disabled (built-in lane not opted in); not contacting opencode.ai — enable free_lane.enabled in settings or set OMNIROUTE_OPENCODE_FREE_ENABLED=true"
+        );
+    }
+    if config.opencode_free_auto_update {
         crate::opencode_free::spawn_background(
             config.data_dir.clone(),
             config.opencode_free_url.clone(),
@@ -398,6 +539,16 @@ pub async fn serve(
     if state.config.provider_sync_auto_update {
         crate::provider_sync::spawn_background(state.clone(), state.config.provider_sync_ttl_seconds);
     }
+    let proxy_env: Vec<&str> = [
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy",
+    ]
+    .into_iter()
+    .filter(|name| std::env::var(name).is_ok_and(|v| !v.trim().is_empty()))
+    .collect();
+    if let Some(warning) = ignored_proxy_env_warning(&proxy_env) {
+        tracing::warn!("[SECURITY] {warning}");
+    }
     for warning in startup_security_warnings(
         &state.config.host,
         state.config.api_key.as_deref().is_some_and(crate::config::is_usable_master_key),
@@ -421,7 +572,7 @@ pub async fn serve(
         });
     }
     let app = crate::server::build_router(state.clone());
-    tracing::info!("omniroute-rust v{} listening on http://{}", crate::VERSION_LONG, addr);
+    tracing::info!("omniroute-rust v{} listening on http://{} (bind {})", crate::VERSION_LONG, bound_addrs, state.config.host);
     sd_notify_ready();
     // SIGTERM/SIGINT and dashboard Restart/Shutdown share one graceful
     // path: stop accepting, drain in-flight requests for up to the grace
@@ -489,7 +640,7 @@ pub async fn serve(
         // Hold the senders so a dropped channel can never look like a signal.
         std::future::pending::<()>().await;
     });
-    let server = serve_with_limits(listener, app, graceful_rx);
+    let server = serve_with_limits(listeners, app, graceful_rx);
     let (outcome, result) = run_server_with_drain(server, drain_rx, force_rx, grace).await;
     match outcome {
         DrainOutcome::Clean => {
@@ -571,24 +722,49 @@ fn sd_notify_ready() {
 }
 
 async fn serve_with_limits(
-    listener: tokio::net::TcpListener,
+    listeners: Vec<tokio::net::TcpListener>,
     app: axum::Router,
-    mut graceful: tokio::sync::oneshot::Receiver<()>,
+    graceful: tokio::sync::oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
-    use tower::ServiceExt as _;
     let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
-    let mut connections = tokio::task::JoinSet::new();
     // Idle keepalive connections (dashboard polls, the stop client's own
     // pooled socket) must not hold the drain open until the grace timer
     // force-closes them: on shutdown each connection is told to finish
     // its in-flight request and close, instead of waiting for a next
     // request that will never come.
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut acceptors = tokio::task::JoinSet::new();
+    for listener in listeners {
+        acceptors.spawn(accept_loop(
+            listener,
+            app.clone(),
+            permits.clone(),
+            shutdown_rx.clone(),
+        ));
+    }
+    let _ = graceful.await;
+    let _ = shutdown_tx.send(true);
+    while acceptors.join_next().await.is_some() {}
+    Ok(())
+}
+
+async fn accept_loop(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    use tower::ServiceExt as _;
+    let mut connections = tokio::task::JoinSet::new();
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         tokio::select! {
-            _ = &mut graceful => {
-                let _ = shutdown_tx.send(true);
-                break;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
             }
             accepted = listener.accept() => {
                 let (stream, remote) = match accepted {
@@ -658,7 +834,6 @@ async fn serve_with_limits(
         while connections.try_join_next().is_some() {}
     }
     while connections.join_next().await.is_some() {}
-    Ok(())
 }
 
 /// Replace this process image with a fresh copy of the gateway binary,
@@ -866,7 +1041,23 @@ pub async fn stop() -> anyhow::Result<()> {
         ));
     }
     if !pid_alive(pid) {
-        return Err(anyhow!("process {pid} not running"));
+        // Already stopped (clean exit, crash, or a zombie the
+        // parent never reaped): the desired end state holds, so
+        // this is success with the stale pidfile cleaned, not a
+        // failure. A reused pid is alive and does not take this
+        // path; identity verification below still guards it.
+        if read_pid() == Some(pid) {
+            let _ = std::fs::remove_file(pid_file());
+        }
+        if crate::is_json_output() {
+            println!(
+                "{}",
+                serde_json::json!({"stopped": true, "pid": pid, "already_stopped": true})
+            );
+        } else {
+            println!("already stopped pid {pid} (stale pidfile removed)");
+        }
+        return Ok(());
     }
     let mut stopped_via_token = false;
     if let (Some(port), Some(token)) = (record.port, record.stop_token.as_deref()) {
@@ -908,10 +1099,10 @@ pub async fn stop() -> anyhow::Result<()> {
         }
     }
     let deadline = std::time::Instant::now() + shutdown_grace() + Duration::from_secs(5);
-    while pid_alive(pid) && std::time::Instant::now() < deadline {
+    while pid_still_ours(&record) && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    if pid_alive(pid) {
+    if pid_still_ours(&record) {
         return Err(anyhow!(
             "process {pid} still running {}s after stop request ({}s drain grace + 5s flush budget); not stopped",
             shutdown_grace().as_secs() + 5,
@@ -1081,10 +1272,76 @@ pub async fn mcp_stdio() -> anyhow::Result<()> {
     Ok(())
 }
 
+
+/// Doctor's default-password verdict: (is_default, detail). The
+/// effective password is what counts — an `OMNIROUTE_ADMIN_PASSWORD`
+/// pin replaces the stored record on every boot, so a fresh dir with
+/// a real env pin is NOT on CHANGEME (false-FAILing that correctly
+/// secured LAN setup trains operators to ignore doctor), while a pin
+/// set to CHANGEME itself still is. Without a pin, no auth record
+/// means the first serve starts on CHANGEME.
+fn doctor_default_password(
+    auth_present: bool,
+    auth_default: bool,
+    env_pin: Option<&str>,
+    non_loopback: bool,
+) -> (bool, String) {
+    let (is_default, detail) = match env_pin {
+        Some("CHANGEME") => (
+            true,
+            "OMNIROUTE_ADMIN_PASSWORD pins the dashboard password to CHANGEME".to_string(),
+        ),
+        Some(_) => (
+            false,
+            "pinned by OMNIROUTE_ADMIN_PASSWORD (not CHANGEME)".to_string(),
+        ),
+        None if !auth_present => (
+            true,
+            "no auth record yet (fresh install starts on CHANGEME, loopback-only)".to_string(),
+        ),
+        None if auth_default => (
+            true,
+            "still CHANGEME (loopback-only login; change it in Settings)".to_string(),
+        ),
+        None => (false, "changed".to_string()),
+    };
+    if is_default && non_loopback {
+        (
+            true,
+            format!(
+                "{detail} — on a non-loopback bind; set a real dashboard password before exposing it"
+            ),
+        )
+    } else {
+        (is_default, detail)
+    }
+}
+
 /// `doctor` — validate config/data-dir/credentials. Read-only: creates
 /// nothing, quarantines nothing, and a corrupt document is a FAIL, not
 /// an OK with zero rows.
-pub async fn doctor() -> anyhow::Result<()> {
+/// Which bind doctor judges, by layer: an explicit
+/// `doctor --host` (the bind the operator is asking about), else
+/// the running gateway's recorded bind host from its pidfile (the
+/// bound socket's own record, so a `--host 0.0.0.0` serve is seen),
+/// else config/env. Returns (host, port, source).
+fn effective_doctor_bind(
+    cli_host: Option<String>,
+    running: Option<(String, u16)>,
+    config_host: &str,
+    config_port: u16,
+) -> (String, u16, &'static str) {
+    if let Some(host) = cli_host {
+        let port = running.map(|(_, port)| port).unwrap_or(config_port);
+        return (host, port, "doctor --host");
+    }
+    if let Some((host, port)) = running {
+        return (host, port, "running gateway pidfile");
+    }
+    (config_host.to_string(), config_port, "config/env")
+}
+
+pub async fn doctor(cli_host: Option<String>) -> anyhow::Result<()> {
     let data_dir = resolve_data_dir();
     // (name, ok, warn, detail): warn = fresh-install/operator-attention
     // states that must not train operators to ignore FAIL, and do not
@@ -1271,15 +1528,17 @@ pub async fn doctor() -> anyhow::Result<()> {
         let keys_configured = api_keys.as_ref().is_some_and(|k| !k.is_empty())
             || data_dir.join("api-keys.json").exists();
         let no_key = c.api_key.is_none() && !keys_configured;
+        // A set-but-unusable OMNIROUTE_API_KEY (too short/placeholder)
+        // is treated as unset; doctor used to report only "none
+        // configured", hiding why the operator's key did nothing.
+        let env_key_unusable = c.api_key.is_none()
+            && std::env::var("OMNIROUTE_API_KEY")
+                .is_ok_and(|v| !v.trim().is_empty());
         checks.push((
             "inference auth".into(),
             true,
-            no_key,
-            if no_key {
-                "api key required, but none configured: inference is refused until a dashboard API key is created or OMNIROUTE_API_KEY is set".into()
-            } else {
-                "api key required".into()
-            },
+            no_key || env_key_unusable,
+            inference_auth_detail(no_key, env_key_unusable),
         ));
         checks.push((
             "dashboard password env pin".into(),
@@ -1303,23 +1562,43 @@ pub async fn doctor() -> anyhow::Result<()> {
     // password is exactly the configuration doctor exists to fail:
     // the dashboard is LAN-visible and one loopback-adjacent mistake
     // (proxy, tunnel, forwarded port) makes the known password live.
-    let default_password = auth.as_ref().map(|a| a.default_password).unwrap_or(true);
-    let non_loopback = cfg.as_ref().is_ok_and(|c| {
-        !matches!(c.host.as_str(), "127.0.0.1" | "::1" | "localhost")
+    // Judge the bind that is actually in effect, not only the one
+    // config/env names: a gateway serving `--host 0.0.0.0` records
+    // that host in its pidfile, and `doctor --host` asks about a
+    // hypothetical bind directly. 127.0.0.2 is loopback here
+    // exactly as it is at login (one definition).
+    let running_bind = read_pid_record().and_then(|record| {
+        // A stale pidfile naming a reused pid must not make doctor
+        // judge some other process's bind.
+        #[cfg(target_os = "linux")]
+        let running = verify_pid_identity(&record).is_ok();
+        #[cfg(not(target_os = "linux"))]
+        let running = pid_alive(record.pid);
+        if running {
+            record
+                .host
+                .map(|host| (host, record.port.unwrap_or(crate::config::DEFAULT_PORT)))
+        } else {
+            None
+        }
     });
+    let effective_bind = cfg.as_ref().ok().map(|c| {
+        effective_doctor_bind(cli_host.clone(), running_bind.clone(), &c.host, c.port)
+    });
+    let non_loopback = effective_bind
+        .as_ref()
+        .is_some_and(|(host, _, _)| !crate::is_loopback_bind_host(host));
+    let (default_password, default_detail) = doctor_default_password(
+        auth.is_some(),
+        auth.as_ref().is_some_and(|a| a.default_password),
+        cfg.as_ref().ok().and_then(|c| c.admin_password.as_deref()),
+        non_loopback,
+    );
     checks.push((
         "default password".into(),
         !(default_password && non_loopback),
         default_password && !non_loopback,
-        if default_password && non_loopback {
-            "still CHANGEME on a non-loopback bind; set a real dashboard password before exposing it".into()
-        } else if auth.is_none() {
-            "no auth record yet (fresh install starts on CHANGEME, loopback-only)".into()
-        } else if default_password {
-            "still CHANGEME (loopback-only login; change it in Settings)".into()
-        } else {
-            "changed".into()
-        },
+        default_detail,
     ));
 
 
@@ -1424,21 +1703,28 @@ pub async fn doctor() -> anyhow::Result<()> {
     }
 
     // Bind exposure vs auth state.
-    if let Ok(c) = &cfg {
-        let loopback = matches!(c.host.as_str(), "127.0.0.1" | "::1" | "localhost");
+    if let Some((host, port, source)) = &effective_bind {
+        let loopback = crate::is_loopback_bind_host(host);
         checks.push((
             "bind host".into(),
             true,
             !loopback,
             if loopback {
-                format!("{}:{} (loopback)", c.host, c.port)
+                format!("{host}:{port} (loopback, from {source})")
             } else {
                 format!(
-                    "{}:{} (non-loopback: set a real dashboard password and OMNIROUTE_API_KEY)",
-                    c.host, c.port
+                    "{host}:{port} (non-loopback, from {source}: set a real dashboard password and OMNIROUTE_API_KEY)"
                 )
             },
         ));
+        if *source == "config/env" {
+            checks.push((
+                "bind host source".into(),
+                true,
+                true,
+                "no running gateway bind record found; doctor judged config/env only and cannot see a `--host` bind of a gateway started elsewhere — pass `doctor --host <bind>` to check that bind".into(),
+            ));
+        }
     }
 
     if crate::is_json_output() {
@@ -1548,14 +1834,23 @@ mod drain_tests {
 
 
     #[test]
+    fn proxy_env_warning_names_variables_never_values() {
+        assert!(ignored_proxy_env_warning(&[]).is_none());
+        let w = ignored_proxy_env_warning(&["HTTPS_PROXY", "http_proxy"]).unwrap();
+        assert!(w.contains("HTTPS_PROXY, http_proxy"), "{w}");
+        assert!(w.contains("ignored"), "{w}");
+    }
+
+    #[test]
     fn pid_record_parses_exe_with_spaces_and_token_fields() {
         let record = parse_pid_record(
-            "4242 12345 /opt/my apps/omniroute\nport=20129 instance=abc stop_token=deadbeef\n",
+            "4242 12345 /opt/my apps/omniroute\nport=20129 host=0.0.0.0 instance=abc stop_token=deadbeef\n",
         )
         .unwrap();
         assert_eq!(record.pid, 4242);
         assert_eq!(record.exe.as_deref(), Some("/opt/my apps/omniroute"));
         assert_eq!(record.port, Some(20129));
+        assert_eq!(record.host.as_deref(), Some("0.0.0.0"));
         assert_eq!(record.instance.as_deref(), Some("abc"));
         assert_eq!(record.stop_token.as_deref(), Some("deadbeef"));
         assert!(cmdline_matches(
@@ -1581,6 +1876,75 @@ mod drain_tests {
         assert!(w[0].contains("OMNIROUTE_ADMIN_PASSWORD"), "{}", w[0]);
         assert!(startup_security_warnings("0.0.0.0", true, false, false, false).is_empty());
         assert!(startup_security_warnings("0.0.0.0", false, true, false, false).is_empty());
+    }
+
+
+    #[test]
+    fn doctor_bind_layers_cli_then_running_then_config() {
+        // CLI --host wins; running pidfile bind beats config (a
+        // `--host 0.0.0.0` serve is seen); config is the fallback.
+        assert_eq!(
+            effective_doctor_bind(Some("127.0.0.2".into()), Some(("0.0.0.0".into(), 20129)), "127.0.0.1", 20129),
+            ("127.0.0.2".to_string(), 20129, "doctor --host")
+        );
+        assert_eq!(
+            effective_doctor_bind(None, Some(("0.0.0.0".into(), 20130)), "127.0.0.1", 20129),
+            ("0.0.0.0".to_string(), 20130, "running gateway pidfile")
+        );
+        assert_eq!(
+            effective_doctor_bind(None, None, "127.0.0.1", 20129),
+            ("127.0.0.1".to_string(), 20129, "config/env")
+        );
+        // One loopback definition at the bind layer.
+        for host in ["127.0.0.1", "127.0.0.2", "127.5.0.9", "::1", "[::1]", "::ffff:127.0.0.1", "localhost", "LOCALHOST", "localhost."] {
+            assert!(crate::is_loopback_bind_host(host), "{host}");
+            let w = startup_security_warnings(host, true, false, true, false);
+            assert!(w.is_empty(), "{host} loopback CHANGEME must not warn: {w:?}");
+        }
+        for host in ["0.0.0.0", "::", "192.168.1.5", "example.com", "sub.localhost"] {
+            assert!(!crate::is_loopback_bind_host(host), "{host}");
+        }
+    }
+
+    #[tokio::test]
+    async fn localhost_binds_both_loopback_families() {
+        let listeners = bind_listeners("localhost", 0).await.unwrap();
+        let addrs: Vec<std::net::SocketAddr> =
+            listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+        // Port 0 gives each family its own ephemeral port; the
+        // contract is both families present when available.
+        assert!(addrs.iter().any(|a| a.ip().is_ipv4()), "{addrs:?}");
+        if std::net::TcpListener::bind("[::1]:0").is_ok() {
+            assert!(addrs.iter().any(|a| a.ip().is_ipv6()), "{addrs:?}");
+        }
+        assert!(addrs.iter().all(|a| crate::is_loopback_ip(a.ip())), "{addrs:?}");
+        // Explicit single-family binds stay single.
+        let listeners = bind_listeners("127.0.0.1", 0).await.unwrap();
+        assert_eq!(listeners.len(), 1);
+    }
+
+    #[test]
+    fn doctor_default_password_consults_env_pin_first() {
+        // Correctly secured LAN setup: fresh dir, real env pin,
+        // non-loopback — not default, no false FAIL.
+        let (is_default, detail) =
+            doctor_default_password(false, false, Some("a-real-password"), true);
+        assert!(!is_default);
+        assert!(detail.contains("OMNIROUTE_ADMIN_PASSWORD"), "{detail}");
+        // Pinning CHANGEME itself is still the default, and fails the
+        // non-loopback wording.
+        let (is_default, detail) =
+            doctor_default_password(false, false, Some("CHANGEME"), true);
+        assert!(is_default);
+        assert!(detail.contains("non-loopback"), "{detail}");
+        // No pin: fresh install and stored default are default;
+        // a changed password is not.
+        assert!(doctor_default_password(false, false, None, false).0);
+        assert!(doctor_default_password(true, true, None, false).0);
+        assert!(!doctor_default_password(true, false, None, true).0);
+        // A real pin overrides even a stored CHANGEME record, because
+        // it re-pins on every boot.
+        assert!(!doctor_default_password(true, true, Some("a-real-password"), true).0);
     }
 
     #[test]
@@ -1725,7 +2089,7 @@ mod drain_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (graceful_tx, graceful_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve_with_limits(listener, app, graceful_rx));
+        let server = tokio::spawn(serve_with_limits(vec![listener], app, graceful_rx));
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         stream
             .write_all(format!("GET /ok HTTP/1.1\r\nHost: {addr}\r\n\r\n").as_bytes())
@@ -1751,5 +2115,57 @@ mod drain_tests {
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
         drop(stream);
+    }
+}
+
+/// True when `--api-key` was actually on argv (vs clap filling it
+/// from `OMNIROUTE_API_KEY`): only the argv form is visible in `ps`.
+pub fn argv_has_api_key(args: impl IntoIterator<Item = String>) -> bool {
+    args.into_iter()
+        .any(|arg| arg == "--api-key" || arg.starts_with("--api-key="))
+}
+
+fn inference_auth_detail(no_key: bool, env_key_unusable: bool) -> String {
+    if env_key_unusable {
+        "OMNIROUTE_API_KEY is set but too short or a placeholder (<16 random chars), so it is treated as unset: inference is refused until a dashboard API key is created or a real OMNIROUTE_API_KEY is set".into()
+    } else if no_key {
+        "api key required, but none configured: inference is refused until a dashboard API key is created or OMNIROUTE_API_KEY is set".into()
+    } else {
+        "api key required".into()
+    }
+}
+
+#[cfg(test)]
+mod r30f_tests {
+    use super::{argv_has_api_key, inference_auth_detail};
+
+    #[test]
+    fn env_filled_api_key_is_not_argv() {
+        assert!(!argv_has_api_key(["serve".to_string()]));
+        assert!(argv_has_api_key([
+            "serve".to_string(),
+            "--api-key".to_string(),
+            "x".to_string()
+        ]));
+        assert!(argv_has_api_key(["--api-key=x".to_string()]));
+        assert!(!argv_has_api_key(["--api-key-file=x".to_string()]));
+    }
+
+    #[test]
+    fn proc_state_parses_past_comm_with_parens() {
+        assert_eq!(super::proc_state_from_stat("123 (omniroute) S 1 2 3"), Some('S'));
+        assert_eq!(
+            super::proc_state_from_stat("123 (weird ) name) Z 1 2 3"),
+            Some('Z'),
+            "zombie state must survive a comm containing parens/spaces"
+        );
+        assert_eq!(super::proc_state_from_stat("garbage"), None);
+    }
+
+    #[test]
+    fn doctor_names_too_short_env_key() {
+        assert!(inference_auth_detail(true, true).contains("too short"));
+        assert!(inference_auth_detail(true, false).contains("none configured"));
+        assert_eq!(inference_auth_detail(false, false), "api key required");
     }
 }

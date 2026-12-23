@@ -30,6 +30,8 @@ pub enum CustomProviderKind {
     OpenAi,
     Anthropic,
     ClaudeCode,
+    Gemini,
+    Responses,
 }
 
 impl CustomProviderKind {
@@ -38,6 +40,8 @@ impl CustomProviderKind {
             "openai" => Some(Self::OpenAi),
             "anthropic" => Some(Self::Anthropic),
             "cc" | "claude-code" => Some(Self::ClaudeCode),
+            "gemini" | "google" | "google-generative-ai" => Some(Self::Gemini),
+            "responses" | "openai-responses" => Some(Self::Responses),
             _ => None,
         }
     }
@@ -47,6 +51,24 @@ impl CustomProviderKind {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
             Self::ClaudeCode => "cc",
+            Self::Gemini => "gemini",
+            Self::Responses => "responses",
+        }
+    }
+
+    /// Wire format this kind speaks. The operator's declared kind is
+    /// the protocol contract: a stray `apiType`/models-listing format
+    /// must not flip a cc/gemini/responses endpoint onto another wire
+    /// (that is how an Anthropic-shaped reply was read as OpenAI JSON
+    /// and delivered as empty content with 0/0 usage). `OpenAi` stays
+    /// unpinned because its apiType matrix (chat/responses/embeddings)
+    /// is a legitimate per-connection choice.
+    pub fn pinned_format(self) -> Option<ProviderFormat> {
+        match self {
+            Self::OpenAi => None,
+            Self::Anthropic | Self::ClaudeCode => Some(ProviderFormat::Claude),
+            Self::Gemini => Some(ProviderFormat::Gemini),
+            Self::Responses => Some(ProviderFormat::OpenAIResponses),
         }
     }
 }
@@ -428,19 +450,19 @@ pub fn sanitize_path(raw: &str) -> Option<String> {
 pub fn is_local_hostname(url: &str) -> bool {
     // Parse the host properly: a prefix match classified `127.evil.com`
     // and `192.168.evil.com` as local (rate-limit exempt, local lane).
-    let host = url
-        .split("://")
-        .nth(1)
-        .unwrap_or(url)
-        .split(['/', ':', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
+    let authority = url.split("://").nth(1).unwrap_or(url);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
+    // Bracketed IPv6 hosts keep their colons; others split at port.
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .to_ascii_lowercase();
     if host == "localhost" || host.ends_with(".localhost") || host == "host.docker.internal" {
         return true;
     }
-    match host.parse::<std::net::IpAddr>() {
+    match host.parse::<std::net::IpAddr>().map(crate::normalize_ip) {
         Ok(std::net::IpAddr::V4(ip)) => {
             ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified()
         }
@@ -1074,6 +1096,18 @@ fn build_static_registry() -> Vec<RegistryEntry> {
     );
     e.aliases = vec!["zhipu".into(), "bigmodel".into()];
     v.push(e);
+
+    // GLM split: `glm` is the Coding Plan endpoint
+    // (/api/coding/paas/v4); general pay-as-you-go keys belong on
+    // /api/paas/v4. Keeping `glm` on coding (flipping would break /
+    // mis-bill Coding Plan accounts) and adding the explicit split.
+    v.push(entry(
+        "glm-paas",
+        Format::OpenAI,
+        "https://api.z.ai/api/paas/v4/chat/completions",
+        AuthHeader::Bearer,
+        &["glm-4.6", "glm-4.5", "glm-4.5-air", "glm-4.5-flash"],
+    ));
 
     let mut e = entry(
         "zai",
@@ -2724,20 +2758,36 @@ fn build_static_registry() -> Vec<RegistryEntry> {
         &["sonar", "sonar-pro", "sonar-reasoning"],
     ));
 
+    // Global MiniMax docs (platform.minimax.io, checked 2026-12-22):
+    // OpenAI-compatible base is api.minimax.io/v1; the old
+    // api.minimax.chat host and Text-01/M1 seeds are generations stale.
+    // Explicit per-connection base URLs are untouched; only
+    // default-base connections move to the documented host.
     v.push(entry(
         "minimax",
         Format::OpenAI,
-        "https://api.minimax.chat/v1",
+        "https://api.minimax.io/v1",
         AuthHeader::Bearer,
-        &["MiniMax-Text-01", "MiniMax-M1"],
+        &["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3"],
     ));
 
+    // SiliconFlow runs separate CN (.cn) and global (.com) platforms;
+    // keys belong to the issuing platform and are not interchangeable.
+    // The existing id keeps the CN default (flipping it would break
+    // stored CN-key connections); global keys get an explicit entry.
     v.push(entry(
         "siliconflow",
         Format::OpenAI,
         "https://api.siliconflow.cn/v1",
         AuthHeader::Bearer,
-        &[],
+        &["Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-9B"],
+    ));
+    v.push(entry(
+        "siliconflow-global",
+        Format::OpenAI,
+        "https://api.siliconflow.com/v1",
+        AuthHeader::Bearer,
+        &["Qwen/Qwen3.5-4B", "Qwen/Qwen3.5-9B"],
     ));
 
     v.push(entry(
@@ -3182,6 +3232,14 @@ impl Registry {
             Some(CustomProviderKind::OpenAi) => {
                 (Format::OpenAI, "https://api.openai.com/v1", false)
             }
+            Some(CustomProviderKind::Gemini) => (
+                Format::Gemini,
+                "https://generativelanguage.googleapis.com/v1beta",
+                false,
+            ),
+            Some(CustomProviderKind::Responses) => {
+                (Format::OpenAIResponses, "https://api.openai.com/v1", false)
+            }
             // A plain slug with no declared kind is not a custom
             // endpoint; refusing keeps a typo'd catalogue id from
             // shadowing the real entry.
@@ -3219,10 +3277,10 @@ impl Registry {
             aliases: vec![],
             format,
             base_url: base.clone(),
-            auth_header: if format == Format::Claude {
-                AuthHeader::XApiKey
-            } else {
-                AuthHeader::Bearer
+            auth_header: match format {
+                Format::Claude => AuthHeader::XApiKey,
+                Format::Gemini => AuthHeader::XGoogApiKey,
+                _ => AuthHeader::Bearer,
             },
             auth_type: AuthType::ApiKey,
             is_local: !base.is_empty() && is_local_hostname(&base),
@@ -3427,6 +3485,58 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_gemini_and_responses_kinds_register_their_wire() {
+        assert_eq!(
+            CustomProviderKind::parse("gemini"),
+            Some(CustomProviderKind::Gemini)
+        );
+        assert_eq!(
+            CustomProviderKind::parse("responses"),
+            Some(CustomProviderKind::Responses)
+        );
+        assert_eq!(
+            CustomProviderKind::Gemini.pinned_format(),
+            Some(Format::Gemini)
+        );
+        assert_eq!(
+            CustomProviderKind::Responses.pinned_format(),
+            Some(Format::OpenAIResponses)
+        );
+        assert_eq!(
+            CustomProviderKind::ClaudeCode.pinned_format(),
+            Some(Format::Claude)
+        );
+        assert_eq!(CustomProviderKind::OpenAi.pinned_format(), None);
+    }
+
+    #[test]
+    fn registry_region_and_entitlement_splits_are_explicit() {
+        let registry = Registry::new(static_registry());
+        assert_eq!(
+            registry.get("minimax").unwrap().base_url,
+            "https://api.minimax.io/v1"
+        );
+        assert_eq!(
+            registry.get("siliconflow").unwrap().base_url,
+            "https://api.siliconflow.cn/v1"
+        );
+        assert_eq!(
+            registry.get("siliconflow-global").unwrap().base_url,
+            "https://api.siliconflow.com/v1"
+        );
+        assert!(registry
+            .get("glm")
+            .unwrap()
+            .base_url
+            .contains("/api/coding/paas/v4"));
+        assert!(registry
+            .get("glm-paas")
+            .unwrap()
+            .base_url
+            .contains("/api/paas/v4"));
+    }
 
     /// compat-placeholder-base-url-rejection: an example./your-/placeholder
     /// base must never reach the live registry, a valid local base still
@@ -3788,7 +3898,7 @@ mod tests {
         // subscription OAuth executors (`codex`, `antigravity`) and the seven
         // search providers (`tavily`, `exa`, `brave`, `serper`, `firecrawl`,
         // `jina`, `tinyfish`) and the two local lanes (`ollama`, `lmstudio`).
-        let expected = 169; // +12 operator-supplied local gateways
+        let expected = 171; // +12 operator-supplied local gateways, +2 platform splits (glm-paas, siliconflow-global)
         assert_eq!(reg.ids().len(), expected);
         assert_eq!(reg.get("codex").unwrap().format, Format::OpenAIResponses);
         for search in ["tavily", "exa", "brave", "serper", "firecrawl", "jina", "tinyfish"] {

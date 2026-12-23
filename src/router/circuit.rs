@@ -8,10 +8,11 @@ use dashmap::DashMap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-/// DEFAULT_API_LIMITS parity.
+/// DEFAULT_API_LIMITS parity, except the min interval: Pedro's call
+/// 2026-12-22 lowered the pacing default 350ms -> 200ms (see config).
 pub const DEFAULT_CONCURRENCY: i64 = 6;
 pub const DEFAULT_RPM: u64 = 60;
-pub const MIN_INTERVAL_MS: u64 = 350;
+pub const MIN_INTERVAL_MS: u64 = crate::config::DEFAULT_RATE_MIN_INTERVAL_MS;
 
 /// COOLDOWN_MS parity.
 pub fn cooldown_for(kind: FailureKind, is_local: bool) -> Duration {
@@ -201,11 +202,15 @@ impl Default for CircuitStore {
     }
 }
 
-/// Clamp an upstream Retry-After into the honoured range: a 0/past value
-/// must not mean "no cooldown" and a 30-day body value must not park an
-/// account for a month. Direction from the bug report: 1s..15min.
+/// Clamp an upstream Retry-After into the honoured range: a 0/past
+/// value must not mean "no cooldown". The upper bound is the same
+/// month belt the rate-limit signal applies; callers pass the
+/// dimension-capped cooldown (minute bucket = minute, daily = day,
+/// unstated = 900s anti-brick), so a second 900s clamp here made
+/// the repeat-while-cooling answer contradict the first response
+/// (daily RA86400, then RA900 while cooling).
 pub fn clamp_retry_after(retry_after: Duration) -> Duration {
-    retry_after.clamp(Duration::from_secs(1), Duration::from_secs(15 * 60))
+    retry_after.clamp(Duration::from_secs(1), Duration::from_secs(31 * 86_400))
 }
 
 /// Backoff with full jitter in [base/2, base]: concurrent victims of
@@ -1554,9 +1559,16 @@ mod breaker_recovery_tests {
     #[test]
     fn retry_after_is_clamped_and_cooldown_only_extends() {
         assert_eq!(clamp_retry_after(Duration::ZERO), Duration::from_secs(1));
+        // Dimension-capped daily RA is honoured in full so the
+        // cooling answer matches the first response (no RA900
+        // second clock); only the month belt remains.
         assert_eq!(
-            clamp_retry_after(Duration::from_secs(30 * 86_400)),
-            Duration::from_secs(900)
+            clamp_retry_after(Duration::from_secs(86_400)),
+            Duration::from_secs(86_400)
+        );
+        assert_eq!(
+            clamp_retry_after(Duration::from_secs(60 * 86_400)),
+            Duration::from_secs(31 * 86_400)
         );
         let store = CircuitStore::new();
         store.record_failure_with_retry_after(

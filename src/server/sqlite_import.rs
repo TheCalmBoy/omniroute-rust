@@ -1391,6 +1391,7 @@ fn map_connections(
                         ConnectionExtras {
                             headers,
                             timeout_ms: None,
+                        probe_model: None,
                         },
                     );
                 }
@@ -1704,6 +1705,12 @@ fn map_api_keys(decryptor: &mut Decryptor, rows: &[Row], mapped: &mut Mapped) {
                 .to_string(),
             allowed_models: string_list(&["allowed_models", "allowedModels"]),
             allowed_combos: string_list(&["allowed_combos", "allowedCombos"]),
+            // No TS field by this name is known (parity gap: TS keys
+            // scope by model/combo only); map it if a future/other
+            // export carries it rather than dropping a restriction.
+            allowed_providers: crate::server::security::normalize_allowed_providers(
+                string_list(&["allowed_providers", "allowedProviders"]),
+            ),
             role: row_str(row, &["role"]).unwrap_or("").to_string(),
             enabled: row_bool(row, &["is_active", "isActive", "enabled"]).unwrap_or(true),
             no_log: row_bool(row, &["no_log", "noLog"]).unwrap_or(false),
@@ -2419,6 +2426,7 @@ fn map_usage(
             neurons: 0.0,
             stream: row_bool(&row, &["stream", "is_stream"]).unwrap_or(false),
             selection_reason: None,
+            is_fallback: None,
             source_key: Some(format!("ts-import:{hex}")),
             request_id: String::new(),
         });
@@ -5041,6 +5049,7 @@ mod sqlite_import_tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             source_key: None,
             request_id: String::new(),
         };

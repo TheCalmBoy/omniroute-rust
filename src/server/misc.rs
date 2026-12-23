@@ -128,8 +128,14 @@ pub async fn combos_test(
                 )
                 .into();
             }
+            let mut value = value.clone();
+            if let Err(message) =
+                crate::server::combos_admin::canonicalize_combo_aliases(&mut value)
+            {
+                return ApiError::new(400, message).into();
+            }
             let combo_def: crate::server::combos_admin::ManagedCombo =
-                match serde_json::from_value(value.clone()) {
+                match serde_json::from_value(value) {
                     Ok(c) => c,
                     Err(e) => {
                         return ApiError::new(400, format!("invalid combo: {e}")).into();
@@ -322,7 +328,28 @@ pub async fn combos_test(
             let mut attempts: Vec<Value> = Vec::with_capacity(siblings.len());
             let mut winner: Option<(String, u64, String)> = None;
             let mut probed = 0usize;
-            for connection in &siblings {
+            for stale in &siblings {
+                // Re-read stored rows per sibling (synthetic unmanaged
+                // probes have no stored row and gate as constructed).
+                let fresh = state.provider_connections.get(&stale.id);
+                let connection = fresh.as_ref().unwrap_or(stale);
+                if crate::server::admin::internal_connection_probe_gate(
+                    &state,
+                    &_headers,
+                    connection,
+                )
+                .is_err()
+                {
+                    attempts.push(json!({
+                        "connectionId": connection.id,
+                        "connection": connection.name,
+                        "ok": false,
+                        "skipped": true,
+                        "latency_ms": 0,
+                        "detail": "internal provider connection not probed for an admin API key",
+                    }));
+                    continue;
+                }
                 // Quota gate first: an exhausted/busy account is skipped
                 // with the reason recorded, never probed. The synthetic
                 // unmanaged probe checks the provider key dispatch charges.

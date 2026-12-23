@@ -2,9 +2,10 @@
 //! classes: PUBLIC / CLIENT_API / MANAGEMENT).
 //!
 //! - PUBLIC (health etc.) — never here, routes are unprotected upstream.
-//! - INFERENCE (`/v1/chat|completions|messages|responses|...`): a Bearer key
-//!   (static `OMNIROUTE_API_KEY` or a dashboard-issued API key) or an
-//!   operator session is always required. A fresh install with no key
+//! - INFERENCE (`/v1/chat|completions|messages|responses|...`): an API key
+//!   (static `OMNIROUTE_API_KEY` or a dashboard-issued API key) presented as
+//!   `Authorization: Bearer <key>` or Anthropic-native `x-api-key: <key>`, or
+//!   an operator session, is always required. A fresh install with no key
 //!   refuses inference with a clear error; the loopback dashboard/login
 //!   still works so the operator can create the first key.
 //! - MANAGEMENT (provider admin, logs, stats, settings, key CRUD):
@@ -15,10 +16,34 @@ use crate::state::AppState;
 use axum::http::HeaderMap;
 use std::sync::Arc;
 
-/// The raw `Authorization: Bearer <key>` value, exposed so request handlers can
-/// hand the key into the dispatch funnel for per-key model scoping.
+/// The raw `Authorization: Bearer <key>` value.
 pub fn bearer_of(headers: &HeaderMap) -> Option<String> {
     bearer(headers)
+}
+
+/// The inference API key a request presented, whichever accepted header
+/// carried it. Auth matrix (inference routes only — management/dashboard
+/// never accept `x-api-key`, so an admin key in that header gains nothing):
+///
+/// - `Authorization: Bearer <key>` (non-session) takes precedence;
+///   `x-api-key` is consulted only when no such Bearer is present. A
+///   client sending both is judged by the Bearer alone: valid Bearer +
+///   stale `x-api-key` admits, invalid Bearer + valid `x-api-key`
+///   rejects. One credential decides, never a merge of two.
+/// - A `sess_*` Bearer is a dashboard session, not an API key, so an
+///   `x-api-key` riding beside it still resolves (and scopes) as the key.
+/// - Empty/whitespace `x-api-key` is no credential, like an empty Bearer.
+pub fn inference_key_of(headers: &HeaderMap) -> Option<String> {
+    if let Some(b) = bearer(headers) {
+        if !b.starts_with("sess_") {
+            return Some(b);
+        }
+    }
+    headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 fn bearer(headers: &HeaderMap) -> Option<String> {
@@ -31,6 +56,35 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         })
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
+}
+
+/// Duplicated credential headers are ambiguous: `HeaderMap::get`
+/// silently picks the first, so a second `Authorization` (or
+/// `x-api-key`, or a second session cookie) could be the one a
+/// proxy/logging layer judged. Reject rather than guess which
+/// credential the caller meant.
+pub fn ambiguous_credentials(headers: &HeaderMap) -> bool {
+    if headers.get_all(axum::http::header::AUTHORIZATION).iter().count() > 1
+        || headers.get_all("x-api-key").iter().count() > 1
+    {
+        return true;
+    }
+    let sessions = headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|c| c.split(';'))
+        .filter(|part| part.trim().starts_with("omniroute_session="))
+        .count();
+    sessions > 1
+}
+
+/// An explicit non-session Bearer credential was presented. Such a
+/// credential decides alone everywhere (see `inference_allowed`);
+/// operator-only surfaces use this to refuse API-key-plus-cookie
+/// requests instead of honouring the cookie.
+pub fn explicit_api_key_bearer(headers: &HeaderMap) -> bool {
+    bearer(headers).is_some_and(|b| !b.starts_with("sess_"))
 }
 
 /// A valid dashboard operator session. The dashboard's own
@@ -49,7 +103,7 @@ fn operator_session(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
 /// key, not to "dashboard operator". `None` when access is open (nothing
 /// configured) or when the credential does not resolve.
 pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
-    if let Some(key) = bearer(headers) {
+    if let Some(key) = inference_key_of(headers) {
         if let Some(entry) = state.api_keys.by_key(&key) {
             if entry.is_active_at(crate::server::security::now_ms()) {
                 let name = entry.name.trim();
@@ -61,6 +115,9 @@ pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option
                 return Some("master key".to_string());
             }
         }
+        // An explicit key that does not resolve decides alone: the
+        // ambient cookie must not re-attribute (or admit) it.
+        return None;
     }
     if operator_session(state, headers) {
         return Some("dashboard operator".to_string());
@@ -74,7 +131,7 @@ pub fn inference_requester(state: &Arc<AppState>, headers: &HeaderMap) -> Option
 /// `inference_requester` resolves its display name, so the log row's
 /// requester and its spend attribution can never disagree.
 pub fn inference_api_key_id(state: &Arc<AppState>, headers: &HeaderMap) -> Option<String> {
-    let key = bearer(headers)?;
+    let key = inference_key_of(headers)?;
     state
         .api_keys
         .by_key(&key)
@@ -85,10 +142,15 @@ pub fn inference_api_key_id(state: &Arc<AppState>, headers: &HeaderMap) -> Optio
 /// Inference authorization: admitted = operator session, managed enabled
 /// key, or the static master key. No key configured = no inference.
 pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
-    if operator_session(state, headers) {
-        return true;
+    if ambiguous_credentials(headers) {
+        return false;
     }
-    if let Some(b) = bearer(headers) {
+    // One credential decides: an explicit key (Bearer non-session or
+    // `x-api-key`) is judged alone, so an invalid/restricted key
+    // cannot ride a valid operator cookie into unrestricted access.
+    // The session (Bearer `sess_*` or cookie) admits only when no
+    // explicit key was presented.
+    if let Some(b) = inference_key_of(headers) {
         if state.api_keys.matches_enabled(&b) {
             state.api_keys.touch(&b);
             return true;
@@ -100,16 +162,19 @@ pub fn inference_allowed(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
         }
         return false;
     }
-    false
+    operator_session(state, headers)
 }
 
-/// Effective client IP for lockout/default-password purposes. Forwarded
-/// headers are honoured only when the direct peer is loopback (a same-host
-/// reverse proxy); a remote peer cannot spoof its way into loopback, and
-/// proxied remote users are not all "127.0.0.1" sharing one lockout.
 /// Is this peer a trusted reverse proxy? Loopback always (same-host
 /// proxy); otherwise only `OMNIROUTE_TRUSTED_PROXIES` IPs/CIDRs.
+/// Forwarded headers are *believed* (client identity, scheme) only
+/// from such a peer: a remote peer cannot spoof its way into
+/// loopback or pick a fresh lockout identity per attempt, and
+/// proxied remote users are not all "127.0.0.1" sharing one lockout.
+/// IPv4-mapped spellings are normalized first, so a dual-stack `::`
+/// bind's `::ffff:127.0.0.1` peer is the loopback peer it is.
 pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
+    let ip = crate::normalize_ip(ip);
     if ip.is_loopback() {
         return true;
     }
@@ -119,7 +184,7 @@ pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
             let (Ok(net), Ok(bits)) = (net.parse::<std::net::IpAddr>(), bits.parse::<u32>()) else {
                 return false;
             };
-            match (ip, net) {
+            match (ip, crate::normalize_ip(net)) {
                 (std::net::IpAddr::V4(a), std::net::IpAddr::V4(b)) if bits <= 32 => {
                     let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
                     (u32::from(a) & mask) == (u32::from(b) & mask)
@@ -131,11 +196,166 @@ pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
                 _ => false,
             }
         } else {
-            entry.parse::<std::net::IpAddr>().is_ok_and(|e| e == ip)
+            entry
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|e| crate::normalize_ip(e) == ip)
         }
     })
 }
 
+/// Headers that indicate a proxy forwarded this request. Presence
+/// is never believed as identity and never grants trust; its only
+/// effect is removing the CHANGEME bootstrap privilege (and, when
+/// no header names a client, bucketing lockout separately from the
+/// operator). A proxy that strips `X-Forwarded-For` but sets e.g.
+/// `CF-Connecting-IP` or `Via` must not present remote users as
+/// direct loopback peers. Any `x-forwarded-*` header counts, so a
+/// future spelling cannot slip the list.
+pub fn has_proxy_indication(headers: &HeaderMap) -> bool {
+    headers.keys().any(|name| {
+        let name = name.as_str();
+        name.starts_with("x-forwarded-")
+            || matches!(
+                name,
+                "forwarded"
+                    | "via"
+                    | "cf-connecting-ip"
+                    | "true-client-ip"
+                    | "x-real-ip"
+                    | "x-cluster-client-ip"
+                    | "x-original-forwarded-for"
+            )
+    })
+}
+
+/// Parse one forwarded client header strictly: every chain entry
+/// must be an IP. Dropping unparseable entries (the old behaviour)
+/// let a chain like `198.51.100.9, garbage` fall back to an entry
+/// the sender chose, and pure garbage collapse onto the peer.
+fn parse_forwarded_chain(raw: &str) -> Option<Vec<std::net::IpAddr>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        out.push(crate::normalize_ip(part.parse().ok()?));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// `Forwarded: for=...` values: quoted, bracketed IPv6, optional
+/// port, or obfuscated (`for=_hidden`, `for=unknown`) — the last
+/// two name no client and are unparseable for identity purposes.
+fn parse_forwarded_header(raw: &str) -> Option<Vec<std::net::IpAddr>> {
+    let mut out = Vec::new();
+    for element in raw.split(',') {
+        for part in element.split(';') {
+            let part = part.trim();
+            let Some(value) = part
+                .strip_prefix("for=")
+                .or_else(|| part.strip_prefix("For="))
+            else {
+                continue;
+            };
+            let value = value.trim().trim_matches('"');
+            let value = if let Some(rest) = value.strip_prefix('[') {
+                rest.split(']').next().unwrap_or(rest)
+            } else {
+                // Strip a `:port` suffix from an IPv4 value; a bare
+                // IPv6 value has several colons and stays whole.
+                match value.rsplit_once(':') {
+                    Some((host, port))
+                        if host.parse::<std::net::Ipv4Addr>().is_ok()
+                            && !port.is_empty()
+                            && port.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        host
+                    }
+                    _ => value,
+                }
+            };
+            out.push(crate::normalize_ip(value.parse().ok()?));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Lockout identity for a login attempt, by trust layer:
+///
+/// - Untrusted peer: the peer itself; forwarded headers are
+///   ignored entirely, so rotating them changes nothing.
+/// - Trusted proxy peer with a client header: the rightmost chain
+///   entry that is neither loopback nor itself a trusted proxy
+///   (the entry the nearest trusted proxy appended), else the
+///   first entry. Strict parsing: any unparseable entry buckets
+///   as `UnparseableProxy`, never as the peer.
+/// - Trusted proxy peer with proxy indication but no client
+///   header: `ProxiedUnknown`.
+/// - Trusted peer, no proxy indication: the peer (the operator's
+///   own direct loopback lane).
+pub fn login_identity(
+    remote: std::net::SocketAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> crate::server::security::LoginIdentity {
+    use crate::server::security::LoginIdentity;
+    let peer = crate::normalize_ip(remote.ip());
+    if !is_trusted_proxy_peer(peer, trusted_proxies) {
+        return LoginIdentity::Ip(peer);
+    }
+    // First present client header decides; a present-but-broken
+    // header must not fall through to a later header or the peer.
+    for name in [
+        "x-forwarded-for",
+        "x-real-ip",
+        "cf-connecting-ip",
+        "true-client-ip",
+        "x-cluster-client-ip",
+        "x-original-forwarded-for",
+    ] {
+        if let Some(raw) = headers.get(name) {
+            let Some(entries) = raw.to_str().ok().and_then(parse_forwarded_chain) else {
+                return LoginIdentity::UnparseableProxy;
+            };
+            let chosen = entries
+                .iter()
+                .rev()
+                .find(|ip| {
+                    !crate::is_loopback_ip(**ip)
+                        && !is_trusted_proxy_peer(**ip, trusted_proxies)
+                })
+                .or_else(|| entries.first())
+                .copied()
+                .unwrap_or(peer);
+            return LoginIdentity::Ip(chosen);
+        }
+    }
+    if let Some(raw) = headers.get("forwarded") {
+        let Some(entries) = raw.to_str().ok().and_then(parse_forwarded_header) else {
+            return LoginIdentity::UnparseableProxy;
+        };
+        let chosen = entries
+            .iter()
+            .rev()
+            .find(|ip| {
+                !crate::is_loopback_ip(**ip) && !is_trusted_proxy_peer(**ip, trusted_proxies)
+            })
+            .or_else(|| entries.first())
+            .copied()
+            .unwrap_or(peer);
+        return LoginIdentity::Ip(chosen);
+    }
+    if has_proxy_indication(headers) {
+        return LoginIdentity::ProxiedUnknown;
+    }
+    LoginIdentity::Ip(peer)
+}
+
+/// Effective client IP where a plain address is needed. Derived
+/// from `login_identity` so the two can never disagree; the
+/// unparseable/unknown proxy buckets report the peer address here
+/// (callers that count lockout use the identity, not this).
 pub fn client_ip(
     remote: std::net::SocketAddr,
     headers: &HeaderMap,
@@ -148,63 +368,43 @@ pub fn client_ip_trusted(
     headers: &HeaderMap,
     trusted_proxies: &[String],
 ) -> std::net::IpAddr {
-    if is_trusted_proxy_peer(remote.ip(), trusted_proxies) {
-        for name in ["x-forwarded-for", "x-real-ip"] {
-            if let Some(raw) = headers.get(name).and_then(|v| v.to_str().ok()) {
-                let entries: Vec<std::net::IpAddr> = raw
-                    .split(',')
-                    .filter_map(|part| part.trim().parse().ok())
-                    .collect();
-                if let Some(ip) = entries
-                    .iter()
-                    .rev()
-                    .find(|ip| !ip.is_loopback() && !is_trusted_proxy_peer(**ip, trusted_proxies))
-                    .or_else(|| entries.first())
-                {
-                    return *ip;
-                }
-            }
-        }
-        if let Some(forwarded) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-            for part in forwarded.split(';') {
-                if let Some(value) = part.trim().strip_prefix("for=") {
-                    let value = value.trim_matches('"').trim_matches(|c| c == '[' || c == ']');
-                    let value = value.rsplit_once(':').map(|(h, _)| h).unwrap_or(value);
-                    if let Ok(ip) = value.parse::<std::net::IpAddr>() {
-                        return ip;
-                    }
-                }
-            }
-        }
+    match login_identity(remote, headers, trusted_proxies) {
+        crate::server::security::LoginIdentity::Ip(ip) => ip,
+        _ => crate::normalize_ip(remote.ip()),
     }
-    remote.ip()
 }
 
-/// True only for a direct loopback peer with no proxy headers: behind a
-/// same-host reverse proxy every remote user arrives from 127.0.0.1, and
-/// the CHANGEME loopback-only rule must not treat them as local.
+/// True only for a direct loopback peer with no proxy indication:
+/// behind a same-host reverse proxy every remote user arrives from
+/// 127.0.0.1, and the CHANGEME loopback-only rule (and the
+/// stop-token lane) must not treat them as local. Presence of a
+/// proxy header only ever *removes* this privilege; it is never
+/// believed as identity, so a local client adding one can only
+/// refuse itself the bootstrap password, not gain anything.
 pub fn effectively_loopback(
     remote: std::net::SocketAddr,
     headers: &HeaderMap,
 ) -> bool {
-    remote.ip().is_loopback()
-        && client_ip(remote, headers).is_loopback()
-        && headers.get("x-forwarded-for").is_none()
-        && headers.get("forwarded").is_none()
-        && headers.get("x-real-ip").is_none()
+    crate::is_loopback_ip(remote.ip()) && !has_proxy_indication(headers)
 }
 
 /// Model-access verdict for an inference request.
 ///
-/// `None` = unrestricted (no key match, master key, admin role or `all` mode);
-/// `Some(entry)` = the matched dashboard key, whose allow lists gate the model.
+/// `None` = unrestricted (no key match, master key, or a key with no
+/// model restriction and no provider list);
+/// `Some(entry)` = the matched dashboard key, whose allow lists gate the
+/// request. A non-empty `allowed_providers` scopes the key even in
+/// `all` mode and even for admin role: an explicitly set provider list
+/// is never inert.
 pub fn model_access_entry(state: &Arc<AppState>, headers: &HeaderMap) -> Option<crate::server::security::ApiKeyEntry> {
-    let key = bearer(headers)?;
+    let key = inference_key_of(headers)?;
     let entry = state.api_keys.by_key(&key)?;
     if !entry.is_active_at(crate::server::security::now_ms()) {
         return None;
     }
-    if entry.role == "admin" || entry.model_access_mode == "all" {
+    if entry.allowed_providers.is_empty()
+        && (entry.role == "admin" || entry.model_access_mode == "all")
+    {
         return None;
     }
     Some(entry)
@@ -218,19 +418,16 @@ pub fn spend_limit_error(
     state: &Arc<AppState>,
     headers: &HeaderMap,
 ) -> Option<crate::errors::ApiError> {
-    let key = bearer(headers)?;
+    let key = inference_key_of(headers)?;
     let entry = state.api_keys.by_key(&key)?;
     if !entry.is_active_at(crate::server::security::now_ms()) {
         return None;
     }
     let window = entry.spend_limit_exceeded(crate::server::security::now_ms())?;
-    Some(crate::errors::ApiError::new(
-        429,
-        format!(
-            "API key '{}' has reached its {window} spend limit; ask an administrator to raise it on the API keys page",
-            entry.name
-        ),
-    ))
+    Some(crate::errors::ApiError::insufficient_quota(format!(
+        "API key '{}' has reached its {window} spend limit; ask an administrator to raise it on the API keys page",
+        entry.name
+    )))
 }
 
 /// Session token: `Authorization: Bearer sess_...` or cookie
@@ -260,12 +457,16 @@ pub fn management_allowed(
     state: &Arc<AppState>,
     headers: &HeaderMap,
 ) -> Result<(), crate::errors::ApiError> {
-    if let Some(t) = session_token(headers) {
-        if state.auth.session_valid(&t) {
-            return Ok(());
-        }
+    if ambiguous_credentials(headers) {
+        return Err(crate::errors::ApiError::new(
+            401,
+            "ambiguous credentials: send exactly one Authorization header and one session cookie",
+        ));
     }
-    if let Some(b) = bearer(headers) {
+    // One credential decides (see `inference_allowed`): a non-session
+    // Bearer is judged alone — an invalid or non-admin key must not
+    // fall back to a valid operator cookie riding along.
+    if let Some(b) = bearer(headers).filter(|b| !b.starts_with("sess_")) {
         if let Some(expected) = state.config.api_key.as_deref() {
             if crate::constant_time_eq(&b, expected) {
                 return Ok(());
@@ -276,6 +477,15 @@ pub fn management_allowed(
                 state.api_keys.touch(&b);
                 return Ok(());
             }
+        }
+        return Err(crate::errors::ApiError::new(
+            401,
+            "management access denied: the presented API key is not an admin key (a session cookie does not override an explicit credential)",
+        ));
+    }
+    if let Some(t) = session_token(headers) {
+        if state.auth.session_valid(&t) {
+            return Ok(());
         }
     }
     let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
@@ -296,10 +506,9 @@ pub fn management_allowed(
 /// managed key's name/id when one admitted the request. Never the
 /// secret itself.
 pub fn actor_label(state: &Arc<AppState>, headers: &HeaderMap) -> String {
-    if operator_session(state, headers) {
-        return "operator-session".to_string();
-    }
-    if let Some(b) = bearer(headers) {
+    // Attribution follows the credential that decides: an explicit
+    // non-session Bearer outranks an ambient operator cookie.
+    if let Some(b) = bearer(headers).filter(|b| !b.starts_with("sess_")) {
         if let Some(expected) = state.config.api_key.as_deref() {
             if crate::constant_time_eq(&b, expected) {
                 return "master-key".to_string();
@@ -317,6 +526,9 @@ pub fn actor_label(state: &Arc<AppState>, headers: &HeaderMap) -> String {
         }
         return "invalid-credential".to_string();
     }
+    if operator_session(state, headers) {
+        return "operator-session".to_string();
+    }
     "anonymous".to_string()
 }
 
@@ -326,10 +538,12 @@ pub fn actor_label(state: &Arc<AppState>, headers: &HeaderMap) -> String {
 /// reveal credentials, promote keys, or stop the service — a leaked
 /// admin key otherwise survives password rotation with full control.
 pub fn is_admin_key_credential(state: &Arc<AppState>, headers: &HeaderMap) -> bool {
-    if operator_session(state, headers) {
+    // An admin Bearer decides alone; a valid operator cookie beside
+    // it does not promote the request to operator (see
+    // `management_allowed`).
+    let Some(b) = bearer(headers).filter(|b| !b.starts_with("sess_")) else {
         return false;
-    }
-    let Some(b) = bearer(headers) else { return false };
+    };
     if let Some(expected) = state.config.api_key.as_deref() {
         if crate::constant_time_eq(&b, expected) {
             return false;
@@ -362,9 +576,15 @@ pub fn require_not_admin_key(
 
 /// Inference check.
 pub fn require(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), crate::errors::ApiError> {
+    if ambiguous_credentials(headers) {
+        return Err(crate::errors::ApiError::new(
+            401,
+            "ambiguous credentials: send exactly one Authorization header, one x-api-key header and one session cookie",
+        ));
+    }
     if inference_allowed(state, headers) {
         Ok(())
-    } else if bearer(headers).is_none()
+    } else if inference_key_of(headers).is_none()
         && state.config.api_key.is_none()
         && !state.api_keys.ever_configured()
     {
@@ -373,7 +593,10 @@ pub fn require(state: &Arc<AppState>, headers: &HeaderMap) -> Result<(), crate::
             "no API key configured: inference requires an API key — create one on the dashboard API keys page (loopback login still works) or set OMNIROUTE_API_KEY to a real random key (16+ chars) and restart",
         ))
     } else {
-        Err(crate::errors::ApiError::new(401, "invalid or missing API key"))
+        Err(crate::errors::ApiError::new(
+            401,
+            "invalid or missing API key: send it as 'Authorization: Bearer <key>' or 'x-api-key: <key>'",
+        ))
     }
 }
 
@@ -387,6 +610,20 @@ pub fn require_operator(
     headers: &HeaderMap,
     surface: &str,
 ) -> Result<(), crate::errors::ApiError> {
+    if ambiguous_credentials(headers) {
+        return Err(crate::errors::ApiError::new(
+            401,
+            "ambiguous credentials: send exactly one Authorization header and one session cookie",
+        ));
+    }
+    // An explicit API-key Bearer decides alone: it must not reach an
+    // operator surface by riding a valid session cookie.
+    if bearer(headers).is_some_and(|b| !b.starts_with("sess_")) {
+        return Err(crate::errors::ApiError::new(
+            403,
+            format!("an API key is not accepted for {surface}: log in via /v1/auth/login"),
+        ));
+    }
     if session_token(headers)
         .map(|t| state.auth.session_valid(&t))
         .unwrap_or(false)
@@ -588,5 +825,351 @@ mod roxy3_tests {
             Some("dashboard operator")
         );
         assert_eq!(inference_api_key_id(&state, &session_only), None);
+    }
+
+    #[test]
+    fn x_api_key_is_an_inference_alias_never_a_management_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let user = state
+            .api_keys
+            .try_create("anthropic-client", "user", Some("restricted"), vec!["only-this".into()], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let with = |bearer: Option<&str>, x: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            if let Some(b) = bearer {
+                headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {b}").parse().unwrap());
+            }
+            if let Some(x) = x {
+                headers.insert("x-api-key", x.parse().unwrap());
+            }
+            headers
+        };
+        // Anthropic-native presentation admits, attributes and scopes
+        // exactly like Bearer.
+        let h = with(None, Some(&user.key));
+        assert!(inference_allowed(&state, &h));
+        assert!(require(&state, &h).is_ok());
+        assert_eq!(inference_requester(&state, &h).as_deref(), Some("anthropic-client"));
+        assert_eq!(inference_api_key_id(&state, &h).as_deref(), Some(user.id.as_str()));
+        assert_eq!(model_access_entry(&state, &h).map(|e| e.id), Some(user.id.clone()));
+        // Wrong x-api-key rejects and the 401 names both accepted headers.
+        let err = require(&state, &with(None, Some("sk-wrong"))).unwrap_err();
+        assert_eq!(err.status, 401);
+        assert!(err.message.contains("Authorization: Bearer"), "{}", err.message);
+        assert!(err.message.contains("x-api-key"), "{}", err.message);
+        // Precedence: a non-session Bearer decides alone, either way.
+        assert!(inference_allowed(&state, &with(Some(&user.key), Some("sk-wrong"))));
+        assert!(!inference_allowed(&state, &with(Some("sk-wrong"), Some(&user.key))));
+        // A session Bearer does not shadow the key beside it.
+        let token = state.auth.login("CHANGEME").unwrap();
+        assert_eq!(
+            inference_key_of(&with(Some(&token), Some(&user.key))).as_deref(),
+            Some(user.key.as_str())
+        );
+        // Empty x-api-key is no credential.
+        assert_eq!(inference_key_of(&with(None, Some("  "))), None);
+        // Inference only: even an admin key in x-api-key gains no
+        // management access, while the same key as Bearer does.
+        assert!(management_allowed(&state, &with(None, Some(&admin.key))).is_err());
+        assert!(management_allowed(&state, &with(Some(&admin.key), None)).is_ok());
+        assert!(!is_admin_key_credential(&state, &with(None, Some(&admin.key))));
+    }
+
+    #[test]
+    fn x_api_key_entry_carries_provider_and_model_scope() {
+        // Integration seam (A x-api-key x G1 per-key provider access): a
+        // provider-scoped key presented Anthropic-style must resolve to
+        // the same scoped entry Bearer presentation yields, or the
+        // provider/model gates downstream would see an unscoped request.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let scoped = state
+            .api_keys
+            .try_create_scoped(
+                "scoped-client",
+                "user",
+                Some("restricted"),
+                vec!["only-this".into()],
+                vec![],
+                vec!["alpha".into()],
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        // Provider list alone scopes even an `all`-mode key.
+        let provider_only = state
+            .api_keys
+            .try_create_scoped(
+                "provider-only",
+                "user",
+                None,
+                vec![],
+                vec![],
+                vec!["beta".into()],
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        let via_x = |key: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-api-key", key.parse().unwrap());
+            headers
+        };
+        let entry = model_access_entry(&state, &via_x(&scoped.key))
+            .expect("x-api-key presentation must resolve the scoped entry");
+        assert_eq!(entry.id, scoped.id);
+        assert_eq!(entry.allowed_providers, vec!["alpha".to_string()]);
+        assert_eq!(entry.allowed_models, vec!["only-this".to_string()]);
+        let entry = model_access_entry(&state, &via_x(&provider_only.key))
+            .expect("provider list scopes an all-mode key via x-api-key too");
+        assert_eq!(entry.allowed_providers, vec!["beta".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod g4_identity_tests {
+    use super::*;
+    use crate::server::security::LoginIdentity;
+
+    fn remote(addr: &str) -> std::net::SocketAddr {
+        addr.parse().unwrap()
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.insert(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    fn ip(s: &str) -> LoginIdentity {
+        LoginIdentity::Ip(s.parse().unwrap())
+    }
+
+    #[test]
+    fn untrusted_peer_forwarded_headers_are_ignored() {
+        // Direct remote peer rotating XFF keeps one identity: its own.
+        for xff in ["198.51.100.1", "198.51.100.2", "garbage"] {
+            assert_eq!(
+                login_identity(remote("203.0.113.7:1234"), &headers(&[("x-forwarded-for", xff)]), &[]),
+                ip("203.0.113.7"),
+                "{xff}"
+            );
+        }
+        assert!(!effectively_loopback(
+            remote("203.0.113.7:1234"),
+            &headers(&[])
+        ));
+    }
+
+    #[test]
+    fn trusted_proxy_chain_rightmost_untrusted_wins_strictly() {
+        let peer = remote("127.0.0.1:1234");
+        // Chain identity is the rightmost non-loopback, non-trusted
+        // entry; rotating the left entries changes nothing.
+        assert_eq!(
+            login_identity(peer, &headers(&[("x-forwarded-for", "198.51.100.10, 203.0.113.9")]), &[]),
+            ip("203.0.113.9")
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("x-forwarded-for", "198.51.100.11, 203.0.113.9")]), &[]),
+            ip("203.0.113.9")
+        );
+        // A trusted proxy hop at the right is skipped.
+        let trusted = vec!["10.0.0.0/8".to_string()];
+        assert_eq!(
+            login_identity(peer, &headers(&[("x-forwarded-for", "203.0.113.9, 10.0.0.5")]), &trusted),
+            ip("203.0.113.9")
+        );
+        // Any unparseable entry buckets separately, never as peer
+        // and never as a sender-chosen surviving entry.
+        for xff in ["garbage-0", "", " ", "203.0.113.9, garbage", "garbage, 203.0.113.9", "203.0.113.9,,198.51.100.1"] {
+            assert_eq!(
+                login_identity(peer, &headers(&[("x-forwarded-for", xff)]), &[]),
+                LoginIdentity::UnparseableProxy,
+                "{xff:?}"
+            );
+        }
+        // Other client headers name the identity in trusted mode;
+        // broken ones bucket unparseable instead of falling through.
+        assert_eq!(
+            login_identity(peer, &headers(&[("cf-connecting-ip", "203.0.113.20")]), &[]),
+            ip("203.0.113.20")
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("true-client-ip", "203.0.113.21")]), &[]),
+            ip("203.0.113.21")
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("x-real-ip", "junk"), ("cf-connecting-ip", "203.0.113.20")]), &[]),
+            LoginIdentity::UnparseableProxy
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("forwarded", "for=203.0.113.22;proto=https")]), &[]),
+            ip("203.0.113.22")
+        );
+        assert_eq!(
+            login_identity(peer, &headers(&[("forwarded", "for=_hidden")]), &[]),
+            LoginIdentity::UnparseableProxy
+        );
+        // Proxy indication without a client header: its own bucket.
+        for name in ["via", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port"] {
+            assert_eq!(
+                login_identity(peer, &headers(&[(name, "whatever")]), &[]),
+                LoginIdentity::ProxiedUnknown,
+                "{name}"
+            );
+        }
+        // No headers: the operator's own loopback lane.
+        assert_eq!(login_identity(peer, &headers(&[]), &[]), ip("127.0.0.1"));
+    }
+
+    #[test]
+    fn effectively_loopback_covers_every_proxy_indication() {
+        for peer in ["127.0.0.1:1", "127.0.0.2:1", "[::1]:1", "[::ffff:127.0.0.1]:1"] {
+            assert!(effectively_loopback(remote(peer), &headers(&[])), "{peer}");
+            for name in [
+                "x-forwarded-for", "x-real-ip", "forwarded", "via",
+                "cf-connecting-ip", "true-client-ip", "x-cluster-client-ip",
+                "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
+                "x-forwarded-server",
+            ] {
+                assert!(
+                    !effectively_loopback(remote(peer), &headers(&[(name, "x")])),
+                    "{peer} + {name} must not be effectively loopback"
+                );
+            }
+        }
+        // Dual-stack mapped peer identity normalizes to IPv4.
+        assert_eq!(
+            login_identity(remote("[::ffff:127.0.0.1]:1"), &headers(&[]), &[]),
+            ip("127.0.0.1")
+        );
+        assert!(is_trusted_proxy_peer(
+            "::ffff:10.0.0.5".parse().unwrap(),
+            &["10.0.0.0/8".to_string()]
+        ));
+    }
+}
+
+#[cfg(test)]
+mod ambiguous_credential_tests {
+    use super::*;
+
+    fn state_with_keys() -> (tempfile::TempDir, Arc<AppState>, String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let user = state
+            .api_keys
+            .try_create("user", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let admin = state
+            .api_keys
+            .try_create("admin", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let token = state.auth.login("CHANGEME").unwrap();
+        (dir, state, user.key, admin.key, token)
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        headers
+    }
+
+    #[test]
+    fn invalid_bearer_plus_valid_cookie_is_rejected_everywhere() {
+        let (_dir, state, _user, _admin, token) = state_with_keys();
+        let cookie = format!("omniroute_session={token}");
+        let h = headers(&[("authorization", "Bearer sk-wrong"), ("cookie", &cookie)]);
+        assert!(!inference_allowed(&state, &h));
+        assert!(require(&state, &h).is_err());
+        assert!(management_allowed(&state, &h).is_err());
+        assert!(require_operator(&state, &h, "backup").is_err());
+        assert_eq!(inference_requester(&state, &h), None);
+        assert_eq!(actor_label(&state, &h), "invalid-credential");
+        // Invalid x-api-key beside the cookie likewise decides alone.
+        let h = headers(&[("x-api-key", "sk-wrong"), ("cookie", &cookie)]);
+        assert!(!inference_allowed(&state, &h));
+        // Cookie alone still admits; valid key plus cookie still admits.
+        let h = headers(&[("cookie", &cookie)]);
+        assert!(inference_allowed(&state, &h));
+        assert!(management_allowed(&state, &h).is_ok());
+        assert!(require_operator(&state, &h, "backup").is_ok());
+    }
+
+    #[test]
+    fn admin_bearer_plus_cookie_stays_admin_scoped() {
+        let (_dir, state, user, admin, token) = state_with_keys();
+        let cookie = format!("omniroute_session={token}");
+        let bearer = format!("Bearer {admin}");
+        let h = headers(&[("authorization", &bearer), ("cookie", &cookie)]);
+        assert!(management_allowed(&state, &h).is_ok());
+        assert!(is_admin_key_credential(&state, &h));
+        assert!(require_not_admin_key(&state, &h, "service control").is_err());
+        assert!(require_operator(&state, &h, "backup").is_err());
+        assert_eq!(actor_label(&state, &h), "admin-key:admin");
+        // A non-admin key plus cookie gains no management access.
+        let bearer = format!("Bearer {user}");
+        let h = headers(&[("authorization", &bearer), ("cookie", &cookie)]);
+        assert!(management_allowed(&state, &h).is_err());
+        assert!(inference_allowed(&state, &h));
+    }
+
+    #[test]
+    fn duplicate_credential_headers_are_ambiguous() {
+        let (_dir, state, user, _admin, token) = state_with_keys();
+        let bearer = format!("Bearer {user}");
+        let h = headers(&[("authorization", &bearer), ("authorization", "Bearer sk-wrong")]);
+        assert!(ambiguous_credentials(&h));
+        assert!(!inference_allowed(&state, &h));
+        assert!(management_allowed(&state, &h).is_err());
+        let h = headers(&[("x-api-key", &user), ("x-api-key", &user)]);
+        assert!(ambiguous_credentials(&h));
+        assert!(!inference_allowed(&state, &h));
+        let cookie = format!("omniroute_session={token}");
+        let both = format!("{cookie}; omniroute_session=sess_other");
+        let h = headers(&[("cookie", &both)]);
+        assert!(ambiguous_credentials(&h));
+        assert!(management_allowed(&state, &h).is_err());
+        // Session Bearer plus the same session cookie is one class, fine.
+        let sess = format!("Bearer {token}");
+        let h = headers(&[("authorization", &sess), ("cookie", &cookie)]);
+        assert!(!ambiguous_credentials(&h));
+        assert!(inference_allowed(&state, &h));
+        assert!(management_allowed(&state, &h).is_ok());
     }
 }

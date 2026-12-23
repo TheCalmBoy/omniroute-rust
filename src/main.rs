@@ -72,7 +72,13 @@ enum Command {
     /// a local process; the gateway also serves POST /mcp over HTTP)
     Mcp,
     /// Validate config, data dir, and credentials
-    Doctor,
+    Doctor {
+        /// bind host to judge (defaults to the running gateway's
+        /// recorded bind, else HOST/config): use the same value
+        /// passed to `serve --host` to check that bind
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Reset the dashboard admin password (parity: bin/reset-password.mjs)
     ResetPassword {
         /// New password (>= 8 chars). Omit to read it from stdin
@@ -134,7 +140,7 @@ async fn async_main() {
     // never silently: point at the env/stdin routes instead.
     for arg in std::env::args_os().skip(1) {
         let arg = arg.to_string_lossy();
-        if arg == "--api-key" || arg.starts_with("--api-key=") {
+        if omniroute_rust::cli::argv_has_api_key([arg.clone().into_owned()]) {
             eprintln!("warning: --api-key on the command line is visible in ps output; use OMNIROUTE_API_KEY instead");
         }
         if arg == "--password" || arg.starts_with("--password=") {
@@ -168,7 +174,7 @@ async fn async_main() {
         }
         Some(Command::Combos) => omniroute_rust::cli::combos().await,
         Some(Command::Mcp) => omniroute_rust::cli::mcp_stdio().await,
-        Some(Command::Doctor) => omniroute_rust::cli::doctor().await,
+        Some(Command::Doctor { host }) => omniroute_rust::cli::doctor(host.clone()).await,
         Some(Command::ResetPassword { password, password_stdin }) => {
             omniroute_rust::cli::reset_password(password.clone(), *password_stdin)
         }

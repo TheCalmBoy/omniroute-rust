@@ -179,6 +179,15 @@ pub struct RequestLogEntry {
     /// Why this account was selected (smart-selection reason code).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_reason: Option<String>,
+    /// Whether the serving attempt was a fallback: an earlier candidate
+    /// in the chain was skipped, gated or failed, a sibling account or
+    /// free-lane credential rotated in, or the same candidate was
+    /// retried/probed before this attempt served. `None` = unknown
+    /// (legacy/imported rows, passthrough surfaces, nothing served) —
+    /// never rendered as `false`. Serialized in `/v1/logs` rows only
+    /// when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_fallback: Option<bool>,
     /// Inbound correlation id (`x-request-id` / minted `req_...`):
     /// the same value the client saw in the response header/error
     /// body and the access log line. Empty on imported/legacy rows.
@@ -459,6 +468,21 @@ pub struct AppState {
     pub dashboard_cache: std::sync::Mutex<
         std::collections::HashMap<String, (std::time::Instant, bytes::Bytes)>,
     >,
+    /// Serialised `/v1/models` bodies per key scope, with their own
+    /// byte budget. Separate from `dashboard_cache` by construction:
+    /// sharing one map let a 947-byte analytics aggregate evict the
+    /// 14 MB models body (dashboard budget is 4 MiB total), forcing
+    /// a full rebuild on the next picker poll (batch-2 G5).
+    pub models_cache: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Arc<crate::server::models::ModelsCacheEntry>>,
+    >,
+    /// Single-flight lock for models rebuilds: one rebuild runs, the
+    /// rest wait and share its bytes. Without it a TTL expiry under
+    /// 32 concurrent pickers rebuilt 32 times (~200 MB HWM).
+    pub models_rebuild_lock: tokio::sync::Mutex<()>,
+    /// Total models rebuilds this process (diagnostics + the
+    /// single-flight test's oracle).
+    pub models_build_count: std::sync::atomic::AtomicU64,
     /// Bumped on every models-cache invalidation so a rebuild that
     /// started before the invalidation cannot reinsert stale bytes.
     pub models_cache_generation: std::sync::atomic::AtomicU64,
@@ -543,6 +567,11 @@ pub struct AppState {
     /// it (`live_groups`); a pristine or pre-migration document must not
     /// override boot config (env/toml) with built-in defaults.
     pub settings: std::sync::RwLock<crate::server::settings::Settings>,
+    /// Resolved built-in free-lane opt-in (env pin > persisted setting >
+    /// grandfathered prior use > off). Recomputed on every settings
+    /// refresh; every free-lane egress/routing gate reads this, never the
+    /// raw setting, so the verdict cannot drift between surfaces.
+    pub free_lane_opt_in: std::sync::RwLock<crate::opencode_free::FreeLaneOptIn>,
     /// Single-flight gate for state-replacing applies (backup restore /
     /// sqlite import) on THIS gateway instance. It must not be a
     /// process-wide static: parallel tests each run their own gateway
@@ -750,7 +779,10 @@ impl AppState {
         }
         let upstream = UpstreamClient::new(&config);
         let mut proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);
-        let mut egress_throttles = EgressThrottles::new(60, 350);
+        let mut egress_throttles = EgressThrottles::new(
+            60,
+            crate::config::DEFAULT_RATE_MIN_INTERVAL_MS,
+        );
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
         let compression = config.compression.clone();
@@ -776,6 +808,23 @@ impl AppState {
         };
         let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
             .load();
+        // An operator-designated free-lane account is explicit prior use,
+        // like spent budget/session evidence on disk.
+        let free_lane_prior_use = managed_connections
+            .iter()
+            .any(|c| c.enabled && c.free_lane_account)
+            || crate::opencode_free::prior_use_evidence(
+                &config.data_dir,
+                &config.opencode_free_session_memo_file,
+            );
+        let free_lane_opt_in = crate::opencode_free::resolve_opt_in(
+            config.opencode_free_enabled,
+            settings_doc.free_lane.enabled,
+            free_lane_prior_use,
+        );
+        crate::opencode_free::set_background_enabled(
+            free_lane_opt_in.enabled && config.opencode_free_auto_update,
+        );
         if settings_doc.group_live("runtime_limits") {
             let rl = &settings_doc.runtime_limits;
             rate.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
@@ -839,6 +888,9 @@ impl AppState {
             compression_config: std::sync::RwLock::new(compression),
             request_log: std::sync::Mutex::new(std::collections::VecDeque::new()),
             dashboard_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            models_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            models_rebuild_lock: tokio::sync::Mutex::new(()),
+            models_build_count: std::sync::atomic::AtomicU64::new(0),
             models_cache_generation: std::sync::atomic::AtomicU64::new(0),
             audit_log: std::sync::Mutex::new(audit_log),
             model_aggregates: std::sync::Mutex::new(model_aggregates),
@@ -876,6 +928,7 @@ impl AppState {
             selection,
             selection_config: std::sync::RwLock::new(selection_config),
             settings: std::sync::RwLock::new(settings_doc),
+            free_lane_opt_in: std::sync::RwLock::new(free_lane_opt_in),
             backup_apply: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -976,6 +1029,7 @@ impl AppState {
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
             free_catalog_sync_url: crate::free_catalog_sync::MNFST_DATA_URL.to_string(),
+            opencode_free_enabled: Some(true),
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: crate::opencode_free::DEFAULT_REFRESH_SECONDS,
             opencode_free_url: crate::opencode_free::ZEN_BASE_URL.to_string(),
@@ -1034,7 +1088,12 @@ impl AppState {
         // `opencode2dsh` catalog.ts `Bearer public`), so the provider must be
         // routable even when no key is configured.
         for id in self.registry.ids() {
+            // Keyless routability is the built-in lane itself: without the
+            // opt-in the provider is not routable at all (a connection the
+            // operator added still enters via the connection loop below,
+            // for its paid models).
             if crate::opencode_free::is_free_lane_provider(&id)
+                && self.free_lane_enabled()
                 && self.registry.get(&id).is_some()
                 && !ids.contains(&id)
             {
@@ -1108,8 +1167,18 @@ impl AppState {
         // changes without a redeploy, so the discovered free ids ride along
         // with the static seeds and any hand-declared models — but only when
         // the provider has NOT yet synced its own authoritative model list.
-        if crate::opencode_free::is_free_lane_provider(provider) && !synced_authoritative {
+        if crate::opencode_free::is_free_lane_provider(provider)
+            && self.free_lane_enabled()
+            && !synced_authoritative
+        {
             models.extend(crate::opencode_free::models());
+        }
+        // Opt-in off: free-lane models are not advertised or routable even
+        // on a connection the operator added (its paid models stay). The
+        // lane is built-in egress to opencode.ai; naming the provider for
+        // paid traffic is not consent to the free tier.
+        if crate::opencode_free::is_free_lane_provider(provider) && !self.free_lane_enabled() {
+            models.retain(|m| !crate::opencode_free::decide(m, provider).allowed);
         }
         models.retain(|m| !hidden.contains(m));
         if crate::registry::is_cloudflare_ai(provider) {
@@ -1158,6 +1227,15 @@ impl AppState {
                 if !connection.enabled || connection.provider != provider {
                     continue;
                 }
+                // A declared custom kind pins the wire: a models-listing
+                // format tag or stray apiType must not flip a cc/gemini/
+                // responses endpoint onto another protocol.
+                if let Some(pinned) = connection
+                    .effective_custom_kind()
+                    .and_then(|kind| kind.pinned_format())
+                {
+                    return pinned;
+                }
                 if let Some(metadata) = connection.model_metadata.get(model) {
                     if let Some(candidate) = metadata
                         .format
@@ -1199,6 +1277,7 @@ impl AppState {
             .collect();
         let mut formats: Vec<Option<crate::registry::Format>> = vec![None; models.len()];
         let mut api_type_format: Option<crate::registry::Format> = None;
+        let mut pinned_format: Option<crate::registry::Format> = None;
         let mut index: std::collections::HashMap<&str, Vec<usize>> =
             std::collections::HashMap::new();
         for (i, m) in models.iter().enumerate() {
@@ -1208,6 +1287,11 @@ impl AppState {
             for connection in connections {
                 if !connection.enabled || connection.provider != provider {
                     continue;
+                }
+                if pinned_format.is_none() {
+                    pinned_format = connection
+                        .effective_custom_kind()
+                        .and_then(|kind| kind.pinned_format());
                 }
                 if let Some(candidate) = connection
                     .api_type
@@ -1238,7 +1322,8 @@ impl AppState {
                 if let Some(metadata) = self.capability_overrides.get(provider, model) {
                     capabilities.apply_metadata(&metadata);
                 }
-                let format = formats[i]
+                let format = pinned_format
+                    .or(formats[i])
                     .or(api_type_format)
                     .unwrap_or_else(|| self.registry.format_for_model(provider, model));
                 (capabilities, format)
@@ -1272,6 +1357,12 @@ impl AppState {
         }
         let mut no_log = false;
         if let Some(key_id) = entry.api_key_id.as_deref() {
+            // The one place a key's request count moves: this
+            // funnel runs exactly once per completed/logged
+            // request. Counting at auth time (the old `touch`)
+            // charged spend-limit/validation/scope rejections —
+            // which never reach here — as requests made.
+            self.api_keys.record_request(key_id);
             if let Some(key) = self.api_keys.by_id(key_id) {
                 no_log = key.no_log;
                 // Settle spend for routed attempts even when the stream
@@ -1762,10 +1853,10 @@ impl AppState {
     pub fn invalidate_models_cache(&self) {
         self.models_cache_generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.dashboard_cache
+        self.models_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|key, _| !key.starts_with("models:"));
+            .clear();
     }
 
     /// All accounts of a provider, in stable order (empty when the provider is
@@ -2042,11 +2133,48 @@ impl AppState {
         self.quota.set_provider_cutoffs(self.quota_overrides.cutoffs());
     }
 
+    /// The resolved free-lane opt-in verdict in force right now.
+    pub fn free_lane_opt_in(&self) -> crate::opencode_free::FreeLaneOptIn {
+        self.free_lane_opt_in
+            .read()
+            .map(|v| *v)
+            .unwrap_or_else(|_| crate::opencode_free::FreeLaneOptIn::disabled())
+    }
+
+    pub fn free_lane_enabled(&self) -> bool {
+        self.free_lane_opt_in().enabled
+    }
+
     /// Publish a just-saved settings document to every live consumer:
     /// selection, provider timeouts, compression defaults, prompt-cache
     /// preserve flag and log retention. Proxy defaults and the remaining
     /// prompt-cache toggles are read live from the document per request.
     pub fn refresh_settings(&self, settings: &crate::server::settings::Settings) {
+        // Re-resolve the free-lane opt-in from the just-saved document so
+        // a dashboard toggle takes effect immediately (discovery loop,
+        // routing, listings) without a restart. Prior-use evidence is
+        // re-read: it only matters while no explicit choice exists.
+        let prior_use = self
+            .provider_connections
+            .all_unmasked()
+            .iter()
+            .any(|c| c.enabled && c.free_lane_account)
+            || crate::opencode_free::prior_use_evidence(
+                &self.config.data_dir,
+                &self.config.opencode_free_session_memo_file,
+            );
+        let opt_in = crate::opencode_free::resolve_opt_in(
+            self.config.opencode_free_enabled,
+            settings.free_lane.enabled,
+            prior_use,
+        );
+        if let Ok(mut slot) = self.free_lane_opt_in.write() {
+            *slot = opt_in;
+        }
+        crate::opencode_free::set_background_enabled(
+            opt_in.enabled && self.config.opencode_free_auto_update,
+        );
+        self.invalidate_models_cache();
         if let Ok(mut slot) = self.settings.write() {
             *slot = settings.clone();
         }
@@ -2483,6 +2611,41 @@ impl AppState {
             load_custom_system_prompt(&self.config.data_dir);
     }
 
+    /// Checked set for management writes: compare, persist and
+    /// publish under the write lock, so a stale admin no-op
+    /// cannot land after an operator change and undo it.
+    /// `Err(None)` = admin key tried to change it; `Err(Some(e))`
+    /// = persist failure.
+    pub fn set_custom_system_prompt_checked(
+        &self,
+        value: Option<String>,
+        admin_credential: bool,
+    ) -> Result<(), Option<String>> {
+        let mut slot = self
+            .system_prompt
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if admin_credential && *slot != value {
+            return Err(None);
+        }
+        let path = custom_prompt_path(&self.config.data_dir);
+        match &value {
+            Some(v) => crate::write_secret_file(&path, v)
+                .map_err(|e| Some(format!("failed to persist custom system prompt: {e}")))?,
+            None => match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(Some(format!(
+                        "failed to delete custom system prompt file: {e}"
+                    )))
+                }
+            },
+        }
+        *slot = value;
+        Ok(())
+    }
+
     /// Persist the gateway-wide system prompt (empty/None clears it).
     pub fn set_custom_system_prompt(&self, value: Option<String>) -> Result<(), String> {
         let path = custom_prompt_path(&self.config.data_dir);
@@ -2542,6 +2705,7 @@ mod tests {
                 completion_tokens: 0,
                 stream: false,
                 selection_reason: None,
+                is_fallback: None,
 
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
@@ -2592,6 +2756,7 @@ mod tests {
             completion_tokens: 0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             cache_read_tokens: 0,
             cache_write_tokens: 0,
             reasoning_tokens: 0,
@@ -2651,6 +2816,38 @@ mod tests {
         let audit = state.audit_snapshot(10);
         assert_eq!(audit.len(), 1);
         assert_eq!(audit[0].action, "x");
+    }
+
+    #[test]
+    fn free_lane_off_hides_lane_models_but_keeps_paid_connection_models() {
+        let _guard = crate::opencode_free::test_lock();
+        crate::opencode_free::install_live(vec!["big-pickle".to_string()]);
+        let (_dir, state) = state_with_connection(serde_json::json!({
+            "id": "zen",
+            "provider": "opencode-zen",
+            "name": "Zen",
+            "api_key": "k",
+            "baseUrl": "https://opencode.ai/inference/openai/v1",
+            "models": ["paid-model-x"],
+            "enabled": true
+        }));
+        // for_tests pins the lane on (env-style); set the resolved verdict
+        // to the production fresh-install value to exercise the gates.
+        *state.free_lane_opt_in.write().unwrap() =
+            crate::opencode_free::FreeLaneOptIn::disabled();
+        let models = state.models_for_provider("opencode-zen");
+        assert!(
+            !models.iter().any(|m| m == "big-pickle"),
+            "free-lane model advertised while opted out: {models:?}"
+        );
+        assert!(
+            models.iter().any(|m| m == "paid-model-x"),
+            "paid model on the operator's own connection must stay: {models:?}"
+        );
+        assert!(
+            !state.providers_with_keys().contains(&"opencode".to_string()),
+            "keyless built-in provider must not be routable while opted out"
+        );
     }
 
     #[test]
@@ -3030,6 +3227,7 @@ mod tests {
             completion_tokens: 1,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
 
             cache_read_tokens: 0,
             cache_write_tokens: 0,
@@ -3075,6 +3273,7 @@ mod tests {
             completion_tokens: 0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
 
             cache_read_tokens: 0,
             cache_write_tokens: 0,
@@ -3266,6 +3465,7 @@ mod tests {
                         value: "acme".into(),
                     }],
                     timeout_ms: Some(45_000),
+                    probe_model: None,
                 },
             )
             .unwrap();
@@ -3400,10 +3600,16 @@ mod tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         };
         state.log_request(entry(Some(key.id.clone())));
         assert!(state.request_log_snapshot(10).is_empty());
+        assert_eq!(
+            state.api_keys.by_id(&key.id).unwrap().total_requests,
+            1,
+            "a logged request counts once even for a noLog key"
+        );
         state.log_request(entry(None));
         assert_eq!(state.request_log_snapshot(10).len(), 1);
     }

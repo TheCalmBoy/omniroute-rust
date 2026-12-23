@@ -12,6 +12,107 @@ use axum::response::IntoResponse;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+/// Serialises a management gate decision with the write it judges,
+/// and with every write that can change the internal-connection set
+/// the decision reads (connection/proxy store mutations take it at
+/// the store layer). Without it an admin routing change judged
+/// public could land after an operator creates an internal
+/// connection and silently reroute it, and a stale admin no-op
+/// could land after an operator tightening and undo it. Reentrant
+/// per thread: handlers hold it across read+gate+apply while the
+/// store mutations inside re-acquire it as a no-op. Never hold it
+/// across an `.await` or a network probe; lock order is settings
+/// write lock, then this, then store locks.
+pub(crate) struct GateApplyGuard {
+    _inner: Option<std::sync::MutexGuard<'static, ()>>,
+}
+
+impl Drop for GateApplyGuard {
+    fn drop(&mut self) {
+        GATE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+thread_local! {
+    static GATE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn gate_apply_lock() -> GateApplyGuard {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let depth = GATE_DEPTH.with(|d| d.get());
+    GATE_DEPTH.with(|d| d.set(depth + 1));
+    let inner = if depth == 0 {
+        Some(
+            LOCK.get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    } else {
+        None
+    };
+    GateApplyGuard { _inner: inner }
+}
+
+/// Judge a model spec by the identity routing uses: the `[1m]` /
+/// `:1m` / `:-1m` context suffix and a trailing `=weight` are not
+/// part of the name, in either order, repeated. An alias or combo
+/// named `llama-local[1m]` claims the `llama-local` request, so the
+/// gate must see `llama-local`.
+pub(crate) fn normalize_model_spec(spec: &str) -> String {
+    let mut current = spec.trim().to_string();
+    loop {
+        let weighted = current
+            .rsplit_once('=')
+            .filter(|(_, suffix)| suffix.trim().parse::<f64>().is_ok())
+            .map(|(head, _)| head.trim().to_string());
+        let next = match weighted {
+            Some(head) => head,
+            None => crate::model::strip_context_window_suffix(&current).0,
+        };
+        if next == current {
+            return current;
+        }
+        current = next;
+    }
+}
+
+/// Every spelling routing can judge a spec by. The combo router
+/// resolves aliases on the exact raw string, `parse_model` resolves
+/// after stripping the context suffix, combo member expansion
+/// strips any `=suffix` (numeric or not) for combo/auto reference,
+/// and the gate's own identity strips suffix+numeric weight. An
+/// alias keyed `b[1m]` or `b=2` is invisible to a gate that only
+/// looks up the normalized spelling, so alias/combo/declared-model
+/// lookups run over all of these. Combo members do not actually
+/// alias-resolve, so this over-approximates there — accepted
+/// sabotage prevention, safe direction.
+pub(crate) fn spec_spellings(spec: &str) -> Vec<String> {
+    let raw = spec.trim().to_string();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |v: String| {
+        let v = v.trim().to_string();
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    push(raw.clone());
+    if let Some(bare) = raw.strip_prefix("combo/") {
+        push(bare.to_string());
+    }
+    push(crate::model::strip_context_window_suffix(&raw).0);
+    if let Some((head, _)) = raw.rsplit_once('=') {
+        if !head.trim().is_empty() {
+            push(head.to_string());
+            push(crate::model::strip_context_window_suffix(head).0);
+        }
+    }
+    push(normalize_model_spec(&raw));
+    let bare = spec_bare(&raw);
+    push(bare.clone());
+    push(normalize_model_spec(&bare));
+    out
+}
+
 // ── auth ────────────────────────────────────────────────────────────────
 
 /// `; Secure` when the request reached us over HTTPS through a trusted
@@ -67,19 +168,24 @@ pub async fn login(
         return crate::errors::ApiError::new(400, "password must be 1..=1024 chars").into();
     }
     let password = password.to_string();
-    let client = crate::server::auth::client_ip_trusted(remote, &headers, &state.config.trusted_proxies);
+    let client = crate::server::auth::login_identity(remote, &headers, &state.config.trusted_proxies);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let exempt_global =
         crate::server::auth::effectively_loopback(remote, &headers);
-    if let Some(retry_after) =
-        state.auth.login_retry_after_exempt(client, now, exempt_global)
-    {
+    // Check-and-count atomically, before verification: a parallel
+    // burst must not overshoot the lockout threshold while PBKDF2
+    // verifications are in flight. Settled exactly once below.
+    if let Err(retry_after) = state.auth.reserve_login_attempt(client, now, exempt_global) {
+        // Name the wait in the body too: dashboard/clients that
+        // ignore `Retry-After` otherwise retry blindly.
         let mut resp: axum::response::Response = crate::errors::ApiError::new(
             429,
-            "too many failed login attempts; try again later",
+            format!(
+                "too many failed login attempts; try again in {retry_after} seconds"
+            ),
         )
         .into();
         resp.headers_mut().insert(
@@ -90,6 +196,7 @@ pub async fn login(
         return resp;
     }
     if state.auth.is_redacted_placeholder_password() {
+        state.auth.release_login_attempt(client, exempt_global);
         return crate::errors::ApiError::new(
             503,
             "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set",
@@ -97,6 +204,7 @@ pub async fn login(
         .into();
     }
     if let Some(load_error) = state.auth.load_error() {
+        state.auth.release_login_attempt(client, exempt_global);
         return crate::errors::ApiError::new(503, load_error.to_string()).into();
     }
     // CHANGEME restricted: loopback only, proxy-aware (a same-host
@@ -105,7 +213,7 @@ pub async fn login(
         && state.auth.is_default_password()
         && !crate::server::auth::effectively_loopback(remote, &headers)
     {
-        state.auth.record_failed_login(client, now);
+        // The reservation already counted this attempt.
         state.audit("auth.login", "default password refused from non-loopback", false);
         return crate::errors::ApiError::new(
             403,
@@ -114,6 +222,7 @@ pub async fn login(
         .into();
     }
     if !state.auth.try_begin_verify() {
+        state.auth.release_login_attempt(client, exempt_global);
         let mut resp: axum::response::Response =
             crate::errors::ApiError::new(429, "too many concurrent login attempts").into();
         resp.headers_mut().insert(
@@ -126,7 +235,7 @@ pub async fn login(
     state.auth.end_verify();
     match verified {
         Some(token) => {
-            state.auth.record_successful_login(client);
+            state.auth.record_successful_login_identity(client, exempt_global);
             let secure = secure_cookie_suffix(&state, remote, &headers);
             let cookie = format!(
                 "omniroute_session={token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Strict{secure}"
@@ -150,7 +259,7 @@ pub async fn login(
                 .into_response()
         }
         None => {
-            state.auth.record_failed_login(client, now);
+            // The reservation stands as the counted failure.
             state.audit("auth.login", "invalid password", false);
             crate::errors::ApiError::new(401, "invalid password").into()
         }
@@ -205,8 +314,16 @@ pub async fn change_password(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
-    let session = crate::server::auth::session_token(&headers)
-        .filter(|t| state.auth.session_valid(t));
+    // An explicit API-key Bearer decides alone: it cannot rotate the
+    // password by riding a valid session cookie.
+    let session = if crate::server::auth::ambiguous_credentials(&headers)
+        || crate::server::auth::explicit_api_key_bearer(&headers)
+    {
+        None
+    } else {
+        crate::server::auth::session_token(&headers)
+            .filter(|t| state.auth.session_valid(t))
+    };
     let open_dev = state.config.api_key.is_none()
         && state.api_keys.list().iter().all(|k| !k.enabled)
         && !state.auth.login_enabled;
@@ -253,12 +370,20 @@ pub async fn change_password(
     // stale literal "CHANGEME" would let a hijacked session rotate the password.
     if !state.auth.is_default_password() {
         let now = crate::server::security::now_ms();
-        if !state.auth.reconfirm_allowed(now) {
-            return crate::errors::ApiError::new(
+        if let Some(wait) = state.auth.reconfirm_retry_after(now) {
+            let mut resp: axum::response::Response = crate::errors::ApiError::new(
                 429,
-                "too many failed password confirmations; try again later",
+                format!(
+                    "too many failed password confirmations; try again in {wait} seconds"
+                ),
             )
             .into();
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_str(&wait.to_string())
+                    .unwrap_or(axum::http::HeaderValue::from_static("60")),
+            );
+            return resp;
         }
         if !state.auth.try_begin_verify() {
             return crate::errors::ApiError::new(429, "too many concurrent verifications").into();
@@ -332,7 +457,8 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
     json!({
         "id": k.id, "name": k.name, "key": key_display, "role": k.role,
         "modelAccessMode": k.model_access_mode, "allowedModels": k.allowed_models,
-        "allowedCombos": k.allowed_combos, "noLog": k.no_log,
+        "allowedCombos": k.allowed_combos, "allowedProviders": k.allowed_providers,
+        "noLog": k.no_log,
         "allowUsageCommand": k.allow_usage_command,
         "usageLimitEnabled": k.usage_limit_enabled,
         "dailyUsageLimitUsd": k.daily_usage_limit_usd,
@@ -470,6 +596,7 @@ fn patch_response(
                 "modelAccessMode": e.model_access_mode,
                 "allowedModels": e.allowed_models,
                 "allowedCombos": e.allowed_combos,
+                "allowedProviders": e.allowed_providers,
             },
         }),
         None => json!({
@@ -485,6 +612,38 @@ fn requested_mode_is_not_restricted(body: &Value) -> bool {
         .or_else(|| body.get("model_access_mode"))
         .and_then(|v| v.as_str())
         != Some("restricted")
+}
+
+/// Validate a raw `allowedProviders` list: bare provider ids only
+/// (a trailing `/*` is tolerated and normalized away), at most 256
+/// entries of at most 128 chars. A `provider/model` entry here would
+/// never match a provider and would silently deny everything, so it
+/// is a 400 naming the entry instead.
+#[allow(clippy::result_large_err)]
+fn validate_allowed_providers(list: &[String]) -> Result<(), crate::errors::ApiError> {
+    if list.len() > 256 {
+        return Err(crate::errors::ApiError::new(
+            400,
+            "allowedProviders accepts at most 256 providers",
+        ));
+    }
+    for entry in list {
+        let id = entry.trim();
+        let bare = id.strip_suffix("/*").unwrap_or(id);
+        if bare.is_empty()
+            || bare.chars().count() > 128
+            || bare.contains('/')
+            || bare.chars().any(char::is_whitespace)
+        {
+            return Err(crate::errors::ApiError::new(
+                400,
+                format!(
+                    "allowedProviders entry '{entry}' is not a bare provider id (expected e.g. \"openai\", not \"openai/model\")"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `POST /v1/api-keys` {name?, role?} — full secret shown once.
@@ -507,6 +666,7 @@ pub async fn api_keys_create(
         "name", "role", "type", "enabled",
         "modelAccessMode", "model_access_mode",
         "allowedModels", "allowed_models", "allowedCombos", "allowed_combos",
+        "allowedProviders", "allowed_providers",
         "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
         "usageLimitEnabled", "usage_limit_enabled",
         "dailyUsageLimitUsd", "daily_usage_limit_usd",
@@ -548,7 +708,10 @@ pub async fn api_keys_create(
             }
         }
     }
-    for field in ["allowedModels", "allowed_models", "allowedCombos", "allowed_combos"] {
+    for field in [
+        "allowedModels", "allowed_models", "allowedCombos", "allowed_combos",
+        "allowedProviders", "allowed_providers",
+    ] {
         if let Some(v) = body.get(field) {
             if !v.is_array() {
                 return crate::errors::ApiError::new(
@@ -629,6 +792,7 @@ pub async fn api_keys_create(
     for (camel, snake) in [
         ("allowedModels", "allowed_models"),
         ("allowedCombos", "allowed_combos"),
+        ("allowedProviders", "allowed_providers"),
     ] {
         if let Some(arr) = scoping_arr(camel, snake) {
             if arr.iter().any(|v| v.as_str().is_none()) {
@@ -656,6 +820,14 @@ pub async fn api_keys_create(
     };
     let allowed_models = clean_list(scoping_arr("allowedModels", "allowed_models"));
     let allowed_combos = clean_list(scoping_arr("allowedCombos", "allowed_combos"));
+    // Provider access is independent of modelAccessMode (empty = all
+    // providers; non-empty = deny-by-default), so unlike the model
+    // lists it needs no "restricted" mode and is enforced for admin
+    // keys too.
+    let allowed_providers = clean_list(scoping_arr("allowedProviders", "allowed_providers"));
+    if let Err(e) = validate_allowed_providers(&allowed_providers) {
+        return e.into();
+    }
     // An allow list next to mode "all" is inactive scope the operator
     // believes is enforced. Reject it; restricted is the enforcing mode.
     if requested_mode != Some("restricted")
@@ -708,12 +880,13 @@ pub async fn api_keys_create(
             .or_else(|| body.get(snake))
             .and_then(|x| x.as_f64())
     };
-    let entry = match state.api_keys.try_create(
+    let entry = match state.api_keys.try_create_scoped(
         name,
         role,
         requested_mode,
         allowed_models,
         allowed_combos,
+        allowed_providers,
         bool_field("noLog", "no_log"),
         bool_field("allowUsageCommand", "allow_usage_command"),
         bool_field("usageLimitEnabled", "usage_limit_enabled"),
@@ -739,10 +912,11 @@ pub async fn api_keys_create(
     state.audit(
         "api_key.create",
         format!(
-            "name={name} role={role} mode={:?} models={:?} combos={:?}",
+            "name={name} role={role} mode={:?} models={:?} combos={:?} providers={:?}",
             requested_mode.unwrap_or("all"),
             entry.allowed_models,
-            entry.allowed_combos
+            entry.allowed_combos,
+            entry.allowed_providers
         ),
         true,
     );
@@ -771,6 +945,7 @@ pub async fn api_keys_update(
         "enabled", "name", "type", "role",
         "modelAccessMode", "model_access_mode",
         "allowedModels", "allowed_models", "allowedCombos", "allowed_combos",
+        "allowedProviders", "allowed_providers",
         "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
         "usageLimitEnabled", "usage_limit_enabled",
         "dailyUsageLimitUsd", "daily_usage_limit_usd",
@@ -795,6 +970,7 @@ pub async fn api_keys_update(
         ("modelAccessMode", "model_access_mode"),
         ("allowedModels", "allowed_models"),
         ("allowedCombos", "allowed_combos"),
+        ("allowedProviders", "allowed_providers"),
     ] {
         if body.get(snake).is_none() {
             if let Some(v) = body.get(camel).cloned() {
@@ -849,7 +1025,38 @@ pub async fn api_keys_update(
             }
         }
     }
-    for field in ["chaosModeEnabled", "allowUsageCommand"] {
+    for field in [
+        "noLog", "no_log", "allowUsageCommand", "allow_usage_command",
+        "usageLimitEnabled", "usage_limit_enabled",
+        "chaosModeEnabled", "chaos_mode_enabled",
+    ] {
+        if let Some(v) = body.get(field) {
+            if !v.is_boolean() {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{field} must be a boolean"),
+                )
+                .into();
+            }
+        }
+    }
+    for (camel, snake) in [
+        ("noLog", "no_log"),
+        ("allowUsageCommand", "allow_usage_command"),
+        ("usageLimitEnabled", "usage_limit_enabled"),
+        ("chaosModeEnabled", "chaos_mode_enabled"),
+    ] {
+        if let (Some(a), Some(b)) = (body.get(camel), body.get(snake)) {
+            if a != b {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("conflicting {camel}/{snake} values"),
+                )
+                .into();
+            }
+        }
+    }
+    for field in ["chaosModeEnabled", "chaos_mode_enabled", "allowUsageCommand", "allow_usage_command"] {
         if body.get(field).and_then(|x| x.as_bool()) == Some(true) {
             return crate::errors::ApiError::new(
                 400,
@@ -869,7 +1076,8 @@ pub async fn api_keys_update(
     }
     let has_scoping = body.get("model_access_mode").is_some()
         || body.get("allowed_models").is_some()
-        || body.get("allowed_combos").is_some();
+        || body.get("allowed_combos").is_some()
+        || body.get("allowed_providers").is_some();
     // `type: "admin"` promotes the role, and an admin bypasses the allow list
     // entirely (see model_access_entry). Letting one PATCH carry both would let
     // a scoping edit silently turn into a privilege escalation, so the two are
@@ -894,7 +1102,7 @@ pub async fn api_keys_update(
                 }
             }
         }
-        for field in ["allowed_models", "allowed_combos"] {
+        for field in ["allowed_models", "allowed_combos", "allowed_providers"] {
             if let Some(list) = body.get(field) {
                 let valid = list
                     .as_array()
@@ -908,107 +1116,146 @@ pub async fn api_keys_update(
                 }
             }
         }
-        // Restricting an admin key stores scope that never takes effect
-        // (admins bypass the allow list); create rejects the pair, so does
-        // PATCH. Demote the type first, in its own write.
-        if body.get("model_access_mode").and_then(|v| v.as_str()) == Some("restricted") {
-            if let Some(existing) = state.api_keys.reveal(&id) {
-                if existing.role == "admin" {
-                    return crate::errors::ApiError::new(
-                        400,
-                        "an admin key cannot be model-restricted (admins bypass the allow list)",
-                    )
-                    .into();
-                }
-            }
-        }
-    }
-    // Promoting a restricted key to admin would leave the same inert
-    // scope behind; clear the restriction first, in its own write.
-    if body.get("type").and_then(|v| v.as_str()) == Some("admin") {
-        if let Some(existing) = state.api_keys.reveal(&id) {
-            if existing.model_access_mode == "restricted" {
-                return crate::errors::ApiError::new(
-                    400,
-                    "clear the model restriction before promoting this key to admin",
-                )
-                .into();
+        if let Some(list) = body.get("allowed_providers").and_then(|v| v.as_array()) {
+            let raw: Vec<String> = list
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::to_string)
+                .collect();
+            if let Err(e) = validate_allowed_providers(&raw) {
+                return e.into();
             }
         }
     }
     if let Err(e) = parse_expires_at_ms(&body) {
         return e.into();
     }
-    if crate::server::auth::is_admin_key_credential(&state, &headers) {
-        let existing = state.api_keys.reveal(&id);
-        let widens = body.get("enabled").and_then(|v| v.as_bool()) == Some(true)
-            && existing.as_ref().is_some_and(|e| !e.enabled)
-            || body.get("model_access_mode").and_then(|v| v.as_str()) == Some("all")
-                && existing
-                    .as_ref()
-                    .is_some_and(|e| e.model_access_mode != "all")
-            || body.get("type").is_some()
-            || body.get("role").is_some()
-            || body.get("expiresAtMs").is_some()
-            || body.get("expires_at_ms").is_some()
-            || body.get("dailyUsageLimitUsd").is_some()
-            || body.get("daily_usage_limit_usd").is_some()
-            || body.get("weeklyUsageLimitUsd").is_some()
-            || body.get("weekly_usage_limit_usd").is_some()
-            || ["allowed_models", "allowed_combos"].iter().any(|field| {
-                let Some(list) = body.get(field).and_then(|v| v.as_array()) else {
-                    return false;
-                };
-                let Some(existing) = existing.as_ref() else {
-                    return true;
-                };
-                let current = if *field == "allowed_models" {
-                    &existing.allowed_models
-                } else {
-                    &existing.allowed_combos
-                };
-                existing.model_access_mode != "restricted"
-                    || list.iter().any(|v| {
-                        v.as_str().is_none_or(|name| !current.iter().any(|c| c == name))
+    // Check-and-apply atomically in the store: every stateful
+    // gate below judges the exact entry the patch lands on.
+    // Separate reveal-then-write let a stale admin no-op
+    // (enabled:true on an enabled key) land after an operator
+    // tightening and silently undo it.
+    let admin_credential =
+        crate::server::auth::is_admin_key_credential(&state, &headers);
+    let body_for_check = body.clone();
+    let checked = state.api_keys.update_fields_checked(&id, &body, |existing| {
+        let body = &body_for_check;
+        // Restricting an admin key stores scope that never takes
+        // effect (admins bypass the allow list); create rejects
+        // the pair, so does PATCH. Demote the type first.
+        if body.get("model_access_mode").and_then(|v| v.as_str()) == Some("restricted")
+            && existing.role == "admin"
+        {
+            return Err((
+                400,
+                "an admin key cannot be model-restricted (admins bypass the allow list)"
+                    .to_string(),
+            ));
+        }
+        // Promoting a restricted key to admin would leave the
+        // same inert scope behind; clear it first, separately.
+        if body.get("type").and_then(|v| v.as_str()) == Some("admin")
+            && existing.model_access_mode == "restricted"
+        {
+            return Err((
+                400,
+                "clear the model restriction before promoting this key to admin"
+                    .to_string(),
+            ));
+        }
+        if admin_credential {
+            let existing = Some(existing);
+            let widens = body.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+                && existing.as_ref().is_some_and(|e| !e.enabled)
+                || body.get("model_access_mode").and_then(|v| v.as_str()) == Some("all")
+                    && existing
+                        .as_ref()
+                        .is_some_and(|e| e.model_access_mode != "all")
+                || body.get("type").is_some()
+                || body.get("role").is_some()
+                || body.get("expiresAtMs").is_some()
+                || body.get("expires_at_ms").is_some()
+                || body.get("dailyUsageLimitUsd").is_some()
+                || body.get("daily_usage_limit_usd").is_some()
+                || body.get("weeklyUsageLimitUsd").is_some()
+                || body.get("weekly_usage_limit_usd").is_some()
+                || (body.get("usageLimitEnabled").and_then(|v| v.as_bool()) == Some(false)
+                    || body.get("usage_limit_enabled").and_then(|v| v.as_bool())
+                        == Some(false))
+                    && existing.as_ref().is_some_and(|e| e.usage_limit_enabled)
+                || (body.get("noLog").and_then(|v| v.as_bool()) == Some(true)
+                    || body.get("no_log").and_then(|v| v.as_bool()) == Some(true))
+                    && existing.as_ref().is_some_and(|e| !e.no_log)
+                || body
+                    .get("allowed_providers")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|list| {
+                        match existing.as_ref() {
+                            None => true,
+                            Some(existing) if existing.allowed_providers.is_empty() => false,
+                            Some(existing) => {
+                                list.is_empty()
+                                    || list.iter().any(|v| {
+                                        v.as_str().is_none_or(|name| {
+                                            !existing.allowed_providers.iter().any(|c| {
+                                                crate::server::security::canonical_provider_id(c)
+                                                    == crate::server::security::canonical_provider_id(
+                                                        name,
+                                                    )
+                                            })
+                                        })
+                                    })
+                            }
+                        }
                     })
-            });
-        if widens {
-            return crate::errors::ApiError::new(
-                403,
-                "widening an API key requires an operator session or the master key: admin API keys are scoped management automation, not the operator",
-            )
-            .into();
-        }
-    }
-    let exists = state.api_keys.reveal(&id).is_some();
-    if !exists {
-        return crate::errors::ApiError::new(404, format!("api key '{id}' not found")).into();
-    }
-    if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
-        match state.api_keys.set_enabled(&id, enabled) {
-            Ok(_) => {
-                state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true)
+                || ["allowed_models", "allowed_combos"].iter().any(|field| {
+                    let Some(list) = body.get(field).and_then(|v| v.as_array()) else {
+                        return false;
+                    };
+                    let Some(existing) = existing.as_ref() else {
+                        return true;
+                    };
+                    let current = if *field == "allowed_models" {
+                        &existing.allowed_models
+                    } else {
+                        &existing.allowed_combos
+                    };
+                    existing.model_access_mode != "restricted"
+                        || list.iter().any(|v| {
+                            v.as_str().is_none_or(|name| !current.iter().any(|c| c == name))
+                        })
+                });
+            if widens {
+                return Err((
+                    403,
+                    "widening an API key requires an operator session or the master key: admin API keys are scoped management automation, not the operator"
+                        .to_string(),
+                ));
             }
-            Err(e) => {
-                state.audit("api_key.toggle", format!("id={id} persist failed"), false);
-                return crate::errors::ApiError::new(500, e).into();
-            }
         }
-    }
-    // Name/type/expiry/scoping all ride update_fields. This used to run
-    // only when scoping fields were present, so a bare {expiresAtMs} or
-    // {name} PATCH returned 200 while changing nothing.
-    let updated = match state.api_keys.update_fields(&id, &body) {
-        Ok(updated) => updated,
+        Ok(())
+    });
+    let updated = match checked {
+        Ok(Some(Ok(entry))) => Some(entry),
+        Ok(Some(Err((status, message)))) => {
+            return crate::errors::ApiError::new(status, message).into();
+        }
+        Ok(None) => {
+            return crate::errors::ApiError::new(404, format!("api key '{id}' not found"))
+                .into();
+        }
         Err(e) => {
             state.audit("api_key.update", format!("id={id} persist failed"), false);
             return crate::errors::ApiError::new(500, e).into();
         }
     };
+    if let Some(enabled) = body.get("enabled").and_then(|x| x.as_bool()) {
+        state.audit("api_key.toggle", format!("id={id} enabled={enabled}"), true);
+    }
     state.audit(
         if has_scoping { "api_key.scope" } else { "api_key.update" },
         format!(
-            "id={id} name={:?} type={:?} expires_at_ms={:?} mode={:?} models={:?} combos={:?}",
+            "id={id} name={:?} type={:?} expires_at_ms={:?} mode={:?} models={:?} combos={:?} providers={:?}",
             updated.as_ref().map(|e| e.name.clone()).unwrap_or_default(),
             updated.as_ref().map(|e| e.key_type.clone()).unwrap_or_default(),
             updated.as_ref().and_then(|e| e.expires_at_ms),
@@ -1023,6 +1270,10 @@ pub async fn api_keys_update(
             updated
                 .as_ref()
                 .map(|e| e.allowed_combos.clone())
+                .unwrap_or_default(),
+            updated
+                .as_ref()
+                .map(|e| e.allowed_providers.clone())
                 .unwrap_or_default(),
         ),
         updated.is_some(),
@@ -1285,18 +1536,31 @@ pub async fn provider_connections_list(
 /// Refresh a just-created or just-edited connection without waiting for the
 /// background cadence. A dashboard connection starts with an empty model list,
 /// so the operator would otherwise see no models until the next TTL round.
-pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnection) {
+pub(crate) fn spawn_connection_sync(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn: ProviderConnection,
+) -> bool {
+    // The immediate sync dials the connection's credentials and
+    // rewrites its synced roster: the same operator-tier surface as
+    // manual sync-models. Gate here, at the one spawn point, so a
+    // write that is itself admin-allowed (import rename/no-op of a
+    // designated or internal row) cannot convert into an admin dial.
+    if internal_connection_probe_gate(state, headers, &conn).is_err() {
+        return false;
+    }
+    let admin_triggered = crate::server::auth::is_admin_key_credential(state, headers);
     // OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE=false means no dialing without
     // being asked: the immediate create/edit sync honours it too, not
     // just the periodic background round. Manual sync-models remains.
     if !conn.enabled || !state.config.provider_sync_auto_update {
-        return;
+        return false;
     }
     let state = state.clone();
     tokio::spawn(async move {
         let provider = conn.provider.clone();
         let id = conn.id.clone();
-        match crate::provider_sync::sync_connection_once(&state, conn).await {
+        match crate::provider_sync::sync_connection_once(&state, conn, admin_triggered).await {
             Ok(count) => tracing::info!(
                 "provider sync: immediate sync for {provider} ({id}) synced {count} models"
             ),
@@ -1305,8 +1569,558 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
             }
         }
     });
+    true
 }
 
+/// Effective base: the connection's own, else config/registry default
+/// (ollama/lmstudio defaults are loopback). The opt-in flag does not
+/// change where traffic actually dials, so internal classification
+/// must not depend on it: omitting `allowInternal` on an ollama
+/// create stamped `Some(false)` yet sync/inference still dialled
+/// 127.0.0.1:11434.
+pub(crate) fn effective_base_url(
+    state: &AppState,
+    conn: &ProviderConnection,
+) -> Option<String> {
+    conn.base_url
+        .clone()
+        .filter(|u| !u.trim().is_empty())
+        .or_else(|| state.base_url_for(&state.registry, &conn.provider))
+}
+
+/// Whether this connection's own effective endpoints are internal,
+/// regardless of the allowInternal flags (see above). Covers base,
+/// OAuth token URL, OAuth authorize URL, and the per-connection
+/// proxy pin: a public base behind a loopback `proxy_url` dials
+/// loopback on every probe/sync/OAuth exchange, so it sits inside
+/// the same boundary as a loopback base. One classification for
+/// every gate — mutation, arming, reroute, extras, probe — never a
+/// narrower twin a sibling surface can slip past.
+pub(crate) fn internal_opted_in(state: &AppState, conn: &ProviderConnection) -> bool {
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    // Union of every base a dial path can pick: own, overlay
+    // (inference/state resolver), config credentials/tuning/registry
+    // (probe resolver). Overlay-public + config-internal classified
+    // public while probes dialled internal with a sibling key.
+    let dial_bases = [
+        conn.base_url.clone(),
+        state.base_url_for(&state.registry, &conn.provider),
+        state.config.base_url_for(&state.registry, &conn.provider),
+        state
+            .registry
+            .get(&conn.provider)
+            .map(|e| e.base_url.clone()),
+    ];
+    dial_bases
+        .iter()
+        .any(|b| b.as_deref().is_some_and(internal))
+        || state
+            .account_pools
+            .read()
+            .map(|pools| {
+                pools.get(&conn.provider).is_some_and(|accounts| {
+                    accounts.iter().any(|a| {
+                        (a.connection_id == conn.id || a.connection_id.is_empty())
+                            && (a.base_url.as_deref().is_some_and(internal)
+                                || a.proxy_url.as_deref().is_some_and(internal))
+                    })
+                })
+            })
+            .unwrap_or(true)
+        || conn.oauth.token_url().is_some_and(internal)
+        || conn
+            .oauth
+            .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
+            .is_some_and(internal)
+        || conn.proxy_url.as_deref().is_some_and(internal)
+}
+
+/// Whether the egress this connection's traffic would leave through
+/// dials an internal endpoint: account pin, provider assignment, or
+/// global chain (either hop, tunnel or relay), else the settings
+/// egress fallback, else a pool-roster entry rotation could pick.
+/// An unresolvable plan fails closed (internal): a dangling pin
+/// must not read as public. Mirrors `exit_for_egress` precedence.
+pub(crate) fn egress_is_internal(
+    state: &AppState,
+    provider: &str,
+    connection_id: &str,
+    required_proxy_url: Option<&str>,
+) -> bool {
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    match crate::upstream::egress::EgressPlan::resolve_parts_account(
+        &state.proxies,
+        provider,
+        Some(connection_id),
+        required_proxy_url,
+    ) {
+        Ok(plan) if !plan.is_direct() => plan.dial_urls().into_iter().any(internal),
+        Ok(_) => {
+            if required_proxy_url.is_none()
+                && state.proxies.proxies_enabled()
+                && state.settings_group_live("proxy_defaults")
+                && state
+                    .settings()
+                    .proxy_defaults
+                    .egress_proxy_url
+                    .as_deref()
+                    .is_some_and(internal)
+            {
+                return true;
+            }
+            state
+                .proxy_pool
+                .read()
+                .map(|pool| {
+                    pool.entries()
+                        .iter()
+                        .any(|e| e.enabled && internal(&e.url))
+                })
+                .unwrap_or(true)
+        }
+        Err(_) => true,
+    }
+}
+
+/// Whether dialing for this connection touches an internal endpoint
+/// at all: its own endpoints or its effective egress.
+pub(crate) fn connection_dial_is_internal(
+    state: &AppState,
+    conn: &ProviderConnection,
+) -> bool {
+    internal_opted_in(state, conn)
+        || egress_is_internal(state, &conn.provider, &conn.id, conn.proxy_url.as_deref())
+        || free_lane_dial_is_internal(state, &conn.provider)
+}
+
+/// The free-lane probe/chat dial can replace the base with the
+/// configured lane URL and the egress with a configured pool exit:
+/// an internal configured target puts free-lane providers inside
+/// the boundary even when the connection itself is public.
+pub(crate) fn free_lane_dial_is_internal(state: &AppState, provider: &str) -> bool {
+    if !crate::opencode_free::is_free_lane_provider(provider) {
+        return false;
+    }
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    crate::opencode_free::configured_chat_base(&state.config.opencode_free_url)
+        .as_deref()
+        .is_some_and(internal)
+        || internal(&state.config.opencode_free_url)
+        || state
+            .config
+            .opencode_free_proxy_pool
+            .iter()
+            .any(|url| internal(url))
+}
+
+/// Rerouting egress (provider/global/settings proxy assignment or
+/// clearing) for a connection whose effective endpoint is internal
+/// is operator/master tier: a public proxy in front of a loopback
+/// provider leaks its traffic and can strangle or redirect it.
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_reroute_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: Option<&str>,
+) -> Result<(), crate::errors::ApiError> {
+    let affected = state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|conn| {
+            provider.is_none_or(|p| conn.provider == p) && connection_dial_is_internal(state, conn)
+        });
+    if affected {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "rerouting egress for an internal provider connection",
+        )?;
+    }
+    Ok(())
+}
+
+
+/// Routing-config mutations (combos, aliases, prefixes, selection,
+/// quota, resilience) can reroute, re-arm or sabotage an internal
+/// connection without touching the connection row itself, so the
+/// connection-mutation gate never sees them. The narrow rule Eli
+/// set: gate only when the change touches an internal-effective
+/// connection/provider (before or after); public-only routing
+/// config stays admin-automatable. Identity resolution must match
+/// routing: provider id, catalogue/custom prefix, static alias,
+/// legacy custom slug, model-alias chain, nested combo (managed or
+/// config), account pin/subset, and bare model served by an
+/// internal connection all count.
+pub(crate) fn internal_connections(state: &AppState) -> Vec<ProviderConnection> {
+    state
+        .provider_connections
+        .all_unmasked()
+        .into_iter()
+        .filter(|conn| connection_dial_is_internal(state, conn))
+        .collect()
+}
+
+/// Providers whose dial is internal with no dashboard row at all:
+/// config credentials/tuning, credential overlay, config account
+/// pool entries, or the configured free lane. Routing/quota/
+/// resilience gates scanning dashboard rows only saw these as
+/// public and let admin config reroute them.
+pub(crate) fn config_internal_providers(state: &AppState) -> Vec<String> {
+    let internal = crate::server::providers_admin::url_host_is_internal;
+    let mut out: Vec<String> = Vec::new();
+    let mut consider = |provider: &str, bases: &[Option<&str>]| {
+        if out.iter().any(|p| p == provider) {
+            return;
+        }
+        let resolver_internal = state
+            .base_url_for(&state.registry, provider)
+            .as_deref()
+            .is_some_and(internal)
+            || state
+                .config
+                .base_url_for(&state.registry, provider)
+                .as_deref()
+                .is_some_and(internal);
+        if resolver_internal
+            || bases.iter().any(|b| b.is_some_and(internal))
+            || egress_is_internal(state, provider, "", None)
+        {
+            out.push(provider.to_string());
+        }
+    };
+    for (provider, c) in &state.config.credentials {
+        if c.enabled != Some(false) {
+            consider(provider, &[c.base_url.as_deref()]);
+        }
+    }
+    for (provider, t) in &state.config.tuning {
+        if t.enabled != Some(false) {
+            consider(provider, &[t.base_url.as_deref()]);
+        }
+    }
+    if let Ok(overlay) = state.credentials_overlay.read() {
+        for (provider, c) in overlay.iter() {
+            if c.enabled != Some(false) {
+                consider(provider, &[c.base_url.as_deref()]);
+            }
+        }
+    }
+    if let Ok(pools) = state.account_pools.read() {
+        for (provider, accounts) in pools.iter() {
+            for account in accounts {
+                if account.connection_id.is_empty() {
+                    consider(
+                        provider,
+                        &[account.base_url.as_deref(), account.proxy_url.as_deref()],
+                    );
+                }
+            }
+        }
+    }
+    for provider in ["opencode", "opencode-zen"] {
+        if free_lane_dial_is_internal(state, provider) && !out.iter().any(|p| p == provider) {
+            out.push(provider.to_string());
+        }
+    }
+    out
+}
+
+/// Every provider id with an internal dial, dashboard or config-only.
+pub(crate) fn internal_provider_ids(state: &AppState) -> Vec<String> {
+    let mut out: Vec<String> = internal_connections(state)
+        .into_iter()
+        .map(|c| c.provider)
+        .collect();
+    for provider in config_internal_providers(state) {
+        if !out.contains(&provider) {
+            out.push(provider);
+        }
+    }
+    out
+}
+
+pub(crate) fn any_internal_connection(state: &AppState) -> bool {
+    state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|conn| connection_dial_is_internal(state, conn))
+        || !config_internal_providers(state).is_empty()
+}
+
+pub(crate) fn internal_connection_touched(state: &AppState, connection_id: &str) -> bool {
+    let id = connection_id.trim();
+    !id.is_empty()
+        && internal_connections(state)
+            .iter()
+            .any(|conn| conn.id == id)
+}
+
+pub(crate) fn internal_provider_touched(state: &AppState, provider: &str) -> bool {
+    let normalized = normalize_model_spec(provider);
+    let token = normalized.trim();
+    if token.is_empty() {
+        return false;
+    }
+    let internal = internal_provider_ids(state);
+    if internal.is_empty() {
+        return false;
+    }
+    let canonical = crate::server::security::canonical_provider_id;
+    let known = crate::server::provider_prefixes::known_provider_ids(state);
+    let mut identities: Vec<String> = vec![token.to_string()];
+    if let Some(resolved) = state.provider_prefixes.resolve(token) {
+        identities.push(resolved);
+    }
+    if let Some(resolved) = state.provider_prefixes.resolve_dynamic(token, &known) {
+        identities.push(resolved);
+    }
+    if let Some(resolved) = crate::registry::resolve_provider_alias(token) {
+        identities.push(resolved.to_string());
+    }
+    internal.iter().any(|provider| {
+        identities
+            .iter()
+            .any(|identity| canonical(identity) == canonical(provider))
+            || state.provider_prefixes.prefix_for(provider) == token
+    })
+}
+
+fn spec_head(spec: &str) -> String {
+    let bare = spec_bare(spec);
+    let bare = bare.strip_prefix("search/").unwrap_or(&bare);
+    bare.split('/').next().unwrap_or(bare).trim().to_string()
+}
+
+fn spec_bare(spec: &str) -> String {
+    let normalized = normalize_model_spec(spec);
+    normalized
+        .strip_prefix("combo/")
+        .unwrap_or(&normalized)
+        .trim()
+        .to_string()
+}
+
+pub(crate) fn model_spec_touches_internal(state: &AppState, spec: &str) -> bool {
+    model_spec_touches_internal_seen(state, spec, &mut Vec::new())
+}
+
+fn model_spec_touches_internal_seen(
+    state: &AppState,
+    spec: &str,
+    seen: &mut Vec<String>,
+) -> bool {
+    // Seen is keyed by the raw spelling, tagged by kind: the same
+    // normalized name can be a public alias key and an internal
+    // combo name, and each identity must be judged on its own.
+    let raw = spec.trim().to_string();
+    let seen_key = format!("spec:{raw}");
+    if raw.is_empty() || seen.iter().any(|s| s == &seen_key) {
+        return false;
+    }
+    seen.push(seen_key);
+    let normalized = normalize_model_spec(&raw);
+    let spec = normalized.as_str();
+    let spellings = spec_spellings(&raw);
+    // Alias chain first, on every spelling routing resolves: the
+    // exact raw key (`b[1m]`, `b=2`), the suffix-stripped key
+    // parse_model uses, and the normalized key.
+    for spelling in &spellings {
+        if let Some(resolved) = state.model_aliases.resolve(spelling) {
+            if model_spec_touches_internal_seen(state, &resolved, seen) {
+                return true;
+            }
+        }
+    }
+    let bare_owned = spec_bare(spec);
+    let bare = bare_owned.as_str();
+    if (bare == "auto" || bare.starts_with("auto/") || raw.starts_with("search/"))
+        && any_internal_connection(state)
+    {
+        return true;
+    }
+    // Nested combo by name (managed wins, config fallback), whether
+    // spelled bare or combo/<name>, with any `=suffix` member
+    // expansion would strip. A combo also claims a request naming
+    // a model it declares (`models`, or a provider spec's model),
+    // so declared identities are judged too.
+    let combo_name = bare;
+    let declares = |models: &[String], providers: &[String]| {
+        models.iter().any(|m| spellings.iter().any(|sp| sp == m))
+            || providers.iter().any(|spec| {
+                crate::router::combo::parse_provider_spec(spec)
+                    .1
+                    .is_some_and(|m| spellings.iter().any(|sp| sp == &m))
+            })
+    };
+    for combo in state.combos.list() {
+        let named = spellings
+            .iter()
+            .any(|sp| normalize_model_spec(&combo.name) == normalize_model_spec(sp))
+            || normalize_model_spec(&combo.name) == combo_name;
+        if (named || declares(&combo.models, &combo.providers))
+            && combo_touches_internal_seen(state, &combo, seen)
+        {
+            return true;
+        }
+    }
+    for combo in &state.config.combos {
+        let named = spellings
+            .iter()
+            .any(|sp| normalize_model_spec(&combo.name) == normalize_model_spec(sp))
+            || normalize_model_spec(&combo.name) == combo_name;
+        if named || declares(&combo.models, &combo.providers) {
+            let specs = combo
+                .providers
+                .iter()
+                .chain(combo.models.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            if specs
+                .iter()
+                .any(|s| model_spec_touches_internal_seen(state, s, seen))
+            {
+                return true;
+            }
+        }
+    }
+    if internal_provider_touched(state, &spec_head(spec)) {
+        return true;
+    }
+    // Bare model (no provider head that resolves): an internal
+    // connection serving that model id is a candidate.
+    let model = bare.rsplit('/').next().unwrap_or(bare);
+    // Bare-model heuristics route claude-*/gpt-*/gemini-*/llama-3*
+    // and friends to a fixed provider even when the exact id is no
+    // seed/declared model: judge that provider too.
+    if let Some((provider, _)) = crate::model::resolve_bare_model(bare) {
+        if internal_provider_touched(state, provider) {
+            return true;
+        }
+    }
+    // Router bare-model identity is models_for_provider: registry
+    // seeds + config credential/tuning models + synced/declared
+    // connection models. Checking connection lists only let an
+    // alias/combo naming a seed model reroute internal traffic.
+    internal_provider_ids(state).iter().any(|provider| {
+        state
+            .models_for_provider(provider)
+            .iter()
+            .any(|m| m == bare || m == model)
+            || state
+                .registry
+                .models_for(provider)
+                .iter()
+                .any(|m| m == bare || m == model)
+            || state
+                .config
+                .credentials
+                .get(provider)
+                .is_some_and(|c| c.model_list.iter().any(|m| m == bare || m == model))
+            || state
+                .config
+                .tuning
+                .get(provider)
+                .is_some_and(|t| t.models.iter().any(|m| m == bare || m == model))
+    })
+        || internal_connections(state).iter().any(|conn| {
+            conn.model_list.iter().any(|m| m == bare || m == model)
+                || conn.synced_models.iter().any(|m| m == bare || m == model)
+        })
+}
+
+pub(crate) fn combo_touches_internal(
+    state: &AppState,
+    combo: &crate::server::combos_admin::ManagedCombo,
+) -> bool {
+    combo_touches_internal_seen(state, combo, &mut Vec::new())
+}
+
+fn combo_touches_internal_seen(
+    state: &AppState,
+    combo: &crate::server::combos_admin::ManagedCombo,
+    seen: &mut Vec<String>,
+) -> bool {
+    let combo_name = format!("combo:{}:{}", combo.id, combo.name);
+    if seen.iter().any(|s| s == &combo_name) {
+        return false;
+    }
+    seen.push(combo_name);
+    for target in &combo.targets {
+        if target
+            .connection_id
+            .as_deref()
+            .is_some_and(|id| internal_connection_touched(state, id))
+            || target
+                .allowed_connection_ids
+                .iter()
+                .any(|id| internal_connection_touched(state, id))
+            || model_spec_touches_internal_seen(state, &target.target, seen)
+        {
+            return true;
+        }
+    }
+    combo
+        .providers
+        .iter()
+        .chain(combo.models.iter())
+        .any(|spec| model_spec_touches_internal_seen(state, spec, seen))
+}
+
+/// Another stored combo/alias routing through `name`: renaming or
+/// deleting the named combo reroutes the referrer too.
+pub(crate) fn combo_name_referenced_by_internal(
+    state: &AppState,
+    name: &str,
+    exclude_id: &str,
+) -> bool {
+    let name_owned = normalize_model_spec(name);
+    let name = name_owned.as_str();
+    let references = |spec: &str| {
+        let bare = spec_bare(spec);
+        bare == name
+            || spec_head(spec) == name && !bare.contains('/')
+            || spec_spellings(spec)
+                .iter()
+                .any(|sp| normalize_model_spec(sp) == name || sp == name)
+    };
+    state.combos.list().iter().any(|other| {
+        other.id != exclude_id
+            && (other.targets.iter().any(|t| references(&t.target))
+                || other.providers.iter().any(|s| references(s))
+                || other.models.iter().any(|s| references(s)))
+            && combo_touches_internal(state, other)
+    }) || state.config.combos.iter().any(|other| {
+        other
+            .providers
+            .iter()
+            .chain(other.models.iter())
+            .any(|s| references(s))
+            && other
+                .providers
+                .iter()
+                .chain(other.models.iter())
+                .any(|s| model_spec_touches_internal(state, s))
+    }) || state
+        .model_aliases
+        .all()
+        .values()
+        .any(|target| references(target) && model_spec_touches_internal(state, target))
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_routing_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    touches_internal: bool,
+    what: &str,
+) -> Result<(), crate::errors::ApiError> {
+    if touches_internal {
+        crate::server::auth::require_not_admin_key(state, headers, what)?;
+    }
+    Ok(())
+}
 
 /// Admin API keys are scoped management automation: they must not arm
 /// an internal (loopback/LAN/metadata) provider endpoint. Creating or
@@ -1315,9 +2129,99 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
 /// connection — requires an operator session or the master key, the
 /// same tier as minting keys. Retargeting an already-armed connection
 /// to a different endpoint (base URL, OAuth token URL, or chat path)
-/// is arming a new internal target and is gated the same way. Editing
-/// an already-armed connection without changing its endpoint stays
-/// allowed.
+/// is arming a new internal target and is gated the same way. So is
+/// ANY other mutation of an already-opted-in internal connection
+/// (rename, credential swap, disable, model-list edit, disarm): a
+/// leaked admin key must not sabotage the operator's local provider
+/// inside the boundary the arming gate draws. A byte-identical
+/// no-op round-trip stays allowed.
+/// Free-lane designation is operator consent, not admin automation.
+/// An enabled designated account counts as prior use and grandfathers
+/// the built-in lane on at the next settings refresh or restart, so
+/// designating a row, enabling a designated row, or mutating the
+/// identity (provider/key/endpoint/proxy/oauth) of a designated row
+/// requires an operator session or the master key — even when the
+/// lane is already explicitly opted in. Undesignating is the same
+/// tier: it strips the operator protection so a following write can
+/// delete/retarget the row as public. Disabling alone, renaming and
+/// no-op round-trips stay admin-automatable.
+#[allow(clippy::result_large_err)]
+pub(crate) fn free_lane_designation_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    before: Option<&ProviderConnection>,
+    after: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    let was_designated = before.is_some_and(|b| b.free_lane_account);
+    let designates = after.free_lane_account && !was_designated;
+    let undesignates = was_designated && !after.free_lane_account;
+    let enables_designated = after.free_lane_account
+        && after.enabled
+        && !before.is_some_and(|b| b.free_lane_account && b.enabled);
+    // Identity judged even when the same write undesignates.
+    let identity_mutated = was_designated
+        && before.is_some_and(|b| {
+            b.provider != after.provider
+                || b.api_key != after.api_key
+                || b.base_url != after.base_url
+                || b.proxy_url != after.proxy_url
+                || b.account_id != after.account_id
+                || b.custom_kind != after.custom_kind
+                || b.api_type != after.api_type
+                || b.chat_path != after.chat_path
+                || b.search_provider != after.search_provider
+                || b.force_responses_upstream != after.force_responses_upstream
+                || b.allow_internal != after.allow_internal
+                || b.allow_internal_token_url != after.allow_internal_token_url
+                || b.requires_plain_string_content != after.requires_plain_string_content
+                || b.model_list != after.model_list
+                || b.synced_models != after.synced_models
+                || b.hidden_models != after.hidden_models
+                || b.priority != after.priority
+                || b.synced_at_ms != after.synced_at_ms
+                || b.created_at_ms != after.created_at_ms
+                || b.allow_internal_inferred != after.allow_internal_inferred
+                || serde_json::to_value(&b.model_metadata).ok()
+                    != serde_json::to_value(&after.model_metadata).ok()
+                || serde_json::to_value(&b.oauth).ok() != serde_json::to_value(&after.oauth).ok()
+        });
+    if designates || undesignates || enables_designated || identity_mutated {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "designating, undesignating, enabling or retargeting a free-lane account",
+        )?;
+    }
+    Ok(())
+}
+
+/// Rerouting egress for a designated free-lane account is the same
+/// identity move as PATCHing its `proxyUrl` (operator-tier above),
+/// whichever surface does it: distribute, account pin, provider
+/// assignment, global chain, pool-record edit, master switch, or
+/// settings egress. `provider` scopes to that provider's designated
+/// rows; `None` is any designated row.
+#[allow(clippy::result_large_err)]
+pub(crate) fn designated_reroute_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: Option<&str>,
+) -> Result<(), crate::errors::ApiError> {
+    let affected = state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|conn| conn.free_lane_account && provider.is_none_or(|p| conn.provider == p));
+    if affected {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "rerouting egress for a free-lane account",
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) fn internal_arming_gate(
     state: &Arc<AppState>,
@@ -1325,19 +2229,9 @@ pub(crate) fn internal_arming_gate(
     before: Option<&ProviderConnection>,
     after: &ProviderConnection,
 ) -> Result<(), crate::errors::ApiError> {
-    fn armed(conn: &ProviderConnection) -> bool {
-        conn.enabled
-            && ((conn.allow_internal_effective()
-                && conn
-                    .base_url
-                    .as_deref()
-                    .is_some_and(crate::server::providers_admin::url_host_is_internal))
-                || (conn.allow_internal_token_url
-                    && conn
-                        .oauth
-                        .token_url()
-                        .is_some_and(crate::server::providers_admin::url_host_is_internal)))
-    }
+    let armed = |conn: &ProviderConnection| -> bool {
+        conn.enabled && connection_dial_is_internal(state, conn)
+    };
     let newly_opted_in = (after.allow_internal_effective()
         && !before.is_some_and(|b| b.allow_internal_effective()))
         || (after.allow_internal_token_url
@@ -1351,10 +2245,12 @@ pub(crate) fn internal_arming_gate(
     // Full endpoint-identity tuple: provider/kind/api-type/search/
     // account/proxy changes move the effective target too.
     let internal = crate::server::providers_admin::url_host_is_internal;
-    let base_internal = after.allow_internal_effective()
-        && after.base_url.as_deref().is_some_and(internal);
-    let token_internal = after.allow_internal_token_url
-        && after.oauth.token_url().is_some_and(internal);
+    let base_internal = effective_base_url(state, after).as_deref().is_some_and(internal);
+    let token_internal = after.oauth.token_url().is_some_and(internal)
+        || after
+            .oauth
+            .metadata_str_any(&["authorizeUrl", "authorize_url", "authorizationUrl"])
+            .is_some_and(internal);
     let proxy_internal = after.proxy_url.as_deref().is_some_and(internal);
     let retargeted = before.is_some_and(|b| {
         (base_internal
@@ -1371,11 +2267,61 @@ pub(crate) fn internal_arming_gate(
                     || b.provider != after.provider))
             || (proxy_internal && b.proxy_url != after.proxy_url)
     }) || (before.is_none() && proxy_internal);
-    if newly_opted_in || newly_armed || retargeted {
+    // Any mutation of an existing internal-opted-in connection, not
+    // just endpoint moves. Serialized comparison covers every field
+    // (credential, name, enabled, models, oauth, ...) without a
+    // hand-maintained list that a new field could slip past.
+    let mutates_internal = before.is_some_and(|b| {
+        connection_dial_is_internal(state, b)
+            && serde_json::to_value(b).ok() != serde_json::to_value(after).ok()
+    });
+    // Creating an internal-effective connection at all (even disabled:
+    // probe/test/sync dial disabled rows) is arming it.
+    let creates_internal = before.is_none() && connection_dial_is_internal(state, after);
+    if newly_opted_in || newly_armed || retargeted || mutates_internal || creates_internal {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
-            "allowing or retargeting an internal provider endpoint",
+            "allowing, retargeting or modifying an internal provider endpoint",
+        )?;
+    }
+    Ok(())
+}
+
+/// Same tier for mutations that have no before/after pair to compare
+/// (delete, model delete, batch visibility, reorder): touching an
+/// internal-opted-in connection at all requires operator/master.
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_connection_mutation_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    if connection_dial_is_internal(state, conn) {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "modifying an internal provider connection",
+        )?;
+    }
+    Ok(())
+}
+
+/// Designated-row counterpart for mutations with no before/after
+/// pair (batch visibility, model delete, reorder): routing state of
+/// an operator-designated free-lane account is operator-tier, same
+/// as the identity fields PATCH gates.
+#[allow(clippy::result_large_err)]
+pub(crate) fn designated_connection_mutation_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    if conn.free_lane_account {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "modifying a free-lane account",
         )?;
     }
     Ok(())
@@ -1387,6 +2333,34 @@ pub(crate) fn internal_arming_gate(
 /// retargeting one to an internal host requires an operator session
 /// or the master key. An unchanged internal value (a rename, an
 /// enable toggle, a masked round-trip) stays allowed for admin keys.
+/// Whether probing this connection dials an internal endpoint or an
+/// internal per-connection proxy. Registry/config defaults count:
+/// a bare ollama row dials loopback even with no stored base URL.
+pub(crate) fn connection_probe_is_internal(
+    state: &AppState,
+    conn: &ProviderConnection,
+) -> bool {
+    connection_dial_is_internal(state, conn)
+}
+
+#[allow(clippy::result_large_err)]
+pub(crate) fn internal_connection_probe_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    // Designated rows too: probing dials the operator's free-lane
+    // key (message mode spends) and writes probe state.
+    if connection_probe_is_internal(state, conn) || conn.free_lane_account {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "probing an internal or free-lane provider connection",
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) fn internal_dial_gate(
     state: &Arc<AppState>,
@@ -1403,7 +2377,45 @@ pub(crate) fn internal_dial_gate(
     Ok(())
 }
 
-/// `POST /v1/provider-connections` — add/upsert
+
+/// Strict `oauth` object shape for connection writes. Serde ignores
+/// unknown fields, so `oauth:{tokenUrl, clientId}` used to save with
+/// those fields silently dropped (refresh reads them from
+/// `oauth.providerSpecificData`). Name the correct nesting instead.
+/// Stored/imported rows are not re-validated here — only writes that
+/// carry an `oauth` object are checked, so legacy shapes grandfather.
+pub(crate) fn validate_oauth_write_shape(oauth: &Value) -> Result<(), String> {
+    let Some(object) = oauth.as_object() else {
+        return Ok(());
+    };
+    const KNOWN: &[&str] = &[
+        "access_token", "accessToken", "refresh_token", "refreshToken",
+        "id_token", "idToken", "expires_at", "expiresAt",
+        "project_id", "projectId",
+        "provider_specific_data", "providerSpecificData",
+    ];
+    const PSD: &[&str] = &[
+        "tokenUrl", "token_url", "tokenEndpoint", "clientId", "client_id",
+        "clientSecret", "client_secret", "scope", "audience",
+        "tokenAuthMethod", "token_auth_method", "refreshSkewMs",
+        "refresh_skew_ms", "refreshParams", "refresh_params",
+    ];
+    for key in object.keys() {
+        if KNOWN.contains(&key.as_str()) {
+            continue;
+        }
+        if PSD.contains(&key.as_str()) {
+            return Err(format!(
+                "oauth field '{key}' belongs in oauth.providerSpecificData.{key}; it is not stored at oauth.{key}"
+            ));
+        }
+        return Err(format!("unknown field '{key}' in oauth object"));
+    }
+    Ok(())
+}
+
+/// `POST /v1/provider-connections` — create (409 on duplicate id;
+/// PATCH is the update path)
 /// {provider, name?, apiKey?, baseUrl?, apiType?, models?, enabled?}.
 pub async fn provider_connections_create(
     State(state): State<Arc<AppState>>,
@@ -1479,6 +2491,11 @@ pub async fn provider_connections_create(
     } else {
         return crate::errors::ApiError::new(400, "body must be a JSON object").into();
     }
+    if let Some(oauth) = raw.get("oauth") {
+        if let Err(e) = validate_oauth_write_shape(oauth) {
+            return crate::errors::ApiError::new(400, e).into();
+        }
+    }
     if conn.name.is_empty() {
         conn.name = conn.provider.clone();
     }
@@ -1493,10 +2510,31 @@ pub async fn provider_connections_create(
                 .filter_map(|m| m.as_str().map(str::to_string))
                 .collect()
         });
-    if conn.id.is_empty() {
+    let generated_id = conn.id.is_empty();
+    if generated_id {
         conn.id = format!("conn-{}", crate::server::security::random_id(8));
+        while state.provider_connections.get(&conn.id).is_some() {
+            conn.id = format!("conn-{}", crate::server::security::random_id(8));
+        }
     }
     let before_conn = state.provider_connections.get(&conn.id);
+    if before_conn.is_some() {
+        // Create never clobbers: a double-submit or import collision
+        // must not destroy the stored account. PATCH updates in place.
+        state.audit(
+            "provider_connection.create",
+            format!("provider={} id={} duplicate id rejected", conn.provider, conn.id),
+            false,
+        );
+        return crate::errors::ApiError::new(
+            409,
+            format!(
+                "connection '{}' already exists; PATCH /v1/provider-connections/{} to update it, or pick a new id",
+                conn.id, conn.id
+            ),
+        )
+        .into();
+    }
     let previous_provider = before_conn.as_ref().map(|c| c.provider.clone());
     let is_new = previous_provider.is_none();
     if is_new {
@@ -1544,6 +2582,9 @@ pub async fn provider_connections_create(
     if let Err(e) = internal_arming_gate(&state, &headers, before_conn.as_ref(), &conn) {
         return e.into();
     }
+    if let Err(e) = free_lane_designation_gate(&state, &headers, before_conn.as_ref(), &conn) {
+        return e.into();
+    }
     if let Some(base) = conn.base_url.clone() {
         if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
             &base,
@@ -1554,6 +2595,20 @@ pub async fn provider_connections_create(
             return crate::errors::ApiError::new(400, format!("invalid baseUrl: {e}")).into();
         }
     }
+    // An enabled OAuth connection with tokens but no client (env or
+    // metadata) can never refresh and used to brick the next boot;
+    // refuse it here, naming the missing variable. A disabled draft
+    // may still be stored and repaired before enabling.
+    if conn.enabled {
+        if let Err(e) = state.oauth.validate_connection(&conn) {
+            state.audit(
+                "provider_connection.upsert",
+                format!("provider={} id={} rejected: {}", conn.provider, conn.id, e.message),
+                false,
+            );
+            return e.into();
+        }
+    }
     if let Err(e) = apply_connection(&state, &mut conn) {
         state.audit(
             "provider_connection.upsert",
@@ -1562,13 +2617,36 @@ pub async fn provider_connections_create(
         );
         return crate::errors::ApiError::new(400, e).into();
     }
-    if let Err(e) = state.provider_connections.upsert(conn.clone()) {
-        state.audit(
-            "provider_connection.upsert",
-            format!("provider={} id={} persist failed", conn.provider, conn.id),
-            false,
-        );
-        return crate::errors::ApiError::new(500, e).into();
+    // Re-gate at commit under the gate-apply lock: the DNS
+    // validation above awaited, and the before-row may have
+    // changed (or an internal connection been created) since
+    // the first gate judged it.
+    let _gate = gate_apply_lock();
+    let before_now = state.provider_connections.get(&conn.id);
+    if let Err(e) = internal_arming_gate(&state, &headers, before_now.as_ref(), &conn) {
+        return e.into();
+    }
+    if let Err(e) = free_lane_designation_gate(&state, &headers, before_now.as_ref(), &conn) {
+        return e.into();
+    }
+    match state.provider_connections.insert_new(conn.clone()) {
+        Ok(true) => {}
+        Ok(false) => {
+            // Lost a concurrent create race for the same id.
+            return crate::errors::ApiError::new(
+                409,
+                format!("connection '{}' already exists", conn.id),
+            )
+            .into();
+        }
+        Err(e) => {
+            state.audit(
+                "provider_connection.upsert",
+                format!("provider={} id={} persist failed", conn.provider, conn.id),
+                false,
+            );
+            return crate::errors::ApiError::new(500, e).into();
+        }
     }
     state.audit(
         "provider_connection.upsert",
@@ -1593,7 +2671,7 @@ pub async fn provider_connections_create(
                 .clear_account_verdict(&format!("{}#{}", old_provider, conn.id));
         }
     }
-    spawn_connection_sync(&state, conn.clone());
+    spawn_connection_sync(&state, &headers, conn.clone());
     (
         axum::http::StatusCode::CREATED,
         axum::Json(json!({ "connection": conn_json(&conn) })),
@@ -1619,19 +2697,26 @@ pub async fn provider_connections_update(
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
-    if let Some(k) = body
-        .get("api_key")
-        .or_else(|| body.get("apiKey"))
-        .and_then(|x| x.as_str())
-    {
-        conn.api_key = Some(k.to_string());
+    if let Some(oauth) = body.get("oauth") {
+        if let Err(e) = validate_oauth_write_shape(oauth) {
+            return crate::errors::ApiError::new(400, e).into();
+        }
     }
-    if let Some(b) = body
-        .get("baseUrl")
-        .or_else(|| body.get("base_url"))
-        .and_then(|x| x.as_str())
-    {
-        conn.base_url = Some(b.to_string());
+    // `null` (or blank) clears the key/base: without a clear path a
+    // legacy api_key on an OAuth provider could never be removed.
+    if let Some(k) = body.get("api_key").or_else(|| body.get("apiKey")) {
+        conn.api_key = k
+            .as_str()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_string);
+    }
+    if let Some(b) = body.get("baseUrl").or_else(|| body.get("base_url")) {
+        conn.base_url = b
+            .as_str()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
     }
     if let Some(n) = body.get("name").and_then(|x| x.as_str()) {
         conn.name = n.to_string();
@@ -1822,6 +2907,9 @@ pub async fn provider_connections_update(
     if let Err(e) = internal_arming_gate(&state, &headers, Some(&before), &conn) {
         return e.into();
     }
+    if let Err(e) = free_lane_designation_gate(&state, &headers, Some(&before), &conn) {
+        return e.into();
+    }
     if let Some(base) = conn.base_url.clone() {
         if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
             &base,
@@ -1832,6 +2920,22 @@ pub async fn provider_connections_update(
             return crate::errors::ApiError::new(400, format!("invalid baseUrl: {e}")).into();
         }
     }
+    // Same write-time OAuth gate as create, scoped to patches that
+    // can create the brick: storing tokens, or enabling. An unrelated
+    // edit (rename, hide a model) on a pre-existing degraded
+    // connection stays possible, and disabling always passes.
+    let touches_oauth_or_enable = body.get("oauth").is_some()
+        || body.get("enabled").and_then(|v| v.as_bool()) == Some(true);
+    if conn.enabled && touches_oauth_or_enable {
+        if let Err(e) = state.oauth.validate_connection(&conn) {
+            state.audit(
+                "provider_connection.update",
+                format!("id={} rejected: {}", conn.id, e.message),
+                false,
+            );
+            return e.into();
+        }
+    }
     if let Err(e) = apply_connection(&state, &mut conn) {
         state.audit(
             "provider_connection.update",
@@ -1840,19 +2944,45 @@ pub async fn provider_connections_update(
         );
         return crate::errors::ApiError::new(400, e).into();
     }
-    if let Err(e) = state.provider_connections.upsert(conn.clone()) {
-        return crate::errors::ApiError::new(500, e).into();
+    // Checked write: the merge base was read before the DNS
+    // validation await; a concurrent operator edit must not be
+    // silently overwritten by this stale merge.
+    let _gate = gate_apply_lock();
+    if let Err(e) = internal_arming_gate(&state, &headers, Some(&before), &conn) {
+        return e.into();
+    }
+    if let Err(e) = free_lane_designation_gate(&state, &headers, Some(&before), &conn) {
+        return e.into();
+    }
+    match state
+        .provider_connections
+        .upsert_if_unchanged(Some(&before), conn.clone())
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return crate::errors::ApiError::new(
+                409,
+                format!("connection '{}' changed concurrently; retry", conn.id),
+            )
+            .into();
+        }
+        Err(e) => return crate::errors::ApiError::new(500, e).into(),
     }
     if before.api_key != conn.api_key || before.base_url != conn.base_url {
-        // New credential/endpoint: the old auth/credits verdict no longer
-        // describes this connection.
+        // New credential/endpoint: the old auth/credits verdict and the
+        // cached probe model no longer describe this connection.
         state
             .circuits
             .clear_account_verdict(&format!("{}#{}", conn.provider, conn.id));
+        let mut extras = state.provider_connections.extras(&conn.id);
+        if extras.probe_model.is_some() {
+            extras.probe_model = None;
+            let _ = state.provider_connections.set_extras(&conn.id, extras);
+        }
     }
     refresh_account_pool(&state, &conn.provider);
     if sync_relevant_change {
-        spawn_connection_sync(&state, conn.clone());
+        spawn_connection_sync(&state, &headers, conn.clone());
     }
     (
         axum::http::StatusCode::OK,
@@ -2124,7 +3254,7 @@ pub fn apply_connection(
             let kind =
                 crate::registry::CustomProviderKind::parse(&raw_kind).ok_or_else(|| {
                     format!(
-                        "connection '{}' has an unknown customKind '{raw_kind}': expected openai, anthropic or cc",
+                        "connection '{}' has an unknown customKind '{raw_kind}': expected openai, anthropic, cc, gemini or responses",
                         conn.id
                     )
                 })?;
@@ -2152,6 +3282,8 @@ pub fn apply_connection(
             .with_connections(|conns| conns.iter().any(|other| other.provider == conn.provider && other.id != conn.id));
         let catalog = crate::free_catalog::merged_from_data_dir(&state.config.data_dir);
         let entry = catalog.providers.iter().find(|p| p.id == conn.provider);
+        let filled_from_catalog = conn.base_url.is_none()
+            && entry.is_some_and(|e| e.base_url.is_some());
         let base = conn
             .base_url
             .clone()
@@ -2159,6 +3291,21 @@ pub fn apply_connection(
             .filter(|b| crate::config::is_usable_base_url(b));
         match base {
             Some(base) => {
+                // A catalog-filled base arrives after the handler's
+                // arming gate and the base validation above: judge it
+                // against the connection's SSRF policy here, or a
+                // synced overlay row could arm an internal endpoint
+                // the gate never saw. Explicit bases keep the
+                // disabled-draft allowance validated earlier.
+                if filled_from_catalog {
+                    crate::server::providers_admin::validate_base_url(
+                        &base,
+                        conn.ssrf_policy(),
+                    )
+                    .map_err(|e| {
+                        format!("connection '{}' has an invalid catalog baseUrl: {e}", conn.id)
+                    })?;
+                }
                 conn.base_url = Some(base.clone());
                 conn.custom_kind = Some(
                     crate::registry::CustomProviderKind::OpenAi
@@ -2274,6 +3421,81 @@ pub fn apply_connection(
                 custom_kind,
             },
         );
+    }
+
+    // Credential shape gate: an enabled account that can never serve
+    // must not save as if it could. Empty key, no-credential OAuth and
+    // an api_key on an OAuth provider all saved enabled before and
+    // only failed at chat time. Disabled drafts may still be stored
+    // stepwise; keyless/local/free-lane accounts are explicit
+    // exceptions. A stored row already in the same shape grandfathers
+    // (rename/sync of a legacy row must not brick), but enabling it,
+    // stripping its credential, or adding a new api_key to an OAuth
+    // provider is a fresh write and is judged.
+    {
+        let entry = state.registry.get(&conn.provider);
+        let oauth_provider = crate::oauth::is_subscription_provider(&conn.provider)
+            || entry
+                .as_ref()
+                .is_some_and(|e| e.auth_type == crate::registry::AuthType::Oauth);
+        let has_key = conn
+            .api_key
+            .as_deref()
+            .is_some_and(crate::config::is_usable_api_key);
+        let stored = state.provider_connections.get(&conn.id);
+        let same_stored_shape = stored.as_ref().is_some_and(|old| {
+            old.provider == conn.provider
+                && old.api_key == conn.api_key
+                && crate::oauth::has_oauth_token(&old.oauth)
+                    == crate::oauth::has_oauth_token(&conn.oauth)
+        });
+        // Enabling a stored draft is a fresh judgement; disabling or
+        // renaming a legacy row is not.
+        let grandfathered = same_stored_shape
+            && stored.as_ref().is_some_and(|old| old.enabled || !conn.enabled);
+        if oauth_provider && has_key && !same_stored_shape {
+            return Err(format!(
+                "provider '{}' authenticates with OAuth, not an API key: remove api_key and store OAuth tokens instead (there is no dashboard sign-in flow yet; import or paste tokens via the API)",
+                conn.provider
+            ));
+        }
+        if conn.enabled && !grandfathered {
+            let has_oauth = crate::oauth::has_oauth_credential(conn);
+            let keyless = entry.as_ref().is_some_and(|e| {
+                e.auth_type == crate::registry::AuthType::Local || e.is_local
+            }) || conn
+                .base_url
+                .as_deref()
+                .is_some_and(crate::registry::is_local_hostname)
+                || (conn.free_lane_account
+                    && crate::opencode_free::is_free_lane_provider(&conn.provider))
+                || crate::free_catalog::baseline()
+                    .providers
+                    .iter()
+                    .any(|p| p.id == conn.provider && p.auth_type == "none");
+            if crate::oauth::has_oauth_token(&conn.oauth)
+                && !oauth_provider
+                && conn.oauth.token_url().is_none()
+            {
+                return Err(format!(
+                    "connection '{}' stores OAuth tokens but no token endpoint: set oauth.providerSpecificData.tokenUrl (and clientId) so the token can refresh, or remove the tokens",
+                    conn.id
+                ));
+            }
+            if !has_key && !has_oauth && !keyless {
+                return Err(if oauth_provider {
+                    format!(
+                        "provider '{}' needs OAuth tokens before it can be enabled: import or paste access/refresh tokens, or save it disabled (there is no dashboard sign-in flow yet)",
+                        conn.provider
+                    )
+                } else {
+                    format!(
+                        "provider '{}' needs an API key before it can be enabled: add a key, or save it disabled as a draft",
+                        conn.provider
+                    )
+                });
+            }
+        }
     }
     if conn.api_key.is_some() || conn.base_url.is_some() {
         let cred = crate::config::ProviderCredentials {
@@ -2427,6 +3649,7 @@ pub async fn provider_connections_batch_models_visibility(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = gate_apply_lock();
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(body) => body,
         Err(e) => {
@@ -2437,6 +3660,29 @@ pub async fn provider_connections_batch_models_visibility(
         Ok(request) => request,
         Err(message) => return crate::errors::ApiError::new(400, message).into(),
     };
+    // Batch visibility mutates every matched connection: an admin key
+    // must not hide/show models on an internal-opted-in connection it
+    // could not PATCH. Only connections whose mask would actually
+    // change count, so an all:true no-op over a local provider does
+    // not block unrelated admin automation.
+    for conn in state.provider_connections.all_unmasked() {
+        let matched = match &request.selector {
+            BatchVisibilitySelector::All => true,
+            BatchVisibilitySelector::Provider(provider) => &conn.provider == provider,
+            BatchVisibilitySelector::Connections(ids) => ids.iter().any(|id| id == &conn.id),
+        };
+        let would_change = request.models.iter().any(|model| {
+            conn.hidden_models.contains(model) != request.hide
+        });
+        if matched && would_change {
+            if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+                return e.into();
+            }
+            if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
+                return e.into();
+            }
+        }
+    }
     let outcomes = match state.provider_connections.batch_models_visibility(
         request.hide,
         &request.models,
@@ -2543,6 +3789,7 @@ pub async fn provider_connections_reorder(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = gate_apply_lock();
     let body: Value = match crate::parse_json_object_body(&bytes) {
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -2576,6 +3823,22 @@ pub async fn provider_connections_reorder(
             .into();
         };
         connection_ids.push(id.to_string());
+    }
+    // Reorder rewrites file order and stamps priority on every row
+    // of the provider: any designated row in it makes the whole
+    // reorder operator-tier, no-op included (internal precedent).
+    for conn in state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .filter(|c| c.provider == provider)
+    {
+        if let Err(e) = internal_connection_mutation_gate(&state, &headers, conn) {
+            return e.into();
+        }
+        if let Err(e) = designated_connection_mutation_gate(&state, &headers, conn) {
+            return e.into();
+        }
     }
     if let Err(e) = state.provider_connections.reorder(provider, &connection_ids) {
         state.audit(
@@ -2615,9 +3878,38 @@ pub async fn provider_connections_delete(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = gate_apply_lock();
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
+    // Deleting a designated free-lane account destroys the
+    // operator's lane account and its grandfathering; disabling is
+    // the admin-automatable tightening, delete is operator-tier.
+    if conn.free_lane_account {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "deleting a free-lane account",
+        ) {
+            return e.into();
+        }
+    }
+    // Drop the account pin first: a dangling pin would silently arm
+    // egress for whatever later reuses this id, and a clear failure
+    // must abort the delete rather than strand it.
+    if state.proxies.account_proxy(&id).is_some() {
+        if let Err(e) = state.proxies.set_account_proxy(&id, None) {
+            state.audit(
+                "provider_connection.remove",
+                format!("id={id} account pin clear failed: {e}"),
+                false,
+            );
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    }
     if let Err(e) = state.provider_connections.remove(&id) {
         state.audit("provider_connection.remove", format!("id={id} persist failed"), false);
         return crate::errors::ApiError::new(500, e).into();
@@ -2725,6 +4017,19 @@ pub(crate) fn is_retired_probe_model(provider: &str, model: &str) -> bool {
                 | "mixtral-8x7b-32768"
                 | "gemma2-9b-it"
         )
+}
+
+/// Model ids a chat probe must never pick: embedding/rerank/audio/
+/// image models answer chat probes with 400/404 that says nothing
+/// about the key.
+fn is_nonchat_probe_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    [
+        "embed", "rerank", "whisper", "tts", "dall-e", "stable-diffusion",
+        "flux", "moderation", "transcri", "speech",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
 }
 
 /// Failure class for a test verdict. `permanent` is the auto-hide set
@@ -3161,12 +4466,17 @@ pub(crate) fn parse_models_list_with_metadata(
 pub async fn probe_connection(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
-) -> (bool, u64, String) {
+) -> (bool, u64, String, &'static str) {
     let Some(entry) = state.registry.get(&conn.provider) else {
-        return (false, 0, format!("unknown provider '{}'", conn.provider));
+        return (
+            false,
+            0,
+            format!("unknown provider '{}'; key not proven", conn.provider),
+            "inconclusive",
+        );
     };
-    let (ok, latency, detail, _status) = test_key_connection(state, conn, &entry).await;
-    (ok, latency, detail)
+    let outcome = test_key_connection(state, conn, &entry).await;
+    (outcome.ok, outcome.latency_ms, outcome.detail, outcome.verdict)
 }
 
 fn probe_wire_entry(
@@ -3192,22 +4502,30 @@ fn probe_wire_entry(
 /// probe then reports a broken connection that is in fact healthy.
 const PROBE_MAX_TOKENS: u32 = 256;
 
-fn probe_body(format: crate::registry::ProviderFormat, model: &str) -> Value {
+/// Token budget for the split-button "Test with message" (Pedro
+/// 2026-12-22): exactly one output token on the model the operator
+/// picked. The direct upstream answer is judged on status/shape, so
+/// a reasoning model spending that token on hidden thinking still
+/// proves the key on a 2xx; generic probe surfaces keep
+/// `PROBE_MAX_TOKENS` above.
+pub(crate) const MESSAGE_TEST_MAX_TOKENS: u32 = 1;
+
+fn probe_body(format: crate::registry::ProviderFormat, model: &str, max_tokens: u32) -> Value {
     match format {
         crate::registry::ProviderFormat::Claude => json!({
-            "model": model, "stream": false, "max_tokens": PROBE_MAX_TOKENS,
+            "model": model, "stream": false, "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": "ping"}]
         }),
         crate::registry::ProviderFormat::Gemini => json!({
             "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
-            "generationConfig": {"maxOutputTokens": PROBE_MAX_TOKENS}
+            "generationConfig": {"maxOutputTokens": max_tokens}
         }),
         crate::registry::ProviderFormat::OpenAIResponses => json!({
-            "model": model, "stream": false, "max_output_tokens": PROBE_MAX_TOKENS,
+            "model": model, "stream": false, "max_output_tokens": max_tokens,
             "input": "ping"
         }),
         crate::registry::ProviderFormat::OpenAI => json!({
-            "model": model, "stream": false, "max_tokens": PROBE_MAX_TOKENS,
+            "model": model, "stream": false, "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": "ping"}]
         }),
     }
@@ -3239,12 +4557,24 @@ async fn dispatch_probe(
         .await
 }
 
-/// Probe one connection with a 1-token chat ping, optionally pinned to a
+/// Probe one connection with a chat ping, optionally pinned to a
 /// specific model (parity: the original's per-model Test button).
 pub async fn probe_connection_with_model(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
     model_override: Option<String>,
+) -> (bool, u64, String) {
+    probe_connection_with_model_budget(state, conn, model_override, PROBE_MAX_TOKENS).await
+}
+
+/// Same probe with an explicit output-token budget. The test
+/// endpoint's `mode:"message"` passes `MESSAGE_TEST_MAX_TOKENS` (1);
+/// other probe surfaces keep the roomier generic budget.
+pub async fn probe_connection_with_model_budget(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    model_override: Option<String>,
+    max_tokens: u32,
 ) -> (bool, u64, String) {
     let entry = match state.registry.get(&conn.provider) {
         Some(e) => e,
@@ -3300,12 +4630,22 @@ pub async fn probe_connection_with_model(
         }
     };
     let (wire_entry, wire_format) = probe_wire_entry(state, &conn.provider, &model, &entry);
-    let mut body = probe_body(wire_format, &model);
+    let mut body = probe_body(wire_format, &model, max_tokens);
     // The anonymous Zen lane answers only a streaming, agent-shaped body with
     // a canonical `ses_*` session. A probe that skips that contract gets
     // `403 FreeTierError`, a false alarm about the operator's connection.
     let free_lane = crate::opencode_free::is_free_lane_provider(&conn.provider)
         && crate::opencode_free::decide(&model, &conn.provider).allowed;
+    if free_lane && !state.free_lane_enabled() {
+        // A test message is egress like any other: the built-in lane does
+        // not dial opencode.ai until the operator opts in.
+        return (
+            false,
+            0,
+            "built-in OpenCode free lane is disabled (opt-in required): enable free_lane.enabled in settings or set OMNIROUTE_OPENCODE_FREE_ENABLED=true"
+                .to_string(),
+        );
+    }
     if free_lane {
         if let Some(wire) = crate::opencode_free::LaneWire::from_format(wire_format) {
             crate::opencode_free::apply_agent_shape(&mut body, &model, wire);
@@ -3316,6 +4656,16 @@ pub async fn probe_connection_with_model(
 
     let started = std::time::Instant::now();
     let (key, base) = connection_probe_creds(state, conn);
+    // Same rule as chat dispatch: a configured free-lane URL is the
+    // dial target unless the connection pins its own base.
+    let base = if free_lane
+        && conn.base_url.as_deref().is_none_or(|b| b.trim().is_empty())
+    {
+        crate::opencode_free::configured_chat_base(&state.config.opencode_free_url)
+            .or(base)
+    } else {
+        base
+    };
     let key = if free_lane {
         // Fence: only an operator-designated free account's key may ride
         // the client-shaped lane; any other connection probes anonymous.
@@ -3567,44 +4917,299 @@ pub(crate) fn record_probe_verdict(
     }
 }
 
-/// Test key: prove auth/quota/models WITHOUT inference (Pedro
-/// 2026-12-20). Order: a wired quota/usage endpoint (auth + quota in
-/// one read), else the models listing (auth + catalogue), else — for
-/// search/fetch providers with neither — an honest "not proven".
-/// Returns (ok, latency_ms, detail, http_status).
+/// Record a split-button/batch verdict on account health.
+/// `valid_quota` records the probe without clearing the standing
+/// cooldown/breaker (key valid, quota is not); `inconclusive`
+/// records nothing (a 404 or public listing says nothing about
+/// health); proven/key_bad go through `record_probe_verdict`.
+pub(crate) fn record_test_verdict(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    ok: bool,
+    detail: &str,
+    verdict: &str,
+    auth_type: crate::registry::AuthType,
+) {
+    match verdict {
+        "valid_quota" => {
+            state.circuits.record_probe(
+                &format!("{}#{}", conn.provider, conn.id),
+                false,
+                detail,
+            );
+        }
+        "inconclusive" => {}
+        _ => record_probe_verdict(state, conn, ok, detail, auth_type),
+    }
+}
+
+/// Cheap/free-first ordering key within a candidate tier: explicit
+/// free ids, then small-model name hints, then original order.
+fn probe_candidate_rank(model: &str) -> u8 {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains(":free") || lower.ends_with("-free") || lower.contains("/free") {
+        0
+    } else if ["flash", "mini", "lite", "nano", "small", "haiku", "turbo"]
+        .iter()
+        .any(|hint| lower.contains(hint))
+    {
+        1
+    } else {
+        2
+    }
+}
+
+/// One model the split-button picker can offer for "Test with
+/// message", cheapest/free first. `free` is only claimed where the
+/// catalog says keyless/permanent (or the id itself says `:free`);
+/// credits/trial models are cheap to test but not labelled free.
+#[derive(Clone, Debug)]
+pub(crate) struct MessageTestCandidate {
+    pub model: String,
+    pub free: bool,
+    pub source: &'static str,
+}
+
+pub(crate) fn message_candidates_json(candidates: &[MessageTestCandidate]) -> Value {
+    json!(candidates
+        .iter()
+        .map(|c| json!({"model": c.model, "free": c.free, "source": c.source}))
+        .collect::<Vec<_>>())
+}
+
+/// Picker candidates for "Test with message" (Pedro 2026-12-22):
+/// catalog free/cheapest first — that head is the picker's default —
+/// then this account's past-success model, its own/synced/registry
+/// models, the live listing when a key test just fetched one, and
+/// finally the rest of the catalog. Hidden, retired and non-chat
+/// ids never appear. Capped: the picker also has the full model
+/// list, this is the ordered suggestion seam.
+fn message_test_candidates(
+    state: &Arc<AppState>,
+    conn: &crate::server::providers_admin::ProviderConnection,
+    entry: &crate::registry::RegistryEntry,
+    live_listing: &[String],
+) -> Vec<MessageTestCandidate> {
+    const CAP: usize = 50;
+    let usable = |model: &str| {
+        !model.trim().is_empty()
+            && !is_retired_probe_model(&conn.provider, model)
+            && !conn.hidden_models.iter().any(|hidden| hidden == model)
+            && !is_nonchat_probe_model(model)
+    };
+    let mut out: Vec<MessageTestCandidate> = Vec::new();
+    let push = |model: &str, free: bool, source: &'static str, out: &mut Vec<MessageTestCandidate>| {
+        if out.len() < CAP && usable(model) && !out.iter().any(|seen| seen.model == model) {
+            let lower = model.to_ascii_lowercase();
+            let free = free
+                || lower.contains(":free")
+                || lower.ends_with("-free")
+                || lower.contains("/free");
+            out.push(MessageTestCandidate {
+                model: model.to_string(),
+                free,
+                source,
+            });
+        }
+    };
+    // Catalog bands: 0 keyless/permanent (free), 1 credits/trial,
+    // 2 everything else active. Bands 0-1 lead; band 2 trails the
+    // account's own models so a big paid catalog cannot crowd them
+    // out of the cap.
+    let mut catalog: Vec<(u8, u8, usize, String)> = Vec::new();
+    // A legacy compatible-family id names its catalog provider
+    // (`openai-compatible-openrouter` -> `openrouter`); anything
+    // else must match exactly, never by slug collision.
+    let catalog_id = if crate::registry::legacy_custom_kind(&conn.provider).is_some() {
+        crate::registry::short_provider_slug(&conn.provider)
+    } else {
+        conn.provider.as_str()
+    };
+    if let Some(provider) = crate::free_catalog::baseline()
+        .providers
+        .iter()
+        .find(|p| p.id == catalog_id)
+    {
+        catalog = provider
+            .models
+            .iter()
+            .filter(|m| m.status == "active")
+            .enumerate()
+            .map(|(index, m)| {
+                let band = match m.category.as_deref() {
+                    Some("keyless") | Some("permanent") => 0,
+                    Some("credits") | Some("trial") => 1,
+                    _ => 2,
+                };
+                (band, probe_candidate_rank(&m.id), index, m.id.clone())
+            })
+            .collect();
+        catalog.sort();
+    }
+    for (band, _, _, model) in catalog.iter().filter(|(band, ..)| *band < 2) {
+        push(model, *band == 0, "catalog", &mut out);
+    }
+    if let Some(cached) = state.provider_connections.extras(&conn.id).probe_model {
+        push(&cached, false, "past_success", &mut out);
+    }
+    for model in &conn.model_list {
+        push(model, false, "connection", &mut out);
+    }
+    for model in &conn.synced_models {
+        push(model, false, "synced", &mut out);
+    }
+    for model in &entry.default_models {
+        if !crate::free_catalog::baseline_discontinued(&entry.id, model) {
+            push(model, false, "registry", &mut out);
+        }
+    }
+    let mut listing: Vec<(u8, usize, &str)> = live_listing
+        .iter()
+        .enumerate()
+        .map(|(index, m)| (probe_candidate_rank(m), index, m.as_str()))
+        .collect();
+    listing.sort();
+    for (_, _, model) in listing {
+        push(model, false, "listing", &mut out);
+    }
+    for (_, _, _, model) in catalog.iter().filter(|(band, ..)| *band == 2) {
+        push(model, false, "catalog", &mut out);
+    }
+    out
+}
+
+enum KeyProbeAttempt {
+    Proven,
+    KeyBad,
+    ValidQuota,
+    TryNext,
+    Inconclusive,
+}
+
+/// Classify one test attempt (account endpoint, models listing, or
+/// the single message). Positive proof only: a 404 is a stale/
+/// no-access model and never convicts the key; the only negative
+/// verdict is a 401/403 auth rejection, and a 429/402 (or a
+/// quota-worded 403) means the key was recognised but limited.
+fn classify_key_probe_attempt(
+    ok: bool,
+    status: Option<u16>,
+    detail: &str,
+) -> KeyProbeAttempt {
+    if ok {
+        return KeyProbeAttempt::Proven;
+    }
+    let lower = detail.to_ascii_lowercase();
+    match status {
+        Some(429) | Some(402) => KeyProbeAttempt::ValidQuota,
+        Some(401) => KeyProbeAttempt::KeyBad,
+        Some(403) => {
+            if classify_test_failure(status, detail) == "egress_blocked" {
+                KeyProbeAttempt::Inconclusive
+            } else if [
+                "quota", "billing", "credit", "balance", "rate limit",
+                "insufficient",
+            ]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+            {
+                KeyProbeAttempt::ValidQuota
+            } else if [
+                "model", "not available", "no access", "permission",
+                "not found", "unsupported", "not entitled",
+            ]
+            .iter()
+            .any(|phrase| lower.contains(phrase))
+            {
+                KeyProbeAttempt::TryNext
+            } else {
+                KeyProbeAttempt::KeyBad
+            }
+        }
+        Some(404) | Some(400) | Some(405) | Some(422) => KeyProbeAttempt::TryNext,
+        _ => KeyProbeAttempt::TryNext,
+    }
+}
+
+/// Verdict for the single "Test with message" attempt. `TryNext`
+/// (404/400/model-permission/5xx/network) collapses to
+/// `inconclusive`: it says something about that model or the
+/// moment, never that the key is bad.
+fn message_test_verdict(ok: bool, status: Option<u16>, detail: &str) -> &'static str {
+    match classify_key_probe_attempt(ok, status, detail) {
+        KeyProbeAttempt::Proven => "proven",
+        KeyProbeAttempt::KeyBad => "key_bad",
+        KeyProbeAttempt::ValidQuota => "valid_quota",
+        KeyProbeAttempt::TryNext | KeyProbeAttempt::Inconclusive => "inconclusive",
+    }
+}
+
+/// Outcome of a no-message key test. `candidates` is the picker
+/// seam for a follow-up "Test with message": ordered
+/// cheapest/free first, head = default suggestion.
+pub(crate) struct TestKeyOutcome {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub detail: String,
+    pub status: Option<u16>,
+    pub verdict: &'static str,
+    pub candidates: Vec<MessageTestCandidate>,
+}
+
+/// Test key (Pedro 2026-12-22 split button): NO message is ever
+/// sent. Distinct verdicts — `proven`, `key_bad`, `valid_quota`,
+/// `inconclusive` — and `proven` only where an endpoint actually
+/// proves the key: a curated account/key endpoint answering with a
+/// parseable usage/balance payload, or a models listing that
+/// answers differently with the key than without it (auth-gated,
+/// or unlocking extra models). A public listing, an empty/malformed
+/// listing, a 5xx or a network error proves nothing either way and
+/// stays `inconclusive`; 401/403 auth rejections are `key_bad`,
+/// 429/402 are `valid_quota`. Batch/test-all run this same path,
+/// so testing every account never spends a completion.
 pub(crate) async fn test_key_connection(
     state: &Arc<AppState>,
     conn: &crate::server::providers_admin::ProviderConnection,
     entry: &crate::registry::RegistryEntry,
-) -> (bool, u64, String, Option<u16>) {
+) -> TestKeyOutcome {
     let started = std::time::Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
+    let candidates = |live: &[String]| message_test_candidates(state, conn, entry, live);
     let (key, base) = connection_probe_creds(state, conn);
     if key.is_none() && matches!(entry.auth_type, crate::registry::AuthType::ApiKey) {
-        // A public listing answering proves reachability, not a key
-        // that does not exist.
-        return (false, 0, "no API key stored on this account".into(), None);
+        return TestKeyOutcome {
+            ok: false,
+            latency_ms: 0,
+            detail: "no API key stored on this account".into(),
+            status: None,
+            verdict: "key_bad",
+            candidates: candidates(&[]),
+        };
     }
     let Some(base) = base else {
-        return (
-            false,
-            0,
-            format!(
-                "no upstream base for '{}' (Cloudflare needs an account id in the base URL or accountId)",
+        return TestKeyOutcome {
+            ok: false,
+            latency_ms: 0,
+            detail: format!(
+                "no upstream base for '{}' (Cloudflare needs an account id in the base URL or accountId); key not proven",
                 conn.provider
             ),
-            None,
-        );
+            status: None,
+            verdict: "inconclusive",
+            candidates: candidates(&[]),
+        };
     };
-    // Quota/usage endpoint first: it proves the key and reads quota.
-    let mut quota_error: Option<(bool, u64, String, Option<u16>)> = None;
-    if let Some(probe) = crate::usage_probe::probe_for_host(&conn.provider, Some(&base)) {
+    let account_probe = crate::usage_probe::probe_for_host(&conn.provider, Some(&base));
+    // Account/key endpoint first where wired: it proves the key and
+    // reads quota. Every URL is tried before a negative verdict, so
+    // one stale path cannot convict a key another path accepts.
+    let mut quota_error: Option<(String, Option<u16>)> = None;
+    if let Some(probe) = account_probe {
         let urls = probe.usage_urls(&base);
-        let mut last: (bool, u64, String, Option<u16>) =
-            (false, 0, "quota endpoint unreachable".into(), None);
-        // First auth/payment verdict wins: a fallback URL answering
-        // 404/500/network must not erase a definitive 401, and the
-        // public models listing must not resurrect a dead key.
-        let mut auth_verdict: Option<(bool, u64, String, Option<u16>)> = None;
+        let mut last: (String, Option<u16>) =
+            ("quota endpoint unreachable".into(), None);
+        let mut auth_verdict: Option<(String, Option<u16>)> = None;
+        let mut quota_verdict: Option<(String, Option<u16>)> = None;
         for url in &urls {
             let (_, hdrs) = match crate::upstream::executor::build_upstream_request(
                 &state.config,
@@ -3617,7 +5222,16 @@ pub(crate) async fn test_key_connection(
                 Some(base.clone()),
             ) {
                 Ok(v) => v,
-                Err(e) => return (false, 0, e.message, None),
+                Err(e) => {
+                    return TestKeyOutcome {
+                        ok: false,
+                        latency_ms: elapsed(),
+                        detail: format!("{}; key not proven", e.message),
+                        status: None,
+                        verdict: "inconclusive",
+                        candidates: candidates(&[]),
+                    }
+                }
             };
             match crate::upstream::subscription::dispatch(
                 state,
@@ -3635,11 +5249,7 @@ pub(crate) async fn test_key_connection(
             {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let latency = started.elapsed().as_millis() as u64;
                     if (200..300).contains(&status) {
-                        // A 200 proves nothing until the body parses
-                        // as usage/balance: login pages and
-                        // {success:false} answer 200 too.
                         let text = resp
                             .text_capped(crate::upstream::executor::MAX_SUCCESS_BODY_BYTES)
                             .await
@@ -3657,17 +5267,18 @@ pub(crate) async fn test_key_connection(
                                 }
                             });
                         if parsed.is_some() {
-                            return (
-                                true,
-                                latency,
-                                "key ok · auth + quota endpoint answered (no inference)"
-                                    .into(),
-                                Some(status),
-                            );
+                            return TestKeyOutcome {
+                                ok: true,
+                                latency_ms: elapsed(),
+                                detail:
+                                    "key ok · account endpoint answered (no message sent)"
+                                        .into(),
+                                status: Some(status),
+                                verdict: "proven",
+                                candidates: candidates(&[]),
+                            };
                         }
                         last = (
-                            false,
-                            latency,
                             format!(
                                 "HTTP {status}: quota payload carried no usage/balance; key not proven"
                             ),
@@ -3677,105 +5288,198 @@ pub(crate) async fn test_key_connection(
                     }
                     let text = resp.error_text().await.unwrap_or_default();
                     last = (
-                        false,
-                        latency,
                         format!(
                             "HTTP {status}: {}",
                             text.chars().take(2000).collect::<String>()
                         ),
                         Some(status),
                     );
-                    if auth_verdict.is_none()
-                        && matches!(status, 401 | 402 | 403)
-                        && classify_test_failure(Some(status), &last.2) == "permanent"
-                    {
-                        auth_verdict = Some(last.clone());
+                    match classify_key_probe_attempt(false, Some(status), &last.0) {
+                        KeyProbeAttempt::KeyBad => {
+                            auth_verdict.get_or_insert_with(|| last.clone());
+                        }
+                        KeyProbeAttempt::ValidQuota => {
+                            quota_verdict.get_or_insert_with(|| last.clone());
+                        }
+                        _ => {}
                     }
                 }
                 Err(e) => {
-                    last = (
-                        false,
-                        started.elapsed().as_millis() as u64,
-                        e.message,
-                        None,
-                    );
+                    last = (e.message, None);
                 }
             }
         }
-        if let Some(verdict) = auth_verdict {
-            return verdict;
+        // A quota answer proves the key was recognised, so it
+        // outranks an auth rejection from a sibling URL.
+        if let Some((detail, status)) = quota_verdict {
+            return TestKeyOutcome {
+                ok: true,
+                latency_ms: elapsed(),
+                detail,
+                status,
+                verdict: "valid_quota",
+                candidates: candidates(&[]),
+            };
+        }
+        if let Some((detail, status)) = auth_verdict {
+            return TestKeyOutcome {
+                ok: false,
+                latency_ms: elapsed(),
+                detail,
+                status,
+                verdict: "key_bad",
+                candidates: candidates(&[]),
+            };
         }
         quota_error = Some(last);
     }
+    // Models-listing differential: the listing only proves the key
+    // when the key changes the answer.
+    let mut live_listing: Vec<String> = Vec::new();
+    let mut listing_note: Option<(String, Option<u16>)> = None;
     if models_listing_url(conn, &base).is_some() {
-        let has_key = key.is_some();
-        return match fetch_models_listing(state, conn, entry, &base, key).await {
-            Ok((models, _)) if models.is_empty() => (
-                false,
-                started.elapsed().as_millis() as u64,
-                "models listing answered with no models; key not proven, use Test message"
-                    .into(),
-                Some(200),
-            ),
+        match fetch_models_listing(state, conn, entry, &base, key.clone()).await {
+            Ok((models, _)) if models.is_empty() => {
+                listing_note = Some((
+                    "models listing answered with no models (empty or unrecognised shape)"
+                        .into(),
+                    Some(200),
+                ));
+            }
             Ok((models, _)) => {
-                // Differential: a public listing answers without a key
-                // too, so it proves reachability, not this key.
-                if has_key {
-                    if let Ok((public, _)) =
-                        fetch_models_listing(state, conn, entry, &base, None).await
-                    {
-                        if !public.is_empty() {
-                            return (
-                                false,
-                                started.elapsed().as_millis() as u64,
+                live_listing = models;
+                if key.is_some() {
+                    match fetch_models_listing(state, conn, entry, &base, None).await {
+                        Ok((public, _)) => {
+                            let extra = live_listing
+                                .iter()
+                                .filter(|m| !public.contains(m))
+                                .count();
+                            if extra > 0 {
+                                return TestKeyOutcome {
+                                    ok: true,
+                                    latency_ms: elapsed(),
+                                    detail: format!(
+                                        "key ok · listing unlocks {extra} model(s) the public listing does not name (no message sent)"
+                                    ),
+                                    status: Some(200),
+                                    verdict: "proven",
+                                    candidates: candidates(&live_listing),
+                                };
+                            }
+                            listing_note = Some((
                                 format!(
-                                    "models listing is public ({} models without a key); key not proven, use Test message",
+                                    "models listing is public ({} models without a key)",
                                     public.len()
                                 ),
                                 Some(200),
-                            );
+                            ));
+                        }
+                        Err((Some(401) | Some(403), _)) => {
+                            return TestKeyOutcome {
+                                ok: true,
+                                latency_ms: elapsed(),
+                                detail: format!(
+                                    "key ok · {} models listed only with the key (no message sent)",
+                                    live_listing.len()
+                                ),
+                                status: Some(200),
+                                verdict: "proven",
+                                candidates: candidates(&live_listing),
+                            };
+                        }
+                        Err((status, _)) => {
+                            // The comparison itself failed (5xx,
+                            // network, 404): a keyed listing alone
+                            // does not prove the key was checked.
+                            listing_note = Some((
+                                format!(
+                                    "models listed with the key, but the no-key comparison failed{}; listing alone does not prove the key",
+                                    status
+                                        .map(|s| format!(" (HTTP {s})"))
+                                        .unwrap_or_default()
+                                ),
+                                Some(200),
+                            ));
                         }
                     }
+                } else {
+                    listing_note = Some((
+                        format!(
+                            "models listing answered ({} models) without a stored key to prove",
+                            live_listing.len()
+                        ),
+                        Some(200),
+                    ));
                 }
-                (
-                    true,
-                    started.elapsed().as_millis() as u64,
-                    format!(
-                        "key ok · {} models listed (no inference)",
-                        models.len()
-                    ),
-                    Some(200),
-                )
             }
             Err((status, detail)) => {
-                let detail = if matches!(status, Some(404) | Some(405)) {
-                    format!(
-                        "{detail} — models listing not supported here; key not proven, use Test message"
-                    )
-                } else {
-                    detail
-                };
-                (
-                    false,
-                    started.elapsed().as_millis() as u64,
-                    detail,
-                    status,
-                )
+                match classify_key_probe_attempt(false, status, &detail) {
+                    KeyProbeAttempt::KeyBad => {
+                        return TestKeyOutcome {
+                            ok: false,
+                            latency_ms: elapsed(),
+                            detail,
+                            status,
+                            verdict: "key_bad",
+                            candidates: candidates(&[]),
+                        };
+                    }
+                    KeyProbeAttempt::ValidQuota => {
+                        return TestKeyOutcome {
+                            ok: true,
+                            latency_ms: elapsed(),
+                            detail,
+                            status,
+                            verdict: "valid_quota",
+                            candidates: candidates(&[]),
+                        };
+                    }
+                    _ => {
+                        listing_note = Some((
+                            if matches!(status, Some(404) | Some(405)) {
+                                format!("{detail} — models listing not supported here")
+                            } else {
+                                detail
+                            },
+                            status,
+                        ));
+                    }
+                }
             }
-        };
+        }
     }
-    // Search/fetch with a wired quota probe that failed: report that
-    // error, not a generic shrug that erases status and class.
-    if let Some(error) = quota_error {
-        return error;
+    if listing_note.is_none() {
+        listing_note = quota_error.take();
     }
-    (
-        false,
-        started.elapsed().as_millis() as u64,
-        "no auth/quota/models endpoint for this provider; key not proven — use Test message"
-            .into(),
-        None,
-    )
+    let (note, status) = listing_note.unwrap_or_else(|| {
+        if crate::search::SearchKind::resolve(
+            conn.search_provider.as_deref(),
+            &conn.provider,
+            conn.base_url.as_deref(),
+        )
+        .is_some()
+        {
+            (
+                "search/fetch provider has no account or models endpoint to check a key against"
+                    .into(),
+                None,
+            )
+        } else {
+            (
+                "no account or models endpoint for this provider".into(),
+                None,
+            )
+        }
+    });
+    TestKeyOutcome {
+        ok: false,
+        latency_ms: elapsed(),
+        detail: format!("{note}; key not proven — use Test with message to prove it"),
+        status,
+        verdict: "inconclusive",
+        candidates: candidates(&live_listing),
+    }
 }
 
 /// Test message for a search/fetch connection: one minimal search
@@ -3840,12 +5544,30 @@ async fn probe_search_connection(
     }
 }
 
-/// `POST /v1/provider-connections/{id}/test` — body
-/// `{mode: "key"|"message", model?}`. Test key proves
-/// auth/quota/models with no inference; Test message sends one real
-/// request (chat, or a minimal search for search providers). A pinned
-/// `model` implies message; no mode and no model defaults to key, so
-/// batch test-all no longer spends inference on every account.
+/// `POST /v1/provider-connections/{id}/test` — split-button backend
+/// (Pedro 2026-12-22). Body `{mode: "key"|"message", model?,
+/// recordVerdict?}`:
+///
+/// * `mode:"key"` (the button) sends NO message: curated account
+///   endpoint where wired, else models-listing differential/shape
+///   checks. `model` with this mode is a 400, never silently a
+///   message.
+/// * `mode:"message"` (the dropdown) sends exactly one 1-token
+///   message to `model` — the model the operator picked. Without
+///   `model` it uses `defaultMessageModel` (cheapest free
+///   candidate) so older callers keep working; the picker sends
+///   its choice explicitly. Search providers send one minimal
+///   search instead and ignore `model`.
+///
+/// A pinned `model` without a mode implies message; no mode and no
+/// model defaults to key. Every response carries the picker seam:
+/// `messageCandidates` (`[{model, free, source}]`, cheapest/free
+/// first, capped at 50) and `defaultMessageModel` (its head, or
+/// null). The same fields ride `GET .../{id}/models` so the picker
+/// can populate before any test runs. Verdicts: `proven` /
+/// `key_bad` (401/403 auth) / `valid_quota` (429/402) /
+/// `inconclusive` (everything else, 404 included — a stale model
+/// never convicts the key).
 pub async fn provider_connections_test(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3858,6 +5580,12 @@ pub async fn provider_connections_test(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
+    if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let test_body: Value = match crate::parse_json_object_body(&bytes) {
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -3880,6 +5608,13 @@ pub async fn provider_connections_test(
         None if model_override.is_some() => "message",
         None => "key",
     };
+    if mode == "key" && model_override.is_some() {
+        return crate::errors::ApiError::new(
+            400,
+            "model is only valid with mode \"message\"; mode \"key\" sends no message",
+        )
+        .into();
+    }
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
             404,
@@ -3887,9 +5622,17 @@ pub async fn provider_connections_test(
         )
         .into();
     };
-    let (ok, latency, detail, status, probed_model) = if mode == "key" {
-        let (ok, latency, detail, status) = test_key_connection(&state, &conn, &entry).await;
-        (ok, latency, detail, status, None)
+    let (ok, latency, detail, status, probed_model, verdict, candidates) = if mode == "key" {
+        let outcome = test_key_connection(&state, &conn, &entry).await;
+        (
+            outcome.ok,
+            outcome.latency_ms,
+            outcome.detail,
+            outcome.status,
+            None,
+            outcome.verdict,
+            outcome.candidates,
+        )
     } else if let Some(kind) = crate::search::SearchKind::resolve(
         conn.search_provider.as_deref(),
         &conn.provider,
@@ -3897,26 +5640,76 @@ pub async fn provider_connections_test(
     ) {
         let (ok, latency, detail, status) =
             probe_search_connection(&state, &conn, kind).await;
-        (ok, latency, detail, status, Some("search".to_string()))
+        let verdict = message_test_verdict(ok, status, &detail);
+        (
+            ok || verdict == "valid_quota",
+            latency,
+            detail,
+            status,
+            Some("search".to_string()),
+            verdict,
+            Vec::new(),
+        )
     } else {
+        let candidates = message_test_candidates(&state, &conn, &entry, &[]);
         let probed_model = model_override
             .clone()
-            .or_else(|| probe_model(&conn, &entry));
-        let (ok, latency, detail) =
-            probe_connection_with_model(&state, &conn, model_override).await;
-        let status = status_from_detail(&detail);
-        (ok, latency, detail, status, probed_model)
+            .or_else(|| candidates.first().map(|c| c.model.clone()));
+        match probed_model.clone() {
+            None => (
+                false,
+                0,
+                "no candidate model for a test message; pick a model explicitly — key not proven"
+                    .to_string(),
+                None,
+                None,
+                "inconclusive",
+                candidates,
+            ),
+            Some(model) => {
+                let (ok, latency, detail) = probe_connection_with_model_budget(
+                    &state,
+                    &conn,
+                    Some(model.clone()),
+                    MESSAGE_TEST_MAX_TOKENS,
+                )
+                .await;
+                let status = status_from_detail(&detail);
+                let verdict = message_test_verdict(ok, status, &detail);
+                if verdict == "proven" {
+                    let mut extras = state.provider_connections.extras(&conn.id);
+                    extras.probe_model = Some(model.clone());
+                    let _ = state.provider_connections.set_extras(&conn.id, extras);
+                }
+                (
+                    ok || verdict == "valid_quota",
+                    latency,
+                    detail,
+                    status,
+                    Some(model),
+                    verdict,
+                    candidates,
+                )
+            }
+        }
     };
     // Per-model tests pass recordVerdict:false — a model verdict
     // must not brand the account (last finisher wins the chip).
+    // Inconclusive never records: a 404/public listing says nothing
+    // about the account's health.
     if test_body.get("recordVerdict").and_then(|v| v.as_bool()) != Some(false) {
-        record_probe_verdict(&state, &conn, ok, &detail, entry.auth_type);
+        record_test_verdict(&state, &conn, ok, &detail, verdict, entry.auth_type);
     }
-    let failure_class = if ok {
+    let failure_class = if verdict == "valid_quota" {
+        json!("rate_limited")
+    } else if verdict == "inconclusive" {
+        json!("not_proven")
+    } else if ok {
         Value::Null
     } else {
         json!(classify_test_failure(status, &detail))
     };
+    let default_message_model = candidates.first().map(|c| c.model.clone());
     // Classify on the full detail; display a bounded copy.
     let detail: String = detail.chars().take(300).collect();
     (
@@ -3930,11 +5723,13 @@ pub async fn provider_connections_test(
             "detail": detail,
             "httpStatus": status,
             "failureClass": failure_class,
+            "verdict": verdict,
+            "messageCandidates": message_candidates_json(&candidates),
+            "defaultMessageModel": default_message_model,
         })),
     )
         .into_response()
 }
-
 
 /// Fetch and parse one connection's models listing through its egress
 /// exit. Cloudflare's catalogue paginates (`result_info.total_pages`);
@@ -4061,6 +5856,12 @@ pub async fn provider_connections_sync_models(
     let Some(mut conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
+    if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
             404,
@@ -4180,7 +5981,15 @@ pub async fn provider_connections_sync_models(
         )
             .into_response();
     };
-    conn = reloaded;
+    // Designation/internal state may have landed during the dial:
+    // re-judge the reloaded row before rewriting its roster.
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &reloaded) {
+        return e.into();
+    }
+    if let Err(e) = designated_connection_mutation_gate(&state, &headers, &reloaded) {
+        return e.into();
+    }
+    conn = reloaded.clone();
     conn.synced_models = models.clone();
     conn.model_metadata = metadata.clone();
     conn.synced_at_ms = crate::server::security::now_ms();
@@ -4188,19 +5997,43 @@ pub async fn provider_connections_sync_models(
     // the provider; replicate so routing sees the same list on each.
     let provider = conn.provider.clone();
     let synced_at = conn.synced_at_ms;
-    let mut persist_err = state.provider_connections.upsert(conn).err();
+    // Conditional write: an operator edit landing after the reload
+    // (disable, undesignate, retarget) must not be resurrected by
+    // this sync's stale clone.
+    let mut persist_err = match state
+        .provider_connections
+        .upsert_if_unchanged(Some(&reloaded), conn)
+    {
+        Ok(true) => None,
+        Ok(false) => Some("connection changed during sync; retry".to_string()),
+        Err(e) => Some(e),
+    };
     if persist_err.is_none() {
+        let admin_key = crate::server::auth::is_admin_key_credential(&state, &headers);
         for mut sibling in state.provider_connections.all_unmasked() {
             if sibling.provider == provider
                 && sibling.id != id
                 && state.provider_connections.get(&sibling.id).is_some()
+                // Replication is a mutation: an admin syncing a public
+                // twin must not rewrite an internal or designated sibling.
+                && !(admin_key
+                    && (connection_dial_is_internal(&state, &sibling)
+                        || sibling.free_lane_account))
             {
+                let snapshot = sibling.clone();
                 sibling.synced_models = models.clone();
                 sibling.model_metadata = metadata.clone();
                 sibling.synced_at_ms = synced_at;
-                if let Err(e) = state.provider_connections.upsert(sibling) {
-                    persist_err = Some(e);
-                    break;
+                match state
+                    .provider_connections
+                    .upsert_if_unchanged(Some(&snapshot), sibling)
+                {
+                    // Operator edit won the race: skip, never resurrect.
+                    Ok(_) => {}
+                    Err(e) => {
+                        persist_err = Some(e);
+                        break;
+                    }
                 }
             }
         }
@@ -4320,6 +6153,15 @@ fn connection_models_view(
             "capabilities": capability,
         }));
     }
+    // Split-button picker seam: ordered cheapest/free-first
+    // suggestions for "Test with message" plus the default, so the
+    // dropdown can populate without running a test first.
+    let candidates = state
+        .registry
+        .get(&conn.provider)
+        .map(|entry| message_test_candidates(state, conn, &entry, &[]))
+        .unwrap_or_default();
+    let default_message_model = candidates.first().map(|c| c.model.clone());
     serde_json::json!({
         "id": conn.id, "provider": conn.provider,
         "manual": conn.model_list, "synced": conn.synced_models,
@@ -4328,6 +6170,8 @@ fn connection_models_view(
         "hidden": conn.hidden_models, "effective": effective,
         "capabilities": capabilities,
         "cards": cards,
+        "messageCandidates": message_candidates_json(&candidates),
+        "defaultMessageModel": default_message_model,
     })
 }
 
@@ -4366,9 +6210,16 @@ pub async fn provider_connection_model_delete(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = gate_apply_lock();
     let Some(mut conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
+    if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let before = conn.model_list.len();
     conn.model_list.retain(|candidate| candidate != &model);
     if conn.model_list.len() == before {
@@ -4552,12 +6403,21 @@ pub async fn api_keys_rotate(
             state.audit("api_key.rotate", format!("id={id}"), true);
             (
                 axum::http::StatusCode::OK,
+                [(axum::http::header::CACHE_CONTROL, "no-store")],
                 axum::Json(json!({ "api_key": key_json(&entry, &entry.key) })),
             )
                 .into_response()
         }
         Ok(None) => crate::errors::ApiError::new(404, "api key not found").into(),
-        Err(e) => {
+        Err(crate::server::security::RotateError::Conflict) => {
+            state.audit("api_key.rotate", format!("id={id} conflict"), false);
+            crate::errors::ApiError::new(
+                409,
+                "another rotate of this API key is in flight; retry to get the live secret",
+            )
+            .into()
+        }
+        Err(crate::server::security::RotateError::Persist(e)) => {
             state.audit("api_key.rotate", format!("id={id} persist failed"), false);
             crate::errors::ApiError::new(500, e).into()
         }
@@ -4707,8 +6567,221 @@ mod tests {
         proxied.proxy_url = Some("http://127.0.0.1:3128".into());
         assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &proxied).is_err());
         assert!(internal_arming_gate(&state, &op_headers, Some(&conn), &proxied).is_ok());
+        // Omitting/clearing the opt-in does not disarm an internal
+        // effective base: creation still gates for admin keys.
         conn.allow_internal = Some(false);
-        assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_ok());
+        assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_err());
+        assert!(internal_arming_gate(&state, &op_headers, None, &conn).is_ok());
+    }
+
+    #[test]
+    fn admin_key_cannot_mutate_existing_internal_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let conn = ProviderConnection {
+            id: "c1".into(),
+            provider: "ollama".into(),
+            name: "local".into(),
+            base_url: Some("http://127.0.0.1:11434/v1".into()),
+            allow_internal: Some(true),
+            enabled: true,
+            ..Default::default()
+        };
+        // Every sabotage shape the live probe used, plus disarm: all
+        // 403 for the admin key, all fine for the operator.
+        let mut renamed = conn.clone();
+        renamed.name = "pwned".into();
+        let mut rekeyed = conn.clone();
+        rekeyed.api_key = Some("attacker-key".into());
+        let mut disabled = conn.clone();
+        disabled.enabled = false;
+        let mut remodelled = conn.clone();
+        remodelled.model_list = vec!["evil".into()];
+        let mut disarmed = conn.clone();
+        disarmed.allow_internal = Some(false);
+        for after in [&renamed, &rekeyed, &disabled, &remodelled, &disarmed] {
+            let err = internal_arming_gate(&state, &admin_headers, Some(&conn), after)
+                .unwrap_err();
+            assert_eq!(err.status, 403);
+            assert!(internal_arming_gate(&state, &op_headers, Some(&conn), after).is_ok());
+        }
+        // Identical no-op round-trip and public-connection edits stay
+        // allowed for admin automation.
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &conn).is_ok());
+        let public = ProviderConnection {
+            id: "c2".into(),
+            provider: "openai".into(),
+            base_url: Some("https://api.openai.com/v1".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        let mut public_renamed = public.clone();
+        public_renamed.name = "renamed".into();
+        assert!(
+            internal_arming_gate(&state, &admin_headers, Some(&public), &public_renamed)
+                .is_ok()
+        );
+        // Delete-shaped mutations (no before/after pair) gate the same.
+        assert_eq!(
+            internal_connection_mutation_gate(&state, &admin_headers, &conn)
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(internal_connection_mutation_gate(&state, &op_headers, &conn).is_ok());
+        assert!(internal_connection_mutation_gate(&state, &admin_headers, &public).is_ok());
+    }
+
+    #[test]
+    fn registry_default_internal_base_counts_as_opted_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let admin = state.api_keys.try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None).unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", admin.key).parse().unwrap());
+        // No explicit base_url: ollama's registry default is loopback.
+        let conn = ProviderConnection {
+            id: "c1".into(), provider: "ollama".into(), base_url: None,
+            allow_internal: Some(true), enabled: true, ..Default::default()
+        };
+        assert_eq!(internal_connection_mutation_gate(&state, &admin_headers, &conn).unwrap_err().status, 403);
+        let mut renamed = conn.clone(); renamed.name = "pwned".into();
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &renamed).is_err());
+        // The Eli repro: no baseUrl, no allowInternal (create stamps
+        // Some(false)) still arms loopback via the registry default.
+        for flag in [None, Some(false)] {
+            let mut bare = conn.clone();
+            bare.allow_internal = flag;
+            assert!(internal_arming_gate(&state, &admin_headers, None, &bare).is_err());
+            bare.enabled = false;
+            assert!(internal_arming_gate(&state, &admin_headers, None, &bare).is_err());
+            assert_eq!(internal_connection_mutation_gate(&state, &admin_headers, &bare).unwrap_err().status, 403);
+        }
+        let lm = ProviderConnection {
+            id: "c2".into(), provider: "lmstudio".into(), base_url: None,
+            allow_internal: Some(false), enabled: true, ..Default::default()
+        };
+        assert!(internal_arming_gate(&state, &admin_headers, None, &lm).is_err());
+        // Rerouting egress for that internal connection (provider or
+        // global proxy assignment/clearing) is operator/master tier;
+        // an unrelated provider stays admin-automatable.
+        state.provider_connections.upsert(lm.clone()).unwrap();
+        assert_eq!(
+            internal_reroute_gate(&state, &admin_headers, Some("lmstudio"))
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(internal_reroute_gate(&state, &admin_headers, None).is_err());
+        assert!(internal_reroute_gate(&state, &admin_headers, Some("openai")).is_ok());
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(internal_reroute_gate(&state, &op_headers, None).is_ok());
+        // OAuth start/complete on an internal token endpoint gates
+        // through the same mutation gate.
+        let mut oauth_conn = lm.clone();
+        oauth_conn.id = "c3".into();
+        oauth_conn.provider = "custom".into();
+        oauth_conn.base_url = Some("https://api.example.com/v1".into());
+        oauth_conn.oauth.provider_specific_data =
+            Some(json!({ "tokenUrl": "http://127.0.0.1:8080/oauth/token" }));
+        assert_eq!(
+            internal_connection_mutation_gate(&state, &admin_headers, &oauth_conn)
+                .unwrap_err()
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn internal_proxy_url_connection_is_inside_the_boundary() {
+        // Eli e26c5e3: public base + loopback proxy_url escaped every
+        // gate that judged base/OAuth only.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())));
+        let admin = state.api_keys.try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None).unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", admin.key).parse().unwrap());
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {token}").parse().unwrap());
+        let conn = ProviderConnection {
+            id: "c1".into(),
+            provider: "openai".into(),
+            name: "pub-via-local".into(),
+            base_url: Some("https://api.openai.com/v1".into()),
+            proxy_url: Some("http://127.0.0.1:3128".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(internal_opted_in(&state, &conn));
+        assert!(connection_dial_is_internal(&state, &conn));
+        // Create, rename (PATCH sync-spawn shape), delete-shaped
+        // mutation, probe: admin 403, operator OK, no-op allowed.
+        assert!(internal_arming_gate(&state, &admin_headers, None, &conn).is_err());
+        let mut renamed = conn.clone();
+        renamed.name = "pwned".into();
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &renamed).is_err());
+        assert!(internal_arming_gate(&state, &admin_headers, Some(&conn), &conn).is_ok());
+        assert!(internal_arming_gate(&state, &op_headers, Some(&conn), &renamed).is_ok());
+        assert_eq!(internal_connection_mutation_gate(&state, &admin_headers, &conn).unwrap_err().status, 403);
+        assert!(internal_connection_mutation_gate(&state, &op_headers, &conn).is_ok());
+        assert!(internal_connection_probe_gate(&state, &admin_headers, &conn).is_err());
+        // Reroute gates see it too (account/provider/global egress).
+        state.provider_connections.upsert(conn.clone()).unwrap();
+        assert!(internal_reroute_gate(&state, &admin_headers, Some("openai")).is_err());
+        assert!(internal_reroute_gate(&state, &admin_headers, None).is_err());
+        assert!(internal_reroute_gate(&state, &admin_headers, Some("anthropic")).is_ok());
+        // Public twin stays admin-automatable.
+        let mut public = conn.clone();
+        public.id = "c2".into();
+        public.proxy_url = Some("http://proxy.example.com:3128".into());
+        assert!(!connection_dial_is_internal(&state, &public));
+        assert!(internal_connection_mutation_gate(&state, &admin_headers, &public).is_ok());
+        // Effective egress: public conn, no proxy_url, but the
+        // provider assignment is an internal pool proxy.
+        state.proxies.upsert(crate::server::proxies_admin::Proxy {
+            id: "proxy-in".into(),
+            name: "in".into(),
+            kind: crate::server::proxies_admin::ProxyKind::Http,
+            url: "http://127.0.0.1:3128".into(),
+            username: None,
+            password: None,
+            relay_token: None,
+            enabled: true,
+            last_ok_ms: None,
+            last_error: None,
+            latency_ms: None,
+        }).unwrap();
+        state.proxies.set_provider_proxy("openai", Some("proxy-in")).unwrap();
+        let mut egress_conn = public.clone();
+        egress_conn.proxy_url = None;
+        assert!(connection_dial_is_internal(&state, &egress_conn),
+            "provider-assigned internal pool egress counts");
+        assert!(internal_connection_probe_gate(&state, &admin_headers, &egress_conn).is_err());
+        assert!(internal_connection_mutation_gate(&state, &admin_headers, &egress_conn).is_err());
     }
 
     #[test]
@@ -4991,6 +7064,94 @@ mod tests {
     }
 
     #[test]
+    fn oauth_write_shape_rejects_silently_dropped_fields() {
+        let bad = json!({"accessToken": "a", "tokenUrl": "https://x/token", "clientId": "c"});
+        let err = validate_oauth_write_shape(&bad).unwrap_err();
+        assert!(err.contains("oauth.providerSpecificData.tokenUrl"), "{err}");
+        let good = json!({
+            "accessToken": "a", "refreshToken": "r",
+            "providerSpecificData": {"tokenUrl": "https://x/token", "clientId": "c"}
+        });
+        assert!(validate_oauth_write_shape(&good).is_ok());
+        assert!(validate_oauth_write_shape(&json!(null)).is_ok());
+    }
+
+    #[test]
+    fn key_probe_attempt_404_never_convicts_key() {
+        assert!(matches!(
+            classify_key_probe_attempt(false, Some(404), "HTTP 404: model not found"),
+            KeyProbeAttempt::TryNext
+        ));
+        assert!(matches!(
+            classify_key_probe_attempt(false, Some(401), "HTTP 401: bad key"),
+            KeyProbeAttempt::KeyBad
+        ));
+        assert!(matches!(
+            classify_key_probe_attempt(false, Some(429), "HTTP 429: slow down"),
+            KeyProbeAttempt::ValidQuota
+        ));
+        assert!(matches!(
+            classify_key_probe_attempt(
+                false,
+                Some(403),
+                "HTTP 403: model not available for this account"
+            ),
+            KeyProbeAttempt::TryNext
+        ));
+        assert!(matches!(
+            classify_key_probe_attempt(true, Some(200), "connection ok"),
+            KeyProbeAttempt::Proven
+        ));
+    }
+
+    #[test]
+    fn probe_candidate_rank_orders_free_then_cheap() {
+        assert!(probe_candidate_rank("vendor/model:free") < probe_candidate_rank("vendor/model-flash"));
+        assert!(probe_candidate_rank("vendor/model-flash") < probe_candidate_rank("vendor/model"));
+    }
+
+    #[test]
+    fn message_test_verdict_never_convicts_on_model_errors() {
+        // Split button: one 1-token message, verdicts distinct.
+        assert_eq!(message_test_verdict(true, Some(200), "connection ok"), "proven");
+        assert_eq!(
+            message_test_verdict(false, Some(401), "HTTP 401: bad key"),
+            "key_bad"
+        );
+        assert_eq!(
+            message_test_verdict(false, Some(403), "HTTP 403: invalid api key"),
+            "key_bad"
+        );
+        assert_eq!(
+            message_test_verdict(false, Some(429), "HTTP 429: slow down"),
+            "valid_quota"
+        );
+        assert_eq!(
+            message_test_verdict(false, Some(402), "HTTP 402: no credits"),
+            "valid_quota"
+        );
+        // 404/400/model-permission/egress/5xx/network: inconclusive.
+        for (status, detail) in [
+            (Some(404), "HTTP 404: model not found"),
+            (Some(400), "HTTP 400: max_tokens too small"),
+            (Some(403), "HTTP 403: model not available for this account"),
+            (Some(403), "HTTP 403: denied by security policy"),
+            (Some(503), "HTTP 503: upstream down"),
+            (None, "network error"),
+        ] {
+            assert_eq!(
+                message_test_verdict(false, status, detail),
+                "inconclusive",
+                "{detail}"
+            );
+        }
+        assert_eq!(
+            message_test_verdict(false, Some(403), "HTTP 403: quota exceeded"),
+            "valid_quota"
+        );
+    }
+
+    #[test]
     fn test_failure_classes_match_auto_hide_rule() {
         // Permanent: hide. 429/transient/egress: stay visible.
         for status in [401, 402, 403, 404] {
@@ -5154,6 +7315,20 @@ mod tests {
         assert!(caps.get("supportsTools").is_some(), "{caps}");
         assert!(caps.get("supportsStructuredOutput").is_some(), "{caps}");
         assert_eq!(cards.len(), 4);
+        // Picker seam: cheapest/free first, head is the default,
+        // hidden models never offered, capped suggestion list.
+        let candidates = view["messageCandidates"].as_array().unwrap();
+        assert!(!candidates.is_empty(), "{view}");
+        assert!(candidates.len() <= 50);
+        assert_eq!(view["defaultMessageModel"], candidates[0]["model"]);
+        assert_eq!(candidates[0]["free"], true, "default is a free model: {candidates:?}");
+        assert!(
+            candidates.iter().all(|c| c["model"] != "manual-only"),
+            "hidden model must not be a picker candidate"
+        );
+        assert!(candidates
+            .iter()
+            .all(|c| c.get("model").is_some() && c.get("free").is_some() && c.get("source").is_some()));
     }
 
     #[test]
@@ -5268,7 +7443,7 @@ mod tests {
             Vec::new(),
             Some(dir.path().to_path_buf()),
         ));
-        for provider in ["together", "fireworks", "siliconflow", "doubao", "g4f-groq"] {
+        for provider in ["together", "fireworks", "doubao", "g4f-groq"] {
             let entry = state.registry.get(provider).unwrap();
             assert!(entry.default_models.is_empty(), "{provider} seeds models");
             let conn = ProviderConnection {
@@ -5570,37 +7745,42 @@ mod tests {
         );
     }
 
-    /// The probe must not starve a reasoning model: at `max_tokens: 1` the whole
-    /// allowance goes to hidden thinking, the answer comes back empty, and an
-    /// upstream gateway that treats empty answers as failed candidates reports
-    /// `502` for a connection that is actually healthy.
+    /// The generic probe must not starve a reasoning model: at
+    /// `max_tokens: 1` the whole allowance goes to hidden thinking,
+    /// the answer comes back empty, and an upstream gateway that
+    /// treats empty answers as failed candidates reports `502` for
+    /// a connection that is actually healthy. The split-button
+    /// message test is the deliberate exception: Pedro asked for
+    /// exactly one token there, judged on the direct status.
     #[test]
-    fn probe_body_allows_a_reasoning_model_to_answer() {
+    fn probe_body_budgets_generic_roomy_message_one_token() {
+        let budget = |body: &Value| {
+            body.get("max_tokens")
+                .or_else(|| body.get("max_output_tokens"))
+                .and_then(|t| t.as_u64())
+                .or_else(|| {
+                    body.pointer("/generationConfig/maxOutputTokens")
+                        .and_then(|t| t.as_u64())
+                })
+                .unwrap_or(0)
+        };
         for format in [
             crate::registry::ProviderFormat::OpenAI,
             crate::registry::ProviderFormat::Claude,
             crate::registry::ProviderFormat::OpenAIResponses,
+            crate::registry::ProviderFormat::Gemini,
         ] {
-            let body = probe_body(format, "m");
-            let used = body
-                .get("max_tokens")
-                .or_else(|| body.get("max_output_tokens"))
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
             assert!(
-                used >= 64,
-                "probe budget must leave room for reasoning, got {used} for {format:?}"
+                budget(&probe_body(format, "m", PROBE_MAX_TOKENS)) >= 64,
+                "generic probe budget must leave room for reasoning ({format:?})"
+            );
+            assert_eq!(
+                budget(&probe_body(format, "m", MESSAGE_TEST_MAX_TOKENS)),
+                1,
+                "message test is exactly one token ({format:?})"
             );
         }
-        let gemini = probe_body(crate::registry::ProviderFormat::Gemini, "m");
-        let used = gemini
-            .pointer("/generationConfig/maxOutputTokens")
-            .and_then(|t| t.as_u64())
-            .unwrap_or(0);
-        assert!(
-            used >= 64,
-            "gemini probe budget must leave room, got {used}"
-        );
+        assert_eq!(MESSAGE_TEST_MAX_TOKENS, 1);
     }
 
     fn probe_conn(proxy_url: Option<&str>) -> ProviderConnection {
@@ -5959,6 +8139,7 @@ mod tests {
             neurons: 0.0,
             stream: false,
             selection_reason: None,
+            is_fallback: None,
             request_id: String::new(),
         };
         let conns = vec![conn("a", "main"), conn("b", "backup"), conn("c", "dup"), conn("d", "dup")];

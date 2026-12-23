@@ -53,6 +53,15 @@ pub struct ApiKeyEntry {
     pub allowed_models: Vec<String>,
     #[serde(default)]
     pub allowed_combos: Vec<String>,
+    /// Per-key provider access (Bifrost-style deny-by-default when set):
+    /// empty = every provider (back-compat for pre-existing keys);
+    /// non-empty = only these provider ids may serve this key, whatever
+    /// model/combo was named. Independent of `model_access_mode`: with
+    /// mode "all" it restricts providers only; with "restricted" both
+    /// scopes must admit (intersection). Enforced even for admin-role
+    /// keys — an explicitly set list is never inert scope.
+    #[serde(default)]
+    pub allowed_providers: Vec<String>,
     #[serde(default, alias = "role")]
     pub role: String,
     #[serde(default = "default_key_enabled")]
@@ -117,6 +126,22 @@ impl ApiKeyEntry {
             && !self.is_expired_at(now)
             && !self.key.contains("****")
             && !self.key.contains("\u{2022}\u{2022}")
+    }
+
+    /// Provider-access verdict for one candidate/provider id. Empty
+    /// list admits all; a non-empty list is deny-by-default. Matching
+    /// is case-insensitive, tolerates a trailing `/*` or `/` on the
+    /// stored entry, treats `*` as all, and treats the free-lane
+    /// spellings (`opencode` / `opencode-zen`) as one provider.
+    pub fn provider_access_allows(&self, provider: &str) -> bool {
+        if self.allowed_providers.is_empty() {
+            return true;
+        }
+        let wanted = canonical_provider_id(provider);
+        self.allowed_providers.iter().any(|allowed| {
+            let allowed = allowed.trim();
+            allowed == "*" || canonical_provider_id(allowed) == wanted
+        })
     }
 
     fn roll_spend_windows(&mut self, now_ms: u128) {
@@ -353,6 +378,52 @@ pub fn reset_password(data_dir: &std::path::Path, new_password: &str) -> std::io
     Ok(rec)
 }
 
+/// Who a login attempt is counted against. A plain IP is the common
+/// case; the two proxy buckets exist so a forwarded request whose
+/// client cannot be named never collapses onto the operator's own
+/// (loopback peer) bucket and locks the operator out:
+///
+/// - `UnparseableProxy`: a trusted proxy forwarded a client header
+///   that does not parse (garbage/empty/obfuscated). Rotating junk
+///   locks this bucket, nobody else.
+/// - `ProxiedUnknown`: proxy indication headers are present but none
+///   names a client IP (e.g. only `Via`/`X-Forwarded-Host`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoginIdentity {
+    Ip(std::net::IpAddr),
+    UnparseableProxy,
+    ProxiedUnknown,
+}
+
+impl From<std::net::IpAddr> for LoginIdentity {
+    fn from(ip: std::net::IpAddr) -> Self {
+        LoginIdentity::Ip(crate::normalize_ip(ip))
+    }
+}
+
+/// Login lockout state under one lock, so checking the per-identity
+/// and global ceilings and counting an attempt is one atomic step:
+/// the old check-then-verify-then-count sequence let a parallel
+/// burst overshoot the threshold while verifications were in flight.
+#[derive(Default)]
+struct LoginLockout {
+    attempts: std::collections::HashMap<LoginIdentity, (u32, u128)>,
+    /// Global failed-login bucket for non-operator lanes: per-IP
+    /// alone lets rotating forwarded identities guess unbounded.
+    /// A direct loopback operator attempt is exempt from this
+    /// bucket (never from its own per-identity bucket), so an
+    /// attacker rotating identities cannot lock the operator out.
+    global: (u32, u128),
+}
+
+const LOGIN_WINDOW_MS: u128 = 15 * 60 * 1000;
+const LOGIN_MAX_FAILS: u32 = 5;
+/// Rotating forwarded identities share this ceiling per window.
+/// Lower than the old 50: five guesses per identity is the unit,
+/// and a personal gateway has no crowd of remote dashboard users
+/// whose collective fat-fingering needs more headroom than this.
+const LOGIN_GLOBAL_MAX_FAILS: u32 = 20;
+
 pub struct AuthStore {
     pub record: RwLock<DashboardAuth>,
     /// SHA-256(session token) → expiry ms
@@ -360,8 +431,7 @@ pub struct AuthStore {
     /// true when dashboard login is required (always, post-bootstrap)
     pub login_enabled: bool,
     record_data_dir: Option<std::path::PathBuf>,
-    /// per-IP login attempt counter; None means unlimited (tests).
-    login_attempts: std::sync::Mutex<std::collections::HashMap<std::net::IpAddr, (u32, u128)>>,
+    login_lockout: std::sync::Mutex<LoginLockout>,
     /// failed password re-confirmations (sensitive settings changes):
     /// (count, window start). One global counter: re-confirmation already
     /// requires a live session, so the guesser is a hijacked session, and
@@ -370,12 +440,13 @@ pub struct AuthStore {
     /// Corrupt/unreadable auth record at boot: login is locked (random
     /// unknown password), the corrupt bytes were quarantined, and only
     /// `reset-password` / env password recovers. Never CHANGEME.
-    load_error: Option<String>,
+    /// Cleared when recovery actually happens (env password at boot,
+    /// an external reset picked up from disk, a password change) —
+    /// a stale error kept login at 503 forever after the operator
+    /// had already fixed it.
+    load_error: std::sync::Mutex<Option<String>>,
     write_blocked: bool,
     read_only: bool,
-    /// Global failed-login bucket: per-IP alone lets a botnet (or one
-    /// proxy) guess unbounded and locks the operator behind that proxy.
-    global_login_failures: std::sync::Mutex<(u32, u128)>,
     /// Concurrent PBKDF2 verifications admitted; excess gets 429 instead
     /// of saturating every async worker.
     verify_in_flight: std::sync::atomic::AtomicUsize,
@@ -427,7 +498,7 @@ impl AuthStore {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 corrupt = true;
                 load_error = Some(format!(
-                    "dashboard-auth.json cannot be read ({e}); dashboard login is locked until it is repaired or reset"
+                    "dashboard-auth.json cannot be read ({e}); dashboard login is locked until `omniroute reset-password` (or OMNIROUTE_ADMIN_PASSWORD is set)"
                 ));
                 None
             }
@@ -456,6 +527,7 @@ impl AuthStore {
         // saving is the disk write and salt churn, not the KDF.) A
         // changed env password still wins immediately.
         let mut record_unchanged = false;
+        let env_password_present = env_password.is_some();
         let record = match env_password {
             Some(pw) => match existing {
                 Some(rec) if rec.verify_password(&pw) && !rec.needs_kdf_upgrade() => {
@@ -496,6 +568,11 @@ impl AuthStore {
                 eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
             }
         }
+        if env_password_present {
+            // The env password is a working credential: the corrupt
+            // record it replaced must not keep login locked at 503.
+            load_error = None;
+        }
         if record.is_redacted_placeholder() && load_error.is_none() {
             load_error = Some(
                 "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set"
@@ -515,20 +592,26 @@ impl AuthStore {
             sessions: dashmap::DashMap::new(),
             login_enabled: true,
             record_data_dir: Some(data_dir.to_path_buf()),
-            login_attempts: std::sync::Mutex::new(std::collections::HashMap::new()),
+            login_lockout: std::sync::Mutex::new(LoginLockout::default()),
             reconfirm_failures: std::sync::Mutex::new((0, 0)),
-            load_error,
+            load_error: std::sync::Mutex::new(load_error),
             write_blocked,
             read_only,
-            global_login_failures: std::sync::Mutex::new((0, 0)),
             verify_in_flight: std::sync::atomic::AtomicUsize::new(0),
             normalized_cache: std::sync::Mutex::new(None),
             record_stamp: std::sync::Mutex::new(None),
         }
     }
 
-    pub fn load_error(&self) -> Option<&str> {
-        self.load_error.as_deref()
+    pub fn load_error(&self) -> Option<String> {
+        self.load_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn clear_load_error(&self) {
+        *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Admit one password verification, bounding concurrent PBKDF2 work.
@@ -623,6 +706,12 @@ impl AuthStore {
                         // not survive it, or a reset would not evict a
                         // hijacked session.
                         self.sessions.clear();
+                        if !rec.is_redacted_placeholder() {
+                            // Recovery landed on disk: login is no
+                            // longer locked, so the boot-time 503
+                            // must stop.
+                            self.clear_load_error();
+                        }
                     }
                     *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
                     return rec;
@@ -700,17 +789,16 @@ impl AuthStore {
         }
         *cache = rec;
         drop(cache);
+        self.clear_load_error();
         self.sessions
             .retain(|token, _| keep_session.is_some_and(|k| session_key(k) == *token));
         Ok(())
     }
 
-    /// Login → session token valid for 7 days.
-    /// Login attempt allowed? Rate-limited per IP: 5 failures within 15
-    /// minutes locks the IP out for 15 minutes. A successful login resets
-    /// the counter, so a legitimate user who fat-fingers the password a few
-    /// times is not locked out.
-    /// Seconds until login may be retried, or None when allowed now.
+    /// Seconds until login may be retried for this identity, or
+    /// None when allowed now. Read-only peek; the login handler
+    /// uses `reserve_login_attempt`, which checks and counts in
+    /// one atomic step.
     pub fn login_retry_after(&self, ip: std::net::IpAddr, now_ms: u128) -> Option<u64> {
         self.login_retry_after_exempt(ip, now_ms, false)
     }
@@ -721,64 +809,156 @@ impl AuthStore {
         now_ms: u128,
         exempt_global: bool,
     ) -> Option<u64> {
-        const WINDOW_MS: u128 = 15 * 60 * 1000;
-        if !exempt_global {
-            let global = self
-                .global_login_failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if global.0 >= 50 && now_ms.saturating_sub(global.1) < WINDOW_MS {
-                return Some(((WINDOW_MS - now_ms.saturating_sub(global.1)) / 1000).max(1) as u64);
+        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, exempt_global)
+    }
+
+    fn login_retry_after_identity(
+        &self,
+        identity: LoginIdentity,
+        now_ms: u128,
+        exempt_global: bool,
+    ) -> Option<u64> {
+        let lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        Self::retry_after_locked(&lockout, identity, now_ms, exempt_global)
+    }
+
+    fn retry_after_locked(
+        lockout: &LoginLockout,
+        identity: LoginIdentity,
+        now_ms: u128,
+        exempt_global: bool,
+    ) -> Option<u64> {
+        let mut retry: Option<u128> = None;
+        if !exempt_global
+            && lockout.global.0 >= LOGIN_GLOBAL_MAX_FAILS
+            && now_ms.saturating_sub(lockout.global.1) < LOGIN_WINDOW_MS
+        {
+            retry = Some(LOGIN_WINDOW_MS - now_ms.saturating_sub(lockout.global.1));
+        }
+        if let Some(entry) = lockout.attempts.get(&identity) {
+            if entry.0 >= LOGIN_MAX_FAILS
+                && now_ms.saturating_sub(entry.1) < LOGIN_WINDOW_MS
+            {
+                let wait = LOGIN_WINDOW_MS - now_ms.saturating_sub(entry.1);
+                retry = Some(retry.map_or(wait, |r| r.max(wait)));
             }
         }
-        let map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(&ip)?;
-        if entry.0 >= 5 && now_ms.saturating_sub(entry.1) < WINDOW_MS {
-            Some(((WINDOW_MS - now_ms.saturating_sub(entry.1)) / 1000).max(1) as u64)
-        } else {
-            None
+        retry.map(|wait| (wait.div_ceil(1000).max(1)) as u64)
+    }
+
+    /// Atomically admit one login attempt: refuse with retry-after
+    /// seconds when the identity or the global bucket is locked,
+    /// otherwise count the attempt provisionally as a failure
+    /// *before* the password is verified. A parallel burst can
+    /// therefore never overshoot the threshold while verifications
+    /// are in flight. The caller settles the reservation exactly
+    /// once: success clears the identity (`record_successful_login_identity`),
+    /// a verified failure keeps the count, and an attempt that
+    /// never reached verification (locked auth record, verifier
+    /// saturation) refunds it (`release_login_attempt`).
+    pub fn reserve_login_attempt(
+        &self,
+        identity: LoginIdentity,
+        now_ms: u128,
+        exempt_global: bool,
+    ) -> Result<(), u64> {
+        let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(retry) = Self::retry_after_locked(&lockout, identity, now_ms, exempt_global) {
+            return Err(retry);
+        }
+        Self::count_failure_locked(&mut lockout, identity, now_ms, exempt_global);
+        Ok(())
+    }
+
+    fn count_failure_locked(
+        lockout: &mut LoginLockout,
+        identity: LoginIdentity,
+        now_ms: u128,
+        exempt_global: bool,
+    ) {
+        if !exempt_global {
+            if now_ms.saturating_sub(lockout.global.1) > LOGIN_WINDOW_MS {
+                lockout.global = (0, now_ms);
+            }
+            lockout.global.0 = lockout.global.0.saturating_add(1);
+            if lockout.global.0 == 1 || lockout.global.0 == LOGIN_GLOBAL_MAX_FAILS {
+                lockout.global.1 = now_ms;
+            }
+        }
+        // Bound the map: an attacker rotating source addresses must
+        // not grow it without limit. Entries whose window has
+        // passed carry no lock.
+        lockout
+            .attempts
+            .retain(|_, (_, start)| now_ms.saturating_sub(*start) <= LOGIN_WINDOW_MS);
+        const MAX_TRACKED_IDENTITIES: usize = 4096;
+        if lockout.attempts.len() >= MAX_TRACKED_IDENTITIES
+            && !lockout.attempts.contains_key(&identity)
+        {
+            if let Some(victim) = lockout
+                .attempts
+                .iter()
+                .min_by_key(|(_, (_, start))| *start)
+                .map(|(addr, _)| *addr)
+            {
+                lockout.attempts.remove(&victim);
+            }
+        }
+        let entry = lockout.attempts.entry(identity).or_insert((0, now_ms));
+        if now_ms.saturating_sub(entry.1) > LOGIN_WINDOW_MS {
+            *entry = (0, now_ms);
+        }
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 == 1 || entry.0 == LOGIN_MAX_FAILS {
+            // The lock runs a full window from the failure that
+            // tripped it, not from the first failure of the burst.
+            entry.1 = now_ms;
+        }
+    }
+
+    /// Refund a reserved attempt that never reached password
+    /// verification, restoring both counters to their prior values.
+    pub fn release_login_attempt(&self, identity: LoginIdentity, exempt_global: bool) {
+        let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = lockout.attempts.get_mut(&identity) {
+            entry.0 = entry.0.saturating_sub(1);
+            if entry.0 == 0 {
+                lockout.attempts.remove(&identity);
+            }
+        }
+        if !exempt_global {
+            lockout.global.0 = lockout.global.0.saturating_sub(1);
         }
     }
 
     pub fn login_allowed(&self, ip: std::net::IpAddr, now_ms: u128) -> bool {
-        const WINDOW_MS: u128 = 15 * 60 * 1000;
-        const MAX_FAILS: u32 = 5;
-        const LOCK_MS: u128 = 15 * 60 * 1000;
-        let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        // Only failures create entries: checking an unseen address must not
-        // grow the map, or rotating source addresses grow it without limit.
-        let Some(entry) = map.get_mut(&ip) else {
-            return true;
-        };
-        if now_ms.saturating_sub(entry.1) > WINDOW_MS {
-            *entry = (0, now_ms);
-        }
-        if entry.0 >= MAX_FAILS {
-            if now_ms.saturating_sub(entry.1) < LOCK_MS {
-                return false;
-            }
-            *entry = (0, now_ms);
-        }
-        true
+        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, true)
+            .is_none()
     }
 
     /// Password re-confirmation allowed? Same shape as the login lockout:
     /// 5 wrong confirmations within 15 minutes lock the gate for 15
     /// minutes from the tripping failure.
     pub fn reconfirm_allowed(&self, now_ms: u128) -> bool {
+        self.reconfirm_retry_after(now_ms).is_none()
+    }
+
+    /// Seconds until password re-confirmation is admitted again, so
+    /// the 429 body can name the wait (clients that ignore the
+    /// `Retry-After` header otherwise retry blindly).
+    pub fn reconfirm_retry_after(&self, now_ms: u128) -> Option<u64> {
         const WINDOW_MS: u128 = 15 * 60 * 1000;
         const MAX_FAILS: u32 = 5;
-        let mut failures = self
+        let failures = self
             .reconfirm_failures
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if failures.0 >= MAX_FAILS && now_ms.saturating_sub(failures.1) < WINDOW_MS {
-            return false;
+            let wait = WINDOW_MS - now_ms.saturating_sub(failures.1);
+            Some((wait.div_ceil(1000).max(1)) as u64)
+        } else {
+            None
         }
-        if now_ms.saturating_sub(failures.1) > WINDOW_MS {
-            *failures = (0, now_ms);
-        }
-        true
     }
 
     pub fn record_failed_reconfirm(&self, now_ms: u128) {
@@ -805,55 +985,32 @@ impl AuthStore {
         *failures = (0, 0);
     }
 
-    /// Record a failed login attempt for `ip`.
+    /// Record a failed login attempt for `ip` (non-reserving path,
+    /// kept for tests and callers that already verified).
     pub fn record_failed_login(&self, ip: std::net::IpAddr, now_ms: u128) {
-        const WINDOW_MS: u128 = 15 * 60 * 1000;
-        {
-            let mut global = self
-                .global_login_failures
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if now_ms.saturating_sub(global.1) > WINDOW_MS {
-                *global = (0, now_ms);
-            }
-            global.0 = global.0.saturating_add(1);
-            if global.0 == 1 || global.0 == 50 {
-                global.1 = now_ms;
-            }
-        }
-        const MAX_FAILS: u32 = 5;
-        let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        // Bound the map: an attacker rotating source addresses must not grow
-        // it without limit. Entries whose window has passed carry no lock.
-        map.retain(|_, (_, start)| now_ms.saturating_sub(*start) <= WINDOW_MS);
-        // Hard cap on top of the window prune: a flood of distinct
-        // source IPs inside one window evicts the oldest counters.
-        const MAX_TRACKED_IPS: usize = 4096;
-        if map.len() >= MAX_TRACKED_IPS && !map.contains_key(&ip) {
-            if let Some(victim) = map
-                .iter()
-                .min_by_key(|(_, (_, start))| *start)
-                .map(|(addr, _)| *addr)
-            {
-                map.remove(&victim);
-            }
-        }
-        let entry = map.entry(ip).or_insert((0, now_ms));
-        if now_ms.saturating_sub(entry.1) > WINDOW_MS {
-            *entry = (0, now_ms);
-        }
-        entry.0 = entry.0.saturating_add(1);
-        if entry.0 == 1 || entry.0 == MAX_FAILS {
-            // The lock runs a full window from the failure that tripped it,
-            // not from the first failure of the burst.
-            entry.1 = now_ms;
-        }
+        let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        Self::count_failure_locked(&mut lockout, LoginIdentity::from(ip), now_ms, false);
     }
 
     /// A successful login clears the failure counter for `ip`.
     pub fn record_successful_login(&self, ip: std::net::IpAddr) {
-        let mut map = self.login_attempts.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&ip);
+        self.record_successful_login_identity(LoginIdentity::from(ip), true);
+    }
+
+    /// Settle a reserved attempt that verified: the identity's
+    /// counter clears (fat-fingering then succeeding is not a
+    /// lockout in waiting) and the provisional global count is
+    /// refunded, while earlier failures stay in the global bucket.
+    pub fn record_successful_login_identity(
+        &self,
+        identity: LoginIdentity,
+        exempt_global: bool,
+    ) {
+        let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
+        lockout.attempts.remove(&identity);
+        if !exempt_global {
+            lockout.global.0 = lockout.global.0.saturating_sub(1);
+        }
     }
 
     pub fn login(&self, password: &str) -> Option<String> {
@@ -937,6 +1094,21 @@ pub struct ApiKeyStore {
     /// the estimated maximum so a concurrent burst cannot all pass a cap
     /// none of them has been charged for yet.
     spend_reservations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f64>>>,
+    /// Key ids with a rotate currently in flight. Parallel rotates
+    /// each mint a secret but only the last persists as valid, so
+    /// every earlier caller walks away holding a dead secret it
+    /// believes is live. The loser must get a 409 and retry, not a
+    /// silently-invalidated secret.
+    rotate_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+/// Why a rotate did not happen.
+#[derive(Debug)]
+pub enum RotateError {
+    /// Another rotate of the same key is in flight (HTTP 409).
+    Conflict,
+    /// Persistence failed; the old secret is still live (HTTP 500).
+    Persist(String),
 }
 
 /// RAII spend reservation: dropping releases the held amount. Settlement
@@ -975,6 +1147,42 @@ struct PersistState {
 /// lost-update window. Counters persist at most this often; a crash loses
 /// at most one window of counts, never a key.
 const TOUCH_PERSIST_INTERVAL_MS: u64 = 30_000;
+
+/// Canonical form of a provider id for allow-list matching: trimmed,
+/// lowercased, trailing `/*`/`/` stripped, free-lane alias folded to
+/// the canonical lane provider.
+pub fn canonical_provider_id(provider: &str) -> String {
+    let p = provider.trim().to_ascii_lowercase();
+    let p = p
+        .strip_suffix("/*")
+        .or_else(|| p.strip_suffix('/'))
+        .unwrap_or(&p)
+        .to_string();
+    if crate::opencode_free::is_free_lane_provider(&p) {
+        crate::opencode_free::CANONICAL_LANE_PROVIDER.to_string()
+    } else {
+        p
+    }
+}
+
+/// Normalize a provider allow list for storage: canonical ids, sorted,
+/// deduped, empties dropped. `*` is kept verbatim (admits all).
+pub fn normalize_allowed_providers(list: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = list
+        .iter()
+        .map(|p| {
+            if p.trim() == "*" {
+                "*".to_string()
+            } else {
+                canonical_provider_id(p)
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
 
 /// The free lane answers to two provider names for the same upstream and
 /// catalogue (`opencode` and `opencode-zen`). An allow entry may name either
@@ -1099,6 +1307,11 @@ impl ApiKeyStore {
         }
         let mut normalized = false;
         for entry in keys.iter_mut() {
+            let providers = normalize_allowed_providers(entry.allowed_providers.clone());
+            if providers != entry.allowed_providers {
+                entry.allowed_providers = providers;
+                normalized = true;
+            }
             if entry.model_access_mode.is_empty() {
                 // Pre-scoping legacy record: missing mode means "all".
                 entry.model_access_mode = "all".to_string();
@@ -1132,6 +1345,7 @@ impl ApiKeyStore {
             write_blocked,
             read_only,
             spend_reservations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            rotate_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -1153,6 +1367,8 @@ impl ApiKeyStore {
             Ok(text) => {
                 if let Ok(mut keys) = serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
                     for entry in keys.iter_mut() {
+                        entry.allowed_providers =
+                            normalize_allowed_providers(entry.allowed_providers.clone());
                         if entry.model_access_mode.is_empty() {
                             entry.model_access_mode = "all".to_string();
                         } else if entry.model_access_mode != "all"
@@ -1330,6 +1546,41 @@ impl ApiKeyStore {
         allowed_combos: Vec<String>,
         no_log: bool,
         allow_usage_command: bool,
+        usage_limit_enabled: bool,
+        daily_usage_limit_usd: Option<f64>,
+        weekly_usage_limit_usd: Option<f64>,
+        chaos_mode_enabled: bool,
+        expires_at_ms: Option<u128>,
+    ) -> Result<ApiKeyEntry, String> {
+        self.try_create_scoped(
+            name,
+            role,
+            model_access_mode,
+            allowed_models,
+            allowed_combos,
+            Vec::new(),
+            no_log,
+            allow_usage_command,
+            usage_limit_enabled,
+            daily_usage_limit_usd,
+            weekly_usage_limit_usd,
+            chaos_mode_enabled,
+            expires_at_ms,
+        )
+    }
+
+    /// [`Self::try_create`] plus a provider allow list (empty = all).
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_create_scoped(
+        &self,
+        name: &str,
+        role: &str,
+        model_access_mode: Option<&str>,
+        allowed_models: Vec<String>,
+        allowed_combos: Vec<String>,
+        allowed_providers: Vec<String>,
+        no_log: bool,
+        allow_usage_command: bool,
         _usage_limit_enabled: bool,
         daily_usage_limit_usd: Option<f64>,
         weekly_usage_limit_usd: Option<f64>,
@@ -1343,6 +1594,7 @@ impl ApiKeyStore {
             model_access_mode: model_access_mode.unwrap_or("all").into(),
             allowed_models,
             allowed_combos,
+            allowed_providers: normalize_allowed_providers(allowed_providers),
             role: if role == "admin" { "admin".into() } else { "default".into() },
             enabled: true,
             no_log,
@@ -1443,13 +1695,30 @@ impl ApiKeyStore {
     }
 
     /// Rotate the secret of one key (parity: the row's rotate action).
-    pub fn rotate(&self, id: &str) -> Result<Option<ApiKeyEntry>, String> {
-        self.mutate(|keys| {
+    /// A concurrent rotate of the same key loses with
+    /// [`RotateError::Conflict`] instead of minting a secret the
+    /// winner immediately invalidates.
+    pub fn rotate(&self, id: &str) -> Result<Option<ApiKeyEntry>, RotateError> {
+        {
+            let mut in_flight = self
+                .rotate_in_flight
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !in_flight.insert(id.to_string()) {
+                return Err(RotateError::Conflict);
+            }
+        }
+        let result = self.mutate(|keys| {
             let entry = keys.iter_mut().find(|x| x.id == id)?;
             entry.key = format!("sk-or-{}", random_hex(32));
             entry.last_used_at_ms = None;
             Some(entry.clone())
-        })
+        });
+        self.rotate_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        result.map_err(RotateError::Persist)
     }
 
     /// Patch name / type / expiry (PATCH parity beyond `enabled`).
@@ -1459,7 +1728,35 @@ impl ApiKeyStore {
         patch: &serde_json::Value,
     ) -> Result<Option<ApiKeyEntry>, String> {
         self.mutate(|keys| {
-        let entry = keys.iter_mut().find(|x| x.id == id)?;
+            let entry = keys.iter_mut().find(|x| x.id == id)?;
+            apply_api_key_patch(entry, patch);
+            Some(entry.clone())
+        })
+    }
+
+    /// Check-and-apply under the store write lock: the gate sees
+    /// the exact entry the patch lands on, so a concurrent
+    /// operator tightening cannot be undone by a stale admin
+    /// no-op that passed its check against the old state.
+    #[allow(clippy::type_complexity)]
+    pub fn update_fields_checked(
+        &self,
+        id: &str,
+        patch: &serde_json::Value,
+        check: impl FnOnce(&ApiKeyEntry) -> Result<(), (u16, String)>,
+    ) -> Result<Option<Result<ApiKeyEntry, (u16, String)>>, String> {
+        self.mutate(|keys| {
+            let entry = keys.iter_mut().find(|x| x.id == id)?;
+            if let Err(refusal) = check(entry) {
+                return Some(Err(refusal));
+            }
+            apply_api_key_patch(entry, patch);
+            Some(Ok(entry.clone()))
+        })
+    }
+}
+
+fn apply_api_key_patch(entry: &mut ApiKeyEntry, patch: &serde_json::Value) {
         if let Some(enabled) = patch.get("enabled").and_then(|v| v.as_bool()) {
             entry.enabled = enabled;
         }
@@ -1518,6 +1815,19 @@ impl ApiKeyStore {
             entry.allowed_combos.sort();
             entry.allowed_combos.dedup();
         }
+        // Provider access is independent of model_access_mode: switching
+        // the mode to "all" above clears the model/combo lists but must
+        // not silently drop a provider restriction. Only an explicit
+        // empty list here re-opens every provider.
+        if let Some(providers) = patch.get("allowed_providers").and_then(|v| v.as_array()) {
+            entry.allowed_providers = normalize_allowed_providers(
+                providers
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(str::to_string)
+                    .collect(),
+            );
+        }
         // Privacy / spend fields (camelCase parity with create). A null
         // limit clears it. An explicit usageLimitEnabled toggle is
         // stored as sent (off + stored limit = limit kept, not enforced);
@@ -1554,10 +1864,9 @@ impl ApiKeyStore {
                 entry.weekly_usage_limit_usd,
             );
         }
-        Some(entry.clone())
-        })
-    }
+}
 
+impl ApiKeyStore {
     pub fn by_id(&self, id: &str) -> Option<ApiKeyEntry> {
         self.keys
             .read()
@@ -1682,19 +1991,44 @@ impl ApiKeyStore {
         }
     }
 
-    /// Record one authenticated use. In-memory counters update on every
-    /// call; the file rewrite is throttled (see
-    /// [`TOUCH_PERSIST_INTERVAL_MS`]) and generation-ordered, so the hot
-    /// path neither fsyncs per request nor can roll disk state back.
+    /// Record one authenticated use: `last_used_at_ms` only.
+    /// `total_requests` is NOT counted here — auth runs before
+    /// validation, spend-limit and scope verdicts, so counting at
+    /// touch charged every pre-dispatch rejection (empty
+    /// messages, spend cap reached, model not allowed) as a
+    /// request the key supposedly made, and management calls with
+    /// an admin key inflated the inference count too. The count
+    /// lives in [`Self::record_request`], called once per logged
+    /// request from `log_request`. In-memory state updates on
+    /// every call; the file rewrite is throttled (see
+    /// [`TOUCH_PERSIST_INTERVAL_MS`]) and generation-ordered, so
+    /// the hot path neither fsyncs per request nor can roll disk
+    /// state back.
     pub fn touch(&self, key: &str) {
+        self.touch_inner(Some(key), None, false);
+    }
+
+    /// Count one completed/logged inference request against a key
+    /// (by id, as `log_request` carries it). Pre-dispatch
+    /// rejections never reach the log funnel and never count.
+    pub fn record_request(&self, id: &str) {
+        self.touch_inner(None, Some(id), true);
+    }
+
+    fn touch_inner(&self, key: Option<&str>, id: Option<&str>, count: bool) {
         let now = now_ms() as u64;
         let snapshot = {
             let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = keys.iter_mut().find(|x| crate::constant_time_eq(&x.key, key)) else {
+            let Some(entry) = keys.iter_mut().find(|x| {
+                key.is_some_and(|k| crate::constant_time_eq(&x.key, k))
+                    || id.is_some_and(|i| x.id == i)
+            }) else {
                 return;
             };
             entry.last_used_at_ms = Some(now as u128);
-            entry.total_requests += 1;
+            if count {
+                entry.total_requests += 1;
+            }
             let generation = self
                 .generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -1729,6 +2063,32 @@ impl ApiKeyStore {
     /// the id, a `provider/model` entry must match exactly, and combo names are
     /// checked separately against `allowed_combos`.
     pub fn admits_model(&self, entry: &ApiKeyEntry, model: &str, is_combo: bool) -> bool {
+        self.admits_model_checked(entry, model, is_combo, true)
+    }
+
+    /// `check_provider_prefix=false` for a bare id that merely contains
+    /// a slash (`meta-llama/llama-3` served by some other provider):
+    /// its first segment is a model namespace, not the serving
+    /// provider, so only routing's candidate filter may judge it.
+    pub fn admits_model_checked(
+        &self,
+        entry: &ApiKeyEntry,
+        model: &str,
+        is_combo: bool,
+        check_provider_prefix: bool,
+    ) -> bool {
+        // Provider access first: an explicit `provider/model` naming a
+        // provider outside the key's list is refused whatever the model
+        // scope says (including mode "all" and admin role). Combos and
+        // bare ids carry no provider here — routing filters their
+        // candidates by provider instead.
+        if !is_combo && check_provider_prefix {
+            if let Some((provider, _)) = model.split_once('/') {
+                if !provider.is_empty() && !entry.provider_access_allows(provider) {
+                    return false;
+                }
+            }
+        }
         // Fail closed: an unknown or empty mode must not read as "all".
         // (`all` and `restricted` are the only values create/update produce,
         // but hand-edited or older files can carry anything.) Admins bypass
@@ -1777,6 +2137,12 @@ impl ApiKeyStore {
     /// a bare entry (which matches every provider carrying that id, and here
     /// that provider carries nothing yet, so it must not veto).
     pub fn admits_provider(&self, entry: &ApiKeyEntry, provider: &str) -> bool {
+        // Provider list is a hard gate even for admin / mode "all";
+        // inside it, the model scope still decides provider-wide access
+        // (a restricted key naming one model does not gain the provider).
+        if !entry.provider_access_allows(provider) {
+            return false;
+        }
         if entry.role == "admin" || entry.model_access_mode == "all" {
             return true;
         }
@@ -1850,7 +2216,7 @@ mod auth_tests {
         assert!(auth.load_error().is_some());
         assert!(auth.login("anything").is_none());
         let now = now_ms();
-        for _ in 0..50 {
+        for _ in 0..LOGIN_GLOBAL_MAX_FAILS {
             auth.record_failed_login("203.0.113.9".parse().unwrap(), now);
         }
         assert!(auth
@@ -1950,6 +2316,92 @@ mod auth_tests {
         );
         assert!(store.admits_model(&created, "anything/any-model", false));
         assert!(store.admits_model(&created, "any-combo", true));
+    }
+
+    #[test]
+    fn provider_access_empty_is_all_nonempty_is_deny_by_default() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        // Back-compat: a key with no provider list reaches every provider.
+        let open = store.create(
+            "open", "default", Some("all"), vec![], vec![],
+            false, false, false, None, None, false, None,
+        );
+        assert!(open.provider_access_allows("openai"));
+        assert!(store.admits_model(&open, "openai/gpt-x", false));
+        assert!(store.admits_provider(&open, "openai"));
+
+        // Non-empty list, mode "all": only the listed providers, even
+        // though every model is otherwise allowed.
+        let scoped = store
+            .try_create_scoped(
+                "scoped", "default", Some("all"), vec![], vec![],
+                vec!["OpenAI".into(), "opencode-zen/*".into()],
+                false, false, false, None, None, false, None,
+            )
+            .unwrap();
+        assert_eq!(scoped.allowed_providers, vec!["openai", "opencode"]);
+        assert!(store.admits_model(&scoped, "openai/gpt-x", false));
+        assert!(!store.admits_model(&scoped, "anthropic/claude-x", false));
+        assert!(store.admits_provider(&scoped, "openai"));
+        assert!(!store.admits_provider(&scoped, "anthropic"));
+        // Free-lane spellings are one provider.
+        assert!(scoped.provider_access_allows("opencode"));
+        assert!(scoped.provider_access_allows("opencode-zen"));
+        // Bare/combo targets carry no provider: routing filters them.
+        assert!(store.admits_model(&scoped, "some-combo", true));
+        assert!(store.admits_model(&scoped, "bare-model", false));
+
+        // Intersection with a restricted model list: the provider list
+        // does not grant unlisted models of an allowed provider, and
+        // the model list does not grant a disallowed provider.
+        let both = store
+            .try_create_scoped(
+                "both", "default", Some("restricted"),
+                vec!["openai/gpt-x".into(), "anthropic/claude-x".into()],
+                vec!["coding".into()],
+                vec!["openai".into()],
+                false, false, false, None, None, false, None,
+            )
+            .unwrap();
+        assert!(store.admits_model(&both, "openai/gpt-x", false));
+        assert!(!store.admits_model(&both, "openai/gpt-y", false));
+        assert!(!store.admits_model(&both, "anthropic/claude-x", false));
+        assert!(!store.admits_provider(&both, "openai"), "one model is not the provider");
+
+        // An explicitly set list binds admin keys too (never inert).
+        let admin = store
+            .try_create_scoped(
+                "admin", "admin", Some("all"), vec![], vec![],
+                vec!["openai".into()],
+                false, false, false, None, None, false, None,
+            )
+            .unwrap();
+        assert!(!store.admits_model(&admin, "anthropic/claude-x", false));
+        assert!(!store.admits_provider(&admin, "anthropic"));
+
+        // Persistence + mode switch: "all" clears model lists, never
+        // the provider list; only an explicit empty list re-opens.
+        let reloaded = ApiKeyStore::new(dir.path());
+        assert_eq!(
+            reloaded.by_key(&scoped.key).unwrap().allowed_providers,
+            vec!["openai", "opencode"]
+        );
+        let patched = store
+            .update_fields(
+                &both.id,
+                &serde_json::json!({"model_access_mode": "all"}),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(patched.allowed_models.is_empty());
+        assert_eq!(patched.allowed_providers, vec!["openai"]);
+        let cleared = store
+            .update_fields(&both.id, &serde_json::json!({"allowed_providers": []}))
+            .unwrap()
+            .unwrap();
+        assert!(cleared.allowed_providers.is_empty());
+        assert!(cleared.provider_access_allows("anthropic"));
     }
 
     #[test]
@@ -2067,7 +2519,8 @@ mod auth_tests {
         let reloaded = ApiKeyStore::new(dir.path());
         assert_eq!(reloaded.list().len(), 9, "disk must hold every key");
         let seed_after = reloaded.by_key(&seed.key).unwrap();
-        assert_eq!(seed_after.total_requests, 100, "every touch counted");
+        assert_eq!(seed_after.total_requests, 0, "auth touches never count as requests");
+        assert!(seed_after.last_used_at_ms.is_some(), "touch still stamps last use");
     }
 
     #[test]
@@ -2101,15 +2554,20 @@ mod auth_tests {
             std::sync::atomic::Ordering::SeqCst,
         );
         store.touch(&created.key);
+        store.record_request(&created.id);
         let on_disk = ApiKeyStore::new(dir.path());
         assert_eq!(
             on_disk.by_key(&created.key).unwrap().total_requests,
             0,
-            "throttled touch stays off disk"
+            "throttled counters stay off disk"
         );
         store.flush().unwrap();
         let on_disk = ApiKeyStore::new(dir.path());
-        assert_eq!(on_disk.by_key(&created.key).unwrap().total_requests, 1);
+        assert_eq!(
+            on_disk.by_key(&created.key).unwrap().total_requests,
+            1,
+            "one logged request counts once; the auth touch does not"
+        );
     }
 
     #[test]
@@ -2245,7 +2703,7 @@ mod auth_tests {
         // Checking an unseen login address creates no entry to grow.
         let ip = "198.51.100.77".parse().unwrap();
         assert!(auth.login_allowed(ip, 1_000_000));
-        assert!(auth.login_attempts.lock().unwrap().is_empty());
+        assert!(auth.login_lockout.lock().unwrap().attempts.is_empty());
     }
 
     #[test]
@@ -2403,6 +2861,28 @@ mod auth_tests {
     }
 
     #[test]
+    fn corrupt_auth_503_names_reset_and_clears_on_recovery() {
+        // Env password at boot is a working credential: no stale 503.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("dashboard-auth.json"), "garbage").unwrap();
+        let auth = AuthStore::new(dir.path(), Some("env-password".into()));
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        assert!(auth.verify("env-password"));
+
+        // Without env: locked, and the error names the recovery.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("dashboard-auth.json"), "garbage").unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        let err = auth.load_error().expect("corrupt record locks login");
+        assert!(err.contains("omniroute reset-password"), "{err}");
+        // External reset-password while running clears the lock
+        // without a restart.
+        reset_password(dir.path(), "recovered-password").unwrap();
+        assert!(auth.verify("recovered-password"));
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+    }
+
+    #[test]
     fn roxy_crafted_auth_record_rejected() {
         let mut rec = DashboardAuth {
             salt: "s".into(),
@@ -2479,4 +2959,127 @@ mod auth_tests {
         assert!((daily - 0.9).abs() < 1e-9, "{daily}");
     }
 
+}
+
+#[cfg(test)]
+mod g4_lockout_tests {
+    use super::*;
+
+    fn fresh_auth() -> (tempfile::TempDir, AuthStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        (dir, auth)
+    }
+
+    #[test]
+    fn reserve_is_atomic_under_parallel_burst() {
+        let (_dir, auth) = fresh_auth();
+        let auth = std::sync::Arc::new(auth);
+        let identity = LoginIdentity::Ip("203.0.113.9".parse().unwrap());
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut threads = Vec::new();
+        for _ in 0..30 {
+            let auth = auth.clone();
+            let admitted = admitted.clone();
+            threads.push(std::thread::spawn(move || {
+                if auth.reserve_login_attempt(identity, 1_000_000, false).is_ok() {
+                    admitted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(
+            admitted.load(std::sync::atomic::Ordering::SeqCst),
+            LOGIN_MAX_FAILS as usize,
+            "exactly the threshold is admitted, no overshoot"
+        );
+    }
+
+    #[test]
+    fn garbage_and_rotating_buckets_never_lock_the_operator() {
+        let (_dir, auth) = fresh_auth();
+        let now = 1_000_000;
+        let operator = LoginIdentity::Ip("127.0.0.1".parse().unwrap());
+        // Garbage forwarded identities lock their own bucket only.
+        for _ in 0..LOGIN_MAX_FAILS {
+            assert!(auth.reserve_login_attempt(LoginIdentity::UnparseableProxy, now, false).is_ok());
+        }
+        assert!(auth.reserve_login_attempt(LoginIdentity::UnparseableProxy, now, false).is_err());
+        assert!(auth.reserve_login_attempt(operator, now, true).is_ok());
+        auth.record_successful_login_identity(operator, true);
+        // Rotating valid identities share the global ceiling; the
+        // operator lane stays exempt from that bucket.
+        let (_dir2, auth) = fresh_auth();
+        for i in 0..LOGIN_GLOBAL_MAX_FAILS {
+            let identity = LoginIdentity::Ip(
+                format!("198.51.100.{}", i + 1).parse().unwrap(),
+            );
+            assert!(auth.reserve_login_attempt(identity, now, false).is_ok(), "{i}");
+        }
+        let next = LoginIdentity::Ip("198.51.101.1".parse().unwrap());
+        assert!(auth.reserve_login_attempt(next, now, false).is_err(), "global ceiling");
+        assert!(auth.reserve_login_attempt(operator, now, true).is_ok(), "operator exempt");
+    }
+
+    #[test]
+    fn release_and_success_settle_reservations() {
+        let (_dir, auth) = fresh_auth();
+        let now = 1_000_000;
+        let identity = LoginIdentity::Ip("203.0.113.9".parse().unwrap());
+        // Released attempts (never verified) do not accumulate.
+        for _ in 0..10 {
+            assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
+            auth.release_login_attempt(identity, false);
+        }
+        // Four failures, then a success: counter clears, and the
+        // provisional global count is refunded.
+        for _ in 0..4 {
+            assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
+        }
+        assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
+        auth.record_successful_login_identity(identity, false);
+        for _ in 0..LOGIN_MAX_FAILS {
+            assert!(auth.reserve_login_attempt(identity, now, false).is_ok());
+        }
+        assert!(auth.reserve_login_attempt(identity, now, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod rotate_race_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_rotate_loser_conflicts_instead_of_minting_a_dead_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store
+            .try_create("k", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        // Simulate the winner still being in flight.
+        store
+            .rotate_in_flight
+            .lock()
+            .unwrap()
+            .insert(created.id.clone());
+        assert!(matches!(
+            store.rotate(&created.id),
+            Err(RotateError::Conflict)
+        ));
+        // The live secret is untouched by the losing attempt.
+        assert!(store.matches_enabled(&created.key));
+        store
+            .rotate_in_flight
+            .lock()
+            .unwrap()
+            .remove(&created.id);
+        let rotated = store.rotate(&created.id).unwrap().unwrap();
+        assert_ne!(rotated.key, created.key);
+        assert!(store.matches_enabled(&rotated.key));
+        assert!(!store.matches_enabled(&created.key));
+        // Unknown id still 404s (None), not a conflict.
+        assert!(store.rotate("key_missing").unwrap().is_none());
+    }
 }

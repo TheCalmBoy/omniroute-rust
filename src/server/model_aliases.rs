@@ -248,7 +248,56 @@ pub async fn aliases_put(
             "body must carry {alias, target} or {aliases: {alias: target|null}}".to_string(),
         );
     }
-    match state.model_aliases.apply(&edits) {
+    let _gate = crate::server::admin::gate_apply_lock();
+    {
+        let current = state.model_aliases.all();
+        let touches = edits.iter().any(|(alias, target)| {
+            let alias = alias.trim();
+            let before = current.get(alias);
+            let after = target.as_deref().map(str::trim).filter(|t| !t.is_empty());
+            if before.map(|t| t.as_str()) == after {
+                return false;
+            }
+            crate::server::admin::model_spec_touches_internal(&state, alias)
+                || before.is_some_and(|t| {
+                    crate::server::admin::model_spec_touches_internal(&state, t)
+                })
+                || after.is_some_and(|t| {
+                    crate::server::admin::model_spec_touches_internal(&state, t)
+                })
+                // Referrers judged on every spelling, against the
+                // pre-batch map: a batch that simultaneously
+                // retargets an internal alias to public and points
+                // at it still 403s for admin (sabotage prevention,
+                // deliberate over-gate; operator can split it).
+                || current.iter().any(|(other_alias, other_target)| {
+                    other_alias != alias
+                        && (crate::server::admin::spec_spellings(other_target)
+                            .iter()
+                            .any(|sp| {
+                                crate::server::admin::spec_spellings(alias)
+                                    .iter()
+                                    .any(|a| a == sp)
+                            })
+                            || crate::server::admin::model_spec_touches_internal(
+                                &state,
+                                other_target,
+                            ) && state.model_aliases.resolve(other_alias).as_deref()
+                                == Some(alias))
+                })
+        });
+        if let Err(e) = crate::server::admin::internal_routing_gate(
+            &state,
+            &headers,
+            touches,
+            "changing a model alias for an internal provider connection",
+        ) {
+            return e.into();
+        }
+    }
+    let applied = state.model_aliases.apply(&edits);
+    drop(_gate);
+    match applied {
         Ok(count) => {
             state.audit(
                 "model_aliases.update",

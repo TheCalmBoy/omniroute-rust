@@ -1715,7 +1715,7 @@
      "outcome": "skipped"
     }
    },
-   "authType": "api-key",
+   "authType": "oauth",
    "tos": "avoid",
    "tosReason": "Antigravity CLI OAuth session integration, not a public API. TS OmniRoute FREE_TIER_TOS classifies it avoid: providers whose terms prohibit routing through a self-hosted proxy or forbid non-personal use.",
    "tosEvidenceUrl": "https://github.com/cheaper-inference/OmniRoute/blob/main/open-sse/config/freeTierCatalog.ts",
@@ -13361,7 +13361,7 @@
     "trial"
    ],
    "signupUrl": "https://cloud.siliconflow.cn/account/ak",
-   "baseUrl": "https://api.siliconflow.com/v1",
+   "baseUrl": "https://api.siliconflow.cn/v1",
    "baseUrlProvenance": {
     "source": "ts-registry",
     "confidence": "high",

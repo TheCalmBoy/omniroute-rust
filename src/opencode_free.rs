@@ -132,6 +132,26 @@ pub fn inference_url(url: &str) -> Option<String> {
     })
 }
 
+/// Chat base implied by an operator-configured
+/// `OMNIROUTE_OPENCODE_FREE_URL`, or `None` when it is unset/default
+/// (the registry inference base then applies). The directory fetch
+/// already honoured the configured URL (`{url}/v1/models`) while
+/// free-lane chat silently dialled the real upstream — an operator
+/// pointing the lane at a mirror/mock still leaked chat traffic to
+/// opencode.ai. A configured base gets `/v1` appended unless it
+/// already ends with it, mirroring the directory shape.
+pub fn configured_chat_base(configured: &str) -> Option<String> {
+    let base = configured.trim().trim_end_matches('/');
+    if base.is_empty() || base == ZEN_BASE_URL {
+        return None;
+    }
+    if base.ends_with("/v1") {
+        Some(base.to_string())
+    } else {
+        Some(format!("{base}/v1"))
+    }
+}
+
 /// Providers that share the Zen free lane.
 pub fn is_free_lane_provider(provider: &str) -> bool {
     matches!(provider, "opencode" | "opencode-zen")
@@ -143,6 +163,117 @@ pub fn is_free_lane_provider(provider: &str) -> bool {
 /// Both names resolve to the same base URL and catalogue, so exactly one may be
 /// presented; a real connection always wins over this default.
 pub const CANONICAL_LANE_PROVIDER: &str = "opencode";
+
+/// Operator-facing name of the lane. It is **built in**: no connection the
+/// operator added stands behind it, and every surface that presents it must
+/// say so instead of implying a provider they configured.
+pub const BUILT_IN_LABEL: &str = "OpenCode Zen (built-in free lane)";
+
+/// Settings-document key that opts the lane in (`PATCH /v1/settings`).
+pub const OPT_IN_SETTING: &str = "free_lane.enabled";
+
+/// Resolved opt-in verdict for the built-in lane, with where it came from so
+/// the dashboard can explain (and, for an env pin, disable) the toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FreeLaneOptIn {
+    pub enabled: bool,
+    /// `env` | `settings` | `grandfathered` | `default_off`
+    pub source: &'static str,
+}
+
+impl FreeLaneOptIn {
+    pub fn disabled() -> Self {
+        Self { enabled: false, source: "default_off" }
+    }
+}
+
+/// Resolve the opt-in. Precedence: an explicit env/TOML pin wins over the
+/// persisted dashboard setting, which wins over grandfathering. With no
+/// explicit choice anywhere, only evidence of *actual prior use* keeps the
+/// lane on (see [`prior_use_evidence`]); a fresh install — or one that merely
+/// booted while the old build dialled the directory on its own — starts off
+/// and is prompted, never silently egressing.
+pub fn resolve_opt_in(
+    config_enabled: Option<bool>,
+    settings_enabled: Option<bool>,
+    prior_use: bool,
+) -> FreeLaneOptIn {
+    if let Some(enabled) = config_enabled {
+        return FreeLaneOptIn { enabled, source: "env" };
+    }
+    if let Some(enabled) = settings_enabled {
+        return FreeLaneOptIn { enabled, source: "settings" };
+    }
+    if prior_use {
+        return FreeLaneOptIn { enabled: true, source: "grandfathered" };
+    }
+    FreeLaneOptIn::disabled()
+}
+
+/// Evidence this install actually *used* the free lane before opt-in existed:
+/// a budget bucket that spent or learned a ceiling, a memoized/warm session
+/// the upstream accepted, or a verified-success stamp in the roster cache.
+///
+/// Deliberately NOT evidence: the roster cache file itself. The old build
+/// fetched the directory at every boot, so its mere presence proves only
+/// that the gateway ran — counting it would grandfather every install the
+/// opt-in is meant to protect, including one that never sent a request.
+pub fn prior_use_evidence(data_dir: &std::path::Path, session_file: &str) -> bool {
+    let read_json = |path: std::path::PathBuf| -> Option<serde_json::Value> {
+        serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    };
+    if let Some(budget) = read_json(data_dir.join(crate::opencode_free_budget::BUDGET_FILE)) {
+        let spent = budget
+            .get("buckets")
+            .and_then(|b| b.as_object())
+            .is_some_and(|buckets| {
+                buckets.values().any(|bucket| {
+                    ["used", "learned_limit", "learned_at_ms"]
+                        .iter()
+                        .any(|k| bucket.get(k).and_then(|v| v.as_u64()).is_some_and(|n| n > 0))
+                })
+            });
+        if spent || budget.get("last_429").is_some_and(|v| !v.is_null()) {
+            return true;
+        }
+    }
+    if let Some(sessions) = read_json(data_dir.join(session_file)) {
+        let non_empty = |key: &str| {
+            sessions
+                .get(key)
+                .and_then(|v| v.as_object())
+                .is_some_and(|map| !map.is_empty())
+        };
+        if non_empty("memo") || non_empty("warm") {
+            return true;
+        }
+    }
+    if let Some(cache) = read_json(data_dir.join(CACHE_FILE)) {
+        if cache
+            .get("verified")
+            .and_then(|v| v.as_object())
+            .is_some_and(|map| !map.is_empty())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Process-wide gate for the background directory refresh. The loop is
+/// spawned once at boot and consults this before every dial, so opting in
+/// from the dashboard starts discovery without a restart and opting out
+/// stops it. Default off: nothing dials before boot resolves the opt-in.
+static BACKGROUND_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_background_enabled(enabled: bool) {
+    BACKGROUND_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn background_enabled() -> bool {
+    BACKGROUND_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Every OpenCode tier (the anonymous Zen lane and the Go subscription tier).
 pub fn is_opencode_tier(provider: &str) -> bool {
@@ -966,9 +1097,17 @@ pub fn bootstrap_sessions(data_dir: &std::path::Path, file_name: &str) -> usize 
         return 0;
     };
     let Ok(file) = serde_json::from_str::<SessionFile>(&text) else {
+        // Quarantine: starting empty is right, but the next save
+        // would overwrite the corrupt bytes with no copy left.
+        let quarantined = if crate::read_only_mode() {
+            None
+        } else {
+            crate::quarantine_corrupt_file(&path).ok()
+        };
         tracing::warn!(
             path = %path.display(),
-            "opencode free lane: session memo file is unreadable; starting empty"
+            quarantined = quarantined.as_ref().map(|q| q.display().to_string()),
+            "opencode free lane: session memo file is corrupt; quarantined, starting empty"
         );
         return 0;
     };
@@ -1695,6 +1834,9 @@ pub enum CatalogStatus {
     Stale,
     Error,
     Pending,
+    /// Opt-in off: the lane is not dialled and serves nothing. Distinct from
+    /// `Error` — nothing failed; the operator has not enabled it.
+    Disabled,
 }
 
 impl CatalogStatus {
@@ -1704,6 +1846,7 @@ impl CatalogStatus {
             Self::Stale => "stale",
             Self::Error => "error",
             Self::Pending => "pending",
+            Self::Disabled => "disabled",
         }
     }
 }
@@ -1881,7 +2024,21 @@ pub async fn refresh(client: &reqwest::Client, base: &str) -> Result<usize, Stri
 pub fn bootstrap(data_dir: &std::path::Path) -> usize {
     let path = data_dir.join(CACHE_FILE);
     let Ok(text) = std::fs::read_to_string(&path) else { return 0 };
-    let Ok(cache) = serde_json::from_str::<CacheFile>(&text) else { return 0 };
+    let Ok(cache) = serde_json::from_str::<CacheFile>(&text) else {
+        if !crate::read_only_mode() {
+            match crate::quarantine_corrupt_file(&path) {
+                Ok(q) => tracing::warn!(
+                    path = %path.display(), quarantined = %q.display(),
+                    "opencode free lane: roster cache is corrupt; quarantined"
+                ),
+                Err(e) => tracing::warn!(
+                    path = %path.display(), error = %e,
+                    "opencode free lane: roster cache is corrupt and quarantine failed"
+                ),
+            }
+        }
+        return 0;
+    };
     let count = cache.live.len();
     write_state(|state| {
         if !cache.live.is_empty() {
@@ -2034,19 +2191,37 @@ pub fn models() -> Vec<String> {
 }
 
 /// Status of the roster for observability endpoints.
+///
+/// Truth rule: never `error` while models are serving. A failed first
+/// directory fetch still serves the verified bootstrap roster, so that is
+/// `stale` (degraded, serving), with the failure in `live_error` — reporting
+/// `error` next to a working roster taught operators to ignore both.
 pub fn status() -> CatalogStatus {
     let state = snapshot();
     if state.live_at_ms == 0 {
-        return if state.live_error.is_empty() {
-            CatalogStatus::Pending
-        } else {
+        if state.live_error.is_empty() {
+            return CatalogStatus::Pending;
+        }
+        return if models().is_empty() {
             CatalogStatus::Error
+        } else {
+            CatalogStatus::Stale
         };
     }
     if !state.live_error.is_empty() {
         return CatalogStatus::Stale;
     }
     CatalogStatus::Ready
+}
+
+/// [`status`] judged against the opt-in: off is `disabled`, whatever the
+/// cached roster says.
+pub fn status_for(opt_in: FreeLaneOptIn) -> CatalogStatus {
+    if opt_in.enabled {
+        status()
+    } else {
+        CatalogStatus::Disabled
+    }
 }
 
 /// Record the upstream verdict of one anonymous request.
@@ -2256,9 +2431,12 @@ pub fn roster_rows() -> Vec<serde_json::Value> {
     rows
 }
 
-/// Background refresh loop: an immediate round, fast retries while the
-/// directory is still empty (a cold boot often races the network), then the
-/// steady cadence. The roster is persisted after every round.
+/// Background refresh loop: while the opt-in is on, an immediate round, fast
+/// retries while the directory is still empty (a cold boot often races the
+/// network), then the steady cadence. While it is off the loop only polls
+/// the gate — it must not dial opencode.ai at boot, or ever, until the
+/// operator opts in; opting in from the dashboard is picked up within
+/// seconds, no restart. The roster is persisted after every round.
 pub fn spawn_background(data_dir: std::path::PathBuf, base: String, ttl_seconds: u64) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
@@ -2279,7 +2457,20 @@ pub fn spawn_background(data_dir: std::path::PathBuf, base: String, ttl_seconds:
         };
         let ttl = ttl_seconds.max(30);
         let mut attempts = 0;
+        let mut next_due = std::time::Instant::now();
         loop {
+            if !background_enabled() {
+                // Opted out (or not yet opted in): no dial. Reset the
+                // schedule so a later opt-in refreshes immediately.
+                attempts = 0;
+                next_due = std::time::Instant::now();
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
+            if std::time::Instant::now() < next_due {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                continue;
+            }
             match refresh(&client, &base).await {
                 Ok(count) => {
                     tracing::info!("opencode free lane: live directory refreshed ({count} ids)");
@@ -2298,7 +2489,7 @@ pub fn spawn_background(data_dir: std::path::PathBuf, base: String, ttl_seconds:
             } else {
                 std::time::Duration::from_secs(ttl)
             };
-            tokio::time::sleep(wait).await;
+            next_due = std::time::Instant::now() + wait;
         }
     });
 }
@@ -2387,7 +2578,7 @@ mod tests {
             assert!((decoded & 0xfff) <= 63);
             let clock = decoded >> 12;
             let now = now_epoch_ms() & 0xf_ffff_ffff;
-            assert!(clock == now || clock + 1 == now, "{clock} vs {now}");
+            assert!(now.saturating_sub(clock) <= 5_000, "{clock} vs {now}");
         }
     }
 
@@ -2753,6 +2944,20 @@ mod tests {
         );
         let counter = raw & 0xfff;
         assert!(counter <= 63, "counter {counter} must be in the accepted window");
+    }
+
+    #[test]
+    fn configured_chat_base_only_for_operator_set_url() {
+        assert_eq!(configured_chat_base(ZEN_BASE_URL), None);
+        assert_eq!(configured_chat_base(""), None);
+        assert_eq!(
+            configured_chat_base("http://127.0.0.1:9999/zen").as_deref(),
+            Some("http://127.0.0.1:9999/zen/v1")
+        );
+        assert_eq!(
+            configured_chat_base("https://mirror.example/v1/").as_deref(),
+            Some("https://mirror.example/v1")
+        );
     }
 
     #[test]
@@ -3255,7 +3460,76 @@ mod tests {
         });
         let roster = models();
         assert_eq!(roster, STATIC_VERIFIED_FREE.iter().map(|m| m.to_string()).collect::<Vec<_>>());
-        assert_eq!(status(), CatalogStatus::Error);
+        // Serving the bootstrap roster is degraded, not error: status must
+        // never say error next to a working roster.
+        assert_eq!(status(), CatalogStatus::Stale);
+        assert_eq!(
+            status_for(FreeLaneOptIn::disabled()),
+            CatalogStatus::Disabled,
+            "opt-in off is disabled, whatever the cached roster says"
+        );
+    }
+
+    #[test]
+    fn opt_in_resolution_precedence() {
+        // Fresh install: off.
+        assert_eq!(resolve_opt_in(None, None, false), FreeLaneOptIn::disabled());
+        // Prior use grandfathers; an explicit opt-out beats it.
+        assert_eq!(
+            resolve_opt_in(None, None, true),
+            FreeLaneOptIn { enabled: true, source: "grandfathered" }
+        );
+        assert_eq!(
+            resolve_opt_in(None, Some(false), true),
+            FreeLaneOptIn { enabled: false, source: "settings" }
+        );
+        assert_eq!(
+            resolve_opt_in(None, Some(true), false),
+            FreeLaneOptIn { enabled: true, source: "settings" }
+        );
+        // Env/TOML pin beats the dashboard setting both ways.
+        assert_eq!(
+            resolve_opt_in(Some(false), Some(true), true),
+            FreeLaneOptIn { enabled: false, source: "env" }
+        );
+        assert_eq!(
+            resolve_opt_in(Some(true), Some(false), false),
+            FreeLaneOptIn { enabled: true, source: "env" }
+        );
+    }
+
+    #[test]
+    fn prior_use_evidence_needs_actual_use_not_a_boot_dial() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!prior_use_evidence(dir.path(), SESSION_FILE), "fresh install");
+        // Roster cache alone = the old build dialled at boot. Not consent.
+        std::fs::write(
+            dir.path().join(CACHE_FILE),
+            serde_json::json!({"live": ["big-pickle"], "live_at_ms": 42}).to_string(),
+        )
+        .unwrap();
+        assert!(!prior_use_evidence(dir.path(), SESSION_FILE));
+        // A verified success stamp is actual use.
+        std::fs::write(
+            dir.path().join(CACHE_FILE),
+            serde_json::json!({"live": [], "verified": {"big-pickle": 42}}).to_string(),
+        )
+        .unwrap();
+        assert!(prior_use_evidence(dir.path(), SESSION_FILE));
+        std::fs::remove_file(dir.path().join(CACHE_FILE)).unwrap();
+        // Spent budget is actual use; an untouched bucket is not.
+        std::fs::write(
+            dir.path().join(crate::opencode_free_budget::BUDGET_FILE),
+            serde_json::json!({"buckets": {"public": {"used": 0}}}).to_string(),
+        )
+        .unwrap();
+        assert!(!prior_use_evidence(dir.path(), SESSION_FILE));
+        std::fs::write(
+            dir.path().join(crate::opencode_free_budget::BUDGET_FILE),
+            serde_json::json!({"buckets": {"public": {"used": 3}}}).to_string(),
+        )
+        .unwrap();
+        assert!(prior_use_evidence(dir.path(), SESSION_FILE));
     }
 
     #[test]

@@ -136,6 +136,41 @@ fn account_index(state: &AppState) -> BTreeMap<String, (String, String)> {
     index
 }
 
+/// Pool members must name a connection that exists (or the
+/// config/env credential spelling `{provider: id, connection_id: id}`
+/// for a known provider). A bare string is a connection id, not a
+/// provider name: `members: ["openai-compatible-pa"]` used to store
+/// silently and never match, leaving the cap a no-op.
+fn validate_pool_members_known(
+    pools: &[QuotaPool],
+    index: &BTreeMap<String, (String, String)>,
+    known_providers: &[String],
+) -> Result<(), String> {
+    for pool in pools {
+        for member in &pool.members {
+            let known_connection = index.get(&member.connection_id).is_some_and(|(provider, _)| {
+                member
+                    .provider
+                    .as_deref()
+                    .is_none_or(|want| provider.is_empty() || provider == want)
+            });
+            let config_credential = member.provider.as_deref() == Some(member.connection_id.as_str())
+                && known_providers.iter().any(|p| p == &member.connection_id);
+            if !known_connection && !config_credential {
+                return Err(format!(
+                    "pool '{}' member '{}' is not a known connection_id (bare strings are connection ids, not provider names); use an existing connection id or {{provider, connection_id}}",
+                    pool.id, member.connection_id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_pool_members(state: &AppState, pools: &[QuotaPool]) -> Result<(), String> {
+    validate_pool_members_known(pools, &account_index(state), &state.providers_with_keys())
+}
+
 // ---------------------------------------------------------------------------
 // Reading the document back out
 // ---------------------------------------------------------------------------
@@ -325,12 +360,15 @@ fn usage_rows(
                     let remaining = (limit_v - used_v).max(0.0);
                     Some(json!({
                         "name": name, "kind": kind, "unit": unit,
-                        "used": used_v, "limit": limit_v, "remaining": remaining,
+                        "used": used_v, "usedScope": "account",
+                        "limit": limit_v, "limitScope": "account",
+                        "remaining": remaining,
                         "remainingPercent": if limit_v > 0.0 { (remaining / limit_v * 100.0).clamp(0.0, 100.0) } else { 100.0 },
                         "limitLower": Value::Null,
                         "limitUpper": Value::Null,
                         "confidence": Value::Null,
                         "samples": Value::Null,
+                        "intervalScope": Value::Null,
                         "learned": false,
                         "source": "local",
                     }))
@@ -357,6 +395,7 @@ fn usage_rows(
                     object.insert("limitUpper".into(), window["limitUpper"].clone());
                     object.insert("confidence".into(), window["confidence"].clone());
                     object.insert("samples".into(), window["samples"].clone());
+                    object.insert("intervalScope".into(), window["intervalScope"].clone());
                     if window["learned"] == true {
                         object.insert("learned".into(), json!(true));
                     }
@@ -377,7 +416,10 @@ fn usage_rows(
                 "kind": kind,
                 "unit": window["unit"],
                 "used": window["used"],
+                "usedScope": window["usedScope"],
                 "limit": window["limitUpper"],
+                "limitScope": "provider-model",
+                "intervalScope": window["intervalScope"],
                 "limitLower": window["limitLower"],
                 "limitUpper": window["limitUpper"],
                 "remaining": Value::Null,
@@ -411,6 +453,10 @@ fn usage_rows(
                 "s": used("tps"), "m": used("tpm"), "h": used("tph"),
                 "d": used("tpd"), "w": used("tpw"), "month": used("tp_month"),
             },
+            // counts contract: requests/tokens values are this
+            // account's window counts; null = unknown/not tracked,
+            // 0 = tracked and zero. Never render null as 0.
+            "countsScope": "account",
             "verdict": verdict,
             "retry_after_ms": retry_after_ms,
         }));
@@ -755,6 +801,73 @@ fn require_management_or_reply(state: &Arc<AppState>, headers: &HeaderMap) -> Op
     }
 }
 
+
+fn pool_touches_internal(state: &AppState, pool: &QuotaPool) -> bool {
+    pool.members.iter().any(|member| {
+        crate::server::admin::internal_connection_touched(state, &member.connection_id)
+            || member.provider.as_deref().is_some_and(|provider| {
+                crate::server::admin::internal_provider_touched(state, provider)
+            })
+            || crate::server::admin::internal_provider_touched(state, &member.connection_id)
+    })
+}
+
+fn limits_diff_touches_internal(
+    state: &AppState,
+    before: &QuotaLimits,
+    after: &QuotaLimits,
+) -> bool {
+    if before.queue_wait_ms != after.queue_wait_ms
+        && crate::server::admin::any_internal_connection(state)
+    {
+        return true;
+    }
+    let providers: std::collections::HashSet<&String> = before
+        .provider_defaults
+        .keys()
+        .chain(after.provider_defaults.keys())
+        .collect();
+    if providers.iter().any(|provider| {
+        before.provider_defaults.get(*provider) != after.provider_defaults.get(*provider)
+            && crate::server::admin::internal_provider_touched(state, provider)
+    }) {
+        return true;
+    }
+    let accounts: std::collections::HashSet<&String> =
+        before.accounts.keys().chain(after.accounts.keys()).collect();
+    if accounts.iter().any(|account| {
+        before.accounts.get(*account) != after.accounts.get(*account)
+            && (crate::server::admin::internal_connection_touched(state, account)
+                || crate::server::admin::internal_provider_touched(state, account))
+    }) {
+        return true;
+    }
+    let pool_ids: std::collections::HashSet<&String> = before
+        .pools
+        .iter()
+        .chain(after.pools.iter())
+        .map(|pool| &pool.id)
+        .collect();
+    pool_ids.iter().any(|id| {
+        let b = before.pools.iter().find(|pool| &pool.id == *id);
+        let a = after.pools.iter().find(|pool| &pool.id == *id);
+        b != a
+            && (b.is_some_and(|pool| pool_touches_internal(state, pool))
+                || a.is_some_and(|pool| pool_touches_internal(state, pool)))
+    })
+}
+
+fn quota_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    touches: bool,
+    what: &str,
+) -> Option<Response> {
+    crate::server::admin::internal_routing_gate(state, headers, touches, what)
+        .err()
+        .map(Into::into)
+}
+
 /// `GET /v1/quota/limits`
 pub async fn limits_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Some(response) = require_management_or_reply(&state, &headers) {
@@ -797,9 +910,20 @@ pub async fn limits_put(
     };
     // Serialize against pool CRUD / onboarding edits: the preserved
     // pools must be the ones live at write time, not at parse time.
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     if preserve_pools {
         limits.pools = state.quota.limits().pools;
+    } else if let Err(message) = validate_pool_members(&state, &limits.pools) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
+    if let Some(response) = quota_gate(
+        &state,
+        &headers,
+        limits_diff_touches_internal(&state, &state.quota.limits(), &limits),
+        "changing quota limits for an internal provider connection",
+    ) {
+        return response;
     }
     if let Err(error) = limits.save(&state.config.data_dir) {
         return crate::errors::ApiError::new(
@@ -913,9 +1037,28 @@ pub async fn pools_post(
         Ok(pool) => pool,
         Err(message) => return crate::errors::ApiError::new(400, message).into(),
     };
+    if let Err(message) = validate_pool_members(&state, std::slice::from_ref(&pool)) {
+        return crate::errors::ApiError::new(400, message).into();
+    }
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let created = !limits.pools.iter().any(|existing| existing.id == pool.id);
+    {
+        let before = limits.pools.iter().find(|existing| existing.id == pool.id);
+        let changed = before != Some(&pool);
+        let touches = changed
+            && (before.is_some_and(|b| pool_touches_internal(&state, b))
+                || pool_touches_internal(&state, &pool));
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            touches,
+            "changing a quota pool for an internal provider connection",
+        ) {
+            return response;
+        }
+    }
     match limits.pools.iter_mut().find(|existing| existing.id == pool.id) {
         Some(slot) => *slot = pool.clone(),
         None => limits.pools.push(pool.clone()),
@@ -974,6 +1117,7 @@ pub async fn pool_patch(
                 .into()
         }
     };
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
     let Some(existing) = limits.pools.iter().find(|pool| pool.id == id).cloned() else {
@@ -995,6 +1139,24 @@ pub async fn pool_patch(
         Ok(pool) => pool,
         Err(message) => return crate::errors::ApiError::new(400, message).into(),
     };
+    if raw.get("members").is_some() {
+        if let Err(message) = validate_pool_members(&state, std::slice::from_ref(&pool)) {
+            return crate::errors::ApiError::new(400, message).into();
+        }
+    }
+    {
+        let touches = existing != pool
+            && (pool_touches_internal(&state, &existing)
+                || pool_touches_internal(&state, &pool));
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            touches,
+            "changing a quota pool for an internal provider connection",
+        ) {
+            return response;
+        }
+    }
     if let Some(slot) = limits.pools.iter_mut().find(|pool| pool.id == id) {
         *slot = pool.clone();
     }
@@ -1020,8 +1182,19 @@ pub async fn pool_delete(
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let _update = state.quota.lock_limits_update();
     let mut limits = state.quota.limits();
+    if let Some(existing) = limits.pools.iter().find(|pool| pool.id == id) {
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            pool_touches_internal(&state, existing),
+            "deleting a quota pool for an internal provider connection",
+        ) {
+            return response;
+        }
+    }
     let before = limits.pools.len();
     limits.pools.retain(|pool| pool.id != id);
     if limits.pools.len() == before {
@@ -1122,6 +1295,7 @@ pub async fn reset_post(
         )
         .into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let connection_id = text("connection_id").or_else(|| text("connectionId"));
     let explicit_provider = text("provider");
     if let Some(pool_id) = text("pool_id").or_else(|| text("poolId")) {
@@ -1131,6 +1305,22 @@ pub async fn reset_post(
                 format!("pool '{pool_id}' not found"),
             )
             .into();
+        }
+        if let Some(pool) = state
+            .quota
+            .limits()
+            .pools
+            .iter()
+            .find(|pool| pool.id == pool_id)
+        {
+            if let Some(response) = quota_gate(
+                &state,
+                &headers,
+                pool_touches_internal(&state, pool),
+                "resetting quota for an internal provider connection",
+            ) {
+                return response;
+            }
         }
         let cleared = state.quota.reset_pool(&pool_id);
         state.audit("quota.reset", format!("pool={pool_id}"), true);
@@ -1172,6 +1362,25 @@ pub async fn reset_post(
                 format!("provider '{provider}' not found"),
             )
             .into();
+        }
+    }
+    {
+        let touches = if reset_all && provider.is_none() && connection_id.is_none() {
+            crate::server::admin::any_internal_connection(&state)
+        } else {
+            provider.as_deref().is_some_and(|p| {
+                crate::server::admin::internal_provider_touched(&state, p)
+            }) || connection_id.as_deref().is_some_and(|id| {
+                crate::server::admin::internal_connection_touched(&state, id)
+            })
+        };
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            touches,
+            "resetting quota for an internal provider connection",
+        ) {
+            return response;
         }
     }
     let cleared = state
@@ -1336,9 +1545,30 @@ pub async fn provider_selection_put(
     };
     // Same write lock as settings PATCH/POST: serialise the
     // read-modify-write so a concurrent settings edit cannot lose (or
-    // be lost by) this override.
+    // be lost by) this override. The gate judges the stored
+    // document under that lock (not the derived live config) and
+    // the gate-apply lock, so a stale admin no-op cannot land
+    // after an operator change or internal-connection creation.
     let _guard = crate::server::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
     let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
+    {
+        let current = store
+            .load()
+            .selection
+            .provider_modes
+            .get(&provider_id)
+            .copied();
+        if let Some(response) = quota_gate(
+            &state,
+            &headers,
+            current != mode
+                && crate::server::admin::internal_provider_touched(&state, &provider_id),
+            "changing account selection for an internal provider connection",
+        ) {
+            return response;
+        }
+    }
     let saved = store.update(|doc| match mode {
         Some(mode) => {
             doc.selection
@@ -1403,6 +1633,29 @@ fn upstream_view(reading: &crate::upstream_quota::QuotaReading, now: u128) -> Va
     value
 }
 
+/// One provider's header-learned/observed reading for
+/// `/v1/quota/upstream`, or `None` when nothing is known. A
+/// floor-only interval (observed usage, no stated ceiling) is
+/// still a reading (`source: "observed"`): requiring a ceiling
+/// put actively-serving providers in `unknownProviders` with an
+/// empty learnedReadings list. Windows carry the seam contract
+/// fields (`usedScope: "provider"`, `intervalScope`, nulls for
+/// unknown limit/remaining — never fake zero).
+fn learned_reading(provider: &str, windows: Vec<Value>) -> Option<Value> {
+    let known = windows
+        .iter()
+        .any(|w| w["learned"] == true || w["limitLower"].is_number());
+    if !known {
+        return None;
+    }
+    let source = if windows.iter().any(|w| w["learned"] == true) {
+        "learned"
+    } else {
+        "observed"
+    };
+    Some(json!({"provider": provider, "source": source, "windows": windows}))
+}
+
 /// `GET /v1/quota/upstream` — provider-reported quota (Cloudflare
 /// neurons today) per covered connection, from cache. `?refresh=1`
 /// fetches first. Management-gated; no secrets in the payload.
@@ -1415,7 +1668,11 @@ pub async fn upstream_get(
         return response;
     }
     if matches!(query.get("refresh").map(String::as_str), Some("1" | "true")) {
-        crate::upstream_quota::refresh_all(&state).await;
+        crate::upstream_quota::refresh_all_for_principal(
+            &state,
+            crate::server::auth::is_admin_key_credential(&state, &headers),
+        )
+        .await;
     }
     let now = crate::usage_probe::now_ms();
     let readings: Vec<Value> = crate::upstream_quota::snapshot_all()
@@ -1433,8 +1690,8 @@ pub async fn upstream_get(
     let mut unknown: Vec<Value> = Vec::new();
     for provider in state.providers_with_keys() {
         let windows = state.ratelimit.observed_windows(&provider, now_u64);
-        if windows.iter().any(|w| w["learned"] == true) {
-            learned.push(json!({"provider": provider, "source": "learned", "windows": windows}));
+        if let Some(reading) = learned_reading(&provider, windows) {
+            learned.push(reading);
         } else if !readings
             .iter()
             .any(|r| r["provider"].as_str() == Some(provider.as_str()))
@@ -1455,7 +1712,11 @@ pub async fn upstream_refresh(State(state): State<Arc<AppState>>, headers: Heade
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
-    crate::upstream_quota::refresh_all(&state).await;
+    crate::upstream_quota::refresh_all_for_principal(
+        &state,
+        crate::server::auth::is_admin_key_credential(&state, &headers),
+    )
+    .await;
     upstream_get(
         State(state),
         headers,
@@ -1496,6 +1757,103 @@ mod tests {
     fn doc_from(json_text: &str) -> Result<QuotaLimits, String> {
         let doc: LimitsDoc = serde_json::from_str(json_text).map_err(|e| e.to_string())?;
         build_document(doc)
+    }
+
+    #[test]
+    fn quota_contract_seam_fixture() {
+        // Seam contract r30-B (Eli UI2): exact field names/scopes.
+        // Multi-account pm: m1 used2, m2 used3, m3 used7 in window.
+        let now = crate::router::quota::now_ms();
+        let ratelimit = crate::router::ratelimit::SmartRateLimiter::default();
+        for (account, count) in [("m1", 2u64), ("m2", 3), ("m3", 7)] {
+            for i in 0..count {
+                ratelimit.record_success("pm", "model", account, 10, None, now + i);
+            }
+        }
+        let tracker = QuotaTracker::new(QuotaLimits::default());
+        let index: BTreeMap<String, (String, String)> = ["m1", "m2", "m3"]
+            .iter()
+            .map(|id| (id.to_string(), ("pm".to_string(), id.to_string())))
+            .collect();
+        let rows = usage_rows(&tracker, &ratelimit, &index, now + 100);
+        let m1 = rows.iter().find(|r| r["connection_id"] == "m1").unwrap();
+        assert_eq!(m1["countsScope"], "account");
+        assert_eq!(m1["requests"]["m"], 2, "per-account count, not provider total");
+        let rpm = m1["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "rpm")
+            .expect("floor window present");
+        // Floor-only account row: own floor, null ceiling/remaining,
+        // null pooled samples/confidence.
+        assert_eq!(rpm["used"], 2);
+        assert_eq!(rpm["usedScope"], "account");
+        assert_eq!(rpm["limit"], Value::Null);
+        assert_eq!(rpm["limitLower"], 2, "own floor, not m3's 7");
+        assert_eq!(rpm["limitUpper"], Value::Null);
+        assert_eq!(rpm["remaining"], Value::Null);
+        assert_eq!(rpm["remainingPercent"], Value::Null);
+        assert_eq!(rpm["confidence"], Value::Null);
+        assert_eq!(rpm["samples"], Value::Null);
+        assert_eq!(rpm["intervalScope"], "provider-model");
+        assert_eq!(rpm["learned"], false);
+        assert_eq!(rpm["source"], "observed");
+        // Upstream reading: floor-only state is a reading, not unknown.
+        let windows = ratelimit.observed_windows("pm", now + 100);
+        let reading = learned_reading("pm", windows).expect("observed reading");
+        assert_eq!(reading["provider"], "pm");
+        assert_eq!(reading["source"], "observed");
+        let rpm = reading["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["name"] == "rpm")
+            .unwrap()
+            .clone();
+        assert_eq!(rpm["used"], 12, "provider scope sums accounts");
+        assert_eq!(rpm["usedScope"], "provider");
+        assert_eq!(rpm["limitLower"], 7, "pooled floor at provider scope");
+        assert!(learned_reading("nope", Vec::new()).is_none());
+    }
+
+    #[test]
+    fn pool_members_must_name_known_connections() {
+        let index: BTreeMap<String, (String, String)> = [(
+            "conn-a".to_string(),
+            ("openai-compatible-pa".to_string(), "A".to_string()),
+        )]
+        .into_iter()
+        .collect();
+        let providers = vec!["openai-compatible-pa".to_string()];
+        let bare_provider = parse_pool(&json!({
+            "id": "p", "members": ["openai-compatible-pa"], "limits": {"rpm": 5}
+        }))
+        .unwrap();
+        let err = validate_pool_members_known(&[bare_provider], &index, &providers)
+            .unwrap_err();
+        assert!(err.contains("not a known connection_id"), "{err}");
+        let good = parse_pool(&json!({
+            "id": "p", "members": ["conn-a"], "limits": {"rpm": 5}
+        }))
+        .unwrap();
+        assert!(validate_pool_members_known(&[good], &index, &providers).is_ok());
+        // Config/env credential spelling stays valid.
+        let config_cred = parse_pool(&json!({
+            "id": "p",
+            "members": [{"provider": "openai-compatible-pa", "connection_id": "openai-compatible-pa"}],
+            "limits": {"rpm": 5}
+        }))
+        .unwrap();
+        assert!(validate_pool_members_known(&[config_cred], &index, &providers).is_ok());
+        // Provider mismatch on a known connection is refused.
+        let mismatch = parse_pool(&json!({
+            "id": "p",
+            "members": [{"provider": "other", "connection_id": "conn-a"}],
+            "limits": {"rpm": 5}
+        }))
+        .unwrap();
+        assert!(validate_pool_members_known(&[mismatch], &index, &providers).is_err());
     }
 
     #[test]

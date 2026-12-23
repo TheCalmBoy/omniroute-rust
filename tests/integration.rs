@@ -36,6 +36,16 @@ async fn openai_chat(
     let model = body.get("model").and_then(|m| m.as_str()).unwrap_or("?").to_string();
     // One id stands for an upstream that refuses the prompt as too large; no
     // other test requests it, so the shared mock stays deterministic.
+    if model == "missing-model" {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(json!({"error": {
+                "message": "model not found",
+                "type": "invalid_request_error"
+            }})),
+        )
+            .into_response();
+    }
     if model == "refusal-model" {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -2491,6 +2501,8 @@ fn test_config(mock_base: &str, combos: Vec<ComboConfig>) -> Config {
         model_catalog_ttl_hours: 24,
         model_catalog_url: omniroute_rust::model_catalog::CATALOG_URL.to_string(),
         free_catalog_sync_url: omniroute_rust::free_catalog_sync::MNFST_DATA_URL.to_string(),
+        // Integration fixtures exercise the lane against mocks: opt in.
+        opencode_free_enabled: Some(true),
         opencode_free_auto_update: false,
         opencode_free_ttl_seconds: omniroute_rust::opencode_free::DEFAULT_REFRESH_SECONDS,
         opencode_free_url: omniroute_rust::opencode_free::ZEN_BASE_URL.to_string(),
@@ -2877,12 +2889,13 @@ async fn health_endpoints_and_404_and_401() {
     assert_eq!(h["service"], "omniroute-rust");
     assert_eq!(h["instance_id"], instance_id);
 
-    // 404 JSON shape (never HTML)
+    // Undeclared API action: central permission gate default-denies
+    // (403, JSON shape, never HTML). Known path + wrong method stays
+    // the router's 405 (see error_envelope test).
     let r = client.get(format!("{gw}/v1/nope")).send().await.unwrap();
-    assert_eq!(r.status(), 404);
+    assert_eq!(r.status(), 403);
     let e = r.json::<Value>().await.unwrap();
-    assert_eq!(e["error"]["type"], "not_found");
-    assert_eq!(e["error"]["code"], "unknown_route");
+    assert!(e["error"]["message"].as_str().unwrap().contains("undeclared action"), "{e}");
 
     // 401 without / with wrong key
     let r = client
@@ -3124,6 +3137,137 @@ async fn restricted_key_combo_prefix_cannot_escalate_into_a_combo_grant() {
             "messages": [{"role": "user", "content": "hi"}]}))
         .send().await.unwrap().status();
     assert_eq!(status, 403, "combo/ must not escalate a model entry into a combo grant");
+}
+
+/// Per-key provider access (G1): empty list = all providers; a
+/// non-empty list is deny-by-default at explicit `provider/model`,
+/// at combo routing selection (fallback must stay inside the list),
+/// and in `/v1/models`. Dashboard create/patch carry the field.
+#[tokio::test]
+async fn provider_scoped_key_cannot_route_outside_its_providers() {
+    let (mock_base, seen) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let combo = ComboConfig {
+        name: "alpha-then-beta".into(),
+        strategy: Some("priority".into()),
+        providers: vec![
+            "openai-compatible-alpha/mock-model".into(),
+            "openai-compatible-beta/mock-model".into(),
+        ],
+        models: vec![],
+        ..Default::default()
+    };
+    let mut cfg = test_config(&mock_base, vec![combo]);
+    cfg.data_dir = dir.path().to_path_buf();
+    cfg.api_key = None;
+    let state = Arc::new(AppState::build(cfg));
+    let gw = spawn_gateway(state.clone()).await;
+    let client = reqwest::Client::new();
+    let token = session_token_from_cookie(
+        &client
+            .post(format!("{gw}/v1/auth/login"))
+            .json(&json!({"password": "CHANGEME"}))
+            .send().await.unwrap(),
+    );
+    let auth = format!("Bearer {token}");
+
+    // Create in mode "all" with only beta allowed: provider scope is
+    // independent of the model scope.
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", &auth)
+        .json(&json!({"name": "beta-only",
+            "allowedProviders": ["openai-compatible-beta"]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let created = r.json::<Value>().await.unwrap();
+    assert_eq!(
+        created["api_key"]["allowedProviders"],
+        json!(["openai-compatible-beta"])
+    );
+    let key = created["api_key"]["key"].as_str().unwrap().to_string();
+    let id = created["api_key"]["id"].as_str().unwrap().to_string();
+
+    // A provider/model entry in the provider list is a 400, not a
+    // silently-never-matching restriction.
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", &auth)
+        .json(&json!({"name": "bad", "allowedProviders": ["openai/gpt-x"]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400);
+
+    // Explicit disallowed provider: honest 403 naming the scope.
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model": "openai-compatible-alpha/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 403);
+    let body = r.json::<Value>().await.unwrap();
+    assert_eq!(body["error"]["code"], "provider_not_allowed", "{body}");
+
+    // Combo naming alpha first must skip to beta, never dispatch alpha.
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model": "alpha-then-beta",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(
+        last_mock_path(&seen).contains("/beta/"),
+        "combo fallback left the provider list: {}",
+        last_mock_path(&seen)
+    );
+
+    // /v1/models hides alpha rows for this key, keeps beta + the combo.
+    let listed: Value = client
+        .get(format!("{gw}/v1/models"))
+        .bearer_auth(&key)
+        .send().await.unwrap().json().await.unwrap();
+    let ids: Vec<&str> = listed["data"].as_array().unwrap()
+        .iter().map(|m| m["id"].as_str().unwrap()).collect();
+    assert!(
+        ids.iter().all(|id| !id.starts_with("openai-compatible-alpha/")),
+        "alpha models leaked: {ids:?}"
+    );
+    assert!(ids.iter().any(|id| id.starts_with("openai-compatible-beta/")), "{ids:?}");
+    assert!(ids.contains(&"alpha-then-beta"), "{ids:?}");
+
+    // PATCH narrows/widens via snake_case too; response echoes the list,
+    // and the stored record persists it.
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{id}"))
+        .header("authorization", &auth)
+        .json(&json!({"allowed_providers": ["openai-compatible-alpha"]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["key"]["allowedProviders"], json!(["openai-compatible-alpha"]));
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 403, "patched list must take effect immediately");
+
+    // Clearing the list re-opens every provider (empty = all).
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{id}"))
+        .header("authorization", &auth)
+        .json(&json!({"allowedProviders": []}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model": "openai-compatible-beta/mock-model",
+            "messages": [{"role": "user", "content": "hi"}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
 }
 
 #[tokio::test]
@@ -5266,6 +5410,7 @@ async fn dashboard_auth_and_api_keys_and_providers() {
 
     // test connection → ok. No body defaults to Test key: auth/models
     // only, no inference (Pedro: Test key must not send a model request).
+    *seen.lock().unwrap() = None;
     let r = client
         .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
         .header("authorization", format!("Bearer {token}"))
@@ -5275,6 +5420,46 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert_eq!(v["ok"], false, "public listing does not prove the key: {v}");
     assert_eq!(v["failureClass"], "not_proven");
     assert_eq!(v["mode"], "key");
+    assert_eq!(v["verdict"], "inconclusive", "{v}");
+    assert!(v["model"].is_null(), "key mode probes no model: {v}");
+    assert!(
+        seen.lock().unwrap().is_none(),
+        "key mode must not send a chat message upstream"
+    );
+    // Picker seam rides the key response: candidates + default head.
+    let candidates = v["messageCandidates"].as_array().unwrap();
+    assert!(!candidates.is_empty(), "{v}");
+    assert_eq!(v["defaultMessageModel"], candidates[0]["model"]);
+    // A model with mode key is a contract error, never a silent message.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "key", "model": "mock-model"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 400);
+    // Test with message: exactly one token to the picked model.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "message", "model": "mock-model"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["mode"], "message");
+    assert_eq!(v["verdict"], "proven", "{v}");
+    assert_eq!(v["model"], "mock-model");
+    let sent = seen.lock().unwrap().clone().unwrap();
+    assert_eq!(sent["model"], "mock-model");
+    assert_eq!(sent["max_tokens"], 1, "message test is one token: {sent}");
+    // The models view carries the same picker seam before any test.
+    let v = client
+        .get(format!("{gw}/v1/provider-connections/{pconn_id}/models"))
+        .header("authorization", format!("Bearer {token}"))
+        .send().await.unwrap().json::<Value>().await.unwrap();
+    let candidates = v["messageCandidates"].as_array().unwrap();
+    assert!(!candidates.is_empty(), "{v}");
+    assert_eq!(v["defaultMessageModel"], candidates[0]["model"]);
 
     // batch test: mode=all probes the live connection with the original shape
     let r = client
@@ -5329,8 +5514,34 @@ async fn dashboard_auth_and_api_keys_and_providers() {
             .header("authorization", format!("Bearer {token}"))
             .send().await.unwrap();
         assert_eq!(r.status(), 200);
-        assert_eq!(r.json::<Value>().await.unwrap()["ok"], want_ok, "probe uses the saved key");
+        let v = r.json::<Value>().await.unwrap();
+        assert_eq!(v["ok"], want_ok, "probe uses the saved key: {v}");
+        assert_eq!(
+            v["verdict"],
+            if want_ok { "proven" } else { "key_bad" },
+            "auth-gated listing proves, 401 convicts: {v}"
+        );
     }
+    // Message test: a 401 convicts the key, a 404 model never does.
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/ac-wrong/test"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "message", "model": "mock-model"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["verdict"], "key_bad", "message 401 convicts the key: {v}");
+    assert_eq!(v["ok"], false);
+    let r = client
+        .post(format!("{gw}/v1/provider-connections/{pconn_id}/test"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"mode": "message", "model": "missing-model"}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<Value>().await.unwrap();
+    assert_eq!(v["verdict"], "inconclusive", "message 404 never convicts: {v}");
+    assert_eq!(v["failureClass"], "not_proven");
+    assert_eq!(v["ok"], false);
     // chat through the saved connection sends its key upstream (k-live accepted)
     let r = client
         .post(format!("{gw}/v1/chat/completions"))

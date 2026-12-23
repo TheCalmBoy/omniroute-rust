@@ -153,7 +153,7 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
 | `BACKOFF_STEPS_MS` | [60s,120s,300s,600s,1200s] | ✅ identical (model-level ban escalation) |
 | Three profiles (oauth/apikey/local) | threshold 8/12/2, reset 60s/30s/15s, provider breaker 10@15min→5min / 15@30min→10min / 2@5min→1min | ✅ identical |
 | env overrides | `OMNIROUTE_CIRCUIT_BREAKER_*` | ✅ `*_THRESHOLD` / `*_RESET_MS` |
-| `DEFAULT_API_LIMITS` | 60 RPM / 350ms / 6 concurrent | ✅ identical (sliding-window limiter + queue-like wait) |
+| `DEFAULT_API_LIMITS` | 60 RPM / 350ms / 6 concurrent | ⚠️ deliberate divergence (owner call 2026-12-22): min-interval default is 200ms here; sliding-window limiter + queue-like wait otherwise identical |
 
 ## 5. Streaming translation
 
@@ -302,8 +302,8 @@ sidebar information architecture.
 | Endpoint | Purpose |
 |---|---|
 | `GET/POST /v1/api-keys`, `PATCH/DELETE /v1/api-keys/{id}` | multi-key management; roles default/admin; `sk-or-*`; secret shown once; model-access/usage-limit/chaos fields per `createKeySchema` |
-| `GET/POST /v1/provider-connections`, `PATCH/DELETE /{id}`, `POST /{id}/test` | connection CRUD with runtime registry registration + 1-token connectivity probe (probes and routed chats send the saved key/base; blanks fall back to registry defaults) |
-| `POST /{id}/sync-models`, `GET /{id}/models`, `DELETE /{id}/models/{model}` | model sync, partitioned manual/synced/registry views with resolved context/input capabilities, and explicit manual-model deletion (synced duplicates win over registry seeds) |
+| `GET/POST /v1/provider-connections`, `PATCH/DELETE /{id}`, `POST /{id}/test` | connection CRUD with runtime registry registration; split-button test `{mode:"key"\|"message", model?, recordVerdict?}` — `key` sends no message (curated account endpoint where wired, else models-listing differential/shape checks; `model` with `key` is a 400), `message` sends one 1-token message to the picked `model` (default: cheapest free candidate). Verdicts `proven`/`key_bad` (401/403)/`valid_quota` (429/402)/`inconclusive` (404 included, never convicts); batch/test-all are key-mode, inference-free. Responses carry picker seam `messageCandidates[{model,free,source}]` (cheapest/free first, cap 50) + `defaultMessageModel` |
+| `POST /{id}/sync-models`, `GET /{id}/models`, `DELETE /{id}/models/{model}` | model sync, partitioned manual/synced/registry views with resolved context/input capabilities plus the same `messageCandidates`/`defaultMessageModel` picker seam, and explicit manual-model deletion (synced duplicates win over registry seeds) |
 | `GET /v1/provider-catalog` | 352-provider catalog (freeTier/ide/serviceKinds/website re-extracted from `src/shared/constants/providers/**`, partition tags per the original's ID sets) joined with live stats (`total/connected/error/allDisabled`), registry+connection models for the model-search filter, dynamic `compatibleNodes`, and honest `expirations`/`blockedProviders`/`openRouterStats` stubs |
 | `POST /v1/providers/test-batch` `{mode, providerId?, connectionIds?}` | parity with `/api/providers/test-batch`: modes all/provider/oauth/free/no-auth/apikey/compatible/web-cookie/search/audio/local/upstream-proxy/cloud-agent/ide/selected (enabled-only except `selected`); `{mode, results[], summary{total,passed,failed}, testedAt}` |
 | `GET /v1/stats`, `/v1/stats/providers`, `/v1/quotas`, `/v1/combo-health` | runtime + per-provider/per-combo analytics |

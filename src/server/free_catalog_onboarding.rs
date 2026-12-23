@@ -72,8 +72,8 @@ use crate::registry::{AuthHeader, AuthType, ProviderFormat, RegistryEntry, Store
 use crate::router::quota::{LimitSet, PoolMember, QuotaLimits, QuotaPool};
 use crate::server::combos_admin::{validate_combo, ComboTarget, ManagedCombo};
 use crate::server::free_catalog_admin::{
-    connection_hints, connection_state, host_of, load_onboarding_provenance, render_provider,
-    save_onboarding_provenance, ProvenanceEntry, ONBOARDING_PROVENANCE_FILE,
+    connection_hints, connection_state, host_of, load_onboarding_provenance,
+    render_provider, update_onboarding_provenance, ProvenanceEntry,
 };
 use crate::server::providers_admin::{
     mask_key, validate_base_url, validate_proxy_url_of, ProviderConnection, SsrfPolicy,
@@ -764,6 +764,70 @@ fn pool_id(pool_key: &str, connection_id: &str) -> String {
     format!("free-{}-{conn}", pool.trim_matches('-'))
 }
 
+/// What one onboarding quota write installed in one pool, captured
+/// at write time so rollback undoes exactly that — never a
+/// pre-existing membership, never a pre-existing (even empty) pool.
+#[derive(Clone, Debug)]
+struct PoolInstall {
+    id: String,
+    pool_existed: bool,
+    prior_member: Option<PoolMember>,
+    installed_member: PoolMember,
+    overwritten_limits: Option<(LimitSet, LimitSet)>,
+    /// Snapshot of a pool this add created, so rollback drops it
+    /// only while it still stands as installed.
+    installed_pool: Option<QuotaPool>,
+}
+
+/// Undo one onboarding quota install from a document that has since
+/// been concurrently edited: remove only the account limits and
+/// pool membership/limits this add installed, only while they still
+/// stand as installed. A pool this add created is dropped only if
+/// it is now empty; a pre-existing pool (empty or not) stays.
+fn undo_quota_install(
+    mut doc: QuotaLimits,
+    planned_id: &str,
+    installed_account: Option<&LimitSet>,
+    prior_account: &Option<LimitSet>,
+    installs: &[PoolInstall],
+) -> QuotaLimits {
+    if installed_account.is_some_and(|installed| doc.accounts.get(planned_id) == Some(installed)) {
+        match prior_account {
+            Some(prior) => {
+                doc.accounts.insert(planned_id.to_string(), prior.clone());
+            }
+            None => {
+                doc.accounts.remove(planned_id);
+            }
+        }
+    }
+    for install in installs {
+        if let Some(pool) = doc.pools.iter_mut().find(|p| p.id == install.id) {
+            if install.prior_member.is_none() {
+                pool.members.retain(|m| m != &install.installed_member);
+            }
+            if let Some((prior_limits, installed_limits)) = &install.overwritten_limits {
+                if pool.limits == *installed_limits {
+                    pool.limits = prior_limits.clone();
+                }
+            }
+        }
+    }
+    doc.pools.retain(|pool| {
+        !pool.members.is_empty()
+            || !installs.iter().any(|i| {
+                i.id == pool.id
+                    && !i.pool_existed
+                    && i.installed_pool.as_ref().is_some_and(|installed| {
+                        let mut expected = installed.clone();
+                        expected.members.clear();
+                        *pool == expected
+                    })
+            })
+    });
+    doc
+}
+
 fn limit_json(set: &LimitSet) -> Value {
     let mut value = serde_json::to_value(set).unwrap_or_else(|_| json!({}));
     if let Some(obj) = value.as_object_mut() {
@@ -1159,6 +1223,20 @@ async fn run(
         .or_else(|| req.connection_id.clone())
         .unwrap_or_else(|| format!("conn-{}", crate::server::security::random_id(8)));
 
+    if !dry_run {
+        if let Some(conn) = &target {
+            if crate::server::admin::connection_probe_is_internal(&state, conn) {
+                if let Err(e) = crate::server::auth::require_not_admin_key(
+                    &state,
+                    &headers,
+                    "onboarding over an internal provider connection",
+                ) {
+                    return e.into();
+                }
+            }
+        }
+    }
+
     // Base URL: operator > existing connection > catalog > registry
     // default. Never guessed beyond those four named sources.
     let policy = if req.allow_internal {
@@ -1304,6 +1382,71 @@ async fn run(
                 "model '{model}' is not in the catalog; its free status is unverified"
             )),
             _ => {}
+        }
+    }
+
+    if !dry_run {
+        let mut provisional = target.clone().unwrap_or_default();
+        provisional.id = planned_id.clone();
+        provisional.provider = connection_provider.clone();
+        provisional.name = name.clone();
+        provisional.api_key = effective_key.clone();
+        provisional.base_url = base_url.clone();
+        provisional.allow_internal = Some(req.allow_internal);
+        provisional.allow_internal_inferred = false;
+        provisional.proxy_url = proxy_url.clone();
+        provisional.enabled = enabled;
+        provisional.free_lane_account =
+            target.as_ref().is_some_and(|t| t.free_lane_account);
+        if let Err(e) = crate::server::admin::internal_arming_gate(
+            &state,
+            &headers,
+            target.as_ref(),
+            &provisional,
+        ) {
+            return e.into();
+        }
+        if let Err(e) = crate::server::admin::free_lane_designation_gate(
+            &state,
+            &headers,
+            target.as_ref(),
+            &provisional,
+        ) {
+            return e.into();
+        }
+        // Overwriting a designated target at all is operator-tier:
+        // onboarding probes its key and writes provenance/combo/
+        // quota side state even when the row itself is unchanged.
+        if let Some(target_conn) = target.as_ref() {
+            if let Err(e) = crate::server::admin::designated_connection_mutation_gate(
+                &state,
+                &headers,
+                target_conn,
+            ) {
+                return e.into();
+            }
+        }
+        if crate::server::admin::connection_probe_is_internal(&state, &provisional) {
+            if let Err(e) = crate::server::auth::require_not_admin_key(
+                &state,
+                &headers,
+                "onboarding an internal provider connection",
+            ) {
+                return e.into();
+            }
+        }
+    }
+
+    // Pre-probe re-read: the target snapshot predates awaits (DNS
+    // validation), so designation/internal retarget may have landed
+    // since. An admin must not probe a now-protected row's key.
+    if !dry_run {
+        if let Some(fresh) = state.provider_connections.get(&planned_id) {
+            if let Err(e) =
+                crate::server::admin::internal_connection_probe_gate(&state, &headers, &fresh)
+            {
+                return e.into();
+            }
         }
     }
 
@@ -1518,6 +1661,18 @@ async fn run(
         if let Err(message) = validate_combo(&probe_combo) {
             return err(400, message);
         }
+        // Onboarding combo creation is a combo write: the same
+        // internal-routing gate as POST /v1/combos/managed. A
+        // caller-chosen name must not hijack an internal combo,
+        // bare model or provider, nor append to/enable one.
+        if let Err(e) = crate::server::dashboard::combo_write_gate(
+            &state,
+            &headers,
+            existing_combo.as_ref(),
+            Some(&probe_combo),
+        ) {
+            return e.into();
+        }
     }
 
     let discovery_json = json!({
@@ -1641,38 +1796,51 @@ async fn run(
         .get(&connection_provider)
         .cloned();
     let registry_existed = state.registry.contains(&connection_provider);
-    // Prior provenance document, restored verbatim on rollback so a
-    // failed add leaves no record claiming a connection it removed.
-    let prior_provenance_bytes =
-        std::fs::read(state.config.data_dir.join(ONBOARDING_PROVENANCE_FILE)).ok();
-
-    // The quota document this add installed, if it got that far.
-    // Rollback may only undo that document: restoring the pre-add
-    // snapshot wholesale would erase quota edits made concurrently
-    // (pool CRUD, limits PUT) while this add was probing/writing.
-    // (document live at write time, document this add installed)
-    let written_quota: std::cell::RefCell<Option<(QuotaLimits, QuotaLimits)>> =
+    // Rollback may only undo what this add actually installed, and
+    // only while it still stands as installed: a concurrent
+    // operator edit/delete of the combo, provenance entry,
+    // connection or quota document during probing/writing must
+    // never be resurrected or clobbered by a failed add. Every
+    // restore below is conditional on current == installed.
+    // (base doc, installed doc, prior account limits,
+    //  installed account limits if actually written, pool installs)
+    type WrittenQuota = (
+        QuotaLimits,
+        QuotaLimits,
+        Option<LimitSet>,
+        Option<LimitSet>,
+        Vec<PoolInstall>,
+    );
+    let written_quota: std::cell::RefCell<Option<WrittenQuota>> = std::cell::RefCell::new(None);
+    let installed_conn: std::cell::RefCell<Option<ProviderConnection>> =
         std::cell::RefCell::new(None);
-    let rollback = |state: &Arc<AppState>, created_combo_id: Option<&str>| {
+    let installed_combo: std::cell::RefCell<Option<ManagedCombo>> = std::cell::RefCell::new(None);
+    // (prior entry at write-time reload, installed entry)
+    let installed_provenance: std::cell::RefCell<
+        Option<(Option<ProvenanceEntry>, ProvenanceEntry)>,
+    > = std::cell::RefCell::new(None);
+    // Overlay snapshot apply_connection installed, even when the
+    // connection write then failed: a rejected add must not leave
+    // its credential in the live overlay.
+    let applied_overlay: std::cell::RefCell<
+        Option<Option<crate::config::ProviderCredentials>>,
+    > = std::cell::RefCell::new(None);
+    let rollback = |state: &Arc<AppState>| {
         // Combo first (it pins the connection), then quota, then the
         // connection and the live registry/overlay state it touched.
-        if req.combo_create {
-            match &prior_combo {
-                Some(combo) => {
-                    if let Err(e) = state.combos.try_upsert(combo.clone()) {
-                        tracing::warn!(error = %e, "onboarding rollback could not restore the prior combo");
-                    }
-                }
-                None => {
-                    if let Some(id) = created_combo_id {
-                        if let Err(e) = state.combos.remove(id) {
-                            tracing::warn!(error = %e, "onboarding rollback could not remove the created combo");
-                        }
-                    }
-                }
+        // No installed combo (every pre-install failure, including
+        // the fresh!=prior 409) touches the combo at all.
+        if let Some(installed) = installed_combo.borrow().as_ref() {
+            if let Err(e) = state
+                .combos
+                .restore_if_unchanged(installed, prior_combo.clone())
+            {
+                tracing::warn!(error = %e, "onboarding rollback could not restore the prior combo");
             }
         }
-        if let Some((base, written)) = written_quota.borrow().as_ref() {
+        if let Some((base, written, prior_account, installed_account, overwritten)) =
+            written_quota.borrow().as_ref()
+        {
             let _update = state.quota.lock_limits_update();
             let current = state.quota.limits();
             let restored = if current == *written {
@@ -1680,66 +1848,109 @@ async fn run(
             } else {
                 // A concurrent edit landed after ours: remove only
                 // what this add contributed, keep the rest.
-                let mut doc = current;
-                if doc.accounts.get(&planned_id) == Some(&plan.account) {
-                    doc.accounts.remove(&planned_id);
-                }
-                for (pool_key, _) in &plan.pools {
-                    let id = pool_id(pool_key, &planned_id);
-                    if let Some(pool) = doc.pools.iter_mut().find(|p| p.id == id) {
-                        pool.members.retain(|m| m.connection_id != planned_id);
-                    }
-                }
-                doc.pools.retain(|p| !p.members.is_empty()
-                    || !plan.pools.iter().any(|(k, _)| pool_id(k, &planned_id) == p.id));
-                doc
+                undo_quota_install(
+                    current,
+                    &planned_id,
+                    installed_account.as_ref(),
+                    prior_account,
+                    overwritten,
+                )
             };
             if restored.save(&state.config.data_dir).is_ok() {
                 state.quota.set_limits(restored);
             }
         }
-        match &prior_conn {
-            Some(conn) => {
-                let mut restored = conn.clone();
-                let _ = crate::server::admin::apply_connection(state, &mut restored);
-                let _ = state.provider_connections.upsert(restored);
-            }
-            None => {
-                let _ = state.provider_connections.remove(&planned_id);
-                let still_used = state
-                    .provider_connections
-                    .all_unmasked()
-                    .iter()
-                    .any(|c| c.provider == connection_provider);
-                if !registry_existed && !still_used {
-                    state.registry.unregister(&connection_provider);
+        let restore_overlay = |state: &Arc<AppState>| {
+            let mut overlay = state
+                .credentials_overlay
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            match &prior_overlay {
+                Some(cred) => {
+                    overlay.insert(connection_provider.clone(), cred.clone());
                 }
-                let mut overlay = state
-                    .credentials_overlay
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner());
-                match &prior_overlay {
-                    Some(cred) => {
-                        overlay.insert(connection_provider.clone(), cred.clone());
+                None => {
+                    overlay.remove(&connection_provider);
+                }
+            }
+        };
+        match installed_conn.borrow().as_ref() {
+            Some(installed) => match &prior_conn {
+                Some(conn) => {
+                    // Conditional write first: applying the restored
+                    // row to the overlay before it would clobber a
+                    // concurrent operator edit the write then skips.
+                    let restored_ok = state
+                        .provider_connections
+                        .upsert_if_unchanged(Some(installed), conn.clone())
+                        .unwrap_or(false);
+                    if restored_ok {
+                        let mut restored = conn.clone();
+                        let _ = crate::server::admin::apply_connection(state, &mut restored);
                     }
-                    None => {
-                        overlay.remove(&connection_provider);
+                }
+                None => {
+                    let removed = state
+                        .provider_connections
+                        .remove_if_unchanged(installed)
+                        .unwrap_or(false);
+                    if removed {
+                        let still_used = state
+                            .provider_connections
+                            .all_unmasked()
+                            .iter()
+                            .any(|c| c.provider == connection_provider);
+                        if !registry_existed && !still_used {
+                            state.registry.unregister(&connection_provider);
+                        }
+                        restore_overlay(state);
+                    }
+                }
+            },
+            None => {
+                // Connection never stored, but apply_connection may
+                // have installed registry/overlay state. Undo only
+                // while the overlay still equals what we applied.
+                if let Some(applied) = applied_overlay.borrow().as_ref() {
+                    let current_overlay = state
+                        .credentials_overlay
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&connection_provider)
+                        .cloned();
+                    if current_overlay == *applied {
+                        restore_overlay(state);
+                        let still_used = state
+                            .provider_connections
+                            .all_unmasked()
+                            .iter()
+                            .any(|c| c.provider == connection_provider);
+                        if !registry_existed && !still_used {
+                            state.registry.unregister(&connection_provider);
+                        }
                     }
                 }
             }
         }
-        match &prior_provenance_bytes {
-            Some(bytes) => {
-                let _ = std::fs::write(
-                    state.config.data_dir.join(ONBOARDING_PROVENANCE_FILE),
-                    bytes,
-                );
-            }
-            None => {
-                let _ = std::fs::remove_file(
-                    state.config.data_dir.join(ONBOARDING_PROVENANCE_FILE),
-                );
-            }
+        if let Some((prior_entry, installed_entry)) =
+            installed_provenance.borrow().as_ref()
+        {
+            // Corrupt/unreadable doc: helper errors, never overwritten.
+            let _ = update_onboarding_provenance(&state.config.data_dir, |provenance_now| {
+                if provenance_now.get(&planned_id) == Some(installed_entry) {
+                    match prior_entry {
+                        Some(entry) => {
+                            provenance_now.insert(planned_id.clone(), entry.clone());
+                        }
+                        None => {
+                            provenance_now.remove(&planned_id);
+                        }
+                    }
+                    (true, ())
+                } else {
+                    (false, ())
+                }
+            });
         }
         crate::server::admin::refresh_account_pool(state, &connection_provider);
     };
@@ -1785,6 +1996,31 @@ async fn run(
         }
     }
 
+    if let Err(e) = crate::server::admin::internal_arming_gate(
+        &state,
+        &headers,
+        prior_conn.as_ref(),
+        &conn,
+    ) {
+        return e.into();
+    }
+    if let Err(e) = crate::server::admin::free_lane_designation_gate(
+        &state,
+        &headers,
+        prior_conn.as_ref(),
+        &conn,
+    ) {
+        return e.into();
+    }
+    if crate::server::admin::connection_probe_is_internal(&state, &conn) {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "onboarding an internal provider connection",
+        ) {
+            return e.into();
+        }
+    }
     if let Err(message) = crate::server::admin::apply_connection(&state, &mut conn) {
         state.audit(
             "free_catalog.onboarding_add",
@@ -1793,37 +2029,69 @@ async fn run(
         );
         return err(400, message);
     }
-    if let Err(message) = state.provider_connections.upsert(conn.clone()) {
-        rollback(&state, None);
-        state.audit(
-            "free_catalog.onboarding_add",
-            format!("provider={catalog_id} id={planned_id} persist failed; rolled back"),
-            false,
-        );
-        return err(500, format!("could not persist connection (rolled back): {message}"));
+    *applied_overlay.borrow_mut() = Some(
+        state
+            .credentials_overlay
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&connection_provider)
+            .cloned(),
+    );
+    match state
+        .provider_connections
+        .upsert_if_unchanged(prior_conn.as_ref(), conn.clone())
+    {
+        Ok(true) => {
+            *installed_conn.borrow_mut() = Some(conn.clone());
+        }
+        Ok(false) => {
+            rollback(&state);
+            state.audit(
+                "free_catalog.onboarding_add",
+                format!("provider={catalog_id} id={planned_id} concurrent edit; refused"),
+                false,
+            );
+            return err(
+                409,
+                "connection changed while onboarding was probing; retry the add",
+            );
+        }
+        Err(message) => {
+            rollback(&state);
+            state.audit(
+                "free_catalog.onboarding_add",
+                format!("provider={catalog_id} id={planned_id} persist failed; rolled back"),
+                false,
+            );
+            return err(500, format!("could not persist connection (rolled back): {message}"));
+        }
     }
     crate::server::admin::refresh_account_pool(&state, &connection_provider);
 
     // Stored provenance: record that this connection belongs to this
     // catalog provider, so a later add recognises it (collision
-    // fallback slugs included) without suffix/host guessing. Reloaded
-    // at write time so a concurrent add's record survives.
-    {
-        let (mut provenance_now, _) = load_onboarding_provenance(&state.config.data_dir);
-        provenance_now.insert(
-            planned_id.clone(),
-            ProvenanceEntry {
-                catalog_provider: provider.id.clone(),
-                connection_provider: conn.provider.clone(),
-            },
-        );
-        if let Err(message) =
-            save_onboarding_provenance(&state.config.data_dir, &provenance_now)
-        {
-            rollback(&state, None);
+    // fallback slugs included) without suffix/host guessing. The
+    // whole load-modify-save runs under the provenance lock so a
+    // concurrent add's record survives; the guard drops before any
+    // rollback, which takes the lock itself.
+    let provenance_result = update_onboarding_provenance(&state.config.data_dir, |provenance_now| {
+        let prior_entry = provenance_now.get(&planned_id).cloned();
+        let installed_entry = ProvenanceEntry {
+            catalog_provider: provider.id.clone(),
+            connection_provider: conn.provider.clone(),
+        };
+        provenance_now.insert(planned_id.clone(), installed_entry.clone());
+        (true, (prior_entry, installed_entry))
+    });
+    match provenance_result {
+        Ok(installed) => {
+            *installed_provenance.borrow_mut() = Some(installed);
+        }
+        Err(message) => {
+            rollback(&state);
             state.audit(
                 "free_catalog.onboarding_add",
-                format!("provider={catalog_id} id={planned_id} provenance persist failed; rolled back"),
+                format!("provider={catalog_id} id={planned_id} provenance failed; rolled back"),
                 false,
             );
             return err(
@@ -1843,58 +2111,89 @@ async fn run(
         let _update = state.quota.lock_limits_update();
         let base_quota: QuotaLimits = state.quota.limits();
         let mut doc: QuotaLimits = base_quota.clone();
-        if !plan.account.is_empty()
+        let prior_account = doc.accounts.get(&planned_id).cloned();
+        let mut overwritten_pools: Vec<PoolInstall> = Vec::new();
+        let installed_account = if !plan.account.is_empty()
             && (req.quota_overwrite || !doc.accounts.contains_key(&planned_id))
         {
-            doc.accounts.insert(planned_id.clone(), plan.account.clone());
-        }
+            doc.accounts
+                .insert(planned_id.clone(), plan.account.clone());
+            Some(plan.account.clone())
+        } else {
+            None
+        };
         for (pool_key, set) in &plan.pools {
             let id = pool_id(pool_key, &planned_id);
+            let installed_member = PoolMember {
+                provider: Some(connection_provider.clone()),
+                connection_id: planned_id.clone(),
+            };
             match doc.pools.iter_mut().find(|p| p.id == id) {
                 Some(existing) => {
-                    if req.quota_overwrite {
-                        existing.limits = set.clone();
-                    }
-                    if !existing
+                    let prior_member = existing
                         .members
                         .iter()
-                        .any(|m| m.connection_id == planned_id)
-                    {
-                        existing.members.push(PoolMember {
-                            provider: Some(connection_provider.clone()),
-                            connection_id: planned_id.clone(),
-                        });
+                        .find(|m| m.connection_id == planned_id)
+                        .cloned();
+                    let overwritten_limits = if req.quota_overwrite {
+                        let prior = existing.limits.clone();
+                        existing.limits = set.clone();
+                        Some((prior, set.clone()))
+                    } else {
+                        None
+                    };
+                    overwritten_pools.push(PoolInstall {
+                        id: id.clone(),
+                        pool_existed: true,
+                        prior_member: prior_member.clone(),
+                        installed_member: installed_member.clone(),
+                        overwritten_limits,
+                        installed_pool: None,
+                    });
+                    if prior_member.is_none() {
+                        existing.members.push(installed_member);
                     }
                 }
-                None => doc.pools.push(QuotaPool {
-                    id,
-                    name: format!("{} free pool ({pool_key})", provider.name)
-                        .chars()
-                        .take(120)
-                        .collect(),
-                    members: vec![PoolMember {
-                        provider: Some(connection_provider.clone()),
-                        connection_id: planned_id.clone(),
-                    }],
-                    limits: set.clone(),
-                    enabled: true,
-                }),
+                None => {
+                    let pool = QuotaPool {
+                        id: id.clone(),
+                        name: format!("{} free pool ({pool_key})", provider.name)
+                            .chars()
+                            .take(120)
+                            .collect(),
+                        members: vec![installed_member.clone()],
+                        limits: set.clone(),
+                        enabled: true,
+                    };
+                    overwritten_pools.push(PoolInstall {
+                        id,
+                        pool_existed: false,
+                        prior_member: None,
+                        installed_member,
+                        overwritten_limits: None,
+                        installed_pool: Some(pool.clone()),
+                    });
+                    doc.pools.push(pool);
+                }
             }
         }
-        let quota_result = doc
-            .validate()
-            .map_err(|e| (400, e))
-            .and_then(|()| {
-                doc.save(&state.config.data_dir)
-                    .map_err(|e| (500, format!("could not write quota limits: {e}")))
-            });
+        let quota_result = doc.validate().map_err(|e| (400, e)).and_then(|()| {
+            doc.save(&state.config.data_dir)
+                .map_err(|e| (500, format!("could not write quota limits: {e}")))
+        });
         match quota_result {
             Ok(()) => {
-                *written_quota.borrow_mut() = Some((base_quota.clone(), doc.clone()));
+                *written_quota.borrow_mut() = Some((
+                    base_quota.clone(),
+                    doc.clone(),
+                    prior_account,
+                    installed_account,
+                    overwritten_pools,
+                ));
                 state.quota.set_limits(doc);
             }
             Err((status, message)) => {
-                rollback(&state, None);
+                rollback(&state);
                 state.audit(
                     "free_catalog.onboarding_add",
                     format!("provider={catalog_id} id={planned_id} quota write failed; rolled back"),
@@ -1950,7 +2249,7 @@ async fn run(
                 |provider_id| state.registry.contains(provider_id),
             )
         }) {
-            rollback(&state, None);
+            rollback(&state);
             state.audit(
                 "free_catalog.onboarding_add",
                 format!("provider={catalog_id} id={planned_id} combo rejected; rolled back"),
@@ -1959,6 +2258,30 @@ async fn run(
             return err(400, format!("{message} (rolled back)"));
         }
         let created = prior_combo.is_none();
+        // Re-gate at commit under the gate-apply lock against the
+        // combo as it stands now: an operator edit (or internal
+        // creation) during probing must not be overwritten by
+        // this stale merge.
+        let _gate = crate::server::admin::gate_apply_lock();
+        let fresh_combo = state.combos.get(&combo_name);
+        if serde_json::to_value(&fresh_combo).ok()
+            != serde_json::to_value(&prior_combo).ok()
+        {
+            rollback(&state);
+            return err(
+                409,
+                format!("combo '{combo_name}' changed during onboarding; retry (rolled back)"),
+            );
+        }
+        if let Err(e) = crate::server::dashboard::combo_write_gate(
+            &state,
+            &headers,
+            fresh_combo.as_ref(),
+            Some(&combo),
+        ) {
+            rollback(&state);
+            return e.into();
+        }
         let saved = match state.combos.try_upsert(combo) {
             Ok(saved) => saved,
             Err(e) => {
@@ -1966,7 +2289,7 @@ async fn run(
                     crate::server::combos_admin::ComboUpsertError::DuplicateName(_) => 409,
                     crate::server::combos_admin::ComboUpsertError::Persist(_) => 500,
                 };
-                rollback(&state, None);
+                rollback(&state);
                 state.audit(
                     "free_catalog.onboarding_add",
                     format!("provider={catalog_id} id={planned_id} combo persist failed; rolled back"),
@@ -1975,6 +2298,7 @@ async fn run(
                 return err(status, format!("{e} (rolled back)"));
             }
         };
+        *installed_combo.borrow_mut() = Some(saved.clone());
         combo_result = json!({
             "id": saved.id,
             "name": saved.name,
@@ -2096,10 +2420,90 @@ mod tests {
                 provider: Some("openrouter".into()),
                 connection_id: "conn-abc123".into(),
             }],
-            limits: LimitSet { rpm: Some(20), ..Default::default() },
+            limits: LimitSet {
+                rpm: Some(20),
+                ..Default::default()
+            },
             enabled: true,
         };
         assert!(pool.validate().is_ok());
+    }
+
+    #[test]
+    fn quota_rollback_preserves_prior_pool_membership_and_empty_pool() {
+        let member = PoolMember {
+            provider: Some("prov".into()),
+            connection_id: "conn-1".into(),
+        };
+        let other = PoolMember {
+            provider: Some("prov".into()),
+            connection_id: "conn-2".into(),
+        };
+        let install = |id: &str, existed: bool, prior: Option<PoolMember>| PoolInstall {
+            id: id.into(),
+            pool_existed: existed,
+            prior_member: prior,
+            installed_member: member.clone(),
+            overwritten_limits: None,
+            installed_pool: (!existed).then(|| QuotaPool {
+                id: id.into(),
+                name: String::new(),
+                members: vec![member.clone()],
+                limits: LimitSet::default(),
+                enabled: true,
+            }),
+        };
+        // Concurrent doc: pre-existing membership pool, pre-existing
+        // empty pool we filled, pool we created, pool we created
+        // that a concurrent edit also joined.
+        let doc = QuotaLimits {
+            pools: vec![
+                QuotaPool {
+                    id: "prior-member".into(),
+                    name: String::new(),
+                    members: vec![member.clone()],
+                    limits: LimitSet::default(),
+                    enabled: true,
+                },
+                QuotaPool {
+                    id: "prior-empty".into(),
+                    name: String::new(),
+                    members: vec![member.clone()],
+                    limits: LimitSet::default(),
+                    enabled: true,
+                },
+                QuotaPool {
+                    id: "created".into(),
+                    name: String::new(),
+                    members: vec![member.clone()],
+                    limits: LimitSet::default(),
+                    enabled: true,
+                },
+                QuotaPool {
+                    id: "created-joined".into(),
+                    name: String::new(),
+                    members: vec![member.clone(), other.clone()],
+                    limits: LimitSet::default(),
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let installs = vec![
+            install("prior-member", true, Some(member.clone())),
+            install("prior-empty", true, None),
+            install("created", false, None),
+            install("created-joined", false, None),
+        ];
+        let restored = undo_quota_install(doc, "conn-1", None, &None, &installs);
+        let ids: Vec<&str> = restored.pools.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["prior-member", "prior-empty", "created-joined"]);
+        assert_eq!(restored.pools[0].members, vec![member]);
+        assert!(
+            restored.pools[1].members.is_empty(),
+            "prior empty pool kept"
+        );
+        assert_eq!(restored.pools[2].members, vec![other]);
     }
 
     #[test]
@@ -2107,7 +2511,10 @@ mod tests {
         assert_eq!(classify_probe(Some(200), false), ProbeStatus::Verified);
         assert_eq!(classify_probe(Some(200), true), ProbeStatus::Failed);
         assert_eq!(classify_probe(Some(429), false), ProbeStatus::QuotaBlocked);
-        assert_eq!(classify_probe(Some(402), false), ProbeStatus::PaymentRequired);
+        assert_eq!(
+            classify_probe(Some(402), false),
+            ProbeStatus::PaymentRequired
+        );
         assert_eq!(classify_probe(Some(401), false), ProbeStatus::AuthFailed);
         assert_eq!(classify_probe(Some(404), false), ProbeStatus::Failed);
         assert_eq!(classify_probe(None, false), ProbeStatus::Failed);

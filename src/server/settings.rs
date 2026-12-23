@@ -45,6 +45,10 @@ pub struct Settings {
     pub log_retention: LogRetention,
     pub runtime_limits: RuntimeLimits,
     pub security: SecuritySettings,
+    /// Built-in OpenCode free-lane opt-in. `enabled: None` = never chosen:
+    /// grandfathering (prior use) or the default-off prompt decides.
+    #[serde(default)]
+    pub free_lane: FreeLaneSettings,
     /// Smart account selection (cache affinity + scored spread).
     pub selection: crate::router::selection::SelectionConfig,
     /// epoch ms of the last persisted edit (0 = never edited / pristine)
@@ -90,6 +94,7 @@ impl Default for Settings {
             log_retention: LogRetention::default(),
             runtime_limits: RuntimeLimits::default(),
             security: SecuritySettings::default(),
+            free_lane: FreeLaneSettings::default(),
             selection: crate::router::selection::SelectionConfig::default(),
             updated_at_ms: 0,
             live_groups: Vec::new(),
@@ -112,6 +117,17 @@ impl Settings {
         for group in LIVE_GROUPS {
             self.mark_group_live(group);
         }
+    }
+
+    pub fn effective_egress_proxy_url(&self) -> Option<&str> {
+        if !self.group_live("proxy_defaults") {
+            return None;
+        }
+        self.proxy_defaults
+            .egress_proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
     }
 }
 
@@ -373,9 +389,12 @@ impl Default for RuntimeLimits {
     }
 }
 
-/// Security-sensitive settings. `cors_allowed_origins` lists extra browser
-/// origins allowed to call this gateway cross-origin, on top of the
-/// always-allowed same-origin dashboard and localhost/loopback dev origins.
+/// Security-sensitive settings. `cors_allowed_origins` lists browser
+/// origins explicitly allowed to call this gateway cross-origin —
+/// reads and state-changing requests, including on the session
+/// cookie. Same-origin always works; loopback dev origins may read
+/// and use an explicit API credential without listing, but need
+/// listing to ride the session cookie.
 /// Empty (the default) means no other origin. There is deliberately no
 /// allow-any value: `*` is rejected by validation. Changing this list
 /// requires password re-confirmation, and it is stripped on import
@@ -389,6 +408,19 @@ pub struct SecuritySettings {
     /// values. Off by default; even when on, full keys are only sent to
     /// an operator session, never to an admin/master API key.
     pub show_full_api_keys: bool,
+}
+
+/// Built-in free-lane opt-in (backend-owned, shared by GUI and web: only
+/// appearance may be browser-local). The lane egresses to opencode.ai, a
+/// provider the operator never added, so it stays off until `enabled` is
+/// explicitly true here (or pinned by env/TOML, or grandfathered from
+/// prior use — see `opencode_free::resolve_opt_in`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FreeLaneSettings {
+    /// `None` = no explicit choice yet; `Some(false)` = opted out (never
+    /// grandfathered back on).
+    pub enabled: Option<bool>,
 }
 
 /// Normalize one CORS origin (`scheme://host[:port]`), or `None` when it is
@@ -460,10 +492,9 @@ pub fn is_local_dev_origin(normalized: &str) -> bool {
     };
     host == "localhost"
         || host.ends_with(".localhost")
-        || host == "::1"
         || host
-            .parse::<std::net::Ipv4Addr>()
-            .map(|ip| ip.is_loopback())
+            .parse::<std::net::IpAddr>()
+            .map(crate::is_loopback_ip)
             .unwrap_or(false)
 }
 
@@ -649,12 +680,22 @@ pub struct SettingsPatch {
     pub selection: Option<SelectionPatch>,
     pub runtime_limits: Option<RuntimeLimitsPatch>,
     pub security: Option<SecurityPatch>,
+    pub free_lane: Option<FreeLanePatch>,
     /// Password re-confirmation for sensitive changes (currently: changing
     /// `security.cors_allowed_origins`). Never persisted.
     pub current_password: Option<String>,
     /// Groups to un-freeze: remove from live_groups so env/toml/runtime
     /// wins again for that group.
     pub unfreeze_groups: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FreeLanePatch {
+    /// `true` opts in, `false` opts out, explicit `null` clears back to
+    /// no-choice (grandfathering/default decides again).
+    #[serde(default, deserialize_with = "double_option")]
+    pub enabled: Option<Option<bool>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -801,8 +842,14 @@ fn require_password_reconfirm(
     if open_dev {
         return Ok(());
     }
-    let session = crate::server::auth::session_token(headers)
-        .filter(|t| state.auth.session_valid(t));
+    let session = if crate::server::auth::ambiguous_credentials(headers)
+        || crate::server::auth::explicit_api_key_bearer(headers)
+    {
+        None
+    } else {
+        crate::server::auth::session_token(headers)
+            .filter(|t| state.auth.session_valid(t))
+    };
     if session.is_none() {
         return Err((
             StatusCode::FORBIDDEN,
@@ -813,14 +860,23 @@ fn require_password_reconfirm(
             .into_response());
     }
     let now = crate::server::security::now_ms();
-    if !state.auth.reconfirm_allowed(now) {
-        return Err((
+    if let Some(wait) = state.auth.reconfirm_retry_after(now) {
+        let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             axum::Json(serde_json::json!({
-                "error": "too many failed password confirmations; try again later"
+                "error": format!(
+                    "too many failed password confirmations; try again in {wait} seconds"
+                ),
+                "retry_after_seconds": wait,
             })),
         )
-            .into_response());
+            .into_response();
+        resp.headers_mut().insert(
+            axum::http::header::RETRY_AFTER,
+            axum::http::HeaderValue::from_str(&wait.to_string())
+                .unwrap_or(axum::http::HeaderValue::from_static("60")),
+        );
+        return Err(resp);
     }
     match current_password {
         Some(pw) if state.auth.verify(pw) => {
@@ -845,6 +901,56 @@ fn require_password_reconfirm(
     }
 }
 
+/// Free-lane opt-in is operator consent, not admin automation:
+/// enabling it (from no-choice or off), or clearing an explicit
+/// choice back to no-choice where grandfathering/env can turn it
+/// on, requires an operator session or the master key. Turning
+/// it explicitly off stays admin-automatable. An internal
+/// configured dial makes any toggle operator-tier.
+fn free_lane_consent_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    stored: &Settings,
+    next: &Settings,
+) -> Option<Response> {
+    let before = stored.free_lane.enabled;
+    let after = next.free_lane.enabled;
+    if before == after {
+        return None;
+    }
+    let prior_use = state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|c| c.enabled && c.free_lane_account)
+        || crate::opencode_free::prior_use_evidence(
+            &state.config.data_dir,
+            &state.config.opencode_free_session_memo_file,
+        );
+    let eff = |choice: Option<bool>| {
+        crate::opencode_free::resolve_opt_in(
+            state.config.opencode_free_enabled,
+            choice,
+            prior_use,
+        )
+        .enabled
+    };
+    let consent_conversion = (after == Some(true) && before != Some(true))
+        || (before.is_some() && after.is_none())
+        || (eff(after) && !eff(before));
+    let internal_dial = crate::server::admin::free_lane_dial_is_internal(state, "opencode");
+    if consent_conversion || internal_dial {
+        return crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "changing the free-lane opt-in",
+        )
+        .err()
+        .map(Into::into);
+    }
+    None
+}
+
 /// `PATCH /v1/settings` accepts.
 ///
 /// `GET /v1/settings` answers the runtime rate/thinking configuration instead
@@ -863,9 +969,294 @@ pub async fn settings_document(
     (StatusCode::OK, axum::Json(view(&settings))).into_response()
 }
 
+/// Translate the flat `GET /v1/settings` shape into grouped patch
+/// fields, in place.
+///
+/// `GET /v1/settings` answers flat runtime fields (`rate_rpm`,
+/// `thinking_mode`, `timeouts_ms`, …) while PATCH takes groups, so
+/// the natural read-modify-write round-trip used to 400 with
+/// "unknown settings group 'rate_rpm'". The grouped document shape
+/// (`GET /v1/settings/document`) already round-trips; this makes
+/// the flat shape round-trip too instead of silently dropping or
+/// refusing fields the gateway itself just emitted. A flat field
+/// that disagrees with the same field spelled in its group is a
+/// 400 (ambiguous), an equal duplicate is dropped, and `api_auth`
+/// — derived state, not a setting — must match the current value
+/// or the patch is refused naming it.
+fn translate_flat_settings_patch(
+    raw: &mut serde_json::Value,
+    current_api_auth: &str,
+) -> Result<(), String> {
+    let Some(object) = raw.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(api_auth) = object.remove("api_auth") {
+        if api_auth.as_str() != Some(current_api_auth) {
+            return Err(format!(
+                "api_auth is derived from the configured keys (currently \"{current_api_auth}\") and cannot be set directly"
+            ));
+        }
+    }
+    fn insert_mapped(
+        object: &mut serde_json::Map<String, serde_json::Value>,
+        group: &str,
+        field: &str,
+        value: serde_json::Value,
+        source: &str,
+    ) -> Result<(), String> {
+        let entry = object
+            .entry(group.to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(group_object) = entry.as_object_mut() else {
+            return Err(format!("settings group '{group}' must be an object"));
+        };
+        match group_object.get(field) {
+            Some(existing) if *existing != value => Err(format!(
+                "{source} and {group}.{field} disagree; send only one spelling"
+            )),
+            Some(_) => Ok(()),
+            None => {
+                group_object.insert(field.to_string(), value);
+                Ok(())
+            }
+        }
+    }
+    const FLAT_RUNTIME: &[&str] = &[
+        "rate_rpm",
+        "rate_min_interval_ms",
+        "rate_concurrent_requests",
+        "rate_max_wait_ms",
+        "thinking_mode",
+        "thinking_budget",
+    ];
+    for field in FLAT_RUNTIME {
+        if let Some(value) = object.remove(*field) {
+            insert_mapped(object, "runtime_limits", field, value, field)?;
+        }
+    }
+    if let Some(value) = object.remove("compression_default_mode") {
+        insert_mapped(
+            object,
+            "compression_defaults",
+            "default_mode",
+            value,
+            "compression_default_mode",
+        )?;
+    }
+    if let Some(timeouts) = object.remove("timeouts_ms") {
+        let Some(timeouts) = timeouts.as_object() else {
+            return Err("timeouts_ms must be an object".to_string());
+        };
+        for (key, value) in timeouts {
+            let (group, field) = match key.as_str() {
+                "request" => ("provider_defaults", "request_timeout_ms"),
+                "connect" => ("provider_defaults", "connect_timeout_ms"),
+                "stream_idle" => ("provider_defaults", "stream_idle_timeout_ms"),
+                "sse_heartbeat" => ("provider_defaults", "heartbeat_ms"),
+                "stream_readiness" => ("runtime_limits", "stream_readiness_timeout_ms"),
+                "stream_readiness_max" => {
+                    ("runtime_limits", "stream_readiness_max_timeout_ms")
+                }
+                "disconnect_grace" => ("runtime_limits", "disconnect_grace_ms"),
+                other => {
+                    return Err(format!("unknown timeouts_ms field '{other}'"));
+                }
+            };
+            insert_mapped(
+                object,
+                group,
+                field,
+                value.clone(),
+                &format!("timeouts_ms.{key}"),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+
+/// Routing-relevant settings are the same family as combo/alias/
+/// selection writes: global selection/strategy changes reroute
+/// internal connections, provider_modes/cache_groups name them
+/// directly, and unfreezing those groups reverts them to env.
+/// Gate only the internal-touching change; other settings stay
+/// admin-automatable.
+fn settings_routing_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    stored: &Settings,
+    next: &Settings,
+) -> Option<Response> {
+    let any_internal = crate::server::admin::any_internal_connection(state);
+    let mut touches = false;
+    if any_internal {
+        let (a, b) = (&stored.selection, &next.selection);
+        if a.mode != b.mode
+            || a.affinity_ttl_seconds != b.affinity_ttl_seconds
+            || a.break_headroom_threshold != b.break_headroom_threshold
+            || a.hysteresis != b.hysteresis
+            || stored.proxy_defaults.default_strategy != next.proxy_defaults.default_strategy
+            || stored.proxy_defaults.sticky_session_window_seconds
+                != next.proxy_defaults.sticky_session_window_seconds
+        {
+            touches = true;
+        }
+        for group in ["selection", "proxy_defaults"] {
+            if stored.live_groups.iter().any(|g| g == group)
+                && !next.live_groups.iter().any(|g| g == group)
+            {
+                touches = true;
+            }
+        }
+    }
+    let mode_keys: std::collections::HashSet<&String> = stored
+        .selection
+        .provider_modes
+        .keys()
+        .chain(next.selection.provider_modes.keys())
+        .collect();
+    if mode_keys.iter().any(|provider| {
+        stored.selection.provider_modes.get(*provider)
+            != next.selection.provider_modes.get(*provider)
+            && crate::server::admin::internal_provider_touched(state, provider)
+    }) {
+        touches = true;
+    }
+    let group_keys: std::collections::HashSet<&String> = stored
+        .selection
+        .cache_groups
+        .keys()
+        .chain(next.selection.cache_groups.keys())
+        .collect();
+    if group_keys.iter().any(|connection| {
+        stored.selection.cache_groups.get(*connection)
+            != next.selection.cache_groups.get(*connection)
+            && crate::server::admin::internal_connection_touched(state, connection)
+    }) {
+        touches = true;
+    }
+    // Value side: joining/leaving the group label an internal
+    // connection sits in moves cache affinity onto/off it even
+    // when the edited key is a public connection.
+    let internal_ids: std::collections::HashSet<String> =
+        crate::server::admin::internal_connections(state)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+    let internal_labels: std::collections::HashSet<&String> = stored
+        .selection
+        .cache_groups
+        .iter()
+        .chain(next.selection.cache_groups.iter())
+        .filter(|(connection, _)| {
+            crate::server::admin::internal_connection_touched(state, connection)
+        })
+        .map(|(_, label)| label)
+        .collect();
+    if group_keys.iter().any(|connection| {
+        let before = stored.selection.cache_groups.get(*connection);
+        let after = next.selection.cache_groups.get(*connection);
+        before != after
+            && [before, after].into_iter().flatten().any(|label| {
+                internal_labels.contains(label) || internal_ids.contains(label)
+            })
+    }) {
+        touches = true;
+    }
+    if touches {
+        return crate::server::admin::internal_routing_gate(
+            state,
+            headers,
+            true,
+            "changing routing settings for an internal provider connection",
+        )
+        .err()
+        .map(Into::into);
+    }
+    // Disarm family: effective (seeded) values, so PATCH, replace
+    // and unfreeze-to-env all judge the same before/after.
+    let mut eff_stored = stored.clone();
+    seed_inert_groups(state, &mut eff_stored);
+    let mut eff_next = next.clone();
+    seed_inert_groups(state, &mut eff_next);
+    let retention_shrinks = eff_next.log_retention.max_age_days
+        < eff_stored.log_retention.max_age_days
+        || eff_next.log_retention.max_entries < eff_stored.log_retention.max_entries;
+    let (a, b) = (&eff_stored.runtime_limits, &eff_next.runtime_limits);
+    let concurrent = |v: i64| if v <= 0 { i64::MAX } else { v };
+    let budget = |v: Option<i64>| v.unwrap_or(i64::MAX);
+    let limits_loosen = b.rate_rpm > a.rate_rpm
+        || b.rate_min_interval_ms < a.rate_min_interval_ms
+        || concurrent(b.rate_concurrent_requests) > concurrent(a.rate_concurrent_requests)
+        || b.rate_max_wait_ms > a.rate_max_wait_ms
+        || b.thinking_mode != a.thinking_mode
+        || budget(b.thinking_budget) > budget(a.thinking_budget)
+        || b.stream_readiness_timeout_ms > a.stream_readiness_timeout_ms
+        || b.stream_readiness_max_timeout_ms > a.stream_readiness_max_timeout_ms
+        || b.disconnect_grace_ms > a.disconnect_grace_ms;
+    let compression_changes =
+        eff_stored.compression_defaults != eff_next.compression_defaults
+            || eff_stored.prompt_cache != eff_next.prompt_cache;
+    // Provider timeouts are hot-applied to every dial, internal
+    // included: any effective change, either direction, is
+    // operator-tier (a tighten can strangle a local provider, a
+    // loosen can pin workers on it).
+    let provider_timeouts_change =
+        eff_stored.provider_defaults != eff_next.provider_defaults;
+    // Unfreezing a live group reverts it to boot config on
+    // restart; seeded comparison cannot see that, so the
+    // transition itself is operator-tier for every live group.
+    let unfreezes_disarm = LIVE_GROUPS
+        .iter()
+        .any(|group| stored.group_live(group) && !next.group_live(group));
+    // Freeze-by-no-op: a write whose effective values are
+    // unchanged but that marks an inert group live converts
+    // env/boot control into stored control. That conversion is
+    // the operator's, even when the values round-trip. A value
+    // change that freezes is judged by the change gates above
+    // (tightening stays admin-automatable).
+    let group_unchanged = |group: &str| match group {
+        "compression_defaults" => {
+            eff_stored.compression_defaults == eff_next.compression_defaults
+        }
+        "prompt_cache" => eff_stored.prompt_cache == eff_next.prompt_cache,
+        "proxy_defaults" => eff_stored.proxy_defaults == eff_next.proxy_defaults,
+        "provider_defaults" => {
+            eff_stored.provider_defaults == eff_next.provider_defaults
+        }
+        "log_retention" => eff_stored.log_retention == eff_next.log_retention,
+        "runtime_limits" => eff_stored.runtime_limits == eff_next.runtime_limits,
+        _ => false,
+    };
+    let freezes_noop = LIVE_GROUPS.iter().any(|group| {
+        !stored.group_live(group) && next.group_live(group) && group_unchanged(group)
+    });
+    let disarm = if retention_shrinks {
+        Some("shrinking log retention (prunes stored history)")
+    } else if limits_loosen {
+        Some("loosening runtime rate/concurrency/thinking limits")
+    } else if provider_timeouts_change {
+        Some("changing provider timeouts")
+    } else if freezes_noop {
+        Some("freezing settings groups that were under boot-config control")
+    } else if compression_changes || unfreezes_disarm {
+        Some("changing gateway-wide compression/retention/limits settings")
+    } else {
+        None
+    };
+    if let Some(what) = disarm {
+        return crate::server::auth::require_not_admin_key(state, headers, what)
+            .err()
+            .map(Into::into);
+    }
+    None
+}
+
 /// `PATCH /v1/settings` — merge the supplied fields into the persisted
-/// document. Unknown keys are ignored (serde default), present-but-invalid
-/// values are rejected with a 400 before anything is written.
+/// document. Unknown keys are rejected, present-but-invalid
+/// values are rejected with a 400 before anything is written. Both
+/// the grouped document shape and the flat `GET /v1/settings` shape
+/// are accepted (see [`translate_flat_settings_patch`]).
 pub async fn patch_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -874,6 +1265,25 @@ pub async fn patch_settings(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    // Flat GET shape -> grouped patch shape, before any validation,
+    // so GET /v1/settings -> PATCH /v1/settings round-trips.
+    let bytes = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(mut raw) => {
+            let current_api_auth =
+                if state.config.api_key.is_some()
+                    || !state.api_keys.list().iter().all(|k| !k.enabled)
+                {
+                    "key-required"
+                } else {
+                    "open"
+                };
+            if let Err(e) = translate_flat_settings_patch(&mut raw, current_api_auth) {
+                return bad_request(e);
+            }
+            axum::body::Bytes::from(serde_json::to_vec(&raw).unwrap_or_default())
+        }
+        Err(_) => bytes,
+    };
     // An explicit null for a non-nullable field deserialises to
     // "absent" and would silently keep the stored value while the
     // save reports success (and marks the group live). Clearing a
@@ -888,7 +1298,7 @@ pub async fn patch_settings(
         const KNOWN_GROUPS: &[&str] = &[
             "compression_defaults", "prompt_cache", "proxy_defaults",
             "provider_defaults", "ui", "log_retention", "selection",
-            "runtime_limits", "security", "current_password", "unfreeze_groups",
+            "runtime_limits", "security", "free_lane", "current_password", "unfreeze_groups",
             "schema_version", "updated_at_ms", "live_groups", "timeouts_ms",
         ];
         if raw
@@ -937,6 +1347,7 @@ pub async fn patch_settings(
     // Serialise the whole read-modify-write: without the lock two concurrent
     // PATCHes merge onto the same base and the second write drops the first.
     let _guard = super::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
 
     // Validate the *result*, not just the patch: merge first onto a scratch
     // copy so a patch cannot produce an internally inconsistent document.
@@ -1024,11 +1435,15 @@ pub async fn patch_settings(
     // Setting the egress proxy to a new internal host arms an
     // internal dial: operator-tier, like a pool proxy. An unchanged
     // internal value (masked round-trip, unrelated edit) passes.
+    let egress_changed = stored.proxy_defaults.egress_proxy_url
+        != next.proxy_defaults.egress_proxy_url
+        || stored.effective_egress_proxy_url() != next.effective_egress_proxy_url();
     if let Err(e) = crate::server::admin::internal_dial_gate(
         &state,
         &headers,
-        stored.proxy_defaults.egress_proxy_url != next.proxy_defaults.egress_proxy_url,
-        next.proxy_defaults.egress_proxy_url.as_deref(),
+        egress_changed,
+        next.effective_egress_proxy_url()
+            .or(next.proxy_defaults.egress_proxy_url.as_deref()),
         "setting an internal egress proxy",
     ) {
         state.audit(
@@ -1038,7 +1453,38 @@ pub async fn patch_settings(
         );
         return e.into();
     }
+    // Clearing/retargeting away from a stored internal egress is
+    // the same boundary move as setting one, even with no
+    // connection for the reroute gate to see.
+    if egress_changed
+        && stored
+            .effective_egress_proxy_url()
+            .or(stored.proxy_defaults.egress_proxy_url.as_deref())
+            .is_some_and(crate::server::providers_admin::url_host_is_internal)
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "clearing or retargeting an internal egress proxy",
+        ) {
+            return e.into();
+        }
+    }
+    if egress_changed {
+        if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+        if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
 
+    if let Some(response) = free_lane_consent_gate(&state, &headers, &stored, &next) {
+        return response;
+    }
+    if let Some(response) = settings_routing_gate(&state, &headers, &stored, &next) {
+        return response;
+    }
     match store(&state).replace(next) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
@@ -1083,7 +1529,7 @@ pub async fn replace_settings(
             const KNOWN: &[&str] = &[
                 "schema_version", "compression_defaults", "prompt_cache",
                 "proxy_defaults", "provider_defaults", "ui", "log_retention",
-                "selection", "runtime_limits", "security", "updated_at_ms",
+                "selection", "runtime_limits", "security", "free_lane", "updated_at_ms",
                 "live_groups", "current_password", "timeouts_ms",
             ];
             for key in object.keys() {
@@ -1091,7 +1537,9 @@ pub async fn replace_settings(
                     return bad_request(format!("unknown settings field '{key}'"));
                 }
             }
-            let missing: Vec<&str> = KNOWN[1..10]
+            // Every group, free_lane included: omitting it used to
+            // silently reset the free-lane opt-in to no-choice.
+            let missing: Vec<&str> = KNOWN[1..11]
                 .iter()
                 .copied()
                 .filter(|group| !object.contains_key(*group))
@@ -1129,6 +1577,7 @@ pub async fn replace_settings(
     incoming.mark_all_groups_live();
 
     let _guard = super::settings_store::write_lock().await;
+    let _gate = crate::server::admin::gate_apply_lock();
 
     // A full replace built from a GET response carries the masked egress
     // URL; that mask means "keep the stored secret", not a new credential.
@@ -1161,11 +1610,16 @@ pub async fn replace_settings(
         }
         state.audit("settings.show_full_api_keys", "enabled", true);
     }
+    let egress_changed = stored.proxy_defaults.egress_proxy_url
+        != incoming.proxy_defaults.egress_proxy_url
+        || stored.effective_egress_proxy_url() != incoming.effective_egress_proxy_url();
     if let Err(e) = crate::server::admin::internal_dial_gate(
         &state,
         &headers,
-        stored.proxy_defaults.egress_proxy_url != incoming.proxy_defaults.egress_proxy_url,
-        incoming.proxy_defaults.egress_proxy_url.as_deref(),
+        egress_changed,
+        incoming
+            .effective_egress_proxy_url()
+            .or(incoming.proxy_defaults.egress_proxy_url.as_deref()),
         "setting an internal egress proxy",
     ) {
         state.audit(
@@ -1175,7 +1629,38 @@ pub async fn replace_settings(
         );
         return e.into();
     }
+    // Clearing/retargeting away from a stored internal egress is
+    // the same boundary move as setting one, even with no
+    // connection for the reroute gate to see.
+    if egress_changed
+        && stored
+            .effective_egress_proxy_url()
+            .or(stored.proxy_defaults.egress_proxy_url.as_deref())
+            .is_some_and(crate::server::providers_admin::url_host_is_internal)
+    {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "clearing or retargeting an internal egress proxy",
+        ) {
+            return e.into();
+        }
+    }
+    if egress_changed {
+        if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+        if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
 
+    if let Some(response) = free_lane_consent_gate(&state, &headers, &stored, &incoming) {
+        return response;
+    }
+    if let Some(response) = settings_routing_gate(&state, &headers, &stored, &incoming) {
+        return response;
+    }
     match store(&state).replace(incoming) {
         Ok(saved) => {
             refresh_selection_config(&state, &saved);
@@ -1198,10 +1683,11 @@ pub async fn replace_settings(
 /// (a cleared numeric input in the dashboard) must not masquerade
 /// as a successful save of the old value.
 fn reject_null_patch_fields(raw: &serde_json::Value) -> Result<(), String> {
-    const NULLABLE: [&str; 3] = [
+    const NULLABLE: [&str; 4] = [
         "proxy_defaults.egress_proxy_url",
         "ui.default_combo",
         "runtime_limits.thinking_budget",
+        "free_lane.enabled",
     ];
     let Some(groups) = raw.as_object() else {
         return Ok(());
@@ -1295,6 +1781,11 @@ fn apply_patch(settings: &mut Settings, patch: &SettingsPatch) -> Result<(), Str
         }
         if let Some(v) = p.show_full_api_keys {
             settings.security.show_full_api_keys = v;
+        }
+    }
+    if let Some(p) = &patch.free_lane {
+        if let Some(v) = p.enabled {
+            settings.free_lane.enabled = v;
         }
     }
     if let Some(p) = &patch.selection {
@@ -1504,6 +1995,80 @@ mod settings_patch_tests {
     }
 
     #[test]
+    fn free_lane_opt_in_patch_round_trips_and_null_clears() {
+        let mut doc = Settings::default();
+        assert_eq!(doc.free_lane.enabled, None, "no choice by default");
+        apply_patch(&mut doc, &patch(serde_json::json!({"free_lane": {"enabled": true}})))
+            .unwrap();
+        assert_eq!(doc.free_lane.enabled, Some(true));
+        apply_patch(&mut doc, &patch(serde_json::json!({"free_lane": {"enabled": false}})))
+            .unwrap();
+        assert_eq!(doc.free_lane.enabled, Some(false));
+        apply_patch(&mut doc, &patch(serde_json::json!({"free_lane": {"enabled": null}})))
+            .unwrap();
+        assert_eq!(doc.free_lane.enabled, None, "null clears back to no-choice");
+        // Old documents without the group load as no-choice.
+        let old: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(old.free_lane.enabled, None);
+    }
+
+    #[test]
+    fn flat_get_shape_translates_to_grouped_patch() {
+        // The exact shape GET /v1/settings emits must PATCH back.
+        let mut raw = serde_json::json!({
+            "rate_rpm": 120,
+            "rate_min_interval_ms": 10,
+            "rate_concurrent_requests": 4,
+            "rate_max_wait_ms": 1000,
+            "compression_default_mode": "standard",
+            "thinking_mode": "auto",
+            "thinking_budget": null,
+            "api_auth": "key-required",
+            "timeouts_ms": {
+                "request": 30000, "connect": 5000, "stream_idle": 60000,
+                "stream_readiness": 100, "stream_readiness_max": 200,
+                "sse_heartbeat": 15000, "disconnect_grace": 300
+            }
+        });
+        translate_flat_settings_patch(&mut raw, "key-required").unwrap();
+        assert_eq!(raw["runtime_limits"]["rate_rpm"], 120);
+        assert_eq!(raw["runtime_limits"]["thinking_budget"], serde_json::Value::Null);
+        assert_eq!(raw["runtime_limits"]["stream_readiness_timeout_ms"], 100);
+        assert_eq!(raw["runtime_limits"]["disconnect_grace_ms"], 300);
+        assert_eq!(raw["compression_defaults"]["default_mode"], "standard");
+        assert_eq!(raw["provider_defaults"]["request_timeout_ms"], 30000);
+        assert_eq!(raw["provider_defaults"]["heartbeat_ms"], 15000);
+        assert!(raw.get("api_auth").is_none(), "derived field dropped: {raw}");
+        assert!(raw.get("timeouts_ms").is_none(), "{raw}");
+        // And the translated shape deserialises as a patch + applies.
+        let patch: SettingsPatch = serde_json::from_value(raw).unwrap();
+        let mut doc = Settings::default();
+        apply_patch(&mut doc, &patch).unwrap();
+        assert_eq!(doc.runtime_limits.rate_rpm, 120);
+        assert_eq!(doc.provider_defaults.request_timeout_ms, 30000);
+
+        // api_auth that disagrees with reality is refused, not ignored.
+        let mut raw = serde_json::json!({"api_auth": "open"});
+        let err = translate_flat_settings_patch(&mut raw, "key-required").unwrap_err();
+        assert!(err.contains("api_auth"), "{err}");
+        // Flat vs grouped disagreement is ambiguous: refuse.
+        let mut raw = serde_json::json!({
+            "rate_rpm": 1, "runtime_limits": {"rate_rpm": 2}
+        });
+        assert!(translate_flat_settings_patch(&mut raw, "open").is_err());
+        // Equal duplicate (document round-trip timeouts) is dropped.
+        let mut raw = serde_json::json!({
+            "provider_defaults": {"request_timeout_ms": 30000},
+            "timeouts_ms": {"request": 30000}
+        });
+        translate_flat_settings_patch(&mut raw, "open").unwrap();
+        assert_eq!(raw["provider_defaults"]["request_timeout_ms"], 30000);
+        // Unknown timeouts key is loud.
+        let mut raw = serde_json::json!({"timeouts_ms": {"bogus": 1}});
+        assert!(translate_flat_settings_patch(&mut raw, "open").is_err());
+    }
+
+    #[test]
     fn unknown_selection_mode_is_rejected_not_silently_kept() {
         let mut doc = Settings::default();
         let err = apply_patch(
@@ -1601,7 +2166,9 @@ mod settings_patch_tests {
     #[test]
     fn local_dev_origins_are_loopback_only() {
         for ok in ["http://localhost:5173", "http://app.localhost:3000",
-                   "http://127.0.0.1:8080", "http://127.5.0.9", "http://[::1]:5173"] {
+                   "http://tauri.localhost", "http://127.0.0.1:8080",
+                   "http://127.5.0.9", "http://[::1]:5173",
+                   "http://[::ffff:127.0.0.1]:5173"] {
             assert!(is_local_dev_origin(ok), "{ok}");
         }
         for no in ["https://example.com", "http://localhost.evil.example",
@@ -1836,12 +2403,62 @@ mod live_group_tests {
             "refused retarget must not persist"
         );
         assert_eq!(
-            patch(op_headers, "http://169.254.169.254:3128").await,
+            patch(op_headers.clone(), "http://169.254.169.254:3128").await,
             StatusCode::OK
         );
-        // A public egress stays admin-settable.
+        // Clearing/retargeting away from the internal egress is
+        // operator-tier too; a public egress is admin-settable once
+        // the stored value is public.
         assert_eq!(
-            patch(admin_headers, "http://proxy.example.com:3128").await,
+            patch(admin_headers.clone(), "http://proxy.example.com:3128").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            patch(op_headers.clone(), "http://proxy.example.com:3128").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            patch(admin_headers.clone(), "http://proxy2.example.com:3128").await,
+            StatusCode::OK
+        );
+        // Unfreezing proxy_defaults disables the live egress: with an
+        // internal connection present that is an internal reroute.
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "conn-local".into(),
+                provider: "ollama".into(),
+                name: "local".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let unfreeze = |headers: HeaderMap| {
+            let state = state.clone();
+            async move {
+                patch_settings(
+                    State(state),
+                    headers,
+                    axum::body::Bytes::from(
+                        serde_json::json!({"unfreeze_groups": ["proxy_defaults"]}).to_string(),
+                    ),
+                )
+                .await
+                .status()
+            }
+        };
+        assert_eq!(unfreeze(admin_headers.clone()).await, StatusCode::FORBIDDEN);
+        assert!(store(&state).load().group_live("proxy_defaults"));
+        assert_eq!(unfreeze(op_headers.clone()).await, StatusCode::OK);
+        assert!(!store(&state).load().group_live("proxy_defaults"));
+        // Re-activating the same stored egress by editing the group
+        // is likewise gated for admin.
+        assert_eq!(
+            patch(admin_headers.clone(), "http://proxy.example.com:3128").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            patch(op_headers, "http://proxy.example.com:3128").await,
             StatusCode::OK
         );
     }

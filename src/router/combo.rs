@@ -1199,14 +1199,35 @@ fn order_groups_with_features(
         // `decision` collapsed to `smart` (legacy migration in
         // normalize_strategy), so this arm is the whole smart family.
         "smart" => {
-            // Candidate-level half of smart selection: prefer idle, cheap,
-            // recently-successful providers. Account-level cache affinity /
-            // quota headroom scoring happens in admit_account.
+            // Candidate-level half of smart selection: idle, cheap,
+            // most quota headroom, then least-recently-successful
+            // among fresh candidates. Most-recent-first made the
+            // winner stay head in 7-8 request blocks (only the 1/8
+            // explore moved it) and exiled C in failover shape;
+            // ignoring headroom sent traffic at a candidate whose
+            // headers said remaining=1/100. Stale/never-successful
+            // candidates still sort last (a failing provider does
+            // not earn the head by being old), and explore remains
+            // their path back.
+            let now = crate::router::quota::now_ms();
             sub.sort_by_key(|g| {
+                let elapsed = group_last_success(state, g);
+                let stale = elapsed > 600_000_000_000u128;
+                let headroom_milli = g
+                    .candidates
+                    .iter()
+                    .map(|c| {
+                        (state.ratelimit.provider_model_headroom(&c.provider, &c.model, now)
+                            * 1000.0) as i64
+                    })
+                    .max()
+                    .unwrap_or(1000);
                 (
                     group_load(state, g),
                     group_cost(g),
-                    group_last_success(state, g),
+                    std::cmp::Reverse(headroom_milli),
+                    stale,
+                    std::cmp::Reverse(elapsed.min(600_000_000_000)),
                 )
             });
             explore_equal_load(state, &mut sub, cursor_key);

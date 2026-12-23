@@ -9,7 +9,7 @@ use crate::errors::{has_terminal_quota_code, has_terminal_quota_text, ApiError, 
 use crate::format::Format;
 use crate::registry::{ProviderFormat as ProvFormat, RegistryEntry};
 use crate::router::combo::{self, AttemptBudget};
-use crate::router::quota::{Permit, Verdict};
+use crate::router::quota::{Permit, TokenReserve, Verdict};
 use crate::sse::{
     frame_data, frame_data_json, frame_event_json, frame_keepalive, json_len, SseEvent,
     SseParser, DONE_MARKER,
@@ -74,6 +74,14 @@ pub struct ChatRequest {
     pub compression_pipeline_ran: bool,
     /// Client session/conversation id header, for cache-affinity pinning.
     pub session_id: Option<String>,
+    /// OpenRouter `provider.require_parameters`, extracted from the body
+    /// at ingress in `handle_chat` (entry points construct with `false`).
+    /// `true` and `false` alike keep the gateway's unconditional
+    /// honour-or-400 wire check — `false` permits dropping at OpenRouter
+    /// but never requires it, so there is no drop mode — and `true` is
+    /// re-injected only for an OpenRouter candidate on the OpenAI wire,
+    /// where OpenRouter's sub-providers are beyond that check.
+    pub require_parameters: bool,
     /// `estimate_body_tokens` of `body`, computed once in `handle_chat`
     /// after compression and reused by affinity, quota reservation, usage
     /// synthesis and the stream pump. 0 = not computed yet (entry points
@@ -180,6 +188,11 @@ fn reasoning_effort_from_body(body: &Value) -> Option<String> {
 struct PostTx {
     tokens_saved: i64,
     header: Option<String>,
+    /// Whether this attempt served as a fallback (see
+    /// `RequestLogEntry::is_fallback`). Set from the attempt context so
+    /// the dispatcher's log row and response headers describe the same
+    /// attempt the response body already named.
+    is_fallback: bool,
     /// Rate-limit signal from the successful upstream response headers
     /// (limit pinning for the estimator), when present.
     rate_limit: Option<crate::router::ratelimit::RateLimitSignal>,
@@ -230,6 +243,68 @@ fn join_compression_meta(pre: Option<String>, post: Option<String>) -> Option<St
         (Some(a), _) => Some(a),
         (None, b) => b,
     }
+}
+
+/// The additive `routing_info` object naming who actually served.
+///
+/// Wire-compat contract (docs/routing-info.md): a top-level extra field
+/// on non-stream JSON responses in every inbound shape, and one
+/// terminal `choices: []` chunk on OpenAI/Completions streams (the
+/// usage-chunk pattern). Claude/Responses streams get no extra SSE
+/// event — their event enums are strict — so there the headers below
+/// are the carrier. Always gateway-written: an upstream-supplied
+/// `routing_info` is overwritten/stripped, never relayed.
+fn routing_info_value(provider: &str, model: &str, is_fallback: bool) -> Value {
+    json!({
+        "provider": provider,
+        "model": model,
+        "is_fallback": is_fallback,
+    })
+}
+
+/// Stamp `routing_info` onto a non-stream JSON reply, replacing any
+/// upstream-supplied value.
+fn attach_routing_info(reply: &mut Value, provider: &str, model: &str, is_fallback: bool) {
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert(
+            "routing_info".to_string(),
+            routing_info_value(provider, model, is_fallback),
+        );
+    }
+}
+
+/// Terminal stream chunk carrying `routing_info` (OpenAI/Completions
+/// inbound only; see `routing_info_value`).
+fn routing_info_chunk(model: &str, provider: &str, is_fallback: bool) -> Value {
+    json!({
+        "id": format!("chatcmpl-{}", uuid::Uuid::new_v4().simple()),
+        "object": "chat.completion.chunk",
+        "created": crate::translate::responses::now_unix(),
+        "model": model,
+        "choices": [],
+        "routing_info": routing_info_value(provider, model, is_fallback),
+    })
+}
+
+/// `x-omniroute-serving-provider` / `x-omniroute-is-fallback` on every
+/// served response, stream or not, whatever the inbound shape: the
+/// carrier that cannot break a strict wire parser.
+fn attach_routing_headers(
+    mut resp: axum::response::Response,
+    provider: &str,
+    is_fallback: bool,
+) -> axum::response::Response {
+    if let Ok(value) = axum::http::HeaderValue::from_str(provider) {
+        resp.headers_mut().insert(
+            axum::http::HeaderName::from_static("x-omniroute-serving-provider"),
+            value,
+        );
+    }
+    resp.headers_mut().insert(
+        axum::http::HeaderName::from_static("x-omniroute-is-fallback"),
+        axum::http::HeaderValue::from_static(if is_fallback { "true" } else { "false" }),
+    );
+    resp
 }
 
 // ---------------------------------------------------------------------------
@@ -596,8 +671,38 @@ pub fn normalize_openrouter_tool_schemas(provider: &str, mut body: Value) -> Val
     body
 }
 
+/// Wire format a JSON response body actually carries, when the shape
+/// is unambiguous. A cc/anthropic endpoint answering Anthropic JSON
+/// while the attempt was labelled OpenAI (stray apiType, listing
+/// format tag) used to be read as an OpenAI completion: empty content,
+/// 0/0 usage, delivered as success. The body is the evidence; the
+/// label is not.
+fn sniff_response_format(resp: &Value) -> Option<ProvFormat> {
+    if resp.get("choices").is_some_and(Value::is_array) {
+        return Some(ProvFormat::OpenAI);
+    }
+    if resp.get("candidates").is_some_and(Value::is_array) {
+        return Some(ProvFormat::Gemini);
+    }
+    if resp.get("content").is_some_and(Value::is_array)
+        && (resp.get("stop_reason").is_some()
+            || resp.get("type").and_then(Value::as_str) == Some("message")
+            || resp.pointer("/usage/input_tokens").is_some())
+    {
+        return Some(ProvFormat::Claude);
+    }
+    if resp.get("output").is_some_and(Value::is_array)
+        && (resp.get("object").and_then(Value::as_str) == Some("response")
+            || resp.get("status").is_some())
+    {
+        return Some(ProvFormat::OpenAIResponses);
+    }
+    None
+}
+
 /// Translate an upstream JSON response back into the inbound format.
 fn translate_json_response(from: ProvFormat, to: Format, resp: &Value, model: &str) -> Value {
+    let from = sniff_response_format(resp).unwrap_or(from);
     if from == ProvFormat::OpenAIResponses && to == Format::OpenAIResponses {
         return resp.clone();
     }
@@ -831,7 +936,11 @@ fn error_retry_after(err: &ApiError) -> Option<Duration> {
         let ms = if signal.retry_after_ms.is_some() { ms.max(1_000) } else { ms };
         return Some(Duration::from_millis(ms));
     }
-    signal.retry_after_ms.map(Duration::from_millis)
+    // No usable reset (absent, or already past): the raw
+    // Retry-After still floors at a beat, never "retry now".
+    signal
+        .retry_after_ms
+        .map(|ms| Duration::from_millis(ms.max(1_000)))
 }
 
 /// Combo retry delay honouring Retry-After: never retry sooner than the
@@ -841,6 +950,33 @@ fn effective_retry_delay_ms(configured_ms: u64, err: &ApiError) -> u64 {
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     configured_ms.max(retry_after_ms)
+}
+
+/// Error code for a dispatch whose upstream headers did not arrive
+/// within budget. The request may already be generating (and billing)
+/// upstream, so it must never be re-dialed on a sibling account or
+/// the next candidate: one slow-headers stream used to burn two
+/// readiness budgets back to back and risk double-billing.
+pub(crate) const HEADERS_TIMEOUT_CODE: &str = "upstream_headers_timeout";
+
+fn headers_timeout_error(budget_ms: u64) -> ApiError {
+    let mut e = ApiError::new(
+        504,
+        format!("gateway timeout: upstream headers did not arrive within {budget_ms}ms"),
+    );
+    e.code = HEADERS_TIMEOUT_CODE.to_string();
+    e
+}
+
+fn no_redial_after_dispatch(err: &ApiError) -> bool {
+    err.code == HEADERS_TIMEOUT_CODE
+}
+
+/// Client-facing Retry-After: never shorter than the cooldown the
+/// gateway itself will enforce, or a client honouring it retries
+/// straight into a 503 carrying the longer number.
+fn client_retry_after_ms(lane_signal_ms: i64, internal_cooldown_ms: i64) -> i64 {
+    lane_signal_ms.max(internal_cooldown_ms)
 }
 
 /// Handle a chat-family request end-to-end and produce the downstream reply.
@@ -1138,9 +1274,18 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
     }
     for key in ["stream", "logprobs", "parallel_tool_calls"] {
         if let Some(v) = obj.get(key) {
-            if !v.is_null() && !v.is_boolean() {
-                return Err(bad(key, format!("{key} must be a boolean")));
+            if v.is_null() || v.is_boolean() {
+                continue;
             }
+            // Legacy completions spells logprobs as a top-k integer
+            // (0..=20), not the chat boolean.
+            if key == "logprobs"
+                && format == Format::Completions
+                && v.as_i64().is_some_and(|n| (0..=20).contains(&n))
+            {
+                continue;
+            }
+            return Err(bad(key, format!("{key} must be a boolean")));
         }
     }
     if let Some(v) = obj.get("logit_bias") {
@@ -1189,14 +1334,18 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                     .pointer("/function/name")
                     .or_else(|| tc.get("name"))
                     .and_then(Value::as_str)
-                    .filter(|n| !n.is_empty());
+                    .filter(|n| !n.trim().is_empty());
                 match ty {
                     "auto" | "none" => (true, false),
                     "any" | "required" => (true, true),
-                    // Empty/missing name = auto (normalized below);
-                    // rejecting it 400'd a request translation maps
-                    // to auto in every lane.
-                    "function" | "tool" => (true, name.is_some()),
+                    // A named-tool choice with an empty/missing/
+                    // whitespace name names nothing: 400 naming
+                    // tool_choice, like the upstream APIs, instead
+                    // of silently rewriting it to auto — the client
+                    // asked for a specific tool and must learn its
+                    // request was malformed, not get auto behaviour
+                    // behind a 200.
+                    "function" | "tool" => (name.is_some(), true),
                     "allowed_tools" => (
                         tc.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty()),
                         true,
@@ -1502,22 +1651,52 @@ fn unsupported_param_for_wire(
     }
     // Anthropic server tools (web_search_20250305, ...) have no OpenAI/
     // Gemini equivalent; forwarding them verbatim made the upstream
-    // reject the whole request with its own opaque error. Refuse here,
-    // naming tools, so failover can pick a Claude lane.
-    if format == Format::Claude && wire != ProvFormat::Claude {
-        let has_server_tool = body
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| {
-                tools.iter().any(|t| {
-                    t.get("type")
-                        .and_then(Value::as_str)
-                        .is_some_and(|ty| ty != "custom" && ty != "function")
+    // reject the whole request with its own opaque error, and the old
+    // refusal blamed all of `tools` although function tools translate
+    // fine. Refuse here naming the tool type, so failover can pick a
+    // Claude lane and the client knows exactly what to remove. The
+    // check runs on every inbound lane: an OpenAI-shaped request
+    // carrying an Anthropic server-tool type was forwarded verbatim
+    // to OpenAI upstreams (which 400 on the type) and silently
+    // dropped by the Claude translator. Only Claude-in -> Claude-wire
+    // identity passthrough carries them.
+    fn is_anthropic_server_tool_type(ty: &str) -> bool {
+        // Dated Anthropic server-tool types: web_search_20250305,
+        // web_fetch_20250910, code_execution_20250522, bash_20250124,
+        // text_editor_20250124, memory_20250818, computer_20250124,
+        // tool_search_tool_regex_20251119, ...
+        ty.rsplit_once('_').is_some_and(|(_, date)| {
+            date.len() == 8
+                && date.starts_with("20")
+                && date.bytes().all(|b| b.is_ascii_digit())
+        }) && matches!(
+            ty.split('_').next().unwrap_or(""),
+            "web" | "code" | "bash" | "text" | "memory" | "computer" | "tool"
+        )
+    }
+    let server_tool_type = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .and_then(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t.get("type").and_then(Value::as_str))
+                .find(|ty| {
+                    if format == Format::Claude && wire != ProvFormat::Claude {
+                        *ty != "custom" && *ty != "function"
+                    } else if format == Format::Claude && wire == ProvFormat::Claude {
+                        false
+                    } else {
+                        is_anthropic_server_tool_type(ty)
+                    }
                 })
-            });
-        if has_server_tool {
-            return Some(ApiError::unsupported_param("tools", lane));
-        }
+        });
+    if let Some(ty) = server_tool_type {
+        let mut e = ApiError::unsupported_param("tools", lane);
+        e.message = format!(
+            "tool type '{ty}' is an Anthropic server tool and is not supported on the {lane} lane; remove that tool or choose a Claude model that supports it"
+        );
+        return Some(e);
     }
     // background:true asks for an async Responses run this gateway does
     // not implement; answering synchronously with a completed response
@@ -1536,6 +1715,93 @@ fn unsupported_param_for_wire(
         }
     }
     None
+}
+
+/// Extract OpenRouter `provider.require_parameters` at ingress, before
+/// compression and before any passthrough clone can carry it upstream.
+///
+/// The gateway already enforces the semantics unconditionally
+/// (`unsupported_param_for_wire` refuses a parameter the target wire
+/// cannot honour instead of dropping it), so both values are a no-op
+/// here: `true` asks for a promise already kept, and `false` permits
+/// dropping at OpenRouter without requiring a drop mode here. The flag
+/// is stripped from the body either way — left in, the OpenAI-wire
+/// clone would leak an OpenRouter-only field to arbitrary
+/// OpenAI-compatible upstreams — and stored on `ChatRequest` for
+/// re-injection to an OpenRouter candidate. Remaining `provider` keys
+/// stay in the body and keep their existing behaviour exactly; an
+/// object emptied by the extraction is removed entirely.
+#[allow(clippy::result_large_err)]
+fn extract_require_parameters(body: &mut Value) -> Result<bool, ApiError> {
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(false);
+    };
+    // Empty spellings are no-ops, as in `unsupported_param_for_wire`;
+    // a meaningful non-object cannot carry the flag, so refuse it
+    // naming the flag instead of forwarding it upstream verbatim.
+    match obj.get("provider") {
+        None | Some(Value::Null) => return Ok(false),
+        Some(Value::String(s)) if s.trim().is_empty() => return Ok(false),
+        Some(Value::Array(a)) if a.is_empty() => return Ok(false),
+        Some(Value::Object(_)) => {}
+        Some(_) => {
+            return Err(ApiError::invalid_param(
+                "provider.require_parameters",
+                "provider must be an object; provider.require_parameters must be a boolean",
+            ));
+        }
+    }
+    let (extracted, provider_empty) = {
+        let Some(provider) = obj.get_mut("provider").and_then(Value::as_object_mut) else {
+            return Ok(false);
+        };
+        let extracted = match provider.get("require_parameters") {
+            None => false,
+            Some(Value::Bool(value)) => *value,
+            Some(_) => {
+                return Err(ApiError::invalid_param(
+                    "provider.require_parameters",
+                    "provider.require_parameters must be a boolean",
+                ));
+            }
+        };
+        provider.remove("require_parameters");
+        (extracted, provider.is_empty())
+    };
+    if provider_empty {
+        obj.remove("provider");
+    }
+    Ok(extracted)
+}
+
+/// Re-inject an extracted `require_parameters: true` after translation,
+/// only for an OpenRouter candidate on the OpenAI wire: the wire check
+/// cannot see OpenRouter's sub-providers, so forwarding the flag is
+/// where it does real work. Any other `provider` keys the client sent
+/// are preserved; every other candidate's body stays free of the flag.
+fn reinject_require_parameters(
+    body: &mut Value,
+    require_parameters: bool,
+    provider: &str,
+    wire: ProvFormat,
+) {
+    if !require_parameters
+        || wire != ProvFormat::OpenAI
+        || !provider.eq_ignore_ascii_case("openrouter")
+    {
+        return;
+    }
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match obj.get_mut("provider") {
+        Some(Value::Object(provider_obj)) => {
+            provider_obj.insert("require_parameters".into(), Value::Bool(true));
+        }
+        _ => {
+            obj.insert("provider".into(), json!({ "require_parameters": true }));
+        }
+    }
 }
 
 /// Tool messages without `tool_call_id` pair with the oldest
@@ -1579,25 +1845,15 @@ fn normalize_tool_message_ids(body: &mut Value) {
     }
 }
 
-/// Empty-name tool_choice (`""`, `{type:function,function:{name:""}}`,
-/// `{type:tool,name:""}`) means auto. Rewrite it once at the funnel so
-/// passthrough lanes never forward the empty name upstream to be
-/// rejected there, and translated lanes see the same verdict.
+/// Empty-string tool_choice (`""`) is a client spelling of auto.
+/// Rewrite it once at the funnel so passthrough lanes never forward
+/// it upstream to be rejected there. A named-tool object with an
+/// empty name is different — that is a malformed request and
+/// `validate_chat_request` 400s it before this runs.
 fn normalize_empty_tool_choice(body: &mut Value) {
     let Some(obj) = body.as_object_mut() else { return };
     let empty = match obj.get("tool_choice") {
         Some(Value::String(s)) => s.is_empty(),
-        Some(Value::Object(tc)) => {
-            matches!(
-                tc.get("type").and_then(Value::as_str).unwrap_or(""),
-                "function" | "tool"
-            ) && tc
-                .get("function")
-                .and_then(|f| f.get("name"))
-                .or_else(|| tc.get("name"))
-                .and_then(Value::as_str)
-                .is_none_or(|n| n.is_empty())
-        }
         _ => false,
     };
     if empty {
@@ -1608,6 +1864,13 @@ fn normalize_empty_tool_choice(body: &mut Value) {
 pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::response::Response {
     if let Err(e) = validate_chat_request(req.inbound_format, &req.body) {
         return e.into_response_for(req.inbound_format);
+    }
+    // Before compression and any passthrough clone: strip
+    // `provider.require_parameters` out of the body (see
+    // `extract_require_parameters`).
+    match extract_require_parameters(&mut req.body) {
+        Ok(value) => req.require_parameters = value,
+        Err(e) => return e.into_response_for(req.inbound_format),
     }
     normalize_empty_tool_choice(&mut req.body);
     normalize_tool_message_ids(&mut req.body);
@@ -1637,25 +1900,49 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         }
         req.api_key_id = Some(entry.id);
     }
-    // Per-key model scoping, enforced here — the single funnel every
+    // Per-key scoping, enforced here — the single funnel every
     // chat-shaped entry (`/v1/chat/completions`, `/v1/completions`,
     // `/v1/responses`, `/v1/messages`) passes through. A restricted key may
-    // only call the models and combos on its allow lists; the headers carry
-    // the key, the request body the target.
-    if let Some(entry) = req
+    // only call the models and combos on its allow lists; a key with a
+    // non-empty `allowed_providers` may only be served by those providers
+    // (whatever model/combo it named, in any mode, admin included). The
+    // explicit `provider/model` verdict happens here; combo/bare/auto
+    // targets are provider-filtered at candidate resolution below.
+    let scoped_entry = req
         .api_key
         .as_deref()
         .and_then(|key| state.api_keys.by_key(key))
         .filter(|entry| {
             entry.is_active_at(crate::server::security::now_ms())
-                && entry.model_access_mode == "restricted"
-                && entry.role != "admin"
-        })
-    {
+                && ((entry.model_access_mode == "restricted" && entry.role != "admin")
+                    || !entry.allowed_providers.is_empty())
+        });
+    if let Some(entry) = &scoped_entry {
         let (target, is_combo) = scope_target(&state, &req.model_str);
-        if !state.api_keys.admits_model(&entry, &target, is_combo) {
-            return crate::errors::ApiError::model_not_allowed(&entry.name, &req.model_str)
-                .into_response_for(req.inbound_format);
+        // Only a parsed provider prefix is an explicit provider; a bare
+        // namespaced id (`meta-llama/llama-3`) is judged by the
+        // candidate filter below, not by its first segment.
+        let explicit_provider = state.parse_model(&req.model_str).provider;
+        if !state.api_keys.admits_model_checked(
+            entry,
+            &target,
+            is_combo,
+            explicit_provider.is_some(),
+        ) {
+            let provider_denied = !is_combo
+                && explicit_provider
+                    .as_deref()
+                    .is_some_and(|provider| !entry.provider_access_allows(provider));
+            let e = if provider_denied {
+                crate::errors::ApiError::provider_not_allowed(
+                    &entry.name,
+                    &req.model_str,
+                    &entry.allowed_providers,
+                )
+            } else {
+                crate::errors::ApiError::model_not_allowed(&entry.name, &req.model_str)
+            };
+            return e.into_response_for(req.inbound_format);
         }
     }
     if let Some(prompt) = state.custom_system_prompt() {
@@ -1737,6 +2024,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         compression_header: req.compression_header,
         compression_pipeline_ran: compression.pipeline_ran,
         session_id: req.session_id,
+        require_parameters: req.require_parameters,
         body_tokens,
     };
 
@@ -1782,7 +2070,44 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         request_fit,
         decision_features.as_ref(),
     );
+    // Built-in free-lane opt-in: strip free-lane candidates (explicit,
+    // combo and auto/* alike) while the lane is off. Other candidates
+    // still serve; if the lane was the whole chain, the honest answer is
+    // the opt-in error with the setting named, not model_not_found and
+    // never a silent dial to a provider the operator never enabled.
+    if !state.free_lane_enabled() {
+        let before = candidates.len();
+        candidates.retain(|candidate| {
+            !is_opencode_free_lane(&candidate.provider, &candidate.model)
+        });
+        // Also the pre-filtered shapes: auto/free (and a bare free-lane
+        // model id) resolve empty because listings already hid the lane.
+        let lane_was_the_target = combo::canonical_auto_name(&req.model_str)
+            == Some("auto/free")
+            || crate::opencode_free::decide(&req.model_str, "opencode").allowed;
+        if candidates.is_empty() && (before > 0 || lane_was_the_target) {
+            return crate::errors::ApiError::free_lane_opt_in_required()
+                .into_response_for(req.inbound_format);
+        }
+    }
     let resolved_any = !candidates.is_empty();
+    // Provider access at routing selection: a combo/auto/bare target the
+    // key may name still must not fall back to a provider outside its
+    // list. Filter the whole chain; if nothing survives, that is a
+    // provider-scope refusal (403), not model-not-found.
+    if let Some(entry) = &scoped_entry {
+        if !entry.allowed_providers.is_empty() {
+            candidates.retain(|candidate| entry.provider_access_allows(&candidate.provider));
+            if resolved_any && candidates.is_empty() {
+                return crate::errors::ApiError::provider_not_allowed(
+                    &entry.name,
+                    &req.model_str,
+                    &entry.allowed_providers,
+                )
+                .into_response_for(req.inbound_format);
+            }
+        }
+    }
     let needs_image = request_contains_type(&req.body, &["image_url", "image", "input_image"]);
     let needs_pdf = request_contains_type(&req.body, &["file", "input_file", "document"]);
     if needs_image {
@@ -1913,6 +2238,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 neurons: 0.0,
                 stream: req.stream,
                 selection_reason: None,
+                is_fallback: None,
                 request_id: String::new(),
             });
             return e.into_response_for(req.inbound_format);
@@ -2060,12 +2386,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         let mut queue: std::collections::VecDeque<(usize, bool)> =
             (0..candidates.len()).map(|index| (index, false)).collect();
         while let Some((cand_idx, is_retry)) = queue.pop_front() {
+            let cand = &candidates[cand_idx];
             // Re-authorize per dispatch: a key revoked/disabled/expired
-            // mid-request must not keep dispatching fallback attempts.
+            // mid-request must not keep dispatching fallback attempts,
+            // and a provider list tightened mid-request must not keep
+            // dispatching to a provider it now excludes.
             if let Some(key_id) = req.api_key_id.as_deref() {
-                let still_active = state
-                    .api_keys
-                    .by_id(key_id)
+                let fresh = state.api_keys.by_id(key_id);
+                let still_active = fresh
+                    .as_ref()
                     .is_some_and(|e| e.is_active_at(crate::server::security::now_ms()));
                 if !still_active {
                     return crate::errors::ApiError::new(
@@ -2074,8 +2403,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     )
                     .into_response_for(req.inbound_format);
                 }
+                if let Some(fresh) = fresh {
+                    if !fresh.provider_access_allows(&cand.provider) {
+                        skipped.push(format!(
+                            "{}/{} (provider not in this key's allowed providers)",
+                            cand.provider, cand.model
+                        ));
+                        continue;
+                    }
+                }
             }
-            let cand = &candidates[cand_idx];
             if attempt_budget.exhausted() || Instant::now() >= deadline {
                 break 'passes;
             }
@@ -2300,6 +2637,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 TryResult,
                 Option<String>,
             )> = None;
+            // Fallback verdict for this candidate, snapshotted before
+            // dispatch: anything already skipped/gated (`skipped`) or
+            // failed upstream (`lanes`), a same-candidate retry, or the
+            // half-open probe pass means whoever serves now is not the
+            // chain's first choice. Sibling-account and free-lane
+            // credential rotation OR their own verdict in below.
+            let candidate_is_fallback =
+                probe || is_retry || !skipped.is_empty() || !lanes.is_empty();
             let outcome = if is_opencode_free_lane(&cand.provider, &cand.model)
                 && cand.account_restricted()
                 && !state
@@ -2310,7 +2655,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // Pinned/subset free-lane step whose connections are gone/disabled:
                 // skip the candidate (fail over) instead of reporting the
                 // lane's quota as spent.
-                AttemptOutcome::Undispatchable
+                AttemptOutcome::Undispatchable(None)
             } else if is_opencode_free_lane(&cand.provider, &cand.model) {
                 let (account, result) = try_free_lane_candidate(
                     &state,
@@ -2321,6 +2666,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     tokens_saved,
                     compressed_flag,
                     &attempt_budget,
+                    candidate_is_fallback,
                 )
                 .await;
                 let restriction = if cand.pinned_connection_id.is_some() {
@@ -2353,29 +2699,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // parallel streams settle at 10x the TPM cap. No declared
             // output cap reserves a default output estimate, reconciled
             // to actual usage at settlement.
+            // Declared output (max_tokens present, including 0) is a
+            // real worst case and reserves in full. Absent max_tokens
+            // reserves an assumed default, but TokenReserve caps the
+            // assumed part relative to each cap it is judged against
+            // (learned pacing interval, user TPM, pool): projecting a
+            // flat 4096 against a truthful tpm=1000 bricked the
+            // provider after 2 requests.
             let reserved_tokens = {
-                let output = request_output_tokens(&req.body);
-                let prompt = req_body_tokens(&req) as i64;
-                let output = if output > 0 {
-                    output
-                } else {
-                    // Default reserve must fit a small TPM cap: a
-                    // flat 4096 made tpm<=4100 reject every
-                    // no-max_tokens request at admission.
-                    let tpm = state
-                        .quota
-                        .limits()
-                        .provider_defaults
-                        .get(&cand.provider)
-                        .and_then(|set| set.tpm)
-                        .unwrap_or(0) as i64;
-                    if tpm > 0 {
-                        (tpm - prompt).clamp(1, 4096)
-                    } else {
-                        4096
-                    }
-                };
-                (prompt + output).max(0) as u64
+                let prompt = req_body_tokens(&req);
+                match crate::translate::helpers::request_output_tokens(&req.body) {
+                    Some(output) => TokenReserve::declared(prompt, output.max(0) as u64),
+                    None => TokenReserve::assumed(prompt, 4096),
+                }
             };
             // The last upstream result, kept so a "no sibling left to draw"
             // exit reports it instead of pretending nothing was dispatched.
@@ -2404,8 +2740,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             }
                             // The first draw is never excluded, so this is the
                             // "nothing to try here" case.
-                            None => AttemptOutcome::Undispatchable,
+                            None => AttemptOutcome::Undispatchable(None),
                         };
+                    }
+                    Admit::NoCredential => {
+                        break AttemptOutcome::Undispatchable(Some(format!(
+                            "no connection or credential configured for provider '{}'; add a connection for it first",
+                            cand.provider
+                        )));
                     }
                     Admit::Denied(denial) => break AttemptOutcome::QuotaGated(denial),
                 };
@@ -2444,7 +2786,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     }
                     match guard {
                         Some(guard) => std::sync::Arc::new(guard),
-                        None => break AttemptOutcome::Undispatchable,
+                        None => break AttemptOutcome::Undispatchable(None),
                     }
                 };
                 let result = {
@@ -2467,6 +2809,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                                 cand.decision_reason.as_deref(),
                                 selection_reason.as_str(),
                             )),
+                            // A sibling account rotating in after an
+                            // earlier account of this candidate refused
+                            // is a fallback even when the candidate
+                            // itself was the chain's first choice.
+                            is_fallback: candidate_is_fallback || last_try.is_some(),
                             deadline,
                             spend_reservation: spend_reservation.clone(),
                             inflight_guard: Some(in_flight.clone()),
@@ -2546,7 +2893,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     let auth_retry = matches!(
                         err.status,
                         401 | 402 | 403 | 404 | 408 | 409 | 500 | 502 | 503 | 504
-                    );
+                    ) && !no_redial_after_dispatch(err);
                     if !quota_retry && !auth_retry {
                         break AttemptOutcome::Dispatched(
                             account,
@@ -2569,7 +2916,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         if err.status == 429 && !refresh_failure {
                             record_rate_limited(
                                 &state, &cand.provider, &cand.model, &account, err,
-                                reserved_tokens.max(1),
+                                reserved_tokens.attribution_tokens().max(1),
                             );
                         }
                         if !refresh_failure {
@@ -2655,12 +3002,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         None => continue,
                     }
                 }
-                AttemptOutcome::Undispatchable => {
+                AttemptOutcome::Undispatchable(reason) => {
                     tracing::debug!(
                         provider = %cand.provider, model = %cand.model,
                         "candidate skipped: no account left to draw"
                     );
-                    skipped.push(match &cand.pinned_connection_id {
+                    skipped.push(match (&reason, &cand.pinned_connection_id) {
+                        (Some(reason), _) => {
+                            format!("{}/{} ({reason})", cand.provider, cand.model)
+                        }
+                        (None, pin) => match pin {
                         Some(pin) => format!(
                             "{}/{} (pinned connection {pin} unavailable; no sibling substituted)",
                             cand.provider, cand.model
@@ -2675,6 +3026,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             "{}/{} (no account left to draw)",
                             cand.provider, cand.model
                         ),
+                        },
                     });
                     continue;
                 }
@@ -2740,6 +3092,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             .map(|a| a.quota_key(&cand.provider))
                             .unwrap_or_else(|| cand.provider.clone()),
                         est_prefix_tokens,
+                        usage.map(|u| u.cache_read).unwrap_or(0),
                         crate::router::quota::now_ms(),
                     );
                     // A live SSE stream reports its usage only at the end, so the pump
@@ -2781,18 +3134,23 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             // `false` hid those rows from `?stream=true`.
                             stream: req.stream,
                             selection_reason: selection_reason.clone(),
+                            is_fallback: Some(post.is_fallback),
                             request_id: String::new(),
                         });
                     }
-                    return attach_truncation_header(
-                        attach_compression_header(
-                            resp,
-                            join_compression_meta(
-                                compression_header_value.clone(),
-                                post.header,
+                    return attach_routing_headers(
+                        attach_truncation_header(
+                            attach_compression_header(
+                                resp,
+                                join_compression_meta(
+                                    compression_header_value.clone(),
+                                    post.header,
+                                ),
                             ),
+                            &candidates,
                         ),
-                        &candidates,
+                        &cand.provider,
+                        post.is_fallback,
                     );
                 }
                 TryResult::FreeQuota(err, _retry_after_ms) => {
@@ -3002,8 +3360,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
                     let protected = cand.quota_only;
                     let status = err.status;
+                    let no_redial = no_redial_after_dispatch(&err);
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
+                    if no_redial {
+                        // Possibly already generating/billing upstream:
+                        // no combo retry, no next candidate.
+                        break 'passes;
+                    }
                     if !probe
                         && combo_runtime.should_retry(status, retries_done[cand_idx])
                         && !attempt_budget.exhausted()
@@ -3111,18 +3475,40 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         } else {
             format!("{}; skipped: {}", e.message, quota_skips.join(", "))
         }
+    } else if let Some(reason) = skipped
+        .iter()
+        .find(|s| s.contains("no connection or credential configured"))
+    {
+        // Operator-actionable, like the subscription-quota skip: name
+        // the missing connection instead of "temporarily unavailable".
+        reason.clone()
     } else {
         format!("model '{}' is temporarily unavailable", req.model_str)
     };
     let retry_after_ms = if dispatched_any {
         // Terminal 429 (or any failure carrying Retry-After) must forward
         // it: dropping it made clients retry blindly into the cooldown.
-        lanes
+        // The forwarded value must also cover the cooldown recorded
+        // internally (backoff can exceed the capped upstream signal:
+        // client told 60s, gateway enforced 120s, honouring clients
+        // retried into a 503).
+        let lane_ms = lanes
             .iter()
             .filter_map(|(_, e)| error_retry_after(e))
             .map(|d| d.as_millis() as i64)
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let internal_ms = candidates
+            .iter()
+            .map(|c| {
+                state
+                    .circuits
+                    .provider_blocked_remaining_ms(&c.provider)
+                    .max(state.circuits.model_cooldown_remaining_ms(&c.provider, &c.model))
+            })
+            .max()
+            .unwrap_or(0);
+        client_retry_after_ms(lane_ms, internal_ms)
     } else if quota_gated {
         // Earliest reset across the budgets that refused this request; the
         // response rounds it up to whole seconds below. The gate reports u64,
@@ -3210,6 +3596,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         neurons: 0.0,
         stream: req.stream,
         selection_reason: last_selection_reason,
+        is_fallback: None,
         request_id: String::new(),
     });
     // Keep the terminal verdict's own code: a context refusal is only
@@ -3966,6 +4353,11 @@ enum Admit {
     /// No account is left to draw: every one was tried already or is cooling
     /// this model. No quota verdict is implied.
     NoAccount,
+    /// No managed account and no config/env credential either: dialing
+    /// the registry default unauthenticated would leak the request to
+    /// the real provider hoping ambient credentials exist. Refuse
+    /// locally, naming the missing connection.
+    NoCredential,
     /// Every account is out of quota, or stayed busy past the queue window.
     Denied(QuotaDenial),
 }
@@ -3984,8 +4376,10 @@ enum AttemptOutcome {
     /// target and the loop continues).
     QuotaGated(QuotaDenial),
     /// Nothing was dispatched and no quota verdict exists (no account left to
-    /// draw). Skips the candidate without claiming a quota refusal.
-    Undispatchable,
+    /// draw). Skips the candidate without claiming a quota refusal. The
+    /// optional reason overrides the generic skip wording when the cause
+    /// is operator-actionable (no connection/credential configured).
+    Undispatchable(Option<String>),
 }
 
 /// Next queue slice to sleep, or `None` once the queue window is spent.
@@ -4074,6 +4468,38 @@ fn record_rate_limited(
 /// usage. `reserved_tokens` is charged against the token limits at
 /// admission (non-streamed requests) and reconciled on settlement.
 #[allow(clippy::too_many_arguments)]
+
+/// Is there a config/env credential (or a deliberate keyless endpoint)
+/// for a provider with no managed accounts? Without one, dispatch
+/// would dial the registry default with no credential at all.
+fn config_credential_available(state: &AppState, provider: &str) -> bool {
+    if state.api_key_for(provider).is_some() {
+        return true;
+    }
+    let deliberate_base = state
+        .config
+        .credentials
+        .get(provider)
+        .is_some_and(|c| {
+            c.enabled != Some(false)
+                && c.base_url
+                    .as_deref()
+                    .is_some_and(crate::config::is_usable_base_url)
+        })
+        || state.config.tuning.get(provider).is_some_and(|t| {
+            t.enabled != Some(false)
+                && t.base_url
+                    .as_deref()
+                    .is_some_and(crate::config::is_usable_base_url)
+        });
+    deliberate_base
+        || state
+            .config
+            .providers_with_keys()
+            .iter()
+            .any(|p| p == provider)
+}
+
 async fn admit_account(
     state: &AppState,
     provider: &str,
@@ -4085,7 +4511,7 @@ async fn admit_account(
     bypass_cooldown: bool,
     tried: &mut Vec<String>,
     queue_wait_ms: u64,
-    reserved_tokens: u64,
+    reserved_tokens: TokenReserve,
     selection_config: &crate::router::selection::SelectionConfig,
     affinity_key: &crate::router::selection::AffinityKey,
     est_prefix_tokens: u64,
@@ -4114,8 +4540,15 @@ async fn admit_account(
     }
     // No managed accounts: the config/env credential is the whole pool. Its
     // key is the provider id, exactly what `circuit_key` gives an unmanaged
-    // credential, so config/env and managed counters never mix.
+    // credential, so config/env and managed counters never mix. But when
+    // there is no config/env credential either, that pool is empty:
+    // refuse locally instead of dialing the real provider
+    // unauthenticated. A deliberate keyless endpoint (credentials/
+    // tuning base URL, or an opted-in local lane) still serves.
     if state.accounts_for(provider).is_empty() {
+        if !config_credential_available(state, provider) {
+            return Admit::NoCredential;
+        }
         let key = provider.to_string();
         if tried.iter().any(|tried| tried == &key) {
             return Admit::NoAccount;
@@ -4144,7 +4577,7 @@ async fn admit_account(
                 provider,
                 model_name,
                 &key,
-                reserved_tokens.max(1),
+                reserved_tokens,
                 |dim| user_limit_of(&limits, dim),
                 now,
             ) {
@@ -4158,7 +4591,7 @@ async fn admit_account(
             // Atomic check+charge: a concurrent request cannot take the last
             // slot between the decision and the charge, so a hard RPS/TPS
             // in-flight cap is never exceeded by this path.
-            match tracker.try_acquire_with_reservation(provider, &key, now, reserved_tokens) {
+            match tracker.try_acquire_with_token_reserve(provider, &key, now, reserved_tokens) {
                 Ok(permit) => {
                     return Admit::Ready(
                         None,
@@ -4257,7 +4690,7 @@ async fn admit_account(
                     provider,
                     model_name,
                     &quota_key,
-                    reserved_tokens.max(1),
+                    reserved_tokens,
                     |dim| user_limit_of(&limits, dim),
                     now,
                 );
@@ -4337,7 +4770,7 @@ async fn admit_account(
             // Atomic check+charge (see `QuotaTracker::try_acquire`): the
             // in-flight cap is a hard wall, so the decision and the charge must
             // not be separable by a concurrent request.
-            match tracker.try_acquire_with_reservation(provider, &quota_key, now, reserved_tokens) {
+            match tracker.try_acquire_with_token_reserve(provider, &quota_key, now, reserved_tokens) {
                 Ok(permit) => return Admit::Ready(Some(account), permit, selection_reason),
                 Err(Verdict::Exhausted {
                     retry_after_ms,
@@ -4400,6 +4833,9 @@ async fn try_free_lane_candidate(
     tokens_saved: i64,
     compressed: bool,
     attempt_budget: &AttemptBudget,
+    // The dispatcher's fallback verdict for this candidate; credential
+    // rotation inside the lane ORs its own verdict in.
+    base_is_fallback: bool,
 ) -> (Option<crate::state::AccountCredential>, TryResult) {
     use crate::opencode_free_budget::{self as budget, Begin};
 
@@ -4480,6 +4916,7 @@ async fn try_free_lane_candidate(
                         quota_permit: None,
                         attempt_budget: attempt_budget.clone(),
                         selection_reason: None,
+                        is_fallback: base_is_fallback || !tried.is_empty(),
                         deadline: started
                             + Duration::from_millis(
                                 crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS,
@@ -4850,6 +5287,9 @@ async fn free_warm_retry(
             quota_permit: None,
             attempt_budget: attempt_budget.clone(),
             selection_reason: None,
+            // A warm retry/probe only runs after a refusal or local
+            // exhaustion, so whoever serves here is a fallback.
+            is_fallback: true,
             deadline: started
                 + Duration::from_millis(crate::router::combo::COMBO_LOOP_SAFETY_TIMEOUT_MS),
             spend_reservation: None,
@@ -4899,6 +5339,12 @@ struct AttemptContext {
     attempt_budget: AttemptBudget,
     /// Smart-selection reason code for the account drawn for this attempt.
     selection_reason: Option<String>,
+    /// Whether this attempt is a fallback (an earlier candidate was
+    /// skipped/gated/failed, a sibling account or credential rotated
+    /// in, or this candidate is a retry/probe). Snapshotted by the
+    /// caller at dispatch: the response body is built here, before the
+    /// dispatcher sees the outcome, so the verdict must travel in.
+    is_fallback: bool,
     /// Request-wide deadline: an attempt may not run past it. The combo
     /// deadline was admission-only, so an attempt starting at t=599s ran
     /// to ~1199s.
@@ -6012,6 +6458,15 @@ async fn try_candidate(
         upstream_stream,
         wire_entry.requires_plain_string_content,
     );
+    // Only OpenRouter itself can enforce parameter support across
+    // its sub-providers; every other lane already got the promise
+    // from the wire check above and must not see the flag.
+    reinject_require_parameters(
+        &mut upstream_body,
+        req.require_parameters,
+        &cand.provider,
+        wire_format,
+    );
     // Post-translation compression (parity: `applyPostTranslationCompression`).
     // The translated body is the exact wire shape the provider receives, so a
     // second pass can shrink scaffolding the inbound body never carried
@@ -6019,7 +6474,10 @@ async fn try_candidate(
     // leaves the body untouched, and an `off` selection is the engine's own
     // documented no-op (`apply` hands back the body clone with no stats and no
     // header), so no second `resolve_mode` probe is needed here.
-    let mut post_tx = PostTx::default();
+    let mut post_tx = PostTx {
+        is_fallback: ctx.is_fallback,
+        ..PostTx::default()
+    };
     if post_translation_gate(req.inbound_format, wire_format)
         && !req.compression_pipeline_ran
     {
@@ -6209,11 +6667,24 @@ async fn try_candidate(
         match &account {
             // An account attempt uses its own base or the provider
             // config/registry default — never the overlay base, which
-            // names a sibling account.
+            // names a sibling account. On the free lane an
+            // operator-configured OMNIROUTE_OPENCODE_FREE_URL sits
+            // between the two: chat must dial the same base the
+            // directory fetch uses, not silently leak to the real
+            // upstream.
             Some(a) => a
                 .base_url
                 .clone()
                 .filter(|b| !b.trim().is_empty())
+                .or_else(|| {
+                    if free_lane {
+                        crate::opencode_free::configured_chat_base(
+                            &state.config.opencode_free_url,
+                        )
+                    } else {
+                        None
+                    }
+                })
                 .or_else(|| {
                     // Compatible-family registry base names a sibling
                     // connection; only the account's own base may serve.
@@ -6223,7 +6694,16 @@ async fn try_candidate(
                         state.config.base_url_for(&state.registry, &cand.provider)
                     }
                 }),
-            None => state.base_url_for(&state.registry, &cand.provider),
+            None => {
+                if free_lane {
+                    crate::opencode_free::configured_chat_base(
+                        &state.config.opencode_free_url,
+                    )
+                    .or_else(|| state.base_url_for(&state.registry, &cand.provider))
+                } else {
+                    state.base_url_for(&state.registry, &cand.provider)
+                }
+            }
         },
     ) {
         Ok(v) => v,
@@ -6388,7 +6868,7 @@ async fn try_candidate(
                 Ok(r) => r,
                 Err(_) => Err(crate::upstream::executor::UpstreamError::Transport(
                     format!(
-                        "upstream headers timed out after {header_budget_ms}ms"
+                        "{HEADERS_TIMEOUT_CODE}: upstream headers timed out after {header_budget_ms}ms"
                     ),
                 )),
             };
@@ -6427,8 +6907,19 @@ async fn try_candidate(
     let resp = match dispatched {
         Ok(r) => r,
         Err(e) => {
-            let mut error = ApiError::network_error(&e);
-            if egress_pinned {
+            let detail = e.to_string();
+            let mut error = if detail.starts_with(HEADERS_TIMEOUT_CODE) {
+                headers_timeout_error(
+                    detail
+                        .rsplit("after ")
+                        .next()
+                        .and_then(|tail| tail.trim_end_matches("ms").parse().ok())
+                        .unwrap_or(0),
+                )
+            } else {
+                ApiError::network_error(&e)
+            };
+            if egress_pinned && !no_redial_after_dispatch(&error) {
                 error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
             }
             return TryResult::Next(error);
@@ -6741,6 +7232,7 @@ async fn try_candidate(
                         .pointer("/stream_options/include_usage")
                         .and_then(Value::as_bool)
                         == Some(true),
+                    ctx.is_fallback,
                 ),
                 None,
                 post_tx.clone(),
@@ -6774,7 +7266,19 @@ async fn try_candidate(
                     // The accumulator already emits canonical Chat JSON, not
                     // the provider's native JSON dialect. Translating it as
                     // Responses/Gemini/Claude again drops content and usage.
-                    TryResult::Responded(json_response(translate_json_response(ProvFormat::OpenAI, req.inbound_format, &full, &cand.model)), Some(u), post_tx.clone())
+                    let mut reply = translate_json_response(
+                        ProvFormat::OpenAI,
+                        req.inbound_format,
+                        &full,
+                        &cand.model,
+                    );
+                    attach_routing_info(
+                        &mut reply,
+                        &cand.provider,
+                        &cand.model,
+                        ctx.is_fallback,
+                    );
+                    TryResult::Responded(json_response(reply), Some(u), post_tx.clone())
                 }
                 Err(e) => TryResult::Next(e),
             }
@@ -6820,6 +7324,15 @@ async fn try_candidate(
             for c in &chunks {
                 frames.extend(sink.emit(c));
             }
+            // Terminal routing chunk, OpenAI/Completions inbound only
+            // (strict Claude/Responses event enums get the headers).
+            if matches!(req.inbound_format, Format::OpenAI | Format::Completions) {
+                frames.extend(sink.emit(&routing_info_chunk(
+                    &cand.model,
+                    &cand.provider,
+                    ctx.is_fallback,
+                )));
+            }
             frames.extend(sink.finish());
             {
                 let mut u = crate::state::usage_from_value(&upstream_json);
@@ -6842,6 +7355,7 @@ async fn try_candidate(
                     &cand.model,
                 );
                 normalize_usage_numbers(&mut reply);
+                attach_routing_info(&mut reply, &cand.provider, &cand.model, ctx.is_fallback);
                 let mut u = crate::state::usage_from_value(&upstream_json);
                 if u.is_zero() {
                     u = synthesized_usage(req_prompt_estimate(req), &reply_text_of(&upstream_json));
@@ -7361,6 +7875,18 @@ pub fn completions_request_to_chat(body: &Value) -> Value {
     out["messages"] = Value::Array(projected);
     if let Some(o) = out.as_object_mut() {
         o.remove("prompt");
+        // Legacy `logprobs: <top-k int>` -> chat `logprobs: true` +
+        // `top_logprobs: <int>`; forwarding the integer verbatim made
+        // chat upstreams reject it and the answer dropped logprobs.
+        if let Some(k) = o.get("logprobs").and_then(Value::as_i64) {
+            if k > 0 {
+                o.insert("logprobs".into(), json!(true));
+                o.entry("top_logprobs".to_string())
+                    .or_insert_with(|| json!(k));
+            } else {
+                o.remove("logprobs");
+            }
+        }
     }
     out
 }
@@ -7395,7 +7921,7 @@ pub fn chat_completion_to_completions(chat: &Value) -> Value {
         })
         .unwrap_or_default();
     json!({
-        "id": chat.get("id").cloned().unwrap_or(json!("cmpl-omniroute")),
+        "id": chat.get("id").cloned().unwrap_or_else(|| json!(format!("cmpl-{}", uuid::Uuid::new_v4().simple()))),
         "object": "text_completion",
         "created": chat.get("created").cloned().unwrap_or(json!(0)),
         "model": chat.get("model").cloned().unwrap_or(json!("unknown")),
@@ -7412,19 +7938,25 @@ pub fn chat_chunk_to_completions(chunk: &Value) -> Value {
             arr.iter()
                 .enumerate()
                 .map(|(i, choice)| {
-                    json!({
+                    let mut out = json!({
                         "index": choice.get("index").cloned().unwrap_or(json!(i)),
                         "text": choice.pointer("/delta/content")
                             .or_else(|| choice.get("text"))
                             .cloned().unwrap_or(json!("")),
                         "finish_reason": choice.get("finish_reason").cloned().unwrap_or(Value::Null)
-                    })
+                    });
+                    if let Some(lp) = choice.get("logprobs") {
+                        if !lp.is_null() {
+                            out["logprobs"] = lp.clone();
+                        }
+                    }
+                    out
                 })
                 .collect()
         })
         .unwrap_or_default();
     let mut out = json!({
-        "id": chunk.get("id").cloned().unwrap_or(json!("cmpl-omniroute")),
+        "id": chunk.get("id").cloned().unwrap_or_else(|| json!(format!("cmpl-{}", uuid::Uuid::new_v4().simple()))),
         "object": "text_completion",
         "created": chunk.get("created").cloned().unwrap_or(json!(0)),
         "model": chunk.get("model").cloned().unwrap_or(json!("unknown")),
@@ -7433,6 +7965,11 @@ pub fn chat_chunk_to_completions(chunk: &Value) -> Value {
     if let Some(u) = chunk.get("usage") {
         if u.is_object() {
             out["usage"] = u.clone();
+        }
+    }
+    if let Some(r) = chunk.get("routing_info") {
+        if r.is_object() {
+            out["routing_info"] = r.clone();
         }
     }
     for key in ["logprobs", "system_fingerprint"] {
@@ -7531,6 +8068,23 @@ impl UpstreamSource {
     }
 
     fn translate(&mut self, ev: &SseEvent, model: &str) -> Vec<Value> {
+        // Shape beats label on streams too: Anthropic SSE events under
+        // an OpenAI wire label (cc endpoint, stray apiType) carry no
+        // `choices`, so the OpenAI passthrough delivered an empty
+        // stream with 0/0 usage. Switch translators on first sight.
+        let data = ev.data.trim();
+        if matches!(self, UpstreamSource::Openai)
+            && (data.contains("\"message_start\"")
+                || data.contains("\"content_block_delta\"")
+                || data.contains("\"content_block_start\""))
+        {
+            *self = UpstreamSource::Claude(ClaudeToOpenaiStream::new());
+        } else if matches!(self, UpstreamSource::Claude(_))
+            && data.contains("\"choices\"")
+            && !data.contains("\"content_block\"")
+        {
+            *self = UpstreamSource::Openai;
+        }
         match self {
             UpstreamSource::Openai => {
                 if ev.data.trim() == DONE_MARKER {
@@ -7902,6 +8456,9 @@ fn stream_response_pump(
     >,
     _inflight_guard: Option<std::sync::Arc<crate::router::circuit::InFlightGuard>>,
     include_usage: bool,
+    // Whether this stream's attempt is a fallback: named in the
+    // terminal routing chunk (OpenAI/Completions) and the log row.
+    is_fallback: bool,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
     let timeouts = state.effective_timeouts();
@@ -8104,6 +8661,11 @@ fn stream_response_pump(
                         }
                         for mut chunk in up.translate(&ev, &model) {
                             normalize_usage_numbers(&mut chunk);
+                            // routing_info is gateway-written only; an
+                            // upstream must not spoof who served.
+                            if let Some(obj) = chunk.as_object_mut() {
+                                obj.remove("routing_info");
+                            }
                             if chunk_has_finish(&chunk) {
                                 saw_finish = true;
                             }
@@ -8285,6 +8847,7 @@ fn stream_response_pump(
                 neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
+                is_fallback: Some(is_fallback),
                 request_id: request_id_for_log.clone(),
             });
             return;
@@ -8345,6 +8908,7 @@ fn stream_response_pump(
                 neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
+                is_fallback: Some(is_fallback),
                 request_id: request_id_for_log.clone(),
             });
             return;
@@ -8406,6 +8970,7 @@ fn stream_response_pump(
                 neurons: usage.neurons,
                 stream: true,
                 selection_reason: selection_reason.clone(),
+                is_fallback: Some(is_fallback),
                 request_id: request_id_for_log.clone(),
             });
             return;
@@ -8450,6 +9015,19 @@ fn stream_response_pump(
                 for frame in down.emit(&usage_chunk) {
                     let _ = send_downstream(&tx, frame, disconnect_grace).await;
                 }
+            }
+        }
+        // Terminal routing chunk on a cleanly served stream,
+        // OpenAI/Completions inbound only (strict Claude/Responses
+        // event enums get the response headers instead). Failure and
+        // timeout tails above return before here, so this never
+        // dresses a failed turn as served.
+        if upstream_status == 200
+            && saw_output
+            && matches!(inbound, Format::OpenAI | Format::Completions)
+        {
+            for frame in down.emit(&routing_info_chunk(&model, &provider, is_fallback)) {
+                let _ = send_downstream(&tx, frame, disconnect_grace).await;
             }
         }
         for frame in down.finish() {
@@ -8511,6 +9089,7 @@ fn stream_response_pump(
             neurons: usage.neurons,
             stream: true,
             selection_reason: selection_reason.clone(),
+            is_fallback: Some(is_fallback),
             request_id: request_id_for_log.clone(),
         });
     });
@@ -8872,6 +9451,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn anthropic_body_under_openai_wire_label_keeps_content_and_usage() {
+        // cc endpoint answering Anthropic JSON while the attempt was
+        // labelled OpenAI: shape beats label.
+        let resp = json!({
+            "id": "msg_1", "type": "message", "role": "assistant",
+            "model": "claude-x",
+            "content": [{"type": "text", "text": "hello from cc"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 120, "output_tokens": 30}
+        });
+        let out = translate_json_response(
+            ProvFormat::OpenAI,
+            Format::OpenAI,
+            &resp,
+            "claude-x",
+        );
+        assert_eq!(
+            out.pointer("/choices/0/message/content")
+                .and_then(Value::as_str),
+            Some("hello from cc")
+        );
+        assert_eq!(out.pointer("/usage/prompt_tokens").and_then(Value::as_u64), Some(120));
+        assert_eq!(
+            out.pointer("/usage/completion_tokens").and_then(Value::as_u64),
+            Some(30)
+        );
+    }
+
+    #[test]
     fn candidate_output_reservation_clamps_to_candidate_ceiling() {
         // A client asking for 384k output must not disqualify a 200k-window
         // candidate whose own ceiling is 8k.
@@ -9048,6 +9656,34 @@ mod tests {
         apply_thinking_policy(&mut body, "custom", Some(2048));
         assert_eq!(body["reasoning_budget"], 2048);
         assert_eq!(body["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn routing_info_overwrites_upstream_spoof_and_headers_agree() {
+        let mut reply = json!({
+            "object": "chat.completion",
+            "choices": [],
+            "routing_info": {"provider": "spoofed", "model": "x", "is_fallback": false}
+        });
+        attach_routing_info(&mut reply, "beta", "mock-model", true);
+        assert_eq!(
+            reply["routing_info"],
+            json!({"provider": "beta", "model": "mock-model", "is_fallback": true})
+        );
+        let chunk = routing_info_chunk("mock-model", "beta", true);
+        assert_eq!(chunk["choices"], json!([]));
+        assert_eq!(chunk["routing_info"]["provider"], "beta");
+        assert_eq!(chunk["routing_info"]["is_fallback"], true);
+        // Completions projection keeps the field on the terminal chunk.
+        let completions = chat_chunk_to_completions(&chunk);
+        assert_eq!(completions["object"], "text_completion");
+        assert_eq!(completions["routing_info"]["provider"], "beta");
+        let resp = attach_routing_headers(json_response(json!({})), "beta", true);
+        assert_eq!(
+            resp.headers()["x-omniroute-serving-provider"],
+            "beta"
+        );
+        assert_eq!(resp.headers()["x-omniroute-is-fallback"], "true");
     }
 
     #[test]
@@ -10050,7 +10686,7 @@ mod tests {
         ];
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
         assert_eq!(chosen.status, 403);
-        assert_eq!(chosen.code, "insufficient_quota");
+        assert_eq!(chosen.code, "permission_denied");
     }
 
     #[test]
@@ -10063,7 +10699,7 @@ mod tests {
         )];
         let chosen = terminal_error_for_lanes(&lanes, None).unwrap();
         assert_eq!(chosen.status, 403);
-        assert_eq!(chosen.etype, "insufficient_quota");
+        assert_eq!(chosen.etype, "permission_error");
         assert_eq!(chosen.code, "quota_exhausted");
         assert_eq!(chosen.message, "Subscription quota exhausted");
     }
@@ -11802,6 +12438,7 @@ mod quota_dispatch_tests {
             allowed_hosts: Vec::new(),
             trusted_proxies: Vec::new(),
             opencode_free_credential_mode: Default::default(),
+            opencode_free_enabled: None,
             opencode_free_auto_update: false,
             opencode_free_ttl_seconds: 0,
             opencode_free_url: String::new(),
@@ -11869,6 +12506,7 @@ mod quota_dispatch_tests {
             compression_header: None,
             compression_pipeline_ran: false,
             session_id: None,
+            require_parameters: false,
             body_tokens: 0,
         }
     }
@@ -12523,6 +13161,29 @@ mod quota_dispatch_tests {
         assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "nothing was dispatched");
     }
 
+    /// Credential-less explicit routing refuses locally: with zero
+    /// connections and no config/env credential for the named
+    /// provider, the gateway must not dial the real upstream
+    /// unauthenticated hoping ambient credentials exist. The 503
+    /// names the missing connection.
+    #[tokio::test]
+    async fn credential_less_explicit_provider_refuses_locally() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
+        park_free_lane_mirrors(&state);
+        assert!(!config_credential_available(&state, "openai"));
+        assert!(config_credential_available(&state, ALPHA));
+        let resp = handle_chat(state.clone(), req("openai/mock-1")).await;
+        assert_eq!(resp.status(), 503);
+        let body = body_text(resp).await;
+        assert!(
+            body.contains("no connection or credential configured for provider 'openai'"),
+            "{body}"
+        );
+        assert_eq!(lanes.a.load(Ordering::SeqCst), 0, "nothing was dispatched");
+    }
+
     /// No limits configured = the feature is inert: every account is Allowed
     /// and nothing is counted.
     #[tokio::test]
@@ -12728,6 +13389,50 @@ mod quota_dispatch_tests {
         let mut body = json!({"contents": []});
         apply_custom_system_prompt(&mut body, Format::Gemini, "be terse");
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "be terse");
+    }
+
+    #[test]
+    fn r30f_headers_timeout_no_redial_retry_after_and_legacy_logprobs() {
+        // F3: headers timeout is marked no-redial; a plain 504 is not.
+        let e = headers_timeout_error(5_000);
+        assert_eq!(e.status, 504);
+        assert!(no_redial_after_dispatch(&e));
+        assert!(!no_redial_after_dispatch(&ApiError::new(504, "x")));
+        // Retry-After agreement oracle: signal 60s, internal 120s -> 120s.
+        assert_eq!(client_retry_after_ms(60_000, 120_000), 120_000);
+        assert_eq!(client_retry_after_ms(120_000, 60_000), 120_000);
+        assert_eq!(client_retry_after_ms(0, 0), 0);
+        // Legacy logprobs top-k int maps to chat bool + top_logprobs.
+        let projected = completions_request_to_chat(&json!({
+            "model": "m", "prompt": "hi", "logprobs": 5
+        }));
+        assert_eq!(projected["logprobs"], true);
+        assert_eq!(projected["top_logprobs"], 5);
+        let projected = completions_request_to_chat(&json!({
+            "model": "m", "prompt": "hi", "logprobs": 0
+        }));
+        assert!(projected.get("logprobs").is_none());
+        // Validation accepts the legacy integer, refuses it on chat.
+        assert!(validate_chat_request(
+            Format::Completions,
+            &json!({"model": "m", "prompt": "hi", "logprobs": 5})
+        )
+        .is_ok());
+        assert!(validate_chat_request(
+            Format::OpenAI,
+            &json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "logprobs": 5})
+        )
+        .is_err());
+        // Stream projection keeps choice-level logprobs; fallback id unique.
+        let chunk = chat_chunk_to_completions(&json!({
+            "model": "m",
+            "choices": [{"index": 0, "delta": {"content": "x"},
+                         "finish_reason": null,
+                         "logprobs": {"content": [{"token": "x", "logprob": -0.1}]}}]
+        }));
+        assert_eq!(chunk["choices"][0]["logprobs"]["content"][0]["token"], "x");
+        assert!(chunk["id"].as_str().unwrap().starts_with("cmpl-"));
+        assert_ne!(chunk["id"], "cmpl-omniroute");
     }
 
     #[test]
@@ -13269,23 +13974,43 @@ mod reasoning_only_output {
     }
 
     #[test]
-    fn empty_tool_choice_is_auto_not_400() {
+    fn empty_tool_choice_string_is_auto_but_empty_name_is_400() {
+        // "" alone is a spelling of auto.
+        let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": ""});
+        assert!(validate_chat_request(Format::OpenAI, &body).is_ok(), "{body}");
+        normalize_empty_tool_choice(&mut body);
+        assert_eq!(body["tool_choice"], "auto", "{body}");
+        // A named-tool object with an empty/missing/whitespace name
+        // names nothing: 400 naming tool_choice, never silent auto.
         for tc in [
-            json!(""),
             json!({"type": "function", "function": {"name": ""}}),
+            json!({"type": "function", "function": {"name": "  "}}),
             json!({"type": "tool", "name": ""}),
             json!({"type": "function"}),
+            json!({"type": "tool"}),
         ] {
-            let mut body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f"}}],
                 "tool_choice": tc});
-            assert!(validate_chat_request(Format::OpenAI, &body).is_ok(), "{body}");
-            normalize_empty_tool_choice(&mut body);
-            assert_eq!(body["tool_choice"], "auto", "{body}");
+            let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
+            assert_eq!(e.status, 400, "{body}");
+            assert_eq!(e.param.as_deref(), Some("tool_choice"), "{body}");
         }
         // A named choice is untouched.
         let mut body = json!({"tool_choice": {"type": "function", "function": {"name": "f"}}});
         normalize_empty_tool_choice(&mut body);
         assert_eq!(body["tool_choice"]["function"]["name"], "f");
+    }
+
+    #[test]
+    fn empty_messages_is_400_on_chat_and_messages() {
+        for format in [Format::OpenAI, Format::Claude] {
+            let body = json!({"model": "m", "messages": []});
+            let e = validate_chat_request(format, &body).unwrap_err();
+            assert_eq!(e.status, 400, "{format:?}");
+            assert_eq!(e.param.as_deref(), Some("messages"), "{format:?}");
+        }
     }
 
     #[test]
@@ -13345,10 +14070,214 @@ mod reasoning_only_output {
         // Anthropic server tools refuse cross-wire; background:true 400s.
         let server_tool = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
             "tools":[{"type":"web_search_20250305","name":"web_search"}]});
-        assert!(unsupported_param_for_wire(Format::Claude, ProvFormat::OpenAI, "openai", &server_tool).is_some());
+        let e = unsupported_param_for_wire(Format::Claude, ProvFormat::OpenAI, "openai", &server_tool).unwrap();
+        assert!(e.message.contains("web_search_20250305"), "{}", e.message);
+        assert_eq!(e.param.as_deref(), Some("tools"));
         assert!(unsupported_param_for_wire(Format::Claude, ProvFormat::Claude, "anthropic", &server_tool).is_none());
+        // OpenAI-in carrying the Anthropic type refuses too, naming it,
+        // instead of forwarding a type the upstream will 400 on.
+        let e = unsupported_param_for_wire(Format::OpenAI, ProvFormat::OpenAI, "openai", &server_tool).unwrap();
+        assert!(e.message.contains("web_search_20250305"), "{}", e.message);
+        let e = unsupported_param_for_wire(Format::OpenAI, ProvFormat::Claude, "anthropic", &server_tool).unwrap();
+        assert!(e.message.contains("web_search_20250305"), "{}", e.message);
+        // A plain function tool still translates Claude-in -> OpenAI.
+        let fn_tool = json!({"model":"m","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}]});
+        assert!(unsupported_param_for_wire(Format::Claude, ProvFormat::OpenAI, "openai", &fn_tool).is_none());
+        assert!(unsupported_param_for_wire(Format::OpenAI, ProvFormat::OpenAI, "openai", &fn_tool).is_none());
         let bg = json!({"model":"m","input":"hi","background":true});
         let e = unsupported_param_for_wire(Format::OpenAIResponses, ProvFormat::OpenAI, "openai", &bg).unwrap();
         assert_eq!(e.param.as_deref(), Some("background"));
+    }
+
+    #[test]
+    fn require_parameters_accepted_on_non_openrouter_lanes_without_leaking() {
+        for (wire, provider) in [
+            (ProvFormat::Claude, "anthropic"),
+            (ProvFormat::Gemini, "gemini"),
+            (ProvFormat::OpenAI, "openai"),
+            (ProvFormat::OpenAIResponses, "openai"),
+        ] {
+            let mut body = json!({"model": "m",
+                "provider": {"require_parameters": true},
+                "messages": [{"role": "user", "content": "hi"}]});
+            assert!(extract_require_parameters(&mut body).unwrap(), "{provider}");
+            assert!(body.get("provider").is_none(), "{body}");
+            assert!(
+                unsupported_param_for_wire(Format::OpenAI, wire, provider, &body).is_none(),
+                "{provider}"
+            );
+            let mut upstream =
+                translate_request_body(Format::OpenAI, wire, &body, "m".into(), false, false);
+            reinject_require_parameters(&mut upstream, true, provider, wire);
+            assert!(upstream.get("provider").is_none(), "{provider}: {upstream}");
+            assert!(
+                !upstream.to_string().contains("require_parameters"),
+                "{provider}: {upstream}"
+            );
+        }
+        // `false` is accepted and stripped the same way, and is not
+        // re-injected: it permits dropping at OpenRouter but does not
+        // require a drop mode here.
+        let mut body = json!({"model": "m",
+            "provider": {"require_parameters": false},
+            "messages": [{"role": "user", "content": "hi"}]});
+        assert!(!extract_require_parameters(&mut body).unwrap());
+        assert!(body.get("provider").is_none(), "{body}");
+        assert!(unsupported_param_for_wire(
+            Format::OpenAI,
+            ProvFormat::Claude,
+            "anthropic",
+            &body
+        )
+        .is_none());
+        let mut upstream = translate_request_body(
+            Format::OpenAI,
+            ProvFormat::OpenAI,
+            &body,
+            "m".into(),
+            false,
+            false,
+        );
+        reinject_require_parameters(&mut upstream, false, "openrouter", ProvFormat::OpenAI);
+        assert!(upstream.get("provider").is_none(), "{upstream}");
+    }
+
+    #[test]
+    fn require_parameters_reinjected_only_for_openrouter_openai_wire() {
+        // Other `provider` keys keep today's behaviour exactly:
+        // honoured verbatim to OpenRouter, unsupported elsewhere.
+        let mut body = json!({"model": "m",
+            "provider": {"require_parameters": true, "order": ["x"]},
+            "messages": [{"role": "user", "content": "hi"}]});
+        assert!(extract_require_parameters(&mut body).unwrap());
+        assert_eq!(body["provider"], json!({"order": ["x"]}));
+        let e = unsupported_param_for_wire(Format::OpenAI, ProvFormat::OpenAI, "openai", &body)
+            .unwrap();
+        assert_eq!(e.status, 400);
+        assert_eq!(e.param.as_deref(), Some("provider"));
+        assert!(unsupported_param_for_wire(
+            Format::OpenAI,
+            ProvFormat::OpenAI,
+            "openrouter",
+            &body
+        )
+        .is_none());
+        assert!(unsupported_param_for_wire(
+            Format::OpenAI,
+            ProvFormat::Claude,
+            "openrouter",
+            &body
+        )
+        .is_some());
+        // Re-injection merges into the surviving object, preserving
+        // the client's other keys.
+        let mut upstream = translate_request_body(
+            Format::OpenAI,
+            ProvFormat::OpenAI,
+            &body,
+            "m".into(),
+            false,
+            false,
+        );
+        assert_eq!(upstream["provider"], json!({"order": ["x"]}));
+        reinject_require_parameters(&mut upstream, true, "openrouter", ProvFormat::OpenAI);
+        assert_eq!(
+            upstream["provider"],
+            json!({"order": ["x"], "require_parameters": true})
+        );
+
+        // Sole flag: stripped at ingress, recreated only for an
+        // OpenRouter candidate on the OpenAI wire.
+        let mut body = json!({"model": "m",
+            "provider": {"require_parameters": true},
+            "messages": [{"role": "user", "content": "hi"}]});
+        assert!(extract_require_parameters(&mut body).unwrap());
+        for (provider, wire) in [
+            ("openai", ProvFormat::OpenAI),
+            ("openrouter", ProvFormat::Claude),
+            ("openrouter", ProvFormat::OpenAIResponses),
+            ("anthropic", ProvFormat::Claude),
+        ] {
+            let mut upstream =
+                translate_request_body(Format::OpenAI, wire, &body, "m".into(), false, false);
+            reinject_require_parameters(&mut upstream, true, provider, wire);
+            assert!(
+                !upstream.to_string().contains("require_parameters"),
+                "{provider}: {upstream}"
+            );
+        }
+        let mut upstream = translate_request_body(
+            Format::OpenAI,
+            ProvFormat::OpenAI,
+            &body,
+            "m".into(),
+            false,
+            false,
+        );
+        reinject_require_parameters(&mut upstream, true, "openrouter", ProvFormat::OpenAI);
+        assert_eq!(upstream["provider"], json!({"require_parameters": true}));
+    }
+
+    #[test]
+    fn require_parameters_keeps_unsupported_param_400_and_validates_bool() {
+        // Neither value weakens the wire check: an unsupported
+        // parameter still 400s naming it (no drop mode for `false`).
+        for flag in [true, false] {
+            let mut body = json!({"model": "m", "seed": 7,
+                "provider": {"require_parameters": flag},
+                "messages": [{"role": "user", "content": "hi"}]});
+            assert_eq!(extract_require_parameters(&mut body).unwrap(), flag);
+            let e = unsupported_param_for_wire(
+                Format::OpenAI,
+                ProvFormat::Claude,
+                "anthropic",
+                &body,
+            )
+            .unwrap();
+            assert_eq!(e.status, 400);
+            assert_eq!(e.param.as_deref(), Some("seed"));
+            assert!(e.message.contains("seed"), "{}", e.message);
+        }
+        // A non-bool flag, or a meaningful non-object `provider`,
+        // 400s naming `provider.require_parameters`.
+        for provider in [
+            json!({"require_parameters": "yes"}),
+            json!({"require_parameters": 1}),
+            json!({"require_parameters": null}),
+            json!("openrouter"),
+            json!(["openrouter"]),
+            json!(true),
+        ] {
+            let mut body = json!({"model": "m", "provider": provider,
+                "messages": [{"role": "user", "content": "hi"}]});
+            let e = extract_require_parameters(&mut body).unwrap_err();
+            assert_eq!(e.status, 400, "{body}");
+            assert_eq!(
+                e.param.as_deref(),
+                Some("provider.require_parameters"),
+                "{body}"
+            );
+        }
+        // Empty and absent spellings stay no-ops.
+        let mut body = json!({"model": "m", "provider": {},
+            "messages": [{"role": "user", "content": "hi"}]});
+        assert!(!extract_require_parameters(&mut body).unwrap());
+        assert!(body.get("provider").is_none(), "{body}");
+        assert!(unsupported_param_for_wire(
+            Format::OpenAI,
+            ProvFormat::Claude,
+            "anthropic",
+            &body
+        )
+        .is_none());
+        for provider in [Value::Null, json!(""), json!([])] {
+            let mut body = json!({"model": "m", "provider": provider,
+                "messages": [{"role": "user", "content": "hi"}]});
+            assert!(!extract_require_parameters(&mut body).unwrap(), "{body}");
+        }
+        let mut body = json!({"model": "m",
+            "messages": [{"role": "user", "content": "hi"}]});
+        assert!(!extract_require_parameters(&mut body).unwrap());
     }
 }

@@ -28,6 +28,8 @@ pub mod dashboard;
 pub mod health;
 pub mod mcp;
 pub mod messages;
+pub mod oauth_admin;
+pub mod permissions;
 pub mod misc;
 pub mod models;
 pub mod settings;
@@ -42,33 +44,23 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 /// Assemble the full gateway router.
 pub fn build_router(state: Arc<AppState>) -> Router {
-    // CORS: same-origin needs no grant, localhost/loopback dev origins are
-    // allowed, and anything else must be listed explicitly (env config or
-    // the dashboard-managed settings list, read live so an edit applies
-    // without a restart). There is no allow-any: a random website must not
-    // be able to call this gateway from a visitor's browser.
+    // CORS and the CSRF guard share one origin classification
+    // (`origin_trust`) so preflight can never promise what the
+    // actual request then refuses. The lanes differ by trust, not
+    // by allowlist: explicit origins (env/settings) may read and
+    // mutate; loopback dev origins may read and may mutate only
+    // with an explicit credential (Bearer/`x-api-key`), never on
+    // the ambient session cookie; everything else gets no grant.
     let cors_state = state.clone();
-    let env_origins = state.config.cors_allowed_origins.clone();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
-            move |origin: &axum::http::HeaderValue, _parts: &axum::http::request::Parts| {
-                let Some(origin) = origin
+            move |origin: &axum::http::HeaderValue, parts: &axum::http::request::Parts| {
+                origin
                     .to_str()
                     .ok()
-                    .and_then(crate::server::settings::normalize_cors_origin)
-                else {
-                    return false;
-                };
-                if crate::server::settings::is_local_dev_origin(&origin)
-                    || env_origins.contains(&origin)
-                {
-                    return true;
-                }
-                cors_state
-                    .settings
-                    .read()
-                    .map(|doc| doc.security.cors_allowed_origins.contains(&origin))
-                    .unwrap_or(false)
+                    .is_some_and(|origin| {
+                        cors_origin_granted(&cors_state, origin, &parts.method, &parts.headers)
+                    })
             },
         ))
         .allow_methods([
@@ -194,6 +186,13 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/provider-connections/{id}/sync-models", post(admin::provider_connections_sync_models))
         .route("/v1/provider-connections/{id}/models", get(admin::provider_connections_models))
         .route("/v1/provider-connections/{id}/models/{*model}", delete(admin::provider_connection_model_delete))
+        // OAuth sign-in (authorization-code + PKCE): start/complete/status
+        // are management-gated in the handlers; the callback is the
+        // provider's browser redirect, gated by single-use state.
+        .route("/v1/oauth/start", post(oauth_admin::oauth_start))
+        .route("/v1/oauth/complete", post(oauth_admin::oauth_complete))
+        .route("/v1/oauth/status", get(oauth_admin::oauth_status))
+        .route("/v1/oauth/callback", get(oauth_admin::oauth_callback))
         .route("/v1/provider-catalog", get(dashboard::provider_catalog))
         .route("/v1/providers/test-batch", post(dashboard::providers_test_batch))
         .route("/v1/free-tiers", get(dashboard::free_tiers))
@@ -293,13 +292,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(axum::Extension(body::MaxBodyBytes(max_body_bytes)))
         .layer(cors)
+        // Host/CSRF is OUTER relative to inference auth: the Host
+        // allowlist and cookie stripping must run before any
+        // credential is judged, and the inference 401 must pass back
+        // through the guard that stamps security headers (it used to
+        // bypass them entirely).
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            host_and_csrf_guard,
+            central_permission_gate,
         ))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
-            inference_auth_guard,
+            host_and_csrf_guard,
         ))
         .layer(axum::middleware::from_fn(request_id))
         .with_state(state)
@@ -409,21 +413,129 @@ async fn request_id(
     response
 }
 
-/// DNS-rebinding + CSRF guard, outermost layer.
+/// DNS-rebinding + CSRF guard.
 ///
-/// Host allowlist: a request with no `Authorization: Bearer` (cookie-only
-/// or unauthenticated — exactly what a rebound attacker page can produce)
-/// must carry a Host that is loopback, a private/link-local IP literal,
-/// the bind host, an `OMNIROUTE_ALLOWED_HOSTS` entry, or a CORS-allowed
-/// origin's host. Bearer requests skip it: a cross-origin page cannot
-/// attach that header without a CORS preflight this gateway would refuse,
-/// and API clients behind arbitrary hostnames keep working.
+/// Host allowlist: every request carrying a `Host` must name a
+/// loopback host, a private/link-local IP literal (only on a
+/// non-loopback bind), the bind host, an `OMNIROUTE_ALLOWED_HOSTS`
+/// entry, or an explicitly CORS-allowlisted origin's host. A
+/// syntactic Bearer header does not skip it: a rebound page can
+/// attach one, then log in with the default password.
 ///
-/// CSRF: a state-changing request carrying an `Origin` whose host differs
-/// from `Host` is refused unless that origin is CORS-allowlisted. The
-/// dashboard is same-origin, so it never trips this; a cross-site form or
-/// fetch riding the session cookie does. No-Origin clients (curl, SDKs)
-/// are unaffected.
+/// Origin trust is classified once (`origin_trust`) and shared by
+/// CORS and this guard, with lane-specific decisions:
+///
+/// - same-origin: the dashboard; reads and mutations pass.
+/// - explicit allowlist (`OMNIROUTE_CORS_ALLOWED_ORIGINS` or
+///   dashboard Settings): operator consent; reads and mutations
+///   pass, including on the session cookie.
+/// - loopback dev origin (`localhost`/127.0.0.0/8/`::1`/
+///   `*.localhost`, any port — a local dev front-end or the Tauri
+///   shell origin): CORS reads pass; a mutation passes only with
+///   an explicit credential (`Authorization`/`x-api-key`, which a
+///   cross-origin page cannot attach without a passing preflight
+///   and cannot know unless the client supplied it), and the
+///   session cookie is stripped so ambient auth never rides along
+///   behind a merely-present credential header. A cookie-only or
+///   unauthenticated mutation from a dev origin is refused: any
+///   local web app could otherwise ride the operator session.
+/// - any other origin: no CORS grant, mutations refused.
+///
+/// No-Origin clients (curl, SDKs) are unaffected — unless the
+/// browser itself attests `Sec-Fetch-Site: cross-site`, which is
+/// refused for mutations even without an `Origin`: a cross-site
+/// form/fetch that suppressed Origin is still cross-site.
+///
+/// How much an `Origin` is trusted, shared by CORS and CSRF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OriginTrust {
+    /// Listed in `OMNIROUTE_CORS_ALLOWED_ORIGINS` or Settings.
+    Explicit,
+    /// Loopback dev origin, not explicitly listed.
+    LocalDev,
+    Other,
+}
+
+fn origin_trust(state: &Arc<AppState>, normalized_origin: &str) -> OriginTrust {
+    if state.config.cors_allowed_origins.iter().any(|o| o == normalized_origin)
+        || state
+            .settings
+            .read()
+            .map(|doc| {
+                doc.security
+                    .cors_allowed_origins
+                    .iter()
+                    .any(|o| o == normalized_origin)
+            })
+            .unwrap_or(false)
+    {
+        OriginTrust::Explicit
+    } else if crate::server::settings::is_local_dev_origin(normalized_origin) {
+        OriginTrust::LocalDev
+    } else {
+        OriginTrust::Other
+    }
+}
+
+fn has_explicit_credential(headers: &axum::http::HeaderMap) -> bool {
+    ["authorization", "x-api-key"].iter().any(|name| {
+        headers
+            .get(*name)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
+/// The CORS grant decision, mirroring the CSRF lane rules so a
+/// preflight never promises a mutation the guard then refuses:
+/// explicit origins always; local dev origins for reads, for
+/// preflights that will carry an explicit credential, and for
+/// actual credentialed requests; nothing else.
+fn cors_origin_granted(
+    state: &Arc<AppState>,
+    origin: &str,
+    method: &axum::http::Method,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    let Some(normalized) = crate::server::settings::normalize_cors_origin(origin) else {
+        return false;
+    };
+    match origin_trust(state, &normalized) {
+        OriginTrust::Explicit => true,
+        OriginTrust::Other => false,
+        OriginTrust::LocalDev => {
+            if matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD) {
+                return true;
+            }
+            if *method == axum::http::Method::OPTIONS {
+                // Preflight: grant only what the actual request
+                // would be allowed to do — a read, or a mutation
+                // carrying an explicit credential header.
+                let requested_method = headers
+                    .get("access-control-request-method")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                if matches!(requested_method.as_str(), "GET" | "HEAD") {
+                    return true;
+                }
+                return headers
+                    .get("access-control-request-headers")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|list| {
+                        list.split(',').any(|h| {
+                            matches!(
+                                h.trim().to_ascii_lowercase().as_str(),
+                                "authorization" | "x-api-key"
+                            )
+                        })
+                    });
+            }
+            has_explicit_credential(headers)
+        }
+    }
+}
 
 /// Inference auth from headers BEFORE the body extractor buffers
 /// anything: `ApiBytes` extraction ran before handler auth, so an
@@ -431,56 +543,91 @@ async fn request_id(
 /// body cap (and gzip-decode it) before being refused. Handlers keep
 /// their own `auth::require` (same verdict); this only moves the
 /// refusal earlier for body-carrying inference routes.
-async fn inference_auth_guard(
+/// Central permission gate (see `permissions`): every action is
+/// declared in one table with who may call it and what effects it
+/// can have; undeclared API actions are denied by default. Dynamic
+/// effect gates (internal-touching routing, spend widening, secret
+/// downgrade) remain in handlers, declared in the table.
+async fn central_permission_gate(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let path = req.uri().path();
-    let inference = req.method() == axum::http::Method::POST
-        && matches!(
-            path,
-            "/v1/chat/completions"
-                | "/v1/completions"
-                | "/v1/messages"
-                | "/v1/messages/count_tokens"
-                | "/v1/responses"
-                | "/v1/embeddings"
-                | "/v1/rerank"
-                | "/v1/moderations"
-                | "/v1/search"
-                | "/v1/files"
-                | "/v1/batches"
-                | "/v1/uploads"
-        )
-        || (req.method() == axum::http::Method::POST
-            && (path.starts_with("/v1/images/")
-                || path.starts_with("/v1/videos")
-                || path.starts_with("/v1/music/")
-                || path.starts_with("/v1/audio/")
-                || path.starts_with("/v1/uploads/")
-                || path == "/v1/speech-to-text"
-                || path == "/v1/text-to-speech"
-                || path == "/v1/ocr"
-                || path.ends_with("/cancel")));
-    if inference {
-        if let Err(e) = auth::require(&state, req.headers()) {
-            // Same envelope rule as the handlers: an Anthropic-funnel
-            // auth refusal must not arrive in OpenAI shape just
-            // because the guard runs before the handler.
-            return e.into_response_for(crate::format::detect_format_from_endpoint(path));
-        }
+    let path = req.uri().path().to_string();
+    if let Err(e) = permissions::enforce(&state, req.method(), &path, req.headers()) {
+        // Same envelope rule as the handlers: an Anthropic-funnel
+        // auth refusal must not arrive in OpenAI shape just because
+        // the gate runs before the handler.
+        return e.into_response_for(crate::format::detect_format_from_endpoint(&path));
     }
     next.run(req).await
 }
 
+/// Stamp the security headers (and `Cache-Control: no-store` for
+/// credentialed management reads) on a response. Applied to guard
+/// early-returns too: a 400/403 from the guard itself previously
+/// carried none of them.
+fn finalize_guard_response(
+    mut resp: axum::response::Response,
+    method: &axum::http::Method,
+    path: &str,
+    credentialed: bool,
+) -> axum::response::Response {
+    let h = resp.headers_mut();
+    h.entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    h.entry(axum::http::header::X_FRAME_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("DENY"));
+    h.entry(axum::http::header::REFERRER_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
+    h.entry(axum::http::header::CONTENT_SECURITY_POLICY)
+        .or_insert(axum::http::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ));
+    // Authenticated management reads (settings, keys, logs, quotas…)
+    // must never sit in a browser/proxy cache: a shared machine or a
+    // later logout would otherwise keep serving them. Override, not
+    // or_insert: a handler's weaker private/max-age value (the
+    // dashboard cached_json shape) must not defeat this.
+    if credentialed
+        && matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && (path.starts_with("/v1/") || path == "/mcp")
+    {
+        h.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
+}
+
 async fn host_and_csrf_guard(
     axum::extract::State(state): axum::extract::State<Arc<AppState>>,
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let credentialed = has_explicit_credential(req.headers())
+        || req
+            .headers()
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("omniroute_session="));
+    let finish = |resp: axum::response::Response| {
+        finalize_guard_response(resp, &method, &path, credentialed)
+    };
+    // Duplicated Host/Origin are ambiguous (first-value wins in
+    // `get`, a proxy may judge the other): refuse, don't guess.
+    if req.headers().get_all(axum::http::header::HOST).iter().count() > 1
+        || req.headers().get_all(axum::http::header::ORIGIN).iter().count() > 1
+    {
+        return finish(
+            crate::errors::ApiError::new(400, "duplicate Host or Origin header").into_response(),
+        );
+    }
     let headers = req.headers();
     let host_raw = headers
         .get(axum::http::header::HOST)
@@ -497,85 +644,129 @@ async fn host_and_csrf_guard(
         axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
     );
     if host_raw.is_none()
-        && (mutating_req || req.uri().path().starts_with("/v1/auth/"))
+        && (mutating_req || credentialed || req.uri().path().starts_with("/v1/auth/"))
     {
-        // Missing Host must not skip the guard on login/mutations.
-        return crate::errors::ApiError::new(400, "missing Host header").into_response();
+        // Missing Host must not skip the allowlist on login,
+        // mutations, or any credentialed request (a cookie/Bearer
+        // GET without Host previously sailed past the guard).
+        return finish(crate::errors::ApiError::new(400, "missing Host header").into_response());
     }
     if let Some(host) = host.as_deref() {
         if !host_allowed(&state, host, host_raw.as_deref()) {
             tracing::warn!(host = %crate::sanitize_log_field(host), "rejected request with non-allowlisted Host header");
-            return crate::errors::ApiError::new(
-                403,
-                "host not allowed: set OMNIROUTE_ALLOWED_HOSTS to accept this hostname",
-            )
-            .into_response();
+            return finish(
+                crate::errors::ApiError::new(
+                    403,
+                    "host not allowed: set OMNIROUTE_ALLOWED_HOSTS to accept this hostname",
+                )
+                .into_response(),
+            );
         }
     }
-    let mutating = !matches!(
-        *req.method(),
-        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
-    );
+    let mutating = mutating_req;
     if mutating {
-        if let Some(origin) = headers
+        // Browser-attested cross-site fetch metadata: refuse even
+        // when Origin is absent (a form/fetch that suppressed it is
+        // still cross-site). With an Origin present, the trust
+        // lanes below decide: an explicitly allowlisted origin and
+        // a credentialed loopback-dev origin are legitimately
+        // cross-site, a cookie-only one is not.
+        let sec_fetch_cross_site = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"));
+        let origin = req
+            .headers()
             .get(axum::http::header::ORIGIN)
             .and_then(|v| v.to_str().ok())
-        {
-            // Exact authority match (host AND port): a different local
-            // service on another port is a different origin and must not
-            // ride the session cookie. Automatic local-dev exemption is
-            // gone for mutations; explicitly CORS-allowlisted origins
-            // (operator-configured) may still mutate.
-            let (origin_scheme, origin_authority) = match origin.split_once("://") {
-                Some((scheme, rest)) => (
-                    scheme.to_ascii_lowercase(),
-                    Some(rest.split('/').next().unwrap_or(rest).to_ascii_lowercase()),
-                ),
-                None => (String::new(), None),
-            };
-            // Effective scheme: direct serving is http; https only via a
-            // trusted proxy's X-Forwarded-Proto. An https Origin against
-            // a plain-http request is a different origin.
-            let peer_trusted = req
-                .extensions()
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .is_some_and(|ci| {
-                    crate::server::auth::is_trusted_proxy_peer(
-                        ci.0.ip(),
-                        &state.config.trusted_proxies,
-                    )
-                });
-            let effective_scheme = if peer_trusted {
-                headers
-                    .get("x-forwarded-proto")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.split(',').next())
-                    .map(|v| v.trim().to_ascii_lowercase())
-                    .filter(|v| v == "http" || v == "https")
-                    .unwrap_or_else(|| "http".to_string())
-            } else {
-                "http".to_string()
-            };
-            let same_origin = origin_authority.is_some()
-                && origin_scheme == effective_scheme
-                && origin_authority.as_deref()
-                    == host_raw.as_deref().map(|h| h.to_ascii_lowercase()).as_deref();
-            let cors_allowed = crate::server::settings::normalize_cors_origin(origin)
-                .is_some_and(|o| {
-                    state.config.cors_allowed_origins.contains(&o)
-                        || state
-                            .settings
-                            .read()
-                            .map(|doc| doc.security.cors_allowed_origins.contains(&o))
-                            .unwrap_or(false)
-                });
-            if !same_origin && !cors_allowed {
-                tracing::warn!(origin, "rejected cross-origin state-changing request (CSRF guard)");
-                return crate::errors::ApiError::new(
-                    403,
-                    "cross-origin state-changing request refused",
-                )
-                .into_response();
+            .map(str::to_string);
+        match origin.as_deref() {
+            None => {
+                if sec_fetch_cross_site {
+                    tracing::warn!("rejected cross-site state-changing request without Origin (Sec-Fetch-Site)");
+                    return finish(
+                        crate::errors::ApiError::new(
+                            403,
+                            "cross-site state-changing request refused (Sec-Fetch-Site: cross-site without Origin)",
+                        )
+                        .into_response(),
+                    );
+                }
+            }
+            Some(origin) => {
+                // Exact authority match (host AND port): a different
+                // local service on another port is a different
+                // origin and must not ride the session cookie.
+                let (origin_scheme, origin_authority) = match origin.split_once("://") {
+                    Some((scheme, rest)) => (
+                        scheme.to_ascii_lowercase(),
+                        Some(rest.split('/').next().unwrap_or(rest).to_ascii_lowercase()),
+                    ),
+                    None => (String::new(), None),
+                };
+                // Effective scheme: direct serving is http; https
+                // only via a trusted proxy's X-Forwarded-Proto. An
+                // https Origin against a plain-http request is a
+                // different origin.
+                let peer_trusted = req
+                    .extensions()
+                    .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                    .is_some_and(|ci| {
+                        crate::server::auth::is_trusted_proxy_peer(
+                            ci.0.ip(),
+                            &state.config.trusted_proxies,
+                        )
+                    });
+                let effective_scheme = if peer_trusted {
+                    req.headers()
+                        .get("x-forwarded-proto")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.split(',').next())
+                        .map(|v| v.trim().to_ascii_lowercase())
+                        .filter(|v| v == "http" || v == "https")
+                        .unwrap_or_else(|| "http".to_string())
+                } else {
+                    "http".to_string()
+                };
+                let same_origin = origin_authority.is_some()
+                    && origin_scheme == effective_scheme
+                    && origin_authority.as_deref()
+                        == host_raw.as_deref().map(|h| h.to_ascii_lowercase()).as_deref();
+                let trust = crate::server::settings::normalize_cors_origin(origin)
+                    .map(|normalized| origin_trust(&state, &normalized))
+                    .unwrap_or(OriginTrust::Other);
+                let explicit_credential = has_explicit_credential(req.headers());
+                let allowed = if same_origin {
+                    // Same-origin attested cross-site is
+                    // contradictory metadata; fail closed.
+                    !sec_fetch_cross_site
+                } else {
+                    match trust {
+                        OriginTrust::Explicit => true,
+                        // Loopback dev / Tauri origin: explicit
+                        // credential only, never the ambient cookie.
+                        OriginTrust::LocalDev => explicit_credential,
+                        OriginTrust::Other => false,
+                    }
+                };
+                if !allowed {
+                    tracing::warn!(origin, "rejected cross-origin state-changing request (CSRF guard)");
+                    return finish(
+                        crate::errors::ApiError::new(
+                            403,
+                            "cross-origin state-changing request refused: if this origin is your client, allow it via OMNIROUTE_CORS_ALLOWED_ORIGINS or dashboard Settings (Security)",
+                        )
+                        .into_response(),
+                    );
+                }
+                if !same_origin && trust == OriginTrust::LocalDev {
+                    // The explicit credential is judged alone: strip
+                    // the session cookie so a merely-present (even
+                    // invalid or under-privileged) credential header
+                    // cannot let ambient auth ride behind it.
+                    req.headers_mut().remove(axum::http::header::COOKIE);
+                }
             }
         }
     }
@@ -586,23 +777,12 @@ async fn host_and_csrf_guard(
     let ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map(|info| info.0.ip().to_string())
+        .map(|info| crate::normalize_ip(info.0.ip()).to_string())
         .unwrap_or_default();
-    let mut resp = crate::state::AUDIT_ACTOR
+    let resp = crate::state::AUDIT_ACTOR
         .scope((actor, ip), next.run(req))
         .await;
-    let h = resp.headers_mut();
-    h.entry(axum::http::header::X_CONTENT_TYPE_OPTIONS)
-        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
-    h.entry(axum::http::header::X_FRAME_OPTIONS)
-        .or_insert(axum::http::HeaderValue::from_static("DENY"));
-    h.entry(axum::http::header::REFERRER_POLICY)
-        .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
-    h.entry(axum::http::header::CONTENT_SECURITY_POLICY)
-        .or_insert(axum::http::HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-        ));
-    resp
+    finish(resp)
 }
 
 /// `example.com:20129` / `[::1]:20129` → bare lowercase host.
@@ -624,9 +804,12 @@ pub(crate) fn host_allowed(state: &Arc<AppState>, host: &str, host_raw: Option<&
         return true;
     }
     let bind = normalize_host(&state.config.host);
-    let bind_is_loopback = bind == "localhost"
-        || bind.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let bind_is_loopback = crate::is_loopback_bind_host(&state.config.host);
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        // One loopback definition at the Host layer too:
+        // `[::ffff:127.0.0.1]` and `127.0.0.2` are loopback hosts,
+        // and a mapped private literal is judged as its IPv4 form.
+        let ip = crate::normalize_ip(ip);
         if ip.is_loopback() {
             return true;
         }
@@ -716,7 +899,9 @@ mod guard_tests {
         for ok in [
             "localhost",
             "127.0.0.1",
+            "127.0.0.2",
             "::1",
+            "::ffff:127.0.0.1",
             "gw.example.com",
             "nas.home.example",
         ] {
@@ -738,5 +923,190 @@ mod guard_tests {
         assert!(host_allowed(&state, "192.168.1.20", Some("192.168.1.20:20129")));
         assert!(host_allowed(&state, "gw.example.com", Some("gw.example.com:8443")));
         assert!(!host_allowed(&state, "gw.example.com", Some("gw.example.com:20129")));
+    }
+
+    #[test]
+    fn cors_grant_mirrors_csrf_lanes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            cors_allowed_origins: vec!["https://app.example.com".into()],
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::build(config));
+        let headers = |pairs: &[(&str, &str)]| {
+            let mut headers = axum::http::HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(
+                    axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                    value.parse().unwrap(),
+                );
+            }
+            headers
+        };
+        use axum::http::Method;
+        // Explicit origin: every lane.
+        assert!(cors_origin_granted(&state, "https://app.example.com", &Method::POST, &headers(&[])));
+        // Loopback dev: reads yes; credentialed mutation yes;
+        // cookie-only mutation preflight no (the guard would 403).
+        assert!(cors_origin_granted(&state, "http://localhost:5173", &Method::GET, &headers(&[])));
+        assert!(cors_origin_granted(&state, "http://tauri.localhost", &Method::GET, &headers(&[])));
+        assert!(cors_origin_granted(
+            &state, "http://localhost:5173", &Method::OPTIONS,
+            &headers(&[("access-control-request-method", "POST"), ("access-control-request-headers", "authorization, content-type")]),
+        ));
+        assert!(!cors_origin_granted(
+            &state, "http://localhost:5173", &Method::OPTIONS,
+            &headers(&[("access-control-request-method", "POST"), ("access-control-request-headers", "content-type")]),
+        ));
+        assert!(cors_origin_granted(
+            &state, "http://127.0.0.1:5173", &Method::POST,
+            &headers(&[("authorization", "Bearer key")]),
+        ));
+        assert!(!cors_origin_granted(
+            &state, "http://127.0.0.1:5173", &Method::POST,
+            &headers(&[("cookie", "omniroute_session=x")]),
+        ));
+        // Other origins: nothing, credential or not.
+        assert!(!cors_origin_granted(&state, "https://evil.example", &Method::GET, &headers(&[])));
+        assert!(!cors_origin_granted(
+            &state, "https://evil.example", &Method::POST,
+            &headers(&[("authorization", "Bearer key")]),
+        ));
+        assert_eq!(origin_trust(&state, "http://localhost:5173"), OriginTrust::LocalDev);
+        assert_eq!(origin_trust(&state, "https://app.example.com"), OriginTrust::Explicit);
+    }
+
+    #[test]
+    fn host_allowlist_mapped_private_only_on_lan_bind() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            host: "::".into(),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::build(config));
+        assert!(host_allowed(&state, "::ffff:192.168.1.20", Some("[::ffff:192.168.1.20]:20129")));
+        assert!(host_allowed(&state, "127.0.0.2", Some("127.0.0.2:20129")));
+    }
+}
+
+#[cfg(test)]
+mod guard_response_tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    fn app() -> (tempfile::TempDir, Router, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::build(config));
+        let token = state.auth.login("CHANGEME").unwrap();
+        (dir, build_router(state), token)
+    }
+
+    fn assert_security_headers(resp: &axum::response::Response) {
+        assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+        assert_eq!(resp.headers()["x-frame-options"], "DENY");
+        assert_eq!(resp.headers()["referrer-policy"], "no-referrer");
+        assert!(resp.headers().contains_key("content-security-policy"));
+    }
+
+    #[tokio::test]
+    async fn inference_401_carries_security_headers() {
+        let (_dir, app, _token) = app();
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("host", "127.0.0.1")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 401);
+        assert_security_headers(&resp);
+    }
+
+    #[tokio::test]
+    async fn credentialed_management_get_is_no_store() {
+        let (_dir, app, token) = app();
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/auth/me")
+                    .header("host", "127.0.0.1")
+                    .header("cookie", format!("omniroute_session={token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        assert_security_headers(&resp);
+        // Uncredentialed read: no forced no-store.
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/auth/me")
+                    .header("host", "127.0.0.1")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!resp.headers().contains_key("cache-control"));
+    }
+
+    #[test]
+    fn credentialed_get_overrides_weaker_cache_control() {
+        // cached_json's private/max-age must not defeat no-store.
+        let resp = axum::response::Response::builder()
+            .header("cache-control", "private, max-age=5")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let resp = finalize_guard_response(resp, &axum::http::Method::GET, "/v1/history", true);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+    }
+
+    #[tokio::test]
+    async fn host_allowlist_applies_with_cookie_and_missing_host() {
+        let (_dir, app, token) = app();
+        let cookie = format!("omniroute_session={token}");
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/auth/me")
+                    .header("host", "evil.example")
+                    .header("cookie", &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 403);
+        assert_security_headers(&resp);
+        assert_eq!(resp.headers()["cache-control"], "no-store");
+        // No Host at all + cookie: must not skip the allowlist.
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/auth/me")
+                    .header("cookie", &cookie)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400);
+        assert_security_headers(&resp);
     }
 }

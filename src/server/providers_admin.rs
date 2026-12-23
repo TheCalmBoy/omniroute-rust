@@ -366,11 +366,16 @@ pub struct ConnectionExtras {
     /// `None` = inherit the global `request_timeout_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeoutMs")]
     pub timeout_ms: Option<u64>,
+    /// Last model a key/message probe proved this account can serve.
+    /// Test-key tries it first: a public models listing is not account
+    /// access, and a past success is the strongest candidate signal.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "probeModel")]
+    pub probe_model: Option<String>,
 }
 
 impl ConnectionExtras {
     pub fn is_empty(&self) -> bool {
-        self.headers.is_empty() && self.timeout_ms.is_none()
+        self.headers.is_empty() && self.timeout_ms.is_none() && self.probe_model.is_none()
     }
 
     /// Sanitize in place, dropping any header that fails the injection guard.
@@ -394,6 +399,10 @@ impl ConnectionExtras {
             })
             .collect();
         self.timeout_ms = self.timeout_ms.filter(|t| *t > 0);
+        self.probe_model = self
+            .probe_model
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty());
         self
     }
 }
@@ -410,6 +419,7 @@ pub fn parse_extras(body: &[u8]) -> Result<ConnectionExtras, String> {
         return Ok(ConnectionExtras {
             headers,
             timeout_ms: None,
+        probe_model: None,
         });
     }
     serde_json::from_value(value).map_err(|e| format!("invalid body: {e}"))
@@ -524,13 +534,16 @@ pub(crate) fn classify_host(host: &str) -> bool {
         // NAT64 64:ff9b::/96 and 64:ff9b:1::/48, 6to4 2002::/16,
         // Teredo 2001::/32 (server v4 in bits 32..64), IPv4-translated
         // ::ffff:0:0/96.
-        let embedded: Option<[u8; 4]> = if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        let embedded: Option<[u8; 4]> = if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
             Some([(segs[6] >> 8) as u8, segs[6] as u8, (segs[7] >> 8) as u8, segs[7] as u8])
+        } else if segs[..3] == [0x0064, 0xff9b, 0x0001] {
+            // Local-use /48 embedding splits around the u octet.
+            Some([(segs[3] >> 8) as u8, segs[3] as u8, segs[4] as u8, (segs[5] >> 8) as u8])
         } else if segs[0] == 0x2002 {
             Some([(segs[1] >> 8) as u8, segs[1] as u8, (segs[2] >> 8) as u8, segs[2] as u8])
         } else if segs[0] == 0x2001 && segs[1] == 0x0000 {
             Some([(segs[2] >> 8) as u8, segs[2] as u8, (segs[3] >> 8) as u8, segs[3] as u8])
-        } else if segs[..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+        } else if segs[..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
             Some([(segs[6] >> 8) as u8, segs[6] as u8, (segs[7] >> 8) as u8, segs[7] as u8])
         } else {
             None
@@ -981,6 +994,7 @@ impl ProviderConnectionStore {
         id: &str,
         oauth: crate::oauth::OAuthCredentials,
     ) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = connections.iter_mut().find(|c| c.id == id) else {
@@ -1001,6 +1015,7 @@ impl ProviderConnectionStore {
         id: &str,
         project: String,
     ) -> Result<Option<crate::oauth::OAuthCredentials>, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let Some(conn) = connections.iter_mut().find(|c| c.id == id) else {
@@ -1126,6 +1141,7 @@ impl ProviderConnectionStore {
     }
 
     pub fn reload(&self) {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
@@ -1261,6 +1277,7 @@ impl ProviderConnectionStore {
     /// here too so no caller can overwrite a secret with its own mask.
     pub fn set_extras(&self, id: &str, extras: ConnectionExtras) -> Result<(), String> {
         reject_masked_header_values(&extras.headers)?;
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         // Same write-lock discipline as `upsert` (see there).
         let mut stored = self.extras.write().unwrap_or_else(|e| e.into_inner());
@@ -1288,6 +1305,7 @@ impl ProviderConnectionStore {
         models: &[String],
         selector: &BatchVisibilitySelector,
     ) -> Result<Vec<BatchVisibilityOutcome>, BatchVisibilityError> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let targets: Vec<usize> = match selector {
@@ -1373,6 +1391,7 @@ impl ProviderConnectionStore {
     /// Other providers keep their positions in the file. The in-memory
     /// list is only replaced after the persist succeeds.
     pub fn reorder(&self, provider: &str, ids: &[String]) -> Result<(), String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let current: Vec<String> = connections
@@ -1431,6 +1450,7 @@ impl ProviderConnectionStore {
     }
 
     pub fn upsert(&self, conn: ProviderConnection) -> Result<(), String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         // Hold the write lock across snapshot + persist + swap: creates
         // spawn an immediate model sync that upserts too, and two
@@ -1448,10 +1468,94 @@ impl ProviderConnectionStore {
         Ok(())
     }
 
+    /// Insert only if the id is unused, atomically under the mutation
+    /// lock. `Ok(false)` = duplicate id; the stored row is untouched.
+    /// Create uses this so a double-submit/import collision 409s
+    /// instead of silently clobbering the existing account.
+    pub fn insert_new(&self, conn: ProviderConnection) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        if connections.iter().any(|x| x.id == conn.id) {
+            return Ok(false);
+        }
+        let mut snapshot = connections.clone();
+        snapshot.push(conn);
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        Ok(true)
+    }
+
+    /// Upsert only if the current row still equals `expected`
+    /// (`None` = id still unused), atomically under the mutation
+    /// lock. `Ok(false)` = a concurrent writer changed the row;
+    /// nothing is overwritten.
+    pub fn upsert_if_unchanged(
+        &self,
+        expected: Option<&ProviderConnection>,
+        conn: ProviderConnection,
+    ) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let current = connections.iter().find(|x| x.id == conn.id);
+        let unchanged = match (expected, current) {
+            (None, None) => true,
+            (Some(expected), Some(current)) => {
+                serde_json::to_value(expected).ok() == serde_json::to_value(current).ok()
+            }
+            _ => false,
+        };
+        if !unchanged {
+            return Ok(false);
+        }
+        let mut snapshot = connections.clone();
+        if let Some(pos) = snapshot.iter().position(|x| x.id == conn.id) {
+            snapshot[pos] = conn;
+        } else {
+            snapshot.push(conn);
+        }
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        Ok(true)
+    }
+
+    /// Remove only if the current row still equals `expected`.
+    pub fn remove_if_unchanged(
+        &self,
+        expected: &ProviderConnection,
+    ) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
+        let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
+        let unchanged = connections
+            .iter()
+            .find(|x| x.id == expected.id)
+            .is_some_and(|current| {
+                serde_json::to_value(expected).ok() == serde_json::to_value(current).ok()
+            });
+        if !unchanged {
+            return Ok(false);
+        }
+        let mut snapshot = connections.clone();
+        snapshot.retain(|x| x.id != expected.id);
+        self.persist(&snapshot)?;
+        *connections = snapshot;
+        drop(connections);
+        let mut extras = self.extras.write().unwrap_or_else(|e| e.into_inner());
+        let mut snapshot = extras.clone();
+        if snapshot.remove(&expected.id).is_some() {
+            self.persist_extras(&snapshot)?;
+            *extras = snapshot;
+        }
+        Ok(true)
+    }
+
     /// Batch upsert with one persist: distribute over hundreds of
     /// accounts must not clone + rewrite the whole store per account.
     /// All-or-nothing — a persist failure changes nothing.
     pub fn upsert_many(&self, conns: Vec<ProviderConnection>) -> Result<(), String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
         let mut snapshot = connections.clone();
@@ -1470,6 +1574,7 @@ impl ProviderConnectionStore {
     /// Remove the connection and everything keyed to it, so a re-created id
     /// does not inherit a dead account's headers.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
+        let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
         // Same write-lock discipline as `upsert` (see there).
         let mut connections = self.connections.write().unwrap_or_else(|e| e.into_inner());
@@ -1569,6 +1674,9 @@ pub async fn provider_connection_probe(
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
+    if let Err(e) = crate::server::admin::internal_connection_probe_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let request: serde_json::Value = match crate::parse_json_object_body(&body) {
         Ok(request) => request,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -1583,7 +1691,7 @@ pub async fn provider_connection_probe(
         .and_then(|c| c.as_bool())
         .unwrap_or(pinned_model.is_some());
 
-    let verdict = test_connection(&state, &conn, pinned_model, want_chat).await;
+    let verdict = test_connection(&state, &conn, pinned_model, want_chat, crate::server::auth::is_admin_key_credential(&state, &headers)).await;
     (axum::http::StatusCode::OK, Json(verdict)).into_response()
 }
 
@@ -1594,6 +1702,7 @@ pub async fn test_connection(
     conn: &ProviderConnection,
     pinned_model: Option<String>,
     want_chat: bool,
+    admin_triggered: bool,
 ) -> ConnectionTestVerdict {
     let extras = state.provider_connections.extras(&conn.id);
     let timeout = effective_timeout_ms(&extras, state.config.request_timeout_ms);
@@ -1613,6 +1722,26 @@ pub async fn test_connection(
     if let Err(e) = validate_base_url_resolved(&base, conn.ssrf_policy()).await {
         return ConnectionTestVerdict::unreachable(0, format!("base URL rejected: {e}"));
     }
+    // Post-await re-gate on the fresh row: designation/internal
+    // retarget during DNS validation must not be probed for admin.
+    let fresh;
+    let conn = if admin_triggered {
+        let Some(row) = state.provider_connections.get(&conn.id) else {
+            return ConnectionTestVerdict::unreachable(0, "connection deleted");
+        };
+        if row.free_lane_account
+            || crate::server::admin::connection_dial_is_internal(state, &row)
+        {
+            return ConnectionTestVerdict::unreachable(
+                0,
+                "internal or free-lane provider connection not probed for an admin API key",
+            );
+        }
+        fresh = row;
+        &fresh
+    } else {
+        conn
+    };
 
     // Search providers have no models listing: the key/search probe
     // is the verdict, not an unreachable listing.
@@ -1625,8 +1754,9 @@ pub async fn test_connection(
     let mut verdict = if is_search {
         match state.registry.get(&conn.provider) {
             Some(entry) => {
-                let (ok, latency, detail, _status) =
+                let outcome =
                     crate::server::admin::test_key_connection(state, conn, &entry).await;
+                let (ok, latency, detail) = (outcome.ok, outcome.latency_ms, outcome.detail);
                 if ok {
                     ConnectionTestVerdict::ok(latency, 0, Vec::new())
                 } else if detail.contains("key not proven") && want_chat {
@@ -1764,10 +1894,11 @@ pub async fn provider_connection_extras_put(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
+    let _gate = crate::server::admin::gate_apply_lock();
     let Some(conn) = state.provider_connections.get(&id) else {
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
-    let extras = match parse_extras(&body) {
+    let mut extras = match parse_extras(&body) {
         Ok(e) => e,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
@@ -1777,23 +1908,27 @@ pub async fn provider_connection_extras_put(
     if let Err(e) = reject_masked_header_values(&extras.headers) {
         return crate::errors::ApiError::new(400, e).into();
     }
-    // Custom headers change internal request semantics (Host/auth):
-    // changing them on an opted-in internal connection is operator-tier.
-    let internal_conn = (conn.allow_internal_effective()
-        && conn.base_url.as_deref().is_some_and(url_host_is_internal))
-        || (conn.allow_internal_token_url
-            && conn.oauth.token_url().is_some_and(url_host_is_internal));
-    if internal_conn
-        && extras.headers != state.provider_connections.extras(&id).headers
+    // Custom headers change internal request semantics (Host/auth),
+    // and a timeout change can strangle the local provider: changing
+    // either on an opted-in internal connection is operator-tier,
+    // same as any other mutation of that connection.
+    let internal_conn = crate::server::admin::connection_dial_is_internal(&state, &conn);
+    let current_extras = state.provider_connections.extras(&id);
+    if (internal_conn || conn.free_lane_account)
+        && (extras.headers != current_extras.headers
+            || extras.timeout_ms != current_extras.timeout_ms)
     {
         if let Err(e) = crate::server::auth::require_not_admin_key(
             &state,
             &headers,
-            "changing headers on an internal provider endpoint",
+            "changing headers or timeout on an internal or free-lane provider endpoint",
         ) {
             return e.into();
         }
     }
+    // The probe-model cache is gateway-written state, not part of the
+    // replace-all headers/timeout contract: a PUT must not wipe it.
+    extras.probe_model = state.provider_connections.extras(&id).probe_model;
     let header_count = extras.headers.len();
     let timeout_ms = extras.timeout_ms;
     if let Err(e) = state.provider_connections.set_extras(&id, extras) {
@@ -1933,6 +2068,7 @@ mod header_guard_tests {
                 },
             ],
             timeout_ms: None,
+            probe_model: None,
         };
         // The JSON view: names verbatim, values unrecoverable, blanks stay blank.
         let masked = mask_headers(&extras.headers);
@@ -1961,6 +2097,56 @@ mod header_guard_tests {
                 ("X-Flag".to_string(), String::new()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn admin_key_cannot_probe_internal_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        state
+            .provider_connections
+            .upsert(ProviderConnection {
+                id: "conn-local".into(),
+                provider: "ollama".into(),
+                name: "local".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = axum::http::HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let response = provider_connection_probe(
+            State(state.clone()),
+            admin_headers,
+            Path("conn-local".into()),
+            axum::body::Bytes::from(r#"{"chat":true}"#),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = axum::http::HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let response = provider_connection_probe(
+            State(state),
+            op_headers,
+            Path("conn-local".into()),
+            axum::body::Bytes::from(r#"{"chat":false}"#),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
 
     #[test]
@@ -2062,6 +2248,7 @@ mod header_guard_tests {
                     value: "acme-secret-token".into(),
                 }],
                 timeout_ms: Some(45_000),
+                probe_model: None,
             },
         )
         .unwrap();
@@ -2118,6 +2305,7 @@ mod header_guard_tests {
                 value: "acme-secret-token".into(),
             }],
             timeout_ms: None,
+            probe_model: None,
         };
         store.set_extras("conn-1", real.clone()).unwrap();
         let mut masked = real.clone();
@@ -2154,6 +2342,7 @@ mod timeout_tests {
         ConnectionExtras {
             headers: Vec::new(),
             timeout_ms,
+            probe_model: None,
         }
     }
 

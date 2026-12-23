@@ -692,6 +692,7 @@ impl SelectionStore {
         key: &AffinityKey,
         account_key: &str,
         est_prefix_tokens: u64,
+        reported_cache_read_tokens: u64,
         now_ms: u64,
     ) {
         if config.affinity_ttl_seconds == 0 {
@@ -728,10 +729,15 @@ impl SelectionStore {
                         .cold_ingest_tokens
                         .saturating_add(est_prefix_tokens);
                 } else {
+                    // Savings only from cache reads the upstream
+                    // actually reported: crediting the full prefix
+                    // on every warm serve fabricated savings on
+                    // providers with no cache at all.
+                    let reported = reported_cache_read_tokens.min(est_prefix_tokens);
                     inner.stats.est_cache_saved_tokens = inner
                         .stats
                         .est_cache_saved_tokens
-                        .saturating_add((est_prefix_tokens as f64 * CACHE_READ_DISCOUNT) as u64);
+                        .saturating_add((reported as f64 * CACHE_READ_DISCOUNT) as u64);
                 }
                 let pin = inner.pins.get_mut(&pin_key).unwrap();
                 if warm {
@@ -1047,8 +1053,14 @@ impl SelectionStore {
         let mut capped = false;
         let greedy_warm = pin.is_some() && bonus > 0.0 && warmth(&accounts[greedy]) != Warmth::Cold;
         let index = if greedy_warm {
-            let window_key = format!("{provider}\u{1f}{model}");
-            let over_cap = {
+            // Cap window is per conversation identity, not per
+            // provider+model: identical repeated prompts (one key)
+            // herd and get capped/rotated, while distinct
+            // conversations pinned to the same account by rendezvous
+            // spread are not moved off their cache by each other's
+            // turns.
+            let window_key = format!("{provider}\u{1f}{model}\u{1f}{}", key.0);
+            let (over_cap, window_wins) = {
                 let mut inner = self.lock();
                 if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
                     && !inner.affinity_window.contains_key(&window_key)
@@ -1067,12 +1079,12 @@ impl SelectionStore {
                     .get(&accounts[greedy].account_key)
                     .copied()
                     .unwrap_or(0);
-                // Minimum sample before the cap can move a pin: below
-                // ~10 selections per eligible account the share is
-                // noise, and a lone session (necessarily at 100% of a
-                // tiny window) was capped off its cache within a few
-                // turns. The pin holds until the window is evidence.
-                let over = entry.0 >= 10 * accounts.len() as u64
+                // Minimum sample before the cap can move a pin: 10
+                // selections total. 10-per-account delayed the cap
+                // past 30 identical requests (share 0.967 vs cap
+                // 0.667, capped once in 60); a lone session still
+                // keeps its first 10 turns warm.
+                let over = entry.0 >= 10
                     && (wins as f64) >= cap_share * (entry.0 as f64 + 1.0);
                 entry.0 += 1;
                 if !over {
@@ -1081,9 +1093,13 @@ impl SelectionStore {
                         .entry(accounts[greedy].account_key.clone())
                         .or_default() += 1;
                 }
-                over
+                (over, entry.1.clone())
             };
             if over_cap {
+                // Rotate capped selections across ALL cold accounts
+                // (fewest window wins first): best-score-only moved
+                // the herd to one sibling and never reached the
+                // third account.
                 let cold = accounts
                     .iter()
                     .enumerate()
@@ -1092,12 +1108,18 @@ impl SelectionStore {
                             && warmth(a) == Warmth::Cold
                             && a.headroom >= config.break_headroom_threshold
                     })
-                    .max_by(|(_, a), (_, b)| {
-                        score(a)
-                            .partial_cmp(&score(b))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then(b.last_used_ms.cmp(&a.last_used_ms))
-                            .then(b.index.cmp(&a.index))
+                    .min_by(|(_, a), (_, b)| {
+                        let wins_a = window_wins.get(&a.account_key).copied().unwrap_or(0);
+                        let wins_b = window_wins.get(&b.account_key).copied().unwrap_or(0);
+                        wins_a
+                            .cmp(&wins_b)
+                            .then(
+                                score(b)
+                                    .partial_cmp(&score(a))
+                                    .unwrap_or(std::cmp::Ordering::Equal),
+                            )
+                            .then(a.last_used_ms.cmp(&b.last_used_ms))
+                            .then(a.index.cmp(&b.index))
                     })
                     .map(|(i, _)| i);
                 match cold {
@@ -1108,7 +1130,7 @@ impl SelectionStore {
                         let mut inner = self.lock();
                         let entry = inner
                             .affinity_window
-                            .entry(format!("{provider}\u{1f}{model}"))
+                            .entry(format!("{provider}\u{1f}{model}\u{1f}{}", key.0))
                             .or_default();
                         *entry
                             .1
@@ -1220,6 +1242,7 @@ impl SelectionStore {
             "affinityHitRate": hit_rate,
             "coldIngestTokens": stats.cold_ingest_tokens,
             "estCacheSavedTokens": stats.est_cache_saved_tokens,
+            "cacheSavedSource": "upstream-reported",
             "reasonCounts": stats.reason_counts,
         })
     }
@@ -1294,7 +1317,7 @@ mod tests {
         config.cache_groups.insert("conn-0".into(), "org-a".into());
         config.cache_groups.insert("conn-1".into(), "org-a".into());
         let k = key("conv");
-        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 1_000);
+        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 0, 1_000);
         let mut pool = accounts(3, 0.9);
         pool[0].headroom = 0.01; // pinned account quota-critical
         let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 2_000);
@@ -1307,9 +1330,9 @@ mod tests {
         let store = SelectionStore::default();
         let config = SelectionConfig { affinity_ttl_seconds: 60, ..SelectionConfig::default() };
         let k = key("conv");
-        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 1_000);
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 0, 1_000);
         // Same account, but past TTL: cold ingest, no cache-saved credit.
-        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 200_000);
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 0, 200_000);
         let snap = store.snapshot_json(&config, 200_000);
         assert_eq!(snap["estCacheSavedTokens"], 0);
         assert_eq!(snap["pins"], 1);
@@ -1322,7 +1345,7 @@ mod tests {
         let config = SelectionConfig::default();
         let pool = accounts(3, 0.9);
         let k = key("same-system-prompt");
-        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 1_000);
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 0, 1_000);
         let mut picks = std::collections::HashMap::new();
         let mut capped = 0;
         for i in 0..60 {
@@ -1333,16 +1356,39 @@ mod tests {
             }
             *picks.entry(index).or_insert(0usize) += 1;
             store.record_served(
-                &config, "p", "m", &k, &pool[index].account_key, 50_000, 2_000 + i as u64,
+                &config, "p", "m", &k, &pool[index].account_key, 50_000, 0, 2_000 + i as u64,
             );
         }
         let top = picks.values().copied().max().unwrap_or(0);
         assert!(top < 60, "one account took everything: {picks:?}");
         assert!(top <= 45, "soft cap (2/3) not honoured: {picks:?}");
         assert!(capped > 0, "cap never reported: {picks:?}");
+        // Cap counts from ~10 and rotates cold picks: every account
+        // serves, the herd does not just move to one sibling
+        // (Roxy r28: 29/31/0 over 60).
+        assert_eq!(picks.len(), 3, "all accounts must serve: {picks:?}");
         let snap = store.snapshot_json(&config, 3_000);
         assert!(snap["balancingReason"].as_str().unwrap().contains("affinity"), "{snap}");
         assert!(snap["affinityCapped"].as_u64().unwrap() > 0, "{snap}");
+    }
+
+    #[test]
+    fn cache_savings_only_from_reported_cache_reads() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        let k = key("conv");
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 0, 1_000);
+        // Warm serves with no upstream cache report: no savings.
+        for i in 0..5 {
+            store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 0, 2_000 + i);
+        }
+        let snap = store.snapshot_json(&config, 3_000);
+        assert_eq!(snap["estCacheSavedTokens"], 0, "{snap}");
+        assert_eq!(snap["cacheSavedSource"], "upstream-reported");
+        // Reported cache reads count at the discount, capped at prefix.
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 10_000, 4_000);
+        let snap = store.snapshot_json(&config, 5_000);
+        assert_eq!(snap["estCacheSavedTokens"], 9_000, "{snap}");
     }
 
     #[test]
@@ -1351,7 +1397,7 @@ mod tests {
         let config = SelectionConfig::default();
         let k = key("tiny");
         for i in 0..30 {
-            store.record_served(&config, "p", "m", &k, "conn-0", 29, 1_000 + i);
+            store.record_served(&config, "p", "m", &k, "conn-0", 29, 0, 1_000 + i);
         }
         let snap = store.snapshot_json(&config, 2_000);
         assert_eq!(snap["pins"], 0, "{snap}");
@@ -1370,7 +1416,7 @@ mod tests {
                 store.select(&config, "p", "m", &k, 50_000, &pool, conv, 1_000);
             assert_eq!(reason, SelectionReason::NewConversation);
             first_picks.insert(index);
-            store.record_served(&config, "p", "m", &k, &pool[index].account_key, 50_000, 1_000);
+            store.record_served(&config, "p", "m", &k, &pool[index].account_key, 50_000, 0, 1_000);
             for turn in 0..5 {
                 let (again, reason) = store.select(
                     &config, "p", "m", &k, 50_000, &pool, conv + turn, 2_000,
@@ -1387,7 +1433,7 @@ mod tests {
         let store = SelectionStore::default();
         let config = SelectionConfig::default();
         let k = key("conv");
-        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 1_000);
+        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 0, 1_000);
         let mut pool = accounts(2, 0.9);
         pool[0].headroom = 0.25; // pinned account much busier
         pool[1].headroom = 0.95;
@@ -1406,13 +1452,13 @@ mod tests {
         let store = SelectionStore::default();
         let config = SelectionConfig::default();
         let k = key("conv");
-        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 1_000);
+        store.record_served(&config, "p", "m", &k, "conn-0", 100_000, 0, 1_000);
         let mut pool = accounts(2, 0.9);
         pool[0].headroom = 0.01; // below break threshold
         let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 2_000);
         assert_eq!((index, reason), (1, SelectionReason::AffinityBroken));
         // Failover re-pins; next turn sticks to the sibling.
-        store.record_served(&config, "p", "m", &k, "conn-1", 100_000, 3_000);
+        store.record_served(&config, "p", "m", &k, "conn-1", 100_000, 0, 3_000);
         pool[0].headroom = 0.9;
         let (index, reason) = store.select(&config, "p", "m", &k, 100_000, &pool, 0, 4_000);
         assert_eq!((index, reason), (1, SelectionReason::AffinityHit));
@@ -1425,7 +1471,7 @@ mod tests {
         config.cache_groups.insert("conn-0".into(), "org-a".into());
         config.cache_groups.insert("conn-1".into(), "org-a".into());
         let k = key("conv");
-        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 1_000);
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 0, 1_000);
         // conn-0 hard-filtered out of the pool; conn-1 shares the org cache.
         let pool = vec![accounts(3, 0.9)[1].clone(), accounts(3, 0.9)[2].clone()];
         let (index, reason) = store.select(&config, "p", "m", &k, 50_000, &pool, 0, 2_000);
@@ -1444,7 +1490,7 @@ mod tests {
         let k = key("conv");
         {
             let store = SelectionStore::new(Some(&dir));
-            store.record_served(&config, "p", "m", &k, "conn-2", 50_000, 10_000);
+            store.record_served(&config, "p", "m", &k, "conn-2", 50_000, 0, 10_000);
             store.flush(10_000);
         }
         let text = std::fs::read_to_string(dir.join(FILE_NAME)).unwrap();
@@ -1474,6 +1520,7 @@ mod tests {
                 &key(&format!("conv-{i}")),
                 "conn-0",
                 50_000,
+                0,
                 1_000 + i as u64,
             );
         }
@@ -1735,6 +1782,7 @@ mod tests {
                         &k,
                         &format!("conn-{account}"),
                         60_000,
+                        0,
                         now,
                     );
                 }

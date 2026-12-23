@@ -198,3 +198,66 @@ async fn ts_parity_small_items() {
         "deleting the override restores inferred capabilities"
     );
 }
+
+#[tokio::test]
+async fn combo_patch_applies_fields_and_unknown_targets_warn() {
+    let mut state = AppState::for_tests(Vec::new(), None);
+    state.config.api_key = Some("test-key".into());
+    let state = Arc::new(state);
+    let gw = spawn(state.clone()).await;
+    let client = reqwest::Client::new();
+    let mgmt = |req: reqwest::RequestBuilder| req.bearer_auth("test-key");
+
+    // Unknown target provider: stored (pre-provisioning is legit)
+    // but the 201 must warn instead of reading as "this works".
+    let r = mgmt(client.post(format!("{gw}/v1/combos/managed")))
+        .json(&json!({"name": "chain", "strategy": "priority",
+                      "targets": [{"target": "openai/gpt-x", "enabled": true},
+                                  {"target": "no-such-provider-xyz/model", "enabled": true}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 201);
+    let body: Value = r.json().await.unwrap();
+    let warnings = body["warnings"].as_array().expect("warnings array");
+    assert_eq!(warnings.len(), 1, "{body}");
+    assert!(warnings[0].as_str().unwrap().contains("no-such-provider-xyz"), "{body}");
+    let id = body["combo"]["id"].as_str().unwrap().to_string();
+
+    // Re-POST under the same name without the id stays a 409
+    // conflict (create never silently overwrites another combo).
+    let r = mgmt(client.post(format!("{gw}/v1/combos/managed")))
+        .json(&json!({"name": "chain", "providers": ["openai/gpt-x"]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 409);
+
+    // PATCH reorder actually reorders (was a silent 200 no-op).
+    let r = mgmt(client.patch(format!("{gw}/v1/combos/managed/{id}")))
+        .json(&json!({"targets": [{"target": "no-such-provider-xyz/model", "enabled": true},
+                                  {"target": "openai/gpt-x", "enabled": true}]}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["combo"]["targets"][0]["target"], "no-such-provider-xyz/model", "{body}");
+    assert_eq!(state.combos.get(&id).unwrap().targets[0].target, "no-such-provider-xyz/model");
+
+    // PATCH rename + toggle in one call.
+    let r = mgmt(client.patch(format!("{gw}/v1/combos/managed/{id}")))
+        .json(&json!({"name": "chain-renamed", "enabled": false}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    let stored = state.combos.get(&id).unwrap();
+    assert_eq!(stored.name, "chain-renamed");
+    assert!(!stored.enabled);
+
+    // PATCH failures are loud: unknown field, empty patch, wrong
+    // type, and a nonexistent id (with or without `enabled`).
+    for (path, payload, want) in [
+        (format!("{gw}/v1/combos/managed/{id}"), json!({"concurrency": 2}), 400),
+        (format!("{gw}/v1/combos/managed/{id}"), json!({}), 400),
+        (format!("{gw}/v1/combos/managed/{id}"), json!({"enabled": "false"}), 400),
+        (format!("{gw}/v1/combos/managed/nope"), json!({"enabled": true}), 404),
+        (format!("{gw}/v1/combos/managed/nope"), json!({"name": "x"}), 404),
+    ] {
+        let r = mgmt(client.patch(path)).json(&payload).send().await.unwrap();
+        assert_eq!(r.status(), want, "{payload}");
+    }
+}

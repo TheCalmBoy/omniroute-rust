@@ -77,11 +77,12 @@ pub fn is_usable_base_url(value: &str) -> bool {
         && !value.contains("adb-0000000000000000")
 }
 
-// Rate limit defaults (parity: DEFAULT_API_LIMITS in `open-sse/config/constants.ts`
-// — 60 RPM / 350ms min interval / 6 concurrent, applied to api-key providers;
-// local providers bypass the interval limiter).
+// Rate limit defaults (upstream DEFAULT_API_LIMITS: 60 RPM / 350ms min
+// interval / 6 concurrent, applied to api-key providers; local providers
+// bypass the interval limiter). Pedro's call 2026-12-22: the min-interval
+// default is 200ms here, not upstream's 350ms.
 pub const DEFAULT_RATE_RPM: u64 = 60;
-pub const DEFAULT_RATE_MIN_INTERVAL_MS: u64 = 350;
+pub const DEFAULT_RATE_MIN_INTERVAL_MS: u64 = 200;
 pub const DEFAULT_RATE_CONCURRENCY: i64 = 6;
 pub const DEFAULT_RATE_MAX_WAIT_MS: u64 = 30_000; // RATE_LIMIT_MAX_WAIT_MS parity
 
@@ -198,6 +199,10 @@ struct ThinkingTuning {
 /// operator can roll a window limit onto a running host without editing TOML.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 pub struct OpenCodeFreeTuning {
+    /// Explicit opt-in pin for the built-in lane. `None` = no pin: the
+    /// persisted dashboard setting (then grandfathering) decides.
+    #[serde(default)]
+    pub enabled: Option<bool>,
     #[serde(default, alias = "credentialMode")]
     pub credential_mode: Option<String>,
     #[serde(default, alias = "dailyLimitPerAccount")]
@@ -231,6 +236,10 @@ pub struct OpenCodeFreeTuning {
 /// The resolved free-lane tuning (`env` > `[opencode_free]` > defaults).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenCodeFreeSettings {
+    /// Env/TOML opt-in pin (`OMNIROUTE_OPENCODE_FREE_ENABLED` /
+    /// `[opencode_free] enabled`); `None` leaves the choice to the
+    /// persisted dashboard setting.
+    pub enabled: Option<bool>,
     pub credential_mode: crate::opencode_free_budget::CredentialMode,
     pub daily_limit_per_account: u64,
     pub daily_limit_public: u64,
@@ -479,7 +488,9 @@ pub fn resolve_opencode_free_settings(
     let proxy_cooldown_secs = env_num(&env, "OPENCODE_FREE_PROXY_COOLDOWN_SECS")
         .or(toml.proxy_cooldown_secs)
         .unwrap_or(crate::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS);
+    let enabled = env_bool(&env, "OPENCODE_FREE_ENABLED").or(toml.enabled);
     OpenCodeFreeSettings {
+        enabled,
         credential_mode,
         daily_limit_per_account,
         daily_limit_public,
@@ -651,6 +662,10 @@ pub struct Config {
     /// mnfst data.json URL for opt-in free-catalog sync (phase 3). The
     /// URL alone never enables sync; the persisted opt-in does.
     pub free_catalog_sync_url: String,
+    /// Env/TOML opt-in pin for the built-in free lane; `None` = the
+    /// persisted dashboard setting / grandfathering decides (default off
+    /// for a fresh install — no boot egress until the operator opts in).
+    pub opencode_free_enabled: Option<bool>,
     /// Discover the anonymous OpenCode Zen free roster from the live directory.
     pub opencode_free_auto_update: bool,
     pub opencode_free_ttl_seconds: u64,
@@ -712,18 +727,20 @@ pub struct Config {
     /// cap applies regardless.
     pub aa_auto_update: bool,
     pub log_level: String,
-    /// Extra browser origins allowed cross-origin (env
+    /// Browser origins explicitly allowed cross-origin (env
     /// `OMNIROUTE_CORS_ALLOWED_ORIGINS`, alias `ALLOWED_ORIGINS`),
-    /// unioned with the dashboard-managed settings list. Same-origin and
-    /// localhost/loopback dev origins are always allowed; there is no
-    /// allow-any value.
+    /// unioned with the dashboard-managed settings list. Explicit
+    /// origins may read and mutate, including on the session
+    /// cookie; loopback dev origins may read and mutate only with
+    /// an explicit API credential; there is no allow-any value.
     pub cors_allowed_origins: Vec<String>,
     /// Extra `Host` header values accepted by the DNS-rebinding guard
     /// (env `OMNIROUTE_ALLOWED_HOSTS`, comma-separated; `*.example.com`
-    /// matches subdomains). Loopback, private/link-local IP literals, the
-    /// bind host, and CORS-origin hosts are always allowed; Bearer-
-    /// authenticated requests skip the guard (a cross-origin page cannot
-    /// attach an Authorization header without a passing preflight).
+    /// matches subdomains; an entry with a port matches only that
+    /// port). Loopback hosts, the bind host, and explicitly
+    /// CORS-allowlisted origin hosts are always allowed;
+    /// private/link-local IP literals only on a non-loopback bind.
+    /// No request skips the guard, Bearer or not.
     pub allowed_hosts: Vec<String>,
     /// Reverse-proxy peers whose forwarded headers may be trusted
     /// (`OMNIROUTE_TRUSTED_PROXIES`, comma-separated IPs or CIDRs).
@@ -994,6 +1011,7 @@ impl Default for Config {
             model_catalog_ttl_hours: 24,
             model_catalog_url: crate::model_catalog::CATALOG_URL.to_string(),
             free_catalog_sync_url: crate::free_catalog_sync::MNFST_DATA_URL.to_string(),
+            opencode_free_enabled: opencode_free.enabled,
             opencode_free_auto_update: true,
             opencode_free_ttl_seconds: crate::opencode_free::DEFAULT_REFRESH_SECONDS,
             opencode_free_url: crate::opencode_free::ZEN_BASE_URL.to_string(),
@@ -1038,6 +1056,42 @@ impl std::fmt::Debug for Config {
             .field("tuning_providers", &self.tuning.len())
             .field("combos", &self.combos.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// Parse `OMNIROUTE_HISTORY_RETENTION_DAYS`. Invalid values warn
+/// naming the value instead of silently keeping the default window:
+/// a typo'd retention is a data-loss/retention policy the operator
+/// believes is in force when it is not (batch-2 G4 F7). Empty =
+/// unset; over-ceiling clamps with a warning.
+fn parse_history_retention_days(raw: Option<&str>) -> Option<u64> {
+    let v = raw.map(str::trim).filter(|v| !v.is_empty())?;
+    match v.parse::<u64>() {
+        Ok(0) => {
+            tracing::warn!(
+                value = v,
+                "OMNIROUTE_HISTORY_RETENTION_DAYS must be at least 1; ignoring"
+            );
+            None
+        }
+        Ok(days) => {
+            let clamped = crate::history::clamp_retention_days(days);
+            if clamped != days {
+                tracing::warn!(
+                    value = v,
+                    clamped,
+                    "OMNIROUTE_HISTORY_RETENTION_DAYS over ceiling; clamped"
+                );
+            }
+            Some(clamped)
+        }
+        Err(_) => {
+            tracing::warn!(
+                value = v,
+                "invalid OMNIROUTE_HISTORY_RETENTION_DAYS; ignoring"
+            );
+            None
+        }
     }
 }
 
@@ -1378,6 +1432,7 @@ impl Config {
             model_catalog_ttl_hours,
             model_catalog_url,
             free_catalog_sync_url,
+            opencode_free_enabled: opencode_free_settings.enabled,
             opencode_free_auto_update,
             opencode_free_ttl_seconds,
             opencode_free_url,
@@ -1412,10 +1467,9 @@ impl Config {
             // a `.env` layer must not silently pin the dashboard password.
             admin_password: process_env("OMNIROUTE_ADMIN_PASSWORD")
                 .filter(|v| !v.is_empty()),
-            history_retention_days: process_env("OMNIROUTE_HISTORY_RETENTION_DAYS")
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .filter(|d| *d > 0)
-                .map(crate::history::clamp_retention_days),
+            history_retention_days: parse_history_retention_days(
+                process_env("OMNIROUTE_HISTORY_RETENTION_DAYS").as_deref(),
+            ),
         })
     }
 
@@ -1615,6 +1669,22 @@ pub fn known_provider_ids() -> &'static [&'static str] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn b2g4_invalid_retention_days_env_is_not_silent() {
+        assert_eq!(parse_history_retention_days(None), None);
+        assert_eq!(parse_history_retention_days(Some("")), None);
+        assert_eq!(parse_history_retention_days(Some("7")), Some(7));
+        // Reporter matrix: 0 / -3 / abc / 1.5 ignored (with warning),
+        // 99999 clamped to the documented ceiling.
+        for bad in ["0", "-3", "abc", "1.5"] {
+            assert_eq!(parse_history_retention_days(Some(bad)), None, "{bad}");
+        }
+        assert_eq!(
+            parse_history_retention_days(Some("99999")),
+            Some(crate::history::MAX_RETENTION_DAYS)
+        );
+    }
 
     #[test]
     fn placeholder_master_keys_are_unset() {
@@ -1902,6 +1972,7 @@ mod tests {
     #[test]
     fn opencode_free_settings_take_env_over_toml_over_defaults() {
         let toml = OpenCodeFreeTuning {
+            enabled: Some(true),
             credential_mode: Some("public".into()),
             daily_limit_per_account: Some(50),
             daily_limit_public: Some(25),
@@ -1926,6 +1997,7 @@ mod tests {
             settings.credential_mode,
             crate::opencode_free_budget::CredentialMode::Public
         );
+        assert_eq!(settings.enabled, Some(true), "TOML opt-in pin");
         assert_eq!(settings.daily_limit_per_account, 50);
         assert_eq!(settings.daily_limit_public, 25);
         assert!(!settings.learned_limit);
@@ -1947,6 +2019,7 @@ mod tests {
 
         // Environment wins, and the prefixed name wins over the bare one.
         let env = |name: &str| match name {
+            "OMNIROUTE_OPENCODE_FREE_ENABLED" => Some("false".to_string()),
             "OMNIROUTE_OPENCODE_FREE_CREDENTIAL_MODE" => Some("key".to_string()),
             "OPENCODE_FREE_CREDENTIAL_MODE" => Some("public".to_string()),
             "OPENCODE_FREE_DAILY_LIMIT_PER_ACCOUNT" => Some("7".to_string()),
@@ -1971,6 +2044,7 @@ mod tests {
             settings.credential_mode,
             crate::opencode_free_budget::CredentialMode::Key
         );
+        assert_eq!(settings.enabled, Some(false), "env opt-in pin wins over TOML");
         assert_eq!(settings.daily_limit_per_account, 7);
         assert_eq!(settings.daily_limit_public, 3);
         assert!(settings.learned_limit);

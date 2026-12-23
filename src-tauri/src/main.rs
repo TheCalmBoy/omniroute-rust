@@ -47,6 +47,8 @@ const DEFAULT_PORT: u16 = 20129;
 /// Gateway version this shell was packaged with; a mismatch is a tray
 /// warning, not a hard failure.
 const EXPECTED_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Semver + build identity, same shape as the gateway's `--version`.
+const VERSION_LONG: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("OMNIROUTE_BUILD_ID"));
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(300);
 /// A spawned gateway that has not answered /healthz by then is wedged
@@ -1024,11 +1026,11 @@ fn main() {
     // can name the shell build (parity with the gateway's --version).
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("omniroute-gui {}", env!("CARGO_PKG_VERSION"));
+        println!("omniroute-gui {VERSION_LONG}");
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("omniroute-gui {} — OmniRoute desktop shell", env!("CARGO_PKG_VERSION"));
+        println!("omniroute-gui {VERSION_LONG} — OmniRoute desktop shell");
         println!("usage: omniroute-gui [--hidden] [--version] [--help]");
         return;
     }
@@ -1272,6 +1274,12 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn r30f_version_long_carries_build_id() {
+        assert!(VERSION_LONG.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")));
+        assert!(VERSION_LONG.len() > env!("CARGO_PKG_VERSION").len() + 1);
+    }
 
     #[test]
     fn clean_exit_latches_regardless_of_crash_history() {

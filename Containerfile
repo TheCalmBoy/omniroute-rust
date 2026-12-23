@@ -8,7 +8,8 @@
 # exposes the gateway on every host interface: inside the container
 # HOST=0.0.0.0, the first-login CHANGEME password is loopback-only
 # (so LAN first login is refused, not granted), and inference is
-# open until OMNIROUTE_API_KEY is set. Set a real
+# refused until an API key is created or OMNIROUTE_API_KEY is set
+# (16+ random chars). Set a real
 # OMNIROUTE_ADMIN_PASSWORD + OMNIROUTE_API_KEY before any LAN
 # exposure. (Pasta/slirp loopback publishing is the supported
 # first-login path; verify it on your Podman version.)

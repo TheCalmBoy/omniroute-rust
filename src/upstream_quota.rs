@@ -1363,9 +1363,12 @@ struct Target {
     credential: String,
     account_id: Option<String>,
     proxy_url: Option<String>,
+    /// Extras headers snapshot, compared by the admin re-gate
+    /// (`exit_for_egress` reads them fresh at dial time).
+    headers: Vec<crate::server::providers_admin::ConnectionHeader>,
 }
 
-fn targets(state: &crate::state::AppState) -> Vec<Target> {
+fn targets(state: &crate::state::AppState, admin_triggered: bool) -> Vec<Target> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for conn in state.provider_connections.all_unmasked() {
@@ -1378,6 +1381,16 @@ fn targets(state: &crate::state::AppState) -> Vec<Target> {
         let Some(key) = conn.api_key.clone().filter(|k| crate::config::is_usable_api_key(k)) else {
             continue;
         };
+        // Admin-triggered refresh must not dial an internal endpoint
+        // or internal egress, nor an operator-designated free-lane
+        // credential; skip before credential dedupe so a public twin
+        // of the same key still refreshes.
+        if admin_triggered
+            && (conn.free_lane_account
+                || crate::server::admin::connection_dial_is_internal(state, &conn))
+        {
+            continue;
+        }
         let credential = crate::usage_probe::credential_id(&key);
         if !seen.insert(credential.clone()) {
             continue;
@@ -1390,6 +1403,7 @@ fn targets(state: &crate::state::AppState) -> Vec<Target> {
             key,
             credential,
             proxy_url: conn.proxy_url.clone(),
+            headers: state.provider_connections.extras(&conn.id).headers,
         });
     }
     out
@@ -1403,7 +1417,14 @@ async fn call(
     method: reqwest::Method,
     url: &str,
     body: Option<Value>,
+    admin_triggered: bool,
 ) -> Result<Value, String> {
+    // Per-dial, not per-target: analytics plus up to ten pricing
+    // pages, and a row designated/retargeted mid-fetch must not be
+    // dialed again.
+    if admin_triggered && !admin_target_still_allowed(state, target) {
+        return Err("quota dial skipped: target no longer admin-refreshable".to_string());
+    }
     let (exit, headers) = state
         .exit_for_egress(
             &target.provider,
@@ -1554,6 +1575,7 @@ async fn fetch_prices(
     state: &crate::state::AppState,
     target: &Target,
     account_id: &str,
+    admin_triggered: bool,
 ) -> (Vec<ModelPrice>, Option<String>) {
     let mut all = Vec::new();
     let mut error = None;
@@ -1561,7 +1583,7 @@ async fn fetch_prices(
         let url = format!(
             "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/models/search?per_page=100&page={page}"
         );
-        let batch = match call(state, target, reqwest::Method::GET, &url, None).await {
+        let batch = match call(state, target, reqwest::Method::GET, &url, None, admin_triggered).await {
             Ok(body) => match parse_cf_model_prices(&body) {
                 Ok(batch) => batch,
                 Err(e) => {
@@ -1600,7 +1622,12 @@ struct FetchOutcome {
     account_id: Option<String>,
 }
 
-async fn fetch_one(state: &crate::state::AppState, target: &Target, now: u128) -> FetchOutcome {
+async fn fetch_one(
+    state: &crate::state::AppState,
+    target: &Target,
+    now: u128,
+    admin_triggered: bool,
+) -> FetchOutcome {
     let Some(account_id) = target.account_id.clone() else {
         return FetchOutcome {
             reading: None,
@@ -1619,6 +1646,7 @@ async fn fetch_one(state: &crate::state::AppState, target: &Target, now: u128) -
         reqwest::Method::POST,
         "https://api.cloudflare.com/client/v4/graphql",
         Some(query),
+        admin_triggered,
     )
     .await
     {
@@ -1638,7 +1666,7 @@ async fn fetch_one(state: &crate::state::AppState, target: &Target, now: u128) -
         }) {
         Some((prices, fetched_at_ms)) => (prices, fetched_at_ms, None),
         None => {
-            let (fetched, fetch_error) = fetch_prices(state, target, &account_id).await;
+            let (fetched, fetch_error) = fetch_prices(state, target, &account_id, admin_triggered).await;
             resolve_prices(prev_prices, fetched, fetch_error, now)
         }
     };
@@ -1690,22 +1718,71 @@ async fn fetch_one(state: &crate::state::AppState, target: &Target, now: u128) -
 /// order. Returns how many readings were updated (success or
 /// recorded error).
 pub async fn refresh_all(state: &crate::state::AppState) -> usize {
+    refresh_all_scoped(state, false).await
+}
+
+/// Refresh triggered by a management principal: an admin API key
+/// refreshes only public, non-designated targets.
+pub async fn refresh_all_for_principal(
+    state: &crate::state::AppState,
+    admin_triggered: bool,
+) -> usize {
+    refresh_all_scoped(state, admin_triggered).await
+}
+
+/// Execution-time re-gate for an admin-triggered target snapshot,
+/// twin of `opencode_quota`'s: targets queue behind the bounded
+/// fan-out, and an operator could designate, retarget internal,
+/// rotate, disable or delete the row after collection. The fresh
+/// row must still be public, non-designated, enabled, and identical
+/// in every field the dial uses, extras headers included. A public
+/// egress identity shared with a designated row is provider
+/// routing, not the designated credential; internal egress is
+/// refused. Re-run per dial and again before install.
+fn admin_target_still_allowed(state: &crate::state::AppState, target: &Target) -> bool {
+    let Some(conn) = state.provider_connections.get(&target.connection_id) else {
+        return false;
+    };
+    conn.enabled
+        && !conn.free_lane_account
+        && !crate::server::admin::connection_dial_is_internal(state, &conn)
+        && conn.provider == target.provider
+        && conn.api_key.as_deref() == Some(target.key.as_str())
+        && conn.proxy_url == target.proxy_url
+        && state.provider_connections.extras(&conn.id).headers == target.headers
+        && (if conn.name.is_empty() { &conn.id } else { &conn.name }) == &target.name
+        && fetcher_for(&conn.provider, conn.base_url.as_deref()).is_some()
+        && account_id_of(conn.account_id.as_deref(), conn.base_url.as_deref()) == target.account_id
+}
+
+async fn refresh_all_scoped(state: &crate::state::AppState, admin_triggered: bool) -> usize {
     use futures::stream::{self, StreamExt};
     init(&state.config.data_dir);
     let now = crate::usage_probe::now_ms();
-    let targets = targets(state);
-    let updated = targets.len();
-    let results: Vec<(Target, FetchOutcome)> = stream::iter(targets.into_iter().map(|target| {
-        let state = state;
-        async move {
-            let outcome = fetch_one(state, &target, now).await;
-            (target, outcome)
-        }
-    }))
-    .buffer_unordered(REFRESH_CONCURRENCY)
-    .collect()
-    .await;
+    let targets = targets(state, admin_triggered);
+    let results: Vec<(Target, Option<FetchOutcome>)> =
+        stream::iter(targets.into_iter().map(|target| async move {
+            if admin_triggered && !admin_target_still_allowed(state, &target) {
+                return (target, None);
+            }
+            let outcome = fetch_one(state, &target, now, admin_triggered).await;
+            (target, Some(outcome))
+        }))
+        .buffer_unordered(REFRESH_CONCURRENCY)
+        .collect()
+        .await;
+    let mut updated = 0usize;
     for (target, outcome) in results {
+        let Some(outcome) = outcome else {
+            continue;
+        };
+        // Install-time re-gate: designation during the fetch must
+        // not let an admin-triggered reading (or error) land, and
+        // skipped installs do not count as updated.
+        if admin_triggered && !admin_target_still_allowed(state, &target) {
+            continue;
+        }
+        updated += 1;
         match outcome.reading {
             Some(reading) => {
                 tracing::info!(
@@ -1752,6 +1829,111 @@ pub fn spawn_background(state: Arc<crate::state::AppState>, ttl_seconds: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn admin_refresh_skips_internal_proxy_targets() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (id, proxy) in [
+            ("c-in", "http://127.0.0.1:3128"),
+            ("c-pub", "http://proxy.example.com:3128"),
+        ] {
+            state.provider_connections.upsert(ProviderConnection {
+                id: id.into(),
+                provider: "cloudflare-workers-ai".into(),
+                name: id.into(),
+                api_key: Some("cf-key-shared-123456".into()),
+                proxy_url: Some(proxy.into()),
+                enabled: true,
+                ..Default::default()
+            }).unwrap();
+        }
+        // Operator/background: one deduped target. Admin: internal
+        // skipped before dedupe, public twin still refreshes.
+        assert_eq!(targets(&state, false).len(), 1);
+        let admin_targets = targets(&state, true);
+        assert_eq!(admin_targets.len(), 1);
+        assert_eq!(admin_targets[0].connection_id, "c-pub");
+    }
+
+    #[test]
+    fn admin_refresh_skips_designated_targets() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (id, key, designated) in [
+            ("c-des", "key-shared", true),
+            ("c-twin", "key-shared", false),
+            ("c-pub", "key-public", false),
+            ("c-des-only", "key-designated", true),
+        ] {
+            state
+                .provider_connections
+                .upsert(ProviderConnection {
+                    id: id.into(),
+                    provider: "cloudflare-workers-ai".into(),
+                    name: id.into(),
+                    api_key: Some(key.into()),
+                    enabled: true,
+                    free_lane_account: designated,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let operator_ids: Vec<String> = targets(&state, false)
+            .iter()
+            .map(|t| t.connection_id.clone())
+            .collect();
+        assert_eq!(operator_ids, ["c-des", "c-pub", "c-des-only"]);
+        // Admin: designated skipped before dedupe; public twin of the
+        // shared key still refreshes, designated-only key never dials.
+        let admin_targets = targets(&state, true);
+        let admin_ids: Vec<&str> = admin_targets
+            .iter()
+            .map(|t| t.connection_id.as_str())
+            .collect();
+        assert_eq!(admin_ids, ["c-twin", "c-pub"]);
+        // Twin attribution by credential, as in opencode_quota.
+        let operator_targets = targets(&state, false);
+        assert_eq!(admin_targets[0].credential, operator_targets[0].credential);
+
+        // Execution-time re-gate after designate / internal retarget /
+        // delete refuses the stale snapshot.
+        let target = &admin_targets[1];
+        assert!(admin_target_still_allowed(&state, target));
+        let mut row = state.provider_connections.get("c-pub").unwrap();
+        row.free_lane_account = true;
+        state.provider_connections.upsert(row.clone()).unwrap();
+        assert!(!admin_target_still_allowed(&state, target));
+        row.free_lane_account = false;
+        row.proxy_url = Some("http://127.0.0.1:3128".into());
+        state.provider_connections.upsert(row).unwrap();
+        assert!(!admin_target_still_allowed(&state, target));
+        state.provider_connections.remove("c-pub").unwrap();
+        assert!(!admin_target_still_allowed(&state, target));
+    }
+
+    #[tokio::test]
+    async fn admin_refresh_designated_only_dials_nothing() {
+        use crate::server::providers_admin::ProviderConnection;
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::state::AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state
+            .provider_connections
+            .upsert(ProviderConnection {
+                id: "c-des".into(),
+                provider: "cloudflare-workers-ai".into(),
+                name: "c-des".into(),
+                api_key: Some("key-designated".into()),
+                enabled: true,
+                free_lane_account: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(refresh_all_for_principal(&state, true).await, 0);
+    }
 
     #[test]
     fn detection_by_provider_id_and_host() {
