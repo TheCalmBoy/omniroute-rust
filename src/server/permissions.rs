@@ -3254,7 +3254,6 @@ mod block339_tests {
         ));
     }
 
-
     #[tokio::test]
     async fn admin_replace_unchanged_freeze_refused() {
         let (dir, state, admin_headers, _op_headers) = setup();
