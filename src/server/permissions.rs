@@ -2460,7 +2460,10 @@ mod block339_tests {
         // Grandfathering judged with no env pin and no explicit
         // settings choice: only an operator-designated enabled row
         // may turn the lane on.
-        Arc::get_mut(&mut state).unwrap().config.opencode_free_enabled = None;
+        Arc::get_mut(&mut state)
+            .unwrap()
+            .config
+            .opencode_free_enabled = None;
         let settings = state.settings();
         state.refresh_settings(&settings);
         assert!(!state.free_lane_opt_in().enabled, "lane starts off");
@@ -2501,8 +2504,14 @@ mod block339_tests {
             "import partial: {}",
             String::from_utf8_lossy(&body)
         );
-        assert!(state.provider_connections.get("fl-imp").is_none(), "designated import refused");
-        assert!(state.provider_connections.get("pub-imp").is_some(), "public import lands");
+        assert!(
+            state.provider_connections.get("fl-imp").is_none(),
+            "designated import refused"
+        );
+        assert!(
+            state.provider_connections.get("pub-imp").is_some(),
+            "public import lands"
+        );
         let resp = crate::server::admin::provider_connections_update(
             State(state.clone()),
             admin_headers.clone(),
@@ -2513,7 +2522,10 @@ mod block339_tests {
         .into_response();
         assert_eq!(status(resp), 403, "admin patch designate");
         state.refresh_settings(&settings);
-        assert!(!state.free_lane_opt_in().enabled, "no minted grandfathering");
+        assert!(
+            !state.free_lane_opt_in().enabled,
+            "no minted grandfathering"
+        );
 
         // Operator designates (disabled): still off. Admin cannot
         // enable it or swap its identity; rename stays admin.
@@ -2528,7 +2540,10 @@ mod block339_tests {
         .into_response();
         assert_eq!(status(resp), 201, "operator designate disabled");
         state.refresh_settings(&settings);
-        assert!(!state.free_lane_opt_in().enabled, "disabled designated is not prior use");
+        assert!(
+            !state.free_lane_opt_in().enabled,
+            "disabled designated is not prior use"
+        );
         for body in [r#"{"enabled":true}"#, r#"{"apiKey":"admin-key"}"#] {
             let resp = crate::server::admin::provider_connections_update(
                 State(state.clone()),
@@ -2560,7 +2575,10 @@ mod block339_tests {
         .await;
         assert_eq!(status(resp), 200);
         let row = state.provider_connections.get("fl-op").unwrap();
-        assert!(!row.enabled && row.api_key.as_deref() == Some("op-key"), "import identity refused");
+        assert!(
+            !row.enabled && row.api_key.as_deref() == Some("op-key"),
+            "import identity refused"
+        );
 
         // Operator enables: grandfathered. Admin identity swap and
         // delete stay operator; disable is admin tightening.
@@ -2593,7 +2611,10 @@ mod block339_tests {
         .into_response();
         assert_eq!(status(resp), 200, "admin disable designated");
         state.refresh_settings(&settings);
-        assert!(!state.free_lane_opt_in().enabled, "disable ends grandfathering");
+        assert!(
+            !state.free_lane_opt_in().enabled,
+            "disable ends grandfathering"
+        );
 
         // 3. Suffixed/weighted alias keys resolve in the gate.
         for body in [
@@ -2627,7 +2648,10 @@ mod block339_tests {
             axum::body::Bytes::from(r#"{"alias":"a4","target":"pub[1m]"}"#),
         )
         .await;
-        assert!((200..300).contains(&status(resp)), "public suffixed chain admin ok");
+        assert!(
+            (200..300).contains(&status(resp)),
+            "public suffixed chain admin ok"
+        );
 
         // Declared-model combo claim + non-numeric weight member.
         for body in [

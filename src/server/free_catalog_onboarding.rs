@@ -1715,14 +1715,14 @@ async fn run(
     // restore below is conditional on current == installed.
     // (base doc, installed doc, prior account limits,
     //  overwritten pools: id, prior limits, installed limits)
-    let written_quota: std::cell::RefCell<
-        Option<(
-            QuotaLimits,
-            QuotaLimits,
-            Option<LimitSet>,
-            Vec<(String, LimitSet, LimitSet)>,
-        )>,
-    > = std::cell::RefCell::new(None);
+    type WrittenQuota = (
+        QuotaLimits,
+        QuotaLimits,
+        Option<LimitSet>,
+        Vec<(String, LimitSet, LimitSet)>,
+    );
+    let written_quota: std::cell::RefCell<Option<WrittenQuota>> =
+        std::cell::RefCell::new(None);
     let installed_conn: std::cell::RefCell<Option<ProviderConnection>> =
         std::cell::RefCell::new(None);
     let installed_combo: std::cell::RefCell<Option<ManagedCombo>> =
