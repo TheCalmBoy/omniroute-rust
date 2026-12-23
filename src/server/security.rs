@@ -162,6 +162,15 @@ impl ApiKeyEntry {
 
     /// Which spend limit (if any) this key has already reached at `now`.
     /// A limit of 0 blocks everything priced; unset means no limit.
+    /// Unpriced models are refused exactly when a spend cap is in
+    /// force. A cap of 0 is in force (it blocks everything), so the
+    /// test is presence, not positivity — the dashboard field and
+    /// enforcement share this predicate so they cannot disagree.
+    pub fn unpriced_blocked(&self) -> bool {
+        self.usage_limit_enabled
+            && (self.daily_usage_limit_usd.is_some() || self.weekly_usage_limit_usd.is_some())
+    }
+
     pub fn spend_limit_exceeded(&self, now_ms: u128) -> Option<&'static str> {
         if !self.usage_limit_enabled {
             return None;
@@ -431,13 +440,28 @@ const LOGIN_MAX_FAILS: u32 = 5;
 /// whose collective fat-fingering needs more headroom than this.
 const LOGIN_GLOBAL_MAX_FAILS: u32 = 20;
 
+enum PersistOutcome {
+    Written,
+    /// Read-only / no data dir: sessions are in-memory by design.
+    Skipped,
+    /// Write failed but the stale file was deleted: revocations
+    /// are durable, freshly minted sessions are not persisted.
+    DeletedFallback,
+}
+
 pub struct AuthStore {
     pub record: RwLock<DashboardAuth>,
-    /// SHA-256(session token) → expiry ms
-    pub sessions: dashmap::DashMap<String, u128>,
+    /// SHA-256(session token) → (expiry ms, record generation minted under)
+    pub sessions: dashmap::DashMap<String, (u128, u64)>,
     /// Serializes session snapshot+write so a stale persist cannot
     /// resurrect a logged-out/evicted session after restart.
     sessions_io: std::sync::Mutex<()>,
+    /// Bumped on every password-record change (rotation, external
+    /// reset adoption). Login captures it before verifying and the
+    /// mint rechecks it under `sessions_io`, so a login verified
+    /// against the old password can never mint a session that
+    /// survives the rotation that raced it.
+    record_generation: std::sync::atomic::AtomicU64,
     /// true when dashboard login is required (always, post-bootstrap)
     pub login_enabled: bool,
     record_data_dir: Option<std::path::PathBuf>,
@@ -512,7 +536,29 @@ impl AuthStore {
                 ));
                 None
             }
-            Err(_) => None,
+            Err(_) => {
+                // Missing main record but a quarantined corrupt one
+                // beside it: the locked replacement never landed
+                // (write failure) or the main file was deleted.
+                // Fail closed instead of resurrecting CHANGEME.
+                let quarantined = std::fs::read_dir(data_dir)
+                    .map(|entries| {
+                        entries.flatten().any(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with("dashboard-auth.json.corrupt-")
+                        })
+                    })
+                    .unwrap_or(false);
+                if quarantined {
+                    corrupt = true;
+                    load_error = Some(
+                        "dashboard-auth.json is missing beside a quarantined corrupt record; dashboard login is locked until `omniroute reset-password`"
+                            .to_string(),
+                    );
+                }
+                None
+            }
         };
         if corrupt && !read_only {
             match crate::quarantine_corrupt_file(&path) {
@@ -573,9 +619,19 @@ impl AuthStore {
                 &path,
                 &serde_json::to_string_pretty(&record).unwrap_or_default(),
             ) {
-                tracing::warn!(path = %path.display(), error = %e,
+                // The in-memory record still works this boot, but
+                // a restart reverts to whatever is on disk. Block
+                // further record writes so change-password fails
+                // honestly instead of layering on a broken store;
+                // the corrupt case stays locked via load_error and
+                // the quarantine marker above.
+                write_blocked = true;
+                tracing::error!(path = %path.display(), error = %e,
                     "failed to persist dashboard auth record; password will not survive restart");
-                eprintln!("[DASHBOARD] WARNING: failed to persist {}: {e}", path.display());
+                eprintln!(
+                    "[DASHBOARD] ERROR: failed to persist {}: {e}",
+                    path.display()
+                );
             }
         }
         if env_password_present {
@@ -623,7 +679,7 @@ impl AuthStore {
                                 .unwrap_or_default();
                             entries.sort_by_key(|(_, e)| std::cmp::Reverse(*e));
                             for (key, expiry) in entries.into_iter().take(64) {
-                                sessions.insert(key, expiry);
+                                sessions.insert(key, (expiry, 0));
                             }
                         }
                     }
@@ -635,6 +691,7 @@ impl AuthStore {
             sessions,
             login_enabled: true,
             sessions_io: std::sync::Mutex::new(()),
+            record_generation: std::sync::atomic::AtomicU64::new(0),
             record_data_dir: Some(data_dir.to_path_buf()),
             login_lockout: std::sync::Mutex::new(LoginLockout::default()),
             reconfirm_failures: std::sync::Mutex::new((0, 0)),
@@ -736,27 +793,61 @@ impl AuthStore {
                             }
                         }
                     };
-                    let cached = self.record.read().unwrap_or_else(|e| e.into_inner());
-                    if cached.salt != rec.salt
-                        || cached.password_sha256 != rec.password_sha256
-                        || cached.kdf != rec.kdf
-                        || cached.kdf_iterations != rec.kdf_iterations
-                    {
-                        drop(cached);
-                        *self.record.write().unwrap_or_else(|e| e.into_inner()) = rec.clone();
+                    // Adopt atomically under the write lock,
+                    // re-reading disk there: the snapshot above can
+                    // be stale against a rotation that landed
+                    // mid-read (publishing it would resurrect the
+                    // old password), and a duplicate adoption of
+                    // the same reset must not clear sessions minted
+                    // under the adopted record.
+                    let adopted = {
+                        let mut cache = self.record.write().unwrap_or_else(|e| e.into_inner());
+                        let fresh = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|t| serde_json::from_str::<DashboardAuth>(&t).ok())
+                            .filter(|rec| rec.validate().is_ok())
+                            .map(|rec| rec.normalized());
+                        match fresh {
+                            Some(fresh)
+                                if cache.salt != fresh.salt
+                                    || cache.password_sha256 != fresh.password_sha256
+                                    || cache.kdf != fresh.kdf
+                                    || cache.kdf_iterations != fresh.kdf_iterations =>
+                            {
+                                *cache = fresh.clone();
+                                self.record_generation
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                Some(fresh)
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(rec) = adopted {
                         // The password changed outside this process
-                        // (`omniroute reset-password`, a restore, a manual
-                        // edit): sessions minted under the old password must
-                        // not survive it, or a reset would not evict a
-                        // hijacked session.
-                        self.sessions.clear();
-                        self.persist_sessions();
+                        // (`omniroute reset-password`, a restore, a
+                        // manual edit): sessions minted under the
+                        // old record must not survive it, or a reset
+                        // would not evict a hijacked session. Sessions
+                        // minted after adoption (current generation)
+                        // stay.
+                        let generation = self
+                            .record_generation
+                            .load(std::sync::atomic::Ordering::SeqCst);
+                        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+                        self.sessions.retain(|_, (_, gen)| *gen == generation);
+                        // A failed write leaves the stale file bound
+                        // to the old record; restart evicts it on
+                        // binding mismatch, so nothing resurrects.
+                        let _ = self.persist_sessions_locked();
+                        drop(_guard);
                         if !rec.is_redacted_placeholder() {
                             // Recovery landed on disk: login is no
                             // longer locked, so the boot-time 503
                             // must stop.
                             self.clear_load_error();
                         }
+                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+                        return rec;
                     }
                     *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
                     return rec;
@@ -779,12 +870,19 @@ impl AuthStore {
 
     pub fn verify(&self, password: &str) -> bool {
         let rec = self.current_record();
+        self.verify_record(&rec, password)
+    }
+
+    /// Verify against one captured record. A legacy/weak-KDF record
+    /// upgrades in place now that the plaintext is at hand, so the
+    /// weak hash leaves disk; persisted sessions rebind to the
+    /// upgraded record (same password, new salt) instead of being
+    /// evicted on the next restart by the binding mismatch.
+    fn verify_record(&self, rec: &DashboardAuth, password: &str) -> bool {
         if !rec.verify_password(password) {
             return false;
         }
-        // Legacy/weak-KDF record verified: upgrade in place now that the
-        // plaintext is at hand, so the weak hash leaves disk.
-        if rec.needs_kdf_upgrade() {
+        if rec.needs_kdf_upgrade() && !self.read_only && !self.write_blocked {
             let upgraded = hashed(password);
             // Hold the record lock across disk+cache update: otherwise a
             // concurrent current_record() sees disk != cache, treats our
@@ -798,11 +896,21 @@ impl AuthStore {
                     &dir.join("dashboard-auth.json"),
                     &serde_json::to_string_pretty(&upgraded).unwrap_or_default(),
                 ) {
+                    // Keep the legacy record in cache too: publishing
+                    // the upgrade would make current_record() treat
+                    // the disk legacy record as an external reset
+                    // and clear every session.
                     tracing::warn!(error = %e,
                         "failed to persist PBKDF2-upgraded dashboard auth record");
+                    return true;
                 }
             }
             *cache = upgraded;
+            drop(cache);
+            // Rebind persisted sessions to the upgraded record. A
+            // failed write leaves the old binding on disk; restart
+            // then evicts (safe), never resurrects.
+            let _ = self.persist_sessions();
         }
         true
     }
@@ -813,7 +921,7 @@ impl AuthStore {
     /// change) is revoked: rotating the password is the recovery move for a
     /// leaked session, so the leaked token must die with the old password
     /// instead of living out its 7-day TTL.
-    pub fn change_password(&self, new_password: &str, keep_session: Option<&str>) -> Result<(), String> {
+    pub fn change_password(&self, new_password: &str, keep_session: Option<&str>) -> Result<bool, String> {
         let rec = hashed(new_password);
         // Same lock discipline as the KDF upgrade: disk and cache move
         // together so current_record() cannot mistake this for an
@@ -833,12 +941,34 @@ impl AuthStore {
             .map_err(|e| format!("failed to persist changed dashboard password: {e}"))?;
         }
         *cache = rec;
+        // Invalidate any login still verifying against the old
+        // record before releasing the record lock: its mint
+        // rechecks the generation under sessions_io and refuses.
+        self.record_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         drop(cache);
         self.clear_load_error();
-        self.sessions
-            .retain(|token, _| keep_session.is_some_and(|k| session_key(k) == *token));
-        self.persist_sessions();
-        Ok(())
+        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = self
+            .record_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.sessions.retain(|token, (_, gen)| {
+            *gen == generation || keep_session.is_some_and(|k| session_key(k) == *token)
+        });
+        let degraded = if let Err(e) = self.persist_sessions_locked() {
+            // The password is changed and the stale sessions file is
+            // bound to the old record, so a restart evicts it rather
+            // than resurrecting revoked sessions. Only the keeper
+            // session's persistence is degraded; reporting failure
+            // here would skip the handler's vault lock and admin-key
+            // revocation, which must still run.
+            tracing::error!(error = %e, "failed to persist sessions after password change; keeper session may not survive restart");
+            eprintln!("[DASHBOARD] ERROR: failed to persist dashboard sessions after password change: {e}");
+            true
+        } else {
+            false
+        };
+        Ok(degraded)
     }
 
     /// Seconds until login may be retried for this identity, or
@@ -1060,26 +1190,88 @@ impl AuthStore {
     }
 
     pub fn login(&self, password: &str) -> Option<String> {
-        if !self.verify(password) {
-            return None;
+        self.login_result(password).ok().flatten()
+    }
+
+    /// Login with the failure modes kept apart: `Ok(None)` is a bad
+    /// password, `Err` is a session that could not be persisted
+    /// (the handler answers 500 and refunds the lockout reservation
+    /// instead of counting a correct password as a failure).
+    ///
+    /// The record generation is captured before verification and
+    /// rechecked at mint under `sessions_io`: a password rotation
+    /// or external reset landing mid-verify revokes the mint, and
+    /// the password is re-verified against the fresh record, so an
+    /// old-password login can never persist a session under the
+    /// new record's binding.
+    pub fn login_result(&self, password: &str) -> Result<Option<String>, String> {
+        for _ in 0..3 {
+            // Generation first: capturing it after the record
+            // would let a rotation landing between the two reads
+            // pair the old record with the new generation, and the
+            // mint check would pass under the new binding.
+            let generation = self
+                .record_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let rec = self.current_record();
+            if !self.verify_record(&rec, password) {
+                return Ok(None);
+            }
+            match self.mint_session(Some(generation))? {
+                Some(token) => return Ok(Some(token)),
+                None => continue, // record changed mid-verify; re-verify fresh
+            }
         }
-        Some(self.new_session())
+        // Rotations kept landing mid-verify: not a bad password,
+        // so Err (500 + lockout refund), never a counted failure.
+        Err("password record kept changing during login; try again".into())
     }
 
     pub fn new_session(&self) -> String {
+        match self.mint_session(None) {
+            Ok(Some(token)) => token,
+            // Test/helper path: a token that could not be persisted
+            // is removed again, so it fails loudly as invalid
+            // instead of silently dying on restart. The login
+            // handler uses login_result and propagates the error.
+            Ok(None) => unreachable!("unconditional mint always mints"),
+            Err(e) => {
+                tracing::error!(error = %e, "failed to persist minted dashboard session");
+                format!("sess_{}", random_hex(32))
+            }
+        }
+    }
+
+    /// Mint under `sessions_io` so insert+persist is atomic against
+    /// revocation (logout, rotation retain, external-reset clear):
+    /// a revocation either lands first and the generation check
+    /// refuses, or lands after and removes the minted token.
+    /// `Ok(None)` means the generation moved; `Err` means the
+    /// session could not be persisted and was removed again.
+    fn mint_session(&self, generation: Option<u64>) -> Result<Option<String>, String> {
+        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(generation) = generation {
+            if self
+                .record_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != generation
+            {
+                return Ok(None);
+            }
+        }
         let now = now_ms();
         // Bounded: a login loop must not grow sessions without limit.
         // Expired entries purge only under cap pressure, so minting is
         // not a full-map scan in the common case.
         const MAX_SESSIONS: usize = 64;
         if self.sessions.len() >= MAX_SESSIONS {
-            self.sessions.retain(|_, exp| *exp > now);
+            self.sessions.retain(|_, (exp, _)| *exp > now);
         }
         while self.sessions.len() >= MAX_SESSIONS {
             let Some(oldest) = self
                 .sessions
                 .iter()
-                .min_by_key(|e| *e.value())
+                .min_by_key(|e| e.value().0)
                 .map(|e| e.key().clone())
             else {
                 break;
@@ -1088,44 +1280,110 @@ impl AuthStore {
         }
         let token = format!("sess_{}", random_hex(32));
         let expiry = now + 7 * 24 * 3600 * 1000;
-        self.sessions.insert(session_key(&token), expiry);
-        self.persist_sessions();
-        token
-    }
-
-    fn persist_sessions(&self) {
-        if self.read_only {
-            return;
-        }
-        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(dir) = &self.record_data_dir {
-            let now = now_ms();
-            self.sessions.retain(|_, exp| *exp > now);
-            let map: std::collections::HashMap<String, u128> = self
-                .sessions
-                .iter()
-                .map(|e| (e.key().clone(), *e.value()))
-                .collect();
-            let record = self.record.read().unwrap_or_else(|e| e.into_inner());
-            let doc = serde_json::json!({
-                "record": session_record_binding(&record),
-                "sessions": map,
-            });
-            if let Err(e) = crate::write_secret_file(
-                &dir.join("dashboard-sessions.json"),
-                &serde_json::to_string(&doc).unwrap_or_default(),
-            ) {
-                // Revocation must not fail silently: a stale file
-                // would resurrect sessions on restart.
-                tracing::error!(error = %e, "failed to persist dashboard sessions; revocation may not survive restart");
-                eprintln!("[DASHBOARD] ERROR: failed to persist dashboard sessions: {e}");
+        let generation = self
+            .record_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        self.sessions
+            .insert(session_key(&token), (expiry, generation));
+        match self.persist_sessions_locked() {
+            Ok(PersistOutcome::Written | PersistOutcome::Skipped) => Ok(Some(token)),
+            Ok(PersistOutcome::DeletedFallback) => {
+                // The stale file is gone (revocation-safe), but this
+                // token was never persisted: refuse rather than hand
+                // out a session that silently dies on restart.
+                self.sessions.remove(&session_key(&token));
+                Err("failed to persist dashboard session".into())
+            }
+            Err(e) => {
+                self.sessions.remove(&session_key(&token));
+                Err(e)
             }
         }
     }
 
-    pub fn logout(&self, token: &str) {
+    /// Flush the current session snapshot durably (logout retry
+    /// with no token presented still proves revocation durable).
+    pub fn flush_sessions(&self) -> Result<(), String> {
+        self.persist_sessions()
+    }
+
+    fn persist_sessions(&self) -> Result<(), String> {
+        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        self.persist_sessions_locked().map(|_| ())
+    }
+
+    /// Snapshot+write, caller holds `sessions_io`. On write failure
+    /// the stale file is deleted instead: a missing file resurrects
+    /// nothing, at the cost of other sessions' restart persistence
+    /// (safe direction). Only when the delete also fails is the
+    /// revocation not durable, and that error propagates.
+    fn persist_sessions_locked(&self) -> Result<PersistOutcome, String> {
+        if self.read_only {
+            return Ok(PersistOutcome::Skipped);
+        }
+        let Some(dir) = &self.record_data_dir else {
+            return Ok(PersistOutcome::Skipped);
+        };
+        let now = now_ms();
+        self.sessions.retain(|_, (exp, _)| *exp > now);
+        // Binding, generation, and snapshot are captured together
+        // under the record read lock: a rotation publishing
+        // mid-persist must not bind pre-rotation sessions to the
+        // new record (they would resurrect on restart if the
+        // rotation's own persist then failed). Sessions minted
+        // under an older generation are revocation-pending and
+        // never enter the file.
+        let (binding, generation) = {
+            let record = self.record.read().unwrap_or_else(|e| e.into_inner());
+            (
+                session_record_binding(&record),
+                self.record_generation
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+        };
+        let map: std::collections::HashMap<String, u128> = self
+            .sessions
+            .iter()
+            .filter(|e| e.value().1 == generation)
+            .map(|e| (e.key().clone(), e.value().0))
+            .collect();
+        let doc = serde_json::json!({
+            "record": binding,
+            "sessions": map,
+        });
+        let path = dir.join("dashboard-sessions.json");
+        match crate::write_secret_file(&path, &serde_json::to_string(&doc).unwrap_or_default()) {
+            Ok(()) => Ok(PersistOutcome::Written),
+            Err(write_err) => {
+                let deleted = match std::fs::remove_file(&path) {
+                    Ok(()) => true,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+                    // An empty directory planted at the path blocks
+                    // the rename; removing it restores durability.
+                    Err(_) => std::fs::remove_dir(&path).is_ok(),
+                };
+                if deleted {
+                    tracing::error!(error = %write_err, "failed to persist dashboard sessions; stale file deleted so revocation stays durable");
+                    eprintln!("[DASHBOARD] ERROR: failed to persist dashboard sessions ({write_err}); stale file deleted");
+                    Ok(PersistOutcome::DeletedFallback)
+                } else {
+                    tracing::error!(error = %write_err, "failed to persist dashboard sessions and could not delete the stale file; revocation may not survive restart");
+                    eprintln!(
+                        "[DASHBOARD] ERROR: failed to persist dashboard sessions: {write_err}"
+                    );
+                    Err(format!("failed to persist dashboard sessions: {write_err}"))
+                }
+            }
+        }
+    }
+
+    /// Revoke one session durably. `Err` means the in-memory
+    /// revocation stands but a restart could resurrect the token
+    /// from the stale file; the caller must not report success.
+    pub fn logout(&self, token: &str) -> Result<(), String> {
+        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         self.sessions.remove(&session_key(token));
-        self.persist_sessions();
+        self.persist_sessions_locked().map(|_| ())
     }
 
     /// Session valid? O(1): the old retain-every-check made each
@@ -1139,7 +1397,7 @@ impl AuthStore {
         let now = now_ms();
         let key = session_key(token);
         match self.sessions.get(&key) {
-            Some(exp) if *exp > now => true,
+            Some(entry) if entry.0 > now => true,
             Some(_) => {
                 self.sessions.remove(&key);
                 false
@@ -1956,7 +2214,7 @@ impl ApiKeyStore {
 
     /// Reserve `estimate_usd` against the key's spend caps atomically.
     /// `Err(window)` when spent + reserved + estimate would cross a cap,
-    /// or when the estimate is unknown (`None`) under a positive cap —
+    /// or when the estimate is unknown (`None`) under a cap in force —
     /// an unpriced model must not spend freely under a cap. Uncapped keys
     /// reserve nothing and always pass.
     pub fn try_reserve_spend(
@@ -1974,9 +2232,7 @@ impl ApiKeyStore {
         };
         // The toggle is the operator's switch: a stored limit with
         // usage limits disabled must not refuse (incl. unpriced).
-        let capped = entry.usage_limit_enabled
-            && (entry.daily_usage_limit_usd.is_some()
-                || entry.weekly_usage_limit_usd.is_some());
+        let capped = entry.unpriced_blocked();
         if !capped {
             return Ok(None);
         }
@@ -2044,8 +2300,10 @@ impl ApiKeyStore {
             if before == after {
                 return; // nothing to record (e.g. a priced-at-zero response)
             }
-            let capped = entry.daily_usage_limit_usd.is_some()
-                || entry.weekly_usage_limit_usd.is_some();
+            // Persistence immediacy only (not enforcement): any
+            // stored cap, even toggled off, persists spend at once.
+            let capped =
+                entry.daily_usage_limit_usd.is_some() || entry.weekly_usage_limit_usd.is_some();
             let generation = self
                 .generation
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -2313,7 +2571,7 @@ mod auth_tests {
         drop(auth);
         let auth = AuthStore::new(dir.path(), None);
         assert!(auth.session_valid(&token), "restart keeps session");
-        auth.logout(&token);
+        auth.logout(&token).unwrap();
         drop(auth);
         let auth = AuthStore::new(dir.path(), None);
         assert!(!auth.session_valid(&token), "logout persists");
@@ -2322,6 +2580,76 @@ mod auth_tests {
         drop(auth);
         let auth = AuthStore::new(dir.path(), None);
         assert!(!auth.session_valid(&token), "password change evicts");
+    }
+
+    #[test]
+    fn stale_generation_mint_is_refused_after_rotation() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        // A login that verified against pw-one captures this
+        // generation; rotation landing before its mint must refuse.
+        let generation = auth
+            .record_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        auth.change_password("pw-two", None).unwrap();
+        assert!(auth.mint_session(Some(generation)).unwrap().is_none());
+        assert!(auth.login("pw-one").is_none());
+        assert!(auth.login("pw-two").is_some());
+    }
+
+    #[test]
+    fn logout_persist_failure_falls_back_to_delete_or_propagates() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let token = auth.login("pw-one").unwrap();
+        let sessions_path = dir.path().join("dashboard-sessions.json");
+        // Empty directory at the path: rename fails, delete
+        // fallback succeeds, revocation stays durable.
+        std::fs::remove_file(&sessions_path).unwrap();
+        std::fs::create_dir(&sessions_path).unwrap();
+        auth.logout(&token).unwrap();
+        drop(auth);
+        let auth = AuthStore::new(dir.path(), None);
+        assert!(
+            !auth.session_valid(&token),
+            "fallback delete keeps logout durable"
+        );
+        // Non-empty directory: write and delete both fail, the
+        // error propagates instead of a false success.
+        let token = auth.login("pw-one").unwrap();
+        std::fs::remove_file(&sessions_path).unwrap();
+        std::fs::create_dir(&sessions_path).unwrap();
+        std::fs::write(sessions_path.join("blocker"), "x").unwrap();
+        assert!(auth.logout(&token).is_err());
+        assert!(!auth.session_valid(&token), "in-memory revocation stands");
+    }
+
+    #[test]
+    fn login_refuses_unpersistable_session() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let sessions_path = dir.path().join("dashboard-sessions.json");
+        std::fs::create_dir(&sessions_path).unwrap();
+        // Correct password, but the mint cannot persist: Err, not a
+        // token that silently dies on restart, and not Ok(None)
+        // (which the handler would count as a failed login).
+        assert!(auth.login_result("pw-one").is_err());
+        // The fallback deleted the blocking directory, so the next
+        // login persists normally.
+        assert!(auth.login_result("pw-one").unwrap().is_some());
+    }
+
+    #[test]
+    fn missing_record_beside_quarantine_stays_locked() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("dashboard-auth.json.corrupt-1-2-0"),
+            "garbage",
+        )
+        .unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        assert!(auth.load_error().is_some());
+        assert!(auth.login("CHANGEME").is_none(), "no CHANGEME resurrection");
     }
 
     #[test]
@@ -2886,8 +3214,18 @@ mod auth_tests {
         let dir = tempdir().unwrap();
         let store = ApiKeyStore::new(dir.path());
         let created = store.create(
-            "uncapped", "default", Some("all"), vec![], vec![],
-            false, false, false, None, None, false, None,
+            "uncapped",
+            "default",
+            Some("all"),
+            vec![],
+            vec![],
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
         );
         // Pretend a spend persist just happened: the next charges are
         // bookkeeping and must stay off disk until flush.
@@ -3039,6 +3377,66 @@ mod auth_tests {
         );
         drop(first);
         assert!(store.try_reserve_spend(&created.id, Some(0.6)).unwrap().is_some());
+    }
+
+    #[test]
+    fn zero_cap_blocks_unpriced_and_field_agrees() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let created = store.create(
+            "zero-capped",
+            "default",
+            Some("all"),
+            vec![],
+            vec![],
+            false,
+            false,
+            false,
+            Some(0.0),
+            None,
+            false,
+            None,
+        );
+        let entry = store.by_id(&created.id).unwrap();
+        assert!(entry.unpriced_blocked(), "a zero cap is a cap in force");
+        assert_eq!(
+            store.try_reserve_spend(&created.id, None).unwrap_err(),
+            "unpriced"
+        );
+        // Weekly zero cap: same verdict.
+        let created = store.create(
+            "zero-weekly",
+            "default",
+            Some("all"),
+            vec![],
+            vec![],
+            false,
+            false,
+            false,
+            None,
+            Some(0.0),
+            false,
+            None,
+        );
+        assert!(store.by_id(&created.id).unwrap().unpriced_blocked());
+        assert_eq!(
+            store.try_reserve_spend(&created.id, None).unwrap_err(),
+            "unpriced"
+        );
+        // No caps at all: not blocked, unpriced passes.
+        let created = store.create(
+            "uncapped", "default", Some("all"), vec![], vec![],
+            false, false, false, None, None, false, None,
+        );
+        assert!(!store.by_id(&created.id).unwrap().unpriced_blocked());
+        assert!(store
+            .try_reserve_spend(&created.id, None)
+            .unwrap()
+            .is_none());
+        // Limits toggled off: field and enforcement both stand down.
+        let mut entry = store.by_id(&created.id).unwrap();
+        entry.usage_limit_enabled = false;
+        assert!(!entry.unpriced_blocked());
     }
 
     #[test]
