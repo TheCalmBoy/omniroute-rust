@@ -2128,8 +2128,10 @@ pub(crate) fn internal_routing_gate(
 /// designating a row, enabling a designated row, or mutating the
 /// identity (provider/key/endpoint/proxy/oauth) of a designated row
 /// requires an operator session or the master key — even when the
-/// lane is already explicitly opted in. Disabling, undesignating,
-/// renaming and no-op round-trips stay admin-automatable.
+/// lane is already explicitly opted in. Undesignating is the same
+/// tier: it strips the operator protection so a following write can
+/// delete/retarget the row as public. Disabling alone, renaming and
+/// no-op round-trips stay admin-automatable.
 #[allow(clippy::result_large_err)]
 pub(crate) fn free_lane_designation_gate(
     state: &Arc<AppState>,
@@ -2139,12 +2141,11 @@ pub(crate) fn free_lane_designation_gate(
 ) -> Result<(), crate::errors::ApiError> {
     let was_designated = before.is_some_and(|b| b.free_lane_account);
     let designates = after.free_lane_account && !was_designated;
+    let undesignates = was_designated && !after.free_lane_account;
     let enables_designated = after.free_lane_account
         && after.enabled
         && !before.is_some_and(|b| b.free_lane_account && b.enabled);
-    // Identity judged even when the same write undesignates:
-    // undesignate-alone is tightening, undesignate+retarget is a
-    // delete-equivalent swap of the operator's lane account.
+    // Identity judged even when the same write undesignates.
     let identity_mutated = was_designated
         && before.is_some_and(|b| {
             b.provider != after.provider
@@ -2160,13 +2161,22 @@ pub(crate) fn free_lane_designation_gate(
                 || b.allow_internal != after.allow_internal
                 || b.allow_internal_token_url != after.allow_internal_token_url
                 || b.requires_plain_string_content != after.requires_plain_string_content
+                || b.model_list != after.model_list
+                || b.synced_models != after.synced_models
+                || b.hidden_models != after.hidden_models
+                || b.priority != after.priority
+                || b.synced_at_ms != after.synced_at_ms
+                || b.created_at_ms != after.created_at_ms
+                || b.allow_internal_inferred != after.allow_internal_inferred
+                || serde_json::to_value(&b.model_metadata).ok()
+                    != serde_json::to_value(&after.model_metadata).ok()
                 || serde_json::to_value(&b.oauth).ok() != serde_json::to_value(&after.oauth).ok()
         });
-    if designates || enables_designated || identity_mutated {
+    if designates || undesignates || enables_designated || identity_mutated {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
-            "designating, enabling or retargeting a free-lane account",
+            "designating, undesignating, enabling or retargeting a free-lane account",
         )?;
     }
     Ok(())
@@ -2284,6 +2294,26 @@ pub(crate) fn internal_connection_mutation_gate(
     Ok(())
 }
 
+/// Designated-row counterpart for mutations with no before/after
+/// pair (batch visibility, model delete, reorder): routing state of
+/// an operator-designated free-lane account is operator-tier, same
+/// as the identity fields PATCH gates.
+#[allow(clippy::result_large_err)]
+pub(crate) fn designated_connection_mutation_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    if conn.free_lane_account {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "modifying a free-lane account",
+        )?;
+    }
+    Ok(())
+}
+
 /// Same tier for the other internal dials an admin key could arm: a
 /// pool proxy or the settings egress proxy pointing at an internal
 /// host is dialled by traffic/probes once assigned, so creating or
@@ -2306,11 +2336,13 @@ pub(crate) fn internal_connection_probe_gate(
     headers: &HeaderMap,
     conn: &ProviderConnection,
 ) -> Result<(), crate::errors::ApiError> {
-    if connection_probe_is_internal(state, conn) {
+    // Designated rows too: probing dials the operator's free-lane
+    // key (message mode spends) and writes probe state.
+    if connection_probe_is_internal(state, conn) || conn.free_lane_account {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
-            "probing an internal provider connection",
+            "probing an internal or free-lane provider connection",
         )?;
     }
     Ok(())
@@ -3633,6 +3665,9 @@ pub async fn provider_connections_batch_models_visibility(
             if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
                 return e.into();
             }
+            if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
+                return e.into();
+            }
         }
     }
     let outcomes = match state.provider_connections.batch_models_visibility(
@@ -3776,6 +3811,9 @@ pub async fn provider_connections_reorder(
         };
         connection_ids.push(id.to_string());
     }
+    // Reorder rewrites file order and stamps priority on every row
+    // of the provider: any designated row in it makes the whole
+    // reorder operator-tier, no-op included (internal precedent).
     for conn in state
         .provider_connections
         .all_unmasked()
@@ -3783,6 +3821,9 @@ pub async fn provider_connections_reorder(
         .filter(|c| c.provider == provider)
     {
         if let Err(e) = internal_connection_mutation_gate(&state, &headers, conn) {
+            return e.into();
+        }
+        if let Err(e) = designated_connection_mutation_gate(&state, &headers, conn) {
             return e.into();
         }
     }
@@ -5529,6 +5570,9 @@ pub async fn provider_connections_test(
     if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
         return e.into();
     }
+    if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let test_body: Value = match crate::parse_json_object_body(&bytes) {
         Ok(body) => body,
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
@@ -5802,6 +5846,9 @@ pub async fn provider_connections_sync_models(
     if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
         return e.into();
     }
+    if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
     let Some(entry) = state.registry.get(&conn.provider) else {
         return crate::errors::ApiError::new(
             404,
@@ -5921,6 +5968,14 @@ pub async fn provider_connections_sync_models(
         )
             .into_response();
     };
+    // Designation/internal state may have landed during the dial:
+    // re-judge the reloaded row before rewriting its roster.
+    if let Err(e) = internal_connection_mutation_gate(&state, &headers, &reloaded) {
+        return e.into();
+    }
+    if let Err(e) = designated_connection_mutation_gate(&state, &headers, &reloaded) {
+        return e.into();
+    }
     conn = reloaded.clone();
     conn.synced_models = models.clone();
     conn.model_metadata = metadata.clone();
@@ -5947,8 +6002,10 @@ pub async fn provider_connections_sync_models(
                 && sibling.id != id
                 && state.provider_connections.get(&sibling.id).is_some()
                 // Replication is a mutation: an admin syncing a public
-                // twin must not rewrite an internal sibling.
-                && !(admin_key && connection_dial_is_internal(&state, &sibling))
+                // twin must not rewrite an internal or designated sibling.
+                && !(admin_key
+                    && (connection_dial_is_internal(&state, &sibling)
+                        || sibling.free_lane_account))
             {
                 let snapshot = sibling.clone();
                 sibling.synced_models = models.clone();
@@ -6145,6 +6202,9 @@ pub async fn provider_connection_model_delete(
         return crate::errors::ApiError::new(404, format!("connection '{id}' not found")).into();
     };
     if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
+        return e.into();
+    }
+    if let Err(e) = designated_connection_mutation_gate(&state, &headers, &conn) {
         return e.into();
     }
     let before = conn.model_list.len();

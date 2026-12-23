@@ -1448,6 +1448,10 @@ fn restore_with_writer(
     write_file: &dyn Fn(&Path, &str) -> std::io::Result<()>,
 ) -> Result<RestoreReport, String> {
     let _io_guard = backup_io_lock();
+    // Restore replaces the provenance document wholesale: serialize
+    // against onboarding load-modify-save so neither side is lost.
+    let _provenance_guard =
+        crate::server::free_catalog_admin::onboarding_provenance_lock();
     let (plan, skipped_absent, deleted_absent, history_db, warnings) =
         validated_documents(backup, allow_redacted)?;
 

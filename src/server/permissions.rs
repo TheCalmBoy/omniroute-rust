@@ -2897,6 +2897,191 @@ mod block339_tests {
     }
 
     #[tokio::test]
+    async fn admin_undesignate_and_designated_routing_closed() {
+        let (_dir, state, admin_headers, op_headers) = setup();
+        state.provider_connections.remove("c-internal").unwrap();
+        for body in [
+            r#"{"id":"fl-op","provider":"opencode","freeLaneAccount":true,"enabled":true,"apiKey":"op-key","models":["m1"]}"#,
+            r#"{"id":"pub-op","provider":"opencode","enabled":true,"apiKey":"pub-key"}"#,
+        ] {
+            let resp = crate::server::admin::provider_connections_create(
+                State(state.clone()),
+                op_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 201, "operator create {body}");
+        }
+        // Undesignate alone, undesignate+enable, and routing fields
+        // are operator-tier; state unchanged on every refusal.
+        for body in [
+            r#"{"freeLaneAccount":false}"#,
+            r#"{"free_lane_account":false,"enabled":true}"#,
+            r#"{"models":["evil"]}"#,
+            r#"{"hiddenModels":["m1"]}"#,
+            r#"{"hidden_models":["m1"]}"#,
+        ] {
+            let resp = crate::server::admin::provider_connections_update(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path("fl-op".to_string()),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 403, "admin designated routing {body}");
+        }
+        let row = state.provider_connections.get("fl-op").unwrap();
+        assert!(row.free_lane_account && row.enabled);
+        assert_eq!(row.model_list, ["m1"]);
+        assert!(row.hidden_models.is_empty());
+        // Import undesignating the same id is refused the same way.
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"connections":[{"id":"fl-op","provider":"opencode","enabled":true,"apiKey":"op-key"}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        assert!(
+            state
+                .provider_connections
+                .get("fl-op")
+                .unwrap()
+                .free_lane_account,
+            "import undesignate refused"
+        );
+        // Batch visibility, model delete, reorder: designated rows
+        // are operator-tier, public siblings unaffected.
+        let resp = crate::server::admin::provider_connections_batch_models_visibility(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"action":"hide","models":["m1"],"connection_ids":["fl-op"]}"#,
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "admin batch visibility designated");
+        assert!(state
+            .provider_connections
+            .get("fl-op")
+            .unwrap()
+            .hidden_models
+            .is_empty());
+        let resp = crate::server::admin::provider_connection_model_delete(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path(("fl-op".to_string(), "m1".to_string())),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin model delete designated");
+        assert_eq!(
+            state.provider_connections.get("fl-op").unwrap().model_list,
+            ["m1"]
+        );
+        let resp = crate::server::admin::provider_connections_reorder(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"provider":"opencode","connection_ids":["pub-op","fl-op"]}"#,
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "admin reorder designated");
+        assert!(state
+            .provider_connections
+            .get("fl-op")
+            .unwrap()
+            .priority
+            .is_none());
+        // Dial surfaces: test/probe/sync on the designated row are
+        // operator-tier for admin (no upstream is contacted).
+        let resp = crate::server::admin::provider_connections_test(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"mode":"key"}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "admin test designated");
+        let resp = crate::server::providers_admin::provider_connection_probe(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin probe designated");
+        let resp = crate::server::admin::provider_connections_sync_models(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin sync designated");
+        // Operator reorder/batch/model-delete work.
+        let resp = crate::server::admin::provider_connections_reorder(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"provider":"opencode","connection_ids":["pub-op","fl-op"]}"#,
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "operator reorder designated");
+        let resp = crate::server::admin::provider_connections_batch_models_visibility(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"action":"hide","models":["m1"],"connection_ids":["fl-op"]}"#,
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "operator batch visibility designated");
+        let resp = crate::server::admin::provider_connection_model_delete(
+            State(state.clone()),
+            op_headers.clone(),
+            Path(("fl-op".to_string(), "m1".to_string())),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "operator model delete designated");
+        // Disable alone stays admin; operator undesignate works.
+        let resp = crate::server::admin::provider_connections_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "admin disable designated");
+        let resp = crate::server::admin::provider_connections_update(
+            State(state.clone()),
+            op_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"freeLaneAccount":false}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "operator undesignate");
+        assert!(
+            !state
+                .provider_connections
+                .get("fl-op")
+                .unwrap()
+                .free_lane_account
+        );
+    }
+
+    #[tokio::test]
     async fn admin_replace_unchanged_freeze_refused() {
         let (dir, state, admin_headers, _op_headers) = setup();
         let store = crate::server::settings_store::SettingsStore::new(dir.path());

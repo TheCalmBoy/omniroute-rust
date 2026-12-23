@@ -72,8 +72,8 @@ use crate::registry::{AuthHeader, AuthType, ProviderFormat, RegistryEntry, Store
 use crate::router::quota::{LimitSet, PoolMember, QuotaLimits, QuotaPool};
 use crate::server::combos_admin::{validate_combo, ComboTarget, ManagedCombo};
 use crate::server::free_catalog_admin::{
-    connection_hints, connection_state, host_of, load_onboarding_provenance, render_provider,
-    save_onboarding_provenance, ProvenanceEntry,
+    connection_hints, connection_state, host_of, load_onboarding_provenance,
+    render_provider, update_onboarding_provenance, ProvenanceEntry,
 };
 use crate::server::providers_admin::{
     mask_key, validate_base_url, validate_proxy_url_of, ProviderConnection, SsrfPolicy,
@@ -1414,6 +1414,18 @@ async fn run(
         ) {
             return e.into();
         }
+        // Overwriting a designated target at all is operator-tier:
+        // onboarding probes its key and writes provenance/combo/
+        // quota side state even when the row itself is unchanged.
+        if let Some(target_conn) = target.as_ref() {
+            if let Err(e) = crate::server::admin::designated_connection_mutation_gate(
+                &state,
+                &headers,
+                target_conn,
+            ) {
+                return e.into();
+            }
+        }
         if crate::server::admin::connection_probe_is_internal(&state, &provisional) {
             if let Err(e) = crate::server::auth::require_not_admin_key(
                 &state,
@@ -1910,25 +1922,22 @@ async fn run(
         if let Some((prior_entry, installed_entry)) =
             installed_provenance.borrow().as_ref()
         {
-            let (mut provenance_now, warning) =
-                load_onboarding_provenance(&state.config.data_dir);
-            // Corrupt/unreadable doc: never overwrite it on rollback.
-            if warning.is_none()
-                && provenance_now.get(&planned_id) == Some(installed_entry)
-            {
-                match prior_entry {
-                    Some(entry) => {
-                        provenance_now.insert(planned_id.clone(), entry.clone());
+            // Corrupt/unreadable doc: helper errors, never overwritten.
+            let _ = update_onboarding_provenance(&state.config.data_dir, |provenance_now| {
+                if provenance_now.get(&planned_id) == Some(installed_entry) {
+                    match prior_entry {
+                        Some(entry) => {
+                            provenance_now.insert(planned_id.clone(), entry.clone());
+                        }
+                        None => {
+                            provenance_now.remove(&planned_id);
+                        }
                     }
-                    None => {
-                        provenance_now.remove(&planned_id);
-                    }
+                    (true, ())
+                } else {
+                    (false, ())
                 }
-                let _ = save_onboarding_provenance(
-                    &state.config.data_dir,
-                    &provenance_now,
-                );
-            }
+            });
         }
         crate::server::admin::refresh_account_pool(state, &connection_provider);
     };
@@ -2048,37 +2057,28 @@ async fn run(
 
     // Stored provenance: record that this connection belongs to this
     // catalog provider, so a later add recognises it (collision
-    // fallback slugs included) without suffix/host guessing. Reloaded
-    // at write time so a concurrent add's record survives.
-    {
-        let (mut provenance_now, warning) =
-            load_onboarding_provenance(&state.config.data_dir);
-        if let Some(warning) = warning {
-            // Never overwrite a corrupt provenance document wholesale.
-            rollback(&state);
-            state.audit(
-                "free_catalog.onboarding_add",
-                format!("provider={catalog_id} id={planned_id} provenance unreadable; rolled back"),
-                false,
-            );
-            return err(
-                500,
-                format!("could not read onboarding provenance (rolled back): {warning}"),
-            );
-        }
+    // fallback slugs included) without suffix/host guessing. The
+    // whole load-modify-save runs under the provenance lock so a
+    // concurrent add's record survives; the guard drops before any
+    // rollback, which takes the lock itself.
+    let provenance_result = update_onboarding_provenance(&state.config.data_dir, |provenance_now| {
         let prior_entry = provenance_now.get(&planned_id).cloned();
         let installed_entry = ProvenanceEntry {
             catalog_provider: provider.id.clone(),
             connection_provider: conn.provider.clone(),
         };
         provenance_now.insert(planned_id.clone(), installed_entry.clone());
-        if let Err(message) =
-            save_onboarding_provenance(&state.config.data_dir, &provenance_now)
-        {
+        (true, (prior_entry, installed_entry))
+    });
+    match provenance_result {
+        Ok(installed) => {
+            *installed_provenance.borrow_mut() = Some(installed);
+        }
+        Err(message) => {
             rollback(&state);
             state.audit(
                 "free_catalog.onboarding_add",
-                format!("provider={catalog_id} id={planned_id} provenance persist failed; rolled back"),
+                format!("provider={catalog_id} id={planned_id} provenance failed; rolled back"),
                 false,
             );
             return err(
@@ -2086,7 +2086,6 @@ async fn run(
                 format!("could not persist onboarding provenance (rolled back): {message}"),
             );
         }
-        *installed_provenance.borrow_mut() = Some((prior_entry, installed_entry));
     }
 
     // Quota defaults. Existing operator limits are kept unless overwrite
