@@ -1639,9 +1639,11 @@ fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
 }
 
 /// Step restrictions a search combo expansion carries down through nested
-/// combos. Outer and inner restrictions both apply (pin must agree, subsets
-/// intersect, quota-only accumulates) — a nested step never widens what an
-/// enclosing step allowed.
+/// combos, mirroring chat dispatch exactly: innermost pin wins,
+/// innermost subset wins independently, pin and subset from
+/// different levels both apply, quota-only accumulates. (The old
+/// merge made conflicting pins dead and intersected subsets, so
+/// search served nobody where chat served the inner account.)
 #[derive(Clone, Default)]
 struct SearchStepRestriction {
     pin: Option<String>,
@@ -1656,30 +1658,13 @@ impl SearchStepRestriction {
         &self,
         target: &crate::server::combos_admin::ComboTarget,
     ) -> Option<Self> {
-        let pin = match (&self.pin, &target.connection_id) {
-            (Some(outer), Some(inner)) if outer != inner => return None,
-            (Some(outer), _) => Some(outer.clone()),
-            (None, inner) => inner.clone(),
-        };
-        let subset = if self.subset.is_empty() {
-            target.allowed_connection_ids.clone()
-        } else if target.allowed_connection_ids.is_empty() {
-            self.subset.clone()
-        } else {
-            let intersection: Vec<String> = self
-                .subset
-                .iter()
-                .filter(|id| target.allowed_connection_ids.contains(id))
-                .cloned()
-                .collect();
-            if intersection.is_empty() {
-                return None;
-            }
-            intersection
-        };
         Some(Self {
-            pin,
-            subset,
+            pin: target.connection_id.clone().or_else(|| self.pin.clone()),
+            subset: if target.allowed_connection_ids.is_empty() {
+                self.subset.clone()
+            } else {
+                target.allowed_connection_ids.clone()
+            },
             quota_only: self.quota_only || target.fallback_only_on_quota_exhaustion,
         })
     }
@@ -1716,11 +1701,47 @@ fn search_combo_steps(
         .into_iter()
         .find(|c| c.enabled && c.name == name)
     {
-        return Some(if combo.targets.is_empty() {
-            lift(&combo.providers)
-        } else {
-            combo.targets
-        });
+        if combo.providers.is_empty() {
+            return Some(combo.targets);
+        }
+        // Dispatch expands `providers`; targets are metadata
+        // matched positionally by spec. A stale targets mirror
+        // must not hide a providers-only search member (or
+        // resurrect a targets-only one chat would not serve).
+        let mut meta: std::collections::HashMap<
+            &str,
+            std::collections::VecDeque<&crate::server::combos_admin::ComboTarget>,
+        > = std::collections::HashMap::new();
+        for target in combo.targets.iter().filter(|t| t.enabled) {
+            meta.entry(target.target.as_str()).or_default().push_back(target);
+        }
+        return Some(
+            combo
+                .providers
+                .iter()
+                .map(|spec| {
+                    let spec_name = spec
+                        .rsplit_once('=')
+                        .map(|(head, _)| head)
+                        .filter(|head| !head.is_empty())
+                        .unwrap_or(spec.as_str());
+                    let target = meta
+                        .get_mut(spec.as_str())
+                        .and_then(|queue| queue.pop_front())
+                        .or_else(|| {
+                            meta.get_mut(spec_name).and_then(|queue| queue.pop_front())
+                        });
+                    match target {
+                        Some(target) => target.clone(),
+                        None => crate::server::combos_admin::ComboTarget {
+                            target: spec.clone(),
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    }
+                })
+                .collect(),
+        );
     }
     state
         .config
@@ -1939,6 +1960,15 @@ async fn execute_search(
     } else {
         available
     };
+    // Reserve last, stable: a quota-only candidate declared
+    // before the normal sibling that must exhaust quota first
+    // was held, skipped, and never revisited in this request.
+    let reserve_flags: Vec<bool> = ordered.iter().map(|c| c.quota_only).collect();
+    let ordered: Vec<&SearchCandidate> =
+        crate::router::combo::quota_only_last_order(&reserve_flags)
+            .into_iter()
+            .map(|index| ordered[index])
+            .collect();
 
     let mut last_error: Option<ApiError> = None;
     let mut last_provider: Option<String> = None;
@@ -4472,6 +4502,35 @@ mod tests {
         combo_unchecked("cycle-a", vec![step("cycle-b")]);
         combo_unchecked("cycle-b", vec![step("cycle-a"), step("exa/search")]);
         assert_eq!(ids("cycle-a"), vec![("conn-e1".to_string(), false)]);
+
+        // Innermost wins, independently per kind, exactly as chat
+        // dispatch: inner pin B under outer pin A serves B (not
+        // nobody); inner subset [t2] under outer subset [t1]
+        // serves t2 (not the empty intersection).
+        combo("inner-pinned", vec![ComboTarget {
+            connection_id: Some("conn-t2".into()),
+            ..step("tavily/search")
+        }]);
+        combo_unchecked("outer-pinned", vec![ComboTarget {
+            connection_id: Some("conn-t1".into()),
+            ..step("inner-pinned")
+        }]);
+        assert_eq!(ids("outer-pinned"), vec![("conn-t2".to_string(), false)]);
+        combo("inner-subset", vec![ComboTarget {
+            allowed_connection_ids: vec!["conn-t2".into()],
+            ..step("tavily/search")
+        }]);
+        combo_unchecked("outer-subset", vec![ComboTarget {
+            allowed_connection_ids: vec!["conn-t1".into()],
+            ..step("inner-subset")
+        }]);
+        assert_eq!(ids("outer-subset"), vec![("conn-t2".to_string(), false)]);
+        // Pin and subset from different levels both apply.
+        combo_unchecked("outer-pin-inner-subset", vec![ComboTarget {
+            connection_id: Some("conn-t1".into()),
+            ..step("inner-subset")
+        }]);
+        assert!(ids("outer-pin-inner-subset").is_empty());
 
         assert!(search_combo_candidates(&state, "not-a-combo").is_none());
     }

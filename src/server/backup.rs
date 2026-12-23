@@ -188,21 +188,21 @@ const TRACKED: &[TrackedFile] = &[
         secret: false,
         text: false,
     },
-    TrackedFile { name: "provider-credentials.json", secret: true, text: false },
-    TrackedFile { name: "learned-rate-limits.json", secret: false, text: false },
-    TrackedFile { name: "quota-usage.json", secret: true, text: false },
-    TrackedFile { name: "selection-affinity.json", secret: true, text: false },
-    TrackedFile { name: "opencode-free.json", secret: false, text: false },
-    TrackedFile { name: "opencode-free-budget.json", secret: false, text: false },
-    TrackedFile { name: "opencode-free-sessions.json", secret: true, text: false },
-    TrackedFile { name: "aa-quality-budget.json", secret: false, text: false },
-    TrackedFile { name: "discovered-providers.json", secret: true, text: false },
-    TrackedFile { name: "free-catalog-overlay.json", secret: false, text: false },
-    TrackedFile { name: "free-catalog-sync.json", secret: false, text: false },
-    TrackedFile { name: "free-catalog-sync-pending.json", secret: false, text: false },
-    TrackedFile { name: "model-aggregates.json", secret: false, text: false },
-    TrackedFile { name: "upstream-quota-anchors.json", secret: true, text: false },
-    TrackedFile { name: "api-keys.ever-configured", secret: false, text: true },
+    TrackedFile { name: "provider-credentials.json", secret: true, text: false, },
+    TrackedFile { name: "learned-rate-limits.json", secret: false, text: false, },
+    TrackedFile { name: "quota-usage.json", secret: true, text: false, },
+    TrackedFile { name: "selection-affinity.json", secret: true, text: false, },
+    TrackedFile { name: "opencode-free.json", secret: false, text: false, },
+    TrackedFile { name: "opencode-free-budget.json", secret: false, text: false, },
+    TrackedFile { name: "opencode-free-sessions.json", secret: true, text: false, },
+    TrackedFile { name: "aa-quality-budget.json", secret: false, text: false, },
+    TrackedFile { name: "discovered-providers.json", secret: true, text: false, },
+    TrackedFile { name: "free-catalog-overlay.json", secret: false, text: false, },
+    TrackedFile { name: "free-catalog-sync.json", secret: false, text: false, },
+    TrackedFile { name: "free-catalog-sync-pending.json", secret: false, text: false, },
+    TrackedFile { name: "model-aggregates.json", secret: false, text: false, },
+    TrackedFile { name: "upstream-quota-anchors.json", secret: true, text: false, },
+    TrackedFile { name: "api-keys.ever-configured", secret: false, text: true, },
 ];
 
 /// Backup format version. Bumped only for a change a reader must understand.
@@ -552,7 +552,7 @@ impl Backup {
         out.extend(self.envelope_warnings.iter().cloned());
         if self.created_at_ms == 0 {
             out.push(
-                "backup created_at_ms is 0; its provenance timestamp is missing".to_string(),
+                "backup created_at_ms is 0; its provenance timestamp is missing".to_string()
             );
         }
         let current_major: u64 = crate::VERSION
@@ -582,6 +582,25 @@ impl Backup {
         out
     }
 
+    /// Header + entry provenance: supported format version, known
+    /// declared mode, no unknown/duplicate documents, and
+    /// present/absent agreeing with content. Every surface that
+    /// lists, narrows, copies or restores a backup runs this, so a
+    /// provenance-invalid snapshot is named invalid everywhere
+    /// instead of valid in the list and refused at restore.
+    pub fn check_provenance(&self) -> Result<(), String> {
+        if self.format_version == 0 || self.format_version > FORMAT_VERSION {
+            return Err(format!(
+                "unsupported backup format version {} (this build reads 1..={FORMAT_VERSION})",
+                self.format_version
+            ));
+        }
+        if self.mode != "redacted" && self.mode != "full" {
+            return Err(format!("unknown backup mode \"{}\"", self.mode));
+        }
+        reject_unknown_entries(self)
+    }
+
     /// This backup narrowed to the named documents, server-side: an
     /// unselected document (secret-bearing or not) and an unselected
     /// `history.db` snapshot are dropped before the response is built, so
@@ -589,6 +608,11 @@ impl Backup {
     /// `history.db` is the only way it survives the filter. Unknown or
     /// empty selections are caller errors, matching [`export_filtered`].
     pub fn filtered(&self, documents: &[String]) -> Result<Backup, String> {
+        // Selective narrowing must not launder provenance: an
+        // unknown mode or future format stays refused even when
+        // the selection itself is well-formed (a filtered download
+        // of an unknown-mode snapshot used to serve it as-is).
+        self.check_provenance()?;
         if documents.is_empty() {
             return Err("documents filter must name at least one document".to_string());
         }
@@ -662,6 +686,16 @@ const CREDENTIAL_DOCUMENTS: &[&str] = &[
     SESSION_DOCUMENT,
 ];
 
+/// Every secret-flagged tracked document name, for summary /
+/// snapshot surfaces that must name the set without hardcoding it.
+pub fn secret_document_names() -> Vec<String> {
+    TRACKED
+        .iter()
+        .filter(|t| t.secret)
+        .map(|t| t.name.to_string())
+        .collect()
+}
+
 /// Gate between a restore (plus its in-memory reload) and the
 /// debounced stale writers (model aggregates, quota anchors): a saver
 /// that snapshotted pre-restore state must not land its write after
@@ -707,7 +741,7 @@ const NEVER_EXPORTED: &[&str] = &[
 /// that collides with another tracked document (or a never-export
 /// file) would let the session writer clobber that document, so it
 /// is refused here rather than backed up/restored over it.
-pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>) -> Result<std::path::PathBuf, String> {
+pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>,) -> Result<std::path::PathBuf, String> {
     let name = session_file.map(str::trim).filter(|n| !n.is_empty());
     // The default/canonical name gets the same filesystem checks as
     // a custom one: `opencode-free-sessions.json` planted as a
@@ -731,7 +765,7 @@ pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>)
         )
     };
     if name.contains('\\') || name.chars().any(|c| c.is_control()) {
-        return Err(refuse("contains a path separator or control character this check cannot resolve"));
+        return Err(refuse("contains a path separator or control character this check cannot resolve",));
     }
     let rel = Path::new(name);
     if rel.is_absolute() {
@@ -755,7 +789,7 @@ pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>)
         return Err(refuse("does not name a file"));
     };
     if base.ends_with('.') || base.ends_with(' ') {
-        return Err(refuse("ends with a dot or space (a tracked-document spelling on some filesystems)"));
+        return Err(refuse("ends with a dot or space (a tracked-document spelling on some filesystems)",));
     }
     if components.len() > 1
         && components[..components.len() - 1].iter().any(|part| {
@@ -824,7 +858,7 @@ fn check_memo_filesystem_alias(
                 Ok(canonical) => {
                     if !canonical.starts_with(&canonical_dir) {
                         return Err(refuse(
-                            "resolves outside the data directory",
+                            "resolves outside the data directory"
                         ));
                     }
                     break;
@@ -931,7 +965,7 @@ pub fn export_filtered_with_session_file(
         Some(names) => {
             if names.is_empty() {
                 return Err(
-                    "documents filter must name at least one document".to_string(),
+                    "documents filter must name at least one document".to_string()
                 );
             }
             for name in names {
@@ -959,9 +993,8 @@ pub fn export_filtered_with_session_file(
     // unparseable memo = cannot seed = refuse the redacted export.
     let _known_sessions = if redacted {
         let seeded = match std::fs::read_to_string(&session_path) {
-            Ok(text) => extract_session_ids(&text).map_err(|e| {
-                format!("refusing redacted export: cannot seed session ids: {e}")
-            })?,
+            Ok(text) => extract_session_ids(&text).map_err(|e|
+                format!("refusing redacted export: cannot seed session ids: {e}"))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
                 return Err(format!(
@@ -996,7 +1029,7 @@ pub fn export_filtered_with_session_file(
                 json: None,
                 present: false,
             },
-            Some(text) if redacted && !tracked.secret && !tracked.text => BackupFile {
+            Some(text) if redacted && !tracked.secret && !tracked.text => { BackupFile {
                 // Non-secret documents can still carry unknown/future
                 // credential-shaped fields or secret-bearing URLs.
                 name: tracked.name.to_string(),
@@ -1007,8 +1040,9 @@ pub fn export_filtered_with_session_file(
                     finish_redaction(&value)?
                 }),
                 present: true,
-            },
-            Some(text) if redacted && tracked.secret => BackupFile {
+            }
+            }
+            Some(text) if redacted && tracked.secret => { BackupFile {
                 name: tracked.name.to_string(),
                 json: Some(redact_document(tracked.name, &text).map_err(|e| {
                     format!(
@@ -1017,7 +1051,8 @@ pub fn export_filtered_with_session_file(
                     )
                 })?),
                 present: true,
-            },
+            }
+            }
             Some(text) => {
                 if !tracked.text {
                     serde_json::from_str::<serde_json::Value>(&text).map_err(|e| {
@@ -1224,11 +1259,20 @@ fn mask_proxy_field(
 /// a credential string, so keeping it leaks nothing and keeps the
 /// document shape-valid.
 fn mask_credential_value(slot: &mut serde_json::Value) {
+    mask_credential_value_named(slot, "");
+}
+
+/// As above, with the field name for the numeric rule: a numeric
+/// credential (`{"api_key": 123456789}`, `{"backup_codes": [123456]}`)
+/// is the secret itself, generic names included; numeric
+/// neighbours (`session_window`, `status_code`) and booleans keep
+/// their type and value.
+fn mask_credential_value_named(slot: &mut serde_json::Value, name: &str) {
     match slot {
         serde_json::Value::String(raw) => *slot = serde_json::json!(mask(raw)),
         serde_json::Value::Array(rows) => {
             for row in rows {
-                mask_credential_value(row);
+                mask_credential_value_named(row, name);
             }
         }
         // An object under a credential-shaped key (`auth: {...}`,
@@ -1237,9 +1281,15 @@ fn mask_credential_value(slot: &mut serde_json::Value) {
         // restore validity) are preserved, unlike the old null-the-
         // whole-value pass.
         serde_json::Value::Object(object) => {
-            for (_, leaf) in object.iter_mut() {
-                mask_credential_value(leaf);
+            for (key, leaf) in object.iter_mut() {
+                mask_credential_value_named(leaf, key);
             }
+        }
+        serde_json::Value::Number(number)
+            if crate::credential_numeric_is_secret(name)
+                && number.to_string().len() >= 4 =>
+        {
+            *slot = serde_json::json!(mask(&number.to_string()));
         }
         _ => {}
     }
@@ -1279,9 +1329,8 @@ impl KnownSessionIdsGuard {
         let mut ids: Vec<String> = crate::opencode_free::all_session_ids()
             .into_iter()
             .chain(document_ids)
-            .filter(|id| {
-                id.len() >= 5 && !id.starts_with("ses_") && !id.starts_with("sess_")
-            })
+            .filter(|id|
+                id.len() >= 5 && !id.starts_with("ses_") && !id.starts_with("sess_"))
             .collect();
         ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
         ids.dedup();
@@ -1294,6 +1343,14 @@ impl KnownSessionIdsGuard {
 /// the redactor knows: memo seed hashes and `session` values,
 /// warm lane ids, warm-refusal keys, and any string under a
 /// session-shaped key in unknown/future fields.
+///
+/// Known fields are shape-checked exactly as the owner persists
+/// them (`SessionFile` in opencode_free) and any misshape is an
+/// error, never a smaller seed set: a filtered redacted export
+/// that does not select the memo still seeds from it, and seeding
+/// fail-open let an embedded warm id ride out in another document
+/// whenever the memo was misshapen in a way the old `and_then`
+/// walk silently skipped.
 fn extract_session_ids(text: &str) -> Result<Vec<String>, String> {
     let value: serde_json::Value = serde_json::from_str(text).map_err(|e| {
         format!("{SESSION_DOCUMENT} is not valid JSON ({e})")
@@ -1301,34 +1358,65 @@ fn extract_session_ids(text: &str) -> Result<Vec<String>, String> {
     let object = value.as_object().ok_or_else(|| {
         format!("{SESSION_DOCUMENT} is not an object")
     })?;
+    let misshapen = |what: &str| {
+        format!("{SESSION_DOCUMENT} {what} is misshapen; cannot seed session ids safely")
+    };
     let mut ids = Vec::new();
-    if let Some(memo) = object.get("memo").and_then(|v| v.as_object()) {
+    if let Some(memo) = object.get("memo") {
+        let memo = memo.as_object().ok_or_else(|| misshapen("memo"))?;
         for (seed_hash, entry) in memo {
             ids.push(seed_hash.clone());
-            if let Some(session) =
-                entry.get("session").and_then(|v| v.as_str())
-            {
-                ids.push(session.to_string());
+            let entry = entry.as_object().ok_or_else(|| misshapen("memo entry"))?;
+            match entry.get("session") {
+                Some(serde_json::Value::String(session)) => ids.push(session.clone()),
+                _ => return Err(misshapen("memo entry session")),
             }
         }
     }
-    if let Some(warm) = object.get("warm").and_then(|v| v.as_object()) {
+    if let Some(warm) = object.get("warm") {
+        let warm = warm.as_object().ok_or_else(|| misshapen("warm"))?;
         for lane in warm.values() {
-            if let Some(rows) = lane.as_array() {
-                ids.extend(
-                    rows.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string)),
-                );
+            let rows = lane.as_array().ok_or_else(|| misshapen("warm lane"))?;
+            for row in rows {
+                match row {
+                    serde_json::Value::String(id) => ids.push(id.clone()),
+                    _ => return Err(misshapen("warm lane id")),
+                }
             }
         }
     }
-    if let Some(refusals) =
-        object.get("warm_refusals").and_then(|v| v.as_object())
-    {
+    if let Some(refusals) = object.get("warm_refusals") {
+        let refusals = refusals
+            .as_object()
+            .ok_or_else(|| misshapen("warm_refusals"))?;
         for lane in refusals.values() {
-            if let Some(lane) = lane.as_object() {
-                ids.extend(lane.keys().cloned());
+            let lane = lane
+                .as_object()
+                .ok_or_else(|| misshapen("warm_refusals lane"))?;
+            for (id, count) in lane {
+                if count.as_u64().is_none() {
+                    return Err(misshapen("warm_refusals count"));
+                }
+                ids.push(id.clone());
             }
+        }
+    }
+    fn collect_leaves(value: &serde_json::Value, ids: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(object) => {
+                for (key, slot) in object {
+                    ids.push(key.clone());
+                    collect_leaves(slot, ids);
+                }
+            }
+            serde_json::Value::Array(rows) => {
+                for row in rows {
+                    collect_leaves(row, ids);
+                }
+            }
+            serde_json::Value::String(raw) => ids.push(raw.clone()),
+            serde_json::Value::Number(raw) => ids.push(raw.to_string()),
+            _ => {}
         }
     }
     fn walk(value: &serde_json::Value, ids: &mut Vec<String>) {
@@ -1336,9 +1424,7 @@ fn extract_session_ids(text: &str) -> Result<Vec<String>, String> {
             serde_json::Value::Object(object) => {
                 for (key, slot) in object {
                     if crate::credential_shaped_name(key) {
-                        if let Some(raw) = slot.as_str() {
-                            ids.push(raw.to_string());
-                        }
+                        collect_leaves(slot, ids);
                     }
                     walk(slot, ids);
                 }
@@ -1387,11 +1473,10 @@ fn mask_embedded_secrets(text: &str) -> String {
         }
     });
     let text: &str = owned.as_deref().unwrap_or(text);
-    const PREFIXES: &[&str] = &[
-        "sess_", "ses_", "sk-or-", "sk-", "github_pat_", "ghp_", "gho_",
-        "ghu_", "ghs_", "ghr_", "glpat-", "hf_", "xoxb-", "xoxp-",
-        "xoxa-", "xoxr-", "xoxs-", "AIza", "AKIA",
-    ];
+    // Prefixed shapes, Bearer/Basic and the JWT/PEM/sk_live/npm
+    // catalogue already ran in `mask_embedded_credential_shapes`
+    // above — one catalogue, no divergent copy here. What remains
+    // is the shared embedded-assignment grammar.
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1400,52 +1485,6 @@ fn mask_embedded_secrets(text: &str) -> String {
         let boundary =
             i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if boundary {
-            // `Bearer <token>` / `Basic <base64>` mid-string.
-            let scheme_len = ["bearer", "basic"].iter().find_map(|scheme| {
-                rest.get(..scheme.len())
-                    .filter(|head| head.eq_ignore_ascii_case(scheme))
-                    .map(|_| scheme.len())
-            });
-            if let Some(scheme_len) = scheme_len {
-                let after = &rest[scheme_len..];
-                let spaces = after.len() - after.trim_start_matches(' ').len();
-                if spaces > 0 {
-                    let token_start = i + scheme_len + spaces;
-                    let mut end = token_start;
-                    while end < text.len()
-                        && (bytes[end].is_ascii_alphanumeric()
-                            || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
-                    {
-                        end += 1;
-                    }
-                    if end - token_start >= 3 {
-                        out.push_str(&text[i..token_start]);
-                        out.push_str(&mask(&text[token_start..end]));
-                        i = end;
-                        continue;
-                    }
-                }
-            }
-            // Prefixed token shapes.
-            if let Some(prefix) = PREFIXES.iter().find(|p| rest.starts_with(**p)) {
-                let mut end = i + prefix.len();
-                while end < text.len()
-                    && (bytes[end].is_ascii_alphanumeric()
-                        || matches!(bytes[end], b'_' | b'-'))
-                {
-                    end += 1;
-                }
-                if end > i + prefix.len() {
-                    out.push_str(&mask(&text[i..end]));
-                    i = end;
-                    continue;
-                }
-            }
-            // Embedded credential assignment, judged by the one
-            // shared predicate and grammar (quoted names/values,
-            // tabs, full secret charset, `auth.value`, the
-            // `*_key` family) — the hand-rolled scan this replaces
-            // leaked all of those from redacted exports.
             if let Some(found) = crate::credential_assignment_at(text, i) {
                 if found.value_end - found.value_start >= 4 {
                     out.push_str(&text[i..found.value_start]);
@@ -1514,12 +1553,12 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                         && slot.is_string()
                     {
                         *slot = serde_json::json!("");
-                    } else if crate::credential_kind(key) == "password"
+                    } else if crate::credential_numeric_is_secret(key)
                         && slot.is_number()
                     {
                         *slot = serde_json::json!(mask(&slot.to_string()));
                     } else {
-                        mask_credential_value(slot);
+                        mask_credential_value_named(slot, key);
                     }
                 } else if normalized.contains("proxyurl") || normalized == "url" || normalized.ends_with("url") {
                     if let Some(raw) = slot.as_str() {
@@ -1565,16 +1604,30 @@ fn sanitize_url_for_redaction(raw: &str) -> String {
     let _ = url.set_password(None);
     url.set_query(None);
     url.set_fragment(None);
+    // Token-like path segments are credentials (webhook URLs);
+    // ordinary routing words stay so the export stays debuggable.
+    let path = url
+        .path()
+        .split('/')
+        .map(|segment| {
+            if crate::token_like_url_segment(&crate::percent_decode(segment, false)) {
+                "****"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
     if had_userinfo {
         if let Some(host) = url.host_str().map(str::to_string) {
             let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
             return mask_embedded_secrets(&format!(
-                "{}://****@{host}{port}{}",
-                url.scheme(),
-                url.path()
+                "{}://****@{host}{port}{path}",
+                url.scheme()
             ));
         }
     }
+    url.set_path(&path);
     mask_embedded_secrets(url.as_str())
 }
 
@@ -1674,17 +1727,14 @@ fn redact_extras(text: &str) -> Result<String, String> {
 
 fn redact_proxies(text: &str) -> Result<String, String> {
     let mut value = parse_redactable(text)?;
-    let object = value.as_object_mut().ok_or_else(|| {
-        "proxies document is not an object; cannot redact safely".to_string()
-    })?;
+    let object = value.as_object_mut().ok_or_else(||
+        "proxies document is not an object; cannot redact safely".to_string())?;
     if let Some(proxies) = object.get_mut("proxies") {
-        let rows = proxies.as_array_mut().ok_or_else(|| {
-            "proxies list is not an array; cannot redact safely".to_string()
-        })?;
+        let rows = proxies.as_array_mut().ok_or_else(||
+            "proxies list is not an array; cannot redact safely".to_string())?;
         for row in rows {
-            let row = row.as_object_mut().ok_or_else(|| {
-                "proxy row is not an object; cannot redact safely".to_string()
-            })?;
+            let row = row.as_object_mut().ok_or_else(||
+                "proxy row is not an object; cannot redact safely".to_string())?;
             mask_proxy_field(row, "url")?;
             if row.contains_key("username") {
                 row.insert("username".to_string(), serde_json::json!(""));
@@ -1700,13 +1750,11 @@ fn redact_proxies(text: &str) -> Result<String, String> {
 
 fn redact_api_keys(text: &str) -> Result<String, String> {
     let mut value = parse_redactable(text)?;
-    let rows = value.as_array_mut().ok_or_else(|| {
-        "api keys document is not an array; cannot redact safely".to_string()
-    })?;
+    let rows = value.as_array_mut().ok_or_else(||
+        "api keys document is not an array; cannot redact safely".to_string())?;
     for row in rows {
-        let object = row.as_object_mut().ok_or_else(|| {
-            "api key row is not an object; cannot redact safely".to_string()
-        })?;
+        let object = row.as_object_mut().ok_or_else(||
+            "api key row is not an object; cannot redact safely".to_string())?;
         mask_string_field(object, "key")?;
     }
     redact_credential_shaped(&mut value);
@@ -1813,6 +1861,20 @@ pub struct RestoreReport {
     /// A `history.db` snapshot was staged and will replace the live
     /// database on the next boot (restart required, as for documents).
     pub history_db_pending_restart: bool,
+    /// Provenance of what was restored, in the response itself:
+    /// declared `mode` can lie in an uploaded file, so the
+    /// effective verdict rides beside it, with completeness, the
+    /// omissions, and every planned deletion (`would_delete`,
+    /// including a staged history deletion / cleared pending
+    /// restore) next to the deletions that actually landed
+    /// (`deleted_absent`). A restore response that named only
+    /// writes hid the destructive half (Eli BLOCK4 B5).
+    pub declared_mode: String,
+    pub effectively_redacted: bool,
+    pub complete: bool,
+    pub history_included: bool,
+    pub omissions: Vec<String>,
+    pub would_delete: Vec<String>,
 }
 
 /// Validate a backup exactly as a restore would, without writing anything.
@@ -1912,9 +1974,8 @@ pub fn preview_backup(
     }
     let missing_documents: Vec<String> = TRACKED
         .iter()
-        .filter(|tracked| {
-            backup.document_state(tracked.name) == DocumentState::Missing
-        })
+        .filter(|tracked|
+            backup.document_state(tracked.name) == DocumentState::Missing)
         .map(|tracked| tracked.name.to_string())
         .collect();
     Ok(BackupPreview {
@@ -1979,7 +2040,7 @@ fn migrate_settings_document(text: &str) -> (String, Vec<String>) {
             {
                 proxy.insert(
                     "default_strategy".to_string(),
-                    serde_json::json!(canonical),
+                    serde_json::json!(canonical)
                 );
                 warnings.push(format!(
                     "settings.json: default_strategy \"{strategy}\" migrated to \"{canonical}\""
@@ -2144,7 +2205,7 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                     if let Some(object) = row.as_object_mut() {
                         let mut hit = clear_placeholder_fields(
                             object,
-                            &["api_key", "apiKey", "proxy_url", "proxyUrl", "username", "password"],
+                            &["api_key", "apiKey", "proxy_url", "proxyUrl", "username", "password",],
                         );
                         if let Some(oauth) = object
                             .get_mut("oauth")
@@ -2238,7 +2299,7 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                 if clear_placeholder_fields(proxy_defaults, &["egress_proxy_url", "egressProxyUrl"])
                 {
                     warnings.push(
-                        "settings.json: placeholder egress proxy cleared".into(),
+                        "settings.json: placeholder egress proxy cleared".into()
                     );
                 }
             }
@@ -2256,7 +2317,7 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                 {
                     security.insert(
                         "show_full_api_keys".into(),
-                        serde_json::json!(false),
+                        serde_json::json!(false)
                     );
                     warnings.push(
                         "settings.json: redacted show_full_api_keys repaired to false".into(),
@@ -2430,7 +2491,7 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
 /// at routing time); this is disclosure, not migration.
 fn combo_document_warnings(text: &str) -> Vec<String> {
     let Ok(rows) = serde_json::from_str::<
-        Vec<crate::server::combos_admin::ManagedCombo>,
+        Vec<crate::server::combos_admin::ManagedCombo>
     >(text) else {
         return Vec::new();
     };
@@ -2496,18 +2557,9 @@ fn combo_document_warnings(text: &str) -> Vec<String> {
 
 fn validated_documents(
     backup: &Backup,
-    allow_redacted: bool,
+    allow_redacted: bool
 ) -> Result<ValidatedRestore, String> {
-    if backup.format_version == 0 || backup.format_version > FORMAT_VERSION {
-        return Err(format!(
-            "unsupported backup format version {} (this build reads 1..={FORMAT_VERSION})",
-            backup.format_version
-        ));
-    }
-    if backup.mode != "redacted" && backup.mode != "full" {
-        return Err(format!("unknown backup mode \"{}\"", backup.mode));
-    }
-    reject_unknown_entries(backup)?;
+    backup.check_provenance()?;
     let mut present: Vec<(&'static str, String)> = Vec::new();
     let mut absent: Vec<&'static str> = Vec::new();
     let mut skipped_absent = Vec::new();
@@ -2536,22 +2588,33 @@ fn validated_documents(
             .map(|(name, _)| *name)
             .filter(|name| TRACKED.iter().any(|t| t.name == *name && t.secret))
             .collect();
-        if !secret_docs.is_empty() {
+        // A complete redacted restore is destructive even when no
+        // secret document is present: absent documents are deleted
+        // (secret-flagged ones included) and a pending history
+        // restore is cleared. The present-only gate let exactly
+        // that through without allow_redacted. Only a filtered
+        // restore touching no secret document and deleting nothing
+        // may proceed without the flag.
+        if backup.complete || !secret_docs.is_empty() {
+            let what = if secret_docs.is_empty() {
+                "this complete backup".to_string()
+            } else {
+                format!("restoring {}", secret_docs.join(", "))
+            };
             return Err(format!(
-                "this backup was exported with secrets redacted; restoring {} would replace live \
-                 credentials with masked placeholders. Pass allow_redacted=true to restore the \
+                "this backup was exported with secrets redacted; {what} would replace live \
+                 credentials with masked placeholders, delete documents recorded absent, and \
+                 clear any pending history restore. Pass allow_redacted=true to restore the \
                  non-credential documents (live credentials are preserved), or restore only the \
-                 non-secret documents.",
-                secret_docs.join(", ")
+                 non-secret documents from a filtered backup.",
             ));
         }
     }
     let mut warnings = Vec::new();
     let missing: Vec<&str> = TRACKED
         .iter()
-        .filter(|tracked| {
-            backup.document_state(tracked.name) == DocumentState::Missing
-        })
+        .filter(|tracked|
+            backup.document_state(tracked.name) == DocumentState::Missing)
         .map(|tracked| tracked.name)
         .collect();
     if !missing.is_empty() {
@@ -2664,7 +2727,7 @@ fn document_carries_masked_secret(text: &str) -> bool {
 /// Returns the imported text unchanged when both already agree.
 fn strip_imported_cors_origins(
     imported: &str,
-    local: Option<&str>,
+    local: Option<&str>
 ) -> Result<String, String> {
     let mut doc: serde_json::Value = serde_json::from_str(imported)
         .map_err(|e| format!("invalid settings document: {e}"))?;
@@ -2889,16 +2952,14 @@ fn restore_with_writer(
                     data_dir,
                     history_db.as_deref().unwrap_or_default(),
                 ),
-                HistoryAction::StageDeletion => {
-                    crate::history::stage_pending_deletion(data_dir)
-                }
-                HistoryAction::ClearPending => {
+                HistoryAction::StageDeletion =>
+                    crate::history::stage_pending_deletion(data_dir),
+                HistoryAction::ClearPending =>
                     match std::fs::remove_file(&pending) {
                         Ok(()) => Ok(()),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                         Err(e) => Err(e),
-                    }
-                }
+                    },
                 HistoryAction::RetainPending => unreachable!(),
             };
             if let Err(e) = staged {
@@ -2956,7 +3017,26 @@ fn restore_with_writer(
         }
     }
 
+    let mut would_delete = deleted_absent.clone();
+    match action {
+        HistoryAction::StageDeletion => {
+            would_delete.push(HISTORY_DB_DOCUMENT.to_string());
+            if prior_pending.is_some() {
+                would_delete.push(crate::history::PENDING_RESTORE_FILE.to_string());
+            }
+        }
+        HistoryAction::ClearPending if prior_pending.is_some() => {
+            would_delete.push(crate::history::PENDING_RESTORE_FILE.to_string());
+        }
+        _ => {}
+    }
     Ok(RestoreReport {
+        declared_mode: backup.mode.clone(),
+        effectively_redacted: backup.effectively_redacted(),
+        complete: backup.complete,
+        history_included: backup.history_db.is_some(),
+        omissions: backup.omissions(),
+        would_delete,
         written: written
             .iter()
             .filter(|w| w.text.is_some())
@@ -3132,7 +3212,7 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                         || path.chars().any(|c| c.is_control())
                 }) {
                     return Err(
-                        "invalid provider connections document: chat_path traversal".into(),
+                        "invalid provider connections document: chat_path traversal".into()
                     );
                 }
             }
@@ -3141,8 +3221,7 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
         "provider-connection-extras.json" => {
             let rows = serde_json::from_str::<std::collections::HashMap<
                 String,
-                crate::server::providers_admin::ConnectionExtras,
-            >>(text)
+                crate::server::providers_admin::ConnectionExtras>,>(text)
             .map_err(|e| format!("invalid connection extras document: {e}"))?;
             // A masked header value in a restore would overwrite the real
             // secret with its own mask, exactly as in the extras PUT.
@@ -3174,16 +3253,18 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
         }
         "proxies.json" => crate::server::proxies_admin::validate_store_document(text)
             .map_err(|e| format!("invalid proxies document: {e}")),
+        // Owner validators, not parse-only: a document the owner
+        // would reject or salvage-drop at load (bad pool, anchor,
+        // unit rate; bogus redaction mode/storage/ttl) must fail
+        // inspect/dry-run here, not restore and then degrade.
         "quota-limits.json" => {
-            serde_json::from_str::<crate::router::quota::QuotaLimits>(text)
-                .map(|_| ())
+            let doc = serde_json::from_str::<crate::router::quota::QuotaLimits>(text)
+                .map_err(|e| format!("invalid quota limits document: {e}"))?;
+            doc.validate()
                 .map_err(|e| format!("invalid quota limits document: {e}"))
         }
-        "secret-redaction.json" => {
-            serde_json::from_str::<crate::server::secret_redaction::SecretRedactionConfig>(text)
-                .map(|_| ())
-                .map_err(|e| format!("invalid secret-redaction document: {e}"))
-        }
+        "secret-redaction.json" => crate::server::secret_redaction::validate_config_document(text)
+            .map_err(|e| format!("invalid secret-redaction document: {e}")),
         "custom-system-prompt.txt" => Ok(()),
         "model-capability-overrides.json" => {
             let rows: Vec<crate::server::capability_overrides::CapabilityOverride> =
@@ -3338,19 +3419,16 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
             .map_err(|e| format!("invalid selection-affinity document: {e}")),
         "opencode-free.json" => crate::opencode_free::validate_cache_document(text)
             .map_err(|e| format!("invalid opencode-free document: {e}")),
-        "opencode-free-budget.json" => {
+        "opencode-free-budget.json" =>
             crate::opencode_free_budget::validate_budget_document(text)
-                .map_err(|e| format!("invalid opencode-free-budget document: {e}"))
-        }
-        "opencode-free-sessions.json" => {
+                .map_err(|e| format!("invalid opencode-free-budget document: {e}")),
+        "opencode-free-sessions.json" =>
             crate::opencode_free::validate_session_document(text)
-                .map_err(|e| format!("invalid opencode-free-sessions document: {e}"))
-        }
-        "aa-quality-budget.json" => {
+                .map_err(|e| format!("invalid opencode-free-sessions document: {e}")),
+        "aa-quality-budget.json" =>
             serde_json::from_str::<crate::aa_quality::Budget>(text)
                 .map(|_| ())
-                .map_err(|e| format!("invalid aa-quality-budget document: {e}"))
-        }
+                .map_err(|e| format!("invalid aa-quality-budget document: {e}")),
         "free-catalog-sync.json" => {
             serde_json::from_str::<crate::free_catalog_sync::SyncState>(text)
                 .map(|_| ())
@@ -3368,13 +3446,12 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        "upstream-quota-anchors.json" => {
+        "upstream-quota-anchors.json" =>
             serde_json::from_str::<
                 std::collections::BTreeMap<String, crate::upstream_quota::Anchor>,
             >(text)
             .map(|_| ())
-            .map_err(|e| format!("invalid upstream-quota-anchors document: {e}"))
-        }
+            .map_err(|e| format!("invalid upstream-quota-anchors document: {e}")),
         other => Err(format!("unknown tracked file \"{other}\"")),
     }
 }
@@ -3386,8 +3463,16 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
 /// matters because that is the file that must be handled carefully.
 pub fn suggested_filename(backup: &Backup) -> String {
     let stamp = format_utc_stamp(backup.created_at_ms);
-    let suffix = if backup.effectively_redacted() { "" } else { "-full" };
-    format!("omniroute-backup-{stamp}{suffix}.json")
+    // Name both axes: full-vs-redacted (secrets inside) and
+    // filtered-vs-complete (a filtered file is not a full-state
+    // recovery point, and its name must not imply one).
+    let full = if backup.effectively_redacted() {
+        ""
+    } else {
+        "-full"
+    };
+    let filtered = if backup.complete { "" } else { "-filtered" };
+    format!("omniroute-backup-{stamp}{full}{filtered}.json")
 }
 
 /// `1700000000000` → `20231114-221320`. Derived without a date crate: the
@@ -3413,6 +3498,10 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub struct BackupSummary {
     pub format_version: u32,
     pub mode: String,
+    /// Declared mode, named as declared: `mode` in an uploaded
+    /// file is attacker-controlled text, `effectively_redacted`
+    /// is the verdict every gate uses.
+    pub declared_mode: String,
     /// Redacted by declaration or masked content; `mode` alone is
     /// declared text and can lie in an uploaded file.
     pub effectively_redacted: bool,
@@ -3438,6 +3527,11 @@ pub struct BackupSummary {
     pub history_included: bool,
     /// What this backup does not carry, in plain words.
     pub omissions: Vec<String>,
+    /// Every secret-flagged tracked document (the backend's list,
+    /// so the dashboard never hardcodes a stale subset) and the
+    /// credential subset a redacted restore preserves whole.
+    pub secret_documents: Vec<String>,
+    pub credential_documents: Vec<String>,
 }
 
 /// One row of [`BackupSummary`].
@@ -3450,6 +3544,10 @@ pub struct DocumentSummary {
     /// recorded absent (a deletion instruction when complete).
     pub state: String,
     pub bytes: usize,
+    /// Secret-flagged tracked document / credential document
+    /// preserved whole by a redacted restore.
+    pub secret: bool,
+    pub credential: bool,
 }
 
 impl Backup {
@@ -3465,27 +3563,18 @@ impl Backup {
         // (`present: false` with content, `present: true` without)
         // are refused instead of being flipped to whichever state
         // their content suggested.
-        if self.format_version == 0 || self.format_version > FORMAT_VERSION {
-            return Err(format!(
-                "unsupported backup format version {} (this build reads 1..={FORMAT_VERSION})",
-                self.format_version
-            ));
-        }
-        if self.mode != "redacted" && self.mode != "full" {
-            return Err(format!("unknown backup mode \"{}\"", self.mode));
-        }
-        reject_unknown_entries(self)?;
+        self.check_provenance()?;
         // Seed session ids from this snapshot's own memo, not only
         // live memory: a non-`ses_` warm id from another host,
         // embedded in another document of the same snapshot, is
         // unknown to this process.
         let seeded = match self.file(SESSION_DOCUMENT) {
-            Some(entry) if entry.present => extract_session_ids(
-                entry.json.as_deref().unwrap_or_default(),
+            Some(entry) if entry.present => { extract_session_ids(
+                entry.json.as_deref().unwrap_or_default()
             )
-            .map_err(|e| {
-                format!("refusing redacted copy: cannot seed session ids: {e}")
-            })?,
+            .map_err(|e|
+                format!("refusing redacted copy: cannot seed session ids: {e}"))?
+            }
             _ => Vec::new(),
         };
         let _known_sessions = KnownSessionIdsGuard::install_with(seeded);
@@ -3510,12 +3599,11 @@ impl Backup {
                         redact_document(tracked.name, text)?
                     } else if !tracked.text {
                         let mut value: serde_json::Value =
-                            serde_json::from_str(text).map_err(|e| {
+                            serde_json::from_str(text).map_err(|e|
                                 format!(
                                     "{} is not valid JSON ({e})",
                                     tracked.name
-                                )
-                            })?;
+                                ))?;
                         redact_credential_shaped(&mut value);
                         finish_redaction(&value)?
                     } else {
@@ -3562,12 +3650,15 @@ impl Backup {
                         .and_then(|e| e.json.as_deref())
                         .map(|s| s.len())
                         .unwrap_or(0),
+                    secret: tracked.secret,
+                    credential: CREDENTIAL_DOCUMENTS.contains(&tracked.name),
                 }
             })
             .collect();
         BackupSummary {
             format_version: self.format_version,
             mode: self.mode.clone(),
+            declared_mode: self.mode.clone(),
             effectively_redacted: self.effectively_redacted(),
             created_at_ms: self.created_at_ms,
             app_version: self.app_version.clone(),
@@ -3579,6 +3670,11 @@ impl Backup {
             complete: self.complete,
             history_included: self.history_db.is_some(),
             omissions: self.omissions(),
+            secret_documents: secret_document_names(),
+            credential_documents: CREDENTIAL_DOCUMENTS
+                .iter()
+                .map(|n| n.to_string())
+                .collect(),
             documents,
         }
     }
@@ -3681,7 +3777,7 @@ mod backup_tests {
             ("api-keys.json", API_KEYS_JSON),
             ("dashboard-auth.json", AUTH_JSON),
             ("custom-system-prompt.txt", "be terse"),
-            ("proxies.json", r#"{"proxies":[{"id":"p1","kind":"http","url":"http://proxyuser:proxypass@proxy.internal:8080","username":"proxyuser","password":"proxypass","enabled":true}]}"#),
+            ("proxies.json", r#"{"proxies":[{"id":"p1","kind":"http","url":"http://proxyuser:proxypass@proxy.internal:8080","username":"proxyuser","password":"proxypass","enabled":true}]}"#,),
         ]);
         let backup = export(source.path(), true).unwrap();
         // Live target with its own credentials: a redacted restore
@@ -3858,7 +3954,7 @@ mod backup_tests {
         let big = backup_with(vec![BackupFile {
             name: "combos.json".into(),
             json: Some(
-                serde_json::json!([{"id":"c1","name":"a","providers":steps}]).to_string(),
+                serde_json::json!([{"id":"c1","name":"a","providers":steps}]).to_string()
             ),
             present: true,
         }]);
@@ -3908,9 +4004,9 @@ mod backup_tests {
         let source = data_dir_with(&[
             ("quota-usage.json", r#"{"saved_at_ms":1,"accounts":{}}"#),
             ("upstream-quota-anchors.json", "{}"),
-            ("provider-credentials.json", r#"{"openai":{"api_key":"sk-canary-credential"}}"#),
+            ("provider-credentials.json", r#"{"openai":{"api_key":"sk-canary-credential"}}"#,),
             ("api-keys.ever-configured", "1\n"),
-            ("dashboard-sessions.json", r#"{"record":"x","sessions":{"tok":1}}"#),
+            ("dashboard-sessions.json", r#"{"record":"x","sessions":{"tok":1}}"#,),
             ("secret-redaction-vault.json", "{}"),
             ("model-catalog.json", "{}"),
         ]);
@@ -3944,7 +4040,7 @@ mod backup_tests {
             .unwrap();
         assert!(!creds.contains("sk-canary-credential"), "{creds}");
         let target = data_dir_with(&[
-            ("quota-usage.json", r#"{"saved_at_ms":2,"accounts":{"stale":{}}}"#),
+            ("quota-usage.json", r#"{"saved_at_ms":2,"accounts":{"stale":{}}}"#,),
             ("dashboard-sessions.json", "keep-me"),
         ]);
         let empty_source = tempfile::tempdir().unwrap();
@@ -4078,7 +4174,7 @@ mod backup_tests {
     #[test]
     fn redacted_export_strips_username_query_and_unknown_secrets() {
         let source = data_dir_with(&[
-            ("provider-connections.json", r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary&x=1","enabled":true,"custom":{"username":"usercanary","webhook_secret":"hookcanary","note":"Bearer bearercanary","tokens":["tokenscanary"],"auth":{"value":"authvaluecanary"},"session_id":"sessioncanary","cookie":"cookiecanary","jwt":"jwtcanary","bearer":"bearervaluecanary","signature":"signaturecanary"}}]"#),
+            ("provider-connections.json", r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary&x=1","enabled":true,"custom":{"username":"usercanary","webhook_secret":"hookcanary","note":"Bearer bearercanary","tokens":["tokenscanary"],"auth":{"value":"authvaluecanary"},"session_id":"sessioncanary","cookie":"cookiecanary","jwt":"jwtcanary","bearer":"bearervaluecanary","signature":"signaturecanary"}}]"#,)
         ]);
         let backup = export(source.path(), true).unwrap();
         let blob = backup.files.iter().filter_map(|f| f.json.as_deref()).collect::<Vec<_>>().join("\n");
@@ -4217,10 +4313,10 @@ mod backup_tests {
     #[test]
     fn redacted_export_fails_closed_on_corrupt_or_misshapen_secret_documents() {
         for (name, text) in [
-            ("provider-connections.json", "[{\"api_key\":\"canary-truncated\""),
-            ("provider-connections.json", "{\"api_key\":\"canary-shape\"}"),
+            ("provider-connections.json", "[{\"api_key\":\"canary-truncated\"",),
+            ("provider-connections.json", "{\"api_key\":\"canary-shape\"}",),
             ("provider-connections.json", "[{\"api_key\":123}]"),
-            ("provider-connections.json", "[{\"oauth\":\"canary-oauth\"}]"),
+            ("provider-connections.json", "[{\"oauth\":\"canary-oauth\"}]",),
             ("provider-connection-extras.json", "[\"canary-extras\"]"),
             ("api-keys.json", "{\"key\":\"canary-key\"}"),
             ("dashboard-auth.json", "[\"canary-auth\"]"),
@@ -4418,7 +4514,7 @@ mod backup_tests {
         let target = tempfile::tempdir().unwrap();
         restore(target.path(), &backup, false).unwrap();
         let doc: crate::server::settings::Settings =
-            serde_json::from_str(&std::fs::read_to_string(target.path().join("settings.json")).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(target.path().join("settings.json")).unwrap(),)
                 .unwrap();
         assert!(doc.security.cors_allowed_origins.is_empty());
         assert!(!doc.security.show_full_api_keys);
@@ -4427,7 +4523,7 @@ mod backup_tests {
         let target = data_dir_with(&[("settings.json", local)]);
         restore(target.path(), &backup, false).unwrap();
         let doc: crate::server::settings::Settings =
-            serde_json::from_str(&std::fs::read_to_string(target.path().join("settings.json")).unwrap())
+            serde_json::from_str(&std::fs::read_to_string(target.path().join("settings.json")).unwrap(),)
                 .unwrap();
         assert_eq!(doc.security.cors_allowed_origins, vec!["https://mine.example".to_string()]);
     }
@@ -4517,7 +4613,7 @@ mod backup_tests {
         let proxies = r#"{"proxies":[{"id":"p1","kind":"http","url":"http://user:canary-proxy-pass@proxy.internal:3128","username":"canary-user","password":"canary-pass","relay_token":"canary-relay","enabled":true}],"provider_proxies":{"openai":"p1"},"upstream":{"enabled":true,"proxy_id":"p1"}}"#;
         let dir = data_dir_with(&[
             ("proxies.json", proxies),
-            ("quota-limits.json", r#"{"providerDefaults":{},"accounts":{},"queueWaitMs":5000}"#),
+            ("quota-limits.json", r#"{"providerDefaults":{},"accounts":{},"queueWaitMs":5000}"#,),
             ("custom-system-prompt.txt", "be terse"),
         ]);
         let redacted = export(dir.path(), true).unwrap();
@@ -4527,7 +4623,7 @@ mod backup_tests {
             .filter_map(|f| f.json.as_deref())
             .collect::<Vec<_>>()
             .join("\n");
-        for canary in ["canary-proxy-pass", "canary-user", "canary-pass", "canary-relay"] {
+        for canary in ["canary-proxy-pass", "canary-user", "canary-pass", "canary-relay",] {
             assert!(!blob.contains(canary), "{canary} leaked");
         }
         assert!(!blob.contains("be terse"), "custom prompt must not leak in redacted export");
@@ -4535,7 +4631,7 @@ mod backup_tests {
         let full = export(dir.path(), false).unwrap();
         let target = tempfile::tempdir().unwrap();
         restore(target.path(), &full, false).unwrap();
-        for name in ["proxies.json", "quota-limits.json", "custom-system-prompt.txt"] {
+        for name in ["proxies.json", "quota-limits.json", "custom-system-prompt.txt",] {
             assert_eq!(
                 std::fs::read_to_string(target.path().join(name)).unwrap(),
                 std::fs::read_to_string(dir.path().join(name)).unwrap(),
@@ -4573,9 +4669,14 @@ mod backup_tests {
         };
         assert_eq!(
             suggested_filename(&backup),
-            "omniroute-backup-20231114-221320.json"
+            "omniroute-backup-20231114-221320-filtered.json"
         );
         backup.mode = "full".into();
+        assert_eq!(
+            suggested_filename(&backup),
+            "omniroute-backup-20231114-221320-full-filtered.json"
+        );
+        backup.complete = true;
         assert_eq!(
             suggested_filename(&backup),
             "omniroute-backup-20231114-221320-full.json"
@@ -4670,7 +4771,7 @@ mod backup_tests {
         });
         redact_credential_shaped(&mut value);
         let text = value.to_string();
-        for canary in ["livecanary", "bearercanary", "subcanary", "918273", "dsncanary", "hunter2"] {
+        for canary in ["livecanary", "bearercanary", "subcanary", "918273", "dsncanary", "hunter2",] {
             assert!(!text.contains(canary), "{text}");
         }
         assert_eq!(mask("hunter2"), "****");
@@ -4921,7 +5022,7 @@ mod backup_tests {
             ("provider-prefixes.json", r#"{"openai":"auto"}"#),
             ("provider-prefixes.json", r#"{"openai":"Bad Prefix"}"#),
             ("free-catalog-local.json", r#"{"schemaVersion":99}"#),
-            ("free-catalog-onboarding.json", r#"{"schemaVersion":99,"connections":{}}"#),
+            ("free-catalog-onboarding.json", r#"{"schemaVersion":99,"connections":{}}"#,),
             (
                 "free-catalog-onboarding.json",
                 r#"{"schemaVersion":1,"connections":{"conn-1":{"catalogProvider":"cf"}}}"#,
@@ -5088,7 +5189,7 @@ mod backup_tests {
         // Live database untouched until boot; staged file is valid.
         assert!(!target.path().join("history.db").exists());
         let staged = std::fs::read(
-            target.path().join(crate::history::PENDING_RESTORE_FILE),
+            target.path().join(crate::history::PENDING_RESTORE_FILE)
         )
         .unwrap();
         assert_eq!(
@@ -5177,8 +5278,8 @@ mod backup_tests {
         // ses_ embedded in a note, a map key, and a URL path — not
         // just whole-string values (Eli major canaries).
         let source = data_dir_with(&[
-            ("combos.json", r#"[{"id":"c1","name":"lane ses_notecanary123 was warm","providers":["p/m"],"note_key-ses_keycanary123":"x"}]"#),
-            ("provider-connections.json", r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/ses_urlcanary123/v1","enabled":true,"note":"see sess_dashboardcanary1234567890 end"}]"#),
+            ("combos.json", r#"[{"id":"c1","name":"lane ses_notecanary123 was warm","providers":["p/m"],"note_key-ses_keycanary123":"x"}]"#,),
+            ("provider-connections.json", r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/ses_urlcanary123/v1","enabled":true,"note":"see sess_dashboardcanary1234567890 end"}]"#,),
         ]);
         let redacted = export(source.path(), true).unwrap();
         let blob = redacted
@@ -5187,7 +5288,7 @@ mod backup_tests {
             .filter_map(|f| f.json.as_deref())
             .collect::<Vec<_>>()
             .join("\n");
-        for canary in ["ses_notecanary123", "ses_keycanary123", "ses_urlcanary123", "sess_dashboardcanary1234567890"] {
+        for canary in ["ses_notecanary123", "ses_keycanary123", "ses_urlcanary123", "sess_dashboardcanary1234567890",] {
             assert!(!blob.contains(canary), "{canary} leaked: {blob}");
         }
         assert!(blob.contains("was warm"), "surrounding note survives: {blob}");
@@ -5227,7 +5328,7 @@ mod backup_tests {
             std::fs::create_dir_all(source.path().join("real")).unwrap();
             std::os::unix::fs::symlink(
                 source.path().join("real"),
-                source.path().join("linkdir"),
+                source.path().join("linkdir")
             )
             .unwrap();
             assert!(
@@ -5367,6 +5468,137 @@ mod backup_tests {
     }
 
     #[test]
+    fn block4_backup_catalogue_family_yaml_corpus() {
+        // Eli BLOCK4 S1/S2/S3/S5 + majors, backup side: same
+        // family/YAML/encoded spellings, one embedded catalogue
+        // (JWT/PEM/sk_live/npm), numeric generic.
+        let canary = "Canary9f8e7d6c5b4a3210";
+        for name in [
+            "x-auth",
+            "my_auth",
+            "x-login",
+            "x-salt",
+            "x-hmac",
+            "backup_codes",
+            "codes",
+            "pins",
+            "pass",
+            "db_pass",
+            "mnemonic",
+            "seed_phrase",
+            "csrf",
+        ] {
+            let mut doc = serde_json::json!({ name: canary });
+            redact_credential_shaped(&mut doc);
+            assert!(
+                !doc.to_string().contains(canary),
+                "structured {name}: {doc}"
+            );
+            let masked = mask_embedded_secrets(&format!("{name}={canary}"));
+            assert!(!masked.contains(canary), "embedded {name}: {masked}");
+        }
+        for spelling in [
+            format!("tokens:\n- {canary}\n- othercanary123"),
+            format!("auth:\n  value: {canary}\nother: 1"),
+            format!("api_key: # set this\n  {canary}"),
+            format!("api_key: |\n  {canary}\n  secondline123"),
+            format!("\"api key\": \"{canary}\""),
+            format!("api_keys[0]={canary}"),
+            format!("api%5Fkey={canary}"),
+            format!("api_key=\"<{canary}>\""),
+            format!("api_key=<{canary}>"),
+            "api_key=abc123".to_string(),
+            format!("password=Canary9f;8e7d6c"),
+        ] {
+            let masked = mask_embedded_secrets(&spelling);
+            for gone in [
+                canary,
+                "othercanary123",
+                "secondline123",
+                "abc123",
+                "8e7d6c",
+            ] {
+                assert!(!masked.contains(gone), "backup {spelling:?} -> {masked}");
+            }
+        }
+        // One catalogue with redaction detection.
+        let jwt =
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJjYW5hcnkxMjM0NTY3ODkwIn0.signaturecanary1234567890";
+        let pem = "-----BEGIN PRIVATE KEY-----\ncanarype mbase64line1234567890\n-----END PRIVATE KEY-----";
+        for spelling in [
+            format!("note {jwt} end"),
+            format!("note {pem} end"),
+            "note sk_live_canary1234567890abcd end".to_string(),
+            "note rk_test_canary1234567890abcd end".to_string(),
+            format!("note npm_{} end", "canary1234567890".repeat(2) + "abcd"),
+            "note hf_canary1234567890abcd end".to_string(),
+        ] {
+            let masked = mask_embedded_secrets(&spelling);
+            for gone in [
+                "signaturecanary",
+                "canarype",
+                "sk_live_canary",
+                "rk_test_canary",
+                "npm_canary",
+                "hf_canary",
+            ] {
+                assert!(!masked.contains(gone), "catalogue {spelling:?} -> {masked}");
+            }
+        }
+        assert!(
+            !mask_embedded_secrets("Bearer bearercanary").contains("bearercanary"),
+            "short bearer in backup"
+        );
+        let mut doc = serde_json::json!([{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary123&x=1","enabled":true,"custom":{"username":"usercanary","webhook_secret":"hookcanary","note":"Bearer bearercanary123","tokens":["tokenscanary"],"auth":{"value":"authvaluecanary"},"session_id":"sessioncanary","cookie":"cookiecanary","jwt":"jwtcanary","bearer":"bearervaluecanary","signature":"signaturecanary"}}]);
+        redact_credential_shaped(&mut doc);
+        assert!(
+            !doc.to_string().contains("bearercanary"),
+            "structured note: {doc}"
+        );
+        let redacted = redact_connections(
+            r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary123&x=1","enabled":true,"custom":{"note":"Bearer bearercanary123"}}]"#,
+        )
+        .unwrap();
+        assert!(
+            !redacted.contains("bearercanary"),
+            "redact_connections: {redacted}"
+        );
+        let redacted = redact_connections(
+            r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary123&x=1","enabled":true,"custom":{"username":"usercanary","webhook_secret":"hookcanary","note":"Bearer bearercanary123","tokens":["tokenscanary"],"auth":{"value":"authvaluecanary"},"session_id":"sessioncanary","cookie":"cookiecanary","jwt":"jwtcanary","bearer":"bearervaluecanary","signature":"signaturecanary"}}]"#,
+        )
+        .unwrap();
+        assert!(
+            !redacted.contains("bearercanary"),
+            "redact_connections full: {redacted}"
+        );
+        let source = data_dir_with(&[(
+            "provider-connections.json",
+            r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary&x=1","enabled":true,"custom":{"username":"usercanary","webhook_secret":"hookcanary","note":"Bearer bearercanary123","tokens":["tokenscanary"],"auth":{"value":"authvaluecanary"},"session_id":"sessioncanary","cookie":"cookiecanary","jwt":"jwtcanary","bearer":"bearervaluecanary","signature":"signaturecanary"}}]"#,
+        )]);
+        let backup = export(source.path(), true).unwrap();
+        let blob = backup
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!blob.contains("bearercanary"), "export full: {blob}");
+        let mut doc = serde_json::json!({
+            "api_key": 123456789, "token": 987654321,
+            "session_window": 3600, "status_code": 200,
+            "base_url": "https://hooks.example/services/T12345678/pathcanary9f8e7d6c?x=1",
+        });
+        redact_credential_shaped(&mut doc);
+        let text = doc.to_string();
+        for gone in ["123456789", "987654321", "pathcanary9f8e7d6c"] {
+            assert!(!text.contains(gone), "backup numeric/url {gone}: {text}");
+        }
+        for kept in ["3600", "200", "hooks.example"] {
+            assert!(text.contains(kept), "kept {kept}: {text}");
+        }
+    }
+
+    #[test]
     fn mode_flipped_extras_and_egress_masks_are_treated_as_redacted() {
         // Extras mask under `value`, settings egress masks inside
         // the URL: neither key is credential-shaped, so the old
@@ -5474,7 +5706,7 @@ mod backup_tests {
         let filtered = export_filtered(
             source.path(),
             false,
-            Some(&["combos.json".to_string()]),
+            Some(&["combos.json".to_string()])
         )
         .unwrap();
         let target = tempfile::tempdir().unwrap();
@@ -5512,7 +5744,7 @@ mod backup_tests {
             let alias = format!("warm-{protected}.json");
             std::fs::hard_link(
                 source.path().join(protected),
-                source.path().join(&alias),
+                source.path().join(&alias)
             )
             .unwrap();
             assert!(
@@ -5576,7 +5808,7 @@ mod backup_tests {
                             if let Some(f) = state_file(
                                 "api-keys.json",
                                 cred_state,
-                                API_KEYS_JSON,
+                                API_KEYS_JSON
                             ) {
                                 files.push(f);
                             }
@@ -5777,7 +6009,7 @@ mod backup_tests {
     fn selective_history_from_mode_flipped_backup_is_refused() {
         let mut backup = backup_with(vec![BackupFile {
             name: "combos.json".into(),
-            json: Some(r#"[{"id":"c1","name":"x","providers":["p/m"],"description":"sk-****"}]"#.into()),
+            json: Some(r#"[{"id":"c1","name":"x","providers":["p/m"],"description":"sk-****"}]"#.into(),),
             present: true,
         }]);
         backup.history_db = Some(HistoryDbBackup {
@@ -5804,7 +6036,7 @@ mod backup_tests {
             },
             BackupFile {
                 name: "combos.json".into(),
-                json: Some(r#"[{"id":"c1","name":"lane warmcanary12345 was warm","providers":["p/m"]}]"#.into()),
+                json: Some(r#"[{"id":"c1","name":"lane warmcanary12345 was warm","providers":["p/m"]}]"#.into(),),
                 present: true,
             },
         ]);
@@ -5816,8 +6048,8 @@ mod backup_tests {
         // Filtered export that does not select the memo still seeds
         // from the memo on disk.
         let source = data_dir_with(&[
-            ("opencode-free-sessions.json", r#"{"memo":{},"warm":{"opencode-zen":["diskcanary12345"]}}"#),
-            ("combos.json", r#"[{"id":"c1","name":"lane diskcanary12345 was warm","providers":["p/m"]}]"#),
+            ("opencode-free-sessions.json", r#"{"memo":{},"warm":{"opencode-zen":["diskcanary12345"]}}"#,),
+            ("combos.json", r#"[{"id":"c1","name":"lane diskcanary12345 was warm","providers":["p/m"]}]"#,),
         ]);
         let filtered = export_filtered(source.path(), true, Some(&["combos.json".to_string()])).unwrap();
         let blob = filtered.files.iter().filter_map(|f| f.json.as_deref()).collect::<Vec<_>>().join("\n");
@@ -5890,5 +6122,317 @@ mod backup_tests {
         // A plain default memo still resolves.
         let source = data_dir_with(&[("opencode-free-sessions.json", r#"{"memo":{},"warm":{}}"#)]);
         assert!(session_document_path(source.path(), None).is_ok());
+    }
+
+    #[test]
+    fn block4_redacted_complete_requires_allow_redacted_matrix() {
+        // B1: declared-redacted and mode-flipped backups, complete
+        // or filtered, secret document present/absent/missing. A
+        // complete redacted restore deletes absent documents and
+        // clears a pending history restore, so it needs
+        // allow_redacted even when no secret document is present to
+        // trip the old present-only gate. A filtered restore of
+        // only non-secret documents stays allowed without the flag.
+        let states = [
+            DocumentState::Missing,
+            DocumentState::Absent,
+            DocumentState::Present,
+        ];
+        for flipped in [false, true] {
+            for complete in [false, true] {
+                for secret_state in states {
+                    let mut files = Vec::new();
+                    if let Some(f) = state_file("settings.json", secret_state, "{}") {
+                        files.push(f);
+                    }
+                    files.push(BackupFile {
+                        name: "combos.json".into(),
+                        json: Some(if flipped {
+                            r#"[{"id":"c1","name":"x","providers":["p/m"],"description":"sk-****"}]"#
+                        } else {
+                            "[]"
+                        }
+                        .into()),
+                        present: true,
+                    });
+                    let mut backup = backup_with(files);
+                    backup.mode = if flipped { "full" } else { "redacted" }.into();
+                    backup.complete = complete;
+                    assert!(backup.effectively_redacted());
+                    let ctx = format!(
+                        "flipped={flipped} complete={complete} secret={secret_state:?}"
+                    );
+                    let needs_flag =
+                        complete || secret_state == DocumentState::Present;
+                    assert_eq!(
+                        preview_backup(&backup, false, true).is_err(),
+                        needs_flag,
+                        "{ctx}: preview without allow_redacted"
+                    );
+                    assert!(
+                        preview_backup(&backup, true, true).is_ok(),
+                        "{ctx}: preview with allow_redacted"
+                    );
+                    // The real restore: refused cases must not delete
+                    // the absent secret document nor clear the
+                    // pending history restore.
+                    let target = data_dir_with(&[
+                        ("settings.json", "{}"),
+                        (crate::history::PENDING_RESTORE_FILE, "pending"),
+                    ]);
+                    let result = restore(target.path(), &backup, false);
+                    assert_eq!(result.is_err(), needs_flag, "{ctx}: restore");
+                    if needs_flag {
+                        assert!(
+                            target.path().join("settings.json").exists(),
+                            "{ctx}: refused restore deleted settings.json"
+                        );
+                        assert!(
+                            target
+                                .path()
+                                .join(crate::history::PENDING_RESTORE_FILE)
+                                .exists(),
+                            "{ctx}: refused restore cleared pending history"
+                        );
+                    }
+                }
+            }
+        }
+        // With the flag, the complete redacted restore does delete
+        // the absent (non-credential) secret document and clear the
+        // pending history restore, and the report names both.
+        let mut backup = backup_with(vec![
+            BackupFile {
+                name: "settings.json".into(),
+                json: None,
+                present: false,
+            },
+            BackupFile {
+                name: "combos.json".into(),
+                json: Some("[]".into()),
+                present: true,
+            },
+        ]);
+        backup.mode = "redacted".into();
+        backup.complete = true;
+        let target = data_dir_with(&[
+            ("settings.json", "{}"),
+            (crate::history::PENDING_RESTORE_FILE, "pending"),
+        ]);
+        let report = restore(target.path(), &backup, true).unwrap();
+        assert!(!target.path().join("settings.json").exists());
+        assert!(!target
+            .path()
+            .join(crate::history::PENDING_RESTORE_FILE)
+            .exists());
+        assert!(report.deleted_absent.contains(&"settings.json".to_string()));
+        assert!(report
+            .would_delete
+            .contains(&"settings.json".to_string()), "{report:?}");
+        assert!(report
+            .would_delete
+            .contains(&crate::history::PENDING_RESTORE_FILE.to_string()), "{report:?}");
+        assert!(report.effectively_redacted && report.complete);
+        assert_eq!(report.declared_mode, "redacted");
+        assert!(!report.omissions.is_empty());
+    }
+
+    #[test]
+    fn block4_owner_validators_gate_quota_limits_and_secret_redaction() {
+        // B3: parse-only validation let owner-invalid documents
+        // restore and then fail (or silently salvage) at load.
+        let quota_cases: &[(&str, bool)] = &[
+            (r#"{"providerDefaults":{},"accounts":{},"queueWaitMs":5000}"#, true),
+            // Duplicate pool id.
+            (r#"{"pools":[{"id":"p1","members":[{"connectionId":"a"}]},{"id":"p1","members":[{"connectionId":"b"}]}]}"#, false),
+            // Pool with no members.
+            (r#"{"pools":[{"id":"p1","members":[]}]}"#, false),
+            // Bad pool id shape.
+            (r#"{"pools":[{"id":"bad id!","members":[{"connectionId":"a"}]}]}"#, false),
+            // Anchor out of range.
+            (r#"{"accounts":{"a":{"rpm":5,"windows":{"rpm":{"fixed":{"anchorMinute":2000}}}}}}"#, false),
+            // Converted unit with a budget but no rate.
+            (r#"{"accounts":{"a":{"tpm":5,"unit":"usd"}}}"#, false),
+            // Non-positive conversion rate.
+            (r#"{"accounts":{"a":{"tpm":5,"unit":"usd","unitsPer1kTokens":-1}}}"#, false),
+        ];
+        for (text, valid) in quota_cases {
+            let backup = backup_with(vec![BackupFile {
+                name: "quota-limits.json".into(),
+                json: Some((*text).into()),
+                present: true,
+            }]);
+            assert_eq!(
+                preview_backup(&backup, false, false).is_ok(),
+                *valid,
+                "quota-limits {text}"
+            );
+        }
+        let redaction_cases: &[(&str, bool)] = &[
+            (r#"{"enabled":true,"mode":"vault","storage":"ram","vault_ttl_hours":24,"label_style":"generic"}"#, true),
+            (r#"{"mode":"bogus"}"#, false),
+            (r#"{"storage":"bogus"}"#, false),
+            (r#"{"vault_ttl_hours":0}"#, false),
+            (r#"{"vault_ttl_hours":721}"#, false),
+            (r#"{"label_style":"bogus"}"#, false),
+            (r#"{"overrides":{"key_1":{"mode":"bogus"}}}"#, false),
+            (r#"{"overrides":{"":{"mode":"vault"}}}"#, false),
+        ];
+        for (text, valid) in redaction_cases {
+            let backup = backup_with(vec![BackupFile {
+                name: "secret-redaction.json".into(),
+                json: Some((*text).into()),
+                present: true,
+            }]);
+            assert_eq!(
+                preview_backup(&backup, false, false).is_ok(),
+                *valid,
+                "secret-redaction {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn block4_misshapen_memo_seeding_fails_closed() {
+        // B4: every misshapen known memo shape must refuse a
+        // filtered redacted export (memo not selected) and a
+        // redacted copy, instead of seeding fewer ids and letting
+        // an embedded warm id ride out in another document.
+        let misshapen = [
+            r#"{"memo":"nope"}"#,
+            r#"{"memo":null}"#,
+            r#"{"memo":{"seed":{"session":42}}}"#,
+            r#"{"memo":{"seed":{}}}"#,
+            r#"{"memo":{"seed":"nope"}}"#,
+            r#"{"warm":"nope"}"#,
+            r#"{"warm":{"lane":"warmcanary12345"}}"#,
+            r#"{"warm":{"lane":[42]}}"#,
+            r#"{"warm_refusals":"nope"}"#,
+            r#"{"warm_refusals":{"lane":["warmcanary12345"]}}"#,
+            r#"{"warm_refusals":{"lane":{"warmcanary12345":"many"}}}"#,
+        ];
+        for memo in misshapen {
+            assert!(extract_session_ids(memo).is_err(), "extract {memo}");
+            let source = data_dir_with(&[
+                ("opencode-free-sessions.json", memo),
+                (
+                    "combos.json",
+                    r#"[{"id":"c1","name":"lane warmcanary12345 was warm","providers":["p/m"]}]"#,
+                ),
+            ]);
+            assert!(
+                export_filtered(source.path(), true, Some(&["combos.json".to_string()]))
+                    .is_err(),
+                "filtered redacted export with memo {memo}"
+            );
+            let backup = backup_with(vec![
+                BackupFile {
+                    name: "opencode-free-sessions.json".into(),
+                    json: Some(memo.into()),
+                    present: true,
+                },
+                BackupFile {
+                    name: "combos.json".into(),
+                    json: Some("[]".into()),
+                    present: true,
+                },
+            ]);
+            assert!(backup.redacted_copy().is_err(), "redacted copy {memo}");
+        }
+        // Well-shaped memo still seeds and exports.
+        let source = data_dir_with(&[
+            (
+                "opencode-free-sessions.json",
+                r#"{"memo":{"seedhash":{"session":"warmcanary12345","used_at_ms":1}},"warm":{"lane":["warmcanary12345"]},"warm_refusals":{"lane":{"warmcanary12345":2}}}"#,
+            ),
+            (
+                "combos.json",
+                r#"[{"id":"c1","name":"lane warmcanary12345 was warm","providers":["p/m"]}]"#,
+            ),
+        ]);
+        let filtered =
+            export_filtered(source.path(), true, Some(&["combos.json".to_string()])).unwrap();
+        let blob = filtered
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!blob.contains("warmcanary12345"), "{blob}");
+    }
+
+    #[test]
+    fn block4_filtered_unknown_mode_and_summary_provenance() {
+        // B6/B5: selective narrowing must not launder an unknown
+        // mode (or future format) into a servable backup, and the
+        // summary names declared vs effective plus the full
+        // secret-document set the dashboard used to hardcode.
+        for (mode, version) in [("banana", FORMAT_VERSION), ("full", FORMAT_VERSION + 1), ("redacted", 0)] {
+            let mut backup = backup_with(vec![BackupFile {
+                name: "combos.json".into(),
+                json: Some("[]".into()),
+                present: true,
+            }]);
+            backup.mode = mode.into();
+            backup.format_version = version;
+            assert!(
+                backup.filtered(&["combos.json".to_string()]).is_err(),
+                "filtered mode={mode} version={version}"
+            );
+            assert!(backup.check_provenance().is_err(), "provenance {mode} {version}");
+        }
+        let mut backup = backup_with(vec![BackupFile {
+            name: "combos.json".into(),
+            json: Some(
+                r#"[{"id":"c1","name":"x","providers":["p/m"],"description":"sk-****"}]"#.into(),
+            ),
+            present: true,
+        }]);
+        backup.complete = true;
+        let summary = backup.summary();
+        assert_eq!(summary.declared_mode, "full");
+        assert_eq!(summary.mode, "full");
+        assert!(summary.effectively_redacted);
+        assert!(summary.complete);
+        for secret in [
+            "settings.json",
+            "secret-redaction.json",
+            "custom-system-prompt.txt",
+            "provider-credentials.json",
+            "quota-usage.json",
+            "selection-affinity.json",
+            "opencode-free-sessions.json",
+            "discovered-providers.json",
+            "upstream-quota-anchors.json",
+        ] {
+            assert!(
+                summary.secret_documents.iter().any(|n| n == secret),
+                "secret_documents missing {secret}: {:?}",
+                summary.secret_documents
+            );
+            let row = summary
+                .documents
+                .iter()
+                .find(|d| d.name == secret)
+                .unwrap();
+            assert!(row.secret, "{secret} row secret flag");
+        }
+        assert!(summary
+            .credential_documents
+            .iter()
+            .any(|n| n == "api-keys.json"));
+        // Filename names filtered vs complete (this backup is
+        // effectively redacted, so no -full marker either way).
+        assert!(
+            !suggested_filename(&backup).contains("filtered"),
+            "{}",
+            suggested_filename(&backup)
+        );
+        backup.complete = false;
+        assert!(
+            suggested_filename(&backup).ends_with("-filtered.json"),
+            "{}",
+            suggested_filename(&backup)
+        );
     }
 }

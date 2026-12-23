@@ -46,25 +46,57 @@ pub fn combo_usage_json(
     // else the first config — later mirrors never dispatch nested.
     fn definitions_of(state: &AppState, name: &str, root: bool) -> Vec<Vec<ComboStep>> {
         let managed_steps = |combo: &crate::server::combos_admin::ManagedCombo| {
-            if !combo.targets.is_empty() {
-                combo
-                    .targets
-                    .iter()
-                    .map(|t| {
-                        (
-                            t.target.clone(),
-                            t.connection_id.clone(),
-                            t.allowed_connection_ids.clone(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            } else {
-                combo
-                    .providers
-                    .iter()
-                    .map(|spec| (spec.clone(), None, Vec::new()))
-                    .collect()
+            // Dispatch expands `providers`; `targets` are step
+            // metadata matched positionally by spec (stale or
+            // hand-edited mirrors diverge). Count the union:
+            // every provider spec with its matched target's
+            // restriction, plus unmatched targets (disabled-step
+            // delete-warning trail). Targets-only counting
+            // undercounted providers-only members.
+            let mut meta: std::collections::HashMap<
+                &str,
+                std::collections::VecDeque<usize>,
+            > = std::collections::HashMap::new();
+            for (index, target) in combo.targets.iter().enumerate() {
+                if target.enabled {
+                    meta.entry(target.target.as_str()).or_default().push_back(index);
+                }
             }
+            let mut matched = vec![false; combo.targets.len()];
+            let mut steps: Vec<ComboStep> = Vec::new();
+            for spec in &combo.providers {
+                let spec_name = spec
+                    .rsplit_once('=')
+                    .map(|(head, _)| head)
+                    .filter(|head| !head.is_empty())
+                    .unwrap_or(spec.as_str());
+                let target_index = meta
+                    .get_mut(spec.as_str())
+                    .and_then(|queue| queue.pop_front())
+                    .or_else(|| meta.get_mut(spec_name).and_then(|queue| queue.pop_front()));
+                match target_index {
+                    Some(index) => {
+                        matched[index] = true;
+                        let target = &combo.targets[index];
+                        steps.push((
+                            spec.clone(),
+                            target.connection_id.clone(),
+                            target.allowed_connection_ids.clone(),
+                        ));
+                    }
+                    None => steps.push((spec.clone(), None, Vec::new())),
+                }
+            }
+            for (index, target) in combo.targets.iter().enumerate() {
+                if !matched[index] && !target.target.trim().is_empty() {
+                    steps.push((
+                        target.target.clone(),
+                        target.connection_id.clone(),
+                        target.allowed_connection_ids.clone(),
+                    ));
+                }
+            }
+            steps
         };
         let config_steps = |combo: &crate::config::ComboConfig| {
             combo
@@ -241,12 +273,16 @@ pub fn combo_usage_json(
                             if pin_in_subset
                                 && restricted_ids.iter().any(|id| match connection_id {
                                     Some(wanted) => wanted == *id,
+                                    // Unknown id: account-level trail
+                                    // only. Counting it for every
+                                    // provider fabricated usage on
+                                    // providers it never named.
                                     None => match state.provider_connections.get(id) {
                                         Some(connection) => {
                                             state.resolve_provider_token(&connection.provider)
                                                 == provider
                                         }
-                                        None => true,
+                                        None => false,
                                     },
                                 })
                             {
@@ -7489,11 +7525,11 @@ mod combo_usage_tests {
                         connection: Option<&str>|
          -> bool {
             let pin_in_subset = pin.is_none_or(|pin| subset.is_empty() || subset.contains(&pin));
-            let restricted_hit = |ids: &[&str]| {
+            let restricted_hit = |ids: &[&str], unknown_counts: bool| {
                 pin_in_subset
                     && ids.iter().any(|id| match connection {
                         Some(wanted) => wanted == *id,
-                        None => known_provider(id).is_none_or(|p| p == provider),
+                        None => known_provider(id).map_or(unknown_counts, |p| p == provider),
                     })
             };
             match kind {
@@ -7509,11 +7545,11 @@ mod combo_usage_tests {
                         }
                         None => {
                             if let Some(pin) = pin {
-                                restricted_hit(&[pin])
+                                restricted_hit(&[pin], true)
                             } else if subset.is_empty() {
                                 true
                             } else {
-                                restricted_hit(subset)
+                                restricted_hit(subset, true)
                             }
                         }
                     }
@@ -7526,9 +7562,9 @@ mod combo_usage_tests {
                             free_member(provider)
                         }
                     } else if let Some(pin) = pin {
-                        restricted_hit(&[pin])
+                        restricted_hit(&[pin], false)
                     } else {
-                        restricted_hit(subset)
+                        restricted_hit(subset, false)
                     }
                 }
             }
@@ -7650,6 +7686,59 @@ mod combo_usage_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn combo_usage_counts_stale_targets_mirror_against_dispatch_providers() {
+        // Legacy/hand-edited row: dispatch expands `providers`
+        // (targets are metadata matched by spec), so a provider
+        // only in `providers` must count even when stale
+        // `targets` omit it, at root and nested. The matched
+        // target's pin still narrows its own spec; an unmatched
+        // disabled target still counts (delete-warning trail).
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Seed through combos.json + reload: write paths
+        // normalize the mirror away, disk load (legacy /
+        // hand-edited rows) does not.
+        std::fs::write(
+            dir.path().join("combos.json"),
+            serde_json::json!([
+                {
+                    "id": "stale-1", "name": "stale", "strategy": "priority",
+                    "providers": ["groq/llama", "openai/gpt-4o"],
+                    "targets": [
+                        {"target": "openai/gpt-4o", "enabled": true,
+                         "connectionId": "conn-a"},
+                        {"target": "anthropic/claude", "enabled": false,
+                         "connectionId": "conn-anth"}
+                    ],
+                    "enabled": true
+                },
+                {
+                    "id": "stale-2", "name": "stale-outer", "strategy": "priority",
+                    "providers": [],
+                    "targets": [{"target": "stale", "enabled": true}],
+                    "enabled": true
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        state.combos.reload();
+        for name in ["stale", "stale-outer"] {
+            assert!(combos_for(&state, "groq", None).contains(&name.into()), "{name} groq");
+            assert!(combos_for(&state, "openai", Some("conn-a")).contains(&name.into()), "{name} pin");
+            assert!(!combos_for(&state, "openai", Some("conn-b")).contains(&name.into()), "{name} pin narrows");
+            assert!(combos_for(&state, "anthropic", Some("conn-anth")).contains(&name.into()), "{name} disabled trail");
+        }
+        // Restricted auto with an unknown pin: account-level trail
+        // counts, provider-level must not count for every provider.
+        store(&state, "auto-unknown-pin", vec![target("auto/best", Some("conn-gone"), &[])]);
+        for provider in ["openai", "groq", "anthropic"] {
+            assert!(!combos_for(&state, provider, None).contains(&"auto-unknown-pin".into()), "{provider}");
+        }
+        assert!(combos_for(&state, "openai", Some("conn-gone")).contains(&"auto-unknown-pin".into()));
     }
 
     #[test]

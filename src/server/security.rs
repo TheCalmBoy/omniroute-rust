@@ -2068,6 +2068,10 @@ impl ApiKeyStore {
                     .unwrap_or_else(|| "api key store is read-only".to_string())
             ));
         }
+        // Writer gate across mutate+persist: a credential change
+        // racing a restore + reload must apply to the restored
+        // keys, never persist a pre-restore snapshot over them.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
         let backup = keys.clone();
         let Some(out) = apply(&mut keys) else {
@@ -2099,6 +2103,7 @@ impl ApiKeyStore {
         if self.write_blocked || self.read_only {
             return Ok(());
         }
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let keys = self.list();
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         self.persist_snapshot(&keys, generation)
@@ -2580,6 +2585,13 @@ impl ApiKeyStore {
     /// priced response. Best-effort: a persist failure is logged,
     /// not surfaced to the request that already completed.
     pub fn record_spend(&self, id: &str, cost_usd: Option<f64>) {
+        // Writer gate across snapshot+persist: spend settling
+        // during a restore + reload must charge the restored key
+        // set; ungated, its snapshot could land between the
+        // restore's file write and the reload and resurrect the
+        // pre-restore keys (generation ordering only drops it
+        // after the reload bumps the generation).
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let now = now_ms();
         let snapshot = {
             let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
@@ -2658,6 +2670,9 @@ impl ApiKeyStore {
     }
 
     fn touch_inner(&self, key: Option<&str>, id: Option<&str>, count: bool) {
+        // Same writer gate as record_spend: touch/record_request
+        // snapshots must not land over a restore in flight.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let now = now_ms() as u64;
         let snapshot = {
             let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
@@ -3923,6 +3938,58 @@ mod auth_tests {
         assert!(patched.daily_usage_limit_usd.is_none());
         assert!(patched.no_log);
         assert!(patched.usage_limit_enabled, "weekly limit remains");
+    }
+
+    #[test]
+    fn block4_spend_touch_flush_wait_for_restore_writer_gate() {
+        // B2: spend/touch/flush snapshots must not land between a
+        // restore's file write and its reload. While the gate is
+        // held they wait; after it they apply to the restored set.
+        let dir = tempdir().unwrap();
+        let store = std::sync::Arc::new(ApiKeyStore::new(dir.path()));
+        let created = store.create(
+            "capped", "default", Some("all"), vec![], vec![],
+            false, false, false, Some(100.0), None, false, None,
+        );
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let store = store.clone();
+            let id = created.id.clone();
+            let key = created.key.clone();
+            std::thread::spawn(move || {
+                store.record_spend(&id, Some(0.5));
+                store.touch(&key);
+                store.record_request(&id);
+                store.flush().unwrap();
+                let _ = tx.send(());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "spend/touch/flush must wait out a restore in flight"
+        );
+        // Simulate restore + reload under the gate: restored ledger
+        // starts at 10.0, and the waiting writers must charge it,
+        // not resurrect the pre-restore snapshot over it.
+        let mut restored = store.list();
+        restored[0].cost_usd = 10.0;
+        restored[0].daily_spent_usd = 10.0;
+        std::fs::write(
+            dir.path().join("api-keys.json"),
+            serde_json::to_string_pretty(&restored).unwrap(),
+        )
+        .unwrap();
+        store.reload();
+        drop(gate);
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        writer.join().unwrap();
+        let after = store.by_id(&created.id).unwrap();
+        assert!((after.cost_usd - 10.5).abs() < 1e-9, "cost {}", after.cost_usd);
+        assert_eq!(after.total_requests, 1);
+        let on_disk = ApiKeyStore::new(dir.path());
+        let disk = on_disk.by_id(&created.id).unwrap();
+        assert!((disk.cost_usd - 10.5).abs() < 1e-9, "disk cost {}", disk.cost_usd);
     }
 
     #[test]

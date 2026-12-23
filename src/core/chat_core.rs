@@ -1100,8 +1100,8 @@ fn paired_retry_after_ms(per_lane: &[(Option<i64>, Option<i64>)]) -> i64 {
     per_lane
         .iter()
         .filter_map(|(signal, internal)| match (signal, internal) {
-            (_, Some(0)) => Some(0),
             (Some(signal), Some(internal)) => Some((*signal).max(*internal)),
+            (None, Some(0)) => Some(0),
             (None, Some(internal)) => Some(*internal),
             (_, None) => None,
         })
@@ -2721,7 +2721,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     let mut lanes: Vec<(String, ApiError)> = Vec::new();
     // Upstream Retry-After signal per candidate index, paired with
     // that candidate's internal gate at terminal time.
-    // (candidate identity, lane quota key, signal ms): Retry-After
+    // (candidate identity, exact lane id incl. free bucket, signal ms): Retry-After
     // pairs a signal only with its own lane's gate.
     let mut lane_signals: Vec<(String, String, i64)> = Vec::new();
     let mut last_account_label: Option<String> = None;
@@ -2754,6 +2754,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Same-candidate retries already spent, per candidate index.
     let mut retries_done = vec![0u32; candidates.len()];
 
+    // One reserve for the whole request: lane truth at dispatch
+    // and terminal Retry-After judge the same tokens (terminal
+    // truth with a 1-token reserve read exhausted lanes as
+    // serviceable and dropped Retry-After).
+    let reserved_tokens = {
+        let prompt = req_body_tokens(&req);
+        match crate::translate::helpers::request_output_tokens(&req.body) {
+            Some(output) => TokenReserve::declared(prompt, output.max(0) as u64),
+            None => TokenReserve::assumed(prompt, 4096),
+        }
+    };
     // pass 0 = normal dispatch; pass 1 = half-open probe (one candidate per
     // soft-skipped provider) run after every candidate of pass 0 failed.
     'passes: for pass in 0..2usize {
@@ -2768,10 +2779,23 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // A queue, not a plain iteration: a retryable failure with retry
         // budget left re-queues the same candidate at the front (marked
         // `is_retry`, which bypasses the cooldown that failure recorded).
+        // Reserve last (stable): a quota-only candidate declared
+        // before its normal sibling unlocks only after that
+        // sibling exhausts quota later in this same request;
+        // in declared order it was held and never revisited.
+        let reserve_flags: Vec<bool> = candidates.iter().map(|c| c.quota_only).collect();
         let mut queue: std::collections::VecDeque<(usize, bool)> =
-            (0..candidates.len()).map(|index| (index, false)).collect();
+            combo::quota_only_last_order(&reserve_flags)
+                .into_iter()
+                .map(|index| (index, false))
+                .collect();
         while let Some((cand_idx, is_retry)) = queue.pop_front() {
             let cand = &candidates[cand_idx];
+            // RAII probe claim: every exit from this iteration
+            // (local refusal, cancellation, outcome) releases
+            // exactly this candidate's claim.
+            let mut _probe_claim: Option<crate::router::circuit::ProbeClaim> = None;
+            let mut rate_permit: Option<crate::router::rate::RatePermit> = None;
             // Re-authorize per dispatch: a key revoked/disabled/expired
             // mid-request must not keep dispatching fallback attempts,
             // and a provider list tightened mid-request must not keep
@@ -2838,13 +2862,6 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // request's real token reserve: disposition, draw
             // filter, affinity eligibility and skip wording all
             // derive from it. Gates are never mixed across lanes.
-            let reserved_tokens = {
-                let prompt = req_body_tokens(&req);
-                match crate::translate::helpers::request_output_tokens(&req.body) {
-                    Some(output) => TokenReserve::declared(prompt, output.max(0) as u64),
-                    None => TokenReserve::assumed(prompt, 4096),
-                }
-            };
             let truth =
                 combo::candidate_truth_with_reserve(&state, cand, Some(reserved_tokens));
             let allowed_lane_ids: Vec<String>;
@@ -2875,12 +2892,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // identity across all concurrent requests, not one
                 // per request and not one per provider/model (a
                 // sibling pin's probe is its own).
-                if !state.circuits.try_claim_probe(&truth.id) {
-                    skipped.push(format!(
-                        "{}/{} (half-open probe already in flight)",
-                        cand.provider, cand.model
-                    ));
-                    continue;
+                match state.circuits.try_claim_probe_guard(&truth.id) {
+                    Some(guard) => _probe_claim = Some(guard),
+                    None => {
+                        skipped.push(format!(
+                            "{}/{} (half-open probe already in flight)",
+                            cand.provider, cand.model
+                        ));
+                        continue;
+                    }
                 }
                 probed_candidates.push(truth.id.clone());
             } else if is_retry {
@@ -2918,18 +2938,23 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // Local quota exhaustion is quota exhaustion:
                         // it names the terminal 429 and unlocks a
                         // quota-only reserve, exactly as an upstream
-                        // quota verdict does.
-                        if let Some(earliest) = truth.earliest_lane() {
+                        // quota verdict does. Scan EVERY lane
+                        // component: the earliest lane's binding
+                        // reason masked quota behind saturation /
+                        // circuit siblings.
+                        if let Some((wait, reason, limit)) = truth.quota_verdict() {
+                            quota_gate.note_exhausted(
+                                wait.max(1) as u64,
+                                if reason == "free-lane-budget" {
+                                    "free-lane-budget"
+                                } else {
+                                    limit.unwrap_or("quota")
+                                },
+                            );
+                            quota_seen = true;
+                        } else if let Some(earliest) = truth.earliest_lane() {
                             let wait = earliest.wait_ms().max(1) as u64;
                             match earliest.reason() {
-                                Some("quota-exhausted") => {
-                                    quota_gate.note_exhausted(wait, earliest.binding().and_then(|c| c.limit).unwrap_or("quota"));
-                                    quota_seen = true;
-                                }
-                                Some("free-lane-budget") => {
-                                    quota_gate.note_exhausted(wait, "free-lane-budget");
-                                    quota_seen = true;
-                                }
                                 Some("subscription-quota") if earliest.wait_ms() > 0 => {
                                     quota_seen = true;
                                 }
@@ -2960,7 +2985,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // limiter entirely. Lane truth already judged the
             // queue wait; this takes the actual slot.
             if !probe && state.config.rate_auto_enable_api_key_providers && !entry.is_local {
-                let granted = state
+                rate_permit = state
                     .rate
                     .wait_permit(
                         &cand.provider,
@@ -2969,7 +2994,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         ),
                     )
                     .await;
-                if !granted {
+                if rate_permit.is_none() {
                     quota_gate.note_exhausted(
                         state.rate.queue_wait_ms(&cand.provider).max(1),
                         "rpm",
@@ -2992,11 +3017,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // Probe takes a slot only if one is free now:
                     // re-queueing for another full max-wait doubled
                     // the client's 30s queue into 60s before the 429.
-                    let granted = state
+                    rate_permit = state
                         .rate
                         .wait_permit(&cand.provider, Duration::ZERO)
                         .await;
-                    if !granted {
+                    if rate_permit.is_none() {
                         quota_gate.note_exhausted(
                             state.rate.queue_wait_ms(&cand.provider).max(1),
                             "rpm",
@@ -3032,6 +3057,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 Option<crate::state::AccountCredential>,
                 TryResult,
                 Option<String>,
+                String,
             )> = None;
             // Fallback verdict for this candidate, snapshotted before
             // dispatch: anything already skipped/gated (`skipped`) or
@@ -3050,7 +3076,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 combo_eligible,
             };
             let outcome = if is_opencode_free_lane(&cand.provider, &cand.model) {
-                let (account, result) = try_free_lane_candidate(
+                let (account, result, bucket) = try_free_lane_candidate(
                     &state,
                     &req,
                     cand,
@@ -3076,7 +3102,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     (None, Some(tag)) => Some(tag.to_string()),
                     (decision, None) => decision.clone(),
                 };
-                AttemptOutcome::Dispatched(account, result, reason)
+                let lane_id = combo::lane_id_for(
+                    &account
+                        .as_ref()
+                        .map(|a| a.quota_key(&cand.provider))
+                        .unwrap_or_else(|| cand.provider.clone()),
+                    &account
+                        .as_ref()
+                        .map(|a| a.circuit_key(&cand.provider))
+                        .unwrap_or_else(|| cand.provider.clone()),
+                    bucket.as_deref(),
+                );
+                AttemptOutcome::Dispatched(account, result, reason, lane_id)
             } else {
                 // Rotation/queue budget counts lanes truth cleared,
                 // not raw accounts: a saturated cleared lane beside
@@ -3110,8 +3147,8 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         Admit::Ready(account, permit, reason) => (account, permit, reason),
                         Admit::NoAccount => {
                             break match last_try.take() {
-                                Some((account, result, reason)) => {
-                                    AttemptOutcome::Dispatched(account, result, reason)
+                                Some((account, result, reason, lane_id)) => {
+                                    AttemptOutcome::Dispatched(account, result, reason, lane_id)
                                 }
                                 // The first draw is never excluded, so this is the
                                 // "nothing to try here" case.
@@ -3238,14 +3275,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // account has refused, fall through to the next candidate
                         // so the chain keeps moving.
                         let Some(err) = quota_refusal(&out) else {
-                            break AttemptOutcome::Dispatched(
-                                account,
-                                out,
-                                Some(combined_selection_reason(
-                                    cand.decision_reason.as_deref(),
-                                    selection_reason.as_str(),
-                                )),
-                            );
+                            break {
+                                let lane_id = combo::lane_id_for(
+                                    &account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                    &account.as_ref().map(|a| a.circuit_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                    None,
+                                );
+                                AttemptOutcome::Dispatched(
+                                    account,
+                                    out,
+                                    Some(combined_selection_reason(
+                                        cand.decision_reason.as_deref(),
+                                        selection_reason.as_str(),
+                                    )),
+                                    lane_id,
+                                )
+                            };
                         };
                         let subscription = crate::oauth::is_subscription_provider(&cand.provider);
                         // A 429 answers this key, not the model: with a pool of
@@ -3271,14 +3316,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             401 | 402 | 403 | 404 | 408 | 409 | 500 | 502 | 503 | 504
                         ) && !no_redial_after_dispatch(err);
                         if !quota_retry && !auth_retry {
-                            break AttemptOutcome::Dispatched(
-                                account,
-                                out,
-                                Some(combined_selection_reason(
-                                    cand.decision_reason.as_deref(),
-                                    selection_reason.as_str(),
-                                )),
-                            );
+                            break {
+                                let lane_id = combo::lane_id_for(
+                                    &account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                    &account.as_ref().map(|a| a.circuit_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                    None,
+                                );
+                                AttemptOutcome::Dispatched(
+                                    account,
+                                    out,
+                                    Some(combined_selection_reason(
+                                        cand.decision_reason.as_deref(),
+                                        selection_reason.as_str(),
+                                    )),
+                                    lane_id,
+                                )
+                            };
                         }
                         // An OAuth refresh failure still rotates to a sibling,
                         // but records no verdict/cooldown here: the token
@@ -3352,17 +3405,36 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             || attempt_budget.exhausted()
                             || Instant::now() >= deadline
                         {
-                            break AttemptOutcome::Dispatched(
-                                account,
-                                out,
-                                Some(combined_selection_reason(
-                                    cand.decision_reason.as_deref(),
-                                    selection_reason.as_str(),
-                                )),
-                            );
+                            break {
+                                let lane_id = combo::lane_id_for(
+                                    &account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                    &account.as_ref().map(|a| a.circuit_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                    None,
+                                );
+                                AttemptOutcome::Dispatched(
+                                    account,
+                                    out,
+                                    Some(combined_selection_reason(
+                                        cand.decision_reason.as_deref(),
+                                        selection_reason.as_str(),
+                                    )),
+                                    lane_id,
+                                )
+                            };
                         }
                         out
                     };
+                    let lane_id = combo::lane_id_for(
+                        &account
+                            .as_ref()
+                            .map(|a| a.quota_key(&cand.provider))
+                            .unwrap_or_else(|| cand.provider.clone()),
+                        &account
+                            .as_ref()
+                            .map(|a| a.circuit_key(&cand.provider))
+                            .unwrap_or_else(|| cand.provider.clone()),
+                        None,
+                    );
                     last_try = Some((
                         account,
                         result,
@@ -3370,11 +3442,12 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             cand.decision_reason.as_deref(),
                             selection_reason.as_str(),
                         )),
+                        lane_id,
                     ));
                 };
                 outcome
             };
-            let (account, result, selection_reason) = match outcome {
+            let (account, result, selection_reason, dispatched_lane_id) = match outcome {
                 // A candidate whose every account is out of quota is skipped,
                 // never failed: the chain keeps walking, and only when nothing
                 // can serve does the request become a 429 carrying the earliest
@@ -3396,8 +3469,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // upstream verdict (the normal failure path below) instead
                     // of pretending this candidate never dispatched.
                     match last_try.take() {
-                        Some((account, result, reason)) => (account, result, reason),
-                        None => continue,
+                        Some((account, result, reason, lane_id)) => {
+                            (account, result, reason, lane_id)
+                        }
+                        None => {
+                            // Local refusal, never dispatched: the
+                            // rate slot is refunded exactly.
+                            if let Some(permit) = rate_permit.take() {
+                                permit.refund(&state.rate);
+                            }
+                            continue;
+                        }
                     }
                 }
                 AttemptOutcome::Undispatchable(reason) => {
@@ -3426,9 +3508,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         ),
                         },
                     });
+                    if let Some(permit) = rate_permit.take() {
+                        permit.refund(&state.rate);
+                    }
                     continue;
                 }
-                AttemptOutcome::Dispatched(account, result, reason) => (account, result, reason),
+                AttemptOutcome::Dispatched(account, result, reason, lane_id) => {
+                    (account, result, reason, lane_id)
+                }
             };
             // This candidate reached the upstream (or a sibling retry of it
             // did, via `last_try`): chain exhaustion must pass the upstream
@@ -3584,7 +3671,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         .filter(|ms| *ms > 0)
                         .max()
                     {
-                        lane_signals.push((cand.identity(), account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()), signal));
+                        lane_signals.push((cand.identity(), dispatched_lane_id.clone(), signal));
                     }
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
@@ -3651,7 +3738,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
                         let status = err.status;
                         if let Some(signal) = error_retry_after(&err) {
-                        lane_signals.push((cand.identity(), account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()), signal.as_millis() as i64));
+                        lane_signals.push((cand.identity(), dispatched_lane_id.clone(), signal.as_millis() as i64));
                     }
                     lanes.push((cand.provider.clone(), err.clone()));
                         last_err = Some(err);
@@ -3710,7 +3797,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         let failover = is_model_scoped_failure_bypass(&cand.provider, &entry, &err)
                             || request_error_failover(&err);
                         if let Some(signal) = error_retry_after(&err) {
-                        lane_signals.push((cand.identity(), account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()), signal.as_millis() as i64));
+                        lane_signals.push((cand.identity(), dispatched_lane_id.clone(), signal.as_millis() as i64));
                     }
                     lanes.push((cand.provider.clone(), err.clone()));
                         last_err = Some(err);
@@ -3805,7 +3892,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     let status = err.status;
                     let no_redial = no_redial_after_dispatch(&err);
                     if let Some(signal) = error_retry_after(&err) {
-                        lane_signals.push((cand.identity(), account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()), signal.as_millis() as i64));
+                        lane_signals.push((cand.identity(), dispatched_lane_id.clone(), signal.as_millis() as i64));
                     }
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
@@ -3947,12 +4034,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             if candidate.quota_only && !quota_seen {
                 continue;
             }
-            let truth = combo::candidate_truth(&state, candidate);
+            let truth =
+                combo::candidate_truth_with_reserve(&state, candidate, Some(reserved_tokens));
             for lane in &truth.lanes {
                 let signal = lane_signals
                     .iter()
-                    .filter(|(id, quota_key, _)| {
-                        id == &truth.id && quota_key == &lane.lane.quota_key
+                    .filter(|(id, lane_id, _)| {
+                        id == &truth.id && lane_id == &lane.lane.lane_id()
                     })
                     .map(|(_, _, ms)| *ms)
                     .filter(|ms| *ms > 0)
@@ -3965,7 +4053,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 per_lane.push((signal, internal));
             }
         }
-        paired_retry_after_ms(&per_lane)
+        let paired = paired_retry_after_ms(&per_lane);
+        if paired > 0 || status != 429 {
+            paired
+        } else {
+            // A 429 must carry Retry-After: fall back to the
+            // earliest known signal/gate rather than dropping
+            // the header when pairing found no promiseable lane.
+            lane_signals
+                .iter()
+                .map(|(_, _, ms)| *ms)
+                .filter(|ms| *ms > 0)
+                .min()
+                .or_else(|| quota_gate.earliest_ms().map(|ms| ms as i64))
+                .unwrap_or(1_000)
+        }
     };
     // One request-level line so an operator reading the journal can see the
     // outcome directly. Without it the failure is only visible as a trail of
@@ -4765,6 +4867,14 @@ impl QuotaDenial {
         self.exhausted.is_some() || self.busy_ms.is_some()
     }
 
+    fn earliest_ms(&self) -> Option<u64> {
+        match (self.exhausted.map(|(ms, _)| ms), self.busy_ms) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, busy) => busy,
+        }
+    }
+
     /// Operator-facing reason. Quota window names match the tracker's limit
     /// names (`rpm`, `tpm`, …), so a skip row and a `quota-limits.json` entry
     /// are the same word (`quotaSkipDiagnostics.ts:44-48@v3.8.55`).
@@ -4810,6 +4920,9 @@ enum AttemptOutcome {
         Option<crate::state::AccountCredential>,
         TryResult,
         Option<String>,
+        // Exact lane id (quota+circuit+free bucket) the signal
+        // from this dispatch pairs with at terminal time.
+        String,
     ),
     /// No attempt ran: every account of this candidate is out of quota, so the
     /// chain walks on instead of failing the request
@@ -5364,7 +5477,7 @@ async fn try_free_lane_candidate(
     affinity: &AffinityServeContext,
     // Lane ids lane truth cleared for this draw.
     allowed_lane_ids: &[String],
-) -> (Option<crate::state::AccountCredential>, TryResult) {
+) -> (Option<crate::state::AccountCredential>, TryResult, Option<String>) {
     use crate::opencode_free_budget::{self as budget, Begin};
 
     let mode = state.config.opencode_free_credential_mode;
@@ -5415,15 +5528,16 @@ async fn try_free_lane_candidate(
     let mut last_free_quota: Option<(ApiError, u128)> = None;
     let slot_deadline = Instant::now() + Duration::from_millis(budget::SLOT_WAIT_MS);
     let mut last_account: Option<crate::state::AccountCredential> = None;
+    let mut last_bucket: Option<String> = None;
     loop {
         if attempt_budget.exhausted() {
             if let Some((error, retry_after_ms)) = last_free_quota.take() {
-                return (last_account, TryResult::FreeQuota(error, retry_after_ms));
+                return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket);
             }
             if let Some(error) = last_egress_error.take() {
-                return (last_account, TryResult::Next(error));
+                return (last_account, TryResult::Next(error), last_bucket);
             }
-            return (last_account, TryResult::Next(attempt_budget_error()));
+            return (last_account, TryResult::Next(attempt_budget_error()), last_bucket);
         }
         match budget::begin(&credentials, &limits, &tried, now_ms()) {
             Begin::Ready(credential, guard) => {
@@ -5441,6 +5555,7 @@ async fn try_free_lane_candidate(
                         .begin_request_guard_for_model(&circuit_key, &cand.model),
                 );
                 last_account = credential.account.clone();
+                last_bucket = Some(credential.bucket.clone());
                 let result = try_candidate(
                     state,
                     req,
@@ -5517,6 +5632,7 @@ async fn try_free_lane_candidate(
                                                     egress: false,
                                                 },
                                             )),
+                                            last_bucket,
                                         )
                                     }
                                 };
@@ -5555,6 +5671,7 @@ async fn try_free_lane_candidate(
                                             return (
                                                 retry_account,
                                                 TryResult::Responded(response, usage, post),
+                                                last_bucket,
                                             );
                                         }
                                         TryResult::FreeQuota(next_error, next_retry) => {
@@ -5568,7 +5685,7 @@ async fn try_free_lane_candidate(
                                             retry_after_ms = next_retry;
                                             lane_session = warm;
                                         }
-                                        other => return (retry_account, other),
+                                        other => return (retry_account, other, last_bucket),
                                     }
                                 }
                             }
@@ -5615,7 +5732,7 @@ async fn try_free_lane_candidate(
                                 provider = %cand.provider, model = %cand.model,
                                 "opencode free lane: budget is egress-scoped (two credentials answered 429 within the probe window); parking every credential for this UTC window"
                             );
-                            return (last_account, TryResult::FreeQuota(error, retry_after_ms));
+                            return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket);
                         }
                         continue;
                     }
@@ -5626,6 +5743,7 @@ async fn try_free_lane_candidate(
                         return (
                             credential.account,
                             TryResult::Responded(response, usage, post),
+                            Some(credential.bucket.clone()),
                         );
                     }
                     TryResult::Next(error)
@@ -5651,7 +5769,7 @@ async fn try_free_lane_candidate(
                         last_egress_error = Some(error);
                         continue;
                     }
-                    other => return (credential.account, other),
+                    other => return (credential.account, other, Some(credential.bucket.clone())),
                 }
             }
             Begin::Busy => {
@@ -5663,7 +5781,7 @@ async fn try_free_lane_candidate(
                         wait_ms = budget::SLOT_WAIT_MS,
                         "opencode free lane: every credential is at its in-flight cap; skipping without an upstream request"
                     );
-                    return (last_account, TryResult::Next(budget::concurrency_error()));
+                    return (last_account, TryResult::Next(budget::concurrency_error()), last_bucket);
                 }
                 tokio::time::sleep(Duration::from_millis(budget::SLOT_POLL_MS)).await;
             }
@@ -5677,7 +5795,7 @@ async fn try_free_lane_candidate(
                         exits = tried.len(),
                         "opencode free lane: every attempted proxy exit failed; reporting the last egress error"
                     );
-                    return (last_account, TryResult::Next(error));
+                    return (last_account, TryResult::Next(error), last_bucket);
                 }
                 // Egress scope was already logged once when it was learned; a
                 // combo holding many free ids would otherwise repeat the same
@@ -5723,6 +5841,7 @@ async fn try_free_lane_candidate(
                         else {
                             break;
                         };
+                        last_bucket = Some(probe_credential.bucket.clone());
                         let warm_prefix: String = warm.chars().take(6).collect();
                         tracing::info!(
                             provider = %cand.provider, model = %cand.model,
@@ -5774,7 +5893,7 @@ async fn try_free_lane_candidate(
                                     warm_session = %warm_prefix,
                                     "opencode free lane: warm probe served; reopening the parked window"
                                 );
-                                return (account.or(last_account), other);
+                                return (account.or(last_account), other, last_bucket);
                             }
                             None => {
                                 // No slot could be reserved for the probe.
@@ -5788,6 +5907,9 @@ async fn try_free_lane_candidate(
                 return (
                     last_account,
                     TryResult::Next(budget::quota_error(&exhaustion)),
+                    last_bucket.or_else(|| {
+                        credentials.first().map(|c| c.bucket.clone())
+                    }),
                 );
             }
         }
@@ -14316,11 +14438,20 @@ mod quota_dispatch_tests {
             3_600_000
         );
         assert_eq!(paired_retry_after_ms(&[(None, None)]), 0);
+        // A lane the upstream just told to wait 60s does not free
+        // now merely because local gates read serviceable (reserve
+        // / bucket blindness made this 0 and dropped Retry-After);
+        // the earliest lane is the sibling freeing in 5s. A truly
+        // serviceable sibling with no signal still frees now.
         assert_eq!(
             paired_retry_after_ms(&[(Some(60_000), Some(0)), (None, Some(5_000))]),
-            0,
-            "a serviceable lane frees now"
+            5_000
         );
+        assert_eq!(
+            paired_retry_after_ms(&[(Some(60_000), Some(0)), (None, Some(0))]),
+            0
+        );
+        assert_eq!(paired_retry_after_ms(&[(Some(60_000), Some(0))]), 60_000);
         // Legacy logprobs top-k int maps to chat bool + top_logprobs.
         let projected = completions_request_to_chat(&json!({
             "model": "m", "prompt": "hi", "logprobs": 5

@@ -157,6 +157,7 @@ struct ConnHealth {
     /// health, so it must not clear the penalty when it lands late.
     penalty_at: Option<Instant>,
     probe_claim_until: Option<Instant>,
+    probe_claim_token: u64,
     /// escalation step for a model-level ban (BACKOFF_STEPS_MS index)
     ban_step: Option<i64>,
     /// when the ban was issued (for diagnostics)
@@ -195,6 +196,7 @@ pub struct CircuitStore {
     model_reserved: std::sync::Arc<DashMap<String, (i64, Instant)>>,
     /// per-connection concurrency cap (DEFAULT_API_LIMITS.concurrentRequests)
     concurrency_limit: std::sync::atomic::AtomicI64,
+    probe_claim_seq: std::sync::atomic::AtomicU64,
 }
 
 impl Default for CircuitStore {
@@ -234,6 +236,25 @@ fn extend_cooldown(slot: &mut Option<Instant>, until: Instant) {
     }
 }
 
+/// RAII half-open probe claim; see
+/// [`CircuitStore::try_claim_probe_guard`].
+pub struct ProbeClaim {
+    map: std::sync::Arc<DashMap<String, ConnHealth>>,
+    key: String,
+    token: u64,
+}
+
+impl Drop for ProbeClaim {
+    fn drop(&mut self) {
+        if let Some(mut h) = self.map.get_mut(&self.key) {
+            if h.probe_claim_token == self.token {
+                h.probe_claim_until = None;
+                h.probe_claim_token = 0;
+            }
+        }
+    }
+}
+
 impl CircuitStore {
     pub fn new() -> Self {
         Self {
@@ -243,6 +264,7 @@ impl CircuitStore {
             concurrency_limit: std::sync::atomic::AtomicI64::new(
                 crate::config::DEFAULT_RATE_CONCURRENCY,
             ),
+            probe_claim_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -253,6 +275,7 @@ impl CircuitStore {
             model_inflight: std::sync::Arc::new(DashMap::new()),
             model_reserved: std::sync::Arc::new(DashMap::new()),
             concurrency_limit: std::sync::atomic::AtomicI64::new(concurrency_limit),
+            probe_claim_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -577,7 +600,6 @@ impl CircuitStore {
                 h.failures.clear();
             }
         }
-        self.release_probe(provider);
     }
 
     /// Record a success: clears cooldown/backoff, closes an open breaker, and
@@ -613,7 +635,7 @@ impl CircuitStore {
         since: Option<Instant>,
     ) {
         let now = Instant::now();
-        let stale = {
+        let _stale = {
             let mut h = self.entry(provider);
             let penalty_active = h.verdict.is_some()
                 || h.cooldown_until.is_some_and(|u| now < u)
@@ -657,9 +679,6 @@ impl CircuitStore {
                 }
             }
         }
-        if !stale {
-            self.release_probe(provider);
-        }
     }
 
     /// Atomically claim the single half-open probe slot for one
@@ -670,32 +689,40 @@ impl CircuitStore {
     /// provider/model claims its own slot — and can never spend
     /// this candidate's.
     pub fn try_claim_probe(&self, candidate_identity: &str) -> bool {
-        let now = Instant::now();
-        let mut h = self.entry(&format!("probe:{candidate_identity}"));
-        if h.probe_claim_until.is_some_and(|u| now < u) {
-            return false;
-        }
-        h.probe_claim_until = Some(now + Duration::from_secs(60));
-        true
+        self.try_claim_probe_guard(candidate_identity)
+            .map(|guard| std::mem::forget(guard))
+            .is_some()
     }
 
-    pub fn release_probe(&self, key: &str) {
-        let bare = key.split('#').next().unwrap_or(key);
-        for mut e in self.map.iter_mut() {
-            let Some(identity) = e.key().strip_prefix("probe:") else {
-                continue;
-            };
-            // Identity's first length-prefixed field is the provider.
-            let provider = identity
-                .split_once(':')
-                .and_then(|(len, rest)| len.parse::<usize>().ok().and_then(|len| rest.get(..len)))
-                .unwrap_or("");
-            if provider == bare {
-                e.probe_claim_until = None;
-            }
+    /// Claim with an RAII guard: dropping it (local refusal,
+    /// cancellation, normal outcome) releases exactly this
+    /// claim token, never a sibling's and never a newer claim
+    /// that reclaimed the slot after this one expired.
+    pub fn try_claim_probe_guard(&self, candidate_identity: &str) -> Option<ProbeClaim> {
+        let now = Instant::now();
+        let key = format!("probe:{candidate_identity}");
+        let mut h = self.entry(&key);
+        if h.probe_claim_until.is_some_and(|u| now < u) {
+            return None;
         }
-        if let Some(mut h) = self.map.get_mut(bare) {
+        let token = self
+            .probe_claim_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        h.probe_claim_until = Some(now + Duration::from_secs(60));
+        h.probe_claim_token = token;
+        Some(ProbeClaim {
+            map: self.map.clone(),
+            key,
+            token,
+        })
+    }
+
+    /// Release exactly one candidate identity's claim.
+    pub fn release_probe_identity(&self, candidate_identity: &str) {
+        if let Some(mut h) = self.map.get_mut(&format!("probe:{candidate_identity}")) {
             h.probe_claim_until = None;
+            h.probe_claim_token = 0;
         }
     }
 
@@ -1744,11 +1771,32 @@ mod breaker_recovery_tests {
             store.try_claim_probe("5:alpha;1:m;6:conn-2;-"),
             "a sibling pin claims its own probe slot"
         );
+        // Provider-scoped outcomes must not release another
+        // candidate's claim: only the claim owner releases, by
+        // exact identity (or guard drop, incl. local refusal /
+        // cancellation paths that never dispatched).
         store.record_success("alpha#conn-1");
-        assert!(
-            store.try_claim_probe("5:alpha;1:m;0:;-"),
-            "outcome releases the claim"
-        );
+        store.record_failure("alpha#conn-1", FailureKind::Server, false, AuthType::ApiKey);
+        assert!(!store.try_claim_probe("5:alpha;1:m;0:;-"), "sibling outcome released claim");
+        assert!(!store.try_claim_probe("5:alpha;1:m;6:conn-2;-"), "sibling outcome released pin claim");
+        store.release_probe_identity("5:alpha;1:m;0:;-");
+        assert!(store.try_claim_probe("5:alpha;1:m;0:;-"));
+        assert!(!store.try_claim_probe("5:alpha;1:m;6:conn-2;-"), "exact release freed sibling");
+        store.release_probe_identity("5:alpha;1:m;0:;-");
+        store.release_probe_identity("5:alpha;1:m;6:conn-2;-");
+        // Guard drop releases only its own token: an expired claim
+        // reclaimed by a new owner survives the old guard's drop.
+        let old = store.try_claim_probe_guard("5:alpha;1:m;0:;-").expect("claim");
+        {
+            let mut h = store.map.get_mut("probe:5:alpha;1:m;0:;-").unwrap();
+            h.probe_claim_until = Some(Instant::now() - Duration::from_secs(1));
+        }
+        let new = store.try_claim_probe_guard("5:alpha;1:m;0:;-").expect("reclaim after expiry");
+        drop(old);
+        assert!(!store.try_claim_probe("5:alpha;1:m;0:;-"), "stale guard cleared new claim");
+        drop(new);
+        assert!(store.try_claim_probe("5:alpha;1:m;0:;-"), "guard drop releases");
+        store.release_probe_identity("5:alpha;1:m;0:;-");
     }
 
     #[test]

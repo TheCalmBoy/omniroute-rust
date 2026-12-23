@@ -25,11 +25,11 @@ pub mod free_catalog_sync;
 pub mod history;
 pub mod model;
 pub mod model_catalog;
+pub mod oauth;
 pub mod opencode_free;
 pub mod opencode_free_budget;
 pub mod opencode_free_egress;
 pub mod opencode_quota;
-pub mod oauth;
 pub mod provider_sync;
 pub mod quota_coverage;
 pub mod registry;
@@ -287,7 +287,7 @@ pub fn unknown_array_record_fields(
     };
     let mut unknown: Vec<String> = Vec::new();
     for row in &rows {
-        let Some(object) = row.as_object() else { continue };
+        let Some(object) = row.as_object() else { continue; };
         for key in object.keys() {
             if !known.contains(&key.as_str()) && !unknown.contains(key) {
                 unknown.push(key.clone());
@@ -509,17 +509,19 @@ fn field_name_segments(name: &str) -> Vec<String> {
 /// `tokens` / `signature` / `key` / `private` / `webhook` /
 /// `connection_string` and the whole `*_key` family), and each gap
 /// was a leak in one surface or the other. Long needles match as
-/// substrings; short ones (`pin`, `pwd`, `otp`, `dsn`, `sig`,
-/// `code`) match exactly or as a suffix, so `user_pin` / `db_dsn`
-/// count without `shipping` / `hotpatch` doing so, and
-/// `pin`/`pwd`/`otp`/`dsn` also as a prefix (`pin_value`,
-/// `dsn_url`). `auth*` counts (`auth_code`, `auth.value`) but
-/// `author*` does not. The `*_key`/`*_keys` family
-/// (`encryption_key`, `masterKey`, `hmac-key`, concatenated
-/// `encryptionkey`) counts by segment, so `monkey` does not;
-/// key names that denote a non-secret identifier (`public_key`,
-/// `prompt_cache_key`, `idempotency_key`, …) are the explicit
-/// exceptions.
+/// substrings; short family words (`auth`, `salt`, `hmac`, `login`,
+/// `pass`, `code(s)`, `pin(s)`, `pwd`, `otp`, `dsn`, `sig`,
+/// `csrf`, `mnemonic`, `key(s)`, `user(name)`) match as a name
+/// segment, so `x-auth` / `my_auth` / `x-login` / `x-salt`
+//// `x-hmac` / `backup_codes` / `db_pass` count without `author` /
+/// `shipping` / `monkey` / `compass` doing so. Distinctive
+/// concatenated suffixes (`xauth`, `oauth`, `userlogin`) count too.
+/// `auth*` counts (`auth_code`, `auth.value`) but `author*` does
+/// not. The `*_key`/`*_keys` family (`encryption_key`,
+/// `masterKey`, `hmac-key`, concatenated `encryptionkey`) counts
+/// by segment, so `monkey` does not; key names that denote a
+/// non-secret identifier (`public_key`, `prompt_cache_key`,
+/// `idempotency_key`, …) are the explicit exceptions.
 pub(crate) fn credential_shaped_name(name: &str) -> bool {
     let normalized = normalized_field_name(name);
     if [
@@ -533,48 +535,108 @@ pub(crate) fn credential_shaped_name(name: &str) -> bool {
     {
         return false;
     }
+    if
     [
-        "secret", "token", "password", "passwd", "passphrase", "apikey",
+        "secret", "token", "password", "passwd", "passphrase",
+        "passcode", "apikey",
         "accesskey", "private", "credential", "session", "cookie", "jwt",
         "bearer", "signature", "signing", "webhook", "authorization",
         "authenticate", "subscriptionkey", "authcode", "connectionstring",
         "encryptionkey", "masterkey", "hmackey", "sharedkey", "clientkey",
         "licensekey", "activationkey", "productkey", "sshkey", "gpgkey",
         "pgpkey", "symmetrickey", "vaultkey", "backupkey", "recoverykey",
+        "mnemonic",
+        "seedphrase",
+        "recoveryphrase",
+        "csrf",
+        "xsrf",
+        "backupcode",
+        "recoverycode",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
-        || matches!(
-            normalized.as_str(),
-            "auth" | "key" | "keys" | "salt" | "hmac" | "username" | "user"
+    {
+        return true;
+    }
+    let segments = field_name_segments(name);
+    if segments.iter().any(
+        |segment| { matches!(
+            segment.as_str(),
+            "auth"
+                | "salt"
+                | "hmac"
                 | "login"
+                | "username"
+                | "user" | "key" | "keys" | "pass" | "code" | "codes" | "pin"
+                | "pins"
+                | "pwd"
+                | "otp"
+                | "dsn"
+                | "sig"
+                | "csrf"
+                | "xsrf"
+                | "mnemonic"
         )
-        || field_name_segments(name)
-            .last()
-            .is_some_and(|last| last == "key" || last == "keys")
-        || ["pin", "pwd", "otp", "dsn", "sig", "code"]
+    }) {
+        return true;
+    } ["pin", "pwd", "otp", "dsn", "sig", "code"]
             .iter()
-            .any(|suffix| normalized == *suffix || normalized.ends_with(suffix))
+            .any(|suffix| normalized.ends_with(suffix))
         || ["pin", "pwd", "otp", "dsn"]
             .iter()
             .any(|prefix| normalized.starts_with(prefix))
+        || normalized.ends_with("hmac") && normalized.len() > 4
+        || ["auth", "salt", "login"].iter().any(|suffix| {
+            // Concatenated family suffix (`xauth`, `userlogin`)
+            // counts, but a container word that merely ends in the
+            // letters (`oauth`, `catalogin`, `seasalt`) does not:
+            // the prefix must itself be a credential-context word.
+            normalized.len() > suffix.len()
+                && normalized.ends_with(suffix)
+                && [
+                    "x", "my", "user", "proxy", "api", "admin", "client", "account", "db", "app",
+                    "service", "basic", "bearer", "token", "session", "cookie", "header", "web",
+                    "password",
+                ]
+                .iter()
+                .any(|prefix| normalized[..normalized.len() - suffix.len()].ends_with(prefix))
+        })
+        || ["dbpass", "userpass", "proxypass", "adminpass", "loginpass"]
+            .iter()
+            .any(|suffix| normalized.ends_with(suffix))
         || (normalized.starts_with("auth") && !normalized.starts_with("author"))
 }
 
 /// Counter/category kind for a credential-shaped name: the password
-/// family (incl. short codes) versus everything else. One
-/// classification for structured masking and embedded assignments.
+/// family (incl. short codes, `pass`, backup/recovery codes and
+/// seed phrases) versus everything else. One classification for
+/// structured masking and embedded assignments. A bare `code`
+/// segment is not password-family on its own (`status_code`), but
+/// `codes`/`backup_codes`/`auth_code` are.
 pub(crate) fn credential_kind(name: &str) -> &'static str {
     let normalized = normalized_field_name(name);
-    let short_code = ["pin", "pwd", "otp"].iter().any(|code| {
-        normalized == *code
-            || normalized.ends_with(code)
-            || normalized.starts_with(code)
+    let segments = field_name_segments(name);
+    let segment_password = segments.iter().any(|segment| {
+        matches!(
+            segment.as_str(),
+            "pass"
+            | "pin"| "pins"
+            | "pwd"| "otp" | "codes" | "mnemonic")
     });
     if normalized.contains("password")
         || normalized.contains("passwd")
         || normalized.contains("passphrase")
-        || short_code
+        || normalized.contains("passcode")
+        || normalized.contains("seedphrase")
+        || normalized.contains("recoveryphrase")
+        || normalized.contains("backupcode")
+        || normalized.contains("recoverycode")
+        || normalized.contains("authcode")
+        || matches!(normalized.as_str(), "code" | "codes" | "pass")
+        || segment_password
+        || ["pin", "pwd", "otp"]
+            .iter()
+            .any(|code| normalized.ends_with(code) || normalized.starts_with(code))
     {
         "password"
     } else {
@@ -582,37 +644,385 @@ pub(crate) fn credential_kind(name: &str) -> &'static str {
     }
 }
 
+/// Is a *numeric* value under this name the secret itself
+/// (`{"api_key": 123456789}`, `{"backup_codes": [123456]}`), as
+/// opposed to configuration that merely sits near a credential
+/// word (`session_window`, `token_count`, `status_code`)? One
+/// rule for structured masking, embedded assignments and backup
+/// redaction.
+pub(crate) fn credential_numeric_is_secret(name: &str) -> bool {
+    if !credential_shaped_name(name) {
+        return false;
+    }
+    let segments = field_name_segments(name);
+    if segments.last().is_some_and(|last| {
+        matches!(
+            last.as_str(),
+            "window"
+                | "count"
+                | "limit"
+                | "ttl"
+                | "timeout"
+                | "seconds"
+                | "second"
+                | "ms"
+                | "millis"
+                | "days"
+                | "day"
+                | "hours"
+                | "hour"
+                | "minutes"
+                | "minute"
+                | "size"
+                | "length"
+                | "max"
+                | "min"
+                | "version"
+                | "port"
+                | "interval"
+                | "rate"
+                | "expiry"
+                | "expires"
+                | "created"
+                | "updated"
+                | "at"
+                | "id"
+                | "ids"
+                | "index"
+                | "total"
+                | "used"
+                | "remaining"
+                | "quota"
+                | "budget"
+        )
+    }) {
+        return false;
+    }
+    if segments.last().is_some_and(|last| last == "code")
+        && segments.iter().any(|segment| {
+            matches!(
+                segment.as_str(),
+                "status"
+                    | "http"
+                    | "error"
+                    | "country"
+                    | "zip"
+                    | "postal"
+                    | "area"
+                    | "language"
+                    | "currency"
+                    | "exit"
+                    | "response"
+            )
+        })
+    {
+        return false;
+    }
+    if credential_kind(name) == "password" {
+        return true;
+    }
+    let normalized = normalized_field_name(name);
+    [
+        "apikey",
+        "token",
+        "secret",
+        "credential",
+        "auth",
+        "private",
+        "key",
+        "cookie",
+        "session",
+        "jwt",
+        "bearer",
+        "signature",
+        "webhook",
+        "salt",
+        "hmac",
+        "login",
+        "username",
+        "csrf",
+        "mnemonic",
+        "seedphrase",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+}
+
+/// Placeholder-ish values that are not secrets (`your-api-key-here`,
+/// `<your-password>`, `${API_KEY}`, `********`, …). Judged by whole
+/// segments, never by substring: a real secret that merely
+/// *contains* `example` / `placeholder` / `changeme` inside a
+/// longer token (`sk-examplecanary…`) is still a secret.
+pub(crate) fn value_looks_like_placeholder(value: &str) -> bool {
+    let trimmed = value.trim().trim_matches(|c| c == '"' || c == '\'');
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(
+            lower.as_str(),
+            "null"
+                | "none"
+                | "true"
+                | "false"
+                | "redacted"
+                | "[redacted]"
+                | "masked"
+                | "placeholder"
+                | "changeme"
+                | "example"
+                | "todo"
+                | "xxx"
+                | "xxxx"
+                | "your-key"
+                | "your_key"
+                | "api-key"
+                | "api_key"
+                | "apikey"
+        )
+        || lower.starts_with("${")
+        || lower.starts_with("{{")
+        || lower.starts_with("<%")
+        || lower.starts_with("[secret:")
+        || (trimmed.chars().count() >= 3
+            && trimmed.chars().all(|c| matches!(c, '*' | '•' | 'x' | '.')))
+    {
+        return true;
+    }
+    if let Some(inner) = lower
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        let inner = inner.trim();
+        return inner.contains("your")
+            || inner.contains("example")
+            || inner.contains("placeholder")
+            || inner.contains("redacted")
+            || inner.contains("changeme")
+            || inner.chars().all(|c| c == 'x' || c == '.' || c == '*')
+            || credential_shaped_name(inner)
+            || inner
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit());
+    }
+    let segments: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.first().is_some_and(|first| *first == "your") {
+        return true;
+    }
+    let has = |word: &str| segments.contains(&word);
+    (has("placeholder") || has("changeme") || has("redacted")) && segments.len() <= 4
+        || has("example")
+            && segments.iter().any(|segment| {
+                matches!(
+                    *segment,
+                    "key" | "token" | "secret" | "password" | "here" | "value"
+                )
+            })
+        || has("here") && (has("insert") || has("replace") || has("your"))
+}
+
+/// Is one URL path/query/fragment segment token-like enough to seed
+/// or mask as a credential (`/services/T12345678/B87654321/<token>`,
+/// `?x=<token>`, `#<token>`), without swallowing ordinary routing
+/// words (`v1`, `chat`, `completions`, `some-model-1`)? Long,
+/// digit-bearing or known-prefix segments count; plain words and
+/// short model-ish names do not.
+pub(crate) fn token_like_url_segment(segment: &str) -> bool {
+    let segment = segment.trim();
+    let lower = segment.to_ascii_lowercase();
+    if [
+        "sk-",
+        "sk_",
+        "rk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "cfat_",
+        "hf_",
+        "npm_",
+        "xoxb-",
+        "xoxp-",
+        "sess_",
+        "ses_",
+        "akia",
+        "aiza",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+        && segment.len() >= 12
+    {
+        return true;
+    }
+    if segment.len() < 10
+        || !segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
+    {
+        return false;
+    }
+    let digits = segment.chars().filter(|c| c.is_ascii_digit()).count();
+    let alpha = segment.chars().any(|c| c.is_ascii_alphabetic());
+    let mixed_case = segment.chars().any(|c| c.is_ascii_lowercase())
+        && segment.chars().any(|c| c.is_ascii_uppercase());
+    alpha
+        && ((segment.len() >= 12 && digits >= 3)
+            || (segment.len() >= 16 && digits >= 1)
+            || (segment.len() >= 20 && mixed_case)
+            || segment.len() >= 32)
+}
+
 /// One embedded credential assignment (`"api_key": "…"`,
 /// `master_key\t=\t…`, `'hmac_key': '…'`) found in free text: the
-/// name as written and the byte span of its value (inside the
-/// quotes when quoted).
+/// name as written (decoded when percent/unicode-escaped) and the
+/// byte span of its value (inside the quotes when quoted).
 pub(crate) struct CredentialAssignment {
     pub name: String,
     pub value_start: usize,
     pub value_end: usize,
     pub quoted: bool,
+    /// `=`/`:=`/`=>` rather than a bare `:` — an explicit
+    /// assignment, not prose (`token: expired`).
+    pub explicit_eq: bool,
+}
+
+/// Decode the spellings a credential name can arrive in:
+/// percent-encoding (`api%5Fkey`), JSON unicode escapes
+/// (`\u0061pi_key`, `api\u005fkey`), `\x5f` and HTML entities
+/// (`api&#95;key`). Anything undecodable stays literal.
+fn decode_credential_name(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let rest = &raw[i..];
+        let decoded: Option<(char, usize)> = if rest.starts_with('%')
+            && rest.len() >= 3
+            && rest[1..3].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            u8::from_str_radix(&rest[1..3], 16)
+                .ok()
+                .map(|byte| (byte as char, 3))
+        } else if rest.starts_with("\\u")
+            && rest.len() >= 6
+            && rest[2..6].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            u32::from_str_radix(&rest[2..6], 16)
+                .ok()
+                .and_then(char::from_u32)
+                .map(|c| (c, 6))
+        } else if rest.starts_with("\\x")
+            && rest.len() >= 4
+            && rest[2..4].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            u8::from_str_radix(&rest[2..4], 16)
+                .ok()
+                .map(|byte| (byte as char, 4))
+        } else if rest.starts_with("&#") {
+            rest.find(';').and_then(|end| {
+                let body = &rest[2..end];
+                let code = body
+                    .strip_prefix(['x', 'X'])
+                    .map(|hex| u32::from_str_radix(hex, 16))
+                    .unwrap_or_else(|| body.parse::<u32>());
+                code.ok().and_then(char::from_u32).map(|c| (c, end + 1))
+            })
+        } else {
+            None
+        };
+        match decoded {
+            Some((c, len)) => {
+                out.push(c);
+                i += len;
+            }
+            None => {
+                let c = rest.chars().next().unwrap_or('\0');
+                out.push(c);
+                i += c.len_utf8().max(1);
+                let _ = bytes;
+            }
+        }
+    }
+    out
+}
+
+/// Words that may join a spaced bare name (`api key`, `access
+/// token`, `client secret`, `seed phrase`).
+fn spaced_name_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "api"
+            | "key"
+            | "keys"
+            | "access"
+            | "token"
+            | "tokens"
+            | "client"
+            | "secret"
+            | "auth"
+            | "password"
+            | "passwd"
+            | "private"
+            | "session"
+            | "cookie"
+            | "credential"
+            | "credentials"
+            | "bearer"
+            | "refresh"
+            | "signing"
+            | "encryption"
+            | "master"
+            | "hmac"
+            | "subscription"
+            | "webhook"
+            | "connection"
+            | "string"
+            | "backup"
+            | "recovery"
+            | "code"
+            | "codes"
+            | "pin"
+            | "pins"
+            | "pass"
+            | "login"
+            | "user"
+            | "seed"
+            | "phrase"
+            | "mnemonic"
+            | "csrf"
+            | "salt"
+            | "my"
+            | "x"
+    )
 }
 
 /// Parse a credential assignment starting at `start` (the name, or
-/// its opening quote). The one embedded-assignment grammar for
-/// secret-redaction detection and backup redaction: quoted or bare
-/// names (dotted `auth.value` included, escaped `\"name\"` JSON
-/// fragments included), space/tab around `=`/`:`/`:=`/`=>`, quoted
-/// values captured whole (spaces and any charset), unquoted values
-/// captured across the full secret charset (`+`/`/`=`/`~`/`!`/`@`/
-/// `#`/…) up to whitespace or a structural delimiter. Connection
-/// strings, DSNs and webhook URLs capture to whitespace so their
-/// `;`/`&` separators cannot truncate the secret. Scheme words
-/// (`Authorization: Bearer …`), literals (`private: true`),
+/// its opening quote/bracket). The one embedded-assignment grammar
+/// for secret-redaction detection and backup redaction: quoted,
+/// spaced, indexed ( `api_keys[0]`, `["api_key"]`) and encoded
+/// (`api%5Fkey`, `\u0061pi_key`) names, space/tab around
+/// `=`/`:`/`:=`/`=>`, quoted values captured whole (spaces and any
+/// charset, brace/angle-wrapped included), unquoted values
+/// captured across the full secret charset and across interior
+/// delimiters (`;`/`,`/`&`/`|` flanked by secret characters) up to/
+// whitespace or a structural delimiter. YAML values count: a
+/// same-indent or indented list, a nested mapping block
+/// (`auth:\n  value: …`), a comment line before the value
+/// (`api_key: # set this\n  …`) and block scalars (`api_key: |`).
+/// Connection strings, DSNs and webhook URLs capture to whitespace
+/// so their `;`/`&` separators cannot truncate the secret. Scheme
+/// words (`Authorization: Bearer …`), literals (`private: true`),
 /// template references (`${API_KEY}`) and already-masked labels
 /// are not assignments.
 pub(crate) fn credential_assignment_at(
     text: &str,
-    start: usize,
+    start: usize
 ) -> Option<CredentialAssignment> {
     let bytes = text.as_bytes();
-    // An existing `[SECRET:<kind>:<n>]` label is not an assignment:
-    // masking its innards would nest labels and break restore.
     if start > 0 && bytes[start - 1] == b'[' && text[start..].starts_with("SECRET:") {
         if let Some(close) = text[start..].find(']') {
             if !text[start..start + close].contains(char::is_whitespace) {
@@ -621,8 +1031,12 @@ pub(crate) fn credential_assignment_at(
         }
     }
     let mut i = start;
-    // Optional opening quote, possibly backslash-escaped (a JSON
-    // fragment embedded in prose).
+    // Bracket notation: `["api_key"] = …`.
+    let mut bracket_name = false;
+    if bytes.get(i) == Some(&b'[') && matches!(bytes.get(i + 1), Some (b'"' | b'\'')) {
+        bracket_name = true;
+        i += 1;
+    }
     let mut name_quote: Option<u8> = None;
     let mut escaped = false;
     if matches!(bytes.get(i), Some(b'"' | b'\'' | b'`')) {
@@ -631,38 +1045,136 @@ pub(crate) fn credential_assignment_at(
         i += 1;
     }
     let name_start = i;
+    let name_end;
+    if let Some(quote) = name_quote {
+        // Quoted name: spaces and encoded spellings allowed inside
+        // (`"api key"`, `"api%5Fkey"`, `"\u0061pi_key"`).
+        let mut j = i;
+        loop {
+            match bytes.get(j) {
+                None | Some(b'\n') => return None,
+                Some(b) if *b == quote && !(escaped && bytes[j - 1] == b'\\') => {
+                    // The escaped form closes as `\"`; a bare quote
+                    // inside an escaped name is content.
+                    if escaped {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+                Some(b'\\') if escaped && bytes.get(j + 1) == Some(&quote) => {
+                    break;
+                }
+                Some(_) => j += 1,
+            }
+            if j - name_start > 96 {
+                return None;
+            }
+        }
+        name_end = j;
+        i = if escaped { j + 2 } else { j + 1 };
+        if bracket_name {
+            if bytes.get(i) != Some(&b']') {
+                return None;
+            }
+            i += 1;
+        }
+    } else {
     if !bytes
         .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'\\')
     {
         return None;
     }
     while bytes
         .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        .is_some_and(|b| { b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'%' | b'\\' | b'&' | b'#' | b';')
+        })
     {
+            // `&#95;` entity characters only continue an entity.
+            if bytes[i] == b'&' && bytes.get(i + 1) != Some(&b'#') {
+                break;
+            }
+            if matches!(bytes[i], b'#' | b';') && !text[name_start..i].contains("&#") {
+                break;
+            }
         i += 1;
     }
-    // Trailing separators are punctuation, not part of the name.
-    let mut name_end = i;
-    while name_end > name_start && matches!(bytes[name_end - 1], b'-' | b'.') {
-        name_end -= 1;
+    // Spaced bare name (`api key = …`, `access token: …`): only
+        // credential-family words may join, and only onto a family
+        // word, so prose (` the token: …`) cannot absorb words.
+    let first_word = decode_credential_name(&text[name_start..i]);
+        let family_start = credential_shaped_name(&first_word)
+            || first_word
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .any(spaced_name_word);
+        loop {
+            if !family_start {
+                break;
     }
-    let name = &text[name_start..name_end];
-    if name.is_empty() || !credential_shaped_name(name) {
+            let mut j = i;
+    while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                j += 1;
+            }
+            if j == i {
+                break;
+            }
+            let word_start = j;
+            while bytes.get(j).is_some_and(|b| b.is_ascii_alphanumeric()) {
+                j += 1;
+            }
+            let word = &text[word_start..j];
+            if word.is_empty() || !spaced_name_word(word) {
+                break;
+            }
+            // The joined name must still be heading for a separator.
+            let mut k = j;
+            while matches!(bytes.get(k), Some(b' ' | b'\t')) {
+                k += 1;
+            }
+            if !matches!(bytes.get(k), Some(b'=' | b':' | b'[')) && !spaced_name_word(word) {
+                break;
+            }
+            i = j;
+    }
+        let mut end = i;
+        while end > name_start && matches!(bytes[end - 1], b'-' | b'.') {
+            end -= 1;
+    }
+        name_end = end;
+    }
+    let raw_name =text[name_start..name_end].trim();
+    let name = decode_credential_name(raw_name);
+    if name.is_empty() || !credential_shaped_name(&name) {
         return None;
     }
-    if let Some(quote) = name_quote {
-        // Closing quote must follow the name directly (escaped the
-        // same way the opening one was).
+        // Indexed name: `api_keys[0]`, `tokens["primary"]`, repeated.
+    loop {
         let mut j = i;
-        if escaped && bytes.get(j) == Some(&b'\\') {
+        while matches!( bytes.get(j), Some(b' ' |b'\t')) {
             j += 1;
         }
-        if bytes.get(j) != Some(&quote) {
-            return None;
+        if bytes.get(j) != Some(&b'[') {
+            break;
         }
-        i = j + 1;
+        let mut k = j + 1;
+        while k < text.len() && bytes[k] != b']' && bytes[k] != b'\n' {
+            k += 1;
+        }
+        if bytes.get(k) != Some(&b']') || k - j > 64 {
+            break;
+        }
+        let inner = text[j + 1..k]
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'');
+        if inner.is_empty()
+            || !inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        {
+            break;
+        }
+        i = k + 1;
     }
     let skip_inline_ws = |mut j: usize| {
         while matches!(bytes.get(j), Some(b' ' | b'\t' | b'\r')) {
@@ -671,9 +1183,10 @@ pub(crate) fn credential_assignment_at(
         j
     };
     i = skip_inline_ws(i);
-    // Separator: `=`, `:`, `:=` or `=>`.
+    let mut explicit_eq= false;
     match bytes.get(i) {
         Some(b'=') => {
+            explicit_eq = true;
             i += 1;
             if bytes.get(i) == Some(&b'>') {
                 i += 1;
@@ -682,18 +1195,54 @@ pub(crate) fn credential_assignment_at(
         Some(b':') => {
             i += 1;
             if bytes.get(i) == Some(&b'=') {
+                explicit_eq = true;
                 i += 1;
             }
         }
         _ => return None,
     }
     i = skip_inline_ws(i);
-    // YAML-style value on the next line: quoted/bracketed at any
-    // indent, or an indented scalar/list. An unindented unquoted
-    // next line is prose, not a value.
+    let assignment = |value_start: usize, value_end: usize, quoted: bool| CredentialAssignment {
+        name: name.clone(),
+        value_start,
+        value_end,
+        quoted,
+        explicit_eq,
+    };
+    // YAML block scalar: `api_key: |`, `>`, `|-`, `|+`, with an
+    // optional comment. The value is the following indented block.
+    if matches!(bytes.get(i), Some(b'|' | b'>')) {
+        let mut j = i + 1;
+        while matches!(bytes.get(j), Some(b'-' | b'+' | b'0'..=b'9' | b' ' | b'\t')) {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'#') {
+            while j < text.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+        }
+        if bytes.get(j) == Some(&b'\n') {
+            if let Some((value_start, value_end)) = indented_block(text, j + 1) {
+                return Some(assignment(value_start, value_end, false));
+            }
+            return None;
+        }
+    }
+    // A comment after the separator, then the value on the next
+    // line (`api_key: # set this\n  …`).
+    let mut after_comment = false;
+    if bytes.get(i) == Some(&b'#') {
+        let mut j = i;
+        while j < text.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'\n') {
+            after_comment = true;
+            i = j;
+        }
+    }
     if bytes.get(i) == Some(&b'\n') {
         let mut j = i + 1;
-        // Skip blank lines, then measure this line's indent.
         loop {
             let line_start = j;
             while matches!(bytes.get(j), Some(b' ' | b'\t' | b'\r')) {
@@ -703,55 +1252,62 @@ pub(crate) fn credential_assignment_at(
                 j += 1;
                 continue;
             }
+            if j >= text.len() {
+                return None;
+            }
             let indent = j - line_start;
-            let quoted_next = matches!(bytes.get(j), Some(b'"' | b'\'' | b'`' | b'{' | b'['))
-                || (bytes.get(j) == Some(&b'\\')
-                    && matches!(bytes.get(j + 1), Some(b'"' | b'\'' | b'`')));
-            if quoted_next || indent > 0 {
-                // Indented list (`tokens:\n  - a\n  - b`): the
-                // whole list block is the value.
-                if indent > 0
-                    && bytes.get(j) == Some(&b'-')
-                    && matches!(bytes.get(j + 1), Some(b' ' | b'\t'))
-                {
+            let list_item =
+                bytes.get(j) == Some(&b'-') && matches!(bytes.get(j + 1), Some(b' ' | b'\t'));
+            if list_item {
+                // Same-indent lists are valid YAML (`tokens:\n- a`);
+                // continuation lines indented past the dash stay in
+                // the block (`- value: …` mappings included).
                     let mut end;
-                    let mut line = j;
+                let mut line = line_start;
                     loop {
                         let mut eol = line;
                         while eol < text.len() && bytes[eol] != b'\n' {
                             eol += 1;
                         }
                         end = eol;
-                        // Next line must be a list item at the
-                        // same indent to stay in the block.
                         let mut next = eol + 1;
                         let next_start = next;
                         while matches!(bytes.get(next), Some(b' ' | b'\t' | b'\r')) {
                             next += 1;
                         }
-                        if next - next_start == indent
-                            && bytes.get(next) == Some(&b'-')
-                            && matches!(bytes.get(next + 1), Some(b' ' | b'\t'))
-                        {
-                            line = next;
+                    if next >= text.len() || bytes.get(next) == Some(&b'\n') {
+                        break;
+                    }
+                    let next_indent = next - next_start;
+                    let next_list = bytes.get(next) == Some(&b'-')
+                        && matches!(bytes.get(next + 1), Some(b' ' | b'\t'));
+                    if (next_list && next_indent == indent) || next_indent > indent {
+                        line = next_start;
                             continue;
                         }
                         break;
                     }
-                    return Some(CredentialAssignment {
-                        name: name.to_string(),
-                        value_start: j,
-                        value_end: end,
-                        quoted: false,
-                    });
+                return Some(assignment(j, end, false));
                 }
+            if indent > 0 {
+                // Nested mapping or indented scalar: credential
+                // context propagates over the whole indented block
+                // (`auth:\n  value: …`).
+                if let Some((value_start, value_end)) = indented_block(text, line_start) {
+                    return Some(assignment(value_start, value_end, false));
+                }
+                return None;
+            }
+            let quoted_next = matches!(bytes.get(j), Some(b'"' | b'\'' | b'`' | b'{' | b'[' | b'<'))
+                || (bytes.get(j) == Some(&b'\\')
+                    && matches!(bytes.get(j + 1), Some(b'"' | b'\'' | b'`')));
+            if quoted_next || after_comment {
                 i = j;
                 break;
             }
             return None;
         }
     }
-    // Optional backslash before a value quote (escaped JSON).
     let mut value_escaped = false;
     if bytes.get(i) == Some(&b'\\')
         && matches!(bytes.get(i + 1), Some(b'"' | b'\'' | b'`'))
@@ -779,18 +1335,17 @@ pub(crate) fn credential_assignment_at(
         if !assignment_value_is_secret(value) {
             return None;
         }
-        return Some(CredentialAssignment {
-            name: name.to_string(),
-            value_start,
-            value_end: j,
-            quoted: true,
-        });
+        return Some(assignment(
+            value_start, j, true));
     }
-    // Object/array value (`{"auth": {"value": "…"}}`,
-    // `tokens: ["…"]`): credential context propagates into the
-    // bracketed value, so the whole balanced span is the secret.
-    // Unbalanced brackets are not an assignment — inner
-    // assignments still scan on their own.
+    // Angle-wrapped value: `api_key=<canary>`. A placeholder angle// (`<your-key>`) is not a secret.
+    if bytes.get(i) == Some(&b'<'){
+        if let Some(close) = text[i..].find('>') {
+            let value = &text[i + 1..i + close];
+            if !value.contains(char::is_whitespace) && assignment_value_is_secret(value) {
+                return Some(assignment(i + 1, i + close, true));}}
+        return None;
+    }
     if matches!(bytes.get(i), Some(b'{' | b'[')) {
         let mut depth = 0usize;
         let mut quote: Option<u8> = None;
@@ -811,12 +1366,11 @@ pub(crate) fn credential_assignment_at(
                     b'}' | b']' => {
                         depth -= 1;
                         if depth == 0 {
-                            return Some(CredentialAssignment {
-                                name: name.to_string(),
-                                value_start: i,
-                                value_end: j + 1,
-                                quoted: false,
-                            });
+                            let value = &text[i..=j];
+                            if value_looks_like_placeholder(value) {
+                                return None;
+                            }
+                            return Some(assignment( i, j + 1, false));
                         }
                     }
                     _ => {}
@@ -826,8 +1380,7 @@ pub(crate) fn credential_assignment_at(
         }
         return None;
     }
-    // Unquoted value.
-    let normalized = normalized_field_name(name);
+    let normalized = normalized_field_name(&name);
     let whole_to_whitespace = normalized.contains("connectionstring")
         || normalized.contains("webhook")
         || normalized == "dsn"
@@ -842,23 +1395,35 @@ pub(crate) fn credential_assignment_at(
         if !whole_to_whitespace
             && matches!(
                 b,
-                b',' | b';' | b'&' | b')' | b']' | b'}' | b'>' | b'<' | b'"'
-                    | b'\'' | b'`' | b'|'
+                b',' | b';' | b'&' | b'|'
+                    | b')' | b']' | b'}' | b'>' | b'<' | b'"'
+                    | b'\'' | b'`' | b'('| b'['
+                    | b'{'
+            )
+        {
+            // An interior delimiter flanked by secret characters is
+            // part of the secret (`password=canary;more123`); a
+            // delimiter at a boundary is structure (`(api_key=x)`,
+            // `api_key=x, next`).
+            let next_is_secret = bytes
+                .get(j + 1)
+                .is_some_and(|next| next.is_ascii_alphanumeric() || *next == b'_');
+            if !(j > value_start && next_is_secret
             )
         {
             break;
+        }
         }
         if whole_to_whitespace && matches!(b, b'"' | b'\'' | b'`' | b'<' | b'>') {
             break;
         }
         j += 1;
     }
-    // Trailing sentence/structural punctuation is not part of it.
     let mut value_end = j;
     while value_end > value_start
         && matches!(
             bytes[value_end - 1],
-            b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'}'
+            b'.' | b',' | b';' | b':' | b'!' | b'?' | b')' | b']' | b'}' | b'>' | b'|'
         )
     {
         value_end -= 1;
@@ -867,38 +1432,81 @@ pub(crate) fn credential_assignment_at(
     if !assignment_value_is_secret(value) {
         return None;
     }
-    // `key: api_key=…` — the value is itself an assignment; the
-    // inner one is the secret, not the whole `api_key=…` text.
-    // (Whole-to-whitespace values are exempt: a connection string
-    // legitimately contains `Password=…` inside the secret.)
     if !whole_to_whitespace {
         if let Some((head, _)) = value.split_once('=') {
             if !head.is_empty()
-                && head.bytes().all(|b| {
-                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
-                })
+                && head.bytes().all(|b|
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
                 && credential_shaped_name(head)
             {
                 return None;
             }
         }
     }
-    // `token: api_key: …` — same, colon form.
     if credential_shaped_name(value)
         && skip_inline_ws(value_end) < text.len()
         && matches!(bytes.get(skip_inline_ws(value_end)), Some(b':' | b'='))
     {
         return None;
     }
-    Some(CredentialAssignment {
-        name: name.to_string(),
+    Some(assignment(
         value_start,
-        value_end,
-        quoted: false,
-    })
+        value_end, false))
+}
+
+/// The indented block starting at or after `line_start`: lines
+/// indented past column 0 (blank lines inside included), stopping
+/// at the first dedented non-blank line. Returns the span from the
+/// first line's content to the last non-blank line's end.
+fn indented_block(text: &str, line_start: usize) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut line = line_start;
+    let mut value_start: Option<usize> = None;
+    let mut value_end = line_start;
+    loop {
+        let mut content = line;
+        while matches!(bytes.get(content), Some(b' ' | b'\t' | b'\r')) {
+            content += 1;
+    }
+        let mut eol = content;
+        while eol < text.len() && bytes[eol] != b'\n' {
+            eol += 1;
+        }
+        if content == eol {
+            // Blank line: inside the block only if a later indented
+            // line follows; decided by continuing and keeping the
+            // last non-blank end.
+            if value_start.is_none() || eol >= text.len() {
+                if value_start.is_none() {
+                    line = eol + 1;
+                    if line > text.len() {
+                        return None;
+                    }
+                    continue;
+                }
+                break;
+            }
+            line = eol + 1;
+            continue;
+        }
+        if content == line {
+            break;
+        }
+        if value_start.is_none() {
+            value_start = Some(content);
+        }
+        value_end = eol;
+        if eol >= text.len() {
+            break;
+        }
+        line = eol + 1;
+    }
+    value_start.map(|start| (start, value_end))
 }
 
 /// Values that are never the secret itself, whatever the name.
+/// Brace/angle-wrapped values count (`api_key="{canary}"`,
+/// `api_key=<canary>`); only placeholder templates do not.
 fn assignment_value_is_secret(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()
@@ -907,13 +1515,7 @@ fn assignment_value_is_secret(value: &str) -> bool {
             "true" | "false" | "null" | "none" | "nil" | "undefined"
                 | "bearer" | "basic"
         )
-        && !trimmed.starts_with("${")
-        && !trimmed.starts_with("{{")
-        && !trimmed.starts_with('<')
-        && !trimmed.starts_with("[SECRET:")
-        && !trimmed.starts_with('{')
-        && !trimmed.starts_with('[')
-        && !trimmed.chars().all(|c| matches!(c, '*' | '•' | 'x' | '.'))
+        && !value_looks_like_placeholder(trimmed)
 }
 
 /// Every embedded credential assignment in `text`, left to right,
@@ -956,6 +1558,19 @@ pub fn redact_url_for_log(url: &str) -> String {
         },
         None => without_query.to_string(),
     };
+    // A token-like path segment (`/services/T12345678/<token>`) is
+    // a credential too; ordinary routing words stay for debugging.
+    let redacted = redacted
+        .split('/')
+        .map(|segment| {
+            if token_like_url_segment(&percent_decode(segment, false)) {
+                "****"
+            } else {
+                segment
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/");
     sanitize_log_field(&redacted)
 }
 
@@ -1155,9 +1770,8 @@ pub fn validate_stored_name(field: &str, name: &str, max_chars: usize) -> Result
     if name.chars().count() > max_chars {
         return Err(format!("{field} is longer than {max_chars} characters"));
     }
-    if name.chars().any(|c| {
-        c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    }) {
+    if name.chars().any(|c|
+        c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
         return Err(format!(
             "{field} must not contain control or bidi-override characters"
         ));
@@ -1313,7 +1927,7 @@ mod tests {
         assert!(validate_stored_name("name", "bad\u{202e}name", 200).is_err());
         assert!(validate_stored_name("name", &"x".repeat(201), 200).is_err());
         let err = serde_json::from_str::<std::collections::HashMap<String, u64>>(
-            r#"{"rate_rpm":-5}"#,
+            r#"{"rate_rpm":-5}"#
         )
         .unwrap_err();
         let plain = plain_json_error(&err);
@@ -1326,7 +1940,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.json");
         let payloads: Vec<String> = (0..8)
-            .map(|i| format!("{{\"writer\":{i},\"pad\":\"{}\"}}", "x".repeat(4096 * (i + 1))))
+            .map(|i| { format!("{{\"writer\":{i},\"pad\":\"{}\"}}", "x".repeat(4096 * (i + 1)))
+            })
             .collect();
         let threads: Vec<_> = payloads
             .iter()

@@ -1473,6 +1473,17 @@ pub struct CandidateTruth {
     warm_probe_possible: bool,
 }
 
+/// Stable partition: normal candidates first, quota-only
+/// reserves last. A reserve unlocks only after a normal sibling
+/// exhausts quota in the same request, so declaring it first
+/// must not make it dead for that request.
+pub fn quota_only_last_order(quota_only: &[bool]) -> Vec<usize> {
+    (0..quota_only.len())
+        .filter(|i| !quota_only[*i])
+        .chain((0..quota_only.len()).filter(|i| quota_only[*i]))
+        .collect()
+}
+
 impl CandidateTruth {
     pub fn serviceable(&self) -> bool {
         !self.quota_only && self.lanes.iter().any(|lane| lane.serviceable())
@@ -1538,6 +1549,20 @@ impl CandidateTruth {
     /// Earliest lane to free (unknown resets last).
     pub fn earliest_lane(&self) -> Option<&LaneTruth> {
         self.lanes.iter().min_by_key(|lane| lane.freeing_key())
+    }
+
+    /// Earliest quota-exhaustion component on ANY lane, as
+    /// `(wait_ms, reason, limit)`. The earliest lane's binding
+    /// component alone masked quota behind a saturated sibling
+    /// (wait 0) or a longer circuit component, so the reserve
+    /// never unlocked and the terminal verdict lost its 429.
+    pub fn quota_verdict(&self) -> Option<(i64, &'static str, Option<&'static str>)> {
+        self.lanes
+            .iter()
+            .flat_map(|lane| lane.components.iter())
+            .filter(|c| matches!(c.reason, "quota-exhausted" | "free-lane-budget"))
+            .min_by_key(|c| c.wait_ms)
+            .map(|c| (c.wait_ms, c.reason, c.limit))
     }
 
     pub fn wait_ms(&self) -> i64 {
@@ -1734,7 +1759,16 @@ impl CandidateTruth {
         if self.lanes.iter().any(|lane| lane.serviceable()) {
             return None;
         }
-        let earliest = self.earliest_lane().expect("lanes non-empty");
+        // Attribute to the lane dispatch would actually queue on
+        // when one is queueable; the earliest hard lane beside it
+        // is not why this candidate waits.
+        let earliest = self
+            .lanes
+            .iter()
+            .filter(|lane| lane.queueable_only())
+            .min_by_key(|lane| lane.freeing_key())
+            .or_else(|| self.earliest_lane())
+            .expect("lanes non-empty");
         let wait = earliest.wait_ms();
         Some(match earliest.reason() {
             Some("model-banned") => format!("model banned, retry in {wait}ms"),
@@ -1743,7 +1777,7 @@ impl CandidateTruth {
             }
             Some("subscription-quota") => "subscription quota exhausted".to_string(),
             Some("quota-exhausted") => format!(
-                "quota exhausted for every eligible account of {}, retry in {wait}ms",
+                "quota exhausted on eligible account(s) of {}, retry in {wait}ms",
                 self.provider
             ),
             Some("quota-busy") => format!(
@@ -1758,7 +1792,7 @@ impl CandidateTruth {
             }
             Some("saturated") | Some("free-lane-saturated") => {
                 format!(
-                    "every eligible account of {} is at its concurrency cap",
+                    "eligible account(s) of {} at concurrency cap, queueing for a slot",
                     self.provider
                 )
             }
@@ -3115,16 +3149,17 @@ pub fn configured_members(state: &AppState, model_str: &str) -> Option<Configure
             continue;
         }
         found = true;
-        let specs: Vec<String> = if combo.targets.is_empty() {
-            combo.providers.clone()
-        } else {
+        // Dispatch expands `providers`; stale `targets` are
+        // metadata. Judge the union or a providers-only member
+        // escapes deny-whole scope entirely.
+        let mut specs: Vec<String> = combo.providers.clone();
+        specs.extend(
             combo
                 .targets
                 .iter()
                 .filter(|t| t.enabled && !t.target.trim().is_empty())
-                .map(|t| t.target.clone())
-                .collect()
-        };
+                .map(|t| t.target.clone()),
+        );
         let mut chain = vec![requested.to_string()];
         expand_configured(state, &specs, requested, 0, &mut chain, &mut out);
     }
@@ -3184,16 +3219,14 @@ fn expand_configured(
                     out.unprovable = true;
                     continue;
                 }
-                let specs: Vec<String> = if nested.targets.is_empty() {
-                    nested.providers
-                } else {
+                let mut specs: Vec<String> = nested.providers;
+                specs.extend(
                     nested
                         .targets
                         .iter()
                         .filter(|t| t.enabled && !t.target.trim().is_empty())
-                        .map(|t| t.target.clone())
-                        .collect()
-                };
+                        .map(|t| t.target.clone()),
+                );
                 chain.push(bare.to_string());
                 expand_configured(state, &specs, member_model, depth + 1, chain, out);
                 chain.pop();
@@ -3454,6 +3487,10 @@ fn expand_groups_budgeted(
                 // read the same window it will be credited to — a
                 // nested-name window was read forever and credited
                 // never, so nested affinity could never cap.
+                // Affinity pin/stats belong to the outermost combo
+                // only: pinning here too double-counted
+                // combo_selections/broken/capped per request and
+                // let a nested pin fight the outer verdict.
                 let ordered = order_groups_with_affinity(
                     state,
                     nested.strategy.as_deref().unwrap_or(&default_strategy),
@@ -3461,7 +3498,7 @@ fn expand_groups_budgeted(
                     features,
                     spec_name,
                     combo_name,
-                    affinity,
+                    None,
                 );
                 let mut candidates: Vec<Candidate> = ordered
                     .into_iter()
@@ -4581,6 +4618,110 @@ mod tests {
         ] {
             assert_eq!(try_normalize_strategy(legacy), Some("smart"), "{legacy}");
         }
+    }
+
+    #[test]
+    fn quota_only_reserve_order_is_stable_partition_for_every_mask() {
+        // Reserve declared anywhere must be revisited after every
+        // normal candidate in the same request (it unlocks only
+        // when a normal exhausts quota); normals keep order,
+        // reserves keep order, nothing drops or duplicates.
+        for mask in 0u32..256 {
+            let flags: Vec<bool> = (0..8).map(|i| mask & (1 << i) != 0).collect();
+            let order = quota_only_last_order(&flags);
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..8).collect::<Vec<_>>(), "mask {mask:b}");
+            let expected: Vec<usize> = (0..8).filter(|i| !flags[*i])
+                .chain((0..8).filter(|i| flags[*i])).collect();
+            assert_eq!(order, expected, "mask {mask:b}");
+        }
+    }
+
+    #[test]
+    fn quota_verdict_scans_every_lane_component_not_earliest_binding() {
+        // Generated lane pairs: a saturated/rate-queue lane freeing
+        // in 0 beside a quota lane, or a circuit component binding
+        // over a quota component, must still surface the quota
+        // verdict (reserve unlock + terminal 429 attribution).
+        let lane = |components: Vec<LaneComponent>| LaneTruth {
+            lane: CandidateLane {
+                connection_id: None,
+                account_label: None,
+                quota_key: "k".into(),
+                circuit_key: "k".into(),
+                free_bucket: None,
+            },
+            components,
+        };
+        let comp = |wait, reason, class| LaneComponent::new(wait, reason, "account", class, 1);
+        for mask_reason in ["saturated", "free-lane-saturated", "rate-queue", "circuit-cooldown"] {
+            for quota_reason in ["quota-exhausted", "free-lane-budget"] {
+                let truth = CandidateTruth {
+                    id: "x".into(), provider: "p".into(), model: "m".into(),
+                    quota_only: false, no_lane_reason: None, warm_probe_possible: false,
+                    lanes: vec![
+                        lane(vec![comp(0, mask_reason, LaneBlockClass::Queueable)]),
+                        lane(vec![
+                            comp(90_000, "circuit-cooldown", LaneBlockClass::Soft),
+                            comp(30_000, quota_reason, LaneBlockClass::Hard),
+                        ]),
+                    ],
+                };
+                let verdict = truth.quota_verdict().expect("quota verdict surfaces");
+                assert_eq!(verdict.1, quota_reason, "{mask_reason}/{quota_reason}");
+                assert_eq!(verdict.0, 30_000);
+            }
+        }
+        // No quota component anywhere: no verdict invented.
+        let truth = CandidateTruth {
+            id: "x".into(), provider: "p".into(), model: "m".into(),
+            quota_only: false, no_lane_reason: None, warm_probe_possible: false,
+            lanes: vec![lane(vec![comp(0, "saturated", LaneBlockClass::Queueable)])],
+        };
+        assert!(truth.quota_verdict().is_none());
+    }
+
+    #[test]
+    fn nested_smart_combo_counts_affinity_selection_once() {
+        // Outer smart combo containing a nested smart combo:
+        // affinity pin/stats are the outermost combo's, once per
+        // request — nested ordering must not double-count.
+        let mut state = AppState::for_tests(Vec::new(), None);
+        for provider in ["openai", "groq", "anthropic"] {
+            state.config.credentials.insert(
+                provider.into(),
+                crate::config::ProviderCredentials {
+                    api_key: Some(format!("k-{provider}")),
+                    model_list: vec!["m".into()],
+                    ..Default::default()
+                },
+            );
+        }
+        for (name, providers) in [
+            ("inner-smart", vec!["openai/m", "groq/m"]),
+            ("outer-smart", vec!["inner-smart", "anthropic/m"]),
+        ] {
+            state.config.combos.push(ComboConfig {
+                name: name.into(),
+                strategy: Some("smart".into()),
+                providers: providers.into_iter().map(str::to_string).collect(),
+                ..Default::default()
+            });
+        }
+        let affinity = OrderAffinity {
+            key: crate::router::selection::AffinityKey("conv".into()),
+            est_prefix_tokens: 100_000,
+        };
+        let cands = resolve_candidates_with_affinity(
+            &state, "outer-smart", None, None, Some(&affinity),
+        );
+        assert_eq!(cands.len(), 3, "{cands:?}");
+        let snap = state.selection.snapshot_json(
+            &crate::router::selection::SelectionConfig::default(),
+            crate::router::quota::now_ms(),
+        );
+        assert_eq!(snap["comboSelections"], 1, "{snap}");
     }
 
     #[test]

@@ -96,11 +96,44 @@ pub struct Snapshot {
     pub id: String,
     pub created_at_ms: u128,
     pub mode: String,
-    /// `redacted` or `full`.
+    /// Declared mode named as declared, beside the effective
+    /// verdict: a stored snapshot whose mode was flipped to
+    /// `full` over masked documents lists as effectively
+    /// redacted, never as full (Eli BLOCK4 B5/B6).
+    pub declared_mode: String,
+    pub effectively_redacted: bool,
+    /// `redacted` or `full` (effective; kept for existing clients).
     pub redacted: bool,
+    /// Unfiltered export or not, whether history rides along, and
+    /// what it omits — list/create must name completeness instead
+    /// of leaving `complete` to be guessed from the mode.
+    pub complete: bool,
+    pub history_included: bool,
+    pub omissions: Vec<String>,
+    pub secret_documents: Vec<String>,
     pub app_version: String,
     pub bytes: u64,
     pub documents: usize,
+}
+
+/// One snapshot row from a parsed backup, shared by create and
+/// list so the two surfaces can never disagree on provenance.
+fn snapshot_of(id: String, backup: &Backup, bytes: u64) -> Snapshot {
+    Snapshot {
+        id,
+        created_at_ms: backup.created_at_ms,
+        mode: backup.mode.clone(),
+        declared_mode: backup.mode.clone(),
+        effectively_redacted: backup.effectively_redacted(),
+        redacted: backup.effectively_redacted(),
+        complete: backup.complete,
+        history_included: backup.history_db.is_some(),
+        omissions: backup.omissions(),
+        secret_documents: backup::secret_document_names(),
+        app_version: backup.app_version.clone(),
+        bytes,
+        documents: backup.files.iter().filter(|f| f.present).count(),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -516,19 +549,7 @@ fn write_snapshot(data_dir: &Path, backup: &Backup) -> Result<Snapshot, ApiError
     // renames atomically, matching every other store in the fork.
     crate::write_secret_file(&path, &text).map_err(|e| ApiError::new(500, format!("write backup: {e}")))?;
 
-    Ok(Snapshot {
-        id,
-        created_at_ms: backup.created_at_ms,
-        mode: backup.mode.clone(),
-        redacted: backup.effectively_redacted(),
-        app_version: backup.app_version.clone(),
-        bytes: text.len() as u64,
-        documents: backup
-            .files
-            .iter()
-            .filter(|f| f.present)
-            .count(),
-    })
+    Ok(snapshot_of(id, backup, text.len() as u64))
 }
 
 fn list_snapshots_detailed(data_dir: &Path) -> (Vec<Snapshot>, Vec<InvalidSnapshot>) {
@@ -569,16 +590,14 @@ fn list_snapshots_detailed(data_dir: &Path) -> (Vec<Snapshot>, Vec<InvalidSnapsh
                 continue;
             }
         };
-        match serde_json::from_str::<Backup>(&text) {
-            Ok(backup) => out.push(Snapshot {
-                id,
-                created_at_ms: backup.created_at_ms,
-                mode: backup.mode.clone(),
-                redacted: backup.effectively_redacted(),
-                app_version: backup.app_version.clone(),
-                bytes: meta.len(),
-                documents: backup.files.iter().filter(|f| f.present).count(),
-            }),
+        // Same provenance gate as restore: unknown/duplicate
+        // documents, inconsistent present/absent, unknown mode
+        // and future format list as invalid, not as restorable
+        // snapshots that only fail when clicked.
+        match backup::parse_upload(text.as_bytes())
+            .and_then(|backup| backup.check_provenance().map(|_| backup))
+        {
+            Ok(backup) => out.push(snapshot_of(id, &backup, meta.len())),
             Err(e) => invalid.push(InvalidSnapshot {
                 id,
                 bytes: meta.len(),
@@ -725,6 +744,32 @@ fn download_response(backup: &Backup) -> Result<Response, ApiError> {
         HeaderValue::from_str(&disposition)
             .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
     );
+    // Provenance headers: a download names completeness, declared
+    // vs effective redaction, history inclusion and omission
+    // count without parsing the body (the omissions themselves
+    // are in the inspect/summary surface; header text stays
+    // bounded and ASCII-safe).
+    let provenance: [(&str, String); 5] = [
+        ("x-omniroute-backup-complete", backup.complete.to_string()),
+        ("x-omniroute-backup-declared-mode", backup.mode.clone()),
+        (
+            "x-omniroute-backup-effectively-redacted",
+            backup.effectively_redacted().to_string(),
+        ),
+        (
+            "x-omniroute-backup-history-included",
+            backup.history_db.is_some().to_string(),
+        ),
+        (
+            "x-omniroute-backup-omissions-count",
+            backup.omissions().len().to_string(),
+        ),
+    ];
+    for (name, value) in provenance {
+        if let Ok(value) = HeaderValue::from_str(&value) {
+            h.insert(name, value);
+        }
+    }
     Ok(resp)
 }
 
@@ -1059,6 +1104,11 @@ pub async fn inspect(
     value["history_db_pending_restart"] =
         serde_json::json!(parsed.history_change_pending_restart());
     value["warnings"] = serde_json::json!(preview.warnings);
+    // Declared vs effective, named at top level beside the
+    // summary's own fields, so no client has to guess which
+    // `mode` it is looking at.
+    value["declared_mode"] = serde_json::json!(parsed.mode);
+    value["effectively_redacted"] = serde_json::json!(parsed.effectively_redacted());
     Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
 }
 
@@ -1220,6 +1270,10 @@ pub async fn restore_upload(
                 "format": "json",
                 "dry_run": true,
                 "would_restore": backup.mode,
+                "declared_mode": backup.mode,
+                "complete": backup.complete,
+                "history_included": backup.history_db.is_some(),
+                "secret_documents": backup::secret_document_names(),
                 "effectively_redacted": backup.effectively_redacted(),
                 "format_version": backup.format_version,
                 "created_at_ms": backup.created_at_ms,
@@ -1259,6 +1313,14 @@ pub async fn restore_upload(
             "ok": true,
             "restart_required": true,
             "pre_restore_snapshot_id": pre_restore_snapshot_id,
+            "declared_mode": report.declared_mode,
+            "effectively_redacted": report.effectively_redacted,
+            "complete": report.complete,
+            "history_included": report.history_included,
+            "omissions": report.omissions,
+            "would_delete": report.would_delete,
+            "deleted_absent": report.deleted_absent,
+            "warnings": report.warnings,
             "report": report_json(&report),
         }),
     ))))
@@ -1288,6 +1350,10 @@ pub async fn restore_saved(
             "dry_run": true,
             "id": id,
             "mode": backup.mode,
+            "declared_mode": backup.mode,
+            "complete": backup.complete,
+            "history_included": backup.history_db.is_some(),
+            "secret_documents": backup::secret_document_names(),
             "effectively_redacted": backup.effectively_redacted(),
             "created_at_ms": backup.created_at_ms,
             "documents": preview.would_write.len(),
@@ -1319,6 +1385,14 @@ pub async fn restore_saved(
         "ok": true,
         "restart_required": true,
         "pre_restore_snapshot_id": pre_restore_snapshot_id,
+        "declared_mode": report.declared_mode,
+        "effectively_redacted": report.effectively_redacted,
+        "complete": report.complete,
+        "history_included": report.history_included,
+        "omissions": report.omissions,
+        "would_delete": report.would_delete,
+        "deleted_absent": report.deleted_absent,
+        "warnings": report.warnings,
         "report": report_json(&report),
     })))
 }
@@ -1533,6 +1607,112 @@ mod corrupt_snapshot_tests {
         assert!(!backups.join("omniroute-backup-bad.json").exists());
         #[cfg(unix)]
         assert!(std::path::Path::new("/etc/passwd").exists(), "symlink target untouched");
+    }
+}
+
+#[cfg(test)]
+mod block4_snapshot_provenance_tests {
+    use super::*;
+
+    fn snapshot_json(mode: &str, complete: bool, files: serde_json::Value) -> String {
+        serde_json::json!({
+            "format_version": FORMAT_VERSION,
+            "mode": mode,
+            "created_at_ms": 1_700_000_000_000u64,
+            "app_version": "test",
+            "complete": complete,
+            "files": files,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn list_names_provenance_invalid_snapshots_invalid() {
+        // B6: parse-only listing showed unknown-mode, duplicate,
+        // unknown-document and inconsistent snapshots as valid.
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let cases = [
+            ("unknown-mode", snapshot_json("banana", false, serde_json::json!([]))),
+            ("duplicate", snapshot_json("full", false, serde_json::json!([
+                {"name": "combos.json", "present": true, "json": "[]"},
+                {"name": "combos.json", "present": true, "json": "[]"}
+            ]))),
+            ("unknown-doc", snapshot_json("full", false, serde_json::json!([
+                {"name": "mystery.json", "present": true, "json": "{}"}
+            ]))),
+            ("absent-with-content", snapshot_json("full", true, serde_json::json!([
+                {"name": "combos.json", "present": false, "json": "[]"}
+            ]))),
+            ("present-no-content", snapshot_json("full", false, serde_json::json!([
+                {"name": "combos.json", "present": true, "json": null}
+            ]))),
+        ];
+        for (name, text) in &cases {
+            std::fs::write(backups.join(format!("omniroute-backup-{name}.json")), text).unwrap();
+        }
+        // A mode-flipped complete snapshot lists with declared vs
+        // effective, completeness and omissions named.
+        std::fs::write(
+            backups.join("omniroute-backup-flipped.json"),
+            snapshot_json("full", true, serde_json::json!([
+                {"name": "combos.json", "present": true,
+                 "json": "[{\"id\":\"c1\",\"name\":\"x\",\"providers\":[\"p/m\"],\"description\":\"sk-****\"}]"},
+                {"name": "settings.json", "present": false, "json": null}
+            ])),
+        )
+        .unwrap();
+        let (valid, invalid) = list_snapshots_detailed(dir.path());
+        assert_eq!(invalid.len(), cases.len(), "{invalid:?}");
+        assert_eq!(valid.len(), 1, "{valid:?}");
+        let snap = &valid[0];
+        assert_eq!(snap.declared_mode, "full");
+        assert!(snap.effectively_redacted && snap.redacted);
+        assert!(snap.complete);
+        assert!(!snap.history_included);
+        assert!(!snap.omissions.is_empty());
+        assert!(snap
+            .secret_documents
+            .iter()
+            .any(|n| n == "provider-credentials.json"));
+    }
+
+    #[test]
+    fn download_names_completeness_in_filename_and_headers() {
+        let mut backup = Backup {
+            format_version: FORMAT_VERSION,
+            mode: "full".into(),
+            created_at_ms: 1_700_000_000_000,
+            app_version: "test".into(),
+            files: vec![],
+            history_db: None,
+            complete: false,
+            envelope_warnings: Vec::new(),
+        };
+        let resp = download_response(&backup).unwrap();
+        let h = resp.headers();
+        assert_eq!(h["x-omniroute-backup-complete"], "false");
+        assert_eq!(h["x-omniroute-backup-declared-mode"], "full");
+        assert_eq!(h["x-omniroute-backup-effectively-redacted"], "false");
+        assert_eq!(h["x-omniroute-backup-history-included"], "false");
+        assert!(h["x-omniroute-backup-omissions-count"]
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap()
+            > 0);
+        assert!(h[axum::http::header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("-full-filtered.json"));
+        backup.complete = true;
+        let resp = download_response(&backup).unwrap();
+        assert_eq!(resp.headers()["x-omniroute-backup-complete"], "true");
+        assert!(resp.headers()[axum::http::header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("-full.json"));
     }
 }
 

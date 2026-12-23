@@ -1195,6 +1195,7 @@ pub fn begin(
             order.extend(anonymous_indexes.iter().copied());
         }
         let mut busy = false;
+        let mut blocked = false;
         let mut earliest_cooldown = u128::MAX;
         let mut window_reset = 0u128;
         let mut considered = 0usize;
@@ -1243,6 +1244,7 @@ pub fn begin(
                 };
                 if last_probe > 0 && now.saturating_sub(last_probe) < EGRESS_RECHECK_INTERVAL_MS {
                     scope_blocked += 1;
+                    blocked = true;
                     window_reset = window_reset.max(window_reset_at(now));
                     continue;
                 }
@@ -1263,6 +1265,7 @@ pub fn begin(
             }
             if exit_cooldown > now {
                 earliest_cooldown = earliest_cooldown.min(exit_cooldown);
+                blocked = true;
                 continue;
             }
             let configured = limits.limit_for(&credential.bucket);
@@ -1306,6 +1309,7 @@ pub fn begin(
                     && now.saturating_sub(probe_stamp) >= EGRESS_RECHECK_INTERVAL_MS;
                 if !due {
                     earliest_cooldown = earliest_cooldown.min(bucket.cooldown_until_ms);
+                    blocked = true;
                     continue;
                 }
                 probe = true;
@@ -1320,6 +1324,7 @@ pub fn begin(
             }
             if bucket.exhausted(configured) {
                 window_reset = window_reset.max(bucket.reset_at_ms);
+                blocked = true;
                 continue;
             }
             let in_flight = state
@@ -1373,7 +1378,11 @@ pub fn begin(
                 InFlightGuard { bucket: bucket_key },
             );
         }
-        if busy {
+        // Busy only when every considered credential is merely
+        // saturated: a spent/cooling sibling's exhaustion verdict
+        // (warm probe, reserve unlock) must not be bypassed by a
+        // saturated sibling's retry-shortly verdict.
+        if busy && !blocked {
             return Begin::Busy;
         }
         let reset_at = if window_reset > 0 {
@@ -3189,6 +3198,43 @@ mod tests {
                 }
             }
         }
+        reset();
+    }
+
+    #[test]
+    fn busy_only_when_every_credential_is_saturated_not_exhausted() {
+        // One saturated + one spent credential: saturation must
+        // not bypass the exhaustion verdict (warm probe / reserve
+        // unlock key off it). Busy means every credential idle
+        // but at cap, per SATURATED_ERROR_CODE's contract.
+        let _guard = serial();
+        reset();
+        let now = midday();
+        let mut lim = limits();
+        lim.per_account = 1;
+        lim.max_in_flight = 1;
+        let cred = |bucket: &str| LaneCredential {
+            bucket: bucket.to_string(), secret: "sk-test".into(),
+            account: None, anonymous: false, egress: Egress::Direct,
+        };
+        let saturated = cred("conn:busy-sat");
+        let spent = cred("conn:busy-spent");
+        with_state(|state| {
+            state.file.window = window_day(now);
+            state.in_flight.insert(saturated.bucket.clone(), 1);
+            state.file.buckets.insert(spent.bucket.clone(), Bucket {
+                used: 1, limit: 1, reset_at_ms: window_reset_at(now),
+                ..Default::default()
+            });
+        });
+        assert!(matches!(
+            begin(&[saturated.clone(), spent], &lim, &[], now),
+            Begin::Exhausted(_)
+        ), "spent sibling must surface exhaustion, not saturation");
+        assert!(matches!(
+            begin(std::slice::from_ref(&saturated), &lim, &[], now),
+            Begin::Busy
+        ));
         reset();
     }
 

@@ -59,9 +59,11 @@ GitHub releases, not reconstructed here.
 
 ### Security
 
-- The `rustsec/audit-check` CI action is pinned by commit SHA like
-  every other action; it previously floated on a mutable tag while
-  receiving the workflow token.
+- CI dependency auditing no longer uses the `rustsec/audit-check`
+  action: a pinned `cargo-audit` is built from the hash-verified
+  upstream source tarball before checkout, run by absolute path
+  outside the workspace with no workflow token, and audits both
+  the gateway and Tauri lockfiles.
 - Releases ship a CycloneDX SBOM per binary, generated from the
   committed `Cargo.lock` files and installed by both Arch packages
   under `/usr/share/doc/<package>/`. The SBOM is the

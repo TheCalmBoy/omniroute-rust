@@ -54,10 +54,11 @@ impl RateLimiter {
 
     /// True when the provider is below its requests-per-minute budget.
     pub fn allow(&self, provider: &str) -> bool {
+        self.allow_hit(provider).is_some()
+    }
+
+    fn allow_hit(&self, provider: &str) -> Option<Instant> {
         let rpm = self.rpm();
-        if rpm == 0 && self.min_interval().is_zero() {
-            return true;
-        }
         let min_interval = self.min_interval();
         let now = Instant::now();
         if !self.windows.contains_key(provider) && self.windows.len() >= MAX_WINDOWS {
@@ -91,15 +92,15 @@ impl RateLimiter {
             }
         }
         if rpm > 0 && w.hits.len() >= rpm as usize {
-            return false;
+            return None;
         }
         if let Some(last) = w.hits.back() {
             if now.duration_since(*last) < min_interval {
-                return false;
+                return None;
             }
         }
         w.hits.push_back(now);
-        true
+        Some(now)
     }
 
     pub fn hit_count(&self, provider: &str) -> usize {
@@ -161,6 +162,40 @@ impl RateLimiter {
     }
 }
 
+/// One recorded rate hit. Refund removes exactly this hit —
+/// the old `refund_last_hit` popped whichever request landed
+/// last, erasing a sibling's spacing.
+pub struct RatePermit {
+    provider: String,
+    hit: Instant,
+}
+
+impl RatePermit {
+    /// The candidate took a rate slot but was then refused
+    /// locally and never dispatched: give the slot back.
+    pub fn refund(self, limiter: &RateLimiter) {
+        if let Some(mut w) = limiter.windows.get_mut(&self.provider) {
+            if let Some(pos) = w.hits.iter().position(|hit| *hit == self.hit) {
+                w.hits.remove(pos);
+            }
+        }
+    }
+}
+
+struct TicketGuard<'a> {
+    windows: &'a DashMap<String, Window>,
+    provider: String,
+    ticket: u64,
+}
+
+impl Drop for TicketGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(mut w) = self.windows.get_mut(&self.provider) {
+            w.queue.retain(|t| *t != self.ticket);
+        }
+    }
+}
+
 impl RateLimiter {
     /// Estimated wait for a *new* arrival to be admitted: the next
     /// slot release plus every waiter already queued ahead of it.
@@ -193,15 +228,17 @@ impl RateLimiter {
     /// Queue-like wait for a rate slot (parity: the original's request queue
     /// waits up to `maxWaitMs` before failing the dispatch). Returns true and
     /// records the hit when a slot was acquired.
-    pub async fn wait_permit(&self, provider: &str, max_wait: Duration) -> bool {
+    pub async fn wait_permit(&self, provider: &str, max_wait: Duration) -> Option<RatePermit> {
         // Fast path only when nobody is queued: a newcomer must not
         // steal the slot a waiter is about to claim.
         let queued = self
             .windows
             .get(provider)
             .is_some_and(|w| !w.queue.is_empty());
-        if !queued && self.allow(provider) {
-            return true;
+        if !queued {
+            if let Some(hit) = self.allow_hit(provider) {
+                return Some(RatePermit { provider: provider.to_string(), hit });
+            }
         }
         let deadline = std::time::Instant::now() + max_wait;
         let ticket = {
@@ -215,25 +252,27 @@ impl RateLimiter {
             w.queue.push_back(ticket);
             ticket
         };
+        // RAII: cancelling this future (client disconnect) drops
+        // the guard and removes the ticket; a leaked head ticket
+        // wedged every later waiter behind a dead queue.
+        let _ticket_guard = TicketGuard {
+            windows: &self.windows,
+            provider: provider.to_string(),
+            ticket,
+        };
         loop {
             let is_head = self
                 .windows
                 .get(provider)
                 .is_some_and(|w| w.queue.front() == Some(&ticket));
-            if is_head && self.allow(provider) {
-                if let Some(mut w) = self.windows.get_mut(provider) {
-                    w.queue.retain(|t| *t != ticket);
+            if is_head {
+                if let Some(hit) = self.allow_hit(provider) {
+                    return Some(RatePermit { provider: provider.to_string(), hit });
                 }
-                return true;
             }
             if Instant::now() >= deadline {
-                if let Some(mut w) = self.windows.get_mut(provider) {
-                    w.queue.retain(|t| *t != ticket);
-                }
-                return false;
+                return None;
             }
-            // Head sleeps to the next release; non-heads poll briefly
-            // for headship (bounded by remaining budget).
             let wait_ms = if is_head {
                 self.next_slot_ms(provider).max(1)
             } else {
@@ -242,23 +281,12 @@ impl RateLimiter {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let sleep = Duration::from_millis(wait_ms).min(remaining);
             if sleep.is_zero() {
-                if let Some(mut w) = self.windows.get_mut(provider) {
-                    w.queue.retain(|t| *t != ticket);
-                }
-                return false;
+                return None;
             }
             tokio::time::sleep(sleep).await;
         }
     }
 
-    /// Refund the most recent hit: a candidate that took a rate slot
-    /// but was then skipped locally (quota/concurrency/unsupported
-    /// param) never dispatched, so it must not spend rate budget.
-    pub fn refund_last_hit(&self, provider: &str) {
-        if let Some(mut w) = self.windows.get_mut(provider) {
-            w.hits.pop_back();
-        }
-    }
 }
 
 #[cfg(test)]
@@ -331,12 +359,34 @@ mod roxy3_tests {
         assert!(limiter.allow("p"));
         assert_eq!(limiter.next_slot_ms("p"), 0);
     }
-    #[test]
-    fn refund_removes_last_hit() {
-        let limiter = RateLimiter::with_limits(1, 0);
-        assert!(limiter.allow("p"));
-        assert!(!limiter.allow("p"));
-        limiter.refund_last_hit("p");
-        assert!(limiter.allow("p"));
+    #[tokio::test]
+    async fn refund_removes_exact_hit_not_last() {
+        let limiter = RateLimiter::with_limits(60, 40);
+        let first = limiter.wait_permit("p", Duration::ZERO).await.expect("first");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _second = limiter.wait_permit("p", Duration::ZERO).await.expect("second");
+        // Refunding the first (local refusal) must not erase the
+        // second request's hit or its min-interval spacing.
+        first.refund(&limiter);
+        assert_eq!(limiter.hit_count("p"), 1);
+        assert!(limiter.wait_permit("p", Duration::ZERO).await.is_none(),
+            "second hit still spaces the next arrival");
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_ticket_does_not_wedge_queue() {
+        let limiter = std::sync::Arc::new(RateLimiter::with_limits(60, 60));
+        assert!(limiter.wait_permit("p", Duration::ZERO).await.is_some());
+        let waiter = {
+            let limiter = limiter.clone();
+            tokio::spawn(async move { limiter.wait_permit("p", Duration::from_secs(30)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        // Ticket gone: queue wait is one interval, not a leaked
+        // head ticket plus spacing, and a later waiter is admitted.
+        assert!(limiter.queue_wait_ms("p") <= 60, "{}", limiter.queue_wait_ms("p"));
+        assert!(limiter.wait_permit("p", Duration::from_secs(2)).await.is_some());
     }
 }
