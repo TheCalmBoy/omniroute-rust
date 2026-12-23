@@ -782,6 +782,18 @@ pub(crate) fn restore_writer_gate_held() -> bool {
     }
 }
 
+/// Held by a *different* thread (this thread's reentrant depth
+/// does not count). For writers whose own gated section is the
+/// legitimate flush path (pre-restore quota flush, vault seal
+/// inside a composite the caller owns) but which must skip
+/// while another thread's restore owns the state.
+pub(crate) fn restore_writer_gate_held_by_other() -> bool {
+    if RESTORE_GATE_DEPTH.with(|depth| depth.get()) > 0 {
+        return false;
+    }
+    restore_writer_gate_held()
+}
+
 fn restore_gate() -> &'static std::sync::Mutex<()> {
     static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     &GATE

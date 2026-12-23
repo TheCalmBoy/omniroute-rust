@@ -4348,7 +4348,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     if retry_after_ms > 0 {
         // Seconds-remaining hint so clients wait out a cooldown/open breaker
         // instead of treating the combo failure as permanent.
-        let secs = (retry_after_ms.div_ceil(1000)).max(1);
+        let secs = (retry_after_ms as u64).div_ceil(1000).max(1);
         if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
             resp.headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, hv);

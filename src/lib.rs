@@ -2203,10 +2203,15 @@ pub(crate) fn credential_assignment_at(
         // credential-family words may join, and only onto a family
         // word, so prose (` the token: …`) cannot absorb words.
     let first_word = decode_credential_name(&text[name_start..i]);
-        let family_start = credential_shaped_name(&first_word)
+        // Pair fields never absorb the next word: in
+        // `name api_key value …` the credential name is the
+        // pair field's value, not part of the field name.
+        let family_start = !credential_pair_name_field(&first_word)
+            && !credential_pair_value_field(&first_word)
+            && (credential_shaped_name(&first_word)
             || first_word
                 .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(spaced_name_word);
+                .any(spaced_name_word));
         loop {
             if !family_start {
                 break;

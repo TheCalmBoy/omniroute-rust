@@ -1090,7 +1090,7 @@ impl PersistentVault {
             // restore; the prune stays in memory and the next
             // gated persist seals it. Held-probe first so the
             // gated thread itself does not reenter.
-            if !crate::server::backup::restore_writer_gate_held() {
+            if !crate::server::backup::restore_writer_gate_held_by_other() {
                 if let Some(_writer_gate) =
                     crate::server::backup::try_restore_writer_gate()
                 {
@@ -1118,7 +1118,7 @@ impl PersistentVault {
         // sealing across the force-lock. The vault mutex alone
         // already serializes against the lock itself; the gate
         // orders the seal against the whole composite.
-        if crate::server::backup::restore_writer_gate_held() {
+        if crate::server::backup::restore_writer_gate_held_by_other() {
             return Err("vault persist deferred while a restore is applying".into());
         }
         let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate()
@@ -5170,6 +5170,11 @@ mod tests {
         owner: &str,
         text: &str
     ) -> (String, Vault) {
+        // The writer gate is process-global; parallel tests
+        // holding it would defer this vault seal. Owning the
+        // gate for the helper makes the seal deterministic
+        // (held-by-other semantics let the owner proceed).
+        let _gate = crate::server::backup::restore_writer_gate();
         let cfg = encrypted_cfg();
         let mut vault = Vault {
             random_labels: true,
@@ -5328,6 +5333,7 @@ mod tests {
 
     #[test]
     fn vault_entries_expire_and_are_bounded() {
+        let _gate = crate::server::backup::restore_writer_gate();
         let dir = tempfile::tempdir().unwrap();
         let mut vault = PersistentVault::open(
             dir.path(),

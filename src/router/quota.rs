@@ -1190,6 +1190,14 @@ impl QuotaTracker {
         // snapshot over it. Held across snapshot + write, so a
         // saver that started first finishes before the restore
         // handler can acquire the gate and overwrite.
+        // Force flush (shutdown / pre-restore snapshot) writes
+        // while this thread owns the gate, but must skip while
+        // another thread's restore owns the state: blocking then
+        // writing would land a pre-restore dirty flag over the
+        // reloaded counters. Dirty stays set for the next save.
+        if force && crate::server::backup::restore_writer_gate_held_by_other() {
+            return;
+        }
         let _writer_gate = if force {
             crate::server::backup::restore_writer_gate()
         } else {
@@ -4100,8 +4108,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tracker = QuotaTracker::load(dir.path());
         {
+            // Restore runs on another thread in production; the
+            // saver must skip (not block-then-write) while that
+            // thread owns the gate. Same-thread ownership is the
+            // legitimate pre-restore flush and does write.
             let _gate = crate::server::backup::restore_writer_gate();
-            tracker.flush_usage();
+            let other = tracker.clone();
+            std::thread::spawn(move || other.flush_usage())
+                .join()
+                .unwrap();
             assert!(
                 !dir.path().join(USAGE_FILE_NAME).exists(),
                 "quota usage saver must not write during restore + reload"

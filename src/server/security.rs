@@ -4638,7 +4638,20 @@ mod auth_tests {
         .unwrap();
         let auth2 = AuthStore::new(dir2.path(), None);
         assert!(!auth2.is_default_password());
-        assert!(auth2.login("legacy-password").is_some());
+        // KDF upgrade is try-gated and skips while a parallel
+        // test holds the process-global writer gate; retry the
+        // login until the upgrade lands (bounded).
+        for _ in 0..200 {
+            assert!(auth2.login("legacy-password").is_some());
+            let doc: DashboardAuth = serde_json::from_str(
+                &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
+            )
+            .unwrap();
+            if doc.kdf.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let upgraded: DashboardAuth = serde_json::from_str(
             &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
         )
