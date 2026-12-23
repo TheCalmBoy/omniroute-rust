@@ -1289,7 +1289,12 @@ label.keys-opt {
     const parts = [];
     if (c.dailyLimit != null) parts.push(`<span class="${c.dailyHit ? 'is-capped' : ''}">${c.dailySpent == null ? 'spend unknown' : esc(usd(c.dailySpent))} of ${esc(usd(c.dailyLimit))} today</span>`);
     if (c.weeklyLimit != null) parts.push(`<span class="${c.weeklyHit ? 'is-capped' : ''}">${c.weeklySpent == null ? 'spend unknown' : esc(usd(c.weeklySpent))} of ${esc(usd(c.weeklyLimit))} this week</span>`);
-    if (c.hasLimit) parts.push(`<span class="is-capped">${esc('catalog models with no price are refused while this spend limit is set')}</span>`);
+    // Backend verdict (unpricedBlocked) mirrors enforcement exactly,
+    // including a stored zero cap and limits toggled off; fall back to
+    // limit presence only for older gateways that omit the field.
+    const unpricedBlocked = typeof k.unpricedBlocked === 'boolean'
+      ? k.unpricedBlocked : c.hasLimit;
+    if (unpricedBlocked) parts.push(`<span class="is-capped">${esc('catalog models with no price are refused while this spend limit is set')}</span>`);
     const cost = numOrNull(k.cost_usd);
     const totalReq = numOrNull(k.total_requests);
     if (!c.hasLimit && cost != null && cost > 0) parts.push(esc(usd(cost)) + ' spent in total');

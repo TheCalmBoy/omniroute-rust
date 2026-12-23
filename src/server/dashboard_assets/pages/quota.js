@@ -631,7 +631,8 @@
         concurrent: a.concurrent,
         cooldownMs: a.cooldownMs, format: a.format, authKind: a.authKind,
         hasKey: a.hasKey, enabled: a.enabled, note: a.note, providerVerdict: a.verdict || row.providerVerdict,
-        overrideBalance: a.balance, currency: a.currency || row.currency, cutoff: Number(a.cutoff) || 0 });
+        overrideBalance: a.balance, currency: a.currency || row.currency, cutoff: Number(a.cutoff) || 0,
+        statedRemaining: Array.isArray(a.statedRemaining) ? a.statedRemaining : row.statedRemaining });
       const g = groupOf(provider);
       g.editable = true;
       // Per-account cutoff: the provider total is the sum over eligible
@@ -1297,6 +1298,7 @@
   }
 
   const acctReporting = (r) => r.windows.length > 0 || r.balance != null
+    || (Array.isArray(r.statedRemaining) && r.statedRemaining.length > 0)
     || r.sharedBalance != null
     || r.manualBalance != null || r.overrideBalance != null;
 
@@ -1328,6 +1330,18 @@
         && (!capRem || Number(manualVal) !== capRem.remaining)) {
       lines.push({ label: 'Manual balance', sub: 'set by you',
         left: fmtMoney(manualVal, r.currency), tail: 'left', pct: null, order: 36, bucket: '' });
+    }
+    // Provider-stated remaining (fraction left per model/dimension,
+    // tightest first from the backend) — a stated fraction, never
+    // converted into invented absolute numbers.
+    for (const sr of (Array.isArray(r.statedRemaining) ? r.statedRemaining : [])) {
+      if (!sr || sr.fraction == null || !Number.isFinite(Number(sr.fraction))) continue;
+      const pct = Math.min(100, Math.max(0, Math.round(Number(sr.fraction) * 100)));
+      const until = Number(sr.expiresAtMs) > Date.now()
+        ? ' · stated until ' + new Date(Number(sr.expiresAtMs)).toLocaleTimeString() : '';
+      lines.push({ label: sr.model || 'Model', sub: 'provider stated'
+          + (sr.dimension ? ' · ' + sr.dimension : ''),
+        left: pct + '%', tail: 'left' + until, pct, order: 34, bucket: '' });
     }
     lines.sort((a, b) => a.order - b.order || ((a.pct ?? 101) - (b.pct ?? 101)));
     const shown = lines.slice(0, 4);

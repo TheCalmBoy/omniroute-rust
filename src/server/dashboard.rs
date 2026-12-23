@@ -4103,6 +4103,7 @@ pub async fn provider_quotas(
             "usageScope": "account",
             "quotaStatus": "Provider quota fetching is not implemented; counters below are this account's local request activity, and the cutoff applies per account",
             "windowHits": hits,
+            "statedRemaining": state.ratelimit.stated_remaining_snapshot(&connection.provider, &connection.id, crate::router::quota::now_ms()).into_iter().map(|(model, dim, fraction, expiry)| serde_json::json!({"model": model, "dimension": dim.name(), "fraction": fraction, "expiresAtMs": expiry})).collect::<Vec<_>>(),
             "concurrent": concurrent,
             "cooldownMs": cooldown,
             "severity": severity,
@@ -4671,7 +4672,6 @@ pub async fn endpoints_overview(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    let catalog = provider_catalog_value();
     let connected: Vec<String> = state
         .provider_runtime_snapshot()
         .into_iter()
@@ -4686,54 +4686,70 @@ pub async fn endpoints_overview(
         .filter(|id| connected.contains(id))
         .flat_map(|id| state.models_for_provider(id))
         .count();
-    let media_models = |tag: &str| -> usize {
-        catalog
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter(|p| {
-                        let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                        connected.iter().any(|c| c == id)
-                            && crate::server::capability_tags::capability_tags_visible(
-                                &state,
-                                id,
-                                Some(p),
-                                &state.models_for_provider(id),
-                                None,
-                                true,
-                            )
-                            .iter()
-                            .any(|t| t == tag)
-                    })
-                    .count()
-            })
-            .unwrap_or(0)
+    // Measured per-endpoint model counts: resolved kind/output of
+    // each connected model, never provider counts or one total
+    // stamped on every scheme. Unknown kind counts as chat only
+    // when no non-text output is stated.
+    let caps: Vec<crate::registry::ModelCapabilities> = connected
+        .iter()
+        .flat_map(|id| {
+            state
+                .models_for_provider(id)
+                .into_iter()
+                .map(|m| state.capabilities_for_model(id, &m))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let kind_count = |kind: &str| caps.iter().filter(|c| c.kind.as_deref() == Some(kind)).count();
+    let output_count = |out: &str| {
+        caps.iter()
+            .filter(|c| c.output.iter().any(|o| o == out) || c.kind.as_deref() == Some(out))
+            .count()
     };
+    let input_count = |inp: &str| {
+        caps.iter()
+            .filter(|c| c.input.iter().any(|i| i == inp))
+            .count()
+    };
+    let edit_count = caps
+        .iter()
+        .filter(|c| {
+            c.input.iter().any(|i| i == "image") && c.output.iter().any(|o| o == "image")
+        })
+        .count();
+    let chat_models = caps
+        .iter()
+        .filter(|c| match c.kind.as_deref() {
+            Some("chat") => true,
+            Some(_) => false,
+            None => c.output.is_empty() || c.output.iter().any(|o| o == "text"),
+        })
+        .count();
     let schemes = [
-        ("chat", "/v1/chat/completions", "chat", models_total),
-        ("responses", "/v1/responses", "chat", models_total),
-        ("completions", "/v1/completions", "chat", models_total),
-        ("messages", "/v1/messages", "chat", models_total),
-        ("embeddings", "/v1/embeddings", "embedding", media_models("embedding")),
-        ("images-generations", "/v1/images/generations", "image", media_models("image")),
-        ("images-edits", "/v1/images/edits", "image", media_models("image")),
-        ("audio-transcriptions", "/v1/audio/transcriptions", "audio", media_models("voice")),
-        ("audio-speech", "/v1/audio/speech", "audio", media_models("voice")),
-        ("music-generations", "/v1/music/generations", "music", media_models("music")),
-        ("videos", "/v1/videos", "video", media_models("video")),
-        ("videos-generations", "/v1/videos/generations", "video", media_models("video")),
-        ("search", "/v1/search", "search", media_models("search")),
+        ("chat", "/v1/chat/completions", "chat", chat_models),
+        ("responses", "/v1/responses", "chat", chat_models),
+        ("completions", "/v1/completions", "chat", chat_models),
+        ("messages", "/v1/messages", "chat", chat_models),
+        ("embeddings", "/v1/embeddings", "embedding", kind_count("embedding")),
+        ("images-generations", "/v1/images/generations", "image", output_count("image")),
+        ("images-edits", "/v1/images/edits", "image", edit_count),
+        ("audio-transcriptions", "/v1/audio/transcriptions", "audio", input_count("audio")),
+        ("audio-speech", "/v1/audio/speech", "audio", output_count("audio")),
+        ("music-generations", "/v1/music/generations", "music", kind_count("music")),
+        ("videos", "/v1/videos", "video", output_count("video")),
+        ("videos-generations", "/v1/videos/generations", "video", output_count("video")),
+        ("search", "/v1/search", "search", kind_count("search")),
         // Real routes the catalogue used to omit, forcing the dashboard to
         // patch the list client-side (and hide music/videos/search as
         // "phantom" long after those routes landed).
-        ("count-tokens", "/v1/messages/count_tokens", "chat", models_total),
-        ("images-upscale", "/v1/images/upscale", "image", media_models("image")),
-        ("audio-translations", "/v1/audio/translations", "audio", media_models("voice")),
-        ("speech-to-text", "/v1/speech-to-text", "audio", media_models("voice")),
-        ("text-to-speech", "/v1/text-to-speech", "audio", media_models("voice")),
-        ("ocr", "/v1/ocr", "ocr", 0),
-        ("rerank", "/v1/rerank", "rerank", 0),
-        ("moderations", "/v1/moderations", "moderation", 0),
+        ("count-tokens", "/v1/messages/count_tokens", "chat", chat_models),
+        ("images-upscale", "/v1/images/upscale", "image", edit_count),
+        ("audio-translations", "/v1/audio/translations", "audio", input_count("audio")),
+        ("speech-to-text", "/v1/speech-to-text", "audio", input_count("audio")),
+        ("text-to-speech", "/v1/text-to-speech", "audio", output_count("audio")),
+        ("ocr", "/v1/ocr", "ocr", kind_count("ocr")),
+        ("rerank", "/v1/rerank", "rerank", kind_count("rerank")),
+        ("moderations", "/v1/moderations", "moderation", kind_count("moderation")),
         ("batches", "/v1/batches", "batch", 0),
         ("files", "/v1/files", "file", 0),
         ("models-list", "/v1/models", "models", models_total),

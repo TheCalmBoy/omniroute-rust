@@ -231,8 +231,19 @@ pub async fn login(
         );
         return resp;
     }
-    let verified = state.auth.login(&password);
+    let verified = state.auth.login_result(&password);
     state.auth.end_verify();
+    let verified = match verified {
+        Ok(v) => v,
+        Err(e) => {
+            // Correct password, unpersistable session: not a failed
+            // login, so refund the reservation instead of counting
+            // it toward lockout.
+            state.auth.release_login_attempt(client, exempt_global);
+            state.audit("auth.login", "session persist failed", false);
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
     match verified {
         Some(token) => {
             state.auth.record_successful_login_identity(client, exempt_global);
@@ -273,13 +284,43 @@ pub async fn logout(
     ConnectInfo(remote): ConnectInfo<std::net::SocketAddr>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if let Some(t) = crate::server::auth::session_token(&headers) {
-        state.auth.logout(&t);
-        state.audit("auth.logout", "session revoked", true);
+    let mut logout_error = None;
+    // No token presented (e.g. retry after a failed logout already
+    // expired the cookie) still flushes the snapshot, so the retry
+    // can prove revocation durable instead of a false clean 200.
+    let logout_result = match crate::server::auth::session_token(&headers) {
+        Some(t) => state.auth.logout(&t),
+        None => state.auth.flush_sessions(),
+    };
+    {
+        match logout_result {
+            Ok(()) => state.audit("auth.logout", "session revoked", true),
+            Err(e) => {
+                // Revoked in memory, but a restart could resurrect
+                // it from the stale file: say so instead of
+                // reporting a clean logout. The cookie still
+                // expires below.
+                state.audit("auth.logout", "session revocation not durable", false);
+                logout_error = Some(e);
+            }
+        }
     }
     // Mirror login's cookie attributes (incl. `Secure` behind an HTTPS
     // proxy) or the browser keeps the session cookie login set.
     let secure = secure_cookie_suffix(&state, remote, &headers);
+    if let Some(e) = logout_error {
+        let mut resp: axum::response::Response = crate::errors::ApiError::new(500, e).into();
+        resp.headers_mut().insert(
+            axum::http::header::SET_COOKIE,
+            axum::http::HeaderValue::from_str(&format!(
+                "omniroute_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict{secure}"
+            ))
+            .unwrap_or(axum::http::HeaderValue::from_static(
+                "omniroute_session=; HttpOnly; Path=/; Max-Age=0; SameSite=Strict",
+            )),
+        );
+        return resp;
+    }
     (
         axum::http::StatusCode::OK,
         [
@@ -314,6 +355,11 @@ pub async fn change_password(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
+    // Capture the record generation before ANY proof check
+    // (session, default-password state, current password): the
+    // change rechecks it under lock, so a proof captured before
+    // an operator-recovery rotation cannot re-rotate afterwards.
+    let generation = state.auth.record_generation();
     // An explicit API-key Bearer decides alone: it cannot rotate the
     // password by riding a valid session cookie.
     let session = if crate::server::auth::ambiguous_credentials(&headers)
@@ -396,28 +442,69 @@ pub async fn change_password(
         }
         state.auth.record_successful_reconfirm();
     }
-    if let Err(e) = state.auth.change_password(new_password, session.as_deref()) {
-        state.audit("auth.change_password", "persist failed; password unchanged", false);
-        return crate::errors::ApiError::new(500, e).into();
-    }
+    let sessions_degraded = match state
+        .auth
+        .change_password(new_password, session.as_deref(), generation)
+    {
+        Ok(degraded) => degraded,
+        Err(crate::server::security::ChangePasswordError::Stale) => {
+            state.audit(
+                "auth.change_password",
+                "stale session/password proof refused; password unchanged",
+                false,
+            );
+            return crate::errors::ApiError::new(
+                401,
+                "session or current password is no longer current; log in again and retry",
+            )
+            .into();
+        }
+        Err(crate::server::security::ChangePasswordError::Persist(e)) => {
+            state.audit(
+                "auth.change_password",
+                "persist failed; password unchanged",
+                false,
+            );
+            return crate::errors::ApiError::new(500, e).into();
+        }
+    };
     state.secret_redaction.lock_vault_forced();
     // Password rotation is the compromise response: admin API keys
-    // minted under the old password must not survive it.
-    let revoked_admin = state.api_keys.revoke_admin_keys().unwrap_or(0);
+    // minted under the old password must not survive it. A persist
+    // failure there is partial success, reported as such — the
+    // password did change, so a 500 inviting retry with the old
+    // password would be a lie.
+    let (revoked_admin, revoke_error) = match state.api_keys.revoke_admin_keys() {
+        Ok(n) => (n, None),
+        Err(e) => (0, Some(e)),
+    };
+    let partial = sessions_degraded || revoke_error.is_some();
     state.audit(
         "auth.change_password",
-        format!("admin password rotated; vault locked; {revoked_admin} admin API key(s) revoked"),
-        true,
+        format!(
+            "admin password rotated; vault locked; {revoked_admin} admin API key(s) revoked{}{}",
+            if sessions_degraded {
+                "; session persistence degraded (keeper may not survive restart)"
+            } else {
+                ""
+            },
+            revoke_error
+                .as_ref()
+                .map(|e| format!("; admin-key revocation failed: {e}"))
+                .unwrap_or_default()
+        ),
+        !partial,
     );
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
             "ok": true,
             "using_default_password": false,
-            "message": if state.config.admin_password.is_some() {
-                "password updated, but OMNIROUTE_ADMIN_PASSWORD is set and will re-pin the password on restart"
-            } else {
-                "password updated"
+            "message": match (state.config.admin_password.is_some(), partial) {
+                (true, true) => "password updated with warnings (see audit log), and OMNIROUTE_ADMIN_PASSWORD is set and will re-pin the password on restart",
+                (true, false) => "password updated, but OMNIROUTE_ADMIN_PASSWORD is set and will re-pin the password on restart",
+                (false, true) => "password updated with warnings (see audit log)",
+                (false, false) => "password updated",
             },
         })),
     )
@@ -470,6 +557,7 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
         "dailySpentUsd": k.spend_view(crate::server::security::now_ms()).0,
         "weeklySpentUsd": k.spend_view(crate::server::security::now_ms()).1,
         "unpricedRequests": k.unpriced_requests,
+        "unpricedBlocked": k.unpriced_blocked(),
         // Stored for parity but not implemented: enabling either is a 400,
         // never a silent no-op toggle.
         "chaosModeSupported": false, "allowUsageCommandSupported": false,

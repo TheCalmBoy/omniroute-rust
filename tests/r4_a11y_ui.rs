@@ -12,6 +12,7 @@ const PROVIDERS_JS: &str = include_str!("../src/server/dashboard_assets/pages/pr
 const OBSERVABILITY_JS: &str =
     include_str!("../src/server/dashboard_assets/pages/observability.js");
 const INDEX_HTML: &str = include_str!("../src/server/dashboard_assets/index.html");
+const QUOTA_JS: &str = include_str!("../src/server/dashboard_assets/pages/quota.js");
 
 #[test]
 fn corrupt_backup_restore_is_a_visible_named_error() {
@@ -212,4 +213,17 @@ fn logs_search_label_is_distinct_from_nav_search() {
     assert!(OBSERVABILITY_JS.contains("id=\"lg-q\" label=\"Search requests\""));
     assert!(!INDEX_HTML.contains("id=\"nav-search\""));
     assert!(APP_JS.contains("inp.setAttribute('aria-label', 'Search navigation')"));
+}
+
+#[test]
+fn backend_ask_fields_are_consumed_not_rederived() {
+    // #342 seam: unpricedBlocked is the enforcement verdict (zero cap
+    // counts, toggled-off limits do not) — the key row must use it.
+    assert!(KEYS_JS.contains("typeof k.unpricedBlocked === 'boolean'"));
+    // OAuth status is {pending, hasAccessToken, hasRefreshToken} —
+    // poll completion must recognise that shape, not only ok/status.
+    assert!(PROVIDERS_JS.contains("d.pending === false && (d.hasAccessToken || d.hasRefreshToken)"));
+    // Provider-stated remaining renders as the stated fraction.
+    assert!(QUOTA_JS.contains("statedRemaining: Array.isArray(a.statedRemaining)"));
+    assert!(QUOTA_JS.contains("'provider stated'"));
 }

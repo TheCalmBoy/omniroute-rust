@@ -3334,8 +3334,11 @@
         const set = (k, v) => setF((x) => ({ ...x, [k]:v }));
         const signedIn = existing && oauthOf(existing)
           && (oauthOf(existing).hasAccessToken || oauthOf(existing).hasRefreshToken);
+        // Status shape (pinned backend-side): {pending, hasAccessToken,
+        // hasRefreshToken, …} — presence only, never token values.
         const statusDone = (d) => { const v = String((d && (d.status || d.state)) || '').toLowerCase();
-          return !!(d && (d.connected || d.signedIn || d.signed_in || d.ok === true
+          return !!(d && ((d.pending === false && (d.hasAccessToken || d.hasRefreshToken))
+            || d.connected || d.signedIn || d.signed_in || d.ok === true
             || ['connected','signed_in','signed-in','complete','completed','done','ok'].includes(v))); };
         const poll = (id) => { if (pollRef.current) clearInterval(pollRef.current);
           let tries = 0;
