@@ -1543,6 +1543,12 @@ pub async fn provider_selection_put(
     axum::extract::Path(provider_id): axum::extract::Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
+    // Proof captured before authorization (Eli BLOCK9): this
+    // writes the settings document, so it crosses the same
+    // writer-gate choke as settings PATCH/POST — the proof
+    // is rechecked inside the gate before the stored
+    // document is loaded.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
@@ -1589,8 +1595,31 @@ pub async fn provider_selection_put(
     // document under that lock (not the derived live config) and
     // the gate-apply lock, so a stale admin no-op cannot land
     // after an operator change or internal-connection creation.
+    // Lock order settings write lock -> gate-apply -> restore
+    // writer gate, as in settings PATCH/POST.
     let _guard = crate::server::settings_store::write_lock().await;
     let _gate = crate::server::admin::gate_apply_lock();
+    // Writer gate + proof recheck (Eli BLOCK9), held across
+    // load-gate-update-refresh below: a credential revoked or
+    // evicted while this queued refuses instead of landing,
+    // and the override merges onto the restored document
+    // rather than overwriting it with a stale
+    // read-modify-write. No await past this point.
+    let Some(_writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(&state))
+    else {
+        state.audit(
+            "provider_selection.update",
+            "stale credential proof refused; selection unchanged",
+            false,
+        );
+        return crate::errors::ApiError::new(
+            401,
+            "credential is no longer current; log in again and retry",
+        )
+        .into();
+    };
     let store = crate::server::settings_store::SettingsStore::new(&state.config.data_dir);
     {
         let current = store
@@ -2352,6 +2381,101 @@ mod tests {
                 .selection
                 .provider_modes
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn block9_provider_selection_put_rechecks_proof_and_merges_onto_restored() {
+        // Eli BLOCK9 sibling: provider_selection_put writes the
+        // settings document, so it crosses the same choke as
+        // settings PATCH/POST — proof captured before auth,
+        // rechecked inside the writer gate, load-merge-write
+        // held inside it. A session evicted during the gate
+        // wait refuses and writes nothing; a still-current
+        // session merges onto the restored document instead of
+        // overwriting it with a stale read-modify-write.
+        fn queued_put(
+            state: &Arc<AppState>,
+            token: &str,
+            inside: impl FnOnce(),
+        ) -> u16 {
+            let gate = crate::server::backup::restore_writer_gate();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let queued_state = state.clone();
+            let queued_token = token.to_string();
+            let queued = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let status = runtime.block_on(async move {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        axum::http::header::AUTHORIZATION,
+                        format!("Bearer {queued_token}").parse().unwrap(),
+                    );
+                    provider_selection_put(
+                        State(queued_state),
+                        headers,
+                        axum::extract::Path("anthropic".to_string()),
+                        axum::body::Bytes::from(r#"{"mode":"round-robin"}"#),
+                    )
+                    .await
+                    .status()
+                    .as_u16()
+                });
+                let _ = tx.send(status);
+            });
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+                "provider selection writer must wait out the gated section"
+            );
+            inside();
+            drop(gate);
+            let status = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+            queued.join().unwrap();
+            status
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let token = state.auth.login("CHANGEME").unwrap();
+        let evicted = token.clone();
+        let status = queued_put(&state, &token, || {
+            state.auth.logout(&evicted).unwrap();
+        });
+        assert_eq!(status, 401, "evicted session proof refused");
+        assert!(
+            crate::server::settings_store::SettingsStore::new(dir.path())
+                .load()
+                .selection
+                .provider_modes
+                .is_empty(),
+            "queued put wrote nothing"
+        );
+
+        let token = state.auth.login("CHANGEME").unwrap();
+        let status = queued_put(&state, &token, || {
+            // The restore's document write, inside the gate.
+            let mut restored = crate::server::settings::Settings::default();
+            restored.ui.log_page_size = 99;
+            crate::server::settings_store::SettingsStore::new(dir.path())
+                .replace(restored)
+                .unwrap();
+        });
+        assert_eq!(status, 200, "still-current session put lands");
+        let saved = crate::server::settings_store::SettingsStore::new(dir.path()).load();
+        assert_eq!(
+            saved.selection.provider_modes.get("anthropic"),
+            Some(&crate::router::selection::SelectionMode::RoundRobin),
+            "override applied"
+        );
+        assert_eq!(
+            saved.ui.log_page_size, 99,
+            "restored field survived the queued merge"
         );
     }
 }

@@ -3217,6 +3217,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         if guard.is_none() {
                             accounts_left = accounts_left.saturating_sub(1);
                             if accounts_left > 0 {
+                                // BLOCK9: admitted but never
+                                // dispatched — settle the permit
+                                // at zero. Dropping it charged
+                                // the full admission reserve.
+                                permit.release(0, 0);
                                 continue;
                             }
                             let wait_deadline =
@@ -3231,7 +3236,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         }
                         match guard {
                             Some(guard) => std::sync::Arc::new(guard),
-                            None => break AttemptOutcome::Undispatchable(None),
+                            None => {
+                                // BLOCK9: slot wait expired before
+                                // dispatch; settle at zero, never
+                                // drop-charge the reserve. A prior
+                                // sibling verdict still stands via
+                                // `last_try_or_undispatchable`.
+                                permit.release(0, 0);
+                                break AttemptOutcome::Undispatchable(None);
+                            }
                         }
                     };
                     let result = {
@@ -3269,7 +3282,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // A live stream (usage == None) has not succeeded yet:
                         // its outcome is recorded by the pump at stream end,
                         // not at headers.
-                        if !matches!(out, TryResult::Responded(_, None, _) | TryResult::Local(_)) {
+                        if !matches!(out, TryResult::Responded(_, None, _))
+                            && !is_local_result(&out)
+                        {
                             state.selection.record_outcome_for_model(
                                 &cand.provider,
                                 &cand.model,
@@ -3889,6 +3904,26 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     continue;
                 }
                 TryResult::Next(err) => {
+                    // BLOCK9: B died in connect/egress transport —
+                    // no upstream verdict. An earlier candidate's
+                    // proven quota verdict stands untouched (same
+                    // preservation as the Local arm); the chain
+                    // keeps walking to a candidate that may serve.
+                    if is_local_error_code(&err.code)
+                        && lanes
+                            .iter()
+                            .any(|(provider, error)| is_quota_verdict(provider, error))
+                    {
+                        tracing::warn!(
+                            provider = %cand.provider, model = %cand.model,
+                            status = err.status, code = %err.code,
+                            "candidate failed in connect/egress transport; prior quota verdict stands"
+                        );
+                        if let Some(permit) = rate_permit.take() {
+                            permit.refund(&state.rate);
+                        }
+                        continue;
+                    }
                     // A free-lane budget/egress refusal is not a verdict
                     // about this model: do not cool the id, another free
                     // model can still serve. An OAuth refresh failure is
@@ -5241,17 +5276,26 @@ fn is_quota_verdict(provider: &str, error: &ApiError) -> bool {
 }
 
 /// Whether this attempt produced no upstream verdict: a
-/// pre-dispatch local failure, or a pinned-egress transport
+/// pre-dispatch local failure, a pinned-egress transport
 /// failure (the tunnel died before the upstream saw the
-/// request; the free lane already rotates/refunds on it).
+/// request; the free lane already rotates/refunds on it), or
+/// a connect-phase transport failure (BLOCK9: connect/DNS/
+/// proxy setup — the upstream provably never saw it, direct
+/// or through an egress, so it must not overwrite a proven
+/// quota sibling either).
 fn is_local_result(result: &TryResult) -> bool {
     match result {
         TryResult::Local(_) => true,
-        TryResult::Next(error) => {
-            error.code == crate::upstream::egress::EGRESS_ERROR_CODE
-        }
+        TryResult::Next(error) => is_local_error_code(&error.code),
         _ => false,
     }
+}
+
+/// Error codes that mean "no upstream verdict" wherever they
+/// surface as a dispatched-looking failure.
+fn is_local_error_code(code: &str) -> bool {
+    code == crate::upstream::egress::EGRESS_ERROR_CODE
+        || code == crate::upstream::executor::CONNECT_PHASE_CODE
 }
 
 /// Local failures after which no sibling can dispatch either:
@@ -6125,9 +6169,34 @@ async fn try_free_lane_candidate(
                                             retry_after_ms = merged.1;
                                             lane_session = warm;
                                         }
-                                        // BLOCK8: warm retry failed before
-                                        // dispatch; A's quota 429 stands.
-                                        TryResult::Local(_) => {
+                                        // BLOCK8/9: warm retry failed
+                                        // before dispatch (local, or
+                                        // connect/egress transport);
+                                        // A's quota 429 stands and the
+                                        // warm reservation is refunded
+                                        // — it was never upstream
+                                        // consumption (budget leak).
+                                        TryResult::Local(_)
+                                        | TryResult::Next(_)
+                                            if is_local_result(&retry_result) =>
+                                        {
+                                            budget::refund(&credential.bucket);
+                                            if matches!(
+                                                &retry_result,
+                                                TryResult::Next(e)
+                                                    if e.code
+                                                        == crate::upstream::egress::EGRESS_ERROR_CODE
+                                            ) {
+                                                if let Some(label) =
+                                                    credential.egress.label()
+                                                {
+                                                    budget::note_egress_failure(
+                                                        &label,
+                                                        now_ms(),
+                                                        limits.proxy_cooldown_ms,
+                                                    );
+                                                }
+                                            }
                                             return (
                                                 retry_account,
                                                 TryResult::FreeQuota(error, retry_after_ms),
@@ -6137,6 +6206,11 @@ async fn try_free_lane_candidate(
                                         }
                                         other => return (retry_account, other, last_bucket, quota_proven),
                                     }
+                                } else {
+                                    // No warm dispatch could be made:
+                                    // the warm reservation must not
+                                    // leak into the bucket's used.
+                                    budget::refund(&credential.bucket);
                                 }
                             }
                         }
@@ -6186,6 +6260,14 @@ async fn try_free_lane_candidate(
                                 provider = %cand.provider, model = %cand.model,
                                 "opencode free lane: budget is egress-scoped (two credentials answered 429 within the probe window); parking every credential for this UTC window"
                             );
+                            // BLOCK9: the merged verdict carries
+                            // the earliest Retry-After of every
+                            // credential tried; returning this
+                            // credential's own (possibly later)
+                            // wait skipped it.
+                            let (error, retry_after_ms) = last_free_quota
+                                .take()
+                                .unwrap_or((error, retry_after_ms));
                             return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket, quota_proven);
                         }
                         continue;
@@ -6222,6 +6304,20 @@ async fn try_free_lane_candidate(
                         }
                         tried.push(credential.bucket);
                         last_egress_error = Some(error);
+                        continue;
+                    }
+                    TryResult::Next(error)
+                        if error.code
+                            == crate::upstream::executor::CONNECT_PHASE_CODE =>
+                    {
+                        // BLOCK9: direct connect/DNS failure —
+                        // upstream never saw it. Refund and
+                        // rotate like a local failure; a tried
+                        // quota 429 is preserved by every
+                        // terminal (`free_lane_terminal`).
+                        budget::refund(&credential.bucket);
+                        tried.push(credential.bucket.clone());
+                        last_local_error = Some(error);
                         continue;
                     }
                     TryResult::Local(error) => {
@@ -6374,10 +6470,15 @@ async fn try_free_lane_candidate(
                                 ));
                                 continue;
                             }
-                            Some((account, TryResult::Local(_))) => {
-                                // Probe failed before dispatch: the
-                                // warm session is not proven dead, and
-                                // any probe quota verdict stands.
+                            Some((account, result))
+                                if is_local_result(&result) =>
+                            {
+                                // Probe failed before dispatch
+                                // (local, or connect/egress
+                                // transport — BLOCK9): the warm
+                                // session is not proven dead, the
+                                // reservation is refunded, and any
+                                // probe quota verdict stands.
                                 budget::refund(&probe_credential.bucket);
                                 drop(probe_guard);
                                 last_account = account.or(last_account);
@@ -8144,6 +8245,14 @@ async fn try_candidate(
             };
             if egress_pinned && !no_redial_after_dispatch(&error) {
                 error.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
+            } else if e.is_connect_phase() {
+                // BLOCK9: connect/DNS/proxy-setup failure — the
+                // upstream never saw this request (direct or
+                // through a non-free pinned egress). Mark it so
+                // every fold treats it as local: rotate to a
+                // sibling, never overwrite a proven quota A.
+                error.code =
+                    crate::upstream::executor::CONNECT_PHASE_CODE.to_string();
             }
             return TryResult::Next(error);
         }
@@ -11093,6 +11202,86 @@ mod tests {
             }
             _ => panic!("free quota must survive local B"),
         }
+    }
+
+    #[test]
+    fn block9_connect_egress_b_never_discards_quota_a_matrix() {
+        // A = dispatched quota 429 (Retry-After 120s). B =
+        // connect-phase / egress transport failure (upstream
+        // never saw it), as Next with its transport code.
+        // Every fold/terminal choke must keep A.
+        let quota_try = |lane: &str| {
+            let mut error = ApiError::new(429, "insufficient_quota: quota exhausted");
+            error.code = "insufficient_quota".to_string();
+            error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                retry_after_ms: Some(120_000),
+                source: "retry-after".to_string(),
+                ..Default::default()
+            });
+            (None, TryResult::Next(error), None, lane.to_string())
+        };
+        for (label, code) in [
+            ("connect", crate::upstream::executor::CONNECT_PHASE_CODE),
+            ("egress", crate::upstream::egress::EGRESS_ERROR_CODE),
+        ] {
+            let mut transport = ApiError::new(502, label);
+            transport.code = code.to_string();
+            let b = (None, TryResult::Next(transport), None, "lane-b".to_string());
+            assert!(is_local_result(&b.1), "{label}: transport B is local-class");
+            assert!(is_local_error_code(code), "{label}");
+            let folded = fold_last_try(Some(quota_try("lane-a")), b, "alpha");
+            assert_eq!(folded.3, "lane-a", "{label}: A quota stands");
+            match folded.1 {
+                TryResult::Next(error) => {
+                    assert_eq!(error.status, 429, "{label}");
+                    assert_eq!(
+                        error.rate_limit.and_then(|s| s.retry_after_ms),
+                        Some(120_000),
+                        "{label}: Retry-After survives"
+                    );
+                }
+                _ => panic!("{label}: transport B discarded quota A"),
+            }
+            // Free-lane terminal: tried quota survives a
+            // connect/egress fallback; without tried quota the
+            // transport verdict itself stands.
+            let mut transport = ApiError::new(502, label);
+            transport.code = code.to_string();
+            match free_lane_terminal(
+                Some((ApiError::new(429, "free quota"), 120_000)),
+                TryResult::Next(transport.clone()),
+            ) {
+                TryResult::FreeQuota(error, retry_after_ms) => {
+                    assert_eq!(error.status, 429, "{label}");
+                    assert_eq!(retry_after_ms, 120_000, "{label}");
+                }
+                _ => panic!("{label}: free quota must survive transport B"),
+            }
+            match free_lane_terminal(None, TryResult::Next(transport)) {
+                TryResult::Next(error) => assert_eq!(error.status, 502, "{label}"),
+                _ => panic!("{label}: transport stands without tried quota"),
+            }
+        }
+        // Egress-learned terminal returns the merged earliest
+        // wait, not the last credential's later one: A 30s
+        // then B 120s (egress learned on B) merges to 30s.
+        let merged = merge_free_quota(
+            Some((ApiError::new(429, "a"), 30_000)),
+            ApiError::new(429, "b"),
+            120_000,
+        );
+        assert_eq!(merged.1, 30_000, "earliest Retry-After wins");
+        assert_eq!(merged.0.message, "a");
+        // A dispatched B (500, no transport code) still stands.
+        let dispatched_b = (
+            None,
+            TryResult::Next(ApiError::new(500, "upstream 500")),
+            None,
+            "lane-b".to_string(),
+        );
+        assert!(!is_local_result(&dispatched_b.1));
+        let folded = fold_last_try(Some(quota_try("lane-a")), dispatched_b, "alpha");
+        assert_eq!(folded.3, "lane-b", "dispatched B stands");
     }
 
     #[test]
@@ -14833,6 +15022,115 @@ mod quota_dispatch_tests {
                 assert!(body.contains("quota_exhausted"), "body names quota: {body}");
             }
         }
+    }
+
+    /// BLOCK9: A=proven quota 429, B=connect-phase transport
+    /// failure (dead direct base, or dead pinned egress proxy):
+    /// the upstream never saw B's request, so B must not
+    /// overwrite A's quota verdict/Retry-After, and the proven
+    /// quota still unlocks the quota-only reserve.
+    #[tokio::test]
+    async fn block9_connect_or_egress_b_never_overwrites_quota_a() {
+        for (label, with_reserve) in [
+            ("connect", false),
+            ("connect", true),
+            ("egress", false),
+            ("egress", true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, lanes) = spawn_lanes().await;
+            let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+            let sibling_b = if label == "connect" {
+                account("conn-dead", "http://127.0.0.1:1", "dead")
+            } else {
+                let mut proxied = account("conn-proxy", &base, "b");
+                proxied.proxy_url = Some("http://127.0.0.1:1".to_string());
+                proxied
+            };
+            state.account_pools.write().unwrap().insert(
+                ALPHA.into(),
+                vec![account("conn-quota", &base, "quota"), sibling_b],
+            );
+            set_limits(&state, ALPHA, LimitSet::default(), 0);
+            let mut targets = vec![subset_target(&format!("{ALPHA}/m1"), &[])];
+            if with_reserve {
+                targets.push(crate::server::combos_admin::ComboTarget {
+                    fallback_only_on_quota_exhaustion: true,
+                    ..subset_target(&format!("{BETA}/m2"), &[])
+                });
+            }
+            runtime_combo(&state, "block9-connect", targets, 0, true);
+            let resp = handle_chat(state.clone(), req("block9-connect")).await;
+            assert_eq!(lanes.quota.load(Ordering::SeqCst), 1, "{label}: A dispatched");
+            assert_eq!(
+                lanes.b.load(Ordering::SeqCst),
+                u64::from(with_reserve),
+                "{label}: only the reserve may reach lane b"
+            );
+            if with_reserve {
+                assert_eq!(resp.status(), 200, "{label}: reserve serves");
+            } else {
+                assert_eq!(
+                    resp.status(),
+                    429,
+                    "{label}: A's quota verdict is terminal, not B's transport failure"
+                );
+                let retry_after = resp
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .expect("terminal 429 carries Retry-After")
+                    .to_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(retry_after > 0, "{label}: retry_after must be positive");
+                let body = body_text(resp).await;
+                assert!(body.contains("quota"), "{label}: body names quota: {body}");
+            }
+        }
+    }
+
+    /// BLOCK9: B admitted (quota permit taken, token reserve
+    /// charged) but concurrency-saturated before dispatch: the
+    /// permit must be settled at zero, not dropped — Drop
+    /// settles the full admission reserve for a request that
+    /// never went on the wire.
+    #[tokio::test]
+    async fn block9_concurrency_saturated_b_permit_charges_no_reserve() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base, lanes) = spawn_lanes().await;
+        let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+        let sibling = account("conn-b", &base, "b");
+        let sibling_key = sibling.circuit_key(ALPHA);
+        state.account_pools.write().unwrap().insert(
+            ALPHA.into(),
+            vec![account("conn-quota", &base, "quota"), sibling],
+        );
+        state.circuits.set_concurrency_limit(1);
+        let _held = state
+            .circuits
+            .begin_request_guard_for_model(&sibling_key, "m1");
+        let mut set = LimitSet::default();
+        set.tpm = Some(1_000_000);
+        set_limits(&state, ALPHA, set, 0);
+        runtime_combo(
+            &state,
+            "block9-saturated",
+            vec![subset_target(&format!("{ALPHA}/m1"), &[])],
+            0,
+            true,
+        );
+        let resp = handle_chat(state.clone(), req("block9-saturated")).await;
+        assert_eq!(resp.status(), 429, "A's quota verdict is terminal");
+        assert_eq!(lanes.quota.load(Ordering::SeqCst), 1, "A dispatched");
+        assert_eq!(lanes.b.load(Ordering::SeqCst), 0, "B never dispatched");
+        assert_eq!(
+            state
+                .quota
+                .used(ALPHA, "conn-b", "tpm", crate::router::quota::now_ms()),
+            Some(0),
+            "saturated B's permit must not settle its reserve on drop"
+        );
     }
 
     /// A shared pool ceiling spent by one member gates every member at

@@ -829,6 +829,43 @@ pub async fn get_settings(
     (StatusCode::OK, axum::Json(view(&settings))).into_response()
 }
 
+/// The settings writer choke (Eli BLOCK9): take the restore
+/// writer gate and recheck the management proof captured
+/// before authorization inside it. Callers hold the returned
+/// guard across the whole load-merge-gate-replace-refresh
+/// section, so a credential revoked/evicted (or an open-dev
+/// default closed) while the write queued on the settings
+/// write lock, the gate-apply lock, or this gate refuses
+/// instead of landing, and a restore cannot interleave
+/// between the merge base load and the replace — the queued
+/// write merges onto the restored document, never overwrites
+/// it with a stale merge. `Err(resp)` is the stale-proof 401;
+/// nothing was read or written under it.
+fn acquire_settings_writer_gate(
+    state: &Arc<AppState>,
+    proof: Option<crate::server::auth::CredentialProof>,
+    audit_action: &str,
+) -> Result<crate::server::backup::RestoreWriterGuard, Response> {
+    let Some(writer_gate) = proof
+        .as_ref()
+        .and_then(|proof| proof.acquire_writer_gate(state))
+    else {
+        state.audit(
+            audit_action,
+            "stale credential proof refused; settings unchanged",
+            false,
+        );
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            axum::Json(serde_json::json!({
+                "error": "credential is no longer current; log in again and retry",
+            })),
+        )
+            .into_response());
+    };
+    Ok(writer_gate)
+}
+
 /// Apply a settings replace, rechecking a reconfirm proof
 /// atomically when one was required. `Err(resp)` is the stale
 /// proof refusal; nothing was saved. `None` means no reconfirm
@@ -837,7 +874,11 @@ pub async fn get_settings(
 /// OpenDev proof (Eli BLOCK8), rechecked inside the writer
 /// gate like the session proof — previously it fell into the
 /// ungated `None` arm and could widen CORS after the default
-/// closed during a restore.
+/// closed during a restore. Since Eli BLOCK9 the handlers
+/// already hold the writer gate (see
+/// [`acquire_settings_writer_gate`]) across load-merge-replace,
+/// so the reconfirm recheck here re-enters it on the same
+/// thread and the `None` arm is gated by the caller's guard.
 fn replace_with_proof(
     state: &Arc<AppState>,
     proof: Option<crate::server::auth::CredentialProof>,
@@ -1373,6 +1414,12 @@ pub async fn patch_settings(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
+    // Proof captured before authorization (Eli BLOCK9): the
+    // writer below can queue on the settings write lock, the
+    // gate-apply lock, and the restore writer gate, so the
+    // proof is rechecked inside that gate before the merge
+    // base is even loaded.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -1455,8 +1502,17 @@ pub async fn patch_settings(
     };
     // Serialise the whole read-modify-write: without the lock two concurrent
     // PATCHes merge onto the same base and the second write drops the first.
+    // Lock order settings write lock -> gate-apply -> restore
+    // writer gate (the order the CORS proof already took).
     let _guard = super::settings_store::write_lock().await;
     let _gate = crate::server::admin::gate_apply_lock();
+    // Writer gate + proof recheck (Eli BLOCK9), held across
+    // load-merge-gates-replace-refresh below: no await past
+    // this point, so the guard never crosses threads.
+    let _writer_gate = match acquire_settings_writer_gate(&state, proof, "settings.patch") {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
 
     // Validate the *result*, not just the patch: merge first onto a scratch
     // copy so a patch cannot produce an internally inconsistent document.
@@ -1629,6 +1685,9 @@ pub async fn replace_settings(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
+    // Proof captured before authorization (Eli BLOCK9); see
+    // patch_settings.
+    let proof = crate::server::auth::capture_management_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -1697,6 +1756,17 @@ pub async fn replace_settings(
 
     let _guard = super::settings_store::write_lock().await;
     let _gate = crate::server::admin::gate_apply_lock();
+    // Writer gate + proof recheck (Eli BLOCK9), held across
+    // stored-load-gates-replace-refresh below: a queued
+    // replace must not overwrite a restore that landed while
+    // it waited, nor land under a revoked/evicted proof. The
+    // stored document is loaded inside the gate so the
+    // masked-egress resolution and every change gate judge
+    // the restored document. No await past this point.
+    let _writer_gate = match acquire_settings_writer_gate(&state, proof, "settings.replace") {
+        Ok(guard) => guard,
+        Err(resp) => return resp,
+    };
 
     // A full replace built from a GET response carries the masked egress
     // URL; that mask means "keep the stored secret", not a new credential.
@@ -2676,6 +2746,178 @@ mod live_group_tests {
         assert_eq!(
             saved.security.cors_allowed_origins,
             vec!["https://example.com".to_string()]
+        );
+    }
+
+    fn block9_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        headers
+    }
+
+    /// Spawn `handler` behind the held writer gate, assert it
+    /// waits, run `inside` in the gated section, release, and
+    /// return the handler status (same shape as the BLOCK8
+    /// api-key writer matrix in admin.rs).
+    fn block9_queued_writer(
+        gate: crate::server::backup::RestoreWriterGuard,
+        handler: impl FnOnce() -> u16 + Send + 'static,
+        inside: impl FnOnce(),
+    ) -> u16 {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued = std::thread::spawn(move || {
+            let _ = tx.send(handler());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "settings writer must wait out the gated section"
+        );
+        inside();
+        drop(gate);
+        let status = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+        queued.join().unwrap();
+        status
+    }
+
+    fn block9_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn block9_settings_patch_refuses_admin_revoked_during_gate_wait() {
+        // Eli BLOCK9: a non-CORS PATCH authorized by an admin
+        // key queued behind the writer gate (its auth touch
+        // waits there) must refuse when the key is revoked
+        // inside the gate, not land on the restored state.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let (admin_id, admin_key) = (admin.id.clone(), admin.key.clone());
+        let status = block9_queued_writer(
+            gate,
+            move || {
+                block9_runtime().block_on(async move {
+                    patch_settings(
+                        State(queued_state),
+                        block9_headers(&admin_key),
+                        axum::body::Bytes::from(r#"{"ui":{"theme":"dark"}}"#),
+                    )
+                    .await
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                state.api_keys.revoke(&admin_id).unwrap();
+            },
+        );
+        assert_eq!(status, 401, "revoked admin proof refused");
+        assert_eq!(
+            store(&state).load().ui.theme,
+            Settings::default().ui.theme,
+            "queued patch wrote nothing"
+        );
+    }
+
+    #[test]
+    fn block9_settings_replace_refuses_session_evicted_during_gate_wait() {
+        // Eli BLOCK9: a full-document POST authorized by a
+        // session queued behind the writer gate must refuse
+        // when the session is evicted inside the gate.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut doc = Settings::default();
+        doc.ui.theme = "dark".into();
+        let body = serde_json::to_string(&doc).unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let queued_token = token.clone();
+        let status = block9_queued_writer(
+            gate,
+            move || {
+                block9_runtime().block_on(async move {
+                    replace_settings(
+                        State(queued_state),
+                        block9_headers(&queued_token),
+                        axum::body::Bytes::from(body),
+                    )
+                    .await
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                state.auth.logout(&token).unwrap();
+            },
+        );
+        assert_eq!(status, 401, "evicted session proof refused");
+        assert_eq!(
+            store(&state).load().ui.theme,
+            Settings::default().ui.theme,
+            "queued replace wrote nothing"
+        );
+    }
+
+    #[test]
+    fn block9_settings_patch_merges_onto_restored_document() {
+        // Eli BLOCK9 stale-merge: a PATCH queued behind the
+        // writer gate must merge onto the document the gated
+        // section (a restore) leaves behind, not overwrite it
+        // with a merge computed from the pre-restore document.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let token = state.auth.login("CHANGEME").unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let queued_state = state.clone();
+        let status = block9_queued_writer(
+            gate,
+            move || {
+                block9_runtime().block_on(async move {
+                    patch_settings(
+                        State(queued_state),
+                        block9_headers(&token),
+                        axum::body::Bytes::from(r#"{"ui":{"theme":"dark"}}"#),
+                    )
+                    .await
+                    .status()
+                    .as_u16()
+                })
+            },
+            || {
+                // The restore's document write, inside the gate.
+                let mut restored = Settings::default();
+                restored.ui.theme = "light".into();
+                restored.ui.log_page_size = 99;
+                store(&state).replace(restored).unwrap();
+            },
+        );
+        assert_eq!(status, 200, "still-current session patch lands");
+        let saved = store(&state).load();
+        assert_eq!(saved.ui.theme, "dark", "patch applied");
+        assert_eq!(
+            saved.ui.log_page_size, 99,
+            "restored field survived the queued merge"
         );
     }
 }

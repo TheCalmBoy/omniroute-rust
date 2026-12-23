@@ -2993,7 +2993,15 @@ mod tests {
         assert_eq!(tracker.limits(), limits, "pool + unit metadata round-trip");
         let now = now_ms();
         drop(tracker.try_acquire(P, "conn-a", now).unwrap());
-        tracker.flush_usage();
+        {
+            // The writer gate is process-global and a force flush
+            // skips while another thread's restore holds it, so a
+            // parallel gate test would silently drop this write.
+            // Owning the gate makes the flush deterministic
+            // (held-by-other semantics let the owner proceed).
+            let _gate = crate::server::backup::restore_writer_gate();
+            tracker.flush_usage();
+        }
         let reloaded = QuotaTracker::load(dir.path());
         assert_eq!(
             reloaded.pool_used("shared", "rpm", now_ms()),
@@ -3899,6 +3907,9 @@ mod tests {
                 let permit = tracker.acquire(P, "acct", now);
                 permit.release_at(now, 60, 40);
             }
+            // Own the process-global writer gate: a force flush
+            // skips while a parallel test's restore holds it.
+            let _gate = crate::server::backup::restore_writer_gate();
             tracker.flush_usage();
         }
         // Restart: same window, budget still spent.
@@ -3959,7 +3970,11 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+        // Own the process-global writer gate for the asserted
+        // final flush (see usage_counters_survive_restart).
+        let _gate = crate::server::backup::restore_writer_gate();
         tracker.flush_usage();
+        drop(_gate);
         // File parses (not torn) and a restart sees every charge:
         // 8 threads x 50 releases x 10 tokens.
         let text = std::fs::read_to_string(dir.path().join(USAGE_FILE_NAME)).unwrap();
@@ -4122,6 +4137,9 @@ mod tests {
                 "quota usage saver must not write during restore + reload"
             );
         }
+        // Re-own the gate so a parallel holder cannot skip the
+        // asserted landing flush either.
+        let _gate = crate::server::backup::restore_writer_gate();
         tracker.flush_usage();
         assert!(
             dir.path().join(USAGE_FILE_NAME).exists(),

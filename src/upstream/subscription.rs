@@ -181,7 +181,18 @@ pub(crate) async fn dispatch(
         .upstream
         .execute_via(exit, url, method, headers, body, timeout_ms)
         .await
-        .map_err(|_| ApiError::new(502, network_error.to_string()))
+        .map_err(|error| {
+            // BLOCK9: connect/DNS/proxy-setup failure — the
+            // upstream never saw the request. Carry the code
+            // so subscription and search lanes fold it as
+            // local and never overwrite a proven quota A.
+            let mut api = ApiError::new(502, network_error.to_string());
+            if error.is_connect_phase() {
+                api.code =
+                    crate::upstream::executor::CONNECT_PHASE_CODE.to_string();
+            }
+            api
+        })
 }
 
 fn bearer_headers(token: &str) -> Vec<(String, String)> {
@@ -196,9 +207,10 @@ fn bearer_headers(token: &str) -> Vec<(String, String)> {
 /// A subscription dispatch failure, split by whether the
 /// upstream produced a verdict. `local` failures (OAuth
 /// refresh, account/token/project setup, egress resolution or
-/// throttle, attempt budget, refresh-after-401) never reached
-/// the inference upstream and must not overwrite a dispatched
-/// sibling verdict; dispatched failures (network, read) stand.
+/// throttle, connect/egress transport, attempt budget,
+/// refresh-after-401) never reached the inference upstream
+/// and must not overwrite a dispatched sibling verdict;
+/// dispatched failures (network, read) stand.
 pub struct SubscriptionFailure {
     pub error: ApiError,
     pub local: bool,
@@ -302,7 +314,8 @@ pub async fn execute_with_budget(
             "Subscription upstream network error",
         ).await.map_err(|error| {
             if error.code == crate::upstream::egress::EGRESS_ERROR_CODE
-                || error.code == "egress_throttle" {
+                || error.code == "egress_throttle"
+                || error.code == crate::upstream::executor::CONNECT_PHASE_CODE {
                 SubscriptionFailure::local(error)
             } else {
                 SubscriptionFailure::dispatched(error)

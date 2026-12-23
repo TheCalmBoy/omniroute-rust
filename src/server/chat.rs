@@ -2138,6 +2138,29 @@ fn note_search_local_error(last_error: &mut Option<ApiError>, error: ApiError) {
     }
 }
 
+/// BLOCK9: carry one search quota verdict (402, or a
+/// quota-classified 403 — a bare 403 stays permission): it
+/// unlocks the quota-only reserve and its Retry-After folds
+/// into the earliest known wait, on the error and in the
+/// request-level signal alike.
+fn note_search_quota_verdict(
+    quota_seen: &mut bool,
+    quota_retry_after_ms: &mut Option<u64>,
+    error: &mut ApiError,
+    retry_after_ms: Option<u64>,
+) {
+    *quota_seen = true;
+    if let Some(signal_ms) = retry_after_ms.filter(|ms| *ms > 0) {
+        *quota_retry_after_ms =
+            Some(quota_retry_after_ms.map_or(signal_ms, |known| known.min(signal_ms)));
+        error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+            retry_after_ms: Some(signal_ms),
+            source: "retry-after".to_string(),
+            ..Default::default()
+        });
+    }
+}
+
 async fn execute_search(
     state: Arc<AppState>,
     candidates: Vec<SearchCandidate>,
@@ -2279,11 +2302,14 @@ async fn execute_search(
                 Ok(r) => r,
                 Err(e) => {
                     permit.release(0, 0);
-                    // Egress resolution/throttle failed before
-                    // dispatch: local, never overwrites a prior
+                    // Egress resolution/throttle or connect/
+                    // egress transport failed before the
+                    // upstream saw the request (BLOCK9):
+                    // local, never overwrites a prior
                     // dispatched (quota) verdict, no cooldown.
                     if e.code == crate::upstream::egress::EGRESS_ERROR_CODE
                         || e.code == "egress_throttle"
+                        || e.code == crate::upstream::executor::CONNECT_PHASE_CODE
                     {
                         note_search_local_error(&mut last_error, e);
                         break;
@@ -2340,8 +2366,20 @@ async fn execute_search(
                         )
                     })
                     .filter(|ms| *ms > 0);
-                // Never relay the upstream body: it can echo the key.
+                // BLOCK9: a 403 is a quota verdict only when
+                // its body carries a terminal-quota code/phrase
+                // (bare 403 stays permission). Read capped for
+                // classification only — never relay the body:
+                // it can echo the key.
+                let quota_403 = if status == 403 {
+                    let body_text =
+                        response.text_capped(64 * 1024).await.unwrap_or_default();
+                    passthrough_quota_verdict(status, &body_text)
+                } else {
+                    false
+                };
                 let kind = match status {
+                    403 if quota_403 => Some(FailureKind::Payment),
                     401 | 403 => Some(FailureKind::Auth),
                     402 => Some(FailureKind::Payment),
                     429 => Some(FailureKind::RateLimit),
@@ -2364,23 +2402,17 @@ async fn execute_search(
                         cand.provider
                     ),
                 );
-                if status == 402 {
-                    // Payment/quota verdict: unlocks the
+                if status == 402 || quota_403 {
+                    // Payment/quota verdict (BLOCK9: incl.
+                    // quota-classified 403): unlocks the
                     // quota-only reserve and carries its
                     // Retry-After like a 429.
-                    quota_seen = true;
-                    if let Some(signal_ms) = retry_after_ms {
-                        quota_retry_after_ms = Some(
-                            quota_retry_after_ms
-                                .map_or(signal_ms, |known| known.min(signal_ms)),
-                        );
-                        error.rate_limit =
-                            Some(crate::router::ratelimit::RateLimitSignal {
-                                retry_after_ms: Some(signal_ms),
-                                source: "retry-after".to_string(),
-                                ..Default::default()
-                            });
-                    }
+                    note_search_quota_verdict(
+                        &mut quota_seen,
+                        &mut quota_retry_after_ms,
+                        &mut error,
+                        retry_after_ms,
+                    );
                 }
                 if status == 429 {
                     quota_seen = true;
@@ -4413,6 +4445,24 @@ async fn forward_passthrough_attempt(
                 ))
                 .await;
             }
+            // BLOCK9: B died in connect/egress transport — the
+            // upstream never saw it, so A's proven quota
+            // verdict (status + earliest Retry-After) is the
+            // terminal, not B's 502. A dispatched transport
+            // failure (request may have reached upstream)
+            // still stands below.
+            if e.is_connect_phase() {
+                if let Some(prior) = &prior_quota {
+                    ctx.log(
+                        &state,
+                        Some(&provider),
+                        account_label,
+                        prior.status,
+                        Default::default(),
+                    );
+                    return prior_quota_response(prior, None);
+                }
+            }
             ctx.log(&state, Some(&provider), account_label, 502, Default::default());
             ApiError::network_error(&e).into_response()
         }
@@ -4718,6 +4768,109 @@ mod tests {
         );
         assert_eq!(error.status, 403);
         assert!(error.rate_limit.is_none());
+    }
+
+    #[test]
+    fn block9_search_403_quota_carried_and_connect_b_preserves_quota_a() {
+        // Search 403 classification: quota body carries,
+        // bare 403 stays permission (no quota flag, no wait).
+        for (body, expected) in [
+            (r#"{"error":{"code":"insufficient_quota"}}"#, true),
+            (r#"{"error":{"message":"credits exhausted"}}"#, true),
+            (r#"{"error":{"message":"forbidden"}}"#, false),
+            ("", false),
+        ] {
+            assert_eq!(super::passthrough_quota_verdict(403, body), expected, "{body}");
+        }
+        // Carried 403: quota_seen unlocks the reserve, the
+        // earliest Retry-After wins in either order, and the
+        // terminal keeps 403 with that wait.
+        for (prior_ms, signal_ms, expected_ms) in [
+            (Some(30_000u64), Some(120_000u64), 30_000u64),
+            (Some(120_000), Some(30_000), 30_000),
+            (None, Some(120_000), 120_000),
+        ] {
+            let mut quota_seen = false;
+            let mut quota_retry_after_ms = prior_ms;
+            let mut error =
+                super::ApiError::new(403, "search provider 'a' returned 403");
+            super::note_search_quota_verdict(
+                &mut quota_seen,
+                &mut quota_retry_after_ms,
+                &mut error,
+                signal_ms,
+            );
+            assert!(quota_seen, "quota 403 unlocks the reserve");
+            assert_eq!(quota_retry_after_ms, Some(expected_ms));
+            let terminal =
+                super::search_terminal_error(Some(error), false, quota_retry_after_ms);
+            assert_eq!(terminal.status, 403);
+            assert_eq!(
+                terminal.rate_limit.and_then(|s| s.retry_after_ms),
+                Some(expected_ms),
+                "earliest wait carried"
+            );
+        }
+        // Quota 403 with no known wait: still quota, promises
+        // no instant.
+        let mut quota_seen = false;
+        let mut quota_retry_after_ms = None;
+        let mut error = super::ApiError::new(403, "search provider 'a' returned 403");
+        super::note_search_quota_verdict(
+            &mut quota_seen,
+            &mut quota_retry_after_ms,
+            &mut error,
+            None,
+        );
+        assert!(quota_seen);
+        assert!(error.rate_limit.is_none());
+        // Connect/egress B (local-class) never overwrites
+        // search quota A (429 or carried 403).
+        for status in [429u16, 403] {
+            let mut quota_a =
+                super::ApiError::new(status, format!("search provider 'a' returned {status}"));
+            quota_a.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                retry_after_ms: Some(120_000),
+                source: "retry-after".to_string(),
+                ..Default::default()
+            });
+            for code in [
+                crate::upstream::executor::CONNECT_PHASE_CODE,
+                crate::upstream::egress::EGRESS_ERROR_CODE,
+                "egress_throttle",
+            ] {
+                let mut last_error = Some(quota_a.clone());
+                let mut transport = super::ApiError::new(502, "transport");
+                transport.code = code.to_string();
+                super::note_search_local_error(&mut last_error, transport);
+                let terminal =
+                    super::search_terminal_error(last_error, false, Some(120_000));
+                assert_eq!(terminal.status, status, "{code}: A stands");
+                assert_eq!(
+                    terminal.rate_limit.and_then(|s| s.retry_after_ms),
+                    Some(120_000),
+                    "{code}"
+                );
+            }
+        }
+        // Passthrough: prior quota A outranks a terminal
+        // connect/egress B, keeping A's status and wait.
+        for status in [429u16, 402, 403] {
+            let prior = super::merge_prior_quota(
+                None,
+                "alpha",
+                status,
+                Some(std::time::Duration::from_secs(120)),
+            );
+            let resp = super::prior_quota_response(&prior, None);
+            assert_eq!(resp.status(), status);
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("120")
+            );
+        }
     }
 
     #[test]

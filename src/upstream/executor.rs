@@ -50,6 +50,13 @@ pub enum UpstreamError {
     BodyTooLarge { limit: usize },
 }
 
+/// ApiError code carried by a connect-phase transport failure
+/// (see [`UpstreamError::is_connect_phase`]): the request
+/// provably never reached the upstream, so every lane treats
+/// it as a local failure — it rotates to a sibling and never
+/// overwrites a dispatched sibling verdict (quota above all).
+pub const CONNECT_PHASE_CODE: &str = "upstream_connect_failed";
+
 impl UpstreamError {
     /// True when the request provably never reached the upstream
     /// (connect/DNS/proxy-setup phase), so replaying a non-idempotent
@@ -62,7 +69,14 @@ impl UpstreamError {
                     || msg.starts_with("proxy CONNECT refused")
                     || msg.starts_with("proxy CONNECT timed out")
                     || msg.starts_with("proxy closed during CONNECT")
+                    || msg.starts_with("proxy CONNECT response too large")
                     || msg.starts_with("tunnel handshake failed")
+                    || msg.starts_with("tunnel request build failed")
+                    || msg.starts_with("invalid proxy URL")
+                    || msg.starts_with("invalid target URL")
+                    || msg.starts_with("proxy scheme")
+                    || msg.starts_with("proxy URL has no")
+                    || msg.starts_with("target URL has no")
                     || msg.contains("resolves to an internal address")
             }
             _ => false,
@@ -2248,6 +2262,48 @@ mod tests {
     use super::*;
     use crate::registry::static_registry;
     use serde_json::json;
+
+    #[test]
+    fn block9_connect_phase_spellings_matrix() {
+        // Every transport spelling minted before the upstream
+        // could see the request is connect-phase; spellings
+        // minted after dispatch (tunnel request sent, body
+        // decode) are dispatched verdicts and must not fold as
+        // local over a proven quota sibling.
+        for msg in [
+            "proxy connect failed: refused",
+            "proxy CONNECT refused with HTTP 403",
+            "proxy CONNECT timed out",
+            "proxy closed during CONNECT",
+            "proxy CONNECT response too large",
+            "tunnel handshake failed: eof",
+            "tunnel request build failed: bad header",
+            "invalid proxy URL: parse error",
+            "invalid target URL: parse error",
+            "proxy scheme 'https' cannot tunnel an http target here",
+            "proxy URL has no host",
+            "proxy URL has no port",
+            "target URL has no host",
+            "upstream host x.test resolves to an internal address; refusing to dial",
+        ] {
+            assert!(
+                UpstreamError::Transport(msg.to_string()).is_connect_phase(),
+                "{msg}"
+            );
+        }
+        for msg in [
+            "tunnel request failed: connection reset",
+            "upstream body is not valid UTF-8",
+            "upstream sent unsupported content-encoding 'zstd' through CONNECT tunnel",
+            "upstream headers timed out",
+        ] {
+            assert!(
+                !UpstreamError::Transport(msg.to_string()).is_connect_phase(),
+                "{msg}"
+            );
+        }
+        assert!(!UpstreamError::BodyTooLarge { limit: 1 }.is_connect_phase());
+    }
 
     fn cfg() -> Config {
         let dir = tempfile::tempdir().unwrap();

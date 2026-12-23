@@ -5772,7 +5772,18 @@ mod tests {
         upsert_retry("label-a", "secret-a", 0, 1_000);
         let sealed_before =
             std::fs::read(dir.path().join(VAULT_FILE_NAME)).unwrap();
-        let gate = crate::server::backup::restore_writer_gate();
+        // The gated section must run on another thread: the
+        // owner thread itself may seal (held-by-other semantics,
+        // for composites the caller owns), so holding the gate
+        // here would not defer anything.
+        let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let gate_holder = std::thread::spawn(move || {
+            let _gate = crate::server::backup::restore_writer_gate();
+            held_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        held_rx.recv().unwrap();
         {
             let mut vault = store.vault.lock().unwrap();
             assert!(
@@ -5794,7 +5805,8 @@ mod tests {
             sealed_before,
             "vault file rewritten across a gated section"
         );
-        drop(gate);
+        release_tx.send(()).unwrap();
+        gate_holder.join().unwrap();
         upsert_retry("label-b", "secret-b", 24, 2_000);
         assert_ne!(
             std::fs::read(dir.path().join(VAULT_FILE_NAME)).unwrap(),
