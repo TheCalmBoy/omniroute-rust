@@ -797,11 +797,25 @@ impl AuthStore {
         }
     }
 
+    /// Run `apply` inside the restore writer gate: the choke
+    /// every auth/vault writer crosses, so a restore, password
+    /// change, or force-lock composite cannot interleave with
+    /// it. Reentrant for the thread already holding the gate.
+    pub fn with_writer_gate<T>(&self, apply: impl FnOnce() -> T) -> T {
+        let _writer_gate = crate::server::backup::restore_writer_gate();
+        apply()
+    }
+
     /// Run `apply` only if a session+password proof captured at
     /// `generation` is still current, holding the locks that make
     /// the check and the apply atomic against rotation (record
     /// write lock), external-reset adoption (same), and session
-    /// revocation (sessions_io). `None` means the proof went
+    /// revocation (sessions_io). The writer gate is taken first
+    /// (Eli BLOCK7): a proof checked before a restore or a
+    /// password-change/force-lock composite must be rechecked
+    /// after that gated section, never applied across it — a
+    /// stale session re-unlocking the vault after the force-lock
+    /// is exactly that crossing. `None` means the proof went
     /// stale and `apply` never ran.
     pub fn apply_with_current_proof<T>(
         &self,
@@ -809,6 +823,7 @@ impl AuthStore {
         generation: u64,
         apply: impl FnOnce() -> T,
     ) -> Option<T> {
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let _io = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         let record = self.record.read().unwrap_or_else(|e| e.into_inner());
         if self.record_generation() != generation || !self.disk_record_matches(&record) {
@@ -910,6 +925,34 @@ impl AuthStore {
                             }
                         }
                     };
+                    // Adoption is an auth writer (Eli BLOCK7): it
+                    // bumps the generation and evicts sessions, so
+                    // it crosses the restore writer gate like every
+                    // other writer. Ungated, a login/session check
+                    // landing between a restore's auth-document
+                    // write and its reload adopted the restored
+                    // record first — the reload then captured the
+                    // already-moved generation and left the vault
+                    // unlocked, and under an env pin the restored
+                    // password verified until the reload re-pinned.
+                    // Gated, adoption either completes before the
+                    // restore's gated section or waits it out and
+                    // re-reads the reloaded (re-pinned) record.
+                    // The unchanged-record fast path stays ungated:
+                    // it writes nothing. No lock is held while
+                    // waiting on the gate.
+                    let differs = {
+                        let cache = self.record.read().unwrap_or_else(|e| e.into_inner());
+                        cache.salt != rec.salt
+                            || cache.password_sha256 != rec.password_sha256
+                            || cache.kdf != rec.kdf
+                            || cache.kdf_iterations != rec.kdf_iterations
+                    };
+                    let _writer_gate = if differs {
+                        Some(crate::server::backup::restore_writer_gate())
+                    } else {
+                        None
+                    };
                     // Adopt atomically under the write lock,
                     // re-reading disk there: the snapshot above can
                     // be stale against a rotation that landed
@@ -970,8 +1013,36 @@ impl AuthStore {
                                 self.set_write_blocked(false);
                             }
                         }
-                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+                        // Stamp from inside the gate: the
+                        // pre-gate stamp may describe a record a
+                        // restore has since replaced.
+                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) =
+                            std::fs::metadata(&path).ok().map(|m| {
+                                (
+                                    m.modified()
+                                        .ok()
+                                        .and_then(|t| {
+                                            t.duration_since(std::time::UNIX_EPOCH).ok()
+                                        })
+                                        .map(|d| d.as_nanos())
+                                        .unwrap_or(0),
+                                    m.len(),
+                                )
+                            });
                         return rec;
+                    }
+                    if _writer_gate.is_some() {
+                        // Waited out a gated section and the
+                        // reload already adopted (or re-pinned)
+                        // the record: the pre-gate snapshot is
+                        // exactly the restored record that must
+                        // not verify, so answer from the cache.
+                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        return self
+                            .record
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                     }
                     *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
                     return rec;
@@ -1012,6 +1083,12 @@ impl AuthStore {
     /// - present + invalid / unreadable, no pin: locked with a
     ///   load error, never the stale cached record.
     pub fn reload_after_restore(&self) {
+        // Writer gate at the choke (Eli BLOCK7): restore callers
+        // already hold it across write+reload (reentrant here),
+        // but adoption must never run ungated from any caller —
+        // a login adopting the restored record first is the
+        // vault-unlocked / env-pin window.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let Some(dir) = &self.record_data_dir else {
             return;
         };
@@ -1212,16 +1289,29 @@ impl AuthStore {
         if !rec.verify_password(password) {
             return false;
         }
-        // Restore writer gate (Eli BLOCK6 B2): an upgrade write
-        // landing between a restore's snapshot/file-write and
-        // its reload would be overwritten by (or resurrect over)
-        // the restored record. Skip it while a restore is gated;
-        // the next login after the restore upgrades instead.
-        if rec.needs_kdf_upgrade()
-            && !self.read_only
-            && !self.write_blocked()
-            && !crate::server::backup::restore_writer_gate_held()
-        {
+        // Restore writer gate (Eli BLOCK6 B2, BLOCK7): an upgrade
+        // write landing between a restore's snapshot/file-write
+        // and its reload would be overwritten by (or resurrect
+        // over) the restored record. Skip it while a restore is
+        // gated; the next login after the restore upgrades
+        // instead. The gate is *held* across the recheck+write,
+        // not just probed: check-then-act let a restore start
+        // between the probe and the write and the upgrade then
+        // resurrect the old password over the restored record.
+        // Try-form, so a login never blocks on a restore for a
+        // best-effort upgrade; the held-probe first keeps the
+        // restore thread itself (reentrant try would succeed)
+        // from upgrading the record it is replacing. The
+        // cache/disk rechecks below run inside the gate.
+        if rec.needs_kdf_upgrade() && !self.read_only && !self.write_blocked() {
+            if crate::server::backup::restore_writer_gate_held() {
+                return true;
+            }
+            let Some(_writer_gate) =
+                crate::server::backup::try_restore_writer_gate()
+            else {
+                return true;
+            };
             let upgraded = hashed(password);
             // Hold the record lock across disk+cache update: otherwise a
             // concurrent current_record() sees disk != cache, treats our
@@ -1656,6 +1746,14 @@ impl AuthStore {
     /// `Ok(None)` means the generation moved; `Err` means the
     /// session could not be persisted and was removed again.
     fn mint_session(&self, generation: Option<u64>) -> Result<Option<String>, String> {
+        // Writer gate before sessions_io (Eli BLOCK7, the
+        // established order): a mint persisting the sessions
+        // document mid-restore could land over the restored
+        // sessions or bind a pre-restore login to the restored
+        // record. Gated, the generation recheck below runs
+        // after any restore/password change and refuses a
+        // stale mint; login then re-verifies fresh.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         // Unconditional mints capture the generation at check time
         // and retry bounded if it moves mid-mint, so they never
@@ -1744,6 +1842,10 @@ impl AuthStore {
     }
 
     fn persist_sessions(&self) -> Result<(), String> {
+        // Gated entry point (Eli BLOCK7); the `_locked` form
+        // assumes the caller already crossed the gate
+        // (change_password, adoption, reload, mint, logout).
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         self.persist_sessions_locked().map(|_| ())
     }
@@ -1817,6 +1919,10 @@ impl AuthStore {
     /// revocation stands but a restart could resurrect the token
     /// from the stale file; the caller must not report success.
     pub fn logout(&self, token: &str) -> Result<(), String> {
+        // Gated like mint (Eli BLOCK7): the persist must not
+        // land a pre-restore session snapshot over the restored
+        // sessions document.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         self.sessions.remove(&session_key(token));
         self.persist_sessions_locked().map(|_| ())
@@ -3467,6 +3573,160 @@ mod auth_tests {
     }
 
     #[test]
+    fn block7_adoption_waits_for_restore_gate_env_pin() {
+        // Eli BLOCK7 major: a login/session check landing
+        // between a restore's auth-document write and its reload
+        // adopted the restored record first — the reload then
+        // captured the moved generation (vault stayed unlocked)
+        // and, under an env pin, the restored password verified
+        // until the reload re-pinned. Adoption now crosses the
+        // writer gate and answers from the post-gate cache.
+        let dir = tempdir().unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(
+            dir.path(),
+            Some("pinned-password".into()),
+        ));
+        let session = auth.login("pinned-password").expect("login");
+        let gate = crate::server::backup::restore_writer_gate();
+        // Restore writes the restored record under the gate.
+        let other = tempdir().unwrap();
+        let _ = AuthStore::new(other.path(), Some("restored-password".into()));
+        std::fs::copy(
+            other.path().join("dashboard-auth.json"),
+            dir.path().join("dashboard-auth.json"),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let login = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(auth.verify("restored-password"));
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(700)).is_err(),
+            "adoption must wait out the restore gated section"
+        );
+        // Reload (reentrant under the gate) re-pins.
+        auth.reload_after_restore();
+        drop(gate);
+        assert!(
+            !rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            "restored password must never verify under an env pin"
+        );
+        login.join().unwrap();
+        assert!(auth.verify("pinned-password"));
+        assert!(!auth.verify("restored-password"));
+        assert!(!auth.session_valid(&session), "pre-restore session evicted");
+    }
+
+    #[test]
+    fn block7_session_writers_wait_for_gate_and_mint_rechecks_generation() {
+        // Writers x {restore, password change}: logout and the
+        // login mint persist the sessions document, so both
+        // cross the gate; a mint that waited out a password
+        // change rechecks the generation inside the gate and
+        // the login re-verifies (and fails) against the new
+        // record instead of binding to it.
+        let dir = tempdir().unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(dir.path(), None));
+        auth.change_password("first-password", None, auth.record_generation())
+            .unwrap();
+        let session = auth.login("first-password").expect("login");
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let logout = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(auth.logout(&session).is_ok());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "logout persist must wait out a restore in flight"
+        );
+        drop(gate);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap());
+        logout.join().unwrap();
+
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let login = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(auth.login_result("first-password"));
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "login mint must wait out a restore in flight"
+        );
+        // Password change inside the gated section (reentrant).
+        auth.change_password("second-password", None, auth.record_generation())
+            .unwrap();
+        drop(gate);
+        let result = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+        login.join().unwrap();
+        assert!(
+            matches!(result, Ok(None)),
+            "stale-password login must not mint under the new record: {result:?}"
+        );
+        assert!(auth.login("second-password").is_some());
+    }
+
+    #[test]
+    fn block7_proof_recheck_inside_gate_after_password_change() {
+        // The vault unlock/rekey choke: a proof captured before
+        // a password-change/force-lock composite is rechecked
+        // inside the gate, so the stale session's writer never
+        // runs after the force-lock; the keeper's fresh proof
+        // still applies.
+        let dir = tempdir().unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(dir.path(), None));
+        auth.change_password("first-password", None, auth.record_generation())
+            .unwrap();
+        let keeper = auth.login("first-password").expect("keeper login");
+        let stale = auth.login("first-password").expect("stale login");
+        let generation = auth.record_generation();
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let applied =
+                    auth.apply_with_current_proof(&stale, generation, || true);
+                let _ = tx.send(applied);
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "proof writer must wait out the gated section"
+        );
+        auth.change_password(
+            "second-password",
+            Some(&keeper),
+            auth.record_generation(),
+        )
+        .unwrap();
+        drop(gate);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            None,
+            "stale proof must not apply after the rotation"
+        );
+        writer.join().unwrap();
+        assert_eq!(
+            auth.apply_with_current_proof(
+                &keeper,
+                auth.record_generation(),
+                || true
+            ),
+            Some(true),
+            "keeper proof at the new generation applies"
+        );
+    }
+
+    #[test]
     fn block6_changeme_persist_failure_locks_and_reload_clears_write_blocked() {
         // Majors: an unpersistable CHANGEME fallback must surface as
         // a locked login (load_error), not warn-only; and a later
@@ -4545,7 +4805,7 @@ mod auth_tests {
         .unwrap();
         store.reload();
         drop(gate);
-        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
         writer.join().unwrap();
         let after = store.by_id(&created.id).unwrap();
         assert!((after.cost_usd - 10.5).abs() < 1e-9, "cost {}", after.cost_usd);

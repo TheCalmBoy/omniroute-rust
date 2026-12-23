@@ -1667,8 +1667,8 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
             }
             // One credential-family list, shared with redaction
             // seeding (`credential_shaped_name`).
-            if let Some(pair_name) = crate::credential_pair_name(object) {
-                if let Some(slot) = object.get_mut("value") {
+            if let Some((pair_name, value_key)) = crate::credential_pair(object) {
+                if let Some(slot) = object.get_mut(&value_key) {
                     mask_credential_value_named(slot, &pair_name);
                 }
             }
@@ -6083,6 +6083,76 @@ mod backup_tests {
         redact_credential_shaped(&mut doc);
         assert!(doc.to_string().contains("gpt-4o-mini")
             && doc.to_string().contains("777888999"), "kept: {doc}");
+    }
+
+    #[test]
+    fn block7_backup_crossing_corpus() {
+        // Eli BLOCK7 backup side: same spellings through
+        // mask_embedded_secrets and structured redaction.
+        let canary = "Canary9f8e7d6c5b4a3210";
+        let mut spellings: Vec<String> = Vec::new();
+        for scheme in ["Bearer", "Token", "ApiKey", "Basic", "Negotiate", "NTLM", "HMAC"] {
+            for value in ["abcdefgh", "abcdefghij", "abcdefghijkl", "abcdefghijklm"] {
+                spellings.push(format!("{scheme} {value}"));
+                spellings.push(format!("{scheme} `{value}`"));
+            }
+        }
+        spellings.extend([
+            "Digest response=\"abcdefghij\"".to_string(),
+            "Digest response=abcdefghij".to_string(),
+            format!("name: api_key\nvalue: {canary}"),
+            format!("- name: api_key\n  value: {canary}"),
+            format!("param: password\nval: {canary}"),
+            format!("label: api_key\nvalues:\n  - {canary}"),
+            format!("name = \"api_key\"\nvalue = \"{canary}\""),
+            format!("type = \"token\"\nvalues = [\"{canary}\"]"),
+            format!("name=api_key;value={canary}"),
+            format!("value={canary};name=api_key"),
+            format!("<api_key value=\"{canary}\"/>"),
+            format!("<api_key value=\"{canary}\">"),
+            format!("<entry name=\"api_key\" value=\"{canary}\"/>"),
+            format!("<input type=\"password\" value=\"{canary}\"/>"),
+            format!("<api_key>{canary}"),
+            format!("-----BEGIN PRIVATE KEY-----{canary}\nsecondline123"),
+            "-----BEGIN PRIVATE KEY-----\nCanary9f 8e7d6c5b\nsecondline123".to_string(),
+            "run --api-key -abcdefghij now".to_string(),
+            format!("curl -u usercanary123:{canary} https://api.example.com"),
+            format!("curl -uusercanary123:{canary} https://api.example.com"),
+        ]);
+        for name_field in ["param", "property", "type", "id", "label"] {
+            for value_field in ["value", "val", "values"] {
+                spellings.push(format!(
+                    "{{\"{name_field}\":\"api_key\",\"{value_field}\":\"{canary}\"}}"
+                ));
+            }
+        }
+        for spelling in &spellings {
+            let masked = mask_embedded_secrets(spelling);
+            for gone in [canary, "abcdefgh", "Canary9f", "secondline123", "usercanary123"] {
+                assert!(!masked.contains(gone), "backup {spelling:?} -> {masked}");
+            }
+        }
+        for name_field in [
+            "name", "key", "header", "env", "variable", "field",
+            "param", "property", "type", "id", "label",
+        ] {
+            for value_field in ["value", "val", "values"] {
+                for doc in [
+                    serde_json::json!({name_field: "api_key", value_field: canary}),
+                    serde_json::json!({name_field: "password", value_field: [canary]}),
+                ] {
+                    let mut doc = doc;
+                    redact_credential_shaped(&mut doc);
+                    assert!(!doc.to_string().contains(canary),
+                        "backup pair {name_field}/{value_field}: {doc}");
+                }
+            }
+        }
+        let masked = mask_embedded_secrets("Bearer authentication required");
+        assert!(masked.contains("authentication required"), "prose: {masked}");
+        let mut doc = serde_json::json!({"type":"string","value":"hello12345"});
+        redact_credential_shaped(&mut doc);
+        assert!(doc.to_string().contains("hello12345"), "kept: {doc}");
     }
 
     #[test]

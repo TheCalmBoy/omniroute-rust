@@ -438,6 +438,14 @@ pub async fn change_password(
         }
         state.auth.record_successful_reconfirm();
     }
+    // One gated composite (Eli BLOCK7 minor): password change,
+    // vault force-lock, and admin-key revocation must not let a
+    // restore interleave — ungated, a restore landing between
+    // the change and the revocation had its restored admin
+    // keys revoked by a rotation that predated them, and a
+    // stale vault unlock could land after the change but
+    // before the force-lock. Each step reenters the gate.
+    let _writer_gate = crate::server::backup::restore_writer_gate();
     let sessions_degraded = match state
         .auth
         .change_password(new_password, session.as_deref(), generation)
@@ -474,6 +482,7 @@ pub async fn change_password(
         Ok(n) => (n, None),
         Err(e) => (0, Some(e)),
     };
+    drop(_writer_gate);
     let partial = sessions_degraded || revoke_error.is_some();
     state.audit(
         "auth.change_password",

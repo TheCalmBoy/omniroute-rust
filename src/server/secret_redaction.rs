@@ -283,6 +283,10 @@ impl SecretRedactionStore {
     }
 
     pub fn reload(&self) {
+        // Gated adoption (Eli BLOCK7): reentrant from the
+        // restore reload, and no caller may swap the live
+        // config across a gated section.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
                 if let Ok(value) = serde_json::from_str::<SecretRedactionConfig>(&text) {
@@ -327,6 +331,11 @@ impl SecretRedactionStore {
         validate(&incoming)?;
         // An explicit save is a choice: never re-migrate it back on.
         incoming.restore_tool_args_migrated = true;
+        // Writer gate before every check that reads live state
+        // (Eli BLOCK7): the vault-unlocked and current-storage
+        // checks must describe the restored config, not a
+        // pre-restore snapshot a restore then replaces.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         // Only *switching into* encrypted storage needs an unlocked
         // vault. If encrypted is already the saved storage (e.g. a
         // restart locked the vault), unrelated edits must still save:
@@ -343,10 +352,9 @@ impl SecretRedactionStore {
                 ));
             }
         }
-        // Writer gate across mutate+persist: a save racing a
-        // restore + reload must land on the restored config, not
-        // resurrect the pre-restore document over it.
-        let _writer_gate = crate::server::backup::restore_writer_gate();
+        // Gate held across mutate+persist (above): a save racing
+        // a restore + reload lands on the restored config, not
+        // resurrecting the pre-restore document over it.
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         incoming.counters = guard.counters.clone();
         // Persist before publishing: a save that only lives in memory
@@ -360,6 +368,13 @@ impl SecretRedactionStore {
     /// passphrase entered in settings. The derived key stays in memory
     /// only; a restart locks the vault again.
     pub fn unlock_vault(&self, passphrase: String) -> Result<(), ApiError> {
+        // Writer gate (Eli BLOCK7): unlock/rekey/lock are vault
+        // writers and must serialize with restore and with the
+        // password-change force-lock composite; the handler
+        // additionally rechecks the session proof inside the
+        // gate so a stale session cannot re-unlock after a
+        // force-lock that landed while it waited.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         self.vault
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -369,6 +384,7 @@ impl SecretRedactionStore {
     /// Rotate the vault passphrase (rekey): verify current, re-seal
     /// under a fresh salt/key derived from the new passphrase.
     pub fn rekey_vault(&self, current: String, new: String) -> Result<(), ApiError> {
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         self.vault
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -379,11 +395,15 @@ impl SecretRedactionStore {
     /// rotating the admin password is the recovery move for a leaked
     /// session, and an unlocked vault must not ride through it.
     pub fn lock_vault_forced(&self) {
+        // Gated (reentrant from restore reload / the password-
+        // change composite, which already hold the gate).
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         self.vault.lock().unwrap_or_else(|e| e.into_inner()).lock_forced();
     }
 
     /// Lock a settings-unlocked vault, wiping the in-memory key.
     pub fn lock_vault(&self) -> Result<(), ApiError> {
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         self.vault
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1061,9 +1081,23 @@ impl PersistentVault {
             .map(|e| (e.label.clone(), e.secret.clone()))
             .collect();
         if pruned {
-            // Expired secrets should leave the disk, not just memory.
-            if let Err(e) = self.persist() {
-                tracing::warn!(error = %e, "failed to persist pruned redaction vault");
+            // Expired secrets should leave the disk, not just
+            // memory — but not across a gated section (Eli
+            // BLOCK7): sealing while a restore/force-lock
+            // composite runs could persist entries the
+            // force-lock is about to wipe. Try-form: this is
+            // the inference path and must not block on a
+            // restore; the prune stays in memory and the next
+            // gated persist seals it. Held-probe first so the
+            // gated thread itself does not reenter.
+            if !crate::server::backup::restore_writer_gate_held() {
+                if let Some(_writer_gate) =
+                    crate::server::backup::try_restore_writer_gate()
+                {
+                    if let Err(e) = self.persist() {
+                        tracing::warn!(error = %e, "failed to persist pruned redaction vault");
+                    }
+                }
             }
         }
         Some(out)
@@ -1077,6 +1111,20 @@ impl PersistentVault {
         ttl_hours: u64,
         now: u64,
     ) -> Result<(), String> {
+        // Try-gate across mutate+seal (Eli BLOCK7), held-probe
+        // first as in `snapshot`: while a restore or the
+        // password-change force-lock composite runs, minted
+        // entries restore for this request only instead of
+        // sealing across the force-lock. The vault mutex alone
+        // already serializes against the lock itself; the gate
+        // orders the seal against the whole composite.
+        if crate::server::backup::restore_writer_gate_held() {
+            return Err("vault persist deferred while a restore is applying".into());
+        }
+        let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate()
+        else {
+            return Err("vault persist deferred while a restore is applying".into());
+        };
         let VaultState::Unlocked { entries, .. } = &mut self.state else {
             return Err("vault is locked".into());
         };
@@ -1128,12 +1176,13 @@ const PATTERNS: &[Pattern] = &[
     },
     Pattern {
         // Unterminated PEM (truncated paste): the BEGIN line plus
-        // its armor header / base64 / checksum lines. A following
-        // prose line (spaces, lowercase words) ends the block and
-        // survives.
+        // its armor header / base64 / checksum lines, body glued
+        // to the header dashes or spaced in interior groups
+        // included. A following prose line (spaces, lowercase
+        // words, no digit/symbol) ends the block and survives.
         category: "provider_keys",
         kind: "private-key",
-        regex: r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[ \t]+[A-Za-z0-9+/=]{8,})?(?:[ \t]*\r?\n(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*|[ \t]*[A-Za-z0-9+/=]{4,}[ \t]*(?=\r?\n|\z)|[ \t]*=[A-Za-z0-9+/]{2,}[ \t]*(?=\r?\n|\z)|[ \t]*(?=\r?\n|\z)))*",
+        regex: r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})*|(?=[ \t]+[A-Za-z0-9+/= \t]*[0-9+/=])[ \t]+[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})*|[ \t]+[A-Za-z0-9+/=]{8,})?(?:[ \t]*\r?\n(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*|[ \t]*[A-Za-z0-9+/=]{4,}[ \t]*(?=\r?\n|\z)|(?=[ \t]*[A-Za-z0-9+/= \t]*[0-9+/=])[ \t]*[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})+[ \t]*(?=\r?\n|\z)|[ \t]*=[A-Za-z0-9+/]{2,}[ \t]*(?=\r?\n|\z)|[ \t]*(?=\r?\n|\z)))*",
         group: 0,
     },
     Pattern {
@@ -1236,30 +1285,32 @@ const PATTERNS: &[Pattern] = &[
         group: 0,
     },
     Pattern {
-        // `Authorization: Token/ApiKey/Bearer/Basic <credential>`:
-        // in header context any following token is the credential,
-        // short ones included.
+        // `Authorization: Token/ApiKey/Bearer/Basic/Negotiate/
+        // NTLM/HMAC <credential>`: in header context any following
+        // token is the credential, short pure-alpha ones included.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\bauthorization\s*[:=]\s*["']?(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac)\s+["']?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["']|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
+        regex: r#"(?i)\bauthorization\s*[:=]\s*["'`]?(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac)\s+["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
         group: 1,
     },
     Pattern {
-        // `Authorization: Digest ..., response="<proof>"`: the
+        // Digest response, with or without the Authorization
+        // header name (`Digest response="<proof>"` bare): the
         // response hash is the credential material; the other
-        // Digest parameters (username/nonce/qop) are not.
+        // Digest parameters (nonce/qop) are not.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\bauthorization\s*[:=]\s*["']?digest\b[^\r\n]*?\bresponse\s*=\s*["']?([A-Za-z0-9_\-.~+/=]{4,})"#,
+        regex: r#"(?i)(?:\bauthorization\s*[:=]\s*["'`]?)?\bdigest\b[^\r\n]*?\bresponse\s*=\s*["'`]?([A-Za-z0-9_\-.~+/=]{4,})"#,
         group: 1,
     },
     Pattern {
-        // Quoted scheme credential (`Bearer "abcdefghij"`): the
-        // quotes are explicit credential context, so a short
-        // pure-alpha token masks like the Authorization form.
+        // Quoted scheme credential (`Bearer "abcdefghij"`,
+        // backticks included): the quotes are explicit credential
+        // context, so a short pure-alpha token masks like the
+        // Authorization form.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\b(?:bearer|basic|token|apikey|api[-_ ]?key)\s+["'](?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["']|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})["']"#,
+        regex: r#"(?i)\b(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|digest)\s+["'`](?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})["'`]"#,
         group: 1,
     },
     Pattern {
@@ -1267,27 +1318,43 @@ const PATTERNS: &[Pattern] = &[
         // `user=` assignment; response is the proof above.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\bauthorization\s*[:=]\s*["']?digest\b[^\r\n]*?\busername\s*=\s*["']?([A-Za-z0-9_\-.~+/=]{4,})"#,
+        regex: r#"(?i)(?:\bauthorization\s*[:=]\s*["'`]?)?\bdigest\b[^\r\n]*?\busername\s*=\s*["'`]?([A-Za-z0-9_\-.~+/=]{4,})"#,
         group: 1,
     },
     Pattern {
+        // Bare known auth schemes (`Bearer <credential>`,
+        // `Negotiate …`, `NTLM …`, `HMAC …`): the scheme word is
+        // the credential context, so the value needs no digit,
+        // symbol or length beyond the 4-char floor. The only
+        // prose guard is the follower stoplist in `detect`
+        // (`Bearer authentication`, `token rotation`).
         category: "generic",
         kind: "bearer",
-        regex: r#"(?i)\bbearer(?:\s+|\s*[:=]\s*)["']?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["']|:|=|$))([A-Za-z0-9_\-.~+/=]{6,})"#,
+        regex: r#"(?i)\b(?:bearer|negotiate|ntlm|hmac)(?:\s+|\s*[:=]\s*)["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
         group: 1,
     },
     Pattern {
         category: "generic",
         kind: "basic",
-        regex: r#"(?i)\bbasic(?:\s+|\s*[:=]\s*)["']?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["']|:|=|$))([A-Za-z0-9+/=_-]{6,}(?::[A-Za-z0-9_\-.~+/=]{4,})?)"#,
+        regex: r#"(?i)\bbasic(?:\s+|\s*[:=]\s*)["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9+/=_-]{4,}(?::[A-Za-z0-9_\-.~+/=]{4,})?)"#,
         group: 1,
     },
     Pattern {
-        // Bare scheme word (`Token <credential>`, `ApiKey …`):
-        // post-filtered in `detect` so prose stays readable.
+        // Bare `Token <credential>` / `ApiKey …`: same rule as
+        // Bearer — scheme context, no shape requirement on the
+        // value; prose followers are stoplisted in `detect`.
         category: "generic",
         kind: "token",
-        regex: r#"(?i)\b(?:token|apikey|api[-_ ]?key)(?:\s+|\s*[:=]\s*)["']?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["']|:|=|$))([A-Za-z0-9_\-.~+/=]{6,})"#,
+        regex: r#"(?i)\b(?:token|apikey|api[-_ ]?key)(?:\s+|\s*[:=]\s*)["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
+        group: 1,
+    },
+    Pattern {
+        // Bare `Digest <credential>` (no parameters): parameter
+        // names are not the credential, response/username above
+        // carry those forms.
+        category: "generic",
+        kind: "authorization",
+        regex: r#"(?i)\bdigest(?:\s+|\s*[:=]\s*)["'`]?(?!(?:username|response|nonce|qop|realm|algorithm|uri|opaque|cnonce|nc|bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
         group: 1,
     },
     // Credential assignments (`api_key = …`, `"master_key": "…"`)
@@ -1460,34 +1527,32 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
             if pattern.category != "pii" && looks_like_placeholder(&secret) {
                 continue;
             }
-            // `Bearer authentication required` is prose, not a token.
+            // A known auth scheme is credential context on its
+            // own: its value masks with no digit/symbol/length
+            // requirement (pure-alpha `Bearer abcdefghij` is a
+            // live token shape). The genuinely ambiguous part is
+            // English prose after an English scheme word
+            // (`Bearer authentication required`, `token
+            // rotation`, `basic authentication`), so the guard is
+            // this follower stoplist — never the value's shape.
             if matches!(pattern.kind, "bearer" | "basic" | "authorization" | "token")
                 && matches!(
                     secret.to_ascii_lowercase().as_str(),
                     "authentication" | "authorization" | "authentification"
                         | "required" | "expired" | "invalid" | "missing"
+                        | "rotation" | "rotated" | "refresh" | "count"
+                        | "counts" | "limit" | "window" | "length"
+                        | "value" | "values" | "based" | "scheme"
+                        | "header" | "headers" | "field" | "type"
+                        | "format" | "method" | "enabled" | "disabled"
+                        | "support" | "supported" | "usage" | "management"
+                        | "generation" | "validation" | "verification"
+                        | "exchange" | "endpoint" | "provider" | "service"
+                        | "access" | "auth" | "user" | "users" | "name"
+                        | "code" | "password" | "credential" | "credentials"
+                        | "token" | "tokens" | "secret" | "secrets"
+                        | "key" | "keys" | "signature" | "signing" | "hash"
                 )
-            {
-                continue;
-            }
-            // Short scheme tokens need a digit or symbol, or
-            // prose (`Bearer required`, `token rotation`) masks.
-            // Bare `Token …` needs more: length, or digit+symbol.
-            if matches!(pattern.kind, "bearer" | "basic")
-                && secret.len() < 12
-                && !secret.bytes().any(|b| {
-                    b.is_ascii_digit()
-                        || matches!(b, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':')
-                })
-            {
-                continue;
-            }
-            if pattern.kind == "token"
-                && secret.len() < 12
-                && !(secret.bytes().any(|b| b.is_ascii_digit())
-                    && secret.bytes().any(|b| {
-                        matches!(b, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=')
-                    }))
             {
                 continue;
             }
@@ -1991,8 +2056,9 @@ fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault,
                 }
             }
             // `{name, value}` pair: the sibling name field's
-            // value is the credential context for `value`.
-            if let Some(pair_name) = crate::credential_pair_name(object) {
+            // value is the credential context for the value
+            // field (`value`/`val`/`values`, array included).
+            if let Some((pair_name, value_key)) = crate::credential_pair(object) {
                 let kind = crate::credential_kind(&pair_name);
                 let category_ok = if kind == "password" {
                     cfg.categories.passwords
@@ -2000,7 +2066,7 @@ fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault,
                     cfg.categories.generic
                 };
                 if category_ok {
-                    if let Some(slot) = object.get_mut("value") {
+                    if let Some(slot) = object.get_mut(&value_key) {
                         mask_secret_value(slot, kind, &pair_name, cfg, vault, taken);
                     }
                 }
@@ -2362,17 +2428,23 @@ pub(crate) fn mask_embedded_credential_shapes(text: &str) -> String {
         let boundary = i == 0
             || !(bytes[i - 1].is_ascii_alphanumeric() ||bytes[i - 1] == b'_');
         if boundary {
-            // Bearer <token>: the token must look like a token, not
-            // prose (`Bearer authentication` stays readable).
+            // Bearer <token>: scheme context is enough, no
+            // digit/symbol/length shape on the value (the
+            // catalogue pass above already judged it; this scan
+            // is the fallback). Prose followers stay readable.
             if lower[i..].starts_with("bearer ")
                 || lower[i..].starts_with("bearer\t")
                 || lower[i..].starts_with("bearer:")
                 || lower[i..].starts_with("bearer=")
+                || lower[i..].starts_with("bearer`")
             {
                 let start = i + "bearer".len();
                 let mut token_start = start;
                 while token_start < text.len()
-                    && matches!(bytes[token_start], b' ' | b'\t' | b':' | b'=')
+                    && matches!(
+                        bytes[token_start],
+                        b' ' | b'\t' | b':' | b'=' | b'"' | b'\'' | b'`'
+                    )
                 {
                     token_start += 1;
                 }
@@ -2384,14 +2456,13 @@ pub(crate) fn mask_embedded_credential_shapes(text: &str) -> String {
                     end += 1;
                 }
                 let token = &text[token_start..end];
-                if !matches!(
-                    token.to_ascii_lowercase().as_str(),
-                    "authentication" | "authorization" | "authentification"
-                ) && (token.len() >= 12
-                    || ( token.len() >= 6
-                    && (token.bytes().any(|b| b.is_ascii_digit())
-                        || token.bytes().any(|b| { matches!(b, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=')
-                            }))))
+                if token.len() >= 4
+                    && !matches!(
+                        token.to_ascii_lowercase().as_str(),
+                        "authentication" | "authorization" | "authentification"
+                            | "required" | "expired" | "invalid" | "missing"
+                            | "rotation" | "refresh" | "token" | "tokens"
+                    )
                 {
                     out.push_str(&text[i..token_start]);
                     out.push_str(&credential_mask_shape(token));
@@ -2447,14 +2518,21 @@ pub(crate) fn document_carries_masked_secret(text: &str) -> bool {
     fn walk(value: &Value) -> bool {
         match value {
             Value::Object(object) => {
-                // Header pair shape (`{name, value}`): export masks
-                // every extras header value, credential-named or not.
-                if object.get("name").and_then(Value::as_str).is_some()
-                    && object
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .is_some_and(placeholder)
-                {
+                // Header pair shape (`{name, value}` and its
+                // param/type/label + val/values spellings): export
+                // masks every pair value, credential-named or not.
+                let pair_name_field = object.iter().any(|(key, slot)| {
+                    crate::credential_pair_name_field(key) && slot.as_str().is_some()
+                });
+                let pair_value_masked = object.iter().any(|(key, slot)| {
+                    crate::credential_pair_value_field(key)
+                        && (slot.as_str().is_some_and(placeholder)
+                            || slot.as_array().is_some_and(|rows| {
+                                rows.iter()
+                                    .any(|row| row.as_str().is_some_and(placeholder))
+                            }))
+                });
+                if pair_name_field && pair_value_masked {
                     return true;
                 }
                 object.iter().any(|(key, slot)| {
@@ -2611,7 +2689,7 @@ fn url_secret_material(url: &str, out: &mut Vec<String>) {
 /// values, and URL material when the value is a URL. Seeding only
 /// the whole `Bearer …` string left the bare token echoable.
 fn header_secret_material(name: &str, value: &str, out: &mut Vec<String>) {
-    let value = value.trim();
+    let value = value.trim().trim_matches(|c| c == '`');
     if value.is_empty() {
         return;
     }
@@ -2634,7 +2712,9 @@ fn header_secret_material(name: &str, value: &str, out: &mut Vec<String>) {
     if let Some((scheme, credential)) =
         value.split_once([' ', '\t'])
     {
-        let credential = credential.trim().trim_matches(|c| c == '"' || c == '\'');
+        let credential = credential
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'' || c == '`');
         if !credential.is_empty()
             && scheme.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
         {
@@ -2680,22 +2760,42 @@ fn header_secret_material(name: &str, value: &str, out: &mut Vec<String>) {
 /// credential-shaped key is seeded whatever its own field name
 /// (`auth: {value: …}`, `tokens: […]`, `session: {id: …}`), except
 /// pure shape metadata (`type`/`kind`/`scheme`) directly under it.
+/// Every secret leaf of a pair value, scalar/array/object alike.
+fn collect_pair_value(value: &Value, pair_name: &str, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => header_secret_material(pair_name, text, out),
+        Value::Number(number) => {
+            let text = number.to_string();
+            if text.len() >= 4
+                && !crate::credential_numeric_is_neighbour(pair_name)
+            {
+                out.push(text);
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                collect_pair_value(row, pair_name, out);
+            }
+        }
+        Value::Object(map) => {
+            for leaf in map.values() {
+                collect_pair_value(leaf, pair_name, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
     fn walk(value: &Value, in_context: bool, out: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
-                if let Some(pair_name) = crate::credential_pair_name(map) {
-                    if let Some(leaf) = map.get("value") {
-                        if let Some(text) = leaf.as_str() {
-                            header_secret_material(&pair_name, text, out);
-                        } else if let Some(number) = leaf.as_number() {
-                            let text = number.to_string();
-                            if text.len() >= 4
-                                && !crate::credential_numeric_is_neighbour(&pair_name)
-                            {
-                                out.push(text);
-                            }
-                        }
+                if let Some((pair_name, value_key)) = crate::credential_pair(map) {
+                    // Pair value may be an array/object of secrets
+                    // (`{"name":"api_key","value":[...]}`), not
+                    // only a scalar leaf.
+                    if let Some(leaf) = map.get(&value_key) {
+                        collect_pair_value(leaf, &pair_name, out);
                     }
                 }
                 for (key, leaf) in map {
@@ -4160,12 +4260,19 @@ impl SecretRedactionStore {
     /// Merge a PUT patch onto the current document, refuse an
     /// admin-key downgrade, and persist — all under the config
     /// write lock, so the checked document is the replaced one.
+    /// The restore writer gate is taken first (Eli BLOCK7):
+    /// this is the production config writer, and ungated it
+    /// merged onto the pre-restore document and persisted it
+    /// over the restored one (the gated `replace` is test-only
+    /// in practice). Merge, downgrade check, vault check, and
+    /// persist all describe the restored document.
     #[allow(clippy::result_large_err)]
     pub fn replace_merged_checked(
         &self,
         patch: &Map<String, Value>,
         admin_credential: bool,
     ) -> Result<SecretRedactionConfig, ApiError> {
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
         let current = guard.clone();
         let mut incoming = merge_put(&current, patch)?;
@@ -4195,13 +4302,59 @@ impl SecretRedactionStore {
     }
 }
 
+/// Run a vault/config writer with the operator proof rechecked
+/// inside the writer gate (Eli BLOCK7). `generation` and the
+/// session are captured before the handler's authorization
+/// check; if a restore or a password-change/force-lock
+/// composite landed while this request waited on the gate, the
+/// session is evicted / the generation moved and the writer
+/// never runs — a stale session cannot re-unlock or rekey the
+/// vault after the force-lock. The unconfigured local-dev
+/// default has no session proof; it still crosses the gate.
+/// `None` is the stale-proof refusal.
+fn writer_with_operator_proof<T>(
+    state: &Arc<AppState>,
+    session: Option<String>,
+    generation: u64,
+    apply: impl FnOnce() -> T,
+) -> Option<T> {
+    match session {
+        Some(session) => {
+            state
+                .auth
+                .apply_with_current_proof(&session, generation, apply)
+        }
+        None => Some(state.auth.with_writer_gate(apply)),
+    }
+}
+
+/// Capture the proof a vault/config handler will recheck:
+/// generation first, then the session if it is currently
+/// valid (an invalid token riding the open-dev default is not
+/// a proof and must not turn into a stale-proof refusal).
+fn capture_operator_proof(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> (u64, Option<String>) {
+    let generation = state.auth.record_generation();
+    let session = if crate::server::auth::explicit_api_key_bearer(headers) {
+        None
+    } else {
+        crate::server::auth::session_token(headers)
+            .filter(|t| state.auth.session_valid(t))
+    };
+    (generation, session)
+}
+
 /// `PUT /v1/security/secret-redaction` — full replace of the editable
 /// fields (counters are server-owned and preserved).
+#[allow(clippy::result_large_err)]
 pub async fn put_config(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
+    let (generation, session) = capture_operator_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
@@ -4219,12 +4372,35 @@ pub async fn put_config(
     // Merge, downgrade-check and write under one store lock:
     // separate get-then-replace let a stale admin no-op land
     // after an operator tightening and silently undo it.
+    // Proof/credential rechecked inside the writer gate (Eli
+    // BLOCK7): a session evicted by a restore/password change,
+    // or an admin key revoked by the password-change composite
+    // while this PUT waited, must not write — and a revoked
+    // admin key must not fall through to the master/open-dev
+    // downgrade allowance.
     let admin_credential =
         crate::server::auth::is_admin_key_credential(&state, &headers);
-    match state
-        .secret_redaction
-        .replace_merged_checked(&patch, admin_credential)
-    {
+    let applied = writer_with_operator_proof(&state, session, generation, || {
+        if admin_credential
+            && !crate::server::auth::is_admin_key_credential(&state, &headers)
+        {
+            return Err(ApiError::new(
+                401,
+                "admin API key is no longer current; log in again and retry",
+            ));
+        }
+        state
+            .secret_redaction
+            .replace_merged_checked(&patch, admin_credential)
+    });
+    let applied = match applied {
+        Some(result) => result,
+        None => Err(ApiError::new(
+            401,
+            "session is no longer current; log in again and retry",
+        )),
+    };
+    match applied {
         Ok(saved) => {
             state.audit(
                 "security.secret_redaction",
@@ -4244,11 +4420,13 @@ pub async fn put_config(
 /// unlock the encrypted vault with the passphrase entered in settings.
 /// Operator session only: an admin API key must not set or guess the
 /// vault passphrase. The passphrase is never stored or logged.
+#[allow(clippy::result_large_err)]
 pub async fn unlock_vault(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
+    let (generation, session) = capture_operator_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
         return e.into();
     }
@@ -4262,7 +4440,17 @@ pub async fn unlock_vault(
             return ApiError::new(400, "body must be {\"passphrase\": \"…\"}").into();
         }
     };
-    match state.secret_redaction.unlock_vault(body.passphrase) {
+    let applied = writer_with_operator_proof(&state, session, generation, || {
+        state.secret_redaction.unlock_vault(body.passphrase)
+    });
+    let applied = match applied {
+        Some(result) => result,
+        None => Err(ApiError::new(
+            401,
+            "session is no longer current; log in again and retry",
+        )),
+    };
+    match applied {
         Ok(()) => {
             state.audit("security.secret_redaction_vault_unlock", "unlocked", true);
             (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document()),)
@@ -4281,11 +4469,23 @@ pub async fn unlock_vault(
 
 /// `POST /v1/security/secret-redaction/vault/lock` — lock a
 /// settings-unlocked vault, wiping the in-memory key.
+#[allow(clippy::result_large_err)]
 pub async fn lock_vault(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let (generation, session) = capture_operator_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
         return e.into();
     }
-    match state.secret_redaction.lock_vault() {
+    let applied = writer_with_operator_proof(&state, session, generation, || {
+        state.secret_redaction.lock_vault()
+    });
+    let applied = match applied {
+        Some(result) => result,
+        None => Err(ApiError::new(
+            401,
+            "session is no longer current; log in again and retry",
+        )),
+    };
+    match applied {
         Ok(()) => {
             state.audit("security.secret_redaction_vault_lock", "locked", true);
             (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document()),)
@@ -4296,11 +4496,13 @@ pub async fn lock_vault(State(state): State<Arc<AppState>>, headers: HeaderMap) 
 }
 
 /// `POST /v1/security/secret-redaction/vault/rekey` — rotate passphrase.
+#[allow(clippy::result_large_err)]
 pub async fn rekey_vault(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> Response {
+    let (generation, session) = capture_operator_proof(&state, &headers);
     if let Err(e) = crate::server::auth::require_operator(&state, &headers, "vault passphrase") {
         return e.into();
     }
@@ -4319,7 +4521,19 @@ pub async fn rekey_vault(
             .into();
         }
     };
-    match state.secret_redaction.rekey_vault(body.current_passphrase, body.new_passphrase) {
+    let applied = writer_with_operator_proof(&state, session, generation, || {
+        state
+            .secret_redaction
+            .rekey_vault(body.current_passphrase, body.new_passphrase)
+    });
+    let applied = match applied {
+        Some(result) => result,
+        None => Err(ApiError::new(
+            401,
+            "session is no longer current; log in again and retry",
+        )),
+    };
+    match applied {
         Ok(()) => {
             state.audit("security.secret_redaction_vault_rekey", "passphrase rotated", true,);
             (axum::http::StatusCode::OK, axum::Json(state.secret_redaction.document()),)
@@ -5321,7 +5535,7 @@ mod tests {
         .unwrap();
         store.reload();
         drop(gate);
-        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
         writer.join().unwrap();
         let after = store.get();
         assert_eq!(after.mode, "vault", "pre-restore config resurrected");
@@ -5329,6 +5543,188 @@ mod tests {
         let reloaded = SecretRedactionStore::new(dir.path());
         assert_eq!(reloaded.get().mode, "vault");
         assert_eq!(reloaded.get().counters.get("openai"), Some(&1));
+    }
+
+    #[test]
+    fn block7_replace_merged_checked_waits_for_gate_and_merges_on_restored() {
+        // Eli BLOCK7 major: the production PUT writer was
+        // ungated (only the test-used `replace` was gated), so
+        // it merged onto the pre-restore document and persisted
+        // it over the restored one; the admin-downgrade check
+        // also judged the pre-restore document.
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(SecretRedactionStore::new(dir.path()));
+        let mut c = cfg();
+        c.mode = "vault".into();
+        store.replace(c).unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let store = store.clone();
+            std::thread::spawn(move || {
+                // Admin patch weakening mode block -> vault: a
+                // no-op against the pre-restore document, a
+                // downgrade against the restored one.
+                let patch: Map<String, Value> =
+                    serde_json::from_value(json!({"mode": "vault"})).unwrap();
+                let _ = tx.send(
+                    store
+                        .replace_merged_checked(&patch, true)
+                        .map(|saved| saved.mode)
+                        .map_err(|e| e.status),
+                );
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "production config writer must wait out a restore in flight"
+        );
+        // Restored config under the gate: mode block.
+        let mut restored = store.get();
+        restored.mode = "block".into();
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            serde_json::to_string_pretty(&restored).unwrap(),
+        )
+        .unwrap();
+        store.reload();
+        drop(gate);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            Err(403),
+            "downgrade judged against the restored document"
+        );
+        writer.join().unwrap();
+        assert_eq!(store.get().mode, "block", "restored config resurrected over");
+        // Operator patch after the gate merges onto restored.
+        let patch: Map<String, Value> =
+            serde_json::from_value(json!({"label_style": "masked"})).unwrap();
+        let saved = store.replace_merged_checked(&patch, false).unwrap();
+        assert_eq!(saved.mode, "block");
+        assert_eq!(saved.label_style, "masked");
+    }
+
+    #[test]
+    fn block7_vault_writers_wait_for_restore_gate() {
+        // Writers x {restore, force-lock}: unlock, rekey, and
+        // lock serialize with the gated section; a force-lock
+        // inside it lands before a waiting unlock is judged
+        // (the handler proof recheck then refuses stale
+        // sessions — covered at the auth choke).
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(SecretRedactionStore::new(dir.path()));
+        store.unlock_vault("vault passphrase".into()).unwrap();
+        store.lock_vault().unwrap();
+        for writer_name in ["unlock", "rekey", "lock"] {
+            // Unlock phase leaves it unlocked for rekey; rekey
+            // leaves it unlocked for lock.
+            let gate = crate::server::backup::restore_writer_gate();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let writer = {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    let result = match writer_name {
+                        "unlock" => store.unlock_vault("vault passphrase".into()),
+                        "rekey" => store.rekey_vault(
+                            "vault passphrase".into(),
+                            "new vault passphrase".into(),
+                        ),
+                        _ => store.lock_vault(),
+                    };
+                    let _ = tx.send(result.map_err(|e| e.status));
+                })
+            };
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+                "{writer_name} must wait out a restore in flight"
+            );
+            if writer_name == "unlock" {
+                store.lock_vault_forced();
+            }
+            drop(gate);
+            assert_eq!(
+                rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+                Ok(()),
+                "{writer_name} applies after the gated section"
+            );
+            writer.join().unwrap();
+        }
+        // Final state: locked, opens only under the new passphrase.
+        assert_eq!(store.document()["vault"]["locked"], true);
+        assert_eq!(
+            store.unlock_vault("vault passphrase".into()).unwrap_err().status,
+            401
+        );
+        store.unlock_vault("new vault passphrase".into()).unwrap();
+    }
+
+    #[test]
+    fn block7_vault_entry_persist_defers_across_gated_section() {
+        // Entry seal/prune x {restore, force-lock}: while a
+        // gated section runs, minted entries do not seal and a
+        // prune does not rewrite the vault file; both land on
+        // the next ungated persist.
+        let dir = tempfile::tempdir().unwrap();
+        let store = SecretRedactionStore::new(dir.path());
+        store.unlock_vault("vault passphrase".into()).unwrap();
+        // The gate is process-wide: another parallel test may
+        // hold it, deferring the seal. Retry without holding
+        // the vault lock across the wait.
+        let upsert_retry = |label: &str, secret: &str, ttl: u64, now: u64| {
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(90);
+            loop {
+                let result = {
+                    let mut vault = store.vault.lock().unwrap();
+                    vault.upsert(
+                        "owner",
+                        &[(label.into(), secret.into(), "generic".into())],
+                        ttl,
+                        now,
+                    )
+                };
+                match result {
+                    Ok(()) => break,
+                    Err(e) if std::time::Instant::now() < deadline => {
+                        let _ = e;
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(e) => panic!("upsert never sealed: {e}"),
+                }
+            }
+        };
+        upsert_retry("label-a", "secret-a", 0, 1_000);
+        let sealed_before =
+            std::fs::read(dir.path().join(VAULT_FILE_NAME)).unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        {
+            let mut vault = store.vault.lock().unwrap();
+            assert!(
+                vault
+                    .upsert(
+                        "owner",
+                        &[("label-b".into(), "secret-b".into(), "generic".into())],
+                        24,
+                        2_000,
+                    )
+                    .is_err(),
+                "upsert must defer across a gated section"
+            );
+            // Prune of the expired entry stays in memory only.
+            assert!(vault.snapshot("owner", 2_000).is_some());
+        }
+        assert_eq!(
+            std::fs::read(dir.path().join(VAULT_FILE_NAME)).unwrap(),
+            sealed_before,
+            "vault file rewritten across a gated section"
+        );
+        drop(gate);
+        upsert_retry("label-b", "secret-b", 24, 2_000);
+        assert_ne!(
+            std::fs::read(dir.path().join(VAULT_FILE_NAME)).unwrap(),
+            sealed_before,
+            "deferred seal lands after the gated section"
+        );
     }
 
     #[test]
@@ -6124,6 +6520,220 @@ mod tests {
         mask(&mut body, &cfg());
         assert!(body.to_string().contains("gpt-4o-mini")
             && body.to_string().contains("777888999"), "kept: {body}");
+    }
+
+    #[test]
+    fn block7_secret_family_crossing_corpus() {
+        // Eli BLOCK7: bare pure-alpha scheme values at 8/10/12/13
+        // (BLOCK6 corpus weakened to 13), bare Negotiate/NTLM/HMAC/
+        // Digest, backtick-quoted schemes, {name,value} pair field
+        // and format variants, XML value attributes, glued /
+        // interior-space PEM bodies, CLI dash values + curl -u,
+        // seeding pair array values. Spellings x surfaces.
+        let canary = "Canary9f8e7d6c5b4a3210";
+        let assert_masked = |spelling: &str, gone: &[&str]| {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            for g in gone {
+                assert!(!text.contains(g), "embedded {spelling:?} -> {text}");
+            }
+            let shaped = mask_embedded_credential_shapes(spelling);
+            for g in gone {
+                assert!(!shaped.contains(g), "shape {spelling:?} -> {shaped}");
+            }
+        };
+        // Bare pure-alpha scheme values, every length Eli named.
+        for scheme in ["Bearer", "Token", "ApiKey", "Basic", "Negotiate", "NTLM", "HMAC"] {
+            for value in ["abcdefgh", "abcdefghij", "abcdefghijkl", "abcdefghijklm"] {
+                for spelling in [
+                    format!("{scheme} {value}"),
+                    format!("{} {value}", scheme.to_ascii_lowercase()),
+                    format!("Authorization: {scheme} {value}"),
+                    format!("{scheme} \"{value}\""),
+                    format!("{scheme} '{value}'"),
+                    format!("{scheme} `{value}`"),
+                    format!("`{scheme} {value}`"),
+                ] {
+                    assert_masked(&spelling, &[value]);
+                }
+            }
+        }
+        // Bare Digest response/username, quoted and bare.
+        for value in ["abcdefgh", "abcdefghij", "abcdefghijkl", "abcdefghijklm"] {
+            for spelling in [
+                format!("Digest response=\"{value}\""),
+                format!("Digest response={value}"),
+                format!("Digest username=\"usercanary123\", response=\"{value}\", nonce=\"n1\""),
+                format!("Authorization: Digest response=\"{value}\""),
+            ] {
+                assert_masked(&spelling, &[value, "usercanary123"]);
+            }
+        }
+        // Prose guard: only genuinely ambiguous followers stay.
+        for prose in [
+            "Bearer authentication required",
+            "Bearer required for this route",
+            "token rotation is scheduled",
+            "basic authentication is enabled",
+            "Token expired, refresh it",
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":prose}]});
+            let vault = mask(&mut body, &cfg());
+            assert!(vault.is_empty(), "prose masked {prose:?}: {body}");
+            assert_eq!(mask_embedded_credential_shapes(prose), prose);
+        }
+        // {name,value} pair: name-field x value-field spellings,
+        // embedded JSON both orders, structured, and seeding.
+        for name_field in [
+            "name", "key", "header", "env", "variable", "field",
+            "param", "property", "type", "id", "label",
+        ] {
+            for value_field in ["value", "val", "values"] {
+                for spelling in [
+                    format!("{{\"{name_field}\":\"api_key\",\"{value_field}\":\"{canary}\"}}"),
+                    format!("{{\"{value_field}\":\"{canary}\",\"{name_field}\":\"api_key\"}}"),
+                    format!("{{\"{name_field}\":\"password\",\"{value_field}\":[\"{canary}\"]}}"),
+                ] {
+                    assert_masked(&spelling, &[canary]);
+                }
+                for doc in [
+                    json!({name_field: "api_key", value_field: canary}),
+                    json!({name_field: "password", value_field: [canary]}),
+                    json!([{name_field: "token", value_field: canary}]),
+                ] {
+                    let mut body = json!({"metadata": doc});
+                    mask(&mut body, &cfg());
+                    assert!(!body.to_string().contains(canary),
+                        "structured pair {name_field}/{value_field}: {body}");
+                    let mut out = Vec::new();
+                    collect_secret_leaves(&doc, &mut out);
+                    assert!(out.iter().any(|v| v == canary),
+                        "seeding pair {name_field}/{value_field}: {out:?}");
+                }
+            }
+        }
+        // Pair formats: YAML, TOML, semicolon, list values.
+        for spelling in [
+            format!("name: api_key\nvalue: {canary}"),
+            format!("- name: api_key\n  value: {canary}"),
+            format!("value: {canary}\nname: api_key"),
+            format!("param: password\nval: {canary}"),
+            format!("label: api_key\nvalues:\n  - {canary}"),
+            format!("name = \"api_key\"\nvalue = \"{canary}\""),
+            format!("[[headers]]\nname = \"api_key\"\nvalue = \"{canary}\""),
+            format!("type = \"token\"\nvalues = [\"{canary}\"]"),
+            format!("property = 'password'\nval = '{canary}'"),
+            format!("name=api_key;value={canary}"),
+            format!("name: api_key; value: {canary}"),
+            format!("value={canary};name=api_key"),
+            format!("id=token;val={canary}"),
+        ] {
+            assert_masked(&spelling, &[canary]);
+        }
+        for prose in [
+            "{\"name\":\"model\",\"value\":\"gpt-4o-mini\"}",
+            "{\"type\":\"string\",\"value\":\"hello12345\"}",
+            "{\"label\":\"model\",\"val\":\"gpt-4o\"}",
+            "name: model\nvalue: gpt-4o-mini",
+            "name=model;value=gpt-4o-mini",
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":prose}]});
+            let vault = mask(&mut body, &cfg());
+            assert!(vault.is_empty(), "pair prose masked {prose:?}: {body}");
+        }
+        let mut body = json!({"metadata": {"type":"string","value":"hello12345"}});
+        mask(&mut body, &cfg());
+        assert!(body.to_string().contains("hello12345"), "kept: {body}");
+        // XML: value attribute self-closing / unterminated,
+        // pair attributes, unterminated element content.
+        for spelling in [
+            format!("<api_key value=\"{canary}\"/>"),
+            format!("<api_key value='{canary}' />"),
+            format!("<api_key value={canary}/>"),
+            format!("<api_key value=\"{canary}\">"),
+            format!("<api_key value=\"{canary}\""),
+            format!("<token val=\"{canary}\"/>"),
+            format!("<entry name=\"api_key\" value=\"{canary}\"/>"),
+            format!("<entry param=\"password\" val=\"{canary}\"/>"),
+            format!("<input type=\"password\" value=\"{canary}\"/>"),
+            format!("<api_key>{canary}"),
+            format!("<api_key>{canary}</config>"),
+        ] {
+            assert_masked(&spelling, &[canary]);
+        }
+        for prose in ["<author>someone123</author>", "<api_key/>",
+                      "<entry name=\"model\" value=\"gpt-4o\"/>"] {
+            let mut body = json!({"messages":[{"role":"user","content":prose}]});
+            let vault = mask(&mut body, &cfg());
+            assert!(vault.is_empty(), "xml prose masked {prose:?}: {body}");
+        }
+        // PEM: glued header/body/end, interior-space body lines.
+        for spelling in [
+            format!("-----BEGIN PRIVATE KEY-----{canary}\nsecondline123"),
+            format!("-----BEGIN PRIVATE KEY-----{canary}-----END PRIVATE KEY-----"),
+            format!("-----BEGIN PRIVATE KEY-----{canary}"),
+            "-----BEGIN PRIVATE KEY-----\nCanary9f 8e7d6c5b\nsecondline123".to_string(),
+            "-----BEGIN PRIVATE KEY-----Canary9f 8e7d6c5b\nsecondline123".to_string(),
+            "-----BEGIN PRIVATE KEY-----\nCanary9f 8e7d6c5b\n-----END PRIVATE KEY-----".to_string(),
+        ] {
+            assert_masked(&spelling, &[canary, "Canary9f", "8e7d6c5b", "secondline123"]);
+        }
+        let mut body = json!({"messages":[{"role":"user","content":
+            format!("-----BEGIN PRIVATE KEY-----\n{canary}\nplease help me rotate this")}]});
+        mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains(canary) && text.contains("please help"),
+            "pem prose: {text}");
+        // CLI: space-form dash values and curl -u family.
+        for spelling in [
+            "run --api-key -abcdefghij now".to_string(),
+            format!("run --token -{canary} now"),
+            format!("run --password \"-{canary}\" now"),
+            format!("curl -u usercanary123:{canary} https://api.example.com"),
+            format!("curl -u {canary} https://api.example.com"),
+            format!("curl -uusercanary123:{canary} https://api.example.com"),
+            format!("curl -u \"usercanary123:{canary}\" https://api.example.com"),
+            format!("curl --user usercanary123:{canary} https://api.example.com"),
+            format!("curl -su usercanary123:{canary} https://api.example.com"),
+        ] {
+            assert_masked(&spelling, &[canary, "abcdefghij", "usercanary123"]);
+        }
+        for prose in ["run --model=gpt-4o-mini now", "sudo -u deploy123 ls"] {
+            let mut body = json!({"messages":[{"role":"user","content":prose}]});
+            let vault = mask(&mut body, &cfg());
+            assert!(vault.is_empty(), "cli prose masked {prose:?}: {body}");
+        }
+        // Sibling spellings of the same families.
+        for spelling in [
+            format!("Api-Key {canary}"),
+            "API key abcdefghij".to_string(),
+            "x-api-key abcdefghij".to_string(),
+            "Digest abcdefghij".to_string(),
+            format!("{{ name = \"api_key\", value = \"{canary}\" }}"),
+            format!("name=\"api_key\"; value=\"{canary}\""),
+            format!("name: \"api_key\"\nvalue: \"{canary}\""),
+            format!("<entry value=\"{canary}\" name=\"api_key\"/>"),
+            format!("<api_key value=\"{canary}\"></api_key>"),
+            format!("run --api-key=-{canary} now"),
+            format!("curl --user=usercanary123:{canary} https://api.example.com"),
+            format!("curl -u=usercanary123:{canary} https://api.example.com"),
+        ] {
+            assert_masked(&spelling, &[canary, "abcdefghij", "usercanary123"]);
+        }
+        let mut out = Vec::new();
+        collect_secret_leaves(
+            &json!({"name":"api_key","value":{"nested":canary}}),
+            &mut out,
+        );
+        assert!(out.iter().any(|v| v == canary), "pair object seed: {out:?}");
+        // Seeding: pair array/object values, backtick scheme.
+        let mut out = Vec::new();
+        collect_secret_leaves(&json!({"name":"api_key","value":[canary]}), &mut out);
+        assert!(out.iter().any(|v| v == canary), "pair array seed: {out:?}");
+        let mut out = Vec::new();
+        header_secret_material("Authorization", &format!("Bearer `{canary}`"), &mut out);
+        assert!(out.iter().any(|v| v == canary), "backtick seed: {out:?}");
     }
 
     #[test]

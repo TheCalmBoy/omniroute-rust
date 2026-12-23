@@ -1019,6 +1019,9 @@ async fn sqlite_restore(
         } else {
             Some(backup::restore_writer_gate())
         };
+        // Generation captured at gate acquisition, before the
+        // snapshot/import (Eli BLOCK7; see reload_after_restore).
+        let generation_at_gate = task_state.auth.record_generation();
         let pre_restore_snapshot_id = if dry_run {
             None
         } else {
@@ -1032,7 +1035,7 @@ async fn sqlite_restore(
         let mut reload_guard = if dry_run {
             None
         } else {
-            Some(reload_guard(&task_state))
+            Some(reload_guard(&task_state, generation_at_gate))
         };
         let path = upload.path.clone();
         let result = crate::server::sqlite_import::import_sqlite_path_selected(
@@ -1046,7 +1049,7 @@ async fn sqlite_restore(
         );
         drop(upload);
         if !dry_run && sqlite_import_landed_writes(&result) {
-            reload_after_restore(&task_state);
+            reload_after_restore(&task_state, generation_at_gate);
         }
         if let Some(guard) = &mut reload_guard {
             guard.disarm();
@@ -1216,15 +1219,28 @@ impl<F: FnOnce()> Drop for ReloadGuard<F> {
     }
 }
 
-fn reload_guard(state: &Arc<AppState>) -> ReloadGuard<impl FnOnce()> {
+fn reload_guard(
+    state: &Arc<AppState>,
+    generation_at_gate: u64,
+) -> ReloadGuard<impl FnOnce()> {
     let state = Arc::clone(state);
-    ReloadGuard::arm(move || reload_after_restore(&state))
+    ReloadGuard::arm(move || reload_after_restore(&state, generation_at_gate))
 }
 
 /// Reload in-memory stores after a restore so restored keys/connections/
 /// combos/settings are live immediately and the next mutation cannot
 /// overwrite the restore with stale state. History still needs restart.
-fn reload_after_restore(state: &Arc<AppState>) {
+///
+/// `generation_at_gate` is the auth record generation captured
+/// when the restore's gated section began, before the snapshot
+/// and before any document write (Eli BLOCK7): capturing it
+/// here, at reload time, let a request that adopted the
+/// restored record between the write and the reload move the
+/// generation first, so the vault-lock comparison below saw no
+/// move and left the vault unlocked. Adoption is gated now
+/// too, but the early capture is the invariant: any generation
+/// move across the whole gated section locks the vault.
+fn reload_after_restore(state: &Arc<AppState>, generation_at_gate: u64) {
     // Vault lock on auth generation move (Eli BLOCK6 B3): a
     // restore that replaces/deletes the password record must
     // force-lock the redaction vault exactly like a password
@@ -1245,7 +1261,7 @@ fn reload_after_restore(state: &Arc<AppState>) {
     }
     let _vault_guard = VaultLockOnGenerationMove {
         state,
-        generation: state.auth.record_generation(),
+        generation: generation_at_gate,
     };
     let mut providers: std::collections::BTreeSet<String> = state
         .provider_connections
@@ -1453,14 +1469,17 @@ pub async fn restore_upload(
     // snapshot miss live state, and one landing after restore
     // would resurrect pre-restore counters over restored docs.
     let _writer_gate = backup::restore_writer_gate();
+    // Generation captured at gate acquisition, before the
+    // snapshot/restore (Eli BLOCK7; see reload_after_restore).
+    let generation_at_gate = state.auth.record_generation();
     let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
     // Armed before the first document write: a rollback error
     // or panic still reloads from disk instead of leaving
     // stale in-memory stores live over the rolled-back state.
-    let mut reload_guard = reload_guard(&state);
+    let mut reload_guard = reload_guard(&state, generation_at_gate);
     let report = backup::restore_with_host_state(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file), host_auth_state(&state))
         .map_err(bad_request)?;
-    reload_after_restore(&state);
+    reload_after_restore(&state, generation_at_gate);
     reload_guard.disarm();
     drop(_writer_gate);
     state.audit(
@@ -1536,14 +1555,17 @@ pub async fn restore_saved(
     // restore_upload: snapshot, restore and reload are one
     // gated section.
     let _writer_gate = backup::restore_writer_gate();
+    // Generation captured at gate acquisition, before the
+    // snapshot/restore (Eli BLOCK7; see reload_after_restore).
+    let generation_at_gate = state.auth.record_generation();
     let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
     // Armed before the first document write: a rollback error
     // or panic still reloads from disk instead of leaving
     // stale in-memory stores live over the rolled-back state.
-    let mut reload_guard = reload_guard(&state);
+    let mut reload_guard = reload_guard(&state, generation_at_gate);
     let report = backup::restore_with_host_state(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file), host_auth_state(&state))
         .map_err(bad_request)?;
-    reload_after_restore(&state);
+    reload_after_restore(&state, generation_at_gate);
     reload_guard.disarm();
     drop(_writer_gate);
     state.audit(
@@ -2126,7 +2148,7 @@ mod block6_tests {
             .unwrap();
         assert!(!vault_locked(&state));
         // Unchanged auth record: vault stays unlocked.
-        reload_after_restore(&state);
+        reload_after_restore(&state, state.auth.record_generation());
         assert!(!vault_locked(&state), "unchanged record keeps vault");
         // Restored different record: generation moves, vault locks.
         let other = tempfile::tempdir().unwrap();
@@ -2139,7 +2161,7 @@ mod block6_tests {
             dir.path().join("dashboard-auth.json"),
         )
         .unwrap();
-        reload_after_restore(&state);
+        reload_after_restore(&state, state.auth.record_generation());
         assert!(vault_locked(&state), "auth replacement locks vault");
         // Deleted record (CHANGEME fallback): locks again.
         state
@@ -2148,8 +2170,139 @@ mod block6_tests {
             .unwrap();
         assert!(!vault_locked(&state));
         std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
-        reload_after_restore(&state);
+        reload_after_restore(&state, state.auth.record_generation());
         assert!(vault_locked(&state), "auth deletion locks vault");
+    }
+
+    #[test]
+    fn block7_early_generation_capture_locks_vault_despite_adoption_attempt() {
+        // Eli BLOCK7 major: generation captured at reload time
+        // missed a request that adopted the restored record
+        // between the document write and the reload, leaving
+        // the vault unlocked. Capture at gate acquisition plus
+        // gated adoption: the adoption attempt waits, the
+        // reload locks the vault, the restored password never
+        // verifies for the waiting request.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        state
+            .secret_redaction
+            .unlock_vault("vault-passphrase".to_string())
+            .unwrap();
+        assert!(!vault_locked(&state));
+        let _writer_gate = backup::restore_writer_gate();
+        let generation_at_gate = state.auth.record_generation();
+        // Restore writes a different auth record under the gate.
+        let other = tempfile::tempdir().unwrap();
+        let _ = crate::server::security::AuthStore::new(
+            other.path(),
+            Some("restored-password".into()),
+        );
+        std::fs::copy(
+            other.path().join("dashboard-auth.json"),
+            dir.path().join("dashboard-auth.json"),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let login = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(state.auth.verify("restored-password"));
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "adoption attempt must wait out the restore"
+        );
+        reload_after_restore(&state, generation_at_gate);
+        assert!(vault_locked(&state), "auth replacement locks vault");
+        drop(_writer_gate);
+        // The waiting verify now adopts the reloaded record:
+        // it is the restored record (no env pin here), so it
+        // verifies — but only after the vault locked.
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap());
+        login.join().unwrap();
+        assert!(vault_locked(&state), "vault stays locked after adoption");
+    }
+
+    #[test]
+    fn block7_stale_session_cannot_reunlock_after_force_lock() {
+        // Eli BLOCK7 major: vault unlock was ungated with no
+        // proof recheck, so a session evicted by a password
+        // change re-unlocked the vault after the force-lock.
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        state
+            .auth
+            .change_password(
+                "first-password",
+                None,
+                state.auth.record_generation(),
+            )
+            .unwrap();
+        let keeper = state.auth.login("first-password").expect("keeper");
+        let stale = state.auth.login("first-password").expect("stale");
+        state
+            .secret_redaction
+            .unlock_vault("vault-passphrase".to_string())
+            .unwrap();
+        state.secret_redaction.lock_vault().unwrap();
+        assert!(vault_locked(&state));
+        let gate = backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let unlock = {
+            let state = state.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {stale}").parse().unwrap(),
+                );
+                let response = runtime.block_on(
+                    crate::server::secret_redaction::unlock_vault(
+                        State(state),
+                        headers,
+                        axum::body::Bytes::from(
+                            r#"{"passphrase":"vault-passphrase"}"#,
+                        ),
+                    ),
+                );
+                let _ = tx.send(response.status().as_u16());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "unlock writer must wait out the gated section"
+        );
+        // Password-change composite inside the gate: rotation
+        // evicts the stale session, force-lock lands.
+        state
+            .auth
+            .change_password(
+                "second-password",
+                Some(&keeper),
+                state.auth.record_generation(),
+            )
+            .unwrap();
+        state.secret_redaction.lock_vault_forced();
+        drop(gate);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            401,
+            "stale session proof refused inside the gate"
+        );
+        unlock.join().unwrap();
+        assert!(vault_locked(&state), "vault must stay force-locked");
     }
 
     #[test]

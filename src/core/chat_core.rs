@@ -3078,12 +3078,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // reservations and in-flight guards live inside
             // `try_free_lane_candidate`. Every other provider keeps the
             // quota-gated account draw below.
-            let mut last_try: Option<(
-                Option<crate::state::AccountCredential>,
-                TryResult,
-                Option<String>,
-                String,
-            )> = None;
+            let mut last_try: Option<LastTry> = None;
             // Fallback verdict for this candidate, snapshotted before
             // dispatch: anything already skipped/gated (`skipped`) or
             // failed upstream (`lanes`), a same-candidate retry, or the
@@ -3511,11 +3506,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // remaining accounts turned out to be gated. Report that
                     // upstream verdict (the normal failure path below) instead
                     // of pretending this candidate never dispatched.
-                    match last_try.take() {
-                        Some((account, result, reason, lane_id)) => {
+                    match last_try_or_undispatchable(&mut last_try, None) {
+                        Ok((account, result, reason, lane_id)) => {
                             (account, result, reason, lane_id)
                         }
-                        None => {
+                        Err(_) => {
                             // Local refusal, never dispatched: the
                             // rate slot is refunded exactly.
                             if let Some(permit) = rate_permit.take() {
@@ -3551,10 +3546,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         ),
                         },
                     });
-                    if let Some(permit) = rate_permit.take() {
-                        permit.refund(&state.rate);
+                    // BLOCK7: B never dispatched, so A's verdict
+                    // stands (quota flag already folded into
+                    // `quota_seen` above); the rate slot A spent
+                    // is not refunded. Only a candidate where
+                    // nothing ran refunds and skips.
+                    match last_try_or_undispatchable(&mut last_try, reason) {
+                        Ok((account, result, reason, lane_id)) => {
+                            (account, result, reason, lane_id)
+                        }
+                        Err(_) => {
+                            if let Some(permit) = rate_permit.take() {
+                                permit.refund(&state.rate);
+                            }
+                            continue;
+                        }
                     }
-                    continue;
                 }
                 AttemptOutcome::Dispatched(account, result, reason, lane_id) => {
                     (account, result, reason, lane_id)
@@ -5090,6 +5097,32 @@ enum AttemptOutcome {
     Undispatchable(Option<String>),
 }
 
+/// One dispatched sibling attempt kept while rotation looks for
+/// the next account: (account, result, selection reason, lane id).
+type LastTry = (
+    Option<crate::state::AccountCredential>,
+    TryResult,
+    Option<String>,
+    String,
+);
+
+/// BLOCK7 choke: a pre-dispatch terminal reason on sibling B
+/// (concurrency-saturated, no credential, no account left) must
+/// never discard sibling A's already-dispatched verdict. When A
+/// ran, its result — quota flag, error and Retry-After signal
+/// included — is the candidate's outcome, exactly as the
+/// NoAccount and quota-gated paths already preserved it; only a
+/// candidate where nothing dispatched is undispatchable.
+fn last_try_or_undispatchable(
+    last_try: &mut Option<LastTry>,
+    reason: Option<String>,
+) -> Result<LastTry, Option<String>> {
+    match last_try.take() {
+        Some(dispatched) => Ok(dispatched),
+        None => Err(reason),
+    }
+}
+
 /// Next queue slice to sleep, or `None` once the queue window is spent.
 fn quota_slice_after(waited_ms: u64, queue_wait_ms: u64) -> Option<u64> {
     if waited_ms >= queue_wait_ms {
@@ -5626,9 +5659,25 @@ fn is_opencode_free_lane(provider: &str, model: &str) -> bool {
 /// Retry-After); the saturated sibling's retry-shortly verdict
 /// must not discard it. With no tried 429, saturation stands.
 fn free_lane_busy_terminal(last_free_quota: Option<(ApiError, u128)>) -> TryResult {
+    free_lane_terminal(
+        last_free_quota,
+        TryResult::Next(crate::opencode_free_budget::concurrency_error()),
+    )
+}
+
+/// BLOCK7 choke for every free-lane pre-dispatch terminal
+/// (saturated, exhausted, attempt budget spent, warm-probe
+/// exhaustion): a credential already tried that answered a
+/// quota 429 is the terminal truth — error, Retry-After and
+/// reserve unlock — and B's local reason never replaces it.
+/// The fallback stands only when no quota verdict was tried.
+fn free_lane_terminal(
+    last_free_quota: Option<(ApiError, u128)>,
+    fallback: TryResult,
+) -> TryResult {
     match last_free_quota {
         Some((error, retry_after_ms)) => TryResult::FreeQuota(error, retry_after_ms),
-        None => TryResult::Next(crate::opencode_free_budget::concurrency_error()),
+        None => fallback,
     }
 }
 
@@ -5721,13 +5770,16 @@ async fn try_free_lane_candidate(
     let mut last_bucket: Option<String> = None;
     loop {
         if attempt_budget.exhausted() {
-            if let Some((error, retry_after_ms)) = last_free_quota.take() {
-                return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket, quota_proven);
-            }
-            if let Some(error) = last_egress_error.take() {
-                return (last_account, TryResult::Next(error), last_bucket, quota_proven);
-            }
-            return (last_account, TryResult::Next(attempt_budget_error()), last_bucket, quota_proven);
+            let fallback = match last_egress_error.take() {
+                Some(error) => TryResult::Next(error),
+                None => TryResult::Next(attempt_budget_error()),
+            };
+            return (
+                last_account,
+                free_lane_terminal(last_free_quota.take(), fallback),
+                last_bucket,
+                quota_proven,
+            );
         }
         match budget::begin(&credentials, &limits, &tried, now_ms()) {
             Begin::Ready(credential, guard) => {
@@ -5813,16 +5865,16 @@ async fn try_free_lane_candidate(
                                     now_ms(),
                                 ) {
                                     Begin::Ready(_, guard) => guard,
+                                    // BLOCK7: the warm slot could not
+                                    // be reserved (saturated/exhausted
+                                    // locally), but this credential
+                                    // already answered a quota 429 —
+                                    // that verdict and its Retry-After
+                                    // stand, not a synthetic reset.
                                     _ => {
                                         return (
                                             last_account,
-                                            TryResult::Next(budget::quota_error(
-                                                &budget::Exhaustion {
-                                                    reset_at_ms: budget::window_reset_at(now_ms()),
-                                                    cooldown_until_ms: 0,
-                                                    egress: false,
-                                                },
-                                            )),
+                                            TryResult::FreeQuota(error, retry_after_ms),
                                             last_bucket,
                                             quota_proven,
                                         )
@@ -6033,6 +6085,11 @@ async fn try_free_lane_candidate(
                 // `warm_retried` means the admission fallback above already
                 // spent a warm dispatch on this candidate: probing again would
                 // charge the same bucket twice and skew its accounting.
+                // BLOCK7: a probe that itself answers a quota 429
+                // is a tried quota verdict; the synthetic local
+                // exhaustion below must not replace its error or
+                // Retry-After when the probe loop ends.
+                let mut probe_quota: Option<(ApiError, u128)> = None;
                 if state.config.opencode_free_session_fallback && !warm_retried {
                     for warm in crate::opencode_free::warm_session_candidates(&cand.provider)
                         .into_iter()
@@ -6069,8 +6126,20 @@ async fn try_free_lane_candidate(
                         )
                         .await;
                         match result {
-                            Some((account, TryResult::FreeQuota(_, _)))
-                            | Some((account, TryResult::Next(_))) => {
+                            Some((account, TryResult::FreeQuota(error, retry_after_ms))) => {
+                                budget::refund(&probe_credential.bucket);
+                                drop(probe_guard);
+                                crate::opencode_free::note_warm_session_refused(
+                                    &cand.provider,
+                                    &warm,
+                                );
+                                last_account = account.or(last_account);
+                                if probe_quota.is_none() {
+                                    probe_quota = Some((error, retry_after_ms));
+                                }
+                                continue;
+                            }
+                            Some((account, TryResult::Next(_))) => {
                                 // The probe reached the upstream and was
                                 // refused: this id is dead, demote it and let
                                 // the next candidate have the slot.
@@ -6111,7 +6180,10 @@ async fn try_free_lane_candidate(
                 }
                 return (
                     last_account,
-                    TryResult::Next(budget::quota_error(&exhaustion)),
+                    free_lane_terminal(
+                        probe_quota,
+                        TryResult::Next(budget::quota_error(&exhaustion)),
+                    ),
                     last_bucket.or_else(|| {
                         credentials.first().map(|c| c.bucket.clone())
                     }),
@@ -10534,6 +10606,105 @@ mod tests {
     }
 
     #[test]
+    fn block7_quota_last_try_survives_every_terminal_reason_matrix() {
+        // A = proven quota 429 already dispatched in this
+        // candidate's rotation. B = every pre-dispatch terminal
+        // reason. Normal lane: saturated / NoCredential /
+        // NoAccount arrive as Undispatchable, Denied / circuit /
+        // exhausted as a QuotaDenial — both handlers resolve
+        // through the same choke, so A must stand in every cell
+        // and B must stand only when nothing dispatched.
+        let quota_try = || {
+            let mut error = ApiError::new(429, "insufficient_quota: quota exhausted");
+            error.code = "insufficient_quota".to_string();
+            error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                retry_after_ms: Some(120_000),
+                source: "retry-after".to_string(),
+                ..Default::default()
+            });
+            Some((None, TryResult::Next(error), None, "lane-a".to_string()))
+        };
+        for (label, reason) in [
+            ("saturated", None),
+            ("no-account", None),
+            (
+                "no-credential",
+                Some("no connection or credential configured".to_string()),
+            ),
+        ] {
+            let mut last_try = quota_try();
+            match last_try_or_undispatchable(&mut last_try, reason.clone()) {
+                Ok((_, TryResult::Next(error), _, lane_id)) => {
+                    assert_eq!(error.status, 429, "{label}");
+                    assert_eq!(error.code, "insufficient_quota", "{label}");
+                    assert_eq!(
+                        error
+                            .rate_limit
+                            .as_ref()
+                            .and_then(|signal| signal.retry_after_ms),
+                        Some(120_000),
+                        "{label}: Retry-After survives"
+                    );
+                    assert_eq!(lane_id, "lane-a", "{label}");
+                }
+                _ => panic!("{label}: tried quota 429 must survive"),
+            }
+            assert!(last_try.is_none(), "{label}: consumed exactly once");
+            // Nothing dispatched: B's reason stands unchanged.
+            let mut none: Option<LastTry> = None;
+            assert_eq!(
+                last_try_or_undispatchable(&mut none, reason.clone()).err(),
+                Some(reason),
+                "{label}: pure local refusal stays local"
+            );
+        }
+        for (label, limit, quota_flag) in [
+            ("denied-exhausted", "rpm", true),
+            ("denied-circuit", "circuit-cooldown", false),
+            ("denied-learned", "learned-rate-limit", false),
+        ] {
+            let mut denial = QuotaDenial::default();
+            denial.note_exhausted(60_000, limit);
+            assert_eq!(denial.quota_exhausted_seen(), quota_flag, "{label}");
+            let mut last_try = quota_try();
+            match last_try_or_undispatchable(&mut last_try, None) {
+                Ok((_, TryResult::Next(error), _, _)) => {
+                    assert_eq!(error.status, 429, "{label}");
+                    assert_eq!(
+                        error
+                            .rate_limit
+                            .as_ref()
+                            .and_then(|signal| signal.retry_after_ms),
+                        Some(120_000),
+                        "{label}: Retry-After survives"
+                    );
+                }
+                _ => panic!("{label}: tried quota 429 must survive"),
+            }
+        }
+        // Free lane: same matrix over its pre-dispatch terminals
+        // (saturated / exhausted / attempt-budget / warm-probe
+        // exhaustion all resolve through `free_lane_terminal`).
+        for label in ["saturated", "exhausted", "attempt-budget", "warm-probe"] {
+            let quota = ApiError::new(429, "free quota");
+            match free_lane_terminal(
+                Some((quota, 120_000)),
+                TryResult::Next(ApiError::new(503, label)),
+            ) {
+                TryResult::FreeQuota(error, retry_after_ms) => {
+                    assert_eq!(error.status, 429, "{label}");
+                    assert_eq!(retry_after_ms, 120_000, "{label}");
+                }
+                _ => panic!("{label}: tried free quota 429 must survive"),
+            }
+            match free_lane_terminal(None, TryResult::Next(ApiError::new(503, label))) {
+                TryResult::Next(error) => assert_eq!(error.status, 503, "{label}"),
+                _ => panic!("{label}: fallback stands without a tried quota"),
+            }
+        }
+    }
+
+    #[test]
     fn block6_terminal_naming_busy_learned_circuit_unknown_subscription() {
         // Busy/learned/circuit are not quota exhaustion: neither
         // the message nor the terminal code may claim it.
@@ -14217,6 +14388,60 @@ mod quota_dispatch_tests {
         assert_eq!(lanes.fail.load(Ordering::SeqCst), 1, "B 500 dispatched");
         assert_eq!(resp.status(), 200, "reserve must dispatch and serve");
         assert_eq!(lanes.b.load(Ordering::SeqCst), 1, "reserve lane hit");
+    }
+
+    /// BLOCK7: intra-candidate rotation A=proven quota 429,
+    /// B=concurrency-saturated (never dispatched). B's local
+    /// saturation must not discard A's verdict: terminal stays
+    /// 429 quota_exhausted with Retry-After, and the proven
+    /// quota still unlocks the quota-only reserve.
+    #[tokio::test]
+    async fn block7_normal_quota_then_saturated_sibling_keeps_429() {
+        for with_reserve in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (base, lanes) = spawn_lanes().await;
+            let state = state_for(quota_cfg(dir.path(), &base, vec![], true)).await;
+            let sibling = account("conn-b", &base, "b");
+            let sibling_key = sibling.circuit_key(ALPHA);
+            state.account_pools.write().unwrap().insert(
+                ALPHA.into(),
+                vec![account("conn-quota", &base, "quota"), sibling],
+            );
+            // B sits at the concurrency cap for the whole request;
+            // queue window 0 so its slot wait expires at once.
+            state.circuits.set_concurrency_limit(1);
+            let _held = state
+                .circuits
+                .begin_request_guard_for_model(&sibling_key, "m1");
+            set_limits(&state, ALPHA, LimitSet::default(), 0);
+            let mut targets = vec![subset_target(&format!("{ALPHA}/m1"), &[])];
+            if with_reserve {
+                targets.push(crate::server::combos_admin::ComboTarget {
+                    fallback_only_on_quota_exhaustion: true,
+                    ..subset_target(&format!("{BETA}/m2"), &[])
+                });
+            }
+            runtime_combo(&state, "block7-saturated", targets, 0, true);
+            let resp = handle_chat(state.clone(), req("block7-saturated")).await;
+            assert_eq!(lanes.quota.load(Ordering::SeqCst), 1, "A quota dispatched");
+            assert_eq!(lanes.b.load(Ordering::SeqCst), u64::from(with_reserve));
+            if with_reserve {
+                assert_eq!(resp.status(), 200, "reserve must dispatch and serve");
+            } else {
+                assert_eq!(resp.status(), 429, "A's quota verdict is terminal");
+                let retry_after = resp
+                    .headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .expect("terminal 429 carries Retry-After")
+                    .to_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(retry_after > 0, "retry_after must be positive");
+                let body = body_text(resp).await;
+                assert!(body.contains("quota_exhausted"), "body names quota: {body}");
+            }
+        }
     }
 
     /// A shared pool ceiling spent by one member gates every member at
