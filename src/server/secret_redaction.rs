@@ -322,6 +322,7 @@ impl SecretRedactionStore {
 
     /// Replace the operator-editable fields; counters are server-owned and
     /// survive a PUT (a panel save must not zero the detection history).
+    #[allow(clippy::result_large_err)]
     pub fn replace(&self, mut incoming: SecretRedactionConfig,) -> Result<SecretRedactionConfig, ApiError> {
         validate(&incoming)?;
         // An explicit save is a choice: never re-migrate it back on.
@@ -5462,10 +5463,10 @@ mod tests {
             "api_key=abc123".to_string(),
             "token: abc123".to_string(),
             "api_key: 123456".to_string(),
-            format!("password=Canary9f;8e7d6c"),
-            format!("api_key=Canary9f,8e7d6c"),
-            format!("api_key=Canary9f|8e7d6c"),
-            format!("token=Canary9f&8e7d6c"),
+            "password=Canary9f;8e7d6c".to_string(),
+            "api_key=Canary9f,8e7d6c".to_string(),
+            "api_key=Canary9f|8e7d6c".to_string(),
+            "token=Canary9f&8e7d6c".to_string(),
             "api_key=\"sk-examplecanary123456\"".to_string(),
             "api_key=placeholdercanary123456".to_string(),
             "password=changemecanary123456".to_string(),

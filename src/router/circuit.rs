@@ -690,7 +690,7 @@ impl CircuitStore {
     /// this candidate's.
     pub fn try_claim_probe(&self, candidate_identity: &str) -> bool {
         self.try_claim_probe_guard(candidate_identity)
-            .map(|guard| std::mem::forget(guard))
+            .map(std::mem::forget)
             .is_some()
     }
 

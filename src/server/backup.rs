@@ -5508,7 +5508,7 @@ mod backup_tests {
             format!("api_key=\"<{canary}>\""),
             format!("api_key=<{canary}>"),
             "api_key=abc123".to_string(),
-            format!("password=Canary9f;8e7d6c"),
+            "password=Canary9f;8e7d6c".to_string(),
         ] {
             let masked = mask_embedded_secrets(&spelling);
             for gone in [

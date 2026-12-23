@@ -513,7 +513,7 @@ fn field_name_segments(name: &str) -> Vec<String> {
 /// `pass`, `code(s)`, `pin(s)`, `pwd`, `otp`, `dsn`, `sig`,
 /// `csrf`, `mnemonic`, `key(s)`, `user(name)`) match as a name
 /// segment, so `x-auth` / `my_auth` / `x-login` / `x-salt`
-//// `x-hmac` / `backup_codes` / `db_pass` count without `author` /
+/// `x-hmac` / `backup_codes` / `db_pass` count without `author` /
 /// `shipping` / `monkey` / `compass` doing so. Distinctive
 /// concatenated suffixes (`xauth`, `oauth`, `userlogin`) count too.
 /// `auth*` counts (`auth_code`, `auth.value`) but `author*` does

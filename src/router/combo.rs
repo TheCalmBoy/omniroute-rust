@@ -3325,7 +3325,7 @@ fn expand_groups(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::only_used_in_recursion)]
 fn expand_groups_budgeted(
     state: &AppState,
     specs: &[String],
