@@ -1171,7 +1171,7 @@ const PATTERNS: &[Pattern] = &[
     Pattern {
         category: "provider_keys",
         kind: "private-key",
-        regex: r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+        regex: r"(?i)-{2,}[ \t]*BEGIN[\s\-_]+(?:[A-Z0-9]+[\s\-_]+)*?(?:PRIVATE|SECRET|API|ACCESS|ENCRYPTION|SIGNING)[\s\-_]+KEY(?:[\s\-_]+BLOCK)?(?:[ \t]*-{2,}|(?=[ \t]*\r?\n)|(?=[ \t]+[A-Za-z0-9+/=]{4,}))[\s\S]*?-{2,}[ \t]*END[\s\-_]+(?:[A-Z0-9]+[\s\-_]+)*?(?:PRIVATE|SECRET|API|ACCESS|ENCRYPTION|SIGNING)[\s\-_]+KEY(?:[\s\-_]+BLOCK)?(?:[ \t]*-{2,}|(?=[ \t]*\r?\n)|(?=\z))",
         group: 0,
     },
     Pattern {
@@ -1182,7 +1182,16 @@ const PATTERNS: &[Pattern] = &[
         // words, no digit/symbol) ends the block and survives.
         category: "provider_keys",
         kind: "private-key",
-        regex: r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})*|(?=[ \t]+[A-Za-z0-9+/= \t]*[0-9+/=])[ \t]+[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})*|[ \t]+[A-Za-z0-9+/=]{8,})?(?:[ \t]*\r?\n(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*|[ \t]*[A-Za-z0-9+/=]{4,}[ \t]*(?=\r?\n|\z)|(?=[ \t]*[A-Za-z0-9+/= \t]*[0-9+/=])[ \t]*[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})+[ \t]*(?=\r?\n|\z)|[ \t]*=[A-Za-z0-9+/]{2,}[ \t]*(?=\r?\n|\z)|[ \t]*(?=\r?\n|\z)))*",
+        regex: r"(?i)-{2,}[ \t]*BEGIN[\s\-_]+(?:[A-Z0-9]+[\s\-_]+)*?(?:PRIVATE|SECRET|API|ACCESS|ENCRYPTION|SIGNING)[\s\-_]+KEY(?:[\s\-_]+BLOCK)?(?:[ \t]*-{2,}|(?=[ \t]*\r?\n)|(?=[ \t]+[A-Za-z0-9+/=]{4,}))(?:[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})*|[ \t]+[A-Za-z0-9+/=]{6,}(?:[ \t]+[A-Za-z0-9+/=]{6,})+|[ \t]+[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{4,}){2,}|(?=[ \t]+[A-Za-z0-9+/= \t]*[0-9+/=])[ \t]+[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})*|[ \t]+[A-Za-z0-9+/=]{8,})?(?:[ \t]*\r?\n(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*|[ \t]*[A-Za-z0-9+/=]{4,}[ \t]*(?=\r?\n|\z)|[ \t]*[A-Za-z0-9+/=]{6,}(?:[ \t]+[A-Za-z0-9+/=]{6,})+[ \t]*(?=\r?\n|\z)|[ \t]*[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{4,}){2,}[ \t]*(?=\r?\n|\z)|(?=[ \t]*[A-Za-z0-9+/= \t]*[0-9+/=])[ \t]*[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{2,})+[ \t]*(?=\r?\n|\z)|[ \t]*=[A-Za-z0-9+/]{2,}[ \t]*(?=\r?\n|\z)|[ \t]*(?=\r?\n|\z)))*",
+        group: 0,
+    },
+    Pattern {
+        // Undashed header at line start (`BEGIN PRIVATE KEY`
+        // then body lines): a body line is mandatory, so the
+        // phrase alone in prose is not a key block.
+        category: "provider_keys",
+        kind: "private-key",
+        regex: r"(?im)^[ \t]*BEGIN[\s\-_]+(?:[A-Z0-9]+[\s\-_]+)*?(?:PRIVATE|SECRET|API|ACCESS|ENCRYPTION|SIGNING)[\s\-_]+KEY(?:[\s\-_]+BLOCK)?[ \t]*(?:\r?\n(?:[ \t]*[A-Za-z][A-Za-z0-9-]*:[^\r\n]*|[ \t]*[A-Za-z0-9+/=]{4,}[ \t]*(?=\r?\n|\z)|[ \t]*[A-Za-z0-9+/=]{6,}(?:[ \t]+[A-Za-z0-9+/=]{6,})+[ \t]*(?=\r?\n|\z)|[ \t]*[A-Za-z0-9+/=]{4,}(?:[ \t]+[A-Za-z0-9+/=]{4,}){2,}[ \t]*(?=\r?\n|\z)|[ \t]*(?=\r?\n|\z)))+(?:\r?\n[ \t]*END[\s\-_]+(?:[A-Z0-9]+[\s\-_]+)*?(?:PRIVATE|SECRET|API|ACCESS|ENCRYPTION|SIGNING)[\s\-_]+KEY(?:[\s\-_]+BLOCK)?[ \t]*)?",
         group: 0,
     },
     Pattern {
@@ -1286,11 +1295,13 @@ const PATTERNS: &[Pattern] = &[
     },
     Pattern {
         // `Authorization: Token/ApiKey/Bearer/Basic/Negotiate/
-        // NTLM/HMAC <credential>`: in header context any following
+        // NTLM/HMAC/OAuth/Signature <credential>`, wrapper
+        // spellings (`Bearer <…>`, `[…]`, `(…)`, `!…`) and
+        // interior-delimiter suffixes (`Token abc!def`) included: in header context any following
         // token is the credential, short pure-alpha ones included.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\bauthorization\s*[:=]\s*["'`]?(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac)\s+["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
+        regex: r#"(?i)\bauthorization\s*[:=]\s*["'`]?(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
@@ -1300,7 +1311,7 @@ const PATTERNS: &[Pattern] = &[
         // Digest parameters (nonce/qop) are not.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)(?:\bauthorization\s*[:=]\s*["'`]?)?\bdigest\b[^\r\n]*?\bresponse\s*=\s*["'`]?([A-Za-z0-9_\-.~+/=]{4,})"#,
+        regex: r#"(?i)(?:\bauthorization\s*[:=]\s*["'`]?)?\bdigest\b[^\r\n]*?\bresponse\s*=\s*["'`]?[<(\[{!#~]*["'`]?([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
@@ -1310,7 +1321,7 @@ const PATTERNS: &[Pattern] = &[
         // Authorization form.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\b(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|digest)\s+["'`](?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})["'`]"#,
+        regex: r#"(?i)\b(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)\s+["'`](?:[<(\[{!#~]*)?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)[>\])}]*["'`]"#,
         group: 1,
     },
     Pattern {
@@ -1318,25 +1329,26 @@ const PATTERNS: &[Pattern] = &[
         // `user=` assignment; response is the proof above.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)(?:\bauthorization\s*[:=]\s*["'`]?)?\bdigest\b[^\r\n]*?\busername\s*=\s*["'`]?([A-Za-z0-9_\-.~+/=]{4,})"#,
+        regex: r#"(?i)(?:\bauthorization\s*[:=]\s*["'`]?)?\bdigest\b[^\r\n]*?\busername\s*=\s*["'`]?[<(\[{!#~]*["'`]?([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
         // Bare known auth schemes (`Bearer <credential>`,
-        // `Negotiate …`, `NTLM …`, `HMAC …`): the scheme word is
+        // `Negotiate …`, `NTLM …`, `HMAC …`, `OAuth …`,
+        // `Signature …`): the scheme word is
         // the credential context, so the value needs no digit,
         // symbol or length beyond the 4-char floor. The only
         // prose guard is the follower stoplist in `detect`
         // (`Bearer authentication`, `token rotation`).
         category: "generic",
         kind: "bearer",
-        regex: r#"(?i)\b(?:bearer|negotiate|ntlm|hmac)(?:\s+|\s*[:=]\s*)["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
+        regex: r#"(?i)\b(?:bearer|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
         category: "generic",
         kind: "basic",
-        regex: r#"(?i)\bbasic(?:\s+|\s*[:=]\s*)["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9+/=_-]{4,}(?::[A-Za-z0-9_\-.~+/=]{4,})?)"#,
+        regex: r#"(?i)\bbasic(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9+/=_-]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=]+)*(?::[A-Za-z0-9_\-.~+/=]{4,})?)"#,
         group: 1,
     },
     Pattern {
@@ -1345,7 +1357,7 @@ const PATTERNS: &[Pattern] = &[
         // value; prose followers are stoplisted in `detect`.
         category: "generic",
         kind: "token",
-        regex: r#"(?i)\b(?:token|apikey|api[-_ ]?key)(?:\s+|\s*[:=]\s*)["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
+        regex: r#"(?i)\b(?:token|apikey|api[-_ ]?key)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
@@ -1354,7 +1366,7 @@ const PATTERNS: &[Pattern] = &[
         // carry those forms.
         category: "generic",
         kind: "authorization",
-        regex: r#"(?i)\bdigest(?:\s+|\s*[:=]\s*)["'`]?(?!(?:username|response|nonce|qop|realm|algorithm|uri|opaque|cnonce|nc|bearer|basic|token|apikey|api[-_ ]?key|negotiate|digest|ntlm|hmac)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,})"#,
+        regex: r#"(?i)\bdigest(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:username|response|nonce|qop|realm|algorithm|uri|opaque|cnonce|nc|bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|["'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     // Credential assignments (`api_key = …`, `"master_key": "…"`)
@@ -1552,6 +1564,13 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
                         | "code" | "password" | "credential" | "credentials"
                         | "token" | "tokens" | "secret" | "secrets"
                         | "key" | "keys" | "signature" | "signing" | "hash"
+                        | "flow" | "login" | "callback" | "grant"
+                        | "scope" | "client" | "server" | "integration"
+                        | "setup" | "configuration" | "settings"
+                        | "documentation" | "example" | "examples"
+                        | "address" | "mismatch" | "failure" | "error"
+                        | "check" | "algorithm" | "process" | "protocol"
+                        | "oauth" | "oauth2" | "hawk" | "mac" | "dpop"
                 )
             {
                 continue;
@@ -1627,6 +1646,10 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
         // credential word, or the value mixes digits/symbols
         // (`token: abc123`); a short pure-alpha colon value stays
         // prose (`token: expired`).
+        // Header/context names are strong too: a short colon
+        // value (`Authorization: abcdef`, `session: abcdef`,
+        // `auth: abcdef`) masks exactly as backup redaction
+        // already masked it, instead of staying verbatim here.
         let strong_name = [
             "apikey",
             "secret",
@@ -1638,9 +1661,21 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
             "accesskey",
             "mnemonic",
             "seedphrase",
+            "authorization",
+            "session",
+            "cookie",
+            "bearer",
+            "signature",
+            "oauth",
+            "jwt",
+            "csrf",
+            "xsrf",
         ]
         .iter()
-        .any(|needle| normalized.contains(needle));
+        .any(|needle| normalized.contains(needle))
+            || normalized == "auth"
+            || normalized.starts_with("auth")
+            || normalized.ends_with("auth");
         let mixed_value = secret.chars().any(|c| c.is_ascii_digit())
             || secret
                 .chars()
@@ -1978,18 +2013,14 @@ fn mask_secret_value(
             // with an enum-like value keeps it, so a tool schema
             // for an `api_key` property stays usable.
             for (key, slot) in object.iter_mut() {
-                let normalized = crate::normalized_field_name(key);
-                let enum_like = slot.as_str().is_some_and(|text| {
-                    text.len() <= 32
-                        && text
-                            .chars()
-                            .all(|c| c.is_ascii_alphabetic() || matches!(c, '-' | '_' | ' '))
-                });
-                if matches!(
-                    normalized.as_str(),
-                    "type" | "kind" | "scheme" | "method" | "format"
-                ) && enum_like && !crate::credential_shaped_name(key)
-                {
+                // Only known enum vocabulary is exempt
+                // (`type: "string"`, `scheme: "bearer"`); any
+                // other metadata value is credential material,
+                // as backup redaction already treated it.
+                let enum_like = slot
+                    .as_str()
+                    .is_some_and(|text| crate::credential_metadata_is_enum(key, text));
+                if enum_like && !crate::credential_shaped_name(key) {
                     mask_value(slot, cfg, vault, taken);
                 } else {
                     mask_secret_value(slot, kind, key, cfg, vault, taken);
@@ -2018,7 +2049,26 @@ fn mask_secret_value(
 fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault, taken: &HashSet<String>,) {
     match value {
         Value::String(s) => {
-            if s.starts_with("data:") {
+            // Only media base64 payloads skip shape detection
+            // (an image is not a credential assignment). A
+            // `data:text/plain,…` / `data:application/json,…`
+            // string carrying `api_key=…` masks exactly as
+            // backup redaction masked it.
+            let lower: String = s
+                .trim_start()
+                .chars()
+                .take(256)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if lower.starts_with("data:")
+                && (lower.starts_with("data:image/")
+                    || lower.starts_with("data:audio/")
+                    || lower.starts_with("data:video/")
+                    || lower.starts_with("data:font/")
+                    || lower.starts_with("data:application/pdf")
+                    || lower.starts_with("data:application/octet-stream"))
+                && lower.contains(";base64,")
+            {
                 return;
             }
             // Tool-call arguments and other JSON-in-a-string payloads:
@@ -2058,7 +2108,9 @@ fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault,
             // `{name, value}` pair: the sibling name field's
             // value is the credential context for the value
             // field (`value`/`val`/`values`, array included).
-            if let Some((pair_name, value_key)) = crate::credential_pair(object) {
+            if let Some((pair_name, value_keys)) =
+                crate::credential_pair_values(object)
+            {
                 let kind = crate::credential_kind(&pair_name);
                 let category_ok = if kind == "password" {
                     cfg.categories.passwords
@@ -2066,8 +2118,10 @@ fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault,
                     cfg.categories.generic
                 };
                 if category_ok {
-                    if let Some(slot) = object.get_mut(&value_key) {
-                        mask_secret_value(slot, kind, &pair_name, cfg, vault, taken);
+                    for value_key in &value_keys {
+                        if let Some(slot) = object.get_mut(value_key) {
+                            mask_secret_value(slot, kind, &pair_name, cfg, vault, taken);
+                        }
                     }
                 }
             }
@@ -2444,6 +2498,7 @@ pub(crate) fn mask_embedded_credential_shapes(text: &str) -> String {
                     && matches!(
                         bytes[token_start],
                         b' ' | b'\t' | b':' | b'=' | b'"' | b'\'' | b'`'
+                            | b'<' | b'(' | b'[' | b'{' | b'!' | b'#' | b'~'
                     )
                 {
                     token_start += 1;
@@ -2694,35 +2749,78 @@ fn header_secret_material(name: &str, value: &str, out: &mut Vec<String>) {
         return;
     }
     out.push(value.to_string());
-    // Digest proof: seed the response value bare, like the
-    // credential behind a scheme.
-    if let Some(at) = value.to_ascii_lowercase().find("response=") {
-        let rest = value[at + "response=".len()..]
-            .trim_start_matches(['"', '\'']);
-        let proof: String = rest
-            .chars()
-            .take_while(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '~' | '+' | '/' | '=')
+    // Wrapper spellings (`Bearer <…>`, `[…]`, `(…)`, `!…`,
+    // quoted) seed the bare credential inside, not only the
+    // wrapped whole.
+    let unwrap_token = |token: &str| -> String {
+        token
+            .trim()
+            .trim_start_matches(|c| {
+                matches!(c, '"' | '\'' | '`' | '<' | '(' | '[' | '{' | '!' | '#' | '~')
             })
-            .collect();
-        if proof.len() >= 4 {
-            out.push(proof);
+            .trim_end_matches(|c| {
+                matches!(c, '"' | '\'' | '`' | '>' | ')' | ']' | '}' | ',' | ';')
+            })
+            .to_string()
+    };
+    let unwrapped = unwrap_token(value);
+    if unwrapped.len() >= 4 && unwrapped != value {
+        out.push(unwrapped);
+    }
+    // Digest parameters: seed username and response bare, like
+    // the credential behind a scheme, in every spelling
+    // (`response="…"`, `response = '…'`, `username=<…>`).
+    let lower = value.to_ascii_lowercase();
+    for param in ["response", "username"] {
+        let mut from = 0;
+        while let Some(rel) = lower[from..].find(param) {
+            let at = from + rel;
+            from = at + param.len();
+            let mut rest = value[at + param.len()..].trim_start();
+            if !rest.starts_with('=') {
+                continue;
+            }
+            rest = rest[1..].trim_start();
+            let token: String = rest
+                .chars()
+                .take_while(|c| {
+                    !c.is_ascii_whitespace() && !matches!(c, ',' | ';')
+                })
+                .collect();
+            let proof = unwrap_token(&token);
+            if proof.len() >= 4 {
+                out.push(proof);
+            }
         }
     }
-    if let Some((scheme, credential)) =
-        value.split_once([' ', '\t'])
-    {
-        let credential = credential
-            .trim()
-            .trim_matches(|c| c == '"' || c == '\'' || c == '`');
-        if !credential.is_empty()
-            && scheme.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+    // Scheme credential: `Bearer …`, `Bearer\t…`, `Bearer: …`,
+    // `Bearer=…`, `OAuth …`, `Signature …`, quoted/wrapped
+    // scheme or credential included.
+    let scheme_end = value
+        .find(|c: char| c.is_ascii_whitespace() || matches!(c, ':' | '='))
+        .unwrap_or(value.len());
+    if scheme_end < value.len() {
+        let scheme = unwrap_token(&value[..scheme_end]);
+        let credential_raw = value[scheme_end..]
+            .trim_start_matches(|c: char| {
+                c.is_ascii_whitespace() || matches!(c, ':' | '=')
+            });
+        let credential_token: String = credential_raw
+            .chars()
+            .take_while(|c| !c.is_ascii_whitespace() && !matches!(c, ',' | ';'))
+            .collect();
+        let credential = unwrap_token(&credential_token);
+        if credential.len() >= 4
+            && !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '-')
         {
-            out.push(credential.to_string());
+            out.push(credential.clone());
             if scheme.eq_ignore_ascii_case("basic") {
                 use base64::Engine;
                 if let Ok(bytes) =
-                    base64::engine::general_purpose::STANDARD.decode(credential)
+                    base64::engine::general_purpose::STANDARD.decode(&credential)
                 {
                     if let Ok(decoded) = String::from_utf8(bytes) {
                         if let Some((username, password)) = decoded.split_once(':') {
@@ -2742,9 +2840,9 @@ fn header_secret_material(name: &str, value: &str, out: &mut Vec<String>) {
     if name.to_ascii_lowercase().contains("cookie") || value.contains(';') {
         for part in value.split(';') {
             if let Some((_, cookie_value)) = part.trim().split_once('=') {
-                let cookie_value = cookie_value.trim();
+                let cookie_value = unwrap_token(cookie_value);
                 if !cookie_value.is_empty() {
-                    out.push(cookie_value.to_string());
+                    out.push(cookie_value);
                 }
             }
         }
@@ -2790,34 +2888,25 @@ fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
     fn walk(value: &Value, in_context: bool, out: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
-                if let Some((pair_name, value_key)) = crate::credential_pair(map) {
-                    // Pair value may be an array/object of secrets
-                    // (`{"name":"api_key","value":[...]}`), not
-                    // only a scalar leaf.
-                    if let Some(leaf) = map.get(&value_key) {
-                        collect_pair_value(leaf, &pair_name, out);
+                if let Some((pair_name, value_keys)) =
+                    crate::credential_pair_values(map)
+                {
+                    // Pair values may be arrays/objects of
+                    // secrets, and duplicate value fields are
+                    // all credential slots.
+                    for value_key in &value_keys {
+                        if let Some(leaf) = map.get(value_key) {
+                            collect_pair_value(leaf, &pair_name, out);
+                        }
                     }
                 }
                 for (key, leaf) in map {
                     let shaped = credential_shaped_name(key);
-                    let normalized: String = key
-                        .chars()
-                        .filter(|c| c.is_ascii_alphanumeric())
-                        .flat_map(|c| c.to_lowercase())
-                        .collect();
                     let metadata = in_context
                         && !shaped
-                        && matches!(
-                            normalized.as_str(),
-                            "type" | "kind" | "scheme" | "method" | "format"
-                        )
                         && leaf.as_str().is_some_and(|text| {
-                            text.len() <= 32
-                                && text.chars().all(|c| {
-                                    c.is_ascii_alphabetic() || matches!(c, '-' | '_' | ' ')
-                                })
-                        }
-                        );
+                            crate::credential_metadata_is_enum(key, text)
+                        });
                     if !metadata && (in_context || shaped) {
                         if let Some(text) = leaf.as_str() {
                             header_secret_material(key, text, out);
@@ -3026,6 +3115,7 @@ fn seed_gateway_and_provider_secrets(
 
 /// Mask one inbound JSON body in place. `Err` is the block-mode refusal
 /// (types/counts only — the secret is never echoed back).
+#[allow(clippy::result_large_err)]
 pub fn mask_request(
     state: &AppState,
     headers: &HeaderMap,
@@ -4077,18 +4167,24 @@ fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usiz
         .map(|(at, _)| text.len() - at)
         .unwrap_or(0);
     hold = hold.max(run.min(8192));
-    // Unterminated PEM block.
-    if let Some(at) = text.rfind("-----BEGIN") {
-        if !text[at..].contains("-----END") {
+    // Unterminated PEM block, header variants included
+    // (dash count/spacing/separators, undashed line start).
+    let lower = text.to_ascii_lowercase();
+    if let Some(at) = lower.rfind("begin") {
+        let suffix = &lower[at..];
+        if (suffix.contains("private") || suffix.contains("secret"))
+            && suffix.contains("key")
+            && !suffix.contains("end")
+        {
             hold = hold.max((text.len() - at).min(16384));
         }
     }
     // Credential keyword context whose value may still be arriving
     // (`api_key = ` in one delta, the value in the next).
-    let lower = text.to_ascii_lowercase();
     for trigger in [
         "password", "passwd", "pwd", "bearer", "api_key", "api-key", "apikey",
         "access_token", "auth_token", "client_secret", "secret_key",
+        "authorization", "oauth", "signature", "session", "cookie",
     ] {
         if let Some(at) = lower.rfind(trigger) {
             let suffix = &lower[at..];
@@ -6734,6 +6830,276 @@ mod tests {
         let mut out = Vec::new();
         header_secret_material("Authorization", &format!("Bearer `{canary}`"), &mut out);
         assert!(out.iter().any(|v| v == canary), "backtick seed: {out:?}");
+    }
+
+    #[test]
+    fn block8_secret_family_crossing_corpus() {
+        // Eli BLOCK8: OAuth/Signature schemes, wrapper and
+        // interior-delimiter scheme values, compound pair
+        // fields and separators, XML pair-content, CLI/curl
+        // dash forms, spaced pure-alpha PEM, short colon
+        // values, duplicate pair slots, metadata exemption,
+        // data:text assignment, PEM header variants, seeding
+        // header/Digest spellings. Spellings x surfaces:
+        // embedded redaction, backup shape pass, assignment
+        // grammar, structured, seeding.
+        let canary = "Canary9f8e7d6c5b4a3210";
+        let assert_masked = |spelling: &str, gone: &[&str]| {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            for g in gone {
+                assert!(!text.contains(g), "embedded {spelling:?} -> {text}");
+            }
+            let shaped = mask_embedded_credential_shapes(spelling);
+            for g in gone {
+                assert!(!shaped.contains(g), "shape {spelling:?} -> {shaped}");
+            }
+        };
+        let assert_assignment = |spelling: &str, gone: &str| {
+            assert!(
+                crate::credential_assignments(spelling)
+                    .iter()
+                    .any(|found| {
+                        spelling[found.value_start..found.value_end]
+                            .contains(gone)
+                    }),
+                "assignment grammar {spelling:?}"
+            );
+        };
+        // OAuth / Signature, Authorization and bare, wrappers,
+        // interior-delimiter suffixes, scheme family.
+        for spelling in [
+            "Authorization: OAuth abcdefghij".to_string(),
+            "Authorization: Signature abcdefghij".to_string(),
+            "OAuth abcdefghij".to_string(),
+            "Signature abcdefghij".to_string(),
+            "OAuth2 abcdefghij".to_string(),
+            "Hawk abcdefghij".to_string(),
+            "Authorization: OAuth <abcdefghij>".to_string(),
+            "Signature \"abcdefghij\"".to_string(),
+            "Bearer <abcdefghij>".to_string(),
+            "Bearer [abcdefghij]".to_string(),
+            "Bearer (abcdefghij)".to_string(),
+            "Bearer {abcdefghij}".to_string(),
+            "Bearer !abcdefghij".to_string(),
+            "Token abcdefghij!klmnop123".to_string(),
+            "Token abcdefghij#klmnop123".to_string(),
+            format!("Authorization: Bearer <{canary}>"),
+            format!("Bearer [{canary}]"),
+        ] {
+            assert_masked(&spelling, &["abcdefghij", "klmnop123", canary]);
+        }
+        // Pair fields: compound, content, attribute, embedded,
+        // structured and seeding.
+        for (name_field, value_field) in [
+            ("header_name", "header_value"),
+            ("env_name", "env_value"),
+            ("name", "content"),
+            ("attribute", "value"),
+            ("header-name", "header-value"),
+            ("param_name", "param_value"),
+            ("name", "data"),
+            ("variable_name", "variable_value"),
+        ] {
+            let spelling = format!(
+                "{{\"{name_field}\":\"api_key\",\"{value_field}\":\"{canary}\"}}"
+            );
+            assert_masked(&spelling, &[canary]);
+            assert_assignment(&spelling, canary);
+            let doc = json!({name_field: "api_key", value_field: canary});
+            let mut body = json!({"metadata": doc.clone()});
+            mask(&mut body, &cfg());
+            assert!(!body.to_string().contains(canary),
+                "structured pair {name_field}/{value_field}: {body}");
+            let mut out = Vec::new();
+            collect_secret_leaves(&doc, &mut out);
+            assert!(out.iter().any(|v| v == canary),
+                "seeding pair {name_field}/{value_field}: {out:?}");
+        }
+        // Pair separators: space, &, pipe, YAML comment, TOML
+        // dotted fields.
+        for spelling in [
+            format!("name=api_key value={canary}"),
+            format!("name api_key value {canary}"),
+            format!("name=api_key&value={canary}"),
+            format!("name=api_key|value={canary}"),
+            format!("value={canary}&name=api_key"),
+            format!("name: api_key # set this\nvalue: {canary}"),
+            format!("name: api_key\n# comment\nvalue: {canary}"),
+            format!("header.name = \"api_key\"\nheader.value = \"{canary}\""),
+            format!("env.name = \"API_KEY\"\nenv.value = \"{canary}\""),
+            format!("header_name=api_key header_value={canary}"),
+        ] {
+            assert_masked(&spelling, &[canary]);
+            assert_assignment(&spelling, canary);
+        }
+        // XML pair-content, meta, content attribute, CDATA and
+        // nested unterminated forms.
+        for spelling in [
+            format!("<entry key=\"api_key\">{canary}</entry>"),
+            format!("<entry key=api_key>{canary}</entry>"),
+            format!("<property name=\"password\">{canary}</property>"),
+            format!("<meta name=\"api_key\" content=\"{canary}\">"),
+            format!("<meta name=\"api_key\" content=\"{canary}\"/>"),
+            format!("<api_key content=\"{canary}\"/>"),
+            format!("<api_key content={canary}/>"),
+            format!("<entry key=\"api_key\"><![CDATA[{canary}]]></entry>"),
+            format!("<entry key=\"api_key\"><![CDATA[{canary}]]>"),
+            format!("<api_key><![CDATA[{canary}]]>"),
+            format!("<api_key><![CDATA[{canary}"),
+            format!("<api_key><value>{canary}</value>"),
+            format!("<entry key=\"api_key\"><value>{canary}</value>"),
+            format!("<entry name=\"api_key\" value=\"firstcanary123\" content=\"{canary}\"/>"),
+        ] {
+            assert_masked(&spelling, &[canary, "firstcanary123"]);
+            assert_assignment(&spelling, canary);
+        }
+        // CLI dash values and curl -U / continuation forms.
+        for spelling in [
+            "run --api-key --abcdefghij now".to_string(),
+            "run --api-key -abcde now".to_string(),
+            "run --token --abcdefgh now".to_string(),
+            format!("curl -U usercanary123:{canary} https://api.example.com"),
+            format!("curl -Uusercanary123:{canary} https://api.example.com"),
+            format!("curl --proxy-user usercanary123:{canary} https://api.example.com"),
+            format!("curl --proxy-user=usercanary123:{canary} https://api.example.com"),
+            format!("curl -sU usercanary123:{canary} https://api.example.com"),
+            format!("curl \\\n  -u usercanary123:{canary} https://api.example.com"),
+            format!("curl -s \\\n  -U usercanary123:{canary} https://api.example.com"),
+            format!("curl -u \\\n  usercanary123:{canary} https://api.example.com"),
+        ] {
+            assert_masked(&spelling, &[canary, "abcdefghij", "abcde", "usercanary123"]);
+            assert_assignment(&spelling, canary);
+        }
+        // PEM: spaced pure-alpha body and header variants.
+        for spelling in [
+            "-----BEGIN PRIVATE KEY-----\nabcdefghij klmnopqrst\nuvwxyzabcd efghijklmn".to_string(),
+            "-----BEGIN PRIVATE KEY-----\nabcd efgh ijkl mnop".to_string(),
+            format!("---- BEGIN PRIVATE-KEY ----\n{canary}\n---- END PRIVATE-KEY ----"),
+            format!("-----BEGIN  ENCRYPTED   PRIVATE   KEY-----\n{canary}"),
+            format!("-----BEGIN SECRET KEY-----\n{canary}\n-----END SECRET KEY-----"),
+            format!("-----BEGIN PRIVATE_KEY-----\n{canary}"),
+            format!("-----BEGIN PRIVATE KEY\n{canary}"),
+            "BEGIN PRIVATE KEY\nabcdefghij klmnopqrst".to_string(),
+            format!("BEGIN RSA PRIVATE KEY\n{canary}\nEND RSA PRIVATE KEY"),
+        ] {
+            assert_masked(&spelling, &[canary, "abcdefghij", "klmnopqrst", "abcd"]);
+        }
+        // Short colon values: redaction and backup shape agree.
+        for spelling in [
+            "Authorization: abcdef",
+            "session: abcdef",
+            "auth: abcdef",
+            "cookie: abcdef",
+            "Authorization: abcdefgh",
+        ] {
+            assert_masked(spelling, &["abcdef"]);
+            assert_assignment(spelling, "abcdef");
+        }
+        // Duplicate pair value fields: embedded, structured,
+        // seeding.
+        let dup = format!(
+            "{{\"name\":\"api_key\",\"value\":\"firstcanary123\",\"val\":\"{canary}\",\"content\":\"thirdcanary456\"}}"
+        );
+        assert_masked(&dup, &["firstcanary123", canary, "thirdcanary456"]);
+        assert_assignment(&dup, canary);
+        let doc = json!({"name":"api_key","value":"firstcanary123",
+                         "val":canary,"content":"thirdcanary456"});
+        let mut body = json!({"metadata": doc.clone()});
+        mask(&mut body, &cfg());
+        for gone in ["firstcanary123", canary, "thirdcanary456"] {
+            assert!(!body.to_string().contains(gone),
+                "structured duplicate {gone}: {body}");
+        }
+        let mut out = Vec::new();
+        collect_secret_leaves(&doc, &mut out);
+        for gone in ["firstcanary123", canary, "thirdcanary456"] {
+            assert!(out.iter().any(|v| v == gone),
+                "seeding duplicate {gone}: {out:?}");
+        }
+        // Metadata exemption: only known enum vocabulary keeps.
+        let mut body = json!({"metadata":{"api_key":{
+            "type":"abcdefghij","scheme":"klmnopqrst","format":"uvwxyzabcd"}}});
+        mask(&mut body, &cfg());
+        for gone in ["abcdefghij", "klmnopqrst", "uvwxyzabcd"] {
+            assert!(!body.to_string().contains(gone),
+                "metadata {gone}: {body}");
+        }
+        let mut body = json!({"metadata":{"api_key":{
+            "type":"string","scheme":"bearer","default":canary}}});
+        mask(&mut body, &cfg());
+        assert!(body.to_string().contains("\"string\"")
+            && body.to_string().contains("\"bearer\"")
+            && !body.to_string().contains(canary),
+            "metadata enum kept: {body}");
+        let mut out = Vec::new();
+        collect_secret_leaves(&json!({"api_key":{"type":"abcdefghij"}}), &mut out);
+        assert!(out.iter().any(|v| v == "abcdefghij"),
+            "metadata seeding: {out:?}");
+        let mut out = Vec::new();
+        collect_secret_leaves(&json!({"api_key":{"type":"string"}}), &mut out);
+        assert!(!out.iter().any(|v| v == "string"),
+            "metadata enum seeding: {out:?}");
+        // data:text/plain assignment masks; media base64 keeps.
+        let mut body = json!({"content": format!("data:text/plain,api_key={canary}")});
+        mask(&mut body, &cfg());
+        assert!(!body.to_string().contains(canary), "data text: {body}");
+        assert_masked(&format!("data:text/plain,api_key={canary}"), &[canary]);
+        let mut body = json!({"image":"data:image/png;base64,iVBORw0KGgo123456"});
+        let vault = mask(&mut body, &cfg());
+        assert!(vault.is_empty()
+            && body.to_string().contains("iVBORw0KGgo123456"),
+            "data image kept: {body}");
+        // Seeding header / Digest spellings.
+        for (header, expected) in [
+            (format!("Bearer <{canary}>"), canary),
+            (format!("Bearer [{canary}]"), canary),
+            (format!("Bearer: {canary}"), canary),
+            (format!("Bearer={canary}"), canary),
+            (format!("OAuth {canary}"), canary),
+            (format!("Signature {canary}"), canary),
+            (format!("Digest username=\"usercanary123\", response=\"{canary}\""),
+             "usercanary123"),
+            (format!("Digest username=\"usercanary123\", response=\"{canary}\""),
+             canary),
+            (format!("Digest response = '{canary}', username = <usercanary123>"),
+             canary),
+            (format!("Digest response = '{canary}', username = <usercanary123>"),
+             "usercanary123"),
+        ] {
+            let mut out = Vec::new();
+            header_secret_material("Authorization", &header, &mut out);
+            assert!(out.iter().any(|v| v == expected),
+                "seeding {header:?} want {expected}: {out:?}");
+        }
+        // Negatives: prose and innocuous forms stay.
+        for prose in [
+            "oauth flow is documented",
+            "signature verification failed",
+            "MAC address lookup",
+            "Bearer <redacted> required",
+            "{\"name\":\"model\",\"value\":\"gpt-4o-mini\"}",
+            "name=model&value=gpt-4o-mini",
+            "<entry key=\"model\">gpt-4o-mini</entry>",
+            "<property name=\"theme\">dark</property>",
+            "sudo -u deploy123 ls",
+            "run --api-key --verbose now",
+            "run --api-key -v now",
+            "begin private key rotation is scheduled",
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":prose}]});
+            let vault = mask(&mut body, &cfg());
+            assert!(vault.is_empty(), "prose masked {prose:?}: {body}");
+            assert_eq!(mask_embedded_credential_shapes(prose), prose,
+                "prose shape {prose:?}");
+        }
+        let mut body = json!({"messages":[{"role":"user","content":
+            format!("-----BEGIN PRIVATE KEY-----\n{canary}\nplease help me rotate this")}]});
+        mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains(canary) && text.contains("please help"),
+            "pem prose: {text}");
     }
 
     #[test]
