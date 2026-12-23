@@ -2419,7 +2419,12 @@ fn percent_decoded(value: &str) -> String {
 fn normalized_proxy_identity(
     raw: &str,
 ) -> Option<(String, Option<u16>, String, Option<String>)> {
-    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    // A zone id (`[fe80::1%25eth0]`) makes the URL unparsable;
+    // strip it and retry so the dial still judges by identity
+    // instead of falling back to exact-string comparison.
+    let parsed = reqwest::Url::parse(raw.trim())
+        .ok()
+        .or_else(|| reqwest::Url::parse(&strip_host_zone(raw.trim())).ok())?;
     let host = canonical_proxy_host(parsed.host_str()?);
     let port = parsed.port().or(match parsed.scheme() {
         "http" => Some(80),
@@ -2438,19 +2443,92 @@ fn normalized_proxy_identity(
     ))
 }
 
+fn strip_host_zone(raw: &str) -> String {
+    let Some(open) = raw.find('[') else {
+        return raw.to_string();
+    };
+    let Some(close) = raw[open..].find(']').map(|offset| open + offset) else {
+        return raw.to_string();
+    };
+    match raw[open..close].find('%') {
+        Some(zone) => format!("{}{}", &raw[..open + zone], &raw[close..]),
+        None => raw.to_string(),
+    }
+}
+
 /// Host canonicalization the `url` crate only applies to special
 /// schemes: socks hosts stay opaque there, so reparse through an
 /// http URL to get IDNA/punycode and IPv4-form normalization for
 /// every scheme.
 fn canonical_proxy_host(host: &str) -> String {
-    let decoded = percent_decoded(host.trim().trim_end_matches('.'));
-    if decoded.starts_with('[') {
-        return decoded.to_ascii_lowercase();
+    let decoded = percent_decoded(host.trim());
+    let decoded = decoded.trim_end_matches('.').to_string();
+    let unbracketed = decoded
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(&decoded);
+    // Zone id names the local interface, not the endpoint: the same
+    // host through another interface is the same credential spend.
+    let unzoned = unbracketed.split('%').next().unwrap_or(unbracketed);
+    if let Ok(ip) = unzoned.parse::<std::net::IpAddr>() {
+        return canonical_ip_host(ip);
     }
-    reqwest::Url::parse(&format!("http://{decoded}/"))
+    let reparsed = reqwest::Url::parse(&format!("http://{decoded}/"))
         .ok()
-        .and_then(|parsed| parsed.host_str().map(str::to_string))
-        .unwrap_or_else(|| decoded.to_ascii_lowercase())
+        .and_then(|parsed| parsed.host_str().map(str::to_string));
+    match reparsed {
+        // The reparse normalizes IPv4 spellings (hex/octal/integer
+        // forms) the direct parse rejects; judge the result as an
+        // address too so it meets the bracketed-IPv6 spelling.
+        Some(host) => match host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+        {
+            Ok(ip) => canonical_ip_host(ip),
+            Err(_) => host.trim_end_matches('.').to_string(),
+        },
+        None => decoded.to_ascii_lowercase(),
+    }
+}
+
+/// One address, one spelling: an IPv6 form that embeds the IPv4
+/// endpoint it dials (mapped `::ffff:a.b.c.d`, compatible
+/// `::a.b.c.d`, translated `::ffff:0:a.b.c.d`, NAT64
+/// `64:ff9b::a.b.c.d`) is the same exit as the bare IPv4 twin, so
+/// identity folds to the embedded address. Other IPv6 forms keep
+/// their canonical compressed display.
+fn canonical_ip_host(ip: std::net::IpAddr) -> String {
+    let std::net::IpAddr::V6(v6) = ip else {
+        return ip.to_string();
+    };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return v4.to_string();
+    }
+    let segs = v6.segments();
+    let embedded = |hi: u16, lo: u16| {
+        std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8).to_string()
+    };
+    if segs[..6] == [0, 0, 0, 0, 0, 0] && !(segs[6] == 0 && segs[7] <= 1) {
+        return embedded(segs[6], segs[7]);
+    }
+    if segs[..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+        return embedded(segs[6], segs[7]);
+    }
+    if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return embedded(segs[6], segs[7]);
+    }
+    // NAT64 local-use 64:ff9b:1::/48: RFC 6052 /48 embedding
+    // splits the IPv4 around the reserved u octet (bits 64-71).
+    if segs[..3] == [0x0064, 0xff9b, 0x0001] {
+        return std::net::Ipv4Addr::new(
+            (segs[3] >> 8) as u8,
+            segs[3] as u8,
+            segs[4] as u8,
+            (segs[5] >> 8) as u8,
+        )
+        .to_string();
+    }
+    v6.to_string()
 }
 
 fn same_proxy_identity(a: &str, b: &str) -> bool {
@@ -4841,6 +4919,35 @@ mod store_tests {
             "http://user@proxy.example.com:3128",
             "http://user:@proxy.example.com:3128/"
         ));
+        // IPv6 forms embedding the IPv4 endpoint dial the same
+        // exit as the bare IPv4 twin.
+        for spelling in [
+            "http://user:pass@[::ffff:203.0.113.1]:3128",
+            "http://user:pass@[0:0:0:0:0:ffff:cb00:7101]:3128/",
+            "socks5://user:pass@[::203.0.113.1]:3128",
+            "http://user:pass@[::ffff:0:203.0.113.1]:3128",
+            "http://user:pass@[64:ff9b::203.0.113.1]:3128",
+            "http://user:pass@[64:ff9b:1:cb00:71:100::]:3128",
+            "http://user:pass@[fe80::1%25eth0]:3128",
+        ] {
+            let twin = if spelling.contains("fe80") {
+                "http://user:pass@[fe80:0:0:0:0:0:0:1]:3128/"
+            } else {
+                "http://user:pass@203.0.113.1:3128/"
+            };
+            assert!(
+                same_proxy_identity(spelling, twin),
+                "{spelling} must judge identical to {twin}"
+            );
+        }
+        assert!(!same_proxy_identity(
+            "http://user:pass@[::ffff:203.0.113.2]:3128",
+            "http://user:pass@203.0.113.1:3128/"
+        ));
+        assert!(same_proxy_identity(
+            "socks5://user:pass@proxy.example.com%2e:3128",
+            "http://user:pass@proxy.example.com:3128/"
+        ));
         let dir = tempfile::tempdir().unwrap();
         let state = Arc::new(crate::state::AppState::for_tests(
             Vec::new(),
@@ -4888,7 +4995,29 @@ mod store_tests {
                 "http://egress:secret@egress.example.com:8080/",
             ))
             .unwrap();
-        for id in ["proxy-twin", "proxy-egress-twin"] {
+        // Designated pin spelled IPv4-mapped IPv6; twin record
+        // spells the same exit as bare IPv4.
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "c-des-ip".into(),
+                provider: "opencode".into(),
+                name: "c-des-ip".into(),
+                enabled: true,
+                free_lane_account: true,
+                proxy_url: Some("http://user:pass@[::ffff:203.0.113.1]:3128".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        state
+            .proxies
+            .upsert(record(
+                "proxy-ip-twin",
+                ProxyKind::Http,
+                "http://user:pass@203.0.113.1:3128/",
+            ))
+            .unwrap();
+        for id in ["proxy-twin", "proxy-egress-twin", "proxy-ip-twin"] {
             let response = proxies_test(
                 State(state.clone()),
                 admin_headers.clone(),
@@ -4948,16 +5077,22 @@ mod store_tests {
                 ..Default::default()
             })
             .unwrap();
-        let response = account_proxy_put(
-            State(state.clone()),
-            admin_headers,
-            Path("c-own".to_string()),
-            axum::body::Bytes::from(
-                serde_json::json!({"proxy_id": "proxy-serving-twin"}).to_string(),
-            ),
-        )
-        .await;
-        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        for id in ["proxy-serving-twin", "proxy-ip-twin"] {
+            let response = account_proxy_put(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path("c-own".to_string()),
+                axum::body::Bytes::from(
+                    serde_json::json!({"proxy_id": id}).to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "admin assign of {id} must be refused"
+            );
+        }
     }
 
     #[tokio::test]

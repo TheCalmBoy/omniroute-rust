@@ -534,13 +534,16 @@ pub(crate) fn classify_host(host: &str) -> bool {
         // NAT64 64:ff9b::/96 and 64:ff9b:1::/48, 6to4 2002::/16,
         // Teredo 2001::/32 (server v4 in bits 32..64), IPv4-translated
         // ::ffff:0:0/96.
-        let embedded: Option<[u8; 4]> = if segs[0] == 0x0064 && segs[1] == 0xff9b {
+        let embedded: Option<[u8; 4]> = if segs[..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
             Some([(segs[6] >> 8) as u8, segs[6] as u8, (segs[7] >> 8) as u8, segs[7] as u8])
+        } else if segs[..3] == [0x0064, 0xff9b, 0x0001] {
+            // Local-use /48 embedding splits around the u octet.
+            Some([(segs[3] >> 8) as u8, segs[3] as u8, segs[4] as u8, (segs[5] >> 8) as u8])
         } else if segs[0] == 0x2002 {
             Some([(segs[1] >> 8) as u8, segs[1] as u8, (segs[2] >> 8) as u8, segs[2] as u8])
         } else if segs[0] == 0x2001 && segs[1] == 0x0000 {
             Some([(segs[2] >> 8) as u8, segs[2] as u8, (segs[3] >> 8) as u8, segs[3] as u8])
-        } else if segs[..5] == [0, 0, 0, 0, 0] && segs[5] == 0xffff {
+        } else if segs[..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
             Some([(segs[6] >> 8) as u8, segs[6] as u8, (segs[7] >> 8) as u8, segs[7] as u8])
         } else {
             None
