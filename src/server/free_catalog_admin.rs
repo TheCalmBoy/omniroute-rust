@@ -114,10 +114,11 @@ pub(crate) fn load_onboarding_provenance(
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (BTreeMap::new(), None),
         Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "onboarding provenance unreadable");
             return (
                 BTreeMap::new(),
                 Some(format!("onboarding provenance ignored: {path:?}: {e}")),
-            )
+            );
         }
     };
     let parsed: Result<Value, _> = serde_json::from_str(&text);
@@ -142,10 +143,19 @@ pub(crate) fn load_onboarding_provenance(
             }
             (out, None)
         }
-        _ => (
-            BTreeMap::new(),
-            Some("onboarding provenance ignored: unparsable or unsupported schema".to_string()),
-        ),
+        _ => {
+            crate::quarantine_corrupt_state(
+                &path,
+                "onboarding provenance unparsable or unsupported schema",
+            );
+            (
+                BTreeMap::new(),
+                Some(
+                    "onboarding provenance ignored: unparsable or unsupported schema; original quarantined"
+                        .to_string(),
+                ),
+            )
+        }
     }
 }
 

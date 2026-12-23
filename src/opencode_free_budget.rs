@@ -53,6 +53,11 @@ use crate::upstream::egress::Egress;
 
 /// Atomic snapshot file inside the data dir.
 pub const BUDGET_FILE: &str = "opencode-free-budget.json";
+/// Semantic restore validation for the budget document.
+pub fn validate_budget_document(text: &str) -> Result<(), String> {
+    serde_json::from_str::<BudgetFile>(text).map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Length of the accounting window: one UTC day, the cadence the upstream's
 /// `Retry-After` points at (roughly the next 00:00 UTC).
 pub const DAY_MS: u128 = 86_400_000;
@@ -227,9 +232,7 @@ impl BudgetLimits {
             per_account: config.opencode_free_daily_limit_per_account.max(1),
             public: config.opencode_free_daily_limit_public.max(1),
             learned: config.opencode_free_learned_limit,
-            learned_limit_ttl_ms: u128::from(
-                config.opencode_free_learned_limit_ttl_days,
-            ) * DAY_MS,
+            learned_limit_ttl_ms: u128::from(config.opencode_free_learned_limit_ttl_days) * DAY_MS,
             learned_min_samples: config.opencode_free_learned_min_samples,
             short_quota_cooldown_ms: u128::from(config.opencode_free_short_quota_cooldown_secs)
                 * 1000,
@@ -521,7 +524,12 @@ fn set_exit_last_429(state: &mut State, egress: Option<&str>, last: Quota429) {
     match egress {
         None => state.file.last_429 = Some(last),
         Some(label) => {
-            state.file.exits.entry(label.to_string()).or_default().last_429 = Some(last);
+            state
+                .file
+                .exits
+                .entry(label.to_string())
+                .or_default()
+                .last_429 = Some(last);
         }
     }
 }
@@ -623,7 +631,10 @@ pub fn mask_bucket(bucket: &str) -> String {
     let (base, egress) = split_bucket(bucket);
     let masked = mask_credential_bucket(base);
     match egress {
-        Some(label) => format!("{masked} @ {}", crate::upstream::egress::mask_egress_label(label)),
+        Some(label) => format!(
+            "{masked} @ {}",
+            crate::upstream::egress::mask_egress_label(label)
+        ),
         None => masked,
     }
 }
@@ -720,6 +731,34 @@ pub fn lane_credentials(
     now: u128,
     session_seed: &str,
 ) -> Vec<LaneCredential> {
+    lane_credentials_inner(state, provider, model, mode, now, session_seed, false)
+}
+
+/// The lane plan lane-truth surfaces judge: exactly the credentials
+/// dispatch may use (opt-in is the caller's gate; mode, designated
+/// accounts and consent suspension apply here), including designated
+/// accounts the circuit store currently cools — dispatch filters
+/// those at draw time, but a skip/health verdict must name the
+/// cooldown, not pretend the lane does not exist.
+pub fn lane_plan_credentials(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    mode: CredentialMode,
+    now: u128,
+) -> Vec<LaneCredential> {
+    lane_credentials_inner(state, provider, model, mode, now, "", true)
+}
+
+fn lane_credentials_inner(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    mode: CredentialMode,
+    now: u128,
+    session_seed: &str,
+    include_cooling: bool,
+) -> Vec<LaneCredential> {
     let mut out: Vec<LaneCredential> = Vec::new();
     // A workspace that refused the keyed free endpoint (the "Allow free
     // endpoints" opt-in) is served anonymously until that observation expires:
@@ -743,13 +782,14 @@ pub fn lane_credentials(
                 continue;
             };
             let circuit_key = account.circuit_key(provider);
-            if state.circuits.cooldown_remaining_ms(&circuit_key) > 0 {
+            if !include_cooling && state.circuits.blocked_remaining_ms(&circuit_key) > 0 {
                 continue;
             }
-            if state
-                .circuits
-                .account_model_cooldown_remaining_ms(provider, model, &circuit_key)
-                > 0
+            if !include_cooling
+                && state
+                    .circuits
+                    .account_model_cooldown_remaining_ms(provider, model, &circuit_key)
+                    > 0
             {
                 continue;
             }
@@ -795,9 +835,21 @@ pub fn lane_credentials(
             }
         }
     }
-    // The anonymous credential is always the last resort — also in `Key` and
-    // `Auto`: the lane accepts it with the same request shape, and it may have
-    // its own budget while the account pool is exhausted.
+    // The anonymous credential is the last resort in `Auto`/`Public`:
+    // the lane accepts it with the same request shape, and it may have
+    // its own budget while the account pool is exhausted. `Key` mode
+    // never falls back to it while a designated free account exists
+    // (its documented contract); the one exception is a consent
+    // suspension, where the keyed path is refused upstream and
+    // anonymous is the only lane left.
+    let anonymous_allowed = mode != CredentialMode::Key
+        || free_lane_accounts(state).is_empty()
+        || crate::opencode_free::consent_gate_active(now);
+    if !anonymous_allowed {
+        out.extend(accounts_proxied);
+        out.extend(accounts_direct);
+        return out;
+    }
     //
     // Its egress comes from the anonymous proxy pool: one candidate per exit,
     // ordered by the conversation's stable start index and capped so a single
@@ -839,6 +891,99 @@ pub fn lane_credentials(
     out.extend(accounts_direct);
     out.extend(anonymous_direct);
     out
+}
+
+/// Read-only budget verdict for one bucket, mirroring [`begin`]:
+/// `None` = dispatchable now (including a due half-open probe),
+/// `Some((wait_ms, reason))` = blocked, wait 0 only for saturation
+/// (a slot frees when a request finishes; no reset instant exists).
+/// Lane-truth surfaces (skip reason, health, Retry-After, ordering)
+/// judge this instead of assuming every planned credential serves.
+/// Never mutates: no bucket is created and no window rolled over —
+/// a stale window reads as the fresh window dispatch would open
+/// (used reset, scope cleared, cooldowns that outlive the window
+/// kept, exactly as `rollover` leaves them).
+///
+/// Every blocker contributes its own freeing instant and the bucket
+/// frees at the *latest* of them: a due probe lifts the scope park
+/// and the bucket cooldown, but it never lifts an exhausted ceiling
+/// or a cooling exit, so reporting the probe instant beside either
+/// promised a lane `begin` would still refuse.
+pub fn bucket_wait(bucket: &str, limits: &BudgetLimits, now: u128) -> Option<(u128, &'static str)> {
+    let guard = shared().read().unwrap_or_else(|e| e.into_inner());
+    let state = &*guard;
+    let fresh_window = state.file.window != window_day(now);
+    let egress = bucket_egress(bucket);
+    let (raw_scope, exit_cooldown, last_probe) = match egress {
+        None => (state.file.scope, 0, state.file.last_probe_ms),
+        Some(label) => state
+            .file
+            .exits
+            .get(label)
+            .map(|exit| (exit.scope, exit.cooldown_until_ms, exit.last_probe_ms))
+            .unwrap_or((BucketScope::Unknown, 0, 0)),
+    };
+    // Rollover clears the scope lesson, keeps a cooldown that
+    // outlives the window, and leaves the probe stamp standing.
+    let exit_scope = if fresh_window {
+        BucketScope::Unknown
+    } else {
+        raw_scope
+    };
+    let probe_due = last_probe > 0
+        && now.saturating_sub(last_probe) >= EGRESS_RECHECK_INTERVAL_MS;
+    let egress_probe_due =
+        exit_scope == BucketScope::Egress && (last_probe == 0 || probe_due);
+    // (freeing instant, reason, tie precedence)
+    let mut blockers: Vec<(u128, &'static str, u8)> = Vec::new();
+    if exit_scope == BucketScope::Egress && !egress_probe_due {
+        let probe_at = last_probe.saturating_add(EGRESS_RECHECK_INTERVAL_MS);
+        blockers.push((
+            probe_at.min(window_reset_at(now)),
+            "free-lane-budget",
+            1,
+        ));
+    }
+    if exit_cooldown > now {
+        blockers.push((exit_cooldown, "free-lane-egress-cooldown", 2));
+    }
+    if let Some(row) = state.file.buckets.get(bucket) {
+        if row.cooldown_until_ms > now && !egress_probe_due && !probe_due {
+            let mut free_at = row.cooldown_until_ms;
+            if last_probe > 0 {
+                free_at = free_at.min(
+                    last_probe.saturating_add(EGRESS_RECHECK_INTERVAL_MS),
+                );
+            }
+            blockers.push((free_at, "free-lane-budget", 3));
+        }
+        if !fresh_window {
+            // Learned ceiling as dispatch would refresh it: a stale
+            // lesson raised past the configured ceiling no longer binds.
+            let configured = limits.limit_for(bucket);
+            let mut probe_row = row.clone();
+            refresh_learned(&mut probe_row, configured, now, limits.learned_limit_ttl_ms);
+            if probe_row.exhausted(configured) {
+                let reset = if row.reset_at_ms > now {
+                    row.reset_at_ms
+                } else {
+                    window_reset_at(now)
+                };
+                blockers.push((reset, "free-lane-budget", 4));
+            }
+        }
+    }
+    if let Some((free_at, reason, _)) = blockers
+        .into_iter()
+        .max_by_key(|(free_at, _, precedence)| (*free_at, *precedence))
+    {
+        return Some((free_at.saturating_sub(now), reason));
+    }
+    let in_flight = state.in_flight.get(bucket).copied().unwrap_or(0);
+    if limits.max_in_flight > 0 && in_flight >= limits.max_in_flight as u64 {
+        return Some((0, "free-lane-saturated"));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -895,9 +1040,7 @@ impl std::fmt::Debug for Begin {
                 .field(credential)
                 .finish_non_exhaustive(),
             Begin::Busy => write!(f, "Busy"),
-            Begin::Exhausted(exhaustion) => {
-                f.debug_tuple("Exhausted").field(exhaustion).finish()
-            }
+            Begin::Exhausted(exhaustion) => f.debug_tuple("Exhausted").field(exhaustion).finish(),
         }
     }
 }
@@ -1052,17 +1195,23 @@ pub fn begin(
             order.extend(anonymous_indexes.iter().copied());
         }
         let mut busy = false;
+        let mut blocked = false;
         let mut earliest_cooldown = u128::MAX;
         let mut window_reset = 0u128;
         let mut considered = 0usize;
         let mut scope_blocked = 0usize;
-        let mut any_probe = false;
         for index in order {
             let credential = &credentials[index];
             if tried.iter().any(|bucket| bucket == &credential.bucket) {
                 continue;
             }
             considered += 1;
+            // Probe identity is this credential's alone: a probe due
+            // on a skipped sibling must neither lift this bucket's
+            // cooldown nor stamp this exit's probe clock when this
+            // credential serves ordinarily.
+            let mut probe = false;
+            let mut lift_cooldown = false;
             // Exit-level gates run before any bucket is created: an
             // egress-scoped window or a cooling proxy must not leak one probe
             // through a lazily created bucket (this was the "one probe per
@@ -1095,6 +1244,7 @@ pub fn begin(
                 };
                 if last_probe > 0 && now.saturating_sub(last_probe) < EGRESS_RECHECK_INTERVAL_MS {
                     scope_blocked += 1;
+                    blocked = true;
                     window_reset = window_reset.max(window_reset_at(now));
                     continue;
                 }
@@ -1103,10 +1253,8 @@ pub fn begin(
                 // probe is charged to `tried`, so a failing probe cannot spin.
                 // The egress park also cooled every bucket to the reset, so
                 // lift this one's cooldown or the probe would be refused below.
-                any_probe = true;
-                if let Some(bucket) = state.file.buckets.get_mut(&credential.bucket) {
-                    bucket.cooldown_until_ms = 0;
-                }
+                probe = true;
+                lift_cooldown = true;
                 tracing::info!(
                     bucket = %mask_bucket(&credential.bucket),
                     egress = ?egress,
@@ -1117,6 +1265,7 @@ pub fn begin(
             }
             if exit_cooldown > now {
                 earliest_cooldown = earliest_cooldown.min(exit_cooldown);
+                blocked = true;
                 continue;
             }
             let configured = limits.limit_for(&credential.bucket);
@@ -1135,7 +1284,7 @@ pub fn begin(
             if refreshed {
                 state.dirty = true;
             }
-            if bucket.cooldown_until_ms > now {
+            if bucket.cooldown_until_ms > now && !lift_cooldown {
                 // A daily-quota cooldown is also a guess, and for a proxied
                 // bucket it is the *only* guess: two exits each 429 once never
                 // escalate to an egress lesson (`bucket_egress` differs), so
@@ -1160,10 +1309,11 @@ pub fn begin(
                     && now.saturating_sub(probe_stamp) >= EGRESS_RECHECK_INTERVAL_MS;
                 if !due {
                     earliest_cooldown = earliest_cooldown.min(bucket.cooldown_until_ms);
+                    blocked = true;
                     continue;
                 }
-                any_probe = true;
-                bucket.cooldown_until_ms = 0;
+                probe = true;
+                lift_cooldown = true;
                 tracing::info!(
                     bucket = %mask_bucket(&credential.bucket),
                     egress = ?egress,
@@ -1174,6 +1324,7 @@ pub fn begin(
             }
             if bucket.exhausted(configured) {
                 window_reset = window_reset.max(bucket.reset_at_ms);
+                blocked = true;
                 continue;
             }
             let in_flight = state
@@ -1188,9 +1339,13 @@ pub fn begin(
             let Some(bucket) = state.file.buckets.get_mut(&credential.bucket) else {
                 continue;
             };
+            if lift_cooldown {
+                bucket.cooldown_until_ms = 0;
+            }
             bucket.used += 1;
             let effective = bucket.effective_limit(configured);
-            let warn_at_ninety = !bucket.warned && effective > 0 && bucket.used * 10 >= effective * 9;
+            let warn_at_ninety =
+                !bucket.warned && effective > 0 && bucket.used * 10 >= effective * 9;
             if warn_at_ninety {
                 bucket.warned = true;
             }
@@ -1206,7 +1361,7 @@ pub fn begin(
                     "opencode free lane: credential budget at 90% of its UTC-day ceiling"
                 );
             }
-            if any_probe {
+            if probe {
                 // Stamp the probe so a failing one cannot spin this loop: the
                 // next attempt waits EGRESS_RECHECK_INTERVAL_MS.
                 match egress {
@@ -1220,12 +1375,14 @@ pub fn begin(
             }
             return Begin::Ready(
                 Box::new(credential.clone()),
-                InFlightGuard {
-                    bucket: bucket_key,
-                },
+                InFlightGuard { bucket: bucket_key },
             );
         }
-        if busy {
+        // Busy only when every considered credential is merely
+        // saturated: a spent/cooling sibling's exhaustion verdict
+        // (warm probe, reserve unlock) must not be bypassed by a
+        // saturated sibling's retry-shortly verdict.
+        if busy && !blocked {
             return Begin::Busy;
         }
         let reset_at = if window_reset > 0 {
@@ -1333,7 +1490,11 @@ pub fn note_quota_429(
         //    refusing this request.
         let observed;
         {
-            let bucket = state.file.buckets.entry(bucket_key.to_string()).or_default();
+            let bucket = state
+                .file
+                .buckets
+                .entry(bucket_key.to_string())
+                .or_default();
             if bucket.reset_at_ms == 0 {
                 bucket.reset_at_ms = reset_at;
             }
@@ -1356,8 +1517,7 @@ pub fn note_quota_429(
             && observed < limits.learned_min_samples
         {
             state.file.session_admission_suspected = true;
-            state.file.short_quota_refusals =
-                state.file.short_quota_refusals.saturating_add(1);
+            state.file.short_quota_refusals = state.file.short_quota_refusals.saturating_add(1);
             if state.file.short_quota_refusals < LOW_USAGE_UPGRADE_SAMPLES {
                 effective_class = QuotaClass::Short;
                 low_usage_suspected = true;
@@ -1612,7 +1772,11 @@ pub fn note_egress_failure(egress_label: &str, now: u128, cooldown_ms: u128) -> 
     }
     with_state(|state| {
         rollover(state, now);
-        let exit = state.file.exits.entry(egress_label.to_string()).or_default();
+        let exit = state
+            .file
+            .exits
+            .entry(egress_label.to_string())
+            .or_default();
         exit.failures = exit.failures.saturating_add(1);
         if cooldown_ms > 0 {
             exit.cooldown_until_ms = exit.cooldown_until_ms.max(now.saturating_add(cooldown_ms));
@@ -1707,17 +1871,21 @@ pub fn concurrency_error() -> ApiError {
     error
 }
 
-/// Parse a `Retry-After` header value (delta-seconds; HTTP-date is rare enough
-/// on this lane that the window reset is the safer fallback). Values above one
-/// day are clamped, so a bad upstream header cannot park the lane for weeks.
+/// Parse a `Retry-After` header value: delta-seconds or HTTP-date
+/// (RFC 9110 allows both; ignoring the date form retried straight
+/// into the wall the upstream just named). Values above one day
+/// are clamped, so a bad upstream header cannot park the lane for
+/// weeks.
 pub fn parse_retry_after_ms(value: &str) -> Option<u128> {
-    let seconds: u128 = value.trim().parse().ok()?;
-    if seconds == 0 {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let ms = crate::router::ratelimit::parse_retry_after(value, now_ms)? as u128;
+    if ms == 0 {
         return None;
     }
-    // One day is the longest park the upstream can honestly ask for; anything
-    // longer is a broken header, not a real quota window.
-    Some(seconds.min(DAY_MS / 1000) * 1000)
+    Some(ms.min(DAY_MS))
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` for an epoch-ms instant (used in operator messages).
@@ -1850,11 +2018,7 @@ pub fn snapshot(now: u128, limits: &BudgetLimits) -> BudgetSnapshot {
                     "direct".to_string(),
                     "direct".to_string(),
                 ),
-                Some(raw) => (
-                    raw.to_string(),
-                    egress_masked_label(raw),
-                    egress_mode(raw),
-                ),
+                Some(raw) => (raw.to_string(), egress_masked_label(raw), egress_mode(raw)),
             };
             let (scope, exit_cooldown) = match label {
                 None => (state.file.scope, 0),
@@ -1930,6 +2094,9 @@ pub fn snapshot(now: u128, limits: &BudgetLimits) -> BudgetSnapshot {
 pub fn bootstrap(data_dir: &Path) -> usize {
     let path = data_dir.join(BUDGET_FILE);
     let Ok(text) = std::fs::read_to_string(&path) else {
+        // Missing after a restore deleted it: clear live counters
+        // too, or the saver rewrites the pre-restore budget.
+        reset();
         return 0;
     };
     let Ok(file) = serde_json::from_str::<BudgetFile>(&text) else {
@@ -1945,6 +2112,7 @@ pub fn bootstrap(data_dir: &Path) -> usize {
             quarantined = quarantined.as_ref().map(|q| q.display().to_string()),
             "opencode free lane: budget file is corrupt; quarantined, starting a fresh window"
         );
+        reset();
         return 0;
     };
     let count = file.buckets.len();
@@ -1966,6 +2134,15 @@ pub fn save_disk(data_dir: &Path) -> std::io::Result<()> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // A restore + reload owns the budget file: skip rather than
+    // land pre-restore counters over it. Dirty stays set; the
+    // next saver tick snapshots the reloaded state.
+    let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "budget save skipped: backup restore in progress",
+        ));
+    };
     let file = with_state(|state| {
         state.dirty = false;
         state.file.clone()
@@ -2307,7 +2484,10 @@ mod tests {
         let outcome = note_quota_429("conn:a", "flint-40b-free", now, 0, &limits);
         assert_eq!(outcome.class, QuotaClass::Short);
         assert!(outcome.low_usage_suspected);
-        assert_eq!(outcome.learned_limit, 0, "no learned ceiling from a suspicion");
+        assert_eq!(
+            outcome.learned_limit, 0,
+            "no learned ceiling from a suspicion"
+        );
         assert_eq!(outcome.learned_at_ms, 0);
         assert_eq!(outcome.scope, BucketScope::Unknown, "no egress lesson");
         assert_eq!(outcome.short_quota_refusals, 1);
@@ -2321,7 +2501,12 @@ mod tests {
         assert_eq!(snapshot.short_quota_refusals, 1);
         assert_eq!(snapshot.buckets[0].learned_limit, 0);
         // The short back-off expires and the credential is probed again.
-        drop(reserve(&creds, &limits, &[], now + limits.short_quota_cooldown_ms + 1));
+        drop(reserve(
+            &creds,
+            &limits,
+            &[],
+            now + limits.short_quota_cooldown_ms + 1,
+        ));
     }
 
     #[test]
@@ -2350,7 +2535,10 @@ mod tests {
         assert_eq!(outcome.cooldown_until_ms, window_reset_at(now));
         assert_eq!(outcome.scope, BucketScope::Account);
         let snapshot = snapshot(now, &limits);
-        assert!(snapshot.session_admission_suspected, "the suspicion stays visible");
+        assert!(
+            snapshot.session_admission_suspected,
+            "the suspicion stays visible"
+        );
     }
 
     #[test]
@@ -2445,7 +2633,10 @@ mod tests {
         drop(reserve(&creds, &limits, &[], now));
         let outcome = note_quota_429("conn:a", "flint-40b-free", now, 90_000, &limits);
         assert_eq!(outcome.class, QuotaClass::Short);
-        assert_eq!(outcome.learned_limit, 0, "a burst limit teaches no daily ceiling");
+        assert_eq!(
+            outcome.learned_limit, 0,
+            "a burst limit teaches no daily ceiling"
+        );
         assert_eq!(outcome.scope, BucketScope::Unknown);
         assert_eq!(outcome.cooldown_until_ms, now + 90_000);
         // A second short 429 on a sibling must not be read as an egress budget.
@@ -2483,7 +2674,12 @@ mod tests {
         let limits = limits();
         drop(reserve(&creds, &limits, &[], now));
         note_quota_429("conn:a", "flint-40b-free", now, 0, &limits);
-        drop(reserve(&creds, &limits, &["conn:a".to_string()], now + 1_000));
+        drop(reserve(
+            &creds,
+            &limits,
+            &["conn:a".to_string()],
+            now + 1_000,
+        ));
         let outcome = note_quota_429("conn:b", "flint-40b-free", now + 1_000, 0, &limits);
         assert!(
             outcome.egress_learned,
@@ -2614,7 +2810,12 @@ mod tests {
         let creds = credentials(&["conn:a", "conn:b"]);
         drop(reserve(&creds, &limits, &[], day2));
         note_quota_429("conn:a", "flint-40b-free", day2, 0, &limits);
-        drop(reserve(&creds, &limits, &["conn:a".to_string()], day2 + 1_000));
+        drop(reserve(
+            &creds,
+            &limits,
+            &["conn:a".to_string()],
+            day2 + 1_000,
+        ));
         let outcome = note_quota_429("conn:b", "flint-40b-free", day2 + 1_000, 0, &limits);
         assert!(outcome.egress_learned);
         let snapshot = snapshot(day2 + 2_000, &limits);
@@ -2715,6 +2916,7 @@ mod tests {
         assert_eq!(parse_retry_after_ms(" 45 "), Some(45_000));
         assert_eq!(parse_retry_after_ms("0"), None);
         assert_eq!(parse_retry_after_ms("soon"), None);
+        assert_eq!(parse_retry_after_ms("1.5"), Some(1_500));
         assert_eq!(
             parse_retry_after_ms("999999999"),
             Some(DAY_MS),
@@ -2741,8 +2943,14 @@ mod tests {
         assert_eq!(after.scope, before.scope);
         assert_eq!(after.buckets.len(), before.buckets.len());
         assert_eq!(after.buckets[0].used, before.buckets[0].used);
-        assert_eq!(after.buckets[0].learned_limit, before.buckets[0].learned_limit);
-        assert_eq!(after.buckets[0].learned_at_ms, before.buckets[0].learned_at_ms);
+        assert_eq!(
+            after.buckets[0].learned_limit,
+            before.buckets[0].learned_limit
+        );
+        assert_eq!(
+            after.buckets[0].learned_at_ms,
+            before.buckets[0].learned_at_ms
+        );
         assert_eq!(
             after.buckets[0].cooldown_until_ms,
             before.buckets[0].cooldown_until_ms
@@ -2818,12 +3026,218 @@ mod tests {
             );
             assert!(creds.iter().any(|c| c.secret == "sk-free"));
         }
+        // Key mode never falls back to anonymous while a designated
+        // account exists; Auto keeps it as the last resort.
+        let keyed = lane_credentials(
+            &state,
+            "opencode-zen",
+            "m-free",
+            CredentialMode::Key,
+            1_000,
+            "seed",
+        );
+        assert!(
+            keyed.iter().all(|c| !c.anonymous),
+            "key mode leaked the anonymous credential"
+        );
+        let auto = lane_credentials(
+            &state,
+            "opencode-zen",
+            "m-free",
+            CredentialMode::Auto,
+            1_000,
+            "seed",
+        );
+        assert!(auto.iter().any(|c| c.anonymous));
+        let public = lane_credentials(
+            &state,
+            "opencode-zen",
+            "m-free",
+            CredentialMode::Public,
+            1_000,
+            "seed",
+        );
+        assert!(
+            public.iter().all(|c| c.anonymous),
+            "public mode must ignore the account pool"
+        );
     }
 
     /// A saturated pool clears in seconds; a spent budget clears at the UTC-day
     /// rollover. Sharing one code let callers that give up on a spent budget
     /// also park a lane that is merely busy, so the producer must keep them
     /// apart.
+    #[test]
+    fn bucket_wait_mirrors_begin_without_mutating() {
+        let _guard = serial();
+        let now = midday();
+        let mut lim = limits();
+        lim.per_account = 1;
+        lim.max_in_flight = 1;
+        let credential = LaneCredential {
+            bucket: "conn:bucket-wait-test".to_string(),
+            secret: "sk-test".to_string(),
+            account: None,
+            anonymous: false,
+            egress: Egress::Direct,
+        };
+        assert_eq!(bucket_wait(&credential.bucket, &lim, now), None);
+        // A read creates no bucket.
+        assert!(snapshot(now, &lim).buckets.is_empty());
+        let Begin::Ready(_, guard) = begin(std::slice::from_ref(&credential), &lim, &[], now)
+        else {
+            panic!("first dispatch must reserve");
+        };
+        // In flight at cap and budget spent: exhausted names the
+        // reset (the longer truth), not saturation.
+        let wait = bucket_wait(&credential.bucket, &lim, now).expect("spent bucket waits");
+        assert_eq!(wait.1, "free-lane-budget");
+        assert!(wait.0 > 0);
+        drop(guard);
+    }
+
+    #[test]
+    fn bucket_wait_agrees_with_begin_across_generated_states() {
+        let _guard = serial();
+        let now = midday();
+        let mut lim = limits();
+        lim.per_account = 2;
+        lim.max_in_flight = 1;
+        let credential = proxied_credential("conn:matrix", "http://127.0.0.1:3199");
+        let label = credential.egress.label().expect("proxied label");
+        // scope x probe stamp x exit cooldown x bucket cooldown x
+        // exhausted x saturated x fresh window: bucket_wait must
+        // call the bucket serviceable exactly when begin reserves
+        // it, saturated exactly when begin is Busy, and blocked
+        // with a positive wait exactly when begin is Exhausted.
+        for scope_egress in [false, true] {
+            for probe_stamp in [0, now - 60_000, now - EGRESS_RECHECK_INTERVAL_MS - 1] {
+                for exit_cooling in [false, true] {
+                    for bucket_cooling in [false, true] {
+                        for exhausted in [false, true] {
+                            for saturated in [false, true] {
+                                for fresh_window in [false, true] {
+                                    reset();
+                                    with_state(|state| {
+                                        state.file.window = if fresh_window {
+                                            window_day(now) - 1
+                                        } else {
+                                            window_day(now)
+                                        };
+                                        state.file.exits.insert(
+                                            label.clone(),
+                                            ExitState {
+                                                scope: if scope_egress {
+                                                    BucketScope::Egress
+                                                } else {
+                                                    BucketScope::Unknown
+                                                },
+                                                last_429: None,
+                                                last_probe_ms: probe_stamp,
+                                                cooldown_until_ms: if exit_cooling {
+                                                    now + 3_600_000
+                                                } else {
+                                                    0
+                                                },
+                                                failures: 0,
+                                            },
+                                        );
+                                        state.file.buckets.insert(
+                                            credential.bucket.clone(),
+                                            Bucket {
+                                                used: if exhausted { 2 } else { 0 },
+                                                limit: 2,
+                                                reset_at_ms: window_reset_at(now),
+                                                cooldown_until_ms: if bucket_cooling {
+                                                    now + 3_600_000
+                                                } else {
+                                                    0
+                                                },
+                                                ..Default::default()
+                                            },
+                                        );
+                                        if saturated {
+                                            state
+                                                .in_flight
+                                                .insert(credential.bucket.clone(), 1);
+                                        }
+                                    });
+                                    let ctx = format!(
+                                        "scope={scope_egress} probe={probe_stamp} exit={exit_cooling} \
+                                         bucket={bucket_cooling} exhausted={exhausted} \
+                                         saturated={saturated} fresh={fresh_window}"
+                                    );
+                                    let wait = bucket_wait(&credential.bucket, &lim, now);
+                                    match begin(
+                                        std::slice::from_ref(&credential),
+                                        &lim,
+                                        &[],
+                                        now,
+                                    ) {
+                                        Begin::Ready(_, guard) => {
+                                            assert_eq!(wait, None, "{ctx}");
+                                            drop(guard);
+                                        }
+                                        Begin::Busy => {
+                                            assert_eq!(
+                                                wait,
+                                                Some((0, "free-lane-saturated")),
+                                                "{ctx}"
+                                            );
+                                        }
+                                        Begin::Exhausted(_) => {
+                                            let (wait_ms, _) =
+                                                wait.expect("exhausted bucket waits");
+                                            assert!(wait_ms > 0, "{ctx}: wait {wait_ms}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        reset();
+    }
+
+    #[test]
+    fn busy_only_when_every_credential_is_saturated_not_exhausted() {
+        // One saturated + one spent credential: saturation must
+        // not bypass the exhaustion verdict (warm probe / reserve
+        // unlock key off it). Busy means every credential idle
+        // but at cap, per SATURATED_ERROR_CODE's contract.
+        let _guard = serial();
+        reset();
+        let now = midday();
+        let mut lim = limits();
+        lim.per_account = 1;
+        lim.max_in_flight = 1;
+        let cred = |bucket: &str| LaneCredential {
+            bucket: bucket.to_string(), secret: "sk-test".into(),
+            account: None, anonymous: false, egress: Egress::Direct,
+        };
+        let saturated = cred("conn:busy-sat");
+        let spent = cred("conn:busy-spent");
+        with_state(|state| {
+            state.file.window = window_day(now);
+            state.in_flight.insert(saturated.bucket.clone(), 1);
+            state.file.buckets.insert(spent.bucket.clone(), Bucket {
+                used: 1, limit: 1, reset_at_ms: window_reset_at(now),
+                ..Default::default()
+            });
+        });
+        assert!(matches!(
+            begin(&[saturated.clone(), spent], &lim, &[], now),
+            Begin::Exhausted(_)
+        ), "spent sibling must surface exhaustion, not saturation");
+        assert!(matches!(
+            begin(std::slice::from_ref(&saturated), &lim, &[], now),
+            Begin::Busy
+        ));
+        reset();
+    }
+
     #[test]
     fn saturation_and_exhaustion_are_distinguishable() {
         let spent = quota_error(&Exhaustion {
@@ -2907,7 +3321,10 @@ mod tests {
         let snapshot = snapshot(now, &limits);
         assert_eq!(snapshot.buckets.len(), 1);
         let bucket = &snapshot.buckets[0];
-        assert!(bucket.anonymous, "a proxied anonymous bucket must stay anonymous");
+        assert!(
+            bucket.anonymous,
+            "a proxied anonymous bucket must stay anonymous"
+        );
         assert!(
             bucket.id.starts_with("public @ socks5h://127.0."),
             "{}",
@@ -2924,7 +3341,11 @@ mod tests {
     fn the_same_credential_has_one_budget_per_exit() {
         let _guard = serial();
         let now = midday();
-        let limits = BudgetLimits { public: 1, per_account: 200, ..limits() };
+        let limits = BudgetLimits {
+            public: 1,
+            per_account: 200,
+            ..limits()
+        };
         let creds = vec![
             proxied_credential(PUBLIC_BUCKET, EXIT_A),
             proxied_credential(PUBLIC_BUCKET, EXIT_B),
@@ -2952,7 +3373,10 @@ mod tests {
         }
         let snapshot = snapshot(now, &limits);
         assert_eq!(snapshot.egresses.len(), 2, "{:?}", snapshot.egresses);
-        assert!(snapshot.egresses.iter().all(|row| row.used == 1 && row.limit == 1));
+        assert!(snapshot
+            .egresses
+            .iter()
+            .all(|row| row.used == 1 && row.limit == 1));
     }
 
     #[test]
@@ -2996,43 +3420,38 @@ mod tests {
     fn an_egress_scope_lesson_parks_only_that_exit() {
         let _guard = serial();
         let now = midday();
-        let limits = BudgetLimits { learned_min_samples: 0, ..limits() };
+        let limits = BudgetLimits {
+            learned_min_samples: 0,
+            ..limits()
+        };
         // Two credentials leaving through the same proxy: two 429s inside the
         // probe window mean *that exit's* IP budget is shared.
         let shared_a = proxied_credential("conn:aaaa1111", EXIT_A);
         let shared_b = proxied_credential("conn:bbbb2222", EXIT_A);
         let other = proxied_credential("conn:cccc3333", EXIT_B);
         let direct = credential("public");
-        let _ = begin(
-            std::slice::from_ref(&shared_a),
-            &limits,
-            &[],
-            now,
-        );
+        let _ = begin(std::slice::from_ref(&shared_a), &limits, &[], now);
         let a_outcome = note_quota_429(&shared_a.bucket, "flint-40b-free", now, 0, &limits);
         assert_eq!(a_outcome.scope, BucketScope::Account);
-        let _ = begin(
-            std::slice::from_ref(&shared_b),
-            &limits,
-            &[],
-            now + 1_000,
+        let _ = begin(std::slice::from_ref(&shared_b), &limits, &[], now + 1_000);
+        let b_outcome = note_quota_429(&shared_b.bucket, "flint-40b-free", now + 1_000, 0, &limits);
+        assert!(
+            b_outcome.egress_learned,
+            "same exit, same model, same minute"
         );
-        let b_outcome =
-            note_quota_429(&shared_b.bucket, "flint-40b-free", now + 1_000, 0, &limits);
-        assert!(b_outcome.egress_learned, "same exit, same model, same minute");
         assert_eq!(b_outcome.scope, BucketScope::Egress);
         // The whole exit A is parked...
-        match begin(&[shared_a.clone(), shared_b.clone()], &limits, &[], now + 2_000) {
-            Begin::Exhausted(exhaustion) => assert!(exhaustion.egress),
-            other => panic!("exit A must be parked, got {other:?}"),
-        }
-        // ...but exit B and the direct dial are untouched.
         match begin(
-            &[other.clone(), direct.clone()],
+            &[shared_a.clone(), shared_b.clone()],
             &limits,
             &[],
             now + 2_000,
         ) {
+            Begin::Exhausted(exhaustion) => assert!(exhaustion.egress),
+            other => panic!("exit A must be parked, got {other:?}"),
+        }
+        // ...but exit B and the direct dial are untouched.
+        match begin(&[other.clone(), direct.clone()], &limits, &[], now + 2_000) {
             Begin::Ready(credential, guard) => {
                 assert_eq!(credential.egress_label(), Some(EXIT_B));
                 drop(guard);
@@ -3052,19 +3471,9 @@ mod tests {
         };
         let shared_a = proxied_credential("conn:aaaa1111", EXIT_A);
         let shared_b = proxied_credential("conn:bbbb2222", EXIT_A);
-        let _ = begin(
-            std::slice::from_ref(&shared_a),
-            &limits,
-            &[],
-            now,
-        );
+        let _ = begin(std::slice::from_ref(&shared_a), &limits, &[], now);
         let _ = note_quota_429(&shared_a.bucket, "flint-40b-free", now, 0, &limits);
-        let _ = begin(
-            std::slice::from_ref(&shared_b),
-            &limits,
-            &[],
-            now + 1_000,
-        );
+        let _ = begin(std::slice::from_ref(&shared_b), &limits, &[], now + 1_000);
         let learned = note_quota_429(&shared_b.bucket, "flint-40b-free", now + 1_000, 0, &limits);
         assert!(learned.egress_learned);
 
@@ -3153,16 +3562,43 @@ mod tests {
     fn the_direct_path_never_gains_an_egress_dimension() {
         let _guard = serial();
         let now = midday();
-        let limits = BudgetLimits { per_account: 1, ..limits() };
+        let limits = BudgetLimits {
+            per_account: 1,
+            ..limits()
+        };
         let creds = credentials(&["conn:a"]);
         drop(reserve(&creds, &limits, &[], now));
         let outcome = note_quota_429("conn:a", "flint-40b-free", now, 0, &limits);
-        assert_eq!(outcome.scope, BucketScope::Account, "single direct egress stays account-local");
+        assert_eq!(
+            outcome.scope,
+            BucketScope::Account,
+            "single direct egress stays account-local"
+        );
         assert!(!outcome.egress_learned);
         assert!(outcome.cooldown_until_ms >= window_reset_at(now));
         let snapshot = snapshot(now, &limits);
         assert_eq!(snapshot.egresses.len(), 1, "{:?}", snapshot.egresses);
         assert_eq!(snapshot.egresses[0].label, "direct");
         assert_eq!(snapshot.egresses[0].mode, "direct");
+    }
+    #[test]
+    fn bootstrap_clears_live_counters_when_the_file_is_gone() {
+        let _guard = serial();
+        let dir = tempfile::tempdir().unwrap();
+        // Seed a bucket on disk, load it, then delete the file
+        // (restore deleted it) and bootstrap again.
+        std::fs::write(
+            dir.path().join(BUDGET_FILE),
+            serde_json::json!({"buckets": {"public": {"used": 7}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(bootstrap(dir.path()), 1);
+        std::fs::remove_file(dir.path().join(BUDGET_FILE)).unwrap();
+        assert_eq!(bootstrap(dir.path()), 0);
+        assert_eq!(
+            with_state(|state| state.file.buckets.len()),
+            0,
+            "pre-restore budget counters retained"
+        );
     }
 }

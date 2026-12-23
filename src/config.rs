@@ -96,7 +96,7 @@ pub const REQUEST_TIMEOUT_MS: u64 = 600_000;
 pub const STREAM_IDLE_TIMEOUT_MS: u64 = 600_000;
 pub const STREAM_READINESS_TIMEOUT_MS: u64 = 80_000;
 pub const STREAM_READINESS_MAX_TIMEOUT_MS: u64 = 180_000;
-pub const SSE_HEARTBEAT_INTERVAL_MS: u64 = 15_000;
+pub const SSE_HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 pub const DISCONNECT_GRACE_MS: u64 = 10_000;
 
 /// Provider `/models` background refresh cadence. Four hours keeps
@@ -807,15 +807,61 @@ fn resolve_data_dir_from(
 /// the TS gateway's dir, see [`is_ts_omniroute_data_dir`]) →
 /// `~/.omniroute-rust`.
 pub fn resolve_data_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    resolve_data_dir_from(
+    let home = home_dir();
+    let dir = resolve_data_dir_from(
         std::env::var_os("OMNIROUTE_DATA_DIR").map(PathBuf::from),
         std::env::var_os("DATA_DIR").map(PathBuf::from),
         home,
-    )
+    );
+    if dir.is_relative() {
+        // A relative data dir silently follows the cwd: secrets land
+        // wherever the supervisor happened to start us. Pin it to an
+        // absolute path and say so once.
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        let absolute = std::path::absolute(&dir).unwrap_or_else(|_| dir.clone());
+        WARNED.call_once(|| {
+            eprintln!(
+                "warning: data dir {} is relative; using {} (set OMNIROUTE_DATA_DIR to an absolute path)",
+                dir.display(),
+                absolute.display()
+            );
+        });
+        return absolute;
+    }
+    dir
+}
+
+/// The operator's home: `$HOME`, then `$USERPROFILE`, then the passwd
+/// entry for our uid. Never the cwd: with HOME unset under a
+/// supervisor, `./.omniroute-rust` put secrets wherever cwd was.
+fn passwd_home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let uid = unsafe { libc_getuid() };
+        let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+        for line in passwd.lines() {
+            let fields: Vec<&str> = line.split(':').collect();
+            if fields.len() < 6 {
+                continue;
+            }
+            if fields[2].parse::<u32>().ok() == Some(uid) && !fields[5].is_empty() {
+                return Some(PathBuf::from(fields[5]));
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+#[cfg(unix)]
+unsafe fn libc_getuid() -> u32 {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    unsafe { getuid() }
 }
 
 /// Persist compression settings into `<data_dir>/omniroute.toml` under the
@@ -837,7 +883,7 @@ pub fn persist_compression_config(
     // and combos, and replacing it with a lone [compression] table would
     // destroy all of that because one dashboard edit landed while the file
     // had a typo. Refuse and leave the bytes untouched for the operator.
-    let mut root: toml::Value = match std::fs::read_to_string(&path) {
+    let mut root: toml::Value = match crate::read_regular_file_to_string(&path) {
         Ok(text) if text.trim().is_empty() => toml::Value::Table(Default::default()),
         Ok(text) => toml::from_str(&text).map_err(|e| {
             format!(
@@ -905,7 +951,13 @@ pub fn parse_env_file(text: &str) -> HashMap<String, String> {
         }
         if !k.is_empty() {
             // First wins, matching layer precedence; a duplicate later
-            // in the file must not silently override.
+            // in the file must not silently override — or silently
+            // vanish: name it so the operator sees which value won.
+            if map.contains_key(k) {
+                eprintln!(
+                    "warning: duplicate .env key {k}; the first value wins and the later one is ignored"
+                );
+            }
             map.entry(k.to_string()).or_insert(v);
         }
     }
@@ -923,7 +975,7 @@ pub fn load_env_layers(data_dir: &Path) -> HashMap<String, String> {
             .join(".env"),
     ];
     for path in candidates {
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(text) = crate::read_regular_file_to_string(&path) {
             for (k, v) in parse_env_file(&text) {
                 // `KEY=` is unset, not an empty override: it must not shadow
                 // a real value in a later layer (or read as host="" /
@@ -938,9 +990,29 @@ pub fn load_env_layers(data_dir: &Path) -> HashMap<String, String> {
 }
 
 fn home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+    {
+        return PathBuf::from(home);
+    }
+    if let Some(home) = passwd_home() {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "warning: HOME is unset; using passwd home {} for the data dir (set HOME or OMNIROUTE_DATA_DIR to choose)",
+                home.display()
+            );
+        });
+        return home;
+    }
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    WARNED.call_once(|| {
+        eprintln!(
+            "warning: HOME is unset and no passwd home found; data dir falls back to the current directory — set OMNIROUTE_DATA_DIR"
+        );
+    });
+    PathBuf::from(".")
 }
 
 /// Read provider-credentials.json from the data dir (same filename/schema as
@@ -953,7 +1025,7 @@ pub fn load_credentials_file(
     if !path.exists() {
         return Ok(HashMap::new());
     }
-    let text = std::fs::read_to_string(&path)?;
+    let text = crate::read_regular_file_to_string(&path)?;
     let root: serde_json::Value = serde_json::from_str(&text)?;
     let obj = root
         .get("providers")
@@ -1132,7 +1204,7 @@ impl Config {
             anyhow::bail!("data dir {} is not a directory", data_dir.display());
         }
         let toml_file: TomlFile = if toml_path.exists() {
-            let text = std::fs::read_to_string(&toml_path)?;
+            let text = crate::read_regular_file_to_string(&toml_path)?;
             let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
             toml::from_str(text)
                 .map_err(|e| anyhow::anyhow!("parse {}: {e}", toml_path.display()))?

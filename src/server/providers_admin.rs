@@ -359,18 +359,66 @@ pub fn mask_headers(headers: &[ConnectionHeader]) -> Vec<(String, String)> {
 
 /// Per-account knobs that are not part of the connection row: the arbitrary
 /// upstream headers and the request-timeout override.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ConnectionExtras {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<ConnectionHeader>,
     /// `None` = inherit the global `request_timeout_ms`.
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeoutMs")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Last model a key/message probe proved this account can serve.
     /// Test-key tries it first: a public models listing is not account
     /// access, and a past success is the strongest candidate signal.
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "probeModel")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub probe_model: Option<String>,
+}
+
+/// Hand-written like `ModelMetadata`: both spellings of a field in one
+/// document (`timeout_ms: null, timeoutMs: 5000`) must not fail the
+/// whole extras document as a duplicate field. First non-null wins.
+impl<'de> Deserialize<'de> for ConnectionExtras {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ConnectionExtras;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a connection extras object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ConnectionExtras, A::Error> {
+                let mut headers: Option<Vec<ConnectionHeader>> = None;
+                let mut timeout_ms: Option<u64> = None;
+                let mut probe_model: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    macro_rules! take {
+                        ($slot:expr) => {
+                            if $slot.is_none() {
+                                $slot = map.next_value()?;
+                            } else {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        };
+                    }
+                    match key.as_str() {
+                        "headers" => take!(headers),
+                        "timeout_ms" | "timeoutMs" => take!(timeout_ms),
+                        "probe_model" | "probeModel" => take!(probe_model),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ConnectionExtras {
+                    headers: headers.unwrap_or_default(),
+                    timeout_ms,
+                    probe_model,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 impl ConnectionExtras {
@@ -643,6 +691,19 @@ pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String
         ));
     }
     Ok(trimmed.to_string())
+}
+
+/// Validate an OAuth token endpoint. Same rules as a base URL, but
+/// the internal-address refusal names `allowInternalTokenUrl` — the
+/// separate opt-in that actually governs token URLs — instead of
+/// `allow_internal`, which the operator may already have set.
+pub fn validate_token_url(url: &str, policy: SsrfPolicy) -> Result<String, String> {
+    validate_base_url(url, policy).map_err(|e| {
+        e.replace(
+            "set allow_internal to reach it deliberately",
+            "set allowInternalTokenUrl to reach it deliberately (allowInternal covers the base URL only, never the token endpoint)",
+        )
+    })
 }
 
 pub fn url_host_is_internal(url: &str) -> bool {
@@ -950,8 +1011,7 @@ pub struct ProviderConnectionStore {
     /// key on it, so a connection edit is visible immediately
     /// instead of after the cache TTL.
     generation: std::sync::atomic::AtomicU64,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
 }
 
 
@@ -1032,55 +1092,12 @@ impl ProviderConnectionStore {
         // Per-entry salvage + quarantine: corrupt must never read as
         // "no connections" and then be overwritten by the first upsert,
         // destroying every stored credential.
+        let mut seen_ids = std::collections::HashSet::new();
         let (mut connections, mut load_error, mut write_blocked) =
-            match std::fs::read_to_string(&path) {
-                Ok(t) => match serde_json::from_str::<serde_json::Value>(&t) {
-                    Ok(serde_json::Value::Array(rows)) => {
-                        let mut kept = Vec::new();
-                        let mut dropped = 0usize;
-                        let mut seen = std::collections::HashSet::new();
-                        for row in rows {
-                            match serde_json::from_value::<ProviderConnection>(row) {
-                                Ok(conn)
-                                    if !conn.provider.trim().is_empty()
-                                        && (conn.id.is_empty()
-                                            || seen.insert(conn.id.clone())) =>
-                                {
-                                    kept.push(conn)
-                                }
-                                _ => dropped += 1,
-                            }
-                        }
-                        if dropped > 0 {
-                            let blocked = if crate::read_only_mode() {
-                                true
-                            } else {
-                                crate::quarantine_corrupt_file(&path).is_err()
-                            };
-                            (
-                                kept,
-                                Some(format!(
-                                    "provider-connections.json had {dropped} invalid/duplicate record(s); salvaged the rest, original quarantined"
-                                )),
-                                blocked,
-                            )
-                        } else {
-                            (kept, None, false)
-                        }
-                    }
-                    _ => {
-                        let (value, error, blocked) =
-                            crate::load_json_or_quarantine::<Vec<ProviderConnection>>(&path);
-                        (value.unwrap_or_default(), error, blocked)
-                    }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None, false),
-                Err(e) => (
-                    Vec::new(),
-                    Some(format!("provider-connections.json cannot be read ({e}); writes blocked")),
-                    true,
-                ),
-            };
+            crate::load_json_array_salvage::<ProviderConnection, _>(&path, |conn| {
+                !conn.provider.trim().is_empty()
+                    && (conn.id.is_empty() || seen_ids.insert(conn.id.clone()))
+            });
         let before = connections.len();
         connections.retain(|c| !is_stray_demo_connection(c));
         if connections.len() != before && !crate::read_only_mode() && !write_blocked {
@@ -1117,9 +1134,9 @@ impl ProviderConnectionStore {
         }
         let extras_path = data_dir.join("provider-connection-extras.json");
         let (extras, extras_error, extras_blocked) =
-            crate::load_json_or_quarantine::<
-                std::collections::HashMap<String, ConnectionExtras>,
-            >(&extras_path);
+            crate::load_json_map_salvage::<ConnectionExtras, _>(&extras_path, |_, _| true);
+        let extras: std::collections::HashMap<String, ConnectionExtras> =
+            extras.into_iter().collect();
         if load_error.is_none() {
             load_error = extras_error;
         }
@@ -1127,35 +1144,43 @@ impl ProviderConnectionStore {
         Self {
             mutate: std::sync::Mutex::new(()),
             connections: std::sync::RwLock::new(connections),
-            extras: std::sync::RwLock::new(extras.unwrap_or_default()),
+            extras: std::sync::RwLock::new(extras),
             path,
             extras_path,
             generation: std::sync::atomic::AtomicU64::new(0),
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
         }
     }
 
-    pub fn load_error(&self) -> Option<&str> {
-        self.load_error.as_deref()
+    pub fn load_error(&self) -> Option<String> {
+        self.health.load_error()
     }
 
     pub fn reload(&self) {
         let _gate = crate::server::admin::gate_apply_lock();
         let _mutate = self.mutate.lock().unwrap_or_else(|e| e.into_inner());
+        // Health clears only when BOTH documents landed valid
+        // (or legitimately absent); either still corrupt keeps
+        // writes blocked with the fresh reason.
+        let mut reload_error: Option<String> = None;
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
-                if let Ok(mut connections) =
-                    serde_json::from_str::<Vec<ProviderConnection>>(&text)
-                {
-                    // Same revocation as first load: a restore/import
-                    // landing legacy internal records must not re-arm
-                    // them through the reload path.
-                    revoke_inferred_internal_opt_ins(&mut connections);
-                    *self.connections.write().unwrap_or_else(|e| e.into_inner()) =
-                        connections;
-                    self.generation
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match serde_json::from_str::<Vec<ProviderConnection>>(&text) {
+                    Ok(mut connections) => {
+                        // Same revocation as first load: a restore/import
+                        // landing legacy internal records must not re-arm
+                        // them through the reload path.
+                        revoke_inferred_internal_opt_ins(&mut connections);
+                        *self.connections.write().unwrap_or_else(|e| e.into_inner()) =
+                            connections;
+                        self.generation
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        reload_error = Some(format!(
+                            "provider-connections.json is corrupt ({e}); writes blocked"
+                        ));
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1163,22 +1188,46 @@ impl ProviderConnectionStore {
                 self.generation
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            Err(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "provider connections reload failed; keeping live records");
+                reload_error = Some(format!(
+                    "provider-connections.json cannot be read ({e}); writes blocked"
+                ));
+            }
         }
         match std::fs::read_to_string(&self.extras_path) {
             Ok(text) => {
-                if let Ok(extras) = serde_json::from_str::<
+                match serde_json::from_str::<
                     std::collections::HashMap<String, ConnectionExtras>,
                 >(&text)
                 {
-                    *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+                    Ok(extras) => {
+                        *self.extras.write().unwrap_or_else(|e| e.into_inner()) = extras;
+                    }
+                    Err(e) => {
+                        reload_error.get_or_insert_with(|| {
+                            format!(
+                                "provider-connection-extras.json is corrupt ({e}); writes blocked"
+                            )
+                        });
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.extras.write().unwrap_or_else(|e| e.into_inner()) =
                     std::collections::HashMap::new();
             }
-            Err(_) => {}
+            Err(e) => {
+                reload_error.get_or_insert_with(|| {
+                    format!(
+                        "provider-connection-extras.json cannot be read ({e}); writes blocked"
+                    )
+                });
+            }
+        }
+        match reload_error {
+            Some(error) => self.health.block_after_reload(error),
+            None => self.health.clear_after_reload(),
         }
     }
 
@@ -1187,12 +1236,38 @@ impl ProviderConnectionStore {
     }
 
     fn persist(&self, connections: &[ProviderConnection]) -> Result<(), String> {
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(format!(
-                "persist blocked: {}",
-                self.load_error.clone().unwrap_or_else(|| "provider connection store is read-only".to_string())
-                ));
+        // Unknown/future connection fields (incl. oauth.*) on disk
+        // would be dropped by this rewrite; refuse (GAP6 G2).
+        const KNOWN: &[&str] = &[
+            "oauth", "id", "provider", "custom_kind", "customKind", "name",
+            "api_key", "apiKey", "base_url", "baseUrl", "allow_internal",
+            "allowInternal", "allow_internal_inferred", "allowInternalInferred",
+            "allow_internal_token_url", "allowInternalTokenUrl", "api_type",
+            "apiType", "force_responses_upstream",
+            "_omnirouteForceResponsesUpstream", "chat_path", "chatPath",
+            "search_provider", "searchProvider", "account_id", "accountId",
+            "proxy_url", "proxyUrl", "requires_plain_string_content",
+            "requiresPlainStringContent", "model_list", "models",
+            "synced_models", "model_metadata", "synced_at_ms",
+            "hidden_models", "enabled", "priority", "created_at_ms",
+            "free_lane_account", "freeLaneAccount",
+        ];
+        const OAUTH_KNOWN: &[&str] = &[
+            "access_token", "accessToken", "refresh_token", "refreshToken",
+            "id_token", "idToken", "expires_at", "expiresAt", "project_id",
+            "projectId", "provider_specific_data", "providerSpecificData",
+        ];
+        let unknown =
+            crate::unknown_array_record_fields(&self.path, KNOWN, Some(("oauth", OAUTH_KNOWN)));
+        if !unknown.is_empty() {
+            return Err(crate::unknown_fields_persist_error(
+                "provider-connections.json",
+                &unknown,
+            ));
         }
+        self.health
+            .check_persist("provider connection store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
         // Bump even if the write then fails: the in-memory roster
         // already changed, and caches must not serve the old one.
         self.generation
@@ -1209,12 +1284,9 @@ impl ProviderConnectionStore {
         &self,
         extras: &std::collections::HashMap<String, ConnectionExtras>,
     ) -> Result<(), String> {
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(format!(
-                "persist blocked: {}",
-                self.load_error.clone().unwrap_or_else(|| "provider connection store is read-only".to_string())
-                ));
-        }
+        self.health
+            .check_persist("provider connection store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // An empty extras row carries no information: drop it so the sidecar
@@ -1259,6 +1331,17 @@ impl ProviderConnectionStore {
             .iter()
             .find(|x| x.id == id)
             .cloned()
+    }
+
+    /// Every connection's extras (secret-redaction seeding needs
+    /// all custom header values, not one connection at a time).
+    pub fn all_extras(&self) -> Vec<ConnectionExtras> {
+        self.extras
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// The connection's extras (headers + timeout). An unknown id reads as
@@ -2740,6 +2823,30 @@ mod allow_internal_tests {
     }
 
     #[test]
+    fn salvaged_connections_survive_double_construction_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("provider-connections.json"),
+            r#"[{"id":"good","provider":"openai","api_key":"sk-good","enabled":true},{"id":"bad","provider":"openai","oauth":{"access_token":12345}},{"id":"good","provider":"openai","api_key":"sk-dupe","enabled":true}]"#,
+        )
+        .unwrap();
+        let throwaway = ProviderConnectionStore::new(dir.path());
+        assert_eq!(throwaway.all_unmasked().len(), 1);
+        drop(throwaway);
+        let live = ProviderConnectionStore::new(dir.path());
+        assert_eq!(live.all_unmasked().len(), 1);
+        assert_eq!(live.all_unmasked()[0].id, "good");
+        drop(live);
+        let restarted = ProviderConnectionStore::new(dir.path());
+        assert_eq!(restarted.all_unmasked().len(), 1);
+        assert!(std::fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt-")));
+    }
+
+    #[test]
     fn legacy_internal_record_is_disabled_without_explicit_opt_in() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -3030,5 +3137,32 @@ mod batch_visibility_tests {
             .unwrap();
         assert_eq!(outcomes.len(), 3);
         assert!(outcomes.iter().all(|o| o.hidden_models.contains(&"m9".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod extras_duplicate_alias_tests {
+    use super::ConnectionExtras;
+
+    #[test]
+    fn duplicate_alias_spellings_first_non_null_wins() {
+        let extras: ConnectionExtras = serde_json::from_str(
+            r#"{"timeout_ms":null,"timeoutMs":5000,"probeModel":null,"probe_model":"m1",
+                "headers":null,"headers":[{"name":"x-a","value":"v"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(extras.timeout_ms, Some(5000));
+        assert_eq!(extras.probe_model.as_deref(), Some("m1"));
+        assert_eq!(extras.headers.len(), 1);
+        let extras: ConnectionExtras =
+            serde_json::from_str(r#"{"timeoutMs":7000,"timeout_ms":9000}"#).unwrap();
+        assert_eq!(extras.timeout_ms, Some(7000), "first non-null wins");
+        assert!(serde_json::from_str::<ConnectionExtras>(r#"{"timeoutMs":"soon"}"#).is_err());
+        // The map shape backup restore validates whole-document:
+        let map: std::collections::HashMap<String, ConnectionExtras> = serde_json::from_str(
+            r#"{"c1":{"timeout_ms":null,"timeoutMs":5000}}"#,
+        )
+        .unwrap();
+        assert_eq!(map["c1"].timeout_ms, Some(5000));
     }
 }

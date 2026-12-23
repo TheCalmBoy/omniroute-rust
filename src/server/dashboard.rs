@@ -4,7 +4,7 @@
 
 use crate::state::AppState;
 use axum::extract::{ConnectInfo, Path, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -16,8 +16,354 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// aggregate board is invisible; the live history sample stays uncached.
 const DASHBOARD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
+pub fn combo_usage_json(
+    state: &AppState,
+    provider: &str,
+    connection_id: Option<&str>,
+) -> serde_json::Value {
+    // Dispatch semantics, exactly: the innermost pin wins, the
+    // innermost subset wins independently, and a candidate carrying
+    // both must satisfy pin AND subset. The leaf provider is the
+    // canonical id dispatch resolves (`cf/model` counts for its
+    // canonical provider, never the raw token). Disabled
+    // combos/steps still count: deleting the account would break
+    // re-enabling them, which is what this warning exists for.
+    // Access note: an innermost pin naming another account of the
+    // same provider/model does not widen a restricted key — the
+    // deny-whole gate judges configured provider/model members
+    // regardless of pin/subset, so the member was already in scope.
+    let provider = state.resolve_provider_token(provider);
+    // One definition step: (target, pin, subset).
+    type ComboStep = (String, Option<String>, Vec<String>);
+    // Definitions of one combo name, in dispatch precedence.
+    // Root: resolution tries every enabled managed mirror, then
+    // every config mirror, serving the first that fields a
+    // candidate — usage must count them all, or deleting an
+    // account only the second mirror uses reads as safe. A
+    // disabled managed definition counts only when nothing
+    // enabled/config stands in its place (delete warning trail).
+    // Nested: combo_reference takes the first enabled managed,
+    // else the first config — later mirrors never dispatch nested.
+    fn definitions_of(state: &AppState, name: &str, root: bool) -> Vec<Vec<ComboStep>> {
+        let managed_steps = |combo: &crate::server::combos_admin::ManagedCombo| {
+            // Dispatch expands `providers`; `targets` are step
+            // metadata matched positionally by spec (stale or
+            // hand-edited mirrors diverge). Count the union:
+            // every provider spec with its matched target's
+            // restriction, plus unmatched targets (disabled-step
+            // delete-warning trail). Targets-only counting
+            // undercounted providers-only members.
+            let mut meta: std::collections::HashMap<
+                &str,
+                std::collections::VecDeque<usize>,
+            > = std::collections::HashMap::new();
+            for (index, target) in combo.targets.iter().enumerate() {
+                if target.enabled {
+                    meta.entry(target.target.as_str()).or_default().push_back(index);
+                }
+            }
+            let mut matched = vec![false; combo.targets.len()];
+            let mut steps: Vec<ComboStep> = Vec::new();
+            for spec in &combo.providers {
+                let spec_name = spec
+                    .rsplit_once('=')
+                    .map(|(head, _)| head)
+                    .filter(|head| !head.is_empty())
+                    .unwrap_or(spec.as_str());
+                let target_index = meta
+                    .get_mut(spec.as_str())
+                    .and_then(|queue| queue.pop_front())
+                    .or_else(|| meta.get_mut(spec_name).and_then(|queue| queue.pop_front()));
+                match target_index {
+                    Some(index) => {
+                        matched[index] = true;
+                        let target = &combo.targets[index];
+                        steps.push((
+                            spec.clone(),
+                            target.connection_id.clone(),
+                            target.allowed_connection_ids.clone(),
+                        ));
+                    }
+                    None => steps.push((spec.clone(), None, Vec::new())),
+                }
+            }
+            for (index, target) in combo.targets.iter().enumerate() {
+                if !matched[index] && !target.target.trim().is_empty() {
+                    steps.push((
+                        target.target.clone(),
+                        target.connection_id.clone(),
+                        target.allowed_connection_ids.clone(),
+                    ));
+                }
+            }
+            steps
+        };
+        let config_steps = |combo: &crate::config::ComboConfig| {
+            combo
+                .providers
+                .iter()
+                .map(|spec| (spec.clone(), None, Vec::new()))
+                .collect::<Vec<_>>()
+        };
+        let managed: Vec<_> = state
+            .combos
+            .list()
+            .into_iter()
+            .filter(|c| c.name == name)
+            .collect();
+        let config: Vec<_> = state
+            .config
+            .combos
+            .iter()
+            .filter(|c| c.name == name)
+            .collect();
+        if root {
+            let mut definitions: Vec<_> = managed
+                .iter()
+                .filter(|c| c.enabled)
+                .map(managed_steps)
+                .filter(|steps| !steps.is_empty())
+                .collect();
+            definitions.extend(
+                config
+                    .iter()
+                    .map(|c| config_steps(c))
+                    .filter(|steps| !steps.is_empty()),
+            );
+            if definitions.is_empty() {
+                // Every disabled mirror counts, not just the first:
+                // re-enabling any of them makes it the definition
+                // dispatch serves, so each one's accounts need the
+                // delete warning.
+                definitions.extend(
+                    managed
+                        .iter()
+                        .map(managed_steps)
+                        .filter(|steps| !steps.is_empty()),
+                );
+            }
+            definitions
+        } else if let Some(enabled) = managed.iter().find(|c| c.enabled) {
+            vec![managed_steps(enabled)]
+        } else if let Some(first_config) = config.first() {
+            vec![config_steps(first_config)]
+        } else if !managed.is_empty() {
+            // Nested and every mirror disabled: same all-mirrors
+            // delete-warning rule as the root case above.
+            managed
+                .iter()
+                .map(managed_steps)
+                .filter(|steps| !steps.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    }
+    // Can this restriction ever serve `provider` (provider-level
+    // query)? A known pin/subset account of another provider, or a
+    // pin outside the subset, never dispatches here. Unknown ids
+    // (deleted since the combo was written) still count: the combo
+    // names this provider and the operator needs the trail.
+    fn restriction_can_serve(
+        state: &AppState,
+        provider: &str,
+        pin: Option<&str>,
+        subset: &[String],
+    ) -> bool {
+        if let Some(pin) = pin {
+            if !subset.is_empty() && !subset.iter().any(|id| id == pin) {
+                return false;
+            }
+            return match state.provider_connections.get(pin) {
+                Some(connection) => state.resolve_provider_token(&connection.provider) == provider,
+                None => true,
+            };
+        }
+        if subset.is_empty() {
+            return true;
+        }
+        subset
+            .iter()
+            .any(|id| match state.provider_connections.get(id) {
+                Some(connection) => state.resolve_provider_token(&connection.provider) == provider,
+                None => true,
+            })
+    }
+    fn account_hit(
+        state: &AppState,
+        provider: &str,
+        connection_id: Option<&str>,
+        pin: Option<&str>,
+        subset: &[String],
+    ) -> bool {
+        match connection_id {
+            Some(id) => {
+                pin.is_none_or(|pin| pin == id)
+                    && (subset.is_empty() || subset.iter().any(|allowed| allowed == id))
+            }
+            None => restriction_can_serve(state, provider, pin, subset),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        state: &AppState,
+        name: &str,
+        inherited_pin: Option<&str>,
+        inherited_subset: &[String],
+        chain: &mut Vec<String>,
+        provider: &str,
+        connection_id: Option<&str>,
+        depth: usize,
+        root: bool,
+    ) -> bool {
+        if depth > crate::router::combo::MAX_COMBO_DEPTH || chain.iter().any(|seen| seen == name) {
+            return false;
+        }
+        let definitions = definitions_of(state, name, root);
+        if definitions.is_empty() {
+            return false;
+        }
+        chain.push(name.to_string());
+        let mut hit = false;
+        for steps in &definitions {
+            for (target, step_pin, step_subset) in steps {
+                // Innermost wins, independently per kind: this step's
+                // pin/subset override the enclosing step's only when set,
+                // exactly as expansion fills unset fields outward-in.
+                let pin = step_pin.as_deref().or(inherited_pin);
+                let subset: &[String] = if step_subset.is_empty() {
+                    inherited_subset
+                } else {
+                    step_subset
+                };
+                let (head, _, _) = crate::router::combo::parse_provider_spec(target);
+                let spec_name = target
+                    .rsplit_once('=')
+                    .map(|(head, _)| head)
+                    .filter(|head| !head.is_empty())
+                    .unwrap_or(target);
+                let is_provider = state.registry.contains(&head);
+                if !is_provider {
+                    if let Some(canonical) = crate::router::combo::canonical_auto_name(spec_name) {
+                        if pin.is_none() && subset.is_empty() {
+                            // Unrestricted auto step: the roster is
+                            // dynamic, so usage is roster membership
+                            // for this provider (dispatch expansion),
+                            // never "counts for nobody". Any account
+                            // of a roster provider may serve it.
+                            if crate::router::combo::auto_usage_contains(state, canonical, provider)
+                            {
+                                hit = true;
+                            }
+                        } else {
+                            // Restricted auto step: only its pin/subset
+                            // accounts can serve. An unknown id (deleted
+                            // since the combo was written) still counts,
+                            // exactly as a leaf step's unknown pin does:
+                            // the combo names that account and the
+                            // operator needs the trail, and provider-level
+                            // we cannot prove it belonged elsewhere.
+                            let restricted_ids: Vec<&str> = match pin {
+                                Some(pin) => vec![pin],
+                                None => subset.iter().map(String::as_str).collect(),
+                            };
+                            let pin_in_subset = pin.is_none_or(|pin| {
+                                subset.is_empty() || subset.iter().any(|id| id == pin)
+                            });
+                            if pin_in_subset
+                                && restricted_ids.iter().any(|id| match connection_id {
+                                    Some(wanted) => wanted == *id,
+                                    // Unknown id: account-level trail
+                                    // only. Counting it for every
+                                    // provider fabricated usage on
+                                    // providers it never named.
+                                    None => match state.provider_connections.get(id) {
+                                        Some(connection) => {
+                                            state.resolve_provider_token(&connection.provider)
+                                                == provider
+                                        }
+                                        None => false,
+                                    },
+                                })
+                            {
+                                hit = true;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let nested = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
+                if !is_provider
+                    && (state.combos.list().iter().any(|c| c.name == nested)
+                        || state.config.combos.iter().any(|c| c.name == nested))
+                {
+                    if walk(
+                        state,
+                        nested,
+                        pin,
+                        subset,
+                        chain,
+                        provider,
+                        connection_id,
+                        depth + 1,
+                        false,
+                    ) {
+                        hit = true;
+                    }
+                    continue;
+                }
+                if state.resolve_provider_token(&head) != provider {
+                    continue;
+                }
+                if account_hit(state, provider, connection_id, pin, subset) {
+                    hit = true;
+                }
+            }
+        }
+        chain.pop();
+        hit
+    }
+    let mut names: Vec<String> = state
+        .combos
+        .list()
+        .iter()
+        .map(|combo| combo.name.clone())
+        .chain(state.config.combos.iter().map(|combo| combo.name.clone()))
+        .collect();
+    names.sort();
+    names.dedup();
+    let combos: Vec<String> = names
+        .into_iter()
+        .filter(|name| {
+            walk(
+                state,
+                name,
+                None,
+                &[],
+                &mut Vec::new(),
+                &provider,
+                connection_id,
+                0,
+                true,
+            )
+        })
+        .collect();
+    serde_json::json!({ "count": combos.len(), "combos": combos })
+}
+
+fn success_rate_pct(requests: u64, errors: u64) -> f64 {
+    if requests == 0 {
+        0.0
+    } else {
+        (((requests - errors) as f64 / requests as f64) * 1000.0).round() / 10.0
+    }
+}
+
 fn dashboard_cache_get(state: &AppState, key: &str) -> Option<bytes::Bytes> {
-    let cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = state
+        .dashboard_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (stored_at, body) = cache.get(key)?;
     (stored_at.elapsed() < DASHBOARD_CACHE_TTL).then(|| body.clone())
 }
@@ -31,12 +377,14 @@ const DASHBOARD_CACHE_MAX_ENTRIES: usize = 16;
 const DASHBOARD_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 fn dashboard_cache_put(state: &AppState, key: String, body: bytes::Bytes) {
-    let mut cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = state
+        .dashboard_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     cache.retain(|_, (stored_at, _)| stored_at.elapsed() < DASHBOARD_CACHE_TTL);
     cache.insert(key, (std::time::Instant::now(), body));
     while cache.len() > DASHBOARD_CACHE_MAX_ENTRIES
-        || cache.values().map(|(_, body)| body.len()).sum::<usize>()
-            > DASHBOARD_CACHE_MAX_BYTES
+        || cache.values().map(|(_, body)| body.len()).sum::<usize>() > DASHBOARD_CACHE_MAX_BYTES
     {
         let Some(oldest) = cache
             .iter()
@@ -71,26 +419,46 @@ async fn cached_dashboard_body(
     if let Some(body) = dashboard_cache_get(&state, &key) {
         return body;
     }
-    let _guard = lock.lock().await;
-    if let Some(body) = dashboard_cache_get(&state, &key) {
-        return body;
-    }
-    let st = state.clone();
-    // Serialise once, inside the blocking compute: cache hits then
-    // clone a refcounted Bytes instead of a JSON tree.
-    let computed = tokio::task::spawn_blocking(move || {
-        serde_json::to_vec(&compute(&st)).unwrap_or_else(|_| b"{}".to_vec())
-    })
-    .await;
-    match computed {
-        Ok(body) => {
-            let body = bytes::Bytes::from(body);
-            dashboard_cache_put(&state, key, body.clone());
-            body
+    // Detached: the lock + compute live in a spawned task, so a
+    // disconnecting holder cannot drop the guard mid-compute and
+    // discard the result every waiter queued for.
+    let task = tokio::spawn(async move {
+        let _guard = lock.lock().await;
+        if let Some(body) = dashboard_cache_get(&state, &key) {
+            return body;
         }
+        let st = state.clone();
+        // Serialise once, inside the blocking compute: cache hits
+        // then clone a refcounted Bytes instead of a JSON tree.
+        let computed = tokio::task::spawn_blocking(move || {
+            serde_json::to_vec(&compute(&st)).unwrap_or_else(|_| b"{}".to_vec())
+        })
+        .await;
+        match computed {
+            Ok(body) => {
+                let body = bytes::Bytes::from(body);
+                dashboard_cache_put(&state, key, body.clone());
+                body
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "dashboard compute panicked");
+                bytes::Bytes::from(
+                    crate::errors::ApiError::new(500, "dashboard compute failed")
+                        .to_json()
+                        .to_string(),
+                )
+            }
+        }
+    });
+    match task.await {
+        Ok(body) => body,
         Err(e) => {
-            tracing::warn!(error = %e, "dashboard compute panicked");
-            bytes::Bytes::from(crate::errors::ApiError::new(500, "dashboard compute failed").to_json().to_string())
+            tracing::warn!(error = %e, "dashboard compute task failed");
+            bytes::Bytes::from(
+                crate::errors::ApiError::new(500, "dashboard compute failed")
+                    .to_json()
+                    .to_string(),
+            )
         }
     }
 }
@@ -103,7 +471,10 @@ fn cached_json(body: bytes::Bytes) -> axum::response::Response {
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::CACHE_CONTROL, "no-store"),
-            (header::HeaderName::from_static("x-omniroute-cache-ttl-seconds"), "5"),
+            (
+                header::HeaderName::from_static("x-omniroute-cache-ttl-seconds"),
+                "5",
+            ),
         ],
         body,
     )
@@ -145,7 +516,8 @@ const SW_JS: &str = include_str!("dashboard_assets/sw.js");
 const ICON_SVG: &str = include_str!("dashboard_assets/icon.svg");
 /// Self-hosted Material Symbols Outlined (parity: `@import "material-symbols/outlined.css"`)
 const MATERIAL_SYMBOLS_CSS: &str = include_str!("dashboard_assets/fonts/outlined.css");
-const MATERIAL_SYMBOLS_WOFF2: &[u8] = include_bytes!("dashboard_assets/fonts/material-symbols-outlined.woff2");
+const MATERIAL_SYMBOLS_WOFF2: &[u8] =
+    include_bytes!("dashboard_assets/fonts/material-symbols-outlined.woff2");
 static LOCALE_PACKS: [(&str, &str); 2] = [
     ("en", include_str!("dashboard_assets/locales/en.json")),
     ("zh-CN", include_str!("dashboard_assets/locales/zh-CN.json")),
@@ -190,6 +562,7 @@ fn dashboard_shell(headers: &HeaderMap) -> axum::response::Response {
 struct CachedAsset {
     etag: String,
     gzip: Option<bytes::Bytes>,
+    brotli: Option<bytes::Bytes>,
 }
 
 fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
@@ -210,14 +583,25 @@ fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     );
-    let gzip = (body.len() >= 1024).then(|| {
-        use std::io::Write as _;
-        let mut encoder =
-            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
-        let _ = encoder.write_all(body);
-        encoder.finish().ok().map(bytes::Bytes::from)
-    }).flatten().filter(|gz| gz.len() * 10 < body.len() * 9); // retain only if gzip saves >=10% (font: ~4MB duplicate for 1.6KB)
-    let asset = Arc::new(CachedAsset { etag, gzip });
+    let gzip = (body.len() >= 1024)
+        .then(|| {
+            use std::io::Write as _;
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
+            let _ = encoder.write_all(body);
+            encoder.finish().ok().map(bytes::Bytes::from)
+        })
+        .flatten()
+        .filter(|gz| gz.len() * 10 < body.len() * 9); // retain only if gzip saves >=10% (font: ~4MB duplicate for 1.6KB)
+    let brotli = (body.len() >= 1024)
+        .then(|| {
+            use std::io::Write as _;
+            let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+            let _ = encoder.write_all(body);
+            bytes::Bytes::from(encoder.into_inner())
+        })
+        .filter(|br| br.len() * 10 < body.len() * 9);
+    let asset = Arc::new(CachedAsset { etag, gzip, brotli });
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -226,17 +610,17 @@ fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
     asset
 }
 
-/// Does an `Accept-Encoding` value admit gzip (token present, not `q=0`)?
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+/// `Accept-Encoding` q-value for one coding token (wildcard applies).
+fn encoding_q(headers: &HeaderMap, token_name: &str) -> f32 {
     let Some(value) = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
     else {
-        return false;
+        return 0.0;
     };
     // Coding tokens are case-insensitive (`GZIP` is gzip), and the
     // qvalue is a number, not one of four spellings of zero.
-    let mut gzip_q: Option<f32> = None;
+    let mut token_q: Option<f32> = None;
     let mut star_q: Option<f32> = None;
     for token in value.split(',') {
         let mut parts = token.split(';');
@@ -251,13 +635,13 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
             })
             .next()
             .unwrap_or(1.0);
-        if name.eq_ignore_ascii_case("gzip") {
-            gzip_q = Some(q);
+        if name.eq_ignore_ascii_case(token_name) {
+            token_q = Some(q);
         } else if name == "*" {
             star_q = Some(q);
         }
     }
-    gzip_q.or(star_q).is_some_and(|q| q > 0.0)
+    token_q.or(star_q).unwrap_or(0.0)
 }
 
 /// Serve one embedded text asset with a strong ETag (revalidation under
@@ -276,8 +660,13 @@ fn asset_response(
     // they get different strong ETags: sharing one let a cache
     // revalidate a gzip body against an identity request (and vice
     // versa) and serve the wrong bytes under a 304.
-    let serve_gzip = accepts_gzip(headers) && cached.gzip.is_some();
-    let etag = if serve_gzip {
+    let gzip_q = encoding_q(headers, "gzip");
+    let br_q = encoding_q(headers, "br");
+    let serve_br = br_q > 0.0 && br_q >= gzip_q && cached.brotli.is_some();
+    let serve_gzip = !serve_br && gzip_q > 0.0 && cached.gzip.is_some();
+    let etag = if serve_br {
+        format!("\"{}-br\"", cached.etag.trim_matches('"'))
+    } else if serve_gzip {
         format!("\"{}-gzip\"", cached.etag.trim_matches('"'))
     } else {
         cached.etag.clone()
@@ -298,6 +687,13 @@ fn asset_response(
         });
         if matches {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
+            return response;
+        }
+    }
+    if serve_br {
+        if let Some(brotli) = &cached.brotli {
+            out.insert(header::CONTENT_ENCODING, "br".parse().unwrap());
+            *response.body_mut() = axum::body::Body::from(brotli.clone());
             return response;
         }
     }
@@ -407,7 +803,8 @@ fn asset_cache_control(path: &str, query: Option<&str>) -> &'static str {
     }
     let versioned = query.is_some_and(|q| {
         q.split('&').any(|pair| {
-            pair.strip_prefix("v=").is_some_and(|v| v == crate::BUILD_ID)
+            pair.strip_prefix("v=")
+                .is_some_and(|v| v == crate::BUILD_ID)
         })
     });
     if versioned {
@@ -435,7 +832,10 @@ pub async fn asset(
     if path.is_empty() {
         return dashboard_shell(&headers);
     }
-    if let Some((_, pack)) = LOCALE_PACKS.iter().find(|(c, _)| format!("locale:{c}.json") == path || path == format!("locales/{c}.json")) {
+    if let Some((_, pack)) = LOCALE_PACKS
+        .iter()
+        .find(|(c, _)| format!("locale:{c}.json") == path || path == format!("locales/{c}.json"))
+    {
         return asset_response(&headers, "application/json", pack.as_bytes(), cache_control);
     }
     if path == "fonts/material-symbols-outlined.woff2" {
@@ -461,7 +861,10 @@ pub async fn asset(
         "pages/settings.js" => ("application/javascript; charset=utf-8", PAGE_SETTINGS_JS),
         "pages/combos.js" => ("application/javascript; charset=utf-8", PAGE_COMBOS_JS),
         "pages/keys.js" => ("application/javascript; charset=utf-8", PAGE_KEYS_JS),
-        "pages/observability.js" => ("application/javascript; charset=utf-8", PAGE_OBSERVABILITY_JS),
+        "pages/observability.js" => (
+            "application/javascript; charset=utf-8",
+            PAGE_OBSERVABILITY_JS,
+        ),
         "pages/shell.js" => ("application/javascript; charset=utf-8", PAGE_SHELL_JS),
         "pages/home.js" => ("application/javascript; charset=utf-8", PAGE_HOME_JS),
         "vendor/preact.mjs" => ("application/javascript; charset=utf-8", VENDOR_PREACT),
@@ -477,9 +880,16 @@ pub async fn asset(
         // Bare `zh` (stored by older builds / hand-typed) is Simplified
         // Chinese, same pack as zh-CN — it used to serve the English pack,
         // so a zh preference silently rendered English.
-        "locales/zh.json" => ("application/json", LOCALE_PACKS.iter().find(|(c, _)| *c == "zh-CN").map(|(_, p)| *p).unwrap_or("{}")),
+        "locales/zh.json" => (
+            "application/json",
+            LOCALE_PACKS
+                .iter()
+                .find(|(c, _)| *c == "zh-CN")
+                .map(|(_, p)| *p)
+                .unwrap_or("{}"),
+        ),
         _ if is_asset_path(&path) => {
-            return crate::errors::ApiError::not_found_unknown_route(&path).into()
+            return crate::errors::ApiError::not_found_unknown_route(&path).into();
         }
         // Client routes: `/dashboard/<section>[/<item>]` are real paths.
         // Serve the shell so the JS can resolve the page, same as Next.js
@@ -562,7 +972,11 @@ fn route_latency(entries: &[crate::state::RequestLogEntry]) -> Vec<serde_json::V
     let mut by_route: std::collections::BTreeMap<&str, Vec<&crate::state::RequestLogEntry>> =
         std::collections::BTreeMap::new();
     for e in entries {
-        let route = if e.endpoint.is_empty() { "(unknown)" } else { e.endpoint.as_str() };
+        let route = if e.endpoint.is_empty() {
+            "(unknown)"
+        } else {
+            e.endpoint.as_str()
+        };
         by_route.entry(route).or_default().push(e);
     }
     let mut routes: Vec<serde_json::Value> = by_route
@@ -587,7 +1001,9 @@ fn route_latency(entries: &[crate::state::RequestLogEntry]) -> Vec<serde_json::V
         })
         .collect();
     routes.sort_by(|a, b| {
-        b["requests"].as_u64().cmp(&a["requests"].as_u64())
+        b["requests"]
+            .as_u64()
+            .cmp(&a["requests"].as_u64())
             .then_with(|| a["route"].as_str().cmp(&b["route"].as_str()))
     });
     routes
@@ -613,7 +1029,10 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
         return e.into();
     }
     let providers = state.providers_with_keys();
-    let models: usize = providers.iter().map(|id| state.models_for_provider(id).len()).sum();
+    let models: usize = providers
+        .iter()
+        .map(|id| state.models_for_provider(id).len())
+        .sum();
     let sample = state.request_log_snapshot(STATS_ROUTE_SAMPLE);
     let ring_capacity = state.request_log_capacity();
     // True ring ends, not the capped latency sample's: when the ring
@@ -624,12 +1043,39 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
     let writer = state.history_stats();
     let labels = state.connection_labels();
     let label = |id: &Option<String>| {
-        id.as_ref().map(|id| labels.get(id).cloned().unwrap_or_else(|| id.clone()))
+        id.as_ref()
+            .map(|id| labels.get(id).cloned().unwrap_or_else(|| id.clone()))
     };
     let tracked = state.circuits.snapshot();
     let cooling = state.circuits.cooldown_snapshot();
     let model_cooling = state.circuits.model_cooldown_snapshot();
     let count_kind = |kind: &str| model_cooling.iter().filter(|r| r.kind == kind).count();
+    let circuits = serde_json::json!({
+        "tracked_connections": tracked.len(),
+        "in_flight": tracked.iter().map(|(_, n, _)| (*n).max(0)).sum::<i64>(),
+        "cooling_connections": cooling.len(),
+        "open_breakers": cooling.iter().filter(|r| r.breaker_remaining_ms > 0).count(),
+        "model_cooldowns": count_kind("model-cooldown"),
+        "account_model_cooldowns": count_kind("account-model-cooldown"),
+        "model_bans": count_kind("model-ban"),
+        "cooling": cooling.iter().map(|r| serde_json::json!({
+            "provider": r.provider,
+            "connection_id": r.connection_id,
+            "account_label": label(&r.connection_id),
+            "cooldown_remaining_ms": r.cooldown_remaining_ms,
+            "breaker_remaining_ms": r.breaker_remaining_ms,
+            "backoff_level": r.backoff_level,
+            "in_flight": r.in_flight,
+        })).collect::<Vec<_>>(),
+        "model_cooling": model_cooling.iter().map(|r| serde_json::json!({
+            "provider": r.provider,
+            "model": r.model,
+            "kind": r.kind,
+            "connection_id": r.connection_id,
+            "account_label": label(&r.connection_id),
+            "cooldown_remaining_ms": r.cooldown_remaining_ms,
+        })).collect::<Vec<_>>(),
+    });
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -643,6 +1089,9 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
             "requests": state.request_log_total.load(std::sync::atomic::Ordering::Relaxed),
             "failures": state.request_log_failures.load(std::sync::atomic::Ordering::Relaxed),
             "providers_with_keys": providers.len(),
+            "routableProviders": providers.len(),
+            "providerModelPairs": models,
+            "catalogModelIds": crate::model_catalog::model_count(),
             "providers_with_keys_scope": "routable providers: keyed, OAuth, local/base-url connections, and the keyless OpenCode free lane (hasKey stays false for keyless rows in /v1/providers)",
             "models": models,
             "models_scope": "sum of per-provider model rosters over routable providers (provider/model pairs; excludes auto/* combos, so it differs from the /v1/models list length by design)",
@@ -677,32 +1126,7 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
                 "oldest_ts_ms": audit_oldest,
                 "newest_ts_ms": audit_newest,
             },
-            "circuits": {
-                "tracked_connections": tracked.len(),
-                "in_flight": tracked.iter().map(|(_, n, _)| (*n).max(0)).sum::<i64>(),
-                "cooling_connections": cooling.len(),
-                "open_breakers": cooling.iter().filter(|r| r.breaker_remaining_ms > 0).count(),
-                "model_cooldowns": count_kind("model-cooldown"),
-                "account_model_cooldowns": count_kind("account-model-cooldown"),
-                "model_bans": count_kind("model-ban"),
-                "cooling": cooling.iter().map(|r| serde_json::json!({
-                    "provider": r.provider,
-                    "connection_id": r.connection_id,
-                    "account_label": label(&r.connection_id),
-                    "cooldown_remaining_ms": r.cooldown_remaining_ms,
-                    "breaker_remaining_ms": r.breaker_remaining_ms,
-                    "backoff_level": r.backoff_level,
-                    "in_flight": r.in_flight,
-                })).collect::<Vec<_>>(),
-                "model_cooling": model_cooling.iter().map(|r| serde_json::json!({
-                    "provider": r.provider,
-                    "model": r.model,
-                    "kind": r.kind,
-                    "connection_id": r.connection_id,
-                    "account_label": label(&r.connection_id),
-                    "cooldown_remaining_ms": r.cooldown_remaining_ms,
-                })).collect::<Vec<_>>(),
-            },
+            "circuits": circuits,
         })),
     )
         .into_response()
@@ -752,13 +1176,14 @@ pub async fn logs(
     }
     let limit: usize = q.parse("limit").unwrap_or(100).clamp(1, 1000);
     let offset: usize = q.parse("offset").unwrap_or(0);
-    let cursor_raw = q.get("cursor").filter(|c| !c.is_empty()).map(str::to_string);
+    let cursor_raw = q
+        .get("cursor")
+        .filter(|c| !c.is_empty())
+        .map(str::to_string);
     let cursor = match &cursor_raw {
         Some(raw) => match crate::history::LogCursor::decode(raw) {
             Some(cursor) => Some(cursor),
-            None => {
-                return crate::errors::ApiError::new(400, "invalid cursor").into()
-            }
+            None => return crate::errors::ApiError::new(400, "invalid cursor").into(),
         },
         None => None,
     };
@@ -779,8 +1204,7 @@ pub async fn logs(
         {
             Ok(merged) => merged,
             Err(e) => {
-                return crate::errors::ApiError::new(500, format!("logs query failed: {e}"))
-                    .into()
+                return crate::errors::ApiError::new(500, format!("logs query failed: {e}")).into();
             }
         };
     let total = merged.total;
@@ -791,13 +1215,21 @@ pub async fn logs(
     } else {
         let page: Vec<_> = merged.rows.into_iter().skip(offset).take(limit).collect();
         let has_more = offset.saturating_add(page.len()) < total;
-        let next_offset = if has_more { Some(offset + page.len()) } else { None };
+        let next_offset = if has_more {
+            Some(offset + page.len())
+        } else {
+            None
+        };
         (page, has_more, next_offset)
     };
     let returned = page.len();
     let next_cursor = if has_more {
         page.last().map(|e| {
-            crate::history::LogCursor { ts_ms: e.ts_ms, id: e.id.clone() }.encode()
+            crate::history::LogCursor {
+                ts_ms: e.ts_ms,
+                id: e.id.clone(),
+            }
+            .encode()
         })
     } else {
         None
@@ -837,10 +1269,7 @@ impl Query {
         if let Some(q) = uri.query() {
             for kv in q.split('&') {
                 if let Some((k, v)) = kv.split_once('=') {
-                    m.insert(
-                        k.to_string(),
-                        crate::percent_decode(v, true),
-                    );
+                    m.insert(k.to_string(), crate::percent_decode(v, true));
                 }
             }
         }
@@ -893,20 +1322,30 @@ impl Query {
         None
     }
     pub fn has(&self, k: &str) -> bool {
-        self.0.get(k).map(|v| v != "false" && v != "0").unwrap_or(false)
+        self.0
+            .get(k)
+            .map(|v| v != "false" && v != "0")
+            .unwrap_or(false)
     }
     /// Comma-separated facet values (`provider=a,b`): trimmed, empties
     /// dropped, so a single legacy value parses as a one-element list.
     pub fn list(&self, k: &str) -> Vec<&str> {
         self.get(k)
-            .map(|v| v.split(',').map(str::trim).filter(|v| !v.is_empty()).collect())
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .collect()
+            })
             .unwrap_or_default()
     }
     pub fn list_parse<T: std::str::FromStr>(&self, k: &str) -> Vec<T> {
-        self.list(k).into_iter().filter_map(|v| v.parse().ok()).collect()
+        self.list(k)
+            .into_iter()
+            .filter_map(|v| v.parse().ok())
+            .collect()
     }
 }
-
 
 /// Does this log entry belong to this combo?
 ///
@@ -927,9 +1366,9 @@ pub(crate) fn combo_hit(
     } else {
         entry.model == name
             || models.iter().any(|m| *m == entry.model)
-            || providers.iter().any(|p| {
-                entry.model == *p || entry.model.starts_with(&format!("{p}/"))
-            })
+            || providers
+                .iter()
+                .any(|p| entry.model == *p || entry.model.starts_with(&format!("{p}/")))
     }
 }
 
@@ -962,7 +1401,12 @@ struct LogPredicates {
 
 impl LogPredicates {
     fn from_query(q: &Query) -> Self {
-        let owned = |k: &str| q.list(k).into_iter().map(str::to_string).collect::<Vec<_>>();
+        let owned = |k: &str| {
+            q.list(k)
+                .into_iter()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
         let mut requesters = owned("requester");
         requesters.extend(owned("api_key"));
         let text = q
@@ -981,7 +1425,10 @@ impl LogPredicates {
             accounts: owned("account"),
             requesters,
             models_exact: owned("model_exact"),
-            model: q.get("model").filter(|m| !m.is_empty()).map(str::to_lowercase),
+            model: q
+                .get("model")
+                .filter(|m| !m.is_empty())
+                .map(str::to_lowercase),
             q_tokens: if short_token { Vec::new() } else { tokens },
             q_phrase: if short_token { text } else { None },
             statuses: q.list_parse("status"),
@@ -1013,9 +1460,7 @@ impl LogPredicates {
             // are not pushed out of a newest-N window by unrelated
             // traffic.
             "combo" => bucket_match(e.combo.as_deref(), "(none)", &self.combos),
-            "endpoint" => {
-                bucket_match(Some(e.endpoint.as_str()), "(unknown)", &self.endpoints)
-            }
+            "endpoint" => bucket_match(Some(e.endpoint.as_str()), "(unknown)", &self.endpoints),
             "status_class" => {
                 (self.statuses.is_empty() || self.statuses.contains(&e.status))
                     && (self.classes.is_empty() || self.classes.contains(&(e.status / 100)))
@@ -1044,7 +1489,10 @@ impl LogPredicates {
             // concrete model that served as `routed_model`;
             // searching for either must find the row.
             if !e.model.to_lowercase().contains(model)
-                && !e.routed_model.as_deref().is_some_and(|r| r.to_lowercase().contains(model))
+                && !e
+                    .routed_model
+                    .as_deref()
+                    .is_some_and(|r| r.to_lowercase().contains(model))
             {
                 return false;
             }
@@ -1090,7 +1538,9 @@ impl LogPredicates {
 
     fn matches(&self, e: &crate::state::RequestLogEntry) -> bool {
         self.non_dim_ok(e)
-            && crate::history::LOG_FACET_DIMS.iter().all(|dim| self.dim_ok(e, dim))
+            && crate::history::LOG_FACET_DIMS
+                .iter()
+                .all(|dim| self.dim_ok(e, dim))
     }
 }
 
@@ -1103,7 +1553,12 @@ fn filter_logs(
     limit: usize,
 ) -> Vec<crate::state::RequestLogEntry> {
     let predicates = LogPredicates::from_query(q);
-    entries.iter().filter(|e| predicates.matches(e)).take(limit).cloned().collect()
+    entries
+        .iter()
+        .filter(|e| predicates.matches(e))
+        .take(limit)
+        .cloned()
+        .collect()
 }
 
 /// One row's bucket label for a facet dimension. Absent dimensions
@@ -1123,7 +1578,11 @@ fn facet_dim_value(e: &crate::state::RequestLogEntry, dim: &str) -> String {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "(none)".into()),
         "endpoint" => {
-            if e.endpoint.is_empty() { "(unknown)".into() } else { e.endpoint.clone() }
+            if e.endpoint.is_empty() {
+                "(unknown)".into()
+            } else {
+                e.endpoint.clone()
+            }
         }
         "status_class" => format!("{}xx", e.status / 100),
         "model" => e
@@ -1142,7 +1601,13 @@ fn facet_dim_value(e: &crate::state::RequestLogEntry, dim: &str) -> String {
             .clone()
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| "(no key)".into()),
-        _ => if e.stream { "true".into() } else { "false".into() },
+        _ => {
+            if e.stream {
+                "true".into()
+            } else {
+                "false".into()
+            }
+        }
     }
 }
 
@@ -1193,12 +1658,22 @@ fn logs_page(
         entries.iter().filter(|e| predicates.matches(e)).collect();
     let total = matched.len();
     let facets = facet_json(facet_maps_excluding(entries, &predicates), q);
-    let page = matched.into_iter().skip(offset).take(limit).cloned().collect();
+    let page = matched
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .cloned()
+        .collect();
     (page, total, facets)
 }
 
 fn log_filter(q: &Query) -> crate::history::LogFilter {
-    let owned = |k: &str| q.list(k).into_iter().map(str::to_string).collect::<Vec<_>>();
+    let owned = |k: &str| {
+        q.list(k)
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
     let mut requesters = owned("requester");
     requesters.extend(owned("api_key"));
     crate::history::LogFilter {
@@ -1208,7 +1683,10 @@ fn log_filter(q: &Query) -> crate::history::LogFilter {
         accounts: owned("account"),
         requesters,
         models_exact: owned("model_exact"),
-        model: q.get("model").filter(|m| !m.is_empty()).map(str::to_lowercase),
+        model: q
+            .get("model")
+            .filter(|m| !m.is_empty())
+            .map(str::to_lowercase),
         q: q.get("q")
             .filter(|t| !t.trim().is_empty())
             .map(|t| t.trim().to_lowercase()),
@@ -1241,8 +1719,7 @@ fn facet_json(maps: FacetMaps, q: &Query) -> serde_json::Value {
     let mut out = serde_json::Map::new();
     for (dim, map) in maps {
         let distinct = map.values().filter(|c| **c > 0).count();
-        let mut rows: Vec<(String, u64)> =
-            map.into_iter().filter(|(_, c)| *c > 0).collect();
+        let mut rows: Vec<(String, u64)> = map.into_iter().filter(|(_, c)| *c > 0).collect();
         rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let search = facet_q
             .as_deref()
@@ -1296,8 +1773,11 @@ fn merged_logs(
     let ring = state.request_log_snapshot(LOG_SCAN_MAX);
     let scanned = ring.len();
     let predicates = LogPredicates::from_query(q);
-    let ring_matched: Vec<crate::state::RequestLogEntry> =
-        ring.iter().filter(|e| predicates.matches(e)).cloned().collect();
+    let ring_matched: Vec<crate::state::RequestLogEntry> = ring
+        .iter()
+        .filter(|e| predicates.matches(e))
+        .cloned()
+        .collect();
     let ring_count = ring_matched.len();
     // Candidate rows are the matched set after the cursor; counts
     // above stay whole-set. Each source contributes at most `fetch`
@@ -1410,8 +1890,11 @@ fn merged_logs(
         .cloned()
         .collect();
     let dup_total = dup_full.len();
-    let dup_ids: std::collections::HashSet<&str> =
-        dup_full.iter().map(|e| e.id.as_str()).filter(|id| !id.is_empty()).collect();
+    let dup_ids: std::collections::HashSet<&str> = dup_full
+        .iter()
+        .map(|e| e.id.as_str())
+        .filter(|id| !id.is_empty())
+        .collect();
     let mut dup_keys: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for e in &dup_full {
         if let Ok(key) = serde_json::to_string(e) {
@@ -1424,16 +1907,16 @@ fn merged_logs(
         let is_dup = cutoff.is_some_and(|c| entry.ts_ms == c)
             && (dup_ids.contains(entry.id.as_str())
                 || serde_json::to_string(&entry)
-                .ok()
-                .and_then(|key| dup_keys.get_mut(&key))
-                .is_some_and(|count| {
-                    if *count > 0 {
-                        *count -= 1;
-                        true
-                    } else {
-                        false
-                    }
-                }));
+                    .ok()
+                    .and_then(|key| dup_keys.get_mut(&key))
+                    .is_some_and(|count| {
+                        if *count > 0 {
+                            *count -= 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }));
         if !is_dup {
             durable_rows.push(entry);
         }
@@ -1459,7 +1942,11 @@ fn merged_logs(
     // exclude-own counts and subtract the boundary twins each
     // dimension's exclude set double-counts.
     add_maps(&mut maps, facet_maps_excluding(&ring, &predicates), 1);
-    add_maps(&mut maps, facet_maps_excluding(&dup_boundary, &predicates), -1);
+    add_maps(
+        &mut maps,
+        facet_maps_excluding(&dup_boundary, &predicates),
+        -1,
+    );
     let mut rows = ring_candidates;
     rows.extend(durable_rows);
     rows.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms).then_with(|| b.id.cmp(&a.id)));
@@ -1502,16 +1989,19 @@ pub async fn logs_export(
         }
     }
     let format = q.get("format").unwrap_or("json").to_string();
-    let rows = match tokio::task::spawn_blocking(move || merged_logs(&state, &q, limit, None).rows).await
+    let rows = match tokio::task::spawn_blocking(move || merged_logs(&state, &q, limit, None).rows)
+        .await
     {
         Ok(rows) => rows,
         Err(e) => {
             tracing::warn!(error = %e, "logs export failed");
-            return crate::errors::ApiError::new(500, "logs export failed").into()
+            return crate::errors::ApiError::new(500, "logs export failed").into();
         }
     };
     if format == "csv" {
-        let mut out = String::from("id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream,is_fallback\n");
+        let mut out = String::from(
+            "id,request_id,ts_ms,model,combo,routed_model,provider,status,latency_ms,prompt_tokens,completion_tokens,tokens_saved,compressed,stream,is_fallback\n",
+        );
         for r in &rows {
             out.push_str(&format!(
                 "{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
@@ -1528,7 +2018,8 @@ pub async fn logs_export(
                 r.tokens_saved,
                 r.compressed,
                 r.stream,
-                r.is_fallback.map_or("", |v| if v { "true" } else { "false" })
+                r.is_fallback
+                    .map_or("", |v| if v { "true" } else { "false" })
             ));
         }
         return (
@@ -1591,24 +2082,19 @@ pub async fn stats_providers(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     let cache_key = format!("stats-providers:{}", range.label);
-    let body = cached_dashboard_body(
-        state,
-        cache_key,
-        &STATS_PROVIDERS_COMPUTE_LOCK,
-        move |st| stats_providers_body(st, &range),
-    )
+    let body = cached_dashboard_body(state, cache_key, &STATS_PROVIDERS_COMPUTE_LOCK, move |st| {
+        stats_providers_body(st, &range)
+    })
     .await;
     cached_json(body)
 }
 
 fn stats_providers_body(state: &AppState, range: &AnalyticsRange) -> serde_json::Value {
     // provider -> (requests, errors, latency sum, prompt tokens, completion tokens)
-    let mut agg: std::collections::BTreeMap<String, (u64, u64, u64, u64, i64)> = std::collections::BTreeMap::new();
-    let (durable, ring_only) = analytics_fold(
-        state,
-        range,
-        crate::server::security::now_ms(),
-        &mut |e| {
+    let mut agg: std::collections::BTreeMap<String, (u64, u64, u64, u64, i64)> =
+        std::collections::BTreeMap::new();
+    let (durable, ring_only) =
+        analytics_fold(state, range, crate::server::security::now_ms(), &mut |e| {
             let a = agg
                 .entry(e.provider.unwrap_or("(unrouted)").to_string())
                 .or_insert((0, 0, 0, 0, 0));
@@ -1617,10 +2103,11 @@ fn stats_providers_body(state: &AppState, range: &AnalyticsRange) -> serde_json:
                 a.1 += 1;
             }
             a.2 += e.latency_ms;
-            a.3 += e.prompt_tokens;
-            a.4 += e.completion_tokens as i64;
-        },
-    );
+            if e.status < 400 {
+                a.3 += e.prompt_tokens;
+                a.4 += e.completion_tokens as i64;
+            }
+        });
     let sampled = durable + ring_only;
     let live: HashMap<String, _> = state
         .provider_runtime_snapshot()
@@ -1634,11 +2121,16 @@ fn stats_providers_body(state: &AppState, range: &AnalyticsRange) -> serde_json:
             "provider": name,
             "requests": requests,
             "errors": errors,
-            "success_rate": if requests > 0 { ((requests - errors) as f64 / requests as f64 * 100.0).round() } else { 0.0 },
+            "success_rate": success_rate_pct(requests, errors),
             "avg_latency_ms": lat_sum.checked_div(requests).unwrap_or(0),
             "prompt_tokens": tin,
             "completion_tokens": tout,
             "cooldown_ms": rt.map(|p| p.cooldown_ms).unwrap_or(0),
+            "cooldown_reason": rt.and_then(|p| p.cooldown_reason.clone()),
+            "cooldown_scope": rt.and_then(|p| p.cooldown_scope.clone()),
+            "cooldown_model": rt.and_then(|p| p.cooldown_model.clone()),
+            "cooling_accounts": rt.map(|p| p.cooling_accounts).unwrap_or(0),
+            "account_count": rt.map(|p| p.account_count).unwrap_or(0),
             "in_flight": rt.map(|p| p.in_flight).unwrap_or(0),
             "has_key": rt.map(|p| p.has_key).unwrap_or(false),
             "format": rt.map(|p| p.format.clone()).unwrap_or_else(|| "unknown".into()),
@@ -1760,12 +2252,7 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                 if combo_name != &c.name {
                     continue;
                 }
-                by_model.push((
-                    model.clone(),
-                    agg.requests,
-                    agg.errors,
-                    agg.latency_total,
-                ));
+                by_model.push((model.clone(), agg.requests, agg.errors, agg.latency_total));
             }
 
             // Legacy rows: written before entries carried `combo`, so the
@@ -1774,19 +2261,20 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                 .iter()
                 .filter(|e| !e.combo_known && combo_hit(e, &c.name, &c.providers, &c.models))
             {
-                let Some(rm) = e.routed_model.as_deref() else { continue };
+                let Some(rm) = e.routed_model.as_deref() else {
+                    continue;
+                };
                 match by_model.iter_mut().find(|(m, _, _, _)| m == rm) {
                     Some((_, n, err, t)) => {
                         *n += 1;
-                        if e.status >= 400 { *err += 1; }
+                        if e.status >= 400 {
+                            *err += 1;
+                        }
                         *t += e.latency_ms;
                     }
-                    None => by_model.push((
-                        rm.to_string(),
-                        1,
-                        u64::from(e.status >= 400),
-                        e.latency_ms,
-                    )),
+                    None => {
+                        by_model.push((rm.to_string(), 1, u64::from(e.status >= 400), e.latency_ms))
+                    }
                 }
             }
 
@@ -1797,12 +2285,14 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
 
             let by_model: Vec<serde_json::Value> = by_model
                 .into_iter()
-                .map(|(model, n, err, t)| serde_json::json!({
-                    "model": model,
-                    "requests": n,
-                    "errors": err,
-                    "avg_latency_ms": if n == 0 { 0 } else { t / n },
-                }))
+                .map(|(model, n, err, t)| {
+                    serde_json::json!({
+                        "model": model,
+                        "requests": n,
+                        "errors": err,
+                        "avg_latency_ms": t.checked_div(n).unwrap_or(0),
+                    })
+                })
                 .collect();
 
             // Live state of every candidate this combo can land on. A combo is
@@ -1816,66 +2306,105 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
             // cursor twice per poll. The guard keeps the read pure.
             let _preview = crate::router::combo::PreviewGuard::enter();
             let resolved_candidates = crate::router::combo::resolve_candidates(&state, &c.name);
-            let model_status: Vec<serde_json::Value> =
-                resolved_candidates
-                    .iter()
-                    .map(|cand| {
-                        let banned = state.circuits.is_model_banned(&cand.provider, &cand.model);
-                        let cooling = state.circuits.is_model_cooling(&cand.provider, &cand.model);
-                        let provider_up = state.circuits.is_available(&cand.provider);
-                        let remaining = if banned {
-                            state.circuits.model_ban_remaining_ms(&cand.provider, &cand.model)
-                        } else {
-                            state.circuits.model_cooldown_remaining_ms(&cand.provider, &cand.model)
-                        };
-                        // A provider that is not in the registry cannot be
-                        // routed at all — dispatch refuses it ("unknown
-                        // provider"). The circuit store defaults to "available"
-                        // for ids it has never seen, so without this check a
-                        // typo'd member reported green and was counted as a
-                        // reachable model while every request against it 503'd.
-                        if !state.registry.contains(&cand.provider) {
-                            return serde_json::json!({
-                                "model": format!("{}/{}", cand.provider, cand.model),
-                                "state": "unknown_provider",
-                                "reachable": false,
-                                "remaining_ms": 0,
-                                "provider_available": false,
-                            });
-                        }
-                        // Order matters. `is_available` is false for both a
-                        // down provider and one at its in-flight cap; a busy
-                        // provider is healthy and still counts as reachable,
-                        // so it gets its own state instead of `provider_down`.
-                        // A down provider's countdown must include the
-                        // provider-level cooldown too — the model-level figure
-                        // alone is 0 exactly when the operator needs to know
-                        // when it comes back.
-                        let saturated = state.circuits.is_saturated(&cand.provider);
-                        let (state_name, reachable, wait) = if !provider_up && saturated {
-                            ("saturated", true, 0)
-                        } else if !provider_up {
-                            (
-                                "provider_down",
-                                false,
-                                remaining.max(state.circuits.cooldown_remaining_ms(&cand.provider)),
-                            )
-                        } else if banned {
-                            ("banned", false, remaining)
-                        } else if cooling {
-                            ("cooldown", false, remaining)
-                        } else {
-                            ("available", true, 0)
-                        };
-                        serde_json::json!({
+            let model_status: Vec<serde_json::Value> = resolved_candidates
+                .iter()
+                .map(|cand| {
+                    if !state.registry.contains(&cand.provider) {
+                        return serde_json::json!({
                             "model": format!("{}/{}", cand.provider, cand.model),
-                            "state": state_name,
-                            "reachable": reachable,
-                            "remaining_ms": if reachable { 0 } else { wait.max(0) },
-                            "provider_available": provider_up,
-                        })
+                            "state": "unknown_provider",
+                            "reachable": false,
+                            "remaining_ms": 0,
+                            "provider_available": false,
+                            "pinnedConnectionId": cand.pinned_connection_id,
+                            "allowedConnectionIds": cand.allowed_connection_ids,
+                            "cooldownReason": "unknown-provider",
+                            "cooldownScope": "provider",
+                            "accounts": [],
+                        });
+                    }
+                    // THE lane truth, same verdict dispatch/skip/
+                    // ordering judge: account rows aggregate each
+                    // identity's lanes to its best lane verdict.
+                    let truth = crate::router::combo::candidate_truth(state, cand);
+                    let banned = truth
+                        .lanes
+                        .iter()
+                        .any(|lane| lane.components.iter().any(|c| c.reason == "model-banned"));
+                    let reachable = truth.serviceable();
+                    let mut account_rows: Vec<serde_json::Value> = Vec::new();
+                    let mut identities: Vec<Option<String>> = Vec::new();
+                    for lane in &truth.lanes {
+                        if !identities.contains(&lane.lane.connection_id) {
+                            identities.push(lane.lane.connection_id.clone());
+                        }
+                    }
+                    for identity in &identities {
+                        let verdict = truth
+                            .lanes
+                            .iter()
+                            .filter(|lane| &lane.lane.connection_id == identity)
+                            .min_by_key(|lane| (!lane.serviceable(), lane.freeing_key()))
+                            .expect("identity has a lane")
+                            .lane_wait();
+                        let lane_reachable = verdict.reason.is_none();
+                        account_rows.push(serde_json::json!({
+                            "connectionId": identity,
+                            "state": if lane_reachable { "available" } else { "cooldown" },
+                            "reachable": lane_reachable,
+                            "remaining_ms": verdict.wait_ms,
+                            "cooldownReason": verdict.reason,
+                            "cooldownScope": verdict.scope,
+                        }));
+                    }
+                    let earliest = truth.earliest_lane().map(|lane| lane.lane_wait());
+                    let (state_name, wait, reason, scope) = if reachable {
+                        ("available", 0, None, None)
+                    } else if cand.quota_only {
+                        (
+                            "unavailable",
+                            0,
+                            Some("quota-only-held".to_string()),
+                            Some("candidate".to_string()),
+                        )
+                    } else if truth.lanes.is_empty() {
+                        (
+                            "unavailable",
+                            0,
+                            truth.no_lane_reason.clone(),
+                            Some("account".to_string()),
+                        )
+                    } else if banned {
+                        let verdict = earliest.expect("banned candidate has a lane verdict");
+                        (
+                            "banned",
+                            verdict.wait_ms,
+                            verdict.reason.map(str::to_string),
+                            verdict.scope.map(str::to_string),
+                        )
+                    } else {
+                        let verdict = earliest.expect("blocked candidate has a lane verdict");
+                        (
+                            "cooldown",
+                            verdict.wait_ms,
+                            verdict.reason.map(str::to_string),
+                            verdict.scope.map(str::to_string),
+                        )
+                    };
+                    serde_json::json!({
+                        "model": format!("{}/{}", cand.provider, cand.model),
+                        "state": state_name,
+                        "reachable": reachable,
+                        "remaining_ms": if reachable { 0 } else { wait.max(0) },
+                        "provider_available": reachable,
+                        "pinnedConnectionId": cand.pinned_connection_id,
+                        "allowedConnectionIds": cand.allowed_connection_ids,
+                        "cooldownReason": reason,
+                        "cooldownScope": scope,
+                        "accounts": account_rows,
                     })
-                    .collect();
+                })
+                .collect();
             serde_json::json!({
                 "combo": c.name,
                 "strategy": c.strategy.clone().unwrap_or_else(|| "priority".into()),
@@ -1890,7 +2419,7 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                     .collect::<Vec<String>>(),
                 "requests": requests,
                 "errors": errors,
-                "success_rate": if requests == 0 { 0.0 } else { (((requests - errors) as f64 / requests as f64) * 100.0).round() },
+                "success_rate": success_rate_pct(requests, errors),
                 "avg_latency_ms": if requests == 0 { 0 } else { lat / requests },
                 "by_model": by_model,
                 "model_status": model_status,
@@ -1926,7 +2455,10 @@ fn audit_facets_ring(
 ) -> crate::history::AuditFacets {
     let actions = q.list("action");
     let ok = q.get("ok").map(|v| v == "true" || v == "1");
-    let text = q.get("q").filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_lowercase());
+    let text = q
+        .get("q")
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| t.trim().to_lowercase());
     let mut action: std::collections::HashMap<String, u64> = Default::default();
     let mut ok_counts: std::collections::HashMap<String, u64> = Default::default();
     for e in entries {
@@ -1966,13 +2498,24 @@ fn audit_page(
 ) -> (Vec<crate::state::AuditEntry>, usize) {
     let actions = q.list("action");
     let ok = q.get("ok").map(|v| v == "true" || v == "1");
-    let text = q.get("q").filter(|t| !t.trim().is_empty()).map(|t| t.trim().to_lowercase());
+    let text = q
+        .get("q")
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| t.trim().to_lowercase());
     let matched: Vec<&crate::state::AuditEntry> = entries
         .iter()
         .filter(|e| audit_matches(e, &actions, ok, text.as_deref()))
         .collect();
     let total = matched.len();
-    (matched.into_iter().skip(offset).take(limit).cloned().collect(), total)
+    (
+        matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .cloned()
+            .collect(),
+        total,
+    )
 }
 
 /// `GET /v1/audit` — management-action audit log (parity: audit-log page).
@@ -2001,26 +2544,21 @@ pub async fn audit(
     let ring_entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY).len();
     let actions = q.list("action");
     let ok = q.get("ok").map(|v| v == "true" || v == "1");
-    let (page, total, source, facets) = match state.audit_page(
-        &actions,
-        ok,
-        q.get("q"),
-        offset,
-        limit,
-    ) {
-        Some((page, total)) => {
-            let facets = state
-                .audit_facets(&actions, ok, q.get("q"))
-                .unwrap_or_default();
-            (page, total, "sqlite", facets)
-        }
-        None => {
-            let entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY);
-            let (page, total) = audit_page(&entries, &q, offset, limit);
-            let facets = audit_facets_ring(&entries, &q);
-            (page, total, "ring", facets)
-        }
-    };
+    let (page, total, source, facets) =
+        match state.audit_page(&actions, ok, q.get("q"), offset, limit) {
+            Some((page, total)) => {
+                let facets = state
+                    .audit_facets(&actions, ok, q.get("q"))
+                    .unwrap_or_default();
+                (page, total, "sqlite", facets)
+            }
+            None => {
+                let entries = state.audit_snapshot(crate::state::AUDIT_LOG_CAPACITY);
+                let (page, total) = audit_page(&entries, &q, offset, limit);
+                let facets = audit_facets_ring(&entries, &q);
+                (page, total, "ring", facets)
+            }
+        };
     let returned = page.len();
     let has_more = offset.saturating_add(returned) < total;
     (
@@ -2176,12 +2714,21 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
             a.iter()
                 .map(|p| {
                     let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                    let matching: Vec<_> =
-                        connections.iter().filter(|c| c.provider == id).collect();
+                    let canonical_id = crate::registry::resolve_provider_alias(id).unwrap_or(id);
+                    let matching: Vec<_> = connections
+                        .iter()
+                        .filter(|c| c.provider == id || c.provider == canonical_id)
+                        .collect();
                     let conn = matching.first();
-                    let live = runtime.iter().find(|r| r.id == id || r.id.ends_with(&format!("-{id}")));
+                    let live = runtime
+                        .iter()
+                        .find(|r| r.id == id || r.id.ends_with(&format!("-{id}")));
                     let has_key = live.map(|l| l.has_key).unwrap_or(false)
-                        || matching.iter().any(|c| c.api_key.is_some() || c.oauth.access_token.is_some() || c.oauth.refresh_token.is_some());
+                        || matching.iter().any(|c| {
+                            c.api_key.is_some()
+                                || c.oauth.access_token.is_some()
+                                || c.oauth.refresh_token.is_some()
+                        });
                     let total = matching.len();
                     let connected = matching.iter().filter(|c| c.enabled).count();
                     let all_disabled = total > 0 && connected == 0;
@@ -2203,13 +2750,12 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                         state.registry.models_for(id)
                     };
                     let mut v = p.clone();
-                    if crate::oauth::is_subscription_provider(id) {
+                    if crate::oauth::is_subscription_provider(canonical_id) {
                         v["category"] = serde_json::json!("oauth");
                         v["auth"] = serde_json::json!("oauth");
                     }
-                    v["prefix"] = serde_json::json!(
-                        state.provider_prefixes.prefix_for_known(id, &known_ids)
-                    );
+                    v["prefix"] =
+                        serde_json::json!(state.provider_prefixes.prefix_for_known(id, &known_ids));
                     v["defaultPrefix"] = serde_json::json!(
                         state.provider_prefixes.default_prefix_known(id, &known_ids)
                     );
@@ -2220,22 +2766,40 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                     if let Some(obj) = v.as_object_mut() {
                         obj.remove("serviceKinds");
                     }
-                    v["capabilityTags"] = serde_json::json!(
-                        crate::server::capability_tags::capability_tags_visible(
+                    v["capabilityTags"] =
+                        serde_json::json!(crate::server::capability_tags::capability_tags_visible(
                             state,
                             id,
                             Some(p),
                             &models,
                             None,
                             total > 0,
-                        )
-                    );
+                        ));
+                    v["canonicalId"] = serde_json::json!(canonical_id);
                     {
                         let reg = state.registry.get(id);
-                        v["baseUrl"] = serde_json::json!(reg.as_ref().map(|e| e.base_url.clone()).filter(|b| !b.is_empty()));
-                        v["requiresBaseUrl"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.requires_base_url));
+                        let raw_base = reg
+                            .as_ref()
+                            .map(|e| e.base_url.clone())
+                            .filter(|b| !b.is_empty());
+                        let placeholder = reg.as_ref().is_some_and(|e| e.requires_base_url)
+                            || raw_base
+                                .as_deref()
+                                .is_some_and(|b| !crate::config::is_usable_base_url(b));
+                        v["baseUrl"] = serde_json::json!(if placeholder { None } else { raw_base });
+                        v["exampleBaseUrl"] = serde_json::json!(
+                            placeholder
+                                .then(|| { crate::registry::example_base_url(canonical_id) })
+                        );
+                        v["requiresBaseUrl"] =
+                            serde_json::json!(reg.as_ref().is_some_and(|e| e.requires_base_url));
                         v["isLocal"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.is_local));
-                        v["keyRequired"] = match reg.as_ref() { None => serde_json::Value::Null, Some(e) => serde_json::json!(e.auth_type != crate::registry::AuthType::Local) };
+                        v["keyRequired"] = match reg.as_ref() {
+                            None => serde_json::Value::Null,
+                            Some(e) => {
+                                serde_json::json!(e.auth_type != crate::registry::AuthType::Local)
+                            }
+                        };
                         // Honest seed classification: zero-model
                         // providers are probe-able hints, catalog-only
                         // rows are directory entries, neither fakes a
@@ -2252,9 +2816,18 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                     v["connected"] = serde_json::json!(connected > 0);
                     v["hasKey"] = serde_json::json!(has_key);
                     v["cooldownMs"] = serde_json::json!(cooldown_ms);
+                    v["cooldownReason"] =
+                        serde_json::json!(live.and_then(|l| l.cooldown_reason.clone()));
+                    v["coolingAccounts"] =
+                        serde_json::json!(live.map(|l| l.cooling_accounts).unwrap_or(0));
+                    v["accountCount"] =
+                        serde_json::json!(live.map(|l| l.account_count).unwrap_or(0));
+                    v["comboUsage"] = combo_usage_json(state, id, None);
                     v["inFlight"] = serde_json::json!(live.map(|l| l.in_flight).unwrap_or(0));
                     v["connectionId"] = serde_json::json!(conn.map(|c| c.id.clone()));
-                    v["connectionIds"] = serde_json::json!(matching.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
+                    v["connectionIds"] = serde_json::json!(
+                        matching.iter().map(|c| c.id.clone()).collect::<Vec<_>>()
+                    );
                     v["enabled"] = serde_json::json!(conn.map(|c| c.enabled).unwrap_or(false));
                     v["models"] = serde_json::json!(models);
                     // Original `getProviderStats` shape for ProviderCard.
@@ -2342,7 +2915,9 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
 fn provider_category_of(catalog: &serde_json::Value, id: &str) -> Option<String> {
     catalog.as_array()?.iter().find_map(|p| {
         if p.get("id").and_then(|v| v.as_str()) == Some(id) {
-            p.get("category").and_then(|v| v.as_str()).map(str::to_string)
+            p.get("category")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
         } else {
             None
         }
@@ -2375,18 +2950,28 @@ pub async fn providers_test_batch(
         Err(e) => return crate::errors::ApiError::new(400, e).into(),
     };
     let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("all");
-    let provider_id = body.get("providerId").and_then(|p| p.as_str()).unwrap_or_default();
+    let provider_id = body
+        .get("providerId")
+        .and_then(|p| p.as_str())
+        .unwrap_or_default();
     let wanted_ids: std::collections::HashSet<String> = body
         .get("connectionIds")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
         .unwrap_or_default();
     let catalog = provider_catalog_value();
     let all = state.provider_connections.all_unmasked();
     // mode=selected reaches explicit ids (even disabled); every other mode
     // tests enabled connections only (original semantics).
     let mut targets: Vec<_> = if mode == "selected" {
-        all.iter().filter(|c| wanted_ids.contains(&c.id)).cloned().collect()
+        all.iter()
+            .filter(|c| wanted_ids.contains(&c.id))
+            .cloned()
+            .collect()
     } else {
         all.iter().filter(|c| c.enabled).cloned().collect()
     };
@@ -2474,7 +3059,12 @@ pub async fn providers_test_batch(
             crate::server::admin::probe_connection(&state, conn).await;
         if let Some(entry) = state.registry.get(&conn.provider) {
             crate::server::admin::record_test_verdict(
-                &state, conn, ok, &detail, verdict, entry.auth_type,
+                &state,
+                conn,
+                ok,
+                &detail,
+                verdict,
+                entry.auth_type,
             );
         }
         let dtype = if ok {
@@ -2483,7 +3073,10 @@ pub async fn providers_test_batch(
             serde_json::json!({"type": "not_proven"})
         } else if detail.to_lowercase().contains("security policy") {
             serde_json::json!({"type": "egress_blocked"})
-        } else if detail.contains("401") || detail.contains("403") || detail.to_lowercase().contains("auth") {
+        } else if detail.contains("401")
+            || detail.contains("403")
+            || detail.to_lowercase().contains("auth")
+        {
             serde_json::json!({"type": "upstream_auth_error"})
         } else if detail.contains("429") || detail.to_lowercase().contains("rate") {
             serde_json::json!({"type": "upstream_rate_limited"})
@@ -2505,7 +3098,10 @@ pub async fn providers_test_batch(
             "statusCode": null,
         }));
     }
-    let passed = results.iter().filter(|r| r["valid"].as_bool().unwrap_or(false)).count();
+    let passed = results
+        .iter()
+        .filter(|r| r["valid"].as_bool().unwrap_or(false))
+        .count();
     let total = results.len();
     state.audit(
         "provider_connection.test_batch",
@@ -2534,7 +3130,6 @@ fn chrono_now() -> String {
         .unwrap_or(0);
     format!("{secs}")
 }
-
 
 /// Models shown on the Free Tiers page: only models that are actually free.
 ///
@@ -2624,10 +3219,19 @@ pub async fn free_tiers(
                 &merged_free,
                 id,
                 models,
-                if matching.is_empty() { &catalog_free } else { &empty },
+                if matching.is_empty() {
+                    &catalog_free
+                } else {
+                    &empty
+                },
             );
             *by_category
-                .entry(p.get("category").and_then(|v| v.as_str()).unwrap_or("apikey").to_string())
+                .entry(
+                    p.get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("apikey")
+                        .to_string(),
+                )
                 .or_default() += 1;
             tiers.push(serde_json::json!({
                 "provider": id,
@@ -2651,11 +3255,16 @@ pub async fn free_tiers(
         (b["connected"].as_bool().unwrap_or(false))
             .cmp(&a["connected"].as_bool().unwrap_or(false))
             .then_with(|| {
-                a["provider"].as_str().unwrap_or_default()
+                a["provider"]
+                    .as_str()
+                    .unwrap_or_default()
                     .cmp(b["provider"].as_str().unwrap_or_default())
             })
     });
-    let connected = tiers.iter().filter(|t| t["connected"].as_bool().unwrap_or(false)).count();
+    let connected = tiers
+        .iter()
+        .filter(|t| t["connected"].as_bool().unwrap_or(false))
+        .count();
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -2702,7 +3311,12 @@ pub async fn provider_connections_test_all(
             crate::server::admin::probe_connection(&state, &conn).await;
         if let Some(entry) = state.registry.get(&conn.provider) {
             crate::server::admin::record_test_verdict(
-                &state, &conn, ok, &detail, verdict, entry.auth_type,
+                &state,
+                &conn,
+                ok,
+                &detail,
+                verdict,
+                entry.auth_type,
             );
         }
         results.push(serde_json::json!({
@@ -2711,7 +3325,11 @@ pub async fn provider_connections_test_all(
             "latency_ms": latency, "detail": detail,
         }));
     }
-    state.audit("provider_connection.test_all", format!("{} probed", results.len()), true);
+    state.audit(
+        "provider_connection.test_all",
+        format!("{} probed", results.len()),
+        true,
+    );
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({ "results": results })),
@@ -2733,7 +3351,9 @@ pub async fn provider_connections_import(
     let _gate = crate::server::admin::gate_apply_lock();
     let body: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(e) => return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into(),
+        Err(e) => {
+            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into();
+        }
     };
     let list = body
         .get("connections")
@@ -2748,16 +3368,16 @@ pub async fn provider_connections_import(
     // (An id already in the store is restore/upsert semantics.)
     let mut seen_ids = std::collections::HashSet::new();
     for (i, item) in list.iter().enumerate() {
-        match serde_json::from_value::<crate::server::providers_admin::ProviderConnection>(item.clone()) {
+        match serde_json::from_value::<crate::server::providers_admin::ProviderConnection>(
+            item.clone(),
+        ) {
             Ok(mut conn) => {
                 if conn.provider.is_empty() {
                     errors.push(serde_json::json!({"index": i, "error": "missing provider"}));
                     continue;
                 }
                 if let Some(oauth) = item.get("oauth") {
-                    if let Err(e) =
-                        crate::server::admin::validate_oauth_write_shape(oauth)
-                    {
+                    if let Err(e) = crate::server::admin::validate_oauth_write_shape(oauth) {
                         errors.push(serde_json::json!({"index": i, "error": e}));
                         continue;
                     }
@@ -2806,16 +3426,12 @@ pub async fn provider_connections_import(
                 // spreads) and keeps the stored opt-in only when the
                 // same id already had it for the same endpoint.
                 if conn.allow_internal.is_none() {
-                    conn.allow_internal = Some(
-                        state
-                            .provider_connections
-                            .get(&conn.id)
-                            .is_some_and(|c| {
-                                c.provider == conn.provider
-                                    && c.base_url == conn.base_url
-                                    && c.allow_internal_effective()
-                            }),
-                    );
+                    conn.allow_internal =
+                        Some(state.provider_connections.get(&conn.id).is_some_and(|c| {
+                            c.provider == conn.provider
+                                && c.base_url == conn.base_url
+                                && c.allow_internal_effective()
+                        }));
                 } else {
                     conn.allow_internal_inferred = false;
                 }
@@ -2863,7 +3479,11 @@ pub async fn provider_connections_import(
             Err(e) => errors.push(serde_json::json!({"index": i, "error": e.to_string()})),
         }
     }
-    state.audit("provider_connection.import", format!("imported={imported}"), true);
+    state.audit(
+        "provider_connection.import",
+        format!("imported={imported}"),
+        true,
+    );
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({ "imported": imported, "errors": errors })),
@@ -2896,10 +3516,18 @@ fn parse_analytics_range(raw: Option<&str>) -> Result<AnalyticsRange, String> {
         )
     };
     let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
-        return Ok(AnalyticsRange { label: "all".into(), window_ms: None, read_days: 36_500 });
+        return Ok(AnalyticsRange {
+            label: "all".into(),
+            window_ms: None,
+            read_days: 36_500,
+        });
     };
     if raw.eq_ignore_ascii_case("all") {
-        return Ok(AnalyticsRange { label: "all".into(), window_ms: None, read_days: 36_500 });
+        return Ok(AnalyticsRange {
+            label: "all".into(),
+            window_ms: None,
+            read_days: 36_500,
+        });
     }
     let lower = raw.to_ascii_lowercase();
     if let Some(hours) = lower.strip_suffix('h') {
@@ -3176,7 +3804,8 @@ fn analytics_entries(
 /// `summary.errorCount`, and the hardcoded `byServiceTier` row
 /// ("standard", savings 0) is removed. `byModel` is keyed by
 /// provider+model, `summary.uniqueProviders` is the honest name for the
-/// provider count (`uniqueAccounts` kept as a compat alias, same value),
+/// provider count, `uniqueAccounts` is distinct provider+account pairs
+/// (null account = `unattributedRequests`),
 /// and `errorBreakdown` names every error status `http_<status>`,
 /// 5xx included. No USD cost is
 /// reported: `summary.totalCost` and the per-day/model/provider `cost`
@@ -3203,65 +3832,80 @@ pub async fn usage_analytics(
     };
     let cache_key = format!("usage-analytics:{}", range.label);
     let now_ms = crate::server::security::now_ms();
-    let body = cached_dashboard_body(
-        state,
-        cache_key,
-        &ANALYTICS_COMPUTE_LOCK,
-        move |st| usage_analytics_body(st, &range, now_ms),
-    )
+    let body = cached_dashboard_body(state, cache_key, &ANALYTICS_COMPUTE_LOCK, move |st| {
+        usage_analytics_body(st, &range, now_ms)
+    })
     .await;
     cached_json(body)
 }
 
-fn usage_analytics_body(
-    state: &AppState,
-    range: &AnalyticsRange,
-    now_ms: u128,
-) -> serde_json::Value {
+type AnalyticsByModel = std::collections::BTreeMap<
+    String,
+    std::collections::BTreeMap<String, (u64, u64, u64, u64, u128, u64)>,
+>;
 
-    let mut prompt: u64 = 0;
-    let mut completion: u64 = 0;
-    let mut ok: u64 = 0;
-    let mut lat_sum: u64 = 0;
-    let mut error_count: u64 = 0;
-    let mut models: std::collections::BTreeSet<String> = Default::default();
-    let mut providers: std::collections::BTreeSet<String> = Default::default();
-    // epoch-day -> (requests, prompt, completion, total); formatted to a
-    // date string only for the (few) output buckets, not per entry.
-    let mut daily: std::collections::BTreeMap<i64, (u64, u64, u64, u64)> = Default::default();
-    let mut activity: std::collections::BTreeMap<i64, u64> = Default::default();
-    // provider -> model -> (requests, prompt, completion, total, last ts,
-    // latency sum). Keyed by the pair: the same model name served by two
-    // providers is two rows, not one row credited to whichever provider
-    // was seen first. Nested maps keep the per-row lookup borrowed.
-    type ModelAgg = (u64, u64, u64, u64, u128, u64);
-    let mut by_model: std::collections::BTreeMap<
-        String,
-        std::collections::BTreeMap<String, ModelAgg>,
-    > = Default::default();
-    // provider -> (requests, prompt, completion, total, latency sum, last ts)
-    let mut by_provider: std::collections::BTreeMap<String, (u64, u64, u64, u64, u64, u128)> = Default::default();
-    let mut errors: std::collections::BTreeMap<String, u64> = Default::default();
-    let mut weekly_tokens = [0u64; 7];
-    let mut weekly_counts = [0u64; 7];
-    let mut first_ts: Option<u128> = None;
-    let mut last_ts: Option<u128> = None;
+#[derive(Default)]
+struct AnalyticsAcc {
+    prompt: u64,
+    completion: u64,
+    failed_estimated_prompt: u64,
+    requesters: std::collections::BTreeSet<String>,
+    accounts: std::collections::BTreeSet<String>,
+    unattributed: u64,
+    ok: u64,
+    lat_sum: u64,
+    error_count: u64,
+    models: std::collections::BTreeSet<String>,
+    providers: std::collections::BTreeSet<String>,
+    daily: std::collections::BTreeMap<i64, (u64, u64, u64, u64)>,
+    activity: std::collections::BTreeMap<i64, u64>,
+    by_model: AnalyticsByModel,
+    by_provider: std::collections::BTreeMap<String, (u64, u64, u64, u64, u64, u128)>,
+    errors: std::collections::BTreeMap<String, u64>,
+    weekly_tokens: [u64; 7],
+    weekly_counts: [u64; 7],
+    first_ts: Option<u128>,
+    last_ts: Option<u128>,
+}
 
-    let (durable_count, ring_only_count) =
-        analytics_fold(state, range, now_ms, &mut |e| {
-        prompt += e.prompt_tokens;
-        completion += e.completion_tokens;
-        let total = e.prompt_tokens + e.completion_tokens;
+impl AnalyticsAcc {
+    fn add_row(&mut self, e: &AnalyticsRow) {
+        let counted_prompt = if e.status < 400 { e.prompt_tokens } else { 0 };
+        let counted_completion = if e.status < 400 {
+            e.completion_tokens
+        } else {
+            0
+        };
+        if e.status >= 400 {
+            self.failed_estimated_prompt += e.prompt_tokens;
+        }
+        self.prompt += counted_prompt;
+        self.completion += counted_completion;
+        let total = counted_prompt + counted_completion;
+        if let Some(requester) = e.requester {
+            if requester != "master key" && requester != "dashboard operator" {
+                self.requesters.insert(requester.to_string());
+            }
+        }
+        match e.account {
+            Some(account) if !account.is_empty() => {
+                self.accounts.insert(format!(
+                    "{}\u{1f}{account}",
+                    e.provider.unwrap_or("(unrouted)")
+                ));
+            }
+            _ => self.unattributed += 1,
+        }
         if e.status < 400 {
-            ok += 1;
+            self.ok += 1;
         } else {
             // Every error status names itself, 5xx included: lumping
             // server errors into "unclassified" hid exactly the class
             // the breakdown exists to show.
-            *errors.entry(format!("http_{}", e.status)).or_insert(0) += 1;
-            error_count += 1;
+            *self.errors.entry(format!("http_{}", e.status)).or_insert(0) += 1;
+            self.error_count += 1;
         }
-        lat_sum += e.latency_ms;
+        self.lat_sum += e.latency_ms;
         // Key the breakdown by what actually served. A combo request logs its
         // combo name in `model`, so keying by `model` put all a combo's
         // traffic under one fake model — the same symptom the log/CSV split
@@ -3269,56 +3913,216 @@ fn usage_analytics_body(
         // Borrow keys; clone only on first sight of a model/provider. At
         // 283k entries the per-row clones dominated this loop.
         let served: &str = e.routed_model.unwrap_or(e.model);
-        if !models.contains(served) {
-            models.insert(served.to_string());
+        if !self.models.contains(served) {
+            self.models.insert(served.to_string());
         }
         let provider: &str = e.provider.unwrap_or("(unrouted)");
-        if !providers.contains(provider) {
-            providers.insert(provider.to_string());
+        if !self.providers.contains(provider) {
+            self.providers.insert(provider.to_string());
         }
         let day = (e.ts_ms / 86_400_000) as i64;
-        let d = daily.entry(day).or_insert((0, 0, 0, 0));
+        let d = self.daily.entry(day).or_insert((0, 0, 0, 0));
         d.0 += 1;
-        d.1 += e.prompt_tokens;
-        d.2 += e.completion_tokens;
+        d.1 += counted_prompt;
+        d.2 += counted_completion;
         d.3 += total;
-        *activity.entry(day).or_insert(0) += total;
-        if !by_model.contains_key(provider) {
-            by_model.insert(provider.to_string(), Default::default());
+        *self.activity.entry(day).or_insert(0) += total;
+        if !self.by_model.contains_key(provider) {
+            self.by_model
+                .insert(provider.to_string(), Default::default());
         }
-        let provider_models = by_model.get_mut(provider).expect("just inserted");
+        let provider_models = self.by_model.get_mut(provider).expect("just inserted");
         if !provider_models.contains_key(served) {
             provider_models.insert(served.to_string(), (0, 0, 0, 0, e.ts_ms, 0));
         }
         let m = provider_models.get_mut(served).expect("just inserted");
         m.0 += 1;
-        m.1 += e.prompt_tokens;
-        m.2 += e.completion_tokens;
+        m.1 += counted_prompt;
+        m.2 += counted_completion;
         m.3 += total;
         m.4 = m.4.max(e.ts_ms);
         // True mean below: (avg + next) / 2 is an exponential decay that
         // weights the last request at 50%, not an average.
         m.5 += e.latency_ms;
-        if !by_provider.contains_key(provider) {
-            by_provider.insert(provider.to_string(), (0, 0, 0, 0, 0, e.ts_ms));
+        if !self.by_provider.contains_key(provider) {
+            self.by_provider
+                .insert(provider.to_string(), (0, 0, 0, 0, 0, e.ts_ms));
         }
-        let p = by_provider.get_mut(provider).expect("just inserted");
+        let p = self.by_provider.get_mut(provider).expect("just inserted");
         p.0 += 1;
-        p.1 += e.prompt_tokens;
-        p.2 += e.completion_tokens;
+        p.1 += counted_prompt;
+        p.2 += counted_completion;
         p.3 += total;
         p.4 += e.latency_ms;
         p.5 = p.5.max(e.ts_ms);
         let wd = weekday_index(e.ts_ms);
-        weekly_tokens[wd] += total;
-        weekly_counts[wd] += 1;
-        first_ts = Some(first_ts.map_or(e.ts_ms, |v| v.min(e.ts_ms)));
-        last_ts = Some(last_ts.map_or(e.ts_ms, |v| v.max(e.ts_ms)));
-        });
+        self.weekly_tokens[wd] += total;
+        self.weekly_counts[wd] += 1;
+        self.first_ts = Some(self.first_ts.map_or(e.ts_ms, |v| v.min(e.ts_ms)));
+        self.last_ts = Some(self.last_ts.map_or(e.ts_ms, |v| v.max(e.ts_ms)));
+    }
+
+    fn add_group(&mut self, g: &crate::history::AnalyticsGroup) {
+        let counted_prompt = if g.status < 400 { g.prompt_tokens } else { 0 };
+        let counted_completion = if g.status < 400 {
+            g.completion_tokens
+        } else {
+            0
+        };
+        if g.status >= 400 {
+            self.failed_estimated_prompt += g.prompt_tokens;
+        }
+        self.prompt += counted_prompt;
+        self.completion += counted_completion;
+        let total = counted_prompt + counted_completion;
+        if let Some(requester) = &g.requester {
+            if requester != "master key" && requester != "dashboard operator" {
+                self.requesters.insert(requester.clone());
+            }
+        }
+        match &g.account {
+            Some(account) if !account.is_empty() => {
+                self.accounts
+                    .insert(format!("{}\u{1f}{account}", g.provider));
+            }
+            _ => self.unattributed += g.requests,
+        }
+        if g.status < 400 {
+            self.ok += g.requests;
+        } else {
+            *self.errors.entry(format!("http_{}", g.status)).or_insert(0) += g.requests;
+            self.error_count += g.requests;
+        }
+        self.lat_sum += g.latency_sum;
+        self.models.insert(g.served_model.clone());
+        self.providers.insert(g.provider.clone());
+        let d = self.daily.entry(g.day).or_insert((0, 0, 0, 0));
+        d.0 += g.requests;
+        d.1 += counted_prompt;
+        d.2 += counted_completion;
+        d.3 += total;
+        *self.activity.entry(g.day).or_insert(0) += total;
+        let m = self
+            .by_model
+            .entry(g.provider.clone())
+            .or_default()
+            .entry(g.served_model.clone())
+            .or_insert((0, 0, 0, 0, g.last_ts_ms, 0));
+        m.0 += g.requests;
+        m.1 += counted_prompt;
+        m.2 += counted_completion;
+        m.3 += total;
+        m.4 = m.4.max(g.last_ts_ms);
+        m.5 += g.latency_sum;
+        let p = self
+            .by_provider
+            .entry(g.provider.clone())
+            .or_insert((0, 0, 0, 0, 0, g.last_ts_ms));
+        p.0 += g.requests;
+        p.1 += counted_prompt;
+        p.2 += counted_completion;
+        p.3 += total;
+        p.4 += g.latency_sum;
+        p.5 = p.5.max(g.last_ts_ms);
+        let wd = ((g.day + 4).rem_euclid(7)) as usize;
+        self.weekly_tokens[wd] += total;
+        self.weekly_counts[wd] += g.requests;
+        self.first_ts = Some(
+            self.first_ts
+                .map_or(g.first_ts_ms, |v| v.min(g.first_ts_ms)),
+        );
+        self.last_ts = Some(self.last_ts.map_or(g.last_ts_ms, |v| v.max(g.last_ts_ms)));
+    }
+}
+
+fn analytics_acc_sql(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> Option<(AnalyticsAcc, usize, usize)> {
+    let cutoff = range.window_ms.map(|w| now_ms.saturating_sub(w));
+    let ring = state.request_log_snapshot(usize::MAX);
+    let ring_oldest = ring.iter().map(|e| e.ts_ms).min();
+    let tail_limit = ring.len().saturating_mul(4).saturating_add(4096);
+    let (groups, tail) =
+        state.analytics_snapshot(range.read_days, cutoff, ring_oldest, tail_limit)?;
+    let mut acc = AnalyticsAcc::default();
+    let mut durable_count = 0usize;
+    for g in &groups {
+        durable_count += g.requests as usize;
+        acc.add_group(g);
+    }
+    let mut durable_twins: HashMap<u64, usize> = HashMap::new();
+    for record in &tail {
+        *durable_twins
+            .entry(AnalyticsRow::from(record).twin_key())
+            .or_insert(0) += 1;
+    }
+    let mut ring_only = 0usize;
+    for e in &ring {
+        if cutoff.is_some_and(|c| e.ts_ms < c) {
+            continue;
+        }
+        let row = AnalyticsRow::from(e);
+        let twin = durable_twins
+            .get_mut(&row.twin_key())
+            .filter(|count| **count > 0);
+        match twin {
+            Some(count) => *count -= 1,
+            None => {
+                ring_only += 1;
+                acc.add_row(&row);
+            }
+        }
+    }
+    Some((acc, durable_count, ring_only))
+}
+
+fn usage_analytics_body(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> serde_json::Value {
+    let (acc, durable_count, ring_only_count) = match analytics_acc_sql(state, range, now_ms) {
+        Some(done) => done,
+        None => {
+            let mut acc = AnalyticsAcc::default();
+            let (durable, ring_only) =
+                analytics_fold(state, range, now_ms, &mut |e| acc.add_row(e));
+            (acc, durable, ring_only)
+        }
+    };
+    let AnalyticsAcc {
+        prompt,
+        completion,
+        failed_estimated_prompt,
+        requesters,
+        accounts,
+        unattributed,
+        ok,
+        lat_sum,
+        error_count,
+        models,
+        providers,
+        daily,
+        activity,
+        by_model,
+        by_provider,
+        errors,
+        weekly_tokens,
+        weekly_counts,
+        first_ts,
+        last_ts,
+    } = acc;
 
     let total_requests = (durable_count + ring_only_count) as u64;
     let total_tokens = prompt + completion;
-    let enabled_api_keys = state.api_keys.list().iter().filter(|k| k.enabled).count();
+    let enabled_api_keys = state
+        .api_keys
+        .list()
+        .iter()
+        .filter(|k| k.is_active_at(now_ms))
+        .count();
     let summary = serde_json::json!({
         "totalRequests": total_requests,
         "promptTokens": prompt,
@@ -3327,11 +4131,13 @@ fn usage_analytics_body(
         // Distinct provider+model pairs, matching the byModel rows.
         "uniqueModels": by_model.values().map(|m| m.len()).sum::<usize>(),
         "uniqueProviders": providers.len(),
-        // Compat alias: this was always a provider count, never accounts.
-        "uniqueAccounts": providers.len(),
+        "uniqueAccounts": accounts.len(),
+        "unattributedRequests": unattributed,
         "enabledApiKeys": enabled_api_keys,
-        // Compat alias: enabled keys, not keys seen in the window.
-        "uniqueApiKeys": enabled_api_keys,
+        "uniqueApiKeys": requesters.len(),
+        "uniqueApiKeysScope": "distinct api-key requester names with at least one event in window",
+        "failedEstimatedPromptTokens": failed_estimated_prompt,
+        "tokenScope": "promptTokens/completionTokens/totalTokens count successful requests only; failed estimated prompt tokens are separate",
         "successfulRequests": ok,
         "successRatePct": if total_requests > 0 { ((ok as f64 / total_requests as f64) * 10000.0).round() / 100.0 } else { 0.0 },
         "avgLatencyMs": lat_sum.checked_div(total_requests).unwrap_or(0),
@@ -3556,18 +4362,20 @@ fn unknown_combo_target_warnings(
     state: &AppState,
     combo: &crate::server::combos_admin::ManagedCombo,
 ) -> Vec<String> {
-    let mut specs: Vec<String> = combo
-        .targets
-        .iter()
-        .map(|t| t.target.clone())
-        .collect();
+    let mut specs: Vec<String> = combo.targets.iter().map(|t| t.target.clone()).collect();
     if specs.is_empty() {
         // Legacy spelling: `providers` are the targets; `models` are
         // model names the combo claims, not targets.
         specs.extend(combo.providers.iter().cloned());
     }
+    let combo_names: std::collections::HashSet<String> =
+        state.combos.list().into_iter().map(|c| c.name).collect();
     let mut warnings = Vec::new();
-    for spec in specs {
+    let mut warned = std::collections::HashSet::new();
+    for spec in specs
+        .into_iter()
+        .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+    {
         let spec = spec.trim();
         let bare = spec
             .rsplit_once('=')
@@ -3579,18 +4387,19 @@ fn unknown_combo_target_warnings(
         if head.is_empty()
             || crate::server::combos_admin::is_reserved_combo_name(bare)
             || state.registry.contains(head)
-            || state.combos.get(bare).is_some()
+            || combo_names.contains(bare)
             || state.config.combos.iter().any(|c| c.name == bare)
         {
             continue;
         }
-        warnings.push(format!(
-            "target '{spec}' names unknown provider/combo '{head}'; it will not resolve until that provider or combo exists"
-        ));
+        if warned.insert(head.to_string()) {
+            warnings.push(format!(
+                "target '{spec}' names unknown provider/combo '{head}'; it will not resolve until that provider or combo exists"
+            ));
+        }
     }
     warnings
 }
-
 
 /// Internal-routing gate for combo writes: a changed combo that
 /// touches an internal connection/provider before or after (or is
@@ -3607,9 +4416,13 @@ pub(crate) fn combo_write_gate(
     let changed = match (before, after) {
         (Some(b), Some(a)) => {
             let mut a = a.clone();
-            if a.id.is_empty() { a.id = b.id.clone(); }
+            if a.id.is_empty() {
+                a.id = b.id.clone();
+            }
             a.created_at_ms = b.created_at_ms;
-            if !a.targets.is_empty() { a.providers = a.member_specs(); }
+            if !a.targets.is_empty() {
+                a.providers = a.member_specs();
+            }
             serde_json::to_value(b).ok() != serde_json::to_value(&a).ok()
         }
         (None, None) => false,
@@ -3740,6 +4553,10 @@ pub async fn combos_upsert(
             state.audit("combo.upsert", "duplicate name", false);
             return crate::errors::ApiError::new(409, e).into();
         }
+        Err(crate::server::combos_admin::ComboUpsertError::Invalid(e)) => {
+            state.audit("combo.upsert", "invalid combo", false);
+            return crate::errors::ApiError::new(400, e).into();
+        }
         Err(e) => {
             state.audit("combo.upsert", "persist failed", false);
             return crate::errors::ApiError::new(500, e.to_string()).into();
@@ -3828,11 +4645,8 @@ pub async fn combos_patch(
     }
     let _gate = crate::server::admin::gate_apply_lock();
     let Some(existing) = state.combos.get(&id) else {
-        return crate::errors::ApiError::new(
-            404,
-            "combo not found (config combos are read-only)",
-        )
-        .into();
+        return crate::errors::ApiError::new(404, "combo not found (config combos are read-only)")
+            .into();
     };
     // Merge top-level fields onto the stored combo, then run the
     // same validation + pin checks as a full save, so a PATCH can
@@ -3840,8 +4654,7 @@ pub async fn combos_patch(
     let mut merged = match serde_json::to_value(&existing) {
         Ok(value) => value,
         Err(e) => {
-            return crate::errors::ApiError::new(500, format!("combo serialise failed: {e}"))
-                .into()
+            return crate::errors::ApiError::new(500, format!("combo serialise failed: {e}")).into();
         }
     };
     if let Some(merged_object) = merged.as_object_mut() {
@@ -3858,14 +4671,13 @@ pub async fn combos_patch(
             merged_object.insert("targets".to_string(), serde_json::json!([]));
         }
     }
-    let mut combo: crate::server::combos_admin::ManagedCombo =
-        match serde_json::from_value(merged) {
-            Ok(combo) => combo,
-            Err(e) => {
-                return crate::errors::ApiError::new(400, format!("invalid combo patch: {e}"))
-                    .into()
-            }
-        };
+    let mut combo: crate::server::combos_admin::ManagedCombo = match serde_json::from_value(merged)
+    {
+        Ok(combo) => combo,
+        Err(e) => {
+            return crate::errors::ApiError::new(400, format!("invalid combo patch: {e}")).into();
+        }
+    };
     combo.id = existing.id.clone();
     combo.created_at_ms = existing.created_at_ms;
     if let Err(message) = crate::server::combos_admin::validate_combo(&combo) {
@@ -3892,6 +4704,10 @@ pub async fn combos_patch(
         Err(crate::server::combos_admin::ComboUpsertError::DuplicateName(e)) => {
             state.audit("combo.patch", "duplicate name", false);
             return crate::errors::ApiError::new(409, e).into();
+        }
+        Err(crate::server::combos_admin::ComboUpsertError::Invalid(e)) => {
+            state.audit("combo.patch", "invalid combo", false);
+            return crate::errors::ApiError::new(400, e).into();
         }
         Err(e) => {
             state.audit("combo.patch", format!("id={id} persist failed"), false);
@@ -3932,7 +4748,11 @@ pub async fn combos_delete(
         Ok(true) => {
             state.invalidate_models_cache();
             state.audit("combo.remove", format!("id={id}"), true);
-            (StatusCode::OK, axum::Json(serde_json::json!({ "ok": true }))).into_response()
+            (
+                StatusCode::OK,
+                axum::Json(serde_json::json!({ "ok": true })),
+            )
+                .into_response()
         }
         Ok(false) => crate::errors::ApiError::new(404, "combo not found").into(),
         Err(e) => {
@@ -3957,9 +4777,20 @@ pub async fn combo_presets(
     // Legacy ids still resolve via migration in router::combo.
     type TemplateSpec<'a> = (&'a str, &'a str, &'a str, &'a [&'a str], Option<&'a str>);
     let templates_src: [TemplateSpec; 2] = [
-        ("auto/best", "priority", "Best", &["premium", "balanced"], None),
-        ("auto/free", "priority", "Free Only", &["free", "coding", "chat"],
-         Some("You are a helpful coding assistant. Write clean, efficient code.")),
+        (
+            "auto/best",
+            "priority",
+            "Best",
+            &["premium", "balanced"],
+            None,
+        ),
+        (
+            "auto/free",
+            "priority",
+            "Free Only",
+            &["free", "coding", "chat"],
+            Some("You are a helpful coding assistant. Write clean, efficient code."),
+        ),
     ];
     let connected: Vec<String> = state
         .provider_runtime_snapshot()
@@ -4007,8 +4838,8 @@ pub async fn provider_quotas(
     // — listing those here advertised hundreds of providers nobody had set up,
     // and buried the handful that exist.
     let connections = state.provider_connections.all_unmasked();
-    let connected: std::collections::HashSet<String> = connections.iter()
-        .map(|c| c.provider.clone()).collect();
+    let connected: std::collections::HashSet<String> =
+        connections.iter().map(|c| c.provider.clone()).collect();
     let circuits = state.circuits.snapshot();
     let live = state
         .provider_runtime_snapshot()
@@ -4016,18 +4847,110 @@ pub async fn provider_quotas(
         .filter(|p| connected.contains(&p.id))
         .collect::<Vec<_>>();
     let mut accounts: Vec<serde_json::Value> = Vec::new();
-    let mut totals = (0u32, 0u32, 0u32, 0u32); // total, critical, warning, healthy
+    let mut totals = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     for connection in &connections {
-        let Some(p) = live.iter().find(|p| p.id == connection.provider) else { continue };
+        let Some(p) = live.iter().find(|p| p.id == connection.provider) else {
+            continue;
+        };
         let circuit_key = format!("{}#{}", connection.provider, connection.id);
         let circuit = circuits.iter().find(|(key, _, _)| key == &circuit_key);
-        let cooldown = circuit.map(|(_, _, cooldown)| *cooldown).unwrap_or(0);
+        // Learned gates cool one model on this account (scope
+        // "account-model"); only the circuit cools the account.
+        // cooldownMs is the earliest reset for the stated scope and
+        // the reason names that same gate.
+        let gate_rows = state.ratelimit.gate_rows_for_account(
+            &connection.provider,
+            &connection.id,
+            crate::router::quota::now_ms(),
+        );
+        // Blocked = cooldown OR breaker: the snapshot's cooldown
+        // column alone read a breaker-open account as available.
+        let circuit_cooldown = state.circuits.blocked_remaining_ms(&circuit_key).max(0);
+        let known_models: std::collections::HashSet<String> = state
+            .models_for_provider(&connection.provider)
+            .into_iter()
+            .collect();
+        // Stale gate rows for delisted ids must not inflate the
+        // count: only known models, distinct.
+        let gated_known: std::collections::HashSet<&str> = gate_rows
+            .iter()
+            .map(|row| row.model.as_str())
+            .filter(|model| known_models.contains(*model))
+            .collect();
+        let all_models_gated = !known_models.is_empty() && gated_known.len() >= known_models.len();
+        let account_cooling = circuit_cooldown > 0 || all_models_gated;
+        let quota_wait = match state.quota.check(
+            &connection.provider,
+            &connection.id,
+            crate::router::quota::now_ms(),
+        ) {
+            crate::router::quota::Verdict::Exhausted { retry_after_ms, .. } => {
+                retry_after_ms as i64
+            }
+            _ => 0,
+        };
+        // The account cooldown triple speaks only when the account
+        // itself is blocked, and names the longest blocking
+        // component behind the wait shown. A single gated model is
+        // carried by coolingModels; dressing it as account cooldown
+        // made an available account read as cooling everywhere
+        // cooldownMs is the badge.
+        let gate_wait = if all_models_gated {
+            gate_rows
+                .iter()
+                .filter(|row| known_models.contains(&row.model))
+                .min_by_key(|row| row.wait_ms)
+        } else {
+            None
+        };
+        let (cooldown, cooldown_reason, cooldown_scope, cooldown_model) = if circuit_cooldown > 0
+            && circuit_cooldown >= quota_wait
+            && gate_wait.is_none_or(|gate| circuit_cooldown >= gate.wait_ms as i64)
+        {
+            (
+                circuit_cooldown,
+                Some("circuit-cooldown".to_string()),
+                Some("account".to_string()),
+                None,
+            )
+        } else if quota_wait > 0 && gate_wait.is_none_or(|gate| quota_wait >= gate.wait_ms as i64) {
+            (
+                quota_wait,
+                Some("quota-exhausted".to_string()),
+                Some("account".to_string()),
+                None,
+            )
+        } else if let Some(gate) = gate_wait {
+            (
+                gate.wait_ms as i64,
+                Some(gate.reason.to_string()),
+                Some(gate.scope.to_string()),
+                Some(gate.model.clone()),
+            )
+        } else {
+            (0, None, None, None)
+        };
         let concurrent = circuit.map(|(_, concurrent, _)| *concurrent).unwrap_or(0);
         let oauth = crate::oauth::is_subscription_provider(&connection.provider);
-        let has_credential = connection.api_key.as_ref().is_some_and(|key| !key.is_empty())
-            || (oauth && (connection.oauth.access_token.as_ref().is_some_and(|token| !token.is_empty())
-                || connection.oauth.refresh_token.as_ref().is_some_and(|token| !token.is_empty())))
-            || state.registry.get(&connection.provider).is_some_and(|entry| entry.is_local);
+        let has_credential = connection
+            .api_key
+            .as_ref()
+            .is_some_and(|key| !key.is_empty())
+            || (oauth
+                && (connection
+                    .oauth
+                    .access_token
+                    .as_ref()
+                    .is_some_and(|token| !token.is_empty())
+                    || connection
+                        .oauth
+                        .refresh_token
+                        .as_ref()
+                        .is_some_and(|token| !token.is_empty())))
+            || state
+                .registry
+                .get(&connection.provider)
+                .is_some_and(|entry| entry.is_local);
         let ov = overrides.iter().find(|o| o.provider == p.id);
         // Server availability verdict: the same gates admission applies
         // (enabled, credential, circuit cooldown, quota tracker — whose
@@ -4037,7 +4960,7 @@ pub async fn provider_quotas(
             ("disabled", 0)
         } else if !has_credential {
             ("no-credential", 0)
-        } else if cooldown > 0 {
+        } else if account_cooling {
             ("cooldown", cooldown as u64)
         } else {
             match state.quota.check(
@@ -4046,18 +4969,18 @@ pub async fn provider_quotas(
                 crate::router::quota::now_ms(),
             ) {
                 crate::router::quota::Verdict::Allowed => ("available", 0),
-                crate::router::quota::Verdict::Exhausted { retry_after_ms, limit } => {
-                    if limit == "rpm"
-                        && state.quota.provider_cutoff(&connection.provider).is_some()
+                crate::router::quota::Verdict::Exhausted {
+                    retry_after_ms,
+                    limit,
+                } => {
+                    if limit == "rpm" && state.quota.provider_cutoff(&connection.provider).is_some()
                     {
                         ("quota-cutoff", retry_after_ms)
                     } else {
                         ("quota-exhausted", retry_after_ms)
                     }
                 }
-                crate::router::quota::Verdict::Busy { retry_after_ms } => {
-                    ("busy", retry_after_ms)
-                }
+                crate::router::quota::Verdict::Busy { retry_after_ms } => ("busy", retry_after_ms),
             }
         };
         let available = verdict == "available";
@@ -4077,15 +5000,25 @@ pub async fn provider_quotas(
                 crate::router::quota::now_ms(),
             )
             .unwrap_or(0);
-        let severity = crate::server::combos_admin::QuotaStore::severity(
-            hits,
-            ov.and_then(|o| o.cutoff),
+        let stated = state.ratelimit.stated_remaining_snapshot(
+            &connection.provider,
+            &connection.id,
+            crate::router::quota::now_ms(),
         );
+        let severity = match verdict {
+            "disabled" => "disabled",
+            "available" => {
+                crate::server::combos_admin::QuotaStore::severity(hits, ov.and_then(|o| o.cutoff))
+            }
+            _ => "unavailable",
+        };
         match severity {
             "critical" => totals.1 += 1,
             "warning" => totals.2 += 1,
             "healthy" => totals.3 += 1,
-            _ => {}
+            "disabled" => totals.4 += 1,
+            "unavailable" => totals.5 += 1,
+            _ => totals.6 += 1,
         }
         totals.0 += 1;
         accounts.push(serde_json::json!({
@@ -4099,19 +5032,96 @@ pub async fn provider_quotas(
             "available": available,
             "verdict": verdict,
             "retryAfterMs": retry_after_ms,
-            "quotaAvailable": false,
+            "quotaAvailable": !stated.is_empty(),
             "usageScope": "account",
             "quotaStatus": "Provider quota fetching is not implemented; counters below are this account's local request activity, and the cutoff applies per account",
             "windowHits": hits,
-            "statedRemaining": state.ratelimit.stated_remaining_snapshot(&connection.provider, &connection.id, crate::router::quota::now_ms()).into_iter().map(|(model, dim, fraction, expiry)| serde_json::json!({"model": model, "dimension": dim.name(), "fraction": fraction, "expiresAtMs": expiry})).collect::<Vec<_>>(),
+            "statedRemaining": stated.into_iter().map(|(model, dim, fraction, expiry)| serde_json::json!({"model": model, "dimension": dim.name(), "fraction": fraction, "expiresAtMs": expiry})).collect::<Vec<_>>(),
             "concurrent": concurrent,
             "cooldownMs": cooldown,
+            "cooldownReason": cooldown_reason,
+            "cooldownScope": cooldown_scope,
+            "cooldownModel": cooldown_model,
+            "coolingModels": gate_rows.iter().map(|row| serde_json::json!({
+                "model": row.model, "waitMs": row.wait_ms,
+                "reason": row.reason, "scope": row.scope,
+            })).collect::<Vec<_>>(),
+            "comboUsage": combo_usage_json(&state, &connection.provider, Some(&connection.id)),
             "severity": severity,
             "tier": ov.and_then(|o| o.tier.clone()).unwrap_or_else(|| "unknown".into()),
             "authKind": if oauth { "oauth".to_string() } else {
                 ov.and_then(|o| o.auth_kind.clone()).unwrap_or_else(|| "apikey".into())
             },
             "balance": ov.and_then(|o| o.balance),
+            "balanceScope": "provider",
+            "sharedAccountCount": connections.iter().filter(|c| c.provider == connection.provider).count(),
+            "currency": ov.and_then(|o| o.currency.clone()),
+            "cutoff": ov.and_then(|o| o.cutoff),
+            "cutoffScope": "account",
+            "note": ov.and_then(|o| o.note.clone()),
+            "updatedAtMs": ov.map(|o| o.updated_at_ms).unwrap_or(0),
+        }));
+    }
+    let runtimes: std::collections::HashMap<String, crate::state::ProviderRuntime> = state
+        .provider_runtime_snapshot()
+        .into_iter()
+        .map(|runtime| (runtime.id.clone(), runtime))
+        .collect();
+    for provider in state.providers_with_keys() {
+        if connected.contains(&provider) {
+            continue;
+        }
+        let runtime = runtimes.get(&provider);
+        let cooldown = runtime.map(|r| r.cooldown_ms).unwrap_or(0);
+        let verdict = if cooldown > 0 {
+            "cooldown"
+        } else {
+            "available"
+        };
+        let severity = if cooldown > 0 {
+            "unavailable"
+        } else {
+            "healthy"
+        };
+        match severity {
+            "healthy" => totals.3 += 1,
+            _ => totals.5 += 1,
+        }
+        totals.0 += 1;
+        let stated = state.ratelimit.stated_remaining_snapshot(
+            &provider,
+            &provider,
+            crate::router::quota::now_ms(),
+        );
+        let ov = overrides.iter().find(|o| o.provider == provider);
+        accounts.push(serde_json::json!({
+            "provider": provider,
+            "connectionId": serde_json::Value::Null,
+            "name": provider,
+            "enabled": true,
+            "format": runtime.map(|r| r.format.clone()).unwrap_or_else(|| "configured".into()),
+            "hasKey": true,
+            "active": verdict == "available",
+            "available": verdict == "available",
+            "verdict": verdict,
+            "retryAfterMs": cooldown,
+            "quotaAvailable": !stated.is_empty(),
+            "usageScope": "account",
+            "windowHits": state.quota.used(&provider, &provider, "rpm", crate::router::quota::now_ms()).unwrap_or(0),
+            "statedRemaining": stated.into_iter().map(|(model, dim, fraction, expiry)| serde_json::json!({"model": model, "dimension": dim.name(), "fraction": fraction, "expiresAtMs": expiry})).collect::<Vec<_>>(),
+            "concurrent": runtime.map(|r| r.in_flight).unwrap_or(0),
+            "cooldownMs": cooldown,
+            "cooldownReason": runtime.and_then(|r| r.cooldown_reason.clone()),
+            "cooldownScope": runtime.and_then(|r| r.cooldown_scope.clone()),
+            "cooldownModel": runtime.and_then(|r| r.cooldown_model.clone()),
+            "coolingModels": [],
+            "comboUsage": combo_usage_json(&state, &provider, None),
+            "severity": severity,
+            "tier": ov.and_then(|o| o.tier.clone()).unwrap_or_else(|| "unknown".into()),
+            "authKind": ov.and_then(|o| o.auth_kind.clone()).unwrap_or_else(|| "apikey".into()),
+            "balance": ov.and_then(|o| o.balance),
+            "balanceScope": "provider",
+            "sharedAccountCount": 1,
             "currency": ov.and_then(|o| o.currency.clone()),
             "cutoff": ov.and_then(|o| o.cutoff),
             "cutoffScope": "account",
@@ -4121,8 +5131,12 @@ pub async fn provider_quotas(
     }
     // overrides for providers with no live registration still render an account
     for ov in &overrides {
-        if !live.iter().any(|p| p.id == ov.provider) {
+        if !live.iter().any(|p| p.id == ov.provider)
+            && !connected.contains(&ov.provider)
+            && !state.providers_with_keys().contains(&ov.provider)
+        {
             totals.0 += 1;
+            totals.6 += 1;
             accounts.push(serde_json::json!({
                 "provider": ov.provider,
                 "format": "configured",
@@ -4154,6 +5168,8 @@ pub async fn provider_quotas(
             "summary": {
                 "total": totals.0, "critical": totals.1,
                 "warning": totals.2, "healthy": totals.3,
+                "disabled": totals.4, "unavailable": totals.5,
+                "unknown": totals.6,
             },
         })),
     )
@@ -4221,7 +5237,11 @@ pub async fn provider_quotas_upsert(
             Some(v) => match v.as_str() {
                 Some(t) => {
                     let t = t.trim();
-                    *slot = if t.is_empty() { None } else { Some(t.to_string()) };
+                    *slot = if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_string())
+                    };
                     Ok(())
                 }
                 None => Err(format!("{name} must be a string or null")),
@@ -4250,8 +5270,8 @@ pub async fn provider_quotas_upsert(
     }
     let patched = (|| -> Result<(), String> {
         patch_num(&body, "cutoff", &mut o.cutoff)?;
-        if o.cutoff.is_some_and(|c| c < 0.0) {
-            return Err("cutoff must not be negative".to_string());
+        if o.cutoff.is_some_and(|c| !(0.0..=100_000.0).contains(&c)) {
+            return Err("cutoff must be between 0 and 100000".to_string());
         }
         if o.cutoff == Some(0.0) {
             o.cutoff = None; // 0 = no threshold, same as empty
@@ -4274,11 +5294,26 @@ pub async fn provider_quotas_upsert(
             Some(other) => {
                 return Err(format!(
                     "auth_kind must be \"apikey\" or \"oauth\", got \"{other}\""
-                ))
+                ));
             }
         };
         patch_count(&body, "rpm", &mut o.rpm)?;
+        if o.rpm.is_some_and(|v| v > 100_000) {
+            return Err("rpm must be at most 100000".to_string());
+        }
         patch_count(&body, "concurrent", &mut o.concurrent)?;
+        if o.concurrent.is_some_and(|v| v > 10_000) {
+            return Err("concurrent must be at most 10000".to_string());
+        }
+        for (field, value, max) in [
+            ("currency", &o.currency, 16usize),
+            ("tier", &o.tier, 64),
+            ("note", &o.note, 500),
+        ] {
+            if let Some(value) = value {
+                crate::validate_stored_name(field, value, max)?;
+            }
+        }
         Ok(())
     })();
     if let Err(message) = patched {
@@ -4300,7 +5335,11 @@ pub async fn provider_quotas_upsert(
     let saved = match state.quota_overrides.try_upsert(o) {
         Ok(saved) => saved,
         Err(e) => {
-            state.audit("quota.upsert", format!("provider={provider} persist failed"), false);
+            state.audit(
+                "quota.upsert",
+                format!("provider={provider} persist failed"),
+                false,
+            );
             return crate::errors::ApiError::new(500, e).into();
         }
     };
@@ -4325,7 +5364,14 @@ pub async fn combo_studio(
         return e.into();
     }
     let mut names: Vec<String> = state.config.combos.iter().map(|c| c.name.clone()).collect();
-    names.extend(state.combos.list().into_iter().filter(|c| c.enabled).map(|c| c.name));
+    names.extend(
+        state
+            .combos
+            .list()
+            .into_iter()
+            .filter(|c| c.enabled)
+            .map(|c| c.name),
+    );
     let live = state.provider_runtime_snapshot();
     let combos: Vec<serde_json::Value> = names
         .iter()
@@ -4338,16 +5384,25 @@ pub async fn combo_studio(
                 .iter()
                 .map(|c| {
                     let rt = live.iter().find(|p| p.id == c.provider);
+                    // Candidate truth, not provider truth: a fresh
+                    // pinned account is available while a sibling
+                    // cools, and a cooling pin is down while the
+                    // provider serves. Same verdict as dispatch.
+                    let truth = crate::router::combo::candidate_truth(&state, c);
+                    let skip_reason = truth.skip_reason();
                     serde_json::json!({
                         "provider": c.provider, "model": c.model, "position": c.position,
-                        "available": state.circuits.is_available(&c.provider),
-                        "cooldownMs": rt.map(|p| p.cooldown_ms).unwrap_or(0),
+                        "available": skip_reason.is_none(),
+                        "cooldownMs": truth.wait_ms(),
+                        "cooldownReason": skip_reason,
+                        "coolingAccounts": rt.map(|p| p.cooling_accounts).unwrap_or(0),
+                        "accountCount": rt.map(|p| p.account_count).unwrap_or(0),
                         "inFlight": rt.map(|p| p.in_flight).unwrap_or(0),
                         "hasKey": rt.map(|p| p.has_key).unwrap_or(false),
                         "modelBanned": state.circuits.is_model_banned(&c.provider, &c.model),
                         // A model-level cooldown skips this id only; without it
                         // the candidate looks simply absent from the roster.
-                        "modelCooldownMs": state.circuits.model_cooldown_remaining_ms(&c.provider, &c.model),
+                        "modelCooldownMs": truth.model_cooldown_ms(),
                         "supportsVision": state.capabilities_for_model(&c.provider, &c.model).supports_vision,
                     })
                 })
@@ -4448,6 +5503,8 @@ pub async fn embedded_services(
             serde_json::json!({
                 "id": p.id, "format": p.format, "hasKey": p.has_key,
                 "inFlight": p.in_flight, "cooldownMs": p.cooldown_ms,
+                "cooldownReason": p.cooldown_reason, "coolingAccounts": p.cooling_accounts,
+                "accountCount": p.account_count,
                 "baseUrl": state.base_url_for(&state.registry, &p.id),
                 "kind": "local-inference",
             })
@@ -4494,7 +5551,8 @@ pub async fn quota_share(
     let overrides = state.quota_overrides.list();
     let live = state.provider_runtime_snapshot();
     let keys = state.api_keys.list();
-    let enabled_keys = keys.iter().filter(|k| k.enabled).count();
+    let now_ms = crate::server::security::now_ms();
+    let enabled_keys = keys.iter().filter(|k| k.is_active_at(now_ms)).count();
     let shares: Vec<serde_json::Value> = overrides
         .iter()
         .map(|o| {
@@ -4506,10 +5564,11 @@ pub async fn quota_share(
                 "sharedRpm": rpm,
                 "windowHits": hits,
                 "keysInPool": enabled_keys,
-                "perKeyRpm": if enabled_keys > 0 { rpm / enabled_keys as u64 } else { rpm },
+                "perKeyRpm": rpm.checked_div(enabled_keys as u64).unwrap_or(rpm),
                 "concurrent": o.concurrent.unwrap_or(6),
                 "inFlight": rt.map(|p| p.in_flight).unwrap_or(0),
                 "cooldownMs": rt.map(|p| p.cooldown_ms).unwrap_or(0),
+                "cooldownReason": rt.and_then(|p| p.cooldown_reason.clone()),
                 "tier": o.tier.clone().unwrap_or_else(|| "unknown".into()),
             })
         })
@@ -4564,8 +5623,14 @@ pub async fn history(
     // browser. Predicates run in SQL; `total` is the pre-cap count.
     let f_provider = params.get("provider").filter(|v| !v.is_empty()).cloned();
     let f_combo = params.get("combo").filter(|v| !v.is_empty()).cloned();
-    let f_model = params.get("model").map(|v| v.to_lowercase()).filter(|v| !v.is_empty());
-    let f_errors = params.get("errors").map(|v| v == "true" || v == "1").unwrap_or(false);
+    let f_model = params
+        .get("model")
+        .map(|v| v.to_lowercase())
+        .filter(|v| !v.is_empty());
+    let f_errors = params
+        .get("errors")
+        .map(|v| v == "true" || v == "1")
+        .unwrap_or(false);
     // SQL on a blocking thread: a 500-row page over 400k rows is
     // milliseconds of sync work that must not occupy a tokio worker
     // (home fires this beside chat dispatch).
@@ -4700,7 +5765,11 @@ pub async fn endpoints_overview(
                 .collect::<Vec<_>>()
         })
         .collect();
-    let kind_count = |kind: &str| caps.iter().filter(|c| c.kind.as_deref() == Some(kind)).count();
+    let kind_count = |kind: &str| {
+        caps.iter()
+            .filter(|c| c.kind.as_deref() == Some(kind))
+            .count()
+    };
     let output_count = |out: &str| {
         caps.iter()
             .filter(|c| c.output.iter().any(|o| o == out) || c.kind.as_deref() == Some(out))
@@ -4713,9 +5782,7 @@ pub async fn endpoints_overview(
     };
     let edit_count = caps
         .iter()
-        .filter(|c| {
-            c.input.iter().any(|i| i == "image") && c.output.iter().any(|o| o == "image")
-        })
+        .filter(|c| c.input.iter().any(|i| i == "image") && c.output.iter().any(|o| o == "image"))
         .count();
     let chat_models = caps
         .iter()
@@ -4730,26 +5797,81 @@ pub async fn endpoints_overview(
         ("responses", "/v1/responses", "chat", chat_models),
         ("completions", "/v1/completions", "chat", chat_models),
         ("messages", "/v1/messages", "chat", chat_models),
-        ("embeddings", "/v1/embeddings", "embedding", kind_count("embedding")),
-        ("images-generations", "/v1/images/generations", "image", output_count("image")),
+        (
+            "embeddings",
+            "/v1/embeddings",
+            "embedding",
+            kind_count("embedding"),
+        ),
+        (
+            "images-generations",
+            "/v1/images/generations",
+            "image",
+            output_count("image"),
+        ),
         ("images-edits", "/v1/images/edits", "image", edit_count),
-        ("audio-transcriptions", "/v1/audio/transcriptions", "audio", input_count("audio")),
-        ("audio-speech", "/v1/audio/speech", "audio", output_count("audio")),
-        ("music-generations", "/v1/music/generations", "music", kind_count("music")),
+        (
+            "audio-transcriptions",
+            "/v1/audio/transcriptions",
+            "audio",
+            input_count("audio"),
+        ),
+        (
+            "audio-speech",
+            "/v1/audio/speech",
+            "audio",
+            output_count("audio"),
+        ),
+        (
+            "music-generations",
+            "/v1/music/generations",
+            "music",
+            kind_count("music"),
+        ),
         ("videos", "/v1/videos", "video", output_count("video")),
-        ("videos-generations", "/v1/videos/generations", "video", output_count("video")),
+        (
+            "videos-generations",
+            "/v1/videos/generations",
+            "video",
+            output_count("video"),
+        ),
         ("search", "/v1/search", "search", kind_count("search")),
         // Real routes the catalogue used to omit, forcing the dashboard to
         // patch the list client-side (and hide music/videos/search as
         // "phantom" long after those routes landed).
-        ("count-tokens", "/v1/messages/count_tokens", "chat", chat_models),
+        (
+            "count-tokens",
+            "/v1/messages/count_tokens",
+            "chat",
+            chat_models,
+        ),
         ("images-upscale", "/v1/images/upscale", "image", edit_count),
-        ("audio-translations", "/v1/audio/translations", "audio", input_count("audio")),
-        ("speech-to-text", "/v1/speech-to-text", "audio", input_count("audio")),
-        ("text-to-speech", "/v1/text-to-speech", "audio", output_count("audio")),
+        (
+            "audio-translations",
+            "/v1/audio/translations",
+            "audio",
+            input_count("audio"),
+        ),
+        (
+            "speech-to-text",
+            "/v1/speech-to-text",
+            "audio",
+            input_count("audio"),
+        ),
+        (
+            "text-to-speech",
+            "/v1/text-to-speech",
+            "audio",
+            output_count("audio"),
+        ),
         ("ocr", "/v1/ocr", "ocr", kind_count("ocr")),
         ("rerank", "/v1/rerank", "rerank", kind_count("rerank")),
-        ("moderations", "/v1/moderations", "moderation", kind_count("moderation")),
+        (
+            "moderations",
+            "/v1/moderations",
+            "moderation",
+            kind_count("moderation"),
+        ),
         ("batches", "/v1/batches", "batch", 0),
         ("files", "/v1/files", "file", 0),
         ("models-list", "/v1/models", "models", models_total),
@@ -4766,10 +5888,8 @@ pub async fn endpoints_overview(
     // peer (loopback or OMNIROUTE_TRUSTED_PROXIES); otherwise a caller
     // could spoof the public base URL the dashboard hands out. The
     // Host header itself already passed the allowlist guard.
-    let trusted_peer = crate::server::auth::is_trusted_proxy_peer(
-        remote.ip(),
-        &state.config.trusted_proxies,
-    );
+    let trusted_peer =
+        crate::server::auth::is_trusted_proxy_peer(remote.ip(), &state.config.trusted_proxies);
     let forwarded_scheme = if trusted_peer {
         headers
             .get("x-forwarded-proto")
@@ -4854,8 +5974,7 @@ pub async fn custom_system_prompt_set(
     // to set or clear; unchanged round-trip stays admin-ok. The
     // compare and the set are one checked write under the prompt
     // lock, so a stale admin no-op cannot undo an operator edit.
-    let admin_credential =
-        crate::server::auth::is_admin_key_credential(&state, &headers);
+    let admin_credential = crate::server::auth::is_admin_key_credential(&state, &headers);
     match state.set_custom_system_prompt_checked(value.clone(), admin_credential) {
         Ok(()) => {}
         Err(None) => {
@@ -4870,7 +5989,11 @@ pub async fn custom_system_prompt_set(
             return crate::errors::ApiError::new(500, e).into();
         }
     }
-    state.audit("settings.custom_system_prompt", if value.is_some() { "set" } else { "cleared" }, true);
+    state.audit(
+        "settings.custom_system_prompt",
+        if value.is_some() { "set" } else { "cleared" },
+        true,
+    );
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({ "customSystemPrompt": value })),
@@ -4880,7 +6003,7 @@ pub async fn custom_system_prompt_set(
 
 #[cfg(test)]
 mod observability_tests {
-    use super::{audit_page, latency_summary, logs_page, percentile_ms, route_latency, Query};
+    use super::{Query, audit_page, latency_summary, logs_page, percentile_ms, route_latency};
     use crate::state::{AuditEntry, RequestLogEntry};
 
     fn row(ts: u128, provider: &str, status: u16, latency: u64) -> RequestLogEntry {
@@ -4888,7 +6011,11 @@ mod observability_tests {
             id: String::new(),
             ts_ms: ts,
             model: format!("{provider}/m{ts}"),
-            combo: if ts % 2 == 0 { Some("even".into()) } else { None },
+            combo: if ts.is_multiple_of(2) {
+                Some("even".into())
+            } else {
+                None
+            },
             combo_known: true,
             routed_model: Some(format!("{provider}/m{ts}")),
             provider: Some(provider.into()),
@@ -4922,24 +6049,50 @@ mod observability_tests {
     #[test]
     fn logs_page_reports_total_facets_and_pages_without_overlap() {
         // Newest first, as the snapshot delivers them.
-        let rows: Vec<_> = (0..10u128).rev().map(|i| {
-            row(i, if i % 2 == 0 { "alpha" } else { "beta" }, if i == 9 { 500 } else { 200 }, i as u64 * 10)
-        }).collect();
+        let rows: Vec<_> = (0..10u128)
+            .rev()
+            .map(|i| {
+                row(
+                    i,
+                    if i % 2 == 0 { "alpha" } else { "beta" },
+                    if i == 9 { 500 } else { 200 },
+                    i as u64 * 10,
+                )
+            })
+            .collect();
         let q = query("/v1/logs?provider=alpha,beta&limit=4");
         let (page1, total, facets) = logs_page(&rows, &q, 0, 4);
         assert_eq!(total, 10);
-        assert_eq!(page1.iter().map(|e| e.ts_ms).collect::<Vec<_>>(), vec![9, 8, 7, 6]);
+        assert_eq!(
+            page1.iter().map(|e| e.ts_ms).collect::<Vec<_>>(),
+            vec![9, 8, 7, 6]
+        );
         let (page3, _, _) = logs_page(&rows, &q, 8, 4);
-        assert_eq!(page3.iter().map(|e| e.ts_ms).collect::<Vec<_>>(), vec![1, 0]);
+        assert_eq!(
+            page3.iter().map(|e| e.ts_ms).collect::<Vec<_>>(),
+            vec![1, 0]
+        );
         // Past-the-end offset: empty page, true total (no wrap, no error).
         let (past, total, _) = logs_page(&rows, &q, 50, 4);
         assert!(past.is_empty() && total == 10);
         // Facets cover the matched set, not the page, and sum to total.
         let providers = facets["provider"]["values"].as_array().unwrap();
-        assert_eq!(providers.iter().map(|v| v["count"].as_u64().unwrap()).sum::<u64>(), 10);
+        assert_eq!(
+            providers
+                .iter()
+                .map(|v| v["count"].as_u64().unwrap())
+                .sum::<u64>(),
+            10
+        );
         assert_eq!(facets["provider"]["distinct"], 2);
-        assert_eq!(facets["status_class"]["values"][0], serde_json::json!({"value": "2xx", "count": 9}));
-        assert_eq!(facets["combo"]["distinct"], 2, "(none) bucket keeps plain rows counted");
+        assert_eq!(
+            facets["status_class"]["values"][0],
+            serde_json::json!({"value": "2xx", "count": 9})
+        );
+        assert_eq!(
+            facets["combo"]["distinct"], 2,
+            "(none) bucket keeps plain rows counted"
+        );
     }
 
     #[test]
@@ -4953,26 +6106,37 @@ mod observability_tests {
             row(5, "beta", 200, 10),
             row(6, "beta", 500, 10),
         ];
-        let (_, total, facets) =
-            logs_page(&rows, &query("/v1/logs?provider=alpha"), 0, 10);
+        let (_, total, facets) = logs_page(&rows, &query("/v1/logs?provider=alpha"), 0, 10);
         assert_eq!(total, 3);
         // Provider facet ignores the provider filter: beta still
         // counted, so the UI can offer switching to it.
         let providers = facets["provider"]["values"].as_array().unwrap();
         assert_eq!(providers.len(), 2, "{providers:?}");
-        assert!(providers.iter().any(|v| v["value"] == "beta" && v["count"] == 3));
+        assert!(
+            providers
+                .iter()
+                .any(|v| v["value"] == "beta" && v["count"] == 3)
+        );
         // Other dimensions respect the provider filter.
         assert_eq!(
             facets["status_class"]["values"],
             serde_json::json!([{"value": "2xx", "count": 3}])
         );
         // And status_class excludes its own filter in return.
-        let (_, total, facets) =
-            logs_page(&rows, &query("/v1/logs?errors=1"), 0, 10);
+        let (_, total, facets) = logs_page(&rows, &query("/v1/logs?errors=1"), 0, 10);
         assert_eq!(total, 1);
         let classes = facets["status_class"]["values"].as_array().unwrap();
-        assert!(classes.iter().any(|v| v["value"] == "2xx" && v["count"] == 5), "{classes:?}");
-        assert!(classes.iter().any(|v| v["value"] == "5xx" && v["count"] == 1));
+        assert!(
+            classes
+                .iter()
+                .any(|v| v["value"] == "2xx" && v["count"] == 5),
+            "{classes:?}"
+        );
+        assert!(
+            classes
+                .iter()
+                .any(|v| v["value"] == "5xx" && v["count"] == 1)
+        );
         // Provider facet respects errors=1.
         assert_eq!(
             facets["provider"]["values"],
@@ -4982,7 +6146,11 @@ mod observability_tests {
 
     #[test]
     fn logs_query_searches_text_and_bounds_time_and_latency() {
-        let rows = vec![row(100, "alpha", 200, 50), row(200, "beta", 429, 900), row(300, "alpha", 200, 5)];
+        let rows = vec![
+            row(100, "alpha", 200, 50),
+            row(200, "beta", 429, 900),
+            row(300, "alpha", 200, 5),
+        ];
         let (_, total, _) = logs_page(&rows, &query("/v1/logs?q=BETA"), 0, 10);
         assert_eq!(total, 1, "q matches provider case-insensitively");
         let (_, total, _) = logs_page(&rows, &query("/v1/logs?q=429"), 0, 10);
@@ -4991,7 +6159,12 @@ mod observability_tests {
         assert_eq!(total, 1);
         let (_, total, _) = logs_page(&rows, &query("/v1/logs?min_latency_ms=100&class=4"), 0, 10);
         assert_eq!(total, 1);
-        let (_, total, _) = logs_page(&rows, &query("/v1/logs?account=acct-alpha&endpoint=/v1/chat/completions"), 0, 10);
+        let (_, total, _) = logs_page(
+            &rows,
+            &query("/v1/logs?account=acct-alpha&endpoint=/v1/chat/completions"),
+            0,
+            10,
+        );
         assert_eq!(total, 2);
         let (_, total, _) = logs_page(&rows, &query("/v1/logs?status=200,429"), 0, 10);
         assert_eq!(total, 3, "comma facet is OR within the facet");
@@ -5036,12 +6209,20 @@ mod observability_tests {
         assert_eq!(merged.durable_total, 3);
         let providers = merged.facets["provider"]["values"].as_array().unwrap();
         assert_eq!(
-            providers.iter().map(|v| v["count"].as_u64().unwrap()).sum::<u64>(),
+            providers
+                .iter()
+                .map(|v| v["count"].as_u64().unwrap())
+                .sum::<u64>(),
             5,
             "facets cover ring + durable"
         );
         // Filters apply to the durable half in SQL.
-        let merged = super::merged_logs(&state, &query("/v1/logs?provider=alpha&errors=1"), 100, None);
+        let merged = super::merged_logs(
+            &state,
+            &query("/v1/logs?provider=alpha&errors=1"),
+            100,
+            None,
+        );
         assert_eq!(merged.total, 0);
         let merged = super::merged_logs(&state, &query("/v1/logs?q=alpha"), 2, None);
         assert_eq!(merged.total, 3);
@@ -5053,15 +6234,18 @@ mod observability_tests {
         assert!(ids.iter().all(|id| !id.is_empty()), "{ids:?}");
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), merged.rows.len(), "ids unique across ring+durable");
+        assert_eq!(
+            ids.len(),
+            merged.rows.len(),
+            "ids unique across ring+durable"
+        );
         assert!(
             merged.rows.iter().any(|r| r.id.starts_with("ts-import:")),
             "imported rows keep their source-key id"
         );
         // Exclude-own-dimension across the merge: provider=alpha
         // still counts beta (ring + boundary twin once, not twice).
-        let merged =
-            super::merged_logs(&state, &query("/v1/logs?provider=alpha"), 100, None);
+        let merged = super::merged_logs(&state, &query("/v1/logs?provider=alpha"), 100, None);
         assert_eq!(merged.total, 3);
         let providers = merged.facets["provider"]["values"].as_array().unwrap();
         let count = |name: &str| {
@@ -5071,10 +6255,17 @@ mod observability_tests {
                 .map(|v| v["count"].as_u64().unwrap())
         };
         assert_eq!(count("alpha"), Some(3));
-        assert_eq!(count("beta"), Some(2), "beta counted once per row: {providers:?}");
+        assert_eq!(
+            count("beta"),
+            Some(2),
+            "beta counted once per row: {providers:?}"
+        );
         // New dimensions ride the same merge.
         for dim in ["model", "account", "api_key"] {
-            assert!(merged.facets[dim]["distinct"].as_u64().unwrap() >= 1, "{dim} facet present");
+            assert!(
+                merged.facets[dim]["distinct"].as_u64().unwrap() >= 1,
+                "{dim} facet present"
+            );
         }
         // Cursor page across ring+durable: strictly after the
         // second-newest row, whole-set total unchanged.
@@ -5128,8 +6319,7 @@ mod observability_tests {
         );
         assert_eq!(facets["provider"]["matched"], 1);
         // facet_limit raises the cap itself (bounded at 500).
-        let (_, _, facets) =
-            logs_page(&rows, &query("/v1/logs?facet_limit=60"), 0, 10);
+        let (_, _, facets) = logs_page(&rows, &query("/v1/logs?facet_limit=60"), 0, 10);
         assert_eq!(facets["provider"]["values"].as_array().unwrap().len(), 60);
         // Model/account/api-key dimensions + their exact filters.
         let (_, total, _) = logs_page(
@@ -5139,11 +6329,12 @@ mod observability_tests {
             10,
         );
         assert_eq!(total, 1);
-        let (_, total, facets) =
-            logs_page(&rows, &query("/v1/logs?account=acct-p07"), 0, 10);
+        let (_, total, facets) = logs_page(&rows, &query("/v1/logs?account=acct-p07"), 0, 10);
         assert_eq!(total, 1);
-        assert_eq!(facets["account"]["distinct"], 60,
-            "account facet excludes its own filter");
+        assert_eq!(
+            facets["account"]["distinct"], 60,
+            "account facet excludes its own filter"
+        );
         assert_eq!(
             facets["model"]["values"],
             serde_json::json!([{"value": "p07/m7", "count": 1}])
@@ -5156,7 +6347,9 @@ mod observability_tests {
 
     #[test]
     fn route_latency_groups_by_endpoint_with_percentiles() {
-        let mut rows: Vec<_> = (1..=100u128).map(|i| row(i, "alpha", if i > 90 { 500 } else { 200 }, i as u64)).collect();
+        let mut rows: Vec<_> = (1..=100u128)
+            .map(|i| row(i, "alpha", if i > 90 { 500 } else { 200 }, i as u64))
+            .collect();
         let mut legacy = row(0, "alpha", 200, 7);
         legacy.endpoint = String::new();
         rows.push(legacy);
@@ -5171,7 +6364,10 @@ mod observability_tests {
         assert_eq!(chat["p95_latency_ms"], 95);
         assert_eq!(chat["p99_latency_ms"], 99);
         assert_eq!(chat["max_latency_ms"], 100);
-        assert_eq!(routes[1]["route"], "(unknown)", "pre-endpoint rows stay visible");
+        assert_eq!(
+            routes[1]["route"], "(unknown)",
+            "pre-endpoint rows stay visible"
+        );
         assert_eq!(percentile_ms(&[], 95), 0);
         assert_eq!(latency_summary(vec![])["sampled"], 0);
         assert_eq!(latency_summary(vec![10, 20, 30])["avg_ms"], 20);
@@ -5179,16 +6375,27 @@ mod observability_tests {
 
     #[test]
     fn audit_page_filters_and_pages_the_whole_ring() {
-        let rows: Vec<_> = (0..6u128).map(|i| AuditEntry {
-            ts_ms: i,
-            action: if i % 2 == 0 { "key.create".into() } else { "combo.upsert".into() },
-            detail: format!("thing {i}"),
-            ok: i != 5,
-            actor: String::new(),
-            ip: String::new(),
-            request_id: String::new(),
-        }).collect();
-        let (page, total) = audit_page(&rows, &query("/v1/audit?action=key.create,combo.upsert&ok=false"), 0, 10);
+        let rows: Vec<_> = (0..6u128)
+            .map(|i| AuditEntry {
+                ts_ms: i,
+                action: if i % 2 == 0 {
+                    "key.create".into()
+                } else {
+                    "combo.upsert".into()
+                },
+                detail: format!("thing {i}"),
+                ok: i != 5,
+                actor: String::new(),
+                ip: String::new(),
+                request_id: String::new(),
+            })
+            .collect();
+        let (page, total) = audit_page(
+            &rows,
+            &query("/v1/audit?action=key.create,combo.upsert&ok=false"),
+            0,
+            10,
+        );
         assert_eq!(total, 1);
         assert_eq!(page[0].ts_ms, 5);
         let (page, total) = audit_page(&rows, &query("/v1/audit?q=THING%203"), 0, 10);
@@ -5197,15 +6404,15 @@ mod observability_tests {
         assert_eq!((total, page.len()), (6, 2));
         // Facets exclude their own dimension: filtering to one action
         // still counts the other; ok facet respects the action filter.
-        let facets = super::audit_facets_ring(
-            &rows,
-            &query("/v1/audit?action=key.create"),
-        );
+        let facets = super::audit_facets_ring(&rows, &query("/v1/audit?action=key.create"));
         let mut action = facets.action.clone();
         action.sort();
         assert_eq!(
             action,
-            vec![("combo.upsert".to_string(), 3), ("key.create".to_string(), 3)]
+            vec![
+                ("combo.upsert".to_string(), 3),
+                ("key.create".to_string(), 3)
+            ]
         );
         assert_eq!(facets.ok, vec![("true".to_string(), 3)]);
     }
@@ -5331,7 +6538,12 @@ mod combo_attribution_tests {
             "plain traffic was credited to a combo"
         );
         // ...and still is not credited when the combo matches only by model
-        assert!(!combo_hit(&e, "other", &["prov".into()], &["prov/model".into()]));
+        assert!(!combo_hit(
+            &e,
+            "other",
+            &["prov".into()],
+            &["prov/model".into()]
+        ));
     }
 
     /// A combo request matches only its own combo, never a sibling.
@@ -5350,7 +6562,10 @@ mod combo_attribution_tests {
     #[test]
     fn legacy_rows_fall_back_to_model_matching() {
         let bare = entry("model", None, false);
-        assert!(combo_hit(&bare, "old-combo", &[], &["model".into()]), "bare name missed");
+        assert!(
+            combo_hit(&bare, "old-combo", &[], &["model".into()]),
+            "bare name missed"
+        );
 
         let qualified = entry("prov/model", None, false);
         assert!(
@@ -5360,473 +6575,644 @@ mod combo_attribution_tests {
         // and a name/declared-model exact match
         assert!(combo_hit(&qualified, "prov/model", &[], &[]));
 
-        assert!(!combo_hit(&bare, "unrelated", &[], &[]), "spurious legacy hit");
-        assert!(!combo_hit(&qualified, "unrelated", &[], &["other".into()]), "spurious legacy hit");
+        assert!(
+            !combo_hit(&bare, "unrelated", &[], &[]),
+            "spurious legacy hit"
+        );
+        assert!(
+            !combo_hit(&qualified, "unrelated", &[], &["other".into()]),
+            "spurious legacy hit"
+        );
     }
-
 }
 
 #[cfg(test)]
 mod asset_response_tests {
     use super::*;
 
-#[test]
-fn dashboard_aggregate_cache_is_entry_and_byte_bounded() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-    // Generation-keyed bodies: far more distinct keys than the cap,
-    // each catalog-sized. Oldest generations must evict, newest stays.
-    for generation in 0..64 {
-        dashboard_cache_put(
-            &state,
-            format!("provider-catalog:{generation}:0"),
-            bytes::Bytes::from(vec![b'x'; 256 * 1024]),
-        );
-    }
-    let cache = state.dashboard_cache.lock().unwrap();
-    assert!(cache.len() <= DASHBOARD_CACHE_MAX_ENTRIES, "entries {}", cache.len());
-    assert!(
-        cache.values().map(|(_, body)| body.len()).sum::<usize>()
-            <= DASHBOARD_CACHE_MAX_BYTES
-    );
-    assert!(cache.contains_key("provider-catalog:63:0"), "newest retained");
-    assert!(!cache.contains_key("provider-catalog:0:0"), "oldest evicted");
-}
-
-#[test]
-fn b2g5_dashboard_eviction_cannot_flush_models_cache() {
-    // Regression: models bodies shared dashboard_cache, whose
-    // 4 MiB aggregate budget evicted the 14 MB models entry on any
-    // analytics put, forcing a full rebuild per picker poll.
-    let dir = tempfile::tempdir().unwrap();
-    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-    state.models_cache.lock().unwrap().insert(
-        "models:all".to_string(),
-        std::sync::Arc::new(crate::server::models::ModelsCacheEntry::new(
-            bytes::Bytes::from(vec![b'x'; 14 * 1024 * 1024]),
-            std::collections::HashMap::new(),
-        )),
-    );
-    for generation in 0..64 {
-        dashboard_cache_put(
-            &state,
-            format!("usage-analytics:{generation}"),
-            bytes::Bytes::from(vec![b'y'; 256 * 1024]),
-        );
-    }
-    assert!(
-        state.models_cache.lock().unwrap().contains_key("models:all"),
-        "aggregate eviction must not touch the models cache"
-    );
-    // And invalidation clears models only, not aggregates.
-    state.invalidate_models_cache();
-    assert!(state.models_cache.lock().unwrap().is_empty());
-    assert!(!state.dashboard_cache.lock().unwrap().is_empty());
-}
-
-#[test]
-fn asset_response_gzips_and_revalidates() {
-    use std::io::Read as _;
-    let body: &'static [u8] = APP_JS.as_bytes();
-    // Plain request: raw body, strong ETag present.
-    let plain = asset_response(&HeaderMap::new(), "application/javascript", body, "no-cache");
-    assert_eq!(plain.status(), StatusCode::OK);
-    let etag = plain.headers()[header::ETAG].to_str().unwrap().to_string();
-    assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
-
-    // Gzip request: encoded body that round-trips to the asset.
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
-    let gzipped = asset_response(&headers, "application/javascript", body, "no-cache");
-    assert_eq!(gzipped.headers()[header::CONTENT_ENCODING], "gzip");
-    // Different representation, different strong ETag.
-    let gzip_etag = gzipped.headers()[header::ETAG].to_str().unwrap().to_string();
-    assert_ne!(gzip_etag, etag);
-    assert!(gzip_etag.contains("-gzip"));
-    let encoded = futures::executor::block_on(axum::body::to_bytes(
-        gzipped.into_body(),
-        usize::MAX,
-    ))
-    .unwrap();
-    assert!(encoded.len() < body.len() / 2, "app.js should gzip well");
-    let mut decoded = Vec::new();
-    flate2::read::GzDecoder::new(&encoded[..])
-        .read_to_end(&mut decoded)
-        .unwrap();
-    assert_eq!(decoded, body);
-
-    // Revalidation with the gzip ETag: bodyless 304.
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-    headers.insert(header::IF_NONE_MATCH, gzip_etag.parse().unwrap());
-    let revalidated = asset_response(&headers, "application/javascript", body, "no-cache");
-    assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
-
-    // The identity ETag must not 304 a gzip request (wrong bytes).
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
-    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
-    let cross = asset_response(&headers, "application/javascript", body, "no-cache");
-    assert_eq!(cross.status(), StatusCode::OK);
-
-    // Coding tokens are case-insensitive.
-    let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT_ENCODING, "GZIP".parse().unwrap());
-    let upper = asset_response(&headers, "application/javascript", body, "no-cache");
-    assert_eq!(upper.headers()[header::CONTENT_ENCODING], "gzip");
-
-    // gzip refused with q=0 (any spelling) stays raw, and an
-    // explicit gzip;q=0 beats a wildcard.
-    for value in ["gzip;q=0", "gzip;q=0.0000", "*;q=1, gzip;q=0"] {
-        let mut headers = HeaderMap::new();
-        headers.insert(header::ACCEPT_ENCODING, value.parse().unwrap());
-        let refused = asset_response(&headers, "application/javascript", body, "no-cache");
+    #[test]
+    fn dashboard_aggregate_cache_is_entry_and_byte_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Generation-keyed bodies: far more distinct keys than the cap,
+        // each catalog-sized. Oldest generations must evict, newest stays.
+        for generation in 0..64 {
+            dashboard_cache_put(
+                &state,
+                format!("provider-catalog:{generation}:0"),
+                bytes::Bytes::from(vec![b'x'; 256 * 1024]),
+            );
+        }
+        let cache = state.dashboard_cache.lock().unwrap();
         assert!(
-            refused.headers().get(header::CONTENT_ENCODING).is_none(),
-            "{value} must stay raw"
+            cache.len() <= DASHBOARD_CACHE_MAX_ENTRIES,
+            "entries {}",
+            cache.len()
+        );
+        assert!(
+            cache.values().map(|(_, body)| body.len()).sum::<usize>() <= DASHBOARD_CACHE_MAX_BYTES
+        );
+        assert!(
+            cache.contains_key("provider-catalog:63:0"),
+            "newest retained"
+        );
+        assert!(
+            !cache.contains_key("provider-catalog:0:0"),
+            "oldest evicted"
         );
     }
-}
 
-#[test]
-fn versioned_asset_urls_are_immutable_unversioned_revalidate() {
-    let q = format!("v={}", crate::BUILD_ID);
-    assert_eq!(
-        asset_cache_control("app.js", Some(&q)),
-        "public, max-age=31536000, immutable"
-    );
-    assert_eq!(asset_cache_control("app.js", None), "no-cache");
-    assert_eq!(asset_cache_control("app.js", Some("v=stale-build")), "no-cache");
-    // Service worker never immutable, even versioned.
-    assert_eq!(asset_cache_control("sw.js", Some(&q)), "no-cache");
-}
+    #[test]
+    fn b2g5_dashboard_eviction_cannot_flush_models_cache() {
+        // Regression: models bodies shared dashboard_cache, whose
+        // 4 MiB aggregate budget evicted the 14 MB models entry on any
+        // analytics put, forcing a full rebuild per picker poll.
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state.models_cache.lock().unwrap().insert(
+            "models:all".to_string(),
+            std::sync::Arc::new(crate::server::models::ModelsCacheEntry::new(
+                bytes::Bytes::from(vec![b'x'; 14 * 1024 * 1024]),
+                std::collections::HashMap::new(),
+            )),
+        );
+        for generation in 0..64 {
+            dashboard_cache_put(
+                &state,
+                format!("usage-analytics:{generation}"),
+                bytes::Bytes::from(vec![b'y'; 256 * 1024]),
+            );
+        }
+        assert!(
+            state
+                .models_cache
+                .lock()
+                .unwrap()
+                .contains_key("models:all"),
+            "aggregate eviction must not touch the models cache"
+        );
+        // And invalidation clears models only, not aggregates.
+        state.invalidate_models_cache();
+        assert!(state.models_cache.lock().unwrap().is_empty());
+        assert!(!state.dashboard_cache.lock().unwrap().is_empty());
+    }
 
-#[tokio::test]
-async fn pwa_start_url_and_font_etag_revalidate() {
-    // Manifest start_url is /dashboard/ (empty wildcard path):
-    // the shell, 200 — not the unknown-section 404.
-    let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
-    assert_eq!(manifest["start_url"], "/dashboard/");
-    let resp = asset(
-        Path(String::new()),
-        axum::extract::RawQuery(None),
-        HeaderMap::new(),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert!(resp.headers().contains_key(header::ETAG));
+    #[test]
+    fn asset_response_gzips_and_revalidates() {
+        use std::io::Read as _;
+        let body: &'static [u8] = APP_JS.as_bytes();
+        // Plain request: raw body, strong ETag present.
+        let plain = asset_response(
+            &HeaderMap::new(),
+            "application/javascript",
+            body,
+            "no-cache",
+        );
+        assert_eq!(plain.status(), StatusCode::OK);
+        let etag = plain.headers()[header::ETAG].to_str().unwrap().to_string();
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
 
-    // The font carries an ETag and 304s on revalidation like
-    // every other embedded asset.
-    let resp = asset(
-        Path("fonts/material-symbols-outlined.woff2".to_string()),
-        axum::extract::RawQuery(None),
-        HeaderMap::new(),
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    let etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
-    let mut headers = HeaderMap::new();
-    headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
-    let resp = asset(
-        Path("fonts/material-symbols-outlined.woff2".to_string()),
-        axum::extract::RawQuery(None),
-        headers,
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+        // Gzip request: encoded body that round-trips to the asset.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        let gzipped = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert_eq!(gzipped.headers()[header::CONTENT_ENCODING], "gzip");
+        // Different representation, different strong ETag.
+        let gzip_etag = gzipped.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(gzip_etag, etag);
+        assert!(gzip_etag.contains("-gzip"));
+        let encoded =
+            futures::executor::block_on(axum::body::to_bytes(gzipped.into_body(), usize::MAX))
+                .unwrap();
+        assert!(encoded.len() < body.len() / 2, "app.js should gzip well");
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&encoded[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, body);
 
-    // Unknown section with a matching shell ETag: a real 404 page,
-    // never a bodyless 404 carrying the shell validator.
-    let shell = dashboard_shell(&HeaderMap::new());
-    let shell_etag = shell.headers()[header::ETAG].to_str().unwrap().to_string();
-    let mut headers = HeaderMap::new();
-    headers.insert(header::IF_NONE_MATCH, shell_etag.parse().unwrap());
-    let resp = asset(
-        Path("no-such-section".to_string()),
-        axum::extract::RawQuery(None),
-        headers,
-    )
-    .await;
-    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    assert!(!resp.headers().contains_key(header::ETAG));
-}
+        // Revalidation with the gzip ETag: bodyless 304.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        headers.insert(header::IF_NONE_MATCH, gzip_etag.parse().unwrap());
+        let revalidated = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert_eq!(revalidated.status(), StatusCode::NOT_MODIFIED);
 
-#[test]
-fn advertised_locales_are_exactly_the_served_packs() {
-    // languages.json drives the picker; advertising a locale the binary
-    // does not embed makes loadPack 404 and silently fall back to English
-    // while the UI claims that language. Locale files stay on disk for
-    // when a pack is actually wired into LOCALE_PACKS.
-    let langs: serde_json::Value = serde_json::from_str(LANGUAGES_JSON).unwrap();
-    let mut advertised: Vec<&str> = langs
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|l| l.get("code").and_then(|c| c.as_str()))
-        .collect();
-    advertised.sort_unstable();
-    let mut served: Vec<&str> = LOCALE_PACKS.iter().map(|(c, _)| *c).collect();
-    served.sort_unstable();
-    assert_eq!(advertised, served);
-}
+        // The identity ETag must not 304 a gzip request (wrong bytes).
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
+        headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let cross = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert_eq!(cross.status(), StatusCode::OK);
 
-#[test]
-fn sidebar_item_path_sections_are_served_routes() {
-    // Every ITEM_PATH and PATH_ALIAS section in app.js must be in
-    // DASHBOARD_SECTIONS or a refresh/deep link on that path JSON-404s in
-    // asset() before the client router ever runs (free-tiers, radar, and
-    // the usage/security/api-keys aliases). Scan the embedded app.js
-    // instead of restating the list here, so a new alias cannot drift
-    // from the server list unnoticed.
-    let mut sections: Vec<&str> = Vec::new();
-    for (start, end) in [
-        ("const ITEM_PATH = {", "// Path for a nav item"),
-        ("const PATH_ALIAS = {", "if (PATH_ALIAS[clean])"),
-    ] {
-        let from = APP_JS
-            .find(start)
-            .unwrap_or_else(|| panic!("app.js marker {start:?} moved; update this test"));
-        let to = APP_JS[from..]
-            .find(end)
-            .unwrap_or_else(|| panic!("app.js marker {end:?} moved; update this test"))
-            + from;
-        for chunk in APP_JS[from..to].split("'/dashboard/").skip(1) {
-            let section = chunk
-                .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
-                .next()
-                .unwrap_or("");
-            if !section.is_empty() && !sections.contains(&section) {
-                sections.push(section);
+        // Coding tokens are case-insensitive.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "GZIP".parse().unwrap());
+        let upper = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert_eq!(upper.headers()[header::CONTENT_ENCODING], "gzip");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "br".parse().unwrap());
+        let brotlied = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert_eq!(brotlied.headers()[header::CONTENT_ENCODING], "br");
+        let br_etag = brotlied.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(br_etag.contains("-br"));
+        assert_ne!(br_etag, gzip_etag);
+        let encoded =
+            futures::executor::block_on(axum::body::to_bytes(brotlied.into_body(), usize::MAX))
+                .unwrap();
+        assert!(encoded.len() < body.len() / 2, "app.js should brotli well");
+        let mut decoded = Vec::new();
+        brotli::Decompressor::new(&encoded[..], 4096)
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, body);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "br;q=0, gzip".parse().unwrap());
+        let refused_br = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert_eq!(refused_br.headers()[header::CONTENT_ENCODING], "gzip");
+
+        // gzip refused with q=0 (any spelling) stays raw; an explicit
+        // gzip;q=0 beats a wildcard for gzip, but the wildcard still
+        // permits brotli.
+        for value in ["gzip;q=0", "gzip;q=0.0000"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::ACCEPT_ENCODING, value.parse().unwrap());
+            let refused = asset_response(&headers, "application/javascript", body, "no-cache");
+            assert!(
+                refused.headers().get(header::CONTENT_ENCODING).is_none(),
+                "{value} must stay raw"
+            );
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(header::ACCEPT_ENCODING, "*;q=1, gzip;q=0".parse().unwrap());
+        let wildcard = asset_response(&headers, "application/javascript", body, "no-cache");
+        assert_ne!(
+            wildcard
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .map(|v| v.to_str().unwrap()),
+            Some("gzip"),
+            "explicit gzip;q=0 must beat the wildcard"
+        );
+    }
+
+    #[test]
+    fn versioned_asset_urls_are_immutable_unversioned_revalidate() {
+        let q = format!("v={}", crate::BUILD_ID);
+        assert_eq!(
+            asset_cache_control("app.js", Some(&q)),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(asset_cache_control("app.js", None), "no-cache");
+        assert_eq!(
+            asset_cache_control("app.js", Some("v=stale-build")),
+            "no-cache"
+        );
+        // Service worker never immutable, even versioned.
+        assert_eq!(asset_cache_control("sw.js", Some(&q)), "no-cache");
+    }
+
+    #[tokio::test]
+    async fn pwa_start_url_and_font_etag_revalidate() {
+        // Manifest start_url is /dashboard/ (empty wildcard path):
+        // the shell, 200 — not the unknown-section 404.
+        let manifest: serde_json::Value = serde_json::from_str(MANIFEST).unwrap();
+        assert_eq!(manifest["start_url"], "/dashboard/");
+        let resp = asset(
+            Path(String::new()),
+            axum::extract::RawQuery(None),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().contains_key(header::ETAG));
+
+        // The font carries an ETag and 304s on revalidation like
+        // every other embedded asset.
+        let resp = asset(
+            Path("fonts/material-symbols-outlined.woff2".to_string()),
+            axum::extract::RawQuery(None),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp = asset(
+            Path("fonts/material-symbols-outlined.woff2".to_string()),
+            axum::extract::RawQuery(None),
+            headers,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_MODIFIED);
+
+        // Unknown section with a matching shell ETag: a real 404 page,
+        // never a bodyless 404 carrying the shell validator.
+        let shell = dashboard_shell(&HeaderMap::new());
+        let shell_etag = shell.headers()[header::ETAG].to_str().unwrap().to_string();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::IF_NONE_MATCH, shell_etag.parse().unwrap());
+        let resp = asset(
+            Path("no-such-section".to_string()),
+            axum::extract::RawQuery(None),
+            headers,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(!resp.headers().contains_key(header::ETAG));
+    }
+
+    #[test]
+    fn advertised_locales_are_exactly_the_served_packs() {
+        // languages.json drives the picker; advertising a locale the binary
+        // does not embed makes loadPack 404 and silently fall back to English
+        // while the UI claims that language. Locale files stay on disk for
+        // when a pack is actually wired into LOCALE_PACKS.
+        let langs: serde_json::Value = serde_json::from_str(LANGUAGES_JSON).unwrap();
+        let mut advertised: Vec<&str> = langs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|l| l.get("code").and_then(|c| c.as_str()))
+            .collect();
+        advertised.sort_unstable();
+        let mut served: Vec<&str> = LOCALE_PACKS.iter().map(|(c, _)| *c).collect();
+        served.sort_unstable();
+        assert_eq!(advertised, served);
+    }
+
+    #[test]
+    fn sidebar_item_path_sections_are_served_routes() {
+        // Every ITEM_PATH and PATH_ALIAS section in app.js must be in
+        // DASHBOARD_SECTIONS or a refresh/deep link on that path JSON-404s in
+        // asset() before the client router ever runs (free-tiers, radar, and
+        // the usage/security/api-keys aliases). Scan the embedded app.js
+        // instead of restating the list here, so a new alias cannot drift
+        // from the server list unnoticed.
+        let mut sections: Vec<&str> = Vec::new();
+        for (start, end) in [
+            ("const ITEM_PATH = {", "// Path for a nav item"),
+            ("const PATH_ALIAS = {", "if (PATH_ALIAS[clean])"),
+        ] {
+            let from = APP_JS
+                .find(start)
+                .unwrap_or_else(|| panic!("app.js marker {start:?} moved; update this test"));
+            let to = APP_JS[from..]
+                .find(end)
+                .unwrap_or_else(|| panic!("app.js marker {end:?} moved; update this test"))
+                + from;
+            for chunk in APP_JS[from..to].split("'/dashboard/").skip(1) {
+                let section = chunk
+                    .split(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
+                    .next()
+                    .unwrap_or("");
+                if !section.is_empty() && !sections.contains(&section) {
+                    sections.push(section);
+                }
             }
         }
+        // Guard the scan itself: if the markers above ever match the wrong
+        // block, fail loudly instead of passing on an empty section list.
+        for expected in ["usage", "security", "api-keys", "free-tiers", "changelog"] {
+            assert!(
+                sections.contains(&expected),
+                "scan missed {expected}: {sections:?}"
+            );
+        }
+        for section in sections {
+            assert!(
+                is_dashboard_route(section),
+                "{section} must serve the shell"
+            );
+        }
+        assert!(!is_dashboard_route("no-such-section"));
     }
-    // Guard the scan itself: if the markers above ever match the wrong
-    // block, fail loudly instead of passing on an empty section list.
-    for expected in ["usage", "security", "api-keys", "free-tiers", "changelog"] {
-        assert!(sections.contains(&expected), "scan missed {expected}: {sections:?}");
+
+    #[test]
+    fn analytics_range_parses_ui_and_explicit_forms_and_rejects_junk() {
+        // No param and `all` are the full durable window.
+        for raw in [None, Some(""), Some("all"), Some("ALL")] {
+            let r = parse_analytics_range(raw).unwrap();
+            assert_eq!(r.label, "all");
+            assert_eq!(r.window_ms, None);
+        }
+        // The Usage selector's bare numbers mean days; 1 is a rolling 24h.
+        let r = parse_analytics_range(Some("1")).unwrap();
+        assert_eq!(r.label, "1d");
+        assert_eq!(r.window_ms, Some(86_400_000));
+        let r = parse_analytics_range(Some("7d")).unwrap();
+        assert_eq!(r.label, "7d");
+        assert_eq!(r.window_ms, Some(7 * 86_400_000));
+        assert_eq!(r.read_days, 8, "rolling 7d spans 8 calendar day files");
+        let r = parse_analytics_range(Some("24h")).unwrap();
+        assert_eq!(r.label, "24h");
+        assert_eq!(r.window_ms, Some(86_400_000));
+        // Junk is a 400, never a silent fall-back to all.
+        for raw in ["bogus", "0", "0d", "-7d", "366d", "8761h", "7w", "1.5d"] {
+            assert!(parse_analytics_range(Some(raw)).is_err(), "{raw} rejected");
+        }
     }
-    for section in sections {
-        assert!(is_dashboard_route(section), "{section} must serve the shell");
-    }
-    assert!(!is_dashboard_route("no-such-section"));
-}
 
-#[test]
-fn analytics_range_parses_ui_and_explicit_forms_and_rejects_junk() {
-    // No param and `all` are the full durable window.
-    for raw in [None, Some(""), Some("all"), Some("ALL")] {
-        let r = parse_analytics_range(raw).unwrap();
-        assert_eq!(r.label, "all");
-        assert_eq!(r.window_ms, None);
-    }
-    // The Usage selector's bare numbers mean days; 1 is a rolling 24h.
-    let r = parse_analytics_range(Some("1")).unwrap();
-    assert_eq!(r.label, "1d");
-    assert_eq!(r.window_ms, Some(86_400_000));
-    let r = parse_analytics_range(Some("7d")).unwrap();
-    assert_eq!(r.label, "7d");
-    assert_eq!(r.window_ms, Some(7 * 86_400_000));
-    assert_eq!(r.read_days, 8, "rolling 7d spans 8 calendar day files");
-    let r = parse_analytics_range(Some("24h")).unwrap();
-    assert_eq!(r.label, "24h");
-    assert_eq!(r.window_ms, Some(86_400_000));
-    // Junk is a 400, never a silent fall-back to all.
-    for raw in ["bogus", "0", "0d", "-7d", "366d", "8761h", "7w", "1.5d"] {
-        assert!(parse_analytics_range(Some(raw)).is_err(), "{raw} rejected");
-    }
-}
-
-fn analytics_test_entry(
-    ts_ms: u128,
-    provider: Option<&str>,
-    routed: Option<&str>,
-    status: u16,
-    prompt: u64,
-    completion: u64,
-) -> crate::state::RequestLogEntry {
-    crate::state::RequestLogEntry {
-        id: String::new(),
-        ts_ms,
-        model: routed.unwrap_or("combo-x").into(),
-        combo: None,
-        combo_known: true,
-        routed_model: routed.map(str::to_string),
-        provider: provider.map(str::to_string),
-        account: None,
-        requester: None,
-        api_key_id: None,
-        endpoint: "/v1/chat/completions".into(),
-        reasoning_effort: None,
-        client_ip: None,
-        status,
-        latency_ms: 10,
-        tokens_saved: 0,
-        compressed: false,
-        prompt_tokens: prompt,
-        completion_tokens: completion,
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-        reasoning_tokens: 0,
-        neurons: 0.0,
-        stream: false,
-        selection_reason: None,
-        is_fallback: None,
-        request_id: String::new(),
-    }
-}
-
-#[test]
-fn analytics_entries_merge_durable_and_ring_without_double_counting() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-    let now = crate::server::security::now_ms();
-    let day = 86_400_000u128;
-
-    // One entry in both sources (flushed), one only on disk (10 days old,
-    // past ring/restart), one only in the ring (not yet flushed).
-    // Just over a day old: inside 7d, outside the rolling 24h window
-    // (an entry exactly 24h old is on the inclusive boundary).
-    let both = analytics_test_entry(now - day - 60_000, Some("ollama"), Some("ollama/m"), 200, 10, 5);
-    let disk_only = analytics_test_entry(now - 10 * day, Some("ollama"), Some("ollama/m"), 200, 20, 5);
-    let ring_only = analytics_test_entry(now - 60_000, Some("ollama"), Some("ollama/m"), 200, 30, 5);
-
-    let history_dir = dir.path().join("history");
-    std::fs::create_dir_all(&history_dir).unwrap();
-    for (seq, e) in [&both, &disk_only].iter().enumerate() {
-        let record = crate::history::HistoryRecord::from_entry(e, seq as u64, 1);
-        let file = history_dir.join(format!("{}.jsonl", crate::history::day_key(e.ts_ms)));
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
-        writeln!(f, "{}", serde_json::to_string(&record).unwrap()).unwrap();
-    }
-    state.log_request(both);
-    state.log_request(ring_only);
-
-    let all = parse_analytics_range(Some("all")).unwrap();
-    let (entries, durable, ring) = analytics_entries(&state, &all, now);
-    assert_eq!((durable, ring), (2, 1));
-    assert_eq!(entries.len(), 3, "flushed entry counted once, not twice");
-    assert_eq!(
-        entries.iter().map(|e| e.prompt_tokens).sum::<u64>(),
-        60,
-        "oldest first, all three windows' tokens"
-    );
-
-    // Rolling 7d excludes the 10-day-old disk entry but keeps both recent
-    // sources merged.
-    let week = parse_analytics_range(Some("7d")).unwrap();
-    let (entries, durable, ring) = analytics_entries(&state, &week, now);
-    assert_eq!((durable, ring), (1, 1));
-    assert_eq!(entries.len(), 2);
-
-    // 24h excludes yesterday's flushed entry too.
-    let day_range = parse_analytics_range(Some("24h")).unwrap();
-    let (entries, _, _) = analytics_entries(&state, &day_range, now);
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].prompt_tokens, 30);
-}
-
-#[test]
-fn usage_analytics_reports_only_measured_metrics() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-    let now = crate::server::security::now_ms();
-    // The same bare model name served by two providers, plus 4xx/5xx
-    // errors: byModel must split by provider, and 5xx must name itself.
-    for (i, (provider, routed, status)) in [
-        ("alpha", "shared", 200),
-        ("beta", "shared", 200),
-        ("beta", "shared", 503),
-        ("alpha", "other", 500),
-        ("alpha", "other", 429),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        state.log_request(analytics_test_entry(
-            now - (10 - i as u128) * 1000,
-            Some(provider),
-            Some(routed),
+    fn analytics_test_entry(
+        ts_ms: u128,
+        provider: Option<&str>,
+        routed: Option<&str>,
+        status: u16,
+        prompt: u64,
+        completion: u64,
+    ) -> crate::state::RequestLogEntry {
+        crate::state::RequestLogEntry {
+            id: String::new(),
+            ts_ms,
+            model: routed.unwrap_or("combo-x").into(),
+            combo: None,
+            combo_known: true,
+            routed_model: routed.map(str::to_string),
+            provider: provider.map(str::to_string),
+            account: None,
+            requester: None,
+            api_key_id: None,
+            endpoint: "/v1/chat/completions".into(),
+            reasoning_effort: None,
+            client_ip: None,
             status,
+            latency_ms: 10,
+            tokens_saved: 0,
+            compressed: false,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            neurons: 0.0,
+            stream: false,
+            selection_reason: None,
+            is_fallback: None,
+            request_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn analytics_entries_merge_durable_and_ring_without_double_counting() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let now = crate::server::security::now_ms();
+        let day = 86_400_000u128;
+
+        // One entry in both sources (flushed), one only on disk (10 days old,
+        // past ring/restart), one only in the ring (not yet flushed).
+        // Just over a day old: inside 7d, outside the rolling 24h window
+        // (an entry exactly 24h old is on the inclusive boundary).
+        let both = analytics_test_entry(
+            now - day - 60_000,
+            Some("ollama"),
+            Some("ollama/m"),
+            200,
             10,
             5,
-        ));
+        );
+        let disk_only =
+            analytics_test_entry(now - 10 * day, Some("ollama"), Some("ollama/m"), 200, 20, 5);
+        let ring_only =
+            analytics_test_entry(now - 60_000, Some("ollama"), Some("ollama/m"), 200, 30, 5);
+
+        let history_dir = dir.path().join("history");
+        std::fs::create_dir_all(&history_dir).unwrap();
+        for (seq, e) in [&both, &disk_only].iter().enumerate() {
+            let record = crate::history::HistoryRecord::from_entry(e, seq as u64, 1);
+            let file = history_dir.join(format!("{}.jsonl", crate::history::day_key(e.ts_ms)));
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(file)
+                .unwrap();
+            writeln!(f, "{}", serde_json::to_string(&record).unwrap()).unwrap();
+        }
+        state.log_request(both);
+        state.log_request(ring_only);
+
+        let all = parse_analytics_range(Some("all")).unwrap();
+        let (entries, durable, ring) = analytics_entries(&state, &all, now);
+        assert_eq!((durable, ring), (2, 1));
+        assert_eq!(entries.len(), 3, "flushed entry counted once, not twice");
+        assert_eq!(
+            entries.iter().map(|e| e.prompt_tokens).sum::<u64>(),
+            60,
+            "oldest first, all three windows' tokens"
+        );
+
+        // Rolling 7d excludes the 10-day-old disk entry but keeps both recent
+        // sources merged.
+        let week = parse_analytics_range(Some("7d")).unwrap();
+        let (entries, durable, ring) = analytics_entries(&state, &week, now);
+        assert_eq!((durable, ring), (1, 1));
+        assert_eq!(entries.len(), 2);
+
+        // 24h excludes yesterday's flushed entry too.
+        let day_range = parse_analytics_range(Some("24h")).unwrap();
+        let (entries, _, _) = analytics_entries(&state, &day_range, now);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].prompt_tokens, 30);
     }
-    let range = parse_analytics_range(Some("all")).unwrap();
-    let body = usage_analytics_body(&state, &range, now);
-    let summary = &body["summary"];
-    assert_eq!(summary["totalRequests"], 5, "{body}");
-    assert_eq!(summary["uniqueProviders"], 2);
-    assert_eq!(summary["uniqueAccounts"], 2, "compat alias, same value");
-    assert_eq!(summary["uniqueModels"], 3, "provider+model pairs");
-    assert_eq!(summary["errorCount"], 3);
-    assert!(summary.get("fallbackCount").is_none(), "no fallback event exists to count");
-    assert!(body.get("byServiceTier").is_none(), "hardcoded tier row removed");
 
-    let rows = body["byModel"].as_array().unwrap();
-    assert_eq!(rows.len(), 3, "{rows:?}");
-    let row = |provider: &str, model: &str| {
-        rows.iter()
-            .find(|r| r["provider"] == provider && r["model"] == model)
-            .unwrap_or_else(|| panic!("{provider}/{model} row in {rows:?}"))
-    };
-    assert_eq!(row("alpha", "shared")["requests"], 1);
-    assert_eq!(row("beta", "shared")["requests"], 2);
-    assert_eq!(row("alpha", "other")["requests"], 2);
+    #[test]
+    fn analytics_group_acc_matches_row_acc() {
+        let now = crate::server::security::now_ms();
+        let day_ms = 86_400_000u128;
+        let entries = [
+            analytics_test_entry(now - 60_000, Some("alpha"), Some("shared"), 200, 10, 5),
+            analytics_test_entry(now - 50_000, Some("alpha"), Some("shared"), 200, 20, 5),
+            analytics_test_entry(now - 40_000, Some("beta"), Some("shared"), 503, 30, 0),
+            analytics_test_entry(now - day_ms - 60_000, None, None, 429, 40, 0),
+        ];
+        let mut row_acc = AnalyticsAcc::default();
+        for e in &entries {
+            row_acc.add_row(&AnalyticsRow::from(e));
+        }
+        let group = |provider: &str,
+                     served: &str,
+                     ts: u128,
+                     status: u16,
+                     requests: u64,
+                     prompt: u64,
+                     completion: u64| crate::history::AnalyticsGroup {
+            provider: provider.into(),
+            served_model: served.into(),
+            day: (ts / day_ms) as i64,
+            status,
+            requests,
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            latency_sum: 10 * requests,
+            first_ts_ms: ts,
+            last_ts_ms: ts,
+            account: None,
+            requester: None,
+        };
+        let mut group_acc = AnalyticsAcc::default();
+        group_acc.add_group(&group("alpha", "shared", now - 50_000, 200, 2, 30, 10));
+        group_acc.add_group(&group("beta", "shared", now - 40_000, 503, 1, 30, 0));
+        group_acc.add_group(&group(
+            "(unrouted)",
+            "combo-x",
+            now - day_ms - 60_000,
+            429,
+            1,
+            40,
+            0,
+        ));
+        assert_eq!(group_acc.prompt, row_acc.prompt);
+        assert_eq!(group_acc.completion, row_acc.completion);
+        assert_eq!(group_acc.ok, row_acc.ok);
+        assert_eq!(group_acc.error_count, row_acc.error_count);
+        assert_eq!(group_acc.errors, row_acc.errors);
+        assert_eq!(group_acc.lat_sum, row_acc.lat_sum);
+        assert_eq!(group_acc.daily, row_acc.daily);
+        assert_eq!(group_acc.activity, row_acc.activity);
+        assert_eq!(group_acc.weekly_tokens, row_acc.weekly_tokens);
+        assert_eq!(group_acc.weekly_counts, row_acc.weekly_counts);
+        assert_eq!(group_acc.providers, row_acc.providers);
+        assert_eq!(group_acc.by_provider.len(), row_acc.by_provider.len());
+        assert_eq!(
+            group_acc.by_model["alpha"]["shared"].0,
+            row_acc.by_model["alpha"]["shared"].0
+        );
+        assert_eq!(group_acc.last_ts, row_acc.last_ts);
+        assert_eq!(
+            group_acc.failed_estimated_prompt,
+            row_acc.failed_estimated_prompt
+        );
+        assert_eq!(group_acc.requesters, row_acc.requesters);
+        assert_eq!(group_acc.accounts, row_acc.accounts);
+        assert_eq!(group_acc.unattributed, row_acc.unattributed);
+    }
 
-    let errors = body["errorBreakdown"].as_array().unwrap();
-    for kind in ["http_429", "http_500", "http_503"] {
+    #[test]
+    fn usage_analytics_reports_only_measured_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let now = crate::server::security::now_ms();
+        // The same bare model name served by two providers, plus 4xx/5xx
+        // errors: byModel must split by provider, and 5xx must name itself.
+        for (i, (provider, routed, status)) in [
+            ("alpha", "shared", 200),
+            ("beta", "shared", 200),
+            ("beta", "shared", 503),
+            ("alpha", "other", 500),
+            ("alpha", "other", 429),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state.log_request(analytics_test_entry(
+                now - (10 - i as u128) * 1000,
+                Some(provider),
+                Some(routed),
+                status,
+                10,
+                5,
+            ));
+        }
+        let range = parse_analytics_range(Some("all")).unwrap();
+        let body = usage_analytics_body(&state, &range, now);
+        let summary = &body["summary"];
+        assert_eq!(summary["totalRequests"], 5, "{body}");
+        assert_eq!(summary["uniqueProviders"], 2);
+        assert_eq!(summary["uniqueAccounts"], 0);
+        assert_eq!(summary["unattributedRequests"], 5);
+        assert_eq!(summary["uniqueApiKeys"], 0);
+        assert_eq!(summary["promptTokens"], 20);
+        assert_eq!(summary["failedEstimatedPromptTokens"], 30);
+        assert_eq!(success_rate_pct(3, 1), 66.7);
+        assert_eq!(summary["uniqueModels"], 3, "provider+model pairs");
+        assert_eq!(summary["errorCount"], 3);
         assert!(
-            errors.iter().any(|e| e["errorType"] == kind && e["count"] == 1),
-            "{kind} in {errors:?}"
+            summary.get("fallbackCount").is_none(),
+            "no fallback event exists to count"
+        );
+        assert!(
+            body.get("byServiceTier").is_none(),
+            "hardcoded tier row removed"
+        );
+
+        let rows = body["byModel"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        let row = |provider: &str, model: &str| {
+            rows.iter()
+                .find(|r| r["provider"] == provider && r["model"] == model)
+                .unwrap_or_else(|| panic!("{provider}/{model} row in {rows:?}"))
+        };
+        assert_eq!(row("alpha", "shared")["requests"], 1);
+        assert_eq!(row("beta", "shared")["requests"], 2);
+        assert_eq!(row("alpha", "other")["requests"], 2);
+
+        let errors = body["errorBreakdown"].as_array().unwrap();
+        for kind in ["http_429", "http_500", "http_503"] {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e["errorType"] == kind && e["count"] == 1),
+                "{kind} in {errors:?}"
+            );
+        }
+        assert!(
+            errors.iter().all(|e| e["errorType"] != "unclassified"),
+            "5xx is a real class: {errors:?}"
         );
     }
-    assert!(
-        errors.iter().all(|e| e["errorType"] != "unclassified"),
-        "5xx is a real class: {errors:?}"
-    );
-}
 
-#[test]
-fn managed_combo_json_carries_tags_through_editor_save_and_export() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-    let combo: crate::server::combos_admin::ManagedCombo =
-        serde_json::from_value(serde_json::json!({
-            "name": "coding", "strategy": "priority", "enabled": true,
-            "tags": ["team", "coding"],
-            "targets": [{"target": "alpha/m", "enabled": true}],
-        }))
-        .unwrap();
-    let saved = state.combos.try_upsert(combo).unwrap();
+    #[test]
+    fn managed_combo_json_carries_tags_through_editor_save_and_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        let combo: crate::server::combos_admin::ManagedCombo =
+            serde_json::from_value(serde_json::json!({
+                "name": "coding", "strategy": "priority", "enabled": true,
+                "tags": ["team", "coding"],
+                "targets": [{"target": "alpha/m", "enabled": true}],
+            }))
+            .unwrap();
+        let saved = state.combos.try_upsert(combo).unwrap();
 
-    let body = managed_combos_body(&state);
-    let emitted = body
-        .iter()
-        .find(|c| c["name"] == "coding")
-        .expect("managed combo emitted");
-    assert_eq!(emitted["tags"], serde_json::json!(["team", "coding"]), "{emitted}");
+        let body = managed_combos_body(&state);
+        let emitted = body
+            .iter()
+            .find(|c| c["name"] == "coding")
+            .expect("managed combo emitted");
+        assert_eq!(
+            emitted["tags"],
+            serde_json::json!(["team", "coding"]),
+            "{emitted}"
+        );
 
-    // The page's JSON export is the emitted object minus `source`.
-    let mut exported = emitted.clone();
-    exported.as_object_mut().unwrap().remove("source");
-    assert_eq!(exported["tags"], serde_json::json!(["team", "coding"]));
+        // The page's JSON export is the emitted object minus `source`.
+        let mut exported = emitted.clone();
+        exported.as_object_mut().unwrap().remove("source");
+        assert_eq!(exported["tags"], serde_json::json!(["team", "coding"]));
 
-    // Editor save: hydrate from the emitted object, post the payload
-    // shape combos.js builds; the stored tags must survive the save.
-    let payload = serde_json::json!({
-        "id": emitted["id"], "name": emitted["name"],
-        "strategy": emitted["strategy"], "enabled": emitted["enabled"],
-        "tags": emitted["tags"], "targets": emitted["targets"],
-        "providers": emitted["providers"], "models": [],
-    });
-    let reparsed: crate::server::combos_admin::ManagedCombo =
-        serde_json::from_value(payload).unwrap();
-    state.combos.try_upsert(reparsed).unwrap();
-    let stored = state.combos.get(&saved.id).unwrap();
-    assert_eq!(stored.tags, vec!["team", "coding"], "save cannot wipe tags");
-}
+        // Editor save: hydrate from the emitted object, post the payload
+        // shape combos.js builds; the stored tags must survive the save.
+        let payload = serde_json::json!({
+            "id": emitted["id"], "name": emitted["name"],
+            "strategy": emitted["strategy"], "enabled": emitted["enabled"],
+            "tags": emitted["tags"], "targets": emitted["targets"],
+            "providers": emitted["providers"], "models": [],
+        });
+        let reparsed: crate::server::combos_admin::ManagedCombo =
+            serde_json::from_value(payload).unwrap();
+        state.combos.try_upsert(reparsed).unwrap();
+        let stored = state.combos.get(&saved.id).unwrap();
+        assert_eq!(stored.tags, vec!["team", "coding"], "save cannot wipe tags");
+    }
 }
 
 #[cfg(test)]
@@ -5857,6 +7243,553 @@ mod free_tier_models_tests {
                 "deepseek/deepseek-r1:free".to_string(),
                 "some-model-free".to_string(),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod combo_usage_tests {
+    use super::combo_usage_json;
+    use crate::server::combos_admin::{ComboTarget, ManagedCombo};
+    use crate::state::AppState;
+
+    fn target(spec: &str, pin: Option<&str>, subset: &[&str]) -> ComboTarget {
+        ComboTarget {
+            target: spec.to_string(),
+            enabled: true,
+            connection_id: pin.map(str::to_string),
+            allowed_connection_ids: subset.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn store(state: &AppState, name: &str, targets: Vec<ComboTarget>) {
+        state.combos.upsert(ManagedCombo {
+            id: format!("combo_test_{name}"),
+            name: name.to_string(),
+            strategy: Some("priority".into()),
+            providers: vec![],
+            models: vec![],
+            targets,
+            enabled: true,
+            default_model: None,
+            tags: vec![],
+            created_at_ms: 0,
+            ..Default::default()
+        });
+    }
+
+    fn store_id(state: &AppState, id: &str, name: &str, enabled: bool, targets: Vec<ComboTarget>) {
+        // Mirrors are legacy stored state: write-time validation now
+        // rejects a second combo under one name, so seed unchecked
+        // (dispatch/usage must still handle mirrors already on disk).
+        state.combos.seed_unchecked_for_tests(ManagedCombo {
+            id: id.to_string(),
+            name: name.to_string(),
+            strategy: Some("priority".into()),
+            providers: vec![],
+            models: vec![],
+            targets,
+            enabled,
+            default_model: None,
+            tags: vec![],
+            created_at_ms: 0,
+            ..Default::default()
+        });
+    }
+
+    fn combos_for(state: &AppState, provider: &str, connection: Option<&str>) -> Vec<String> {
+        combo_usage_json(state, provider, connection)["combos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn combo_usage_matches_dispatch_innermost_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Inner pin B under outer pin A: dispatch serves B only.
+        store(
+            &state,
+            "inner-pin",
+            vec![target("openai/gpt-4o", Some("conn-b"), &[])],
+        );
+        store(
+            &state,
+            "outer-pin",
+            vec![target("inner-pin", Some("conn-a"), &[])],
+        );
+        assert!(combos_for(&state, "openai", Some("conn-b")).contains(&"outer-pin".into()));
+        assert!(!combos_for(&state, "openai", Some("conn-a")).contains(&"outer-pin".into()));
+        // Inner subset under outer pin: pin AND subset both apply.
+        store(
+            &state,
+            "inner-subset",
+            vec![target("openai/gpt-4o-mini", None, &["conn-b", "conn-c"])],
+        );
+        store(
+            &state,
+            "outer-pin-subset",
+            vec![target("inner-subset", Some("conn-b"), &[])],
+        );
+        assert!(combos_for(&state, "openai", Some("conn-b")).contains(&"outer-pin-subset".into()));
+        assert!(
+            !combos_for(&state, "openai", Some("conn-c")).contains(&"outer-pin-subset".into()),
+            "subset sibling must not count when the pin narrows to conn-b"
+        );
+        // Pin outside the subset can never dispatch: counts for
+        // neither the account nor the provider.
+        // (Pin and subset arrive from different steps.)
+        store(
+            &state,
+            "inner-subset-groq",
+            vec![target("groq/llama", None, &["conn-b"])],
+        );
+        store(
+            &state,
+            "outer-pin-outside",
+            vec![target("inner-subset-groq", Some("conn-a"), &[])],
+        );
+        assert!(!combos_for(&state, "groq", Some("conn-a")).contains(&"outer-pin-outside".into()));
+        assert!(!combos_for(&state, "groq", None).contains(&"outer-pin-outside".into()));
+        // Canonical provider token: `cf/model` counts for the
+        // canonical provider dispatch resolves, not the raw token.
+        store(
+            &state,
+            "canonical",
+            vec![target("cf/@cf/meta/llama", Some("conn-cf"), &[])],
+        );
+        assert!(combos_for(&state, "cloudflare-ai", Some("conn-cf")).contains(&"canonical".into()));
+        assert!(combos_for(&state, "cloudflare-ai", None).contains(&"canonical".into()));
+        assert!(
+            !combos_for(&state, "cloudflare-ai", Some("conn-other")).contains(&"canonical".into())
+        );
+    }
+
+    #[test]
+    fn combo_usage_counts_every_root_mirror_dispatch_may_serve() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Two enabled managed mirrors of one name: dispatch serves
+        // the first that fields a candidate, so both count.
+        store_id(
+            &state,
+            "mirror-1",
+            "mirrored",
+            true,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        store_id(
+            &state,
+            "mirror-2",
+            "mirrored",
+            true,
+            vec![target("groq/llama", None, &[])],
+        );
+        assert!(combos_for(&state, "openai", None).contains(&"mirrored".into()));
+        assert!(
+            combos_for(&state, "groq", None).contains(&"mirrored".into()),
+            "second mirror must count: dispatch may serve it"
+        );
+        // Disabled managed + config mirror: config dispatches, the
+        // disabled definition must not shadow it.
+        store_id(
+            &state,
+            "shadow-1",
+            "shadowed",
+            false,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        state.config.combos.push(crate::config::ComboConfig {
+            name: "shadowed".into(),
+            providers: vec!["groq/llama".into()],
+            ..Default::default()
+        });
+        assert!(combos_for(&state, "groq", None).contains(&"shadowed".into()));
+        assert!(
+            !combos_for(&state, "openai", None).contains(&"shadowed".into()),
+            "disabled managed must not count beside a config mirror"
+        );
+        // Nested: only the first enabled mirror dispatches.
+        store_id(
+            &state,
+            "nested-1",
+            "nested-mirror",
+            true,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        store_id(
+            &state,
+            "nested-2",
+            "nested-mirror",
+            true,
+            vec![target("groq/llama", None, &[])],
+        );
+        store(
+            &state,
+            "outer-mirror",
+            vec![target("nested-mirror", None, &[])],
+        );
+        assert!(combos_for(&state, "openai", None).contains(&"outer-mirror".into()));
+        assert!(
+            !combos_for(&state, "groq", None).contains(&"outer-mirror".into()),
+            "nested second mirror never dispatches"
+        );
+    }
+
+    #[test]
+    fn combo_usage_generated_matrix_matches_expansion_contract() {
+        // Generated sweep: target kind x pin x subset x combo/step
+        // disabled, judged against an oracle written from the
+        // dispatch contract (leaf head + innermost pin/subset,
+        // unrestricted auto = roster membership, restricted auto =
+        // pin/subset accounts with unknown ids counting as trail,
+        // disabled combo/step still counts). A fix that only covers
+        // one named repro fails somewhere in this matrix.
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for (provider, model) in [("openai", "usage-model-free"), ("groq", "usage-model-paid")] {
+            state.config.credentials.insert(
+                provider.into(),
+                crate::config::ProviderCredentials {
+                    api_key: Some(format!("test-key-{provider}")),
+                    model_list: vec![model.into()],
+                    ..Default::default()
+                },
+            );
+        }
+        for (id, provider) in [
+            ("conn-openai", "openai"),
+            ("conn-groq", "groq"),
+            ("conn-anthropic", "anthropic"),
+        ] {
+            state
+                .provider_connections
+                .upsert(crate::server::providers_admin::ProviderConnection {
+                    id: id.into(),
+                    provider: provider.into(),
+                    enabled: true,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        // Roster truth from dispatch expansion itself.
+        let best_roster: Vec<String> =
+            crate::router::combo::resolve_candidates(&state, "auto/best")
+                .iter()
+                .map(|c| c.provider.clone())
+                .collect();
+        assert!(
+            best_roster.contains(&"openai".to_string()),
+            "{best_roster:?}"
+        );
+        assert!(best_roster.contains(&"groq".to_string()), "{best_roster:?}");
+        assert!(!best_roster.contains(&"anthropic".to_string()));
+        let free_dispatch: Vec<String> =
+            crate::router::combo::resolve_candidates(&state, "auto/free")
+                .iter()
+                .map(|c| c.provider.clone())
+                .collect();
+        // Free usage membership, re-derived from its inputs (keyed
+        // provider with a non-hidden zero-cost model); dispatch may
+        // rank-cap it, usage must at least cover the dispatch roster.
+        let free_member = |provider: &str| {
+            state.providers_with_keys().iter().any(|id| id == provider)
+                && state.models_for_provider(provider).iter().any(|model| {
+                    !state.model_is_hidden(provider, model)
+                        && crate::router::combo::is_free_model(&state, provider, model)
+                })
+        };
+        assert!(free_member("openai"));
+        assert!(!free_member("anthropic"));
+        // Usage membership covers the whole dispatch roster (the
+        // rank cap may drop a member provider, never the reverse).
+        for provider in &free_dispatch {
+            assert!(free_member(provider), "{provider} in {free_dispatch:?}");
+        }
+
+        let known_provider = |id: &str| match id {
+            "conn-openai" => Some("openai"),
+            "conn-groq" => Some("groq"),
+            "conn-anthropic" => Some("anthropic"),
+            _ => None,
+        };
+        // kind: 0 leaf openai, 1 leaf groq, 2 auto/best, 3 auto/free
+        let expected = |kind: usize,
+                        pin: Option<&str>,
+                        subset: &[&str],
+                        provider: &str,
+                        connection: Option<&str>|
+         -> bool {
+            let pin_in_subset = pin.is_none_or(|pin| subset.is_empty() || subset.contains(&pin));
+            let restricted_hit = |ids: &[&str], unknown_counts: bool| {
+                pin_in_subset
+                    && ids.iter().any(|id| match connection {
+                        Some(wanted) => wanted == *id,
+                        None => known_provider(id).map_or(unknown_counts, |p| p == provider),
+                    })
+            };
+            match kind {
+                0 | 1 => {
+                    let head = if kind == 0 { "openai" } else { "groq" };
+                    if provider != head {
+                        return false;
+                    }
+                    match connection {
+                        Some(id) => {
+                            pin.is_none_or(|pin| pin == id)
+                                && (subset.is_empty() || subset.contains(&id))
+                        }
+                        None => {
+                            if let Some(pin) = pin {
+                                restricted_hit(&[pin], true)
+                            } else if subset.is_empty() {
+                                true
+                            } else {
+                                restricted_hit(subset, true)
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if pin.is_none() && subset.is_empty() {
+                        if kind == 2 {
+                            best_roster.iter().any(|p| p == provider)
+                        } else {
+                            free_member(provider)
+                        }
+                    } else if let Some(pin) = pin {
+                        restricted_hit(&[pin], false)
+                    } else {
+                        restricted_hit(subset, false)
+                    }
+                }
+            }
+        };
+
+        // Legacy auto spellings canonicalize to the same roster.
+        let specs: [(&str, usize); 6] = [
+            ("openai/gpt-4o", 0),
+            ("groq/llama", 1),
+            ("auto/best", 2),
+            ("auto/free", 3),
+            ("auto/fast", 2),
+            ("auto/best-free", 3),
+        ];
+        let pins: [Option<&str>; 4] = [
+            None,
+            Some("conn-openai"),
+            Some("conn-groq"),
+            Some("conn-unknown"),
+        ];
+        let subsets: [&[&str]; 4] = [
+            &[],
+            &["conn-openai"],
+            &["conn-groq", "conn-openai"],
+            &["conn-unknown"],
+        ];
+        let queries: [(&str, Option<&str>); 6] = [
+            ("openai", None),
+            ("openai", Some("conn-openai")),
+            ("groq", None),
+            ("groq", Some("conn-groq")),
+            ("anthropic", None),
+            ("anthropic", Some("conn-anthropic")),
+        ];
+        let mut cases = Vec::new();
+        for (spec_idx, (spec, kind)) in specs.iter().enumerate() {
+            let kind = *kind;
+            for (pin_idx, pin) in pins.iter().enumerate() {
+                for (subset_idx, subset) in subsets.iter().enumerate() {
+                    for combo_enabled in [true, false] {
+                        for step_enabled in [true, false] {
+                            let name = format!(
+                                "mx-{spec_idx}-{pin_idx}-{subset_idx}-{}-{}",
+                                combo_enabled as u8, step_enabled as u8
+                            );
+                            let mut step = target(spec, *pin, subset);
+                            step.enabled = step_enabled;
+                            store_id(
+                                &state,
+                                &format!("id-{name}"),
+                                &name,
+                                combo_enabled,
+                                vec![step],
+                            );
+                            cases.push((name, kind, *pin, *subset));
+                        }
+                    }
+                }
+            }
+        }
+        for (provider, connection) in queries {
+            let got = combos_for(&state, provider, connection);
+            for (name, kind, pin, subset) in &cases {
+                assert_eq!(
+                    got.contains(name),
+                    expected(*kind, *pin, subset, provider, connection),
+                    "{name} kind={kind} pin={pin:?} subset={subset:?} \
+                     query=({provider},{connection:?})"
+                );
+            }
+        }
+
+        // Nested wrappers: the outer step's pin/subset restrict an
+        // inner unrestricted auto / leaf step (innermost wins, so
+        // the inner step's own restriction would override; here it
+        // has none and inherits).
+        store_id(
+            &state,
+            "id-mx-inner-auto",
+            "mx-inner-auto",
+            true,
+            vec![target("auto/best", None, &[])],
+        );
+        store_id(
+            &state,
+            "id-mx-inner-leaf",
+            "mx-inner-leaf",
+            true,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        let mut nested_cases = Vec::new();
+        for (inner, kind) in [("mx-inner-auto", 2usize), ("mx-inner-leaf", 0usize)] {
+            for (pin_idx, pin) in pins.iter().enumerate() {
+                for (subset_idx, subset) in subsets.iter().enumerate() {
+                    let name = format!("mx-outer-{kind}-{pin_idx}-{subset_idx}");
+                    // seed_unchecked: write-time validation rejects a
+                    // step setting both pin and subset, but legacy
+                    // stored rows (and pin/subset inherited across
+                    // nesting) must still judge correctly.
+                    store_id(
+                        &state,
+                        &format!("id-{name}"),
+                        &name,
+                        true,
+                        vec![target(inner, *pin, subset)],
+                    );
+                    nested_cases.push((name, kind, *pin, *subset));
+                }
+            }
+        }
+        for (provider, connection) in queries {
+            let got = combos_for(&state, provider, connection);
+            for (name, kind, pin, subset) in &nested_cases {
+                assert_eq!(
+                    got.contains(name),
+                    expected(*kind, *pin, subset, provider, connection),
+                    "nested {name} pin={pin:?} subset={subset:?} \
+                     query=({provider},{connection:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combo_usage_counts_stale_targets_mirror_against_dispatch_providers() {
+        // Legacy/hand-edited row: dispatch expands `providers`
+        // (targets are metadata matched by spec), so a provider
+        // only in `providers` must count even when stale
+        // `targets` omit it, at root and nested. The matched
+        // target's pin still narrows its own spec; an unmatched
+        // disabled target still counts (delete-warning trail).
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Seed through combos.json + reload: write paths
+        // normalize the mirror away, disk load (legacy /
+        // hand-edited rows) does not.
+        std::fs::write(
+            dir.path().join("combos.json"),
+            serde_json::json!([
+                {
+                    "id": "stale-1", "name": "stale", "strategy": "priority",
+                    "providers": ["groq/llama", "openai/gpt-4o"],
+                    "targets": [
+                        {"target": "openai/gpt-4o", "enabled": true,
+                         "connectionId": "conn-a"},
+                        {"target": "anthropic/claude", "enabled": false,
+                         "connectionId": "conn-anth"}
+                    ],
+                    "enabled": true
+                },
+                {
+                    "id": "stale-2", "name": "stale-outer", "strategy": "priority",
+                    "providers": [],
+                    "targets": [{"target": "stale", "enabled": true}],
+                    "enabled": true
+                }
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        state.combos.reload();
+        for name in ["stale", "stale-outer"] {
+            assert!(combos_for(&state, "groq", None).contains(&name.into()), "{name} groq");
+            assert!(combos_for(&state, "openai", Some("conn-a")).contains(&name.into()), "{name} pin");
+            assert!(!combos_for(&state, "openai", Some("conn-b")).contains(&name.into()), "{name} pin narrows");
+            assert!(combos_for(&state, "anthropic", Some("conn-anth")).contains(&name.into()), "{name} disabled trail");
+        }
+        // Restricted auto with an unknown pin: account-level trail
+        // counts, provider-level must not count for every provider.
+        store(&state, "auto-unknown-pin", vec![target("auto/best", Some("conn-gone"), &[])]);
+        for provider in ["openai", "groq", "anthropic"] {
+            assert!(!combos_for(&state, provider, None).contains(&"auto-unknown-pin".into()), "{provider}");
+        }
+        assert!(combos_for(&state, "openai", Some("conn-gone")).contains(&"auto-unknown-pin".into()));
+    }
+
+    #[test]
+    fn combo_usage_counts_every_disabled_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Root: two disabled mirrors, no enabled/config definition.
+        // Re-enabling either makes it dispatch, so both count.
+        store_id(
+            &state,
+            "dis-1",
+            "disabled-mirrors",
+            false,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        store_id(
+            &state,
+            "dis-2",
+            "disabled-mirrors",
+            false,
+            vec![target("groq/llama", None, &[])],
+        );
+        assert!(combos_for(&state, "openai", None).contains(&"disabled-mirrors".into()));
+        assert!(
+            combos_for(&state, "groq", None).contains(&"disabled-mirrors".into()),
+            "second disabled mirror must count"
+        );
+        // Nested: outer enabled, inner mirrors all disabled.
+        store_id(
+            &state,
+            "ndis-1",
+            "nested-disabled",
+            false,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        store_id(
+            &state,
+            "ndis-2",
+            "nested-disabled",
+            false,
+            vec![target("groq/llama", None, &[])],
+        );
+        store(
+            &state,
+            "outer-disabled",
+            vec![target("nested-disabled", None, &[])],
+        );
+        assert!(combos_for(&state, "openai", None).contains(&"outer-disabled".into()));
+        assert!(
+            combos_for(&state, "groq", None).contains(&"outer-disabled".into()),
+            "second nested disabled mirror must count"
         );
     }
 }

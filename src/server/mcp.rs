@@ -234,6 +234,20 @@ pub fn handle_message(state: &AppState, message: &Value) -> Option<Value> {
             Some(value)
         }
     };
+    if let Some(id) = &id {
+        let valid = id.is_null()
+            || id.is_number()
+            || id.as_str().is_some_and(|s| {
+                s.chars().count() <= 128 && !s.chars().any(|c| c.is_control())
+            });
+        if !valid {
+            return Some(error_response(
+                Value::Null,
+                INVALID_REQUEST,
+                "id must be a string of at most 128 characters, a number or null",
+            ));
+        }
+    }
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return respond(error_response(
             id.unwrap_or(Value::Null),
@@ -248,15 +262,6 @@ pub fn handle_message(state: &AppState, message: &Value) -> Option<Value> {
             "method must be a string",
         ));
     };
-    if let Some(id) = &id {
-        if !(id.is_string() || id.is_number() || id.is_null()) {
-            return Some(error_response(
-                Value::Null,
-                INVALID_REQUEST,
-                "id must be a string, number or null",
-            ));
-        }
-    }
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
     if !params.is_null() && !params.is_object() {
         return respond(error_response(
@@ -765,4 +770,32 @@ fn selection_stats(state: &AppState) -> Value {
 
 fn quota_learned(state: &AppState) -> Value {
     state.ratelimit.snapshot_json(crate::router::quota::now_ms())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_or_control_id_is_not_echoed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        for id in [json!("x".repeat(100_000)), json!("bad\r\nid"), json!({"a": 1})] {
+            let response = handle_message(
+                &state,
+                &json!({"jsonrpc": "2.0", "id": id, "method": "ping"}),
+            )
+            .unwrap();
+            assert_eq!(response["id"], Value::Null);
+            assert_eq!(response["error"]["code"], INVALID_REQUEST);
+        }
+        let response = handle_message(
+            &state,
+            &json!({"jsonrpc": "2.0", "id": "ok", "method": "ping"}),
+        )
+        .unwrap();
+        assert_eq!(response["id"], "ok");
+        assert_eq!(sanitize_name("a\r\nb\u{202e}c"), "abc");
+    }
 }

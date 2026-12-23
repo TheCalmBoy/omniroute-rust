@@ -100,7 +100,7 @@ and `POST /v1/model-catalog/refresh` (force a refresh now).
   subscription OAuth executors, and 7 search providers (`tavily`, `exa`,
   `brave`, `serper`, `firecrawl`, `jina`, `tinyfish`). A registered
   provider does nothing until given a credential; the dashboard's
-  352-entry catalog is a directory of what could be connected, not 352
+  364-entry catalog is a directory of what could be connected, not 364
   working integrations. Bulk-extracted entries use the original registry's
   base URLs, auth headers and URL suffixes (`?beta=true`) verbatim:
   - anthropic: `https://api.anthropic.com/v1/messages?beta=true` + `x-api-key` + `anthropic-version: 2023-06-01`
@@ -304,7 +304,7 @@ sidebar information architecture.
 | `GET/POST /v1/api-keys`, `PATCH/DELETE /v1/api-keys/{id}` | multi-key management; roles default/admin; `sk-or-*`; secret shown once; model-access/usage-limit/chaos fields per `createKeySchema` |
 | `GET/POST /v1/provider-connections`, `PATCH/DELETE /{id}`, `POST /{id}/test` | connection CRUD with runtime registry registration; split-button test `{mode:"key"\|"message", model?, recordVerdict?}` — `key` sends no message (curated account endpoint where wired, else models-listing differential/shape checks; `model` with `key` is a 400), `message` sends one 1-token message to the picked `model` (default: cheapest free candidate). Verdicts `proven`/`key_bad` (401/403)/`valid_quota` (429/402)/`inconclusive` (404 included, never convicts); batch/test-all are key-mode, inference-free. Responses carry picker seam `messageCandidates[{model,free,source}]` (cheapest/free first, cap 50) + `defaultMessageModel` |
 | `POST /{id}/sync-models`, `GET /{id}/models`, `DELETE /{id}/models/{model}` | model sync, partitioned manual/synced/registry views with resolved context/input capabilities plus the same `messageCandidates`/`defaultMessageModel` picker seam, and explicit manual-model deletion (synced duplicates win over registry seeds) |
-| `GET /v1/provider-catalog` | 352-provider catalog (freeTier/ide/serviceKinds/website re-extracted from `src/shared/constants/providers/**`, partition tags per the original's ID sets) joined with live stats (`total/connected/error/allDisabled`), registry+connection models for the model-search filter, dynamic `compatibleNodes`, and honest `expirations`/`blockedProviders`/`openRouterStats` stubs |
+| `GET /v1/provider-catalog` | 364-provider catalog (freeTier/ide/serviceKinds/website re-extracted from `src/shared/constants/providers/**`, partition tags per the original's ID sets) joined with live stats (`total/connected/error/allDisabled`), registry+connection models for the model-search filter, dynamic `compatibleNodes`, and honest `expirations`/`blockedProviders`/`openRouterStats` stubs |
 | `POST /v1/providers/test-batch` `{mode, providerId?, connectionIds?}` | parity with `/api/providers/test-batch`: modes all/provider/oauth/free/no-auth/apikey/compatible/web-cookie/search/audio/local/upstream-proxy/cloud-agent/ide/selected (enabled-only except `selected`); `{mode, results[], summary{total,passed,failed}, testedAt}` |
 | `GET /v1/stats`, `/v1/stats/providers`, `/v1/quotas`, `/v1/combo-health` | runtime + per-provider/per-combo analytics |
 | `GET /v1/logs` (+`provider`,`model`,`status`,`class`,`errors`,`stream`), `GET /v1/logs/export?format=csv\|json` | request analytics + export |

@@ -172,8 +172,7 @@ pub(crate) fn validate_provider_shape(provider: &str) -> Result<(), String> {
 pub struct ProviderPrefixStore {
     overrides: RwLock<BTreeMap<String, String>>,
     path: PathBuf,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
     /// Bumped on every mutation (in `persist`): dashboard caches
     /// key on it so prefix edits show immediately, not after TTL.
     generation: std::sync::atomic::AtomicU64,
@@ -182,9 +181,14 @@ pub struct ProviderPrefixStore {
 impl ProviderPrefixStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("provider-prefixes.json");
+        let mut claimed = std::collections::HashSet::new();
         let (raw, load_error, write_blocked) =
-            crate::load_json_or_quarantine::<BTreeMap<String, String>>(&path);
-        let raw = raw.unwrap_or_default();
+            crate::load_json_map_salvage::<String, _>(&path, |provider, prefix| {
+                validate_provider_shape(provider.trim()).is_ok()
+                    && validate_prefix_shape(prefix.trim()).is_ok()
+                    && !is_reserved(prefix.trim())
+                    && claimed.insert(prefix.trim().to_string())
+            });
         // A hand-edited or stale file must not poison routing: keep only
         // entries that would pass today's validation, first claim wins.
         let mut overrides = BTreeMap::new();
@@ -205,25 +209,31 @@ impl ProviderPrefixStore {
         Self {
             overrides: RwLock::new(overrides),
             path,
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
             generation: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     pub fn reload(&self) {
         match std::fs::read_to_string(&self.path) {
-            Ok(text) => {
-                if let Ok(value) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
+            Ok(text) => match serde_json::from_str::<BTreeMap<String, String>>(&text) {
+                Ok(value) => {
                     *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = value;
                     self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.health.clear_after_reload();
                 }
-            }
+                Err(e) => self.health.block_after_reload(format!(
+                    "provider-prefixes.json is corrupt ({e}); writes blocked"
+                )),
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
                 self.generation.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.health.clear_after_reload();
             }
-            Err(_) => {}
+            Err(e) => self.health.block_after_reload(format!(
+                "provider-prefixes.json cannot be read ({e}); writes blocked"
+            )),
         }
     }
 
@@ -436,12 +446,7 @@ impl ProviderPrefixStore {
     }
 
     fn persist(&self, map: &BTreeMap<String, String>) -> Result<(), String> {
-        if self.write_blocked || crate::read_only_mode() {
-            return Err(self
-                .load_error
-                .clone()
-                .unwrap_or_else(|| "provider prefix store is read-only".to_string()));
-        }
+        self.health.check_persist("provider prefix store is read-only")?;
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let payload = serde_json::to_string_pretty(map)

@@ -86,14 +86,33 @@ impl Gateway {
 #[tokio::test]
 async fn failed_logins_lock_the_address_out() {
     let gw = spawn().await;
+    // Direct loopback never locks (operator cannot DoS own login).
     for attempt in 1..=5 {
         let (status, _) = gw.login("wrong-password").await;
         assert_eq!(status, 401, "attempt {attempt}");
     }
-    // The limiter must actually be fed: even the correct password is now
-    // refused for the lock window.
     let (status, _) = gw.login("CHANGEME").await;
-    assert_eq!(status, 429, "correct password refused while locked out");
+    assert_eq!(status, 200, "direct loopback is exempt from lockout");
+    // The proxied/remote lane still locks: even the correct password
+    // is refused for the lock window.
+    let proxied = |password: &'static str| {
+        let base = gw.base.clone();
+        async move {
+            reqwest::Client::new()
+                .post(format!("{base}/v1/auth/login"))
+                .header("x-forwarded-for", "198.51.100.23")
+                .json(&json!({ "password": password }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    for attempt in 1..=5 {
+        assert_eq!(proxied("wrong-password").await, 401, "attempt {attempt}");
+    }
+    assert_eq!(proxied("CHANGEME").await, 429, "correct password refused while locked out");
 }
 
 #[tokio::test]
@@ -584,11 +603,11 @@ async fn passthrough_forwards_verbatim_until_masking_changes_body() {
     let (gw, _seen, seen_raw) = spawn_with_mock().await;
     let (_, body) = gw.login("CHANGEME").await;
     let session = body.expect("session cookie");
-    // Duplicate keys + a >2^53 integer: reserialization would collapse
-    // the first and round the second.
+    // A >2^53 integer: reserialization would round it. Duplicate
+    // top-level keys are refused outright (400) on inference.
     // Native model id + provider header: neither masking (off / no
     // detection) nor the native-model rewrite may touch the bytes.
-    let raw = "{ \"model\": \"mock-model\", \"input\": [\"hello\"], \"n\": 9007199254740993, \"n\": 9007199254740993 }";
+    let raw = "{ \"model\": \"mock-model\", \"input\": [\"hello\"], \"n\": 9007199254740993 }";
     let send = |body: &'static str| {
         let base = gw.base.clone();
         async move {
@@ -607,6 +626,10 @@ async fn passthrough_forwards_verbatim_until_masking_changes_body() {
     };
     // Redaction off (default): byte-for-byte.
     assert_eq!(send(raw).await, 200);
+    assert_eq!(seen_raw.lock().unwrap().as_deref(), Some(raw));
+    // Duplicate top-level keys: refused, never forwarded.
+    let dup = "{ \"model\": \"mock-model\", \"input\": [\"hello\"], \"n\": 1, \"n\": 2 }";
+    assert_eq!(send(dup).await, 400);
     assert_eq!(seen_raw.lock().unwrap().as_deref(), Some(raw));
     // Redaction on but nothing detected: still byte-for-byte.
     let (status, _) = gw

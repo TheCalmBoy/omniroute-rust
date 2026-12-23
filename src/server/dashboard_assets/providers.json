@@ -320,11 +320,11 @@
   "icon": "terminal",
   "color": "#F59E0B",
   "website": "https://antigravity.google",
-  "category": "apikey",
+  "category": "oauth",
   "serviceKinds": [
    "llm"
   ],
-  "auth": "apikey",
+  "auth": "oauth",
   "freeTier": true,
   "ide": false,
   "risk": true
@@ -4192,7 +4192,7 @@
  {
   "id": "poe-web",
   "name": "Poe Web (Subscription)",
-  "alias": "poe",
+  "alias": "poe-web",
   "icon": "auto_awesome",
   "color": "#6C3AED",
   "website": "https://poe.com",
@@ -5815,5 +5815,200 @@
   "risk": false,
   "freeNote": "Basic plan: 10 RPM, 7,200 requests/day and 200,000 tokens/day; limited to Basic text models.",
   "aggregator": true
+ },
+ {
+  "id": "glm-paas",
+  "name": "GLM PaaS",
+  "alias": "glm-paas",
+  "icon": "code",
+  "color": "#2563EB",
+  "website": "https://z.ai",
+  "category": "apikey",
+  "serviceKinds": [
+   "llm"
+  ],
+  "auth": "apikey",
+  "freeTier": false,
+  "ide": false,
+  "risk": false
+ },
+ {
+  "id": "perplexity-agent",
+  "name": "Perplexity Agent",
+  "alias": "pplx-agent",
+  "icon": "search",
+  "color": "#20808D",
+  "website": "https://www.perplexity.ai",
+  "category": "apikey",
+  "serviceKinds": [
+   "llm"
+  ],
+  "auth": "apikey",
+  "freeTier": false,
+  "ide": false,
+  "risk": true
+ },
+ {
+  "id": "uc-direct",
+  "name": "UC Direct",
+  "alias": "ucd",
+  "icon": "search",
+  "color": "#20808D",
+  "website": null,
+  "category": "apikey",
+  "serviceKinds": [
+   "llm"
+  ],
+  "auth": "apikey",
+  "freeTier": false,
+  "ide": false,
+  "risk": true
+ },
+ {
+  "id": "siliconflow-global",
+  "name": "SiliconFlow Global",
+  "alias": "siliconflow-global",
+  "icon": "cloud_queue",
+  "color": "#5B6EF5",
+  "website": "https://siliconflow.com",
+  "category": "apikey",
+  "serviceKinds": [
+   "llm"
+  ],
+  "auth": "apikey",
+  "freeTier": true,
+  "ide": false,
+  "risk": false
+ },
+ {
+  "id": "dashscope",
+  "name": "DashScope (Qwen)",
+  "alias": "qwen",
+  "icon": "code",
+  "color": "#2563EB",
+  "website": "https://dashscope.aliyuncs.com",
+  "category": "apikey",
+  "serviceKinds": [
+   "llm"
+  ],
+  "auth": "apikey",
+  "freeTier": false,
+  "ide": false,
+  "risk": false
+ },
+ {
+  "id": "tavily",
+  "name": "Tavily",
+  "alias": "tavily",
+  "icon": "manage_search",
+  "color": "#5B4FDB",
+  "website": "https://tavily.com",
+  "category": "search",
+  "serviceKinds": [
+   "webSearch",
+   "webFetch"
+  ],
+  "auth": "apikey",
+  "freeTier": true,
+  "ide": false,
+  "risk": false
+ },
+ {
+  "id": "exa",
+  "name": "Exa",
+  "alias": "exa",
+  "icon": "neurology",
+  "color": "#1E40AF",
+  "website": "https://exa.ai",
+  "category": "search",
+  "serviceKinds": [
+   "webSearch",
+   "webFetch"
+  ],
+  "auth": "apikey",
+  "freeTier": true,
+  "ide": false,
+  "risk": false
+ },
+ {
+  "id": "brave",
+  "name": "Brave Search",
+  "alias": "brave",
+  "icon": "travel_explore",
+  "color": "#FB542B",
+  "website": "https://brave.com/search/api",
+  "category": "search",
+  "serviceKinds": [
+   "webSearch",
+   "webFetch"
+  ],
+  "auth": "apikey",
+  "freeTier": false,
+  "ide": false,
+  "risk": false
+ },
+ {
+  "id": "serper",
+  "name": "Serper",
+  "alias": "serper",
+  "icon": "search",
+  "color": "#4285F4",
+  "website": "https://serper.dev",
+  "category": "search",
+  "serviceKinds": [
+   "webSearch"
+  ],
+  "auth": "apikey",
+  "freeTier": true,
+  "ide": false,
+  "risk": false
+ },
+ {
+  "id": "jina",
+  "name": "Jina",
+  "alias": "jina",
+  "icon": "sort",
+  "color": "#2563EB",
+  "website": "https://jina.ai",
+  "category": "search",
+  "serviceKinds": [],
+  "auth": "apikey",
+  "freeTier": true,
+  "ide": false,
+  "risk": false,
+  "embeddingRerank": true
+ },
+ {
+  "id": "ollama",
+  "name": "Ollama",
+  "alias": "ollama",
+  "icon": "pets",
+  "color": "#58A6FF",
+  "website": "https://ollama.com",
+  "category": "local",
+  "serviceKinds": [
+   "llm"
+  ],
+  "auth": "apikey",
+  "freeTier": false,
+  "ide": false,
+  "risk": false
+ },
+ {
+  "id": "lmstudio",
+  "name": "LM Studio",
+  "alias": "lmstudio",
+  "icon": "server",
+  "color": "#4A148C",
+  "website": "https://lmstudio.ai",
+  "category": "local",
+  "serviceKinds": [
+   "llm"
+  ],
+  "auth": "apikey",
+  "freeTier": false,
+  "ide": false,
+  "risk": false,
+  "iconText": "LM"
  }
 ]

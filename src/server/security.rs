@@ -427,8 +427,11 @@ struct LoginLockout {
     /// Global failed-login bucket for non-operator lanes: per-IP
     /// alone lets rotating forwarded identities guess unbounded.
     /// A direct loopback operator attempt is exempt from this
-    /// bucket (never from its own per-identity bucket), so an
-    /// attacker rotating identities cannot lock the operator out.
+    /// bucket and from its per-identity bucket, so neither an
+    /// attacker rotating identities nor the operator's own typos
+    /// can lock the operator out of their own machine. Proxied
+    /// and remote lanes keep both ceilings; PBKDF2 cost and the
+    /// verify-concurrency cap bound direct-loopback guessing.
     global: (u32, u128),
 }
 
@@ -491,7 +494,16 @@ pub struct AuthStore {
     /// a stale error kept login at 503 forever after the operator
     /// had already fixed it.
     load_error: std::sync::Mutex<Option<String>>,
-    write_blocked: bool,
+    /// Revisable by a restore reload / external reset adoption:
+    /// a boot-time persist failure must not block password
+    /// changes forever after the document is repaired.
+    write_blocked: std::sync::Mutex<bool>,
+    /// Retained `OMNIROUTE_ADMIN_PASSWORD` pin: boot re-pins on
+    /// every restart, so a restore reload must re-pin too —
+    /// otherwise a complete restore deleting (or replacing) the
+    /// auth record downgrades login to CHANGEME / the restored
+    /// password until the next restart (Eli BLOCK6 B1).
+    admin_password_env: Option<String>,
     read_only: bool,
     /// Concurrent PBKDF2 verifications admitted; excess gets 429 instead
     /// of saturating every async worker.
@@ -522,7 +534,9 @@ impl AuthStore {
     ) -> Self {
         let path = data_dir.join("dashboard-auth.json");
         if !read_only {
-            let _ = crate::ensure_private_dir(data_dir);
+            if let Err(error) = crate::ensure_private_dir(data_dir) {
+                tracing::warn!(%error, "failed to ensure private data dir");
+            }
         }
         let mut load_error: Option<String> = None;
         let mut write_blocked = false;
@@ -589,6 +603,7 @@ impl AuthStore {
         }
         let env_password = admin_password_env.filter(|p| !p.is_empty());
         let mut using_default = false;
+        let admin_password_env = env_password.clone();
         // Change-gated: an unchanged env password reuses the stored
         // record instead of a fresh salt + rewrite on every boot.
         // (Verification costs the same PBKDF2 run as hashing; the
@@ -668,8 +683,14 @@ impl AuthStore {
         let sessions = dashmap::DashMap::new();
         if !read_only && load_error.is_none() && record_unchanged {
             if let Ok(text) = std::fs::read_to_string(data_dir.join("dashboard-sessions.json")) {
-                if text.len() <= 64 * 1024 {
-                    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+                if text.len() > 64 * 1024 {
+                    crate::quarantine_corrupt_state(
+                        &data_dir.join("dashboard-sessions.json"),
+                        "dashboard sessions document exceeds 64KiB",
+                    );
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&text) {
+                        Ok(doc) if doc.is_object() => {
                         // Bound to the password record: an offline
                         // reset/env change evicts persisted sessions.
                         if doc.get("record").and_then(|v| v.as_str())
@@ -694,6 +715,13 @@ impl AuthStore {
                                 sessions.insert(key, (expiry, 0));
                             }
                         }
+                        }
+                        _ => {
+                            crate::quarantine_corrupt_state(
+                                &data_dir.join("dashboard-sessions.json"),
+                                "dashboard sessions document is not a JSON object",
+                            );
+                        }
                     }
                 }
             }
@@ -708,7 +736,8 @@ impl AuthStore {
             login_lockout: std::sync::Mutex::new(LoginLockout::default()),
             reconfirm_failures: std::sync::Mutex::new((0, 0)),
             load_error: std::sync::Mutex::new(load_error),
-            write_blocked,
+            write_blocked: std::sync::Mutex::new(write_blocked),
+            admin_password_env,
             read_only,
             verify_in_flight: std::sync::atomic::AtomicUsize::new(0),
             normalized_cache: std::sync::Mutex::new(None),
@@ -721,6 +750,14 @@ impl AuthStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn write_blocked(&self) -> bool {
+        *self.write_blocked.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn set_write_blocked(&self, blocked: bool) {
+        *self.write_blocked.lock().unwrap_or_else(|e| e.into_inner()) = blocked;
     }
 
     /// Current password-record generation. Capture BEFORE checking
@@ -754,17 +791,31 @@ impl AuthStore {
                         && cache.kdf_iterations == fresh.kdf_iterations
                 }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.read_only || self.write_blocked
+                self.read_only || self.write_blocked()
             }
             Err(_) => false,
         }
+    }
+
+    /// Run `apply` inside the restore writer gate: the choke
+    /// every auth/vault writer crosses, so a restore, password
+    /// change, or force-lock composite cannot interleave with
+    /// it. Reentrant for the thread already holding the gate.
+    pub fn with_writer_gate<T>(&self, apply: impl FnOnce() -> T) -> T {
+        let _writer_gate = crate::server::backup::restore_writer_gate();
+        apply()
     }
 
     /// Run `apply` only if a session+password proof captured at
     /// `generation` is still current, holding the locks that make
     /// the check and the apply atomic against rotation (record
     /// write lock), external-reset adoption (same), and session
-    /// revocation (sessions_io). `None` means the proof went
+    /// revocation (sessions_io). The writer gate is taken first
+    /// (Eli BLOCK7): a proof checked before a restore or a
+    /// password-change/force-lock composite must be rechecked
+    /// after that gated section, never applied across it — a
+    /// stale session re-unlocking the vault after the force-lock
+    /// is exactly that crossing. `None` means the proof went
     /// stale and `apply` never ran.
     pub fn apply_with_current_proof<T>(
         &self,
@@ -772,6 +823,7 @@ impl AuthStore {
         generation: u64,
         apply: impl FnOnce() -> T,
     ) -> Option<T> {
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let _io = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         let record = self.record.read().unwrap_or_else(|e| e.into_inner());
         if self.record_generation() != generation || !self.disk_record_matches(&record) {
@@ -788,6 +840,29 @@ impl AuthStore {
             Some(apply())
         } else {
             None
+        }
+    }
+
+    /// Is a session+password proof captured at `generation` still
+    /// current? The check half of [`Self::apply_with_current_proof`]
+    /// for gated writers that hold the writer gate themselves
+    /// across recheck+write (Eli BLOCK8 credential-proof choke):
+    /// every in-process revoker (restore reload, rotation, logout,
+    /// adoption) crosses that gate, so a current verdict under it
+    /// cannot be revoked before the writer lands. The on-disk
+    /// record is checked too, so an unadopted external reset
+    /// refuses even when its mtime+len stamp would fool
+    /// `session_valid`'s fast path.
+    pub fn proof_current(&self, session: &str, generation: u64) -> bool {
+        let _io = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        let record = self.record.read().unwrap_or_else(|e| e.into_inner());
+        if self.record_generation() != generation || !self.disk_record_matches(&record) {
+            return false;
+        }
+        let now = now_ms();
+        match self.sessions.get(&session_key(session)) {
+            Some(entry) => entry.0 > now && entry.1 == generation,
+            None => false,
         }
     }
 
@@ -873,6 +948,34 @@ impl AuthStore {
                             }
                         }
                     };
+                    // Adoption is an auth writer (Eli BLOCK7): it
+                    // bumps the generation and evicts sessions, so
+                    // it crosses the restore writer gate like every
+                    // other writer. Ungated, a login/session check
+                    // landing between a restore's auth-document
+                    // write and its reload adopted the restored
+                    // record first — the reload then captured the
+                    // already-moved generation and left the vault
+                    // unlocked, and under an env pin the restored
+                    // password verified until the reload re-pinned.
+                    // Gated, adoption either completes before the
+                    // restore's gated section or waits it out and
+                    // re-reads the reloaded (re-pinned) record.
+                    // The unchanged-record fast path stays ungated:
+                    // it writes nothing. No lock is held while
+                    // waiting on the gate.
+                    let differs = {
+                        let cache = self.record.read().unwrap_or_else(|e| e.into_inner());
+                        cache.salt != rec.salt
+                            || cache.password_sha256 != rec.password_sha256
+                            || cache.kdf != rec.kdf
+                            || cache.kdf_iterations != rec.kdf_iterations
+                    };
+                    let _writer_gate = if differs {
+                        Some(crate::server::backup::restore_writer_gate())
+                    } else {
+                        None
+                    };
                     // Adopt atomically under the write lock,
                     // re-reading disk there: the snapshot above can
                     // be stale against a rotation that landed
@@ -918,16 +1021,51 @@ impl AuthStore {
                         // A failed write leaves the stale file bound
                         // to the old record; restart evicts it on
                         // binding mismatch, so nothing resurrects.
-                        let _ = self.persist_sessions_locked();
+                        if let Err(error) = self.persist_sessions_locked() {
+                            tracing::warn!(%error, "failed to persist dashboard sessions after external password change");
+                        }
                         drop(_guard);
                         if !rec.is_redacted_placeholder() {
                             // Recovery landed on disk: login is no
                             // longer locked, so the boot-time 503
-                            // must stop.
+                            // must stop, and a stale boot-time
+                            // write block must not outlive the
+                            // repaired document.
                             self.clear_load_error();
+                            if !self.read_only {
+                                self.set_write_blocked(false);
+                            }
                         }
-                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
+                        // Stamp from inside the gate: the
+                        // pre-gate stamp may describe a record a
+                        // restore has since replaced.
+                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) =
+                            std::fs::metadata(&path).ok().map(|m| {
+                                (
+                                    m.modified()
+                                        .ok()
+                                        .and_then(|t| {
+                                            t.duration_since(std::time::UNIX_EPOCH).ok()
+                                        })
+                                        .map(|d| d.as_nanos())
+                                        .unwrap_or(0),
+                                    m.len(),
+                                )
+                            });
                         return rec;
+                    }
+                    if _writer_gate.is_some() {
+                        // Waited out a gated section and the
+                        // reload already adopted (or re-pinned)
+                        // the record: the pre-gate snapshot is
+                        // exactly the restored record that must
+                        // not verify, so answer from the cache.
+                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        return self
+                            .record
+                            .read()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
                     }
                     *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
                     return rec;
@@ -942,6 +1080,218 @@ impl AuthStore {
 
     pub fn is_default_password(&self) -> bool {
         self.current_record().is_default()
+    }
+
+    /// Reload the password record after a backup restore / sqlite
+    /// import, mirroring boot semantics for every on-disk state,
+    /// including the `OMNIROUTE_ADMIN_PASSWORD` pin (Eli BLOCK6
+    /// B1): the pin wins over a restored, absent, corrupt, or
+    /// placeholder record immediately, exactly as boot re-pins —
+    /// never a CHANGEME/restored-password downgrade until restart.
+    ///
+    /// - present + valid, no pin: adopted (sessions minted under
+    ///   a different record evicted by `current_record`); the
+    ///   stamp cache is cleared first so a restored file that
+    ///   happens to share mtime+len with its predecessor is
+    ///   still read. A valid adoption also clears a stale
+    ///   boot-time write_blocked.
+    /// - absent, no pin (a complete restore deleted the
+    ///   document): login falls back to the loopback-only
+    ///   CHANGEME default exactly as a fresh boot would, or
+    ///   stays locked when a quarantined corrupt record sits
+    ///   beside the missing file (boot's fail-closed rule). The
+    ///   fallback record is persisted, as boot persists it; if
+    ///   that persist fails, login locks with a load error
+    ///   instead of running an unpersisted CHANGEME warn-only.
+    /// - present + invalid / unreadable, no pin: locked with a
+    ///   load error, never the stale cached record.
+    pub fn reload_after_restore(&self) {
+        // Writer gate at the choke (Eli BLOCK7): restore callers
+        // already hold it across write+reload (reentrant here),
+        // but adoption must never run ungated from any caller —
+        // a login adopting the restored record first is the
+        // vault-unlocked / env-pin window.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
+        let Some(dir) = &self.record_data_dir else {
+            return;
+        };
+        let path = dir.join("dashboard-auth.json");
+        let pin = self.admin_password_env.clone();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                match serde_json::from_str::<DashboardAuth>(&text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|rec| rec.validate().map(|()| rec))
+                {
+                    Ok(rec) => {
+                        if let Some(pin) = &pin {
+                            if rec.verify_password(pin) && !rec.needs_kdf_upgrade() {
+                                // Already the pinned record: adopt
+                                // as usual (no generation move when
+                                // unchanged, so sessions/vault stay).
+                                *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    None;
+                                let _ = self.current_record();
+                                self.clear_load_error();
+                                if !self.read_only {
+                                    self.set_write_blocked(false);
+                                }
+                            } else {
+                                self.adopt_restored_record(hashed(pin), None, true);
+                            }
+                            return;
+                        }
+                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) =
+                            None;
+                        let _ = self.current_record();
+                        if rec.is_redacted_placeholder() {
+                            *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                                Some(
+                                    "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set"
+                                        .to_string(),
+                                );
+                        } else {
+                            self.clear_load_error();
+                        }
+                        if !self.read_only {
+                            self.set_write_blocked(false);
+                        }
+                    }
+                    Err(e) => {
+                        // Quarantine the corrupt bytes first, as
+                        // boot does; only a freed path may receive
+                        // the replacement record.
+                        let persist = !self.read_only
+                            && crate::quarantine_corrupt_file(&path).is_ok();
+                        if !persist && !self.read_only {
+                            self.set_write_blocked(true);
+                        }
+                        if let Some(pin) = &pin {
+                            // Boot: env password is a working
+                            // credential, login is not locked.
+                            self.adopt_restored_record(hashed(pin), None, persist);
+                        } else {
+                            self.adopt_locked_record(
+                                format!(
+                                    "dashboard-auth.json is corrupt ({e}); dashboard login is locked until `omniroute reset-password`"
+                                ),
+                                persist,
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(pin) = &pin {
+                    // Pin beats both the CHANGEME fallback and
+                    // the quarantine-marker lock, as at boot.
+                    self.adopt_restored_record(hashed(pin), None, true);
+                    return;
+                }
+                let quarantined = std::fs::read_dir(dir)
+                    .map(|entries| {
+                        entries.flatten().any(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("dashboard-auth.json.corrupt-")
+                        })
+                    })
+                    .unwrap_or(false);
+                if quarantined {
+                    // Boot leaves this state unpersisted (the
+                    // quarantine marker is the lock); mirror it.
+                    self.adopt_locked_record(
+                        "dashboard-auth.json is missing beside a quarantined corrupt record; dashboard login is locked until `omniroute reset-password`"
+                            .to_string(),
+                        false,
+                    );
+                } else {
+                    self.adopt_restored_record(hashed(CHANGEME), None, true);
+                }
+            }
+            Err(e) => {
+                if let Some(pin) = &pin {
+                    let persist = !self.read_only
+                        && crate::quarantine_corrupt_file(&path).is_ok();
+                    if !persist && !self.read_only {
+                        self.set_write_blocked(true);
+                    }
+                    self.adopt_restored_record(hashed(pin), None, persist);
+                } else {
+                    self.set_write_blocked(true);
+                    self.adopt_locked_record(
+                        format!(
+                            "dashboard-auth.json cannot be read ({e}); dashboard login is locked until `omniroute reset-password` (or OMNIROUTE_ADMIN_PASSWORD is set)"
+                        ),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Locked fallback: unguessable record + load error, sessions
+    /// evicted. Persisted like boot's corrupt-record replacement
+    /// so a restart does not fall through to CHANGEME.
+    fn adopt_locked_record(&self, load_error: String, persist: bool) {
+        self.adopt_restored_record(hashed(&random_hex(64)), Some(load_error), persist);
+    }
+
+    fn adopt_restored_record(
+        &self,
+        record: DashboardAuth,
+        load_error: Option<String>,
+        persist: bool,
+    ) {
+        let Some(dir) = &self.record_data_dir else {
+            return;
+        };
+        let mut load_error = load_error;
+        if persist && !self.read_only {
+            // Attempt even when a stale boot verdict says
+            // write-blocked: the caller only asks to persist
+            // onto a path the restore/quarantine freed, and a
+            // successful write is exactly what clears the block.
+            match crate::write_secret_file(
+                &dir.join("dashboard-auth.json"),
+                &serde_json::to_string_pretty(&record).unwrap_or_default(),
+            ) {
+                Ok(()) => self.set_write_blocked(false),
+                Err(e) => {
+                    self.set_write_blocked(true);
+                    tracing::error!(error = %e,
+                        "failed to persist dashboard auth record after restore reload");
+                    eprintln!(
+                        "[DASHBOARD] ERROR: failed to persist dashboard auth record after restore: {e}"
+                    );
+                    if record.is_default() && load_error.is_none() {
+                        // Never run an unpersisted CHANGEME
+                        // fallback warn-only: login locks with a
+                        // named error until the record can land
+                        // (reload again, reset-password, or pin).
+                        load_error = Some(format!(
+                            "dashboard-auth.json is absent and the CHANGEME fallback record could not be persisted ({e}); dashboard login is locked until the data directory is writable and the gateway restarts, or `omniroute reset-password` is run"
+                        ));
+                    }
+                }
+            }
+        }
+        {
+            let mut cache = self.record.write().unwrap_or_else(|e| e.into_inner());
+            *cache = record;
+            self.record_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = load_error;
+        // Every session was minted under the pre-restore record.
+        let generation = self.record_generation();
+        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        self.sessions.retain(|_, (_, gen)| *gen == generation);
+        if let Err(error) = self.persist_sessions_locked() {
+            tracing::warn!(%error, "failed to persist dashboard sessions after restore reload");
+        }
     }
 
     pub fn is_redacted_placeholder_password(&self) -> bool {
@@ -962,7 +1312,29 @@ impl AuthStore {
         if !rec.verify_password(password) {
             return false;
         }
-        if rec.needs_kdf_upgrade() && !self.read_only && !self.write_blocked {
+        // Restore writer gate (Eli BLOCK6 B2, BLOCK7): an upgrade
+        // write landing between a restore's snapshot/file-write
+        // and its reload would be overwritten by (or resurrect
+        // over) the restored record. Skip it while a restore is
+        // gated; the next login after the restore upgrades
+        // instead. The gate is *held* across the recheck+write,
+        // not just probed: check-then-act let a restore start
+        // between the probe and the write and the upgrade then
+        // resurrect the old password over the restored record.
+        // Try-form, so a login never blocks on a restore for a
+        // best-effort upgrade; the held-probe first keeps the
+        // restore thread itself (reentrant try would succeed)
+        // from upgrading the record it is replacing. The
+        // cache/disk rechecks below run inside the gate.
+        if rec.needs_kdf_upgrade() && !self.read_only && !self.write_blocked() {
+            if crate::server::backup::restore_writer_gate_held() {
+                return true;
+            }
+            let Some(_writer_gate) =
+                crate::server::backup::try_restore_writer_gate()
+            else {
+                return true;
+            };
             let upgraded = hashed(password);
             // Hold the record lock across disk+cache update: otherwise a
             // concurrent current_record() sees disk != cache, treats our
@@ -995,7 +1367,9 @@ impl AuthStore {
             // Rebind persisted sessions to the upgraded record. A
             // failed write leaves the old binding on disk; restart
             // then evicts (safe), never resurrects.
-            let _ = self.persist_sessions();
+            if let Err(error) = self.persist_sessions() {
+                tracing::warn!(%error, "failed to rebind dashboard sessions after KDF upgrade");
+            }
         }
         true
     }
@@ -1024,6 +1398,15 @@ impl AuthStore {
         expected_generation: u64,
     ) -> Result<bool, ChangePasswordError> {
         let rec = hashed(new_password);
+        // Restore writer gate (Eli BLOCK6 B2): a rotation landing
+        // between a restore's pre-restore snapshot and its reload
+        // would be silently overwritten by the restored record
+        // (or resurrect over it). Block until the gated section
+        // finishes; the generation recheck below then refuses a
+        // proof captured before the restore moved the record.
+        // Hashing happens before the gate so PBKDF2 does not hold
+        // up a restore queued behind this change.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         // sessions_io first, then the record lock: the established
         // order (persist_sessions_locked takes record read under
         // sessions_io), and it makes keeper check + publish +
@@ -1048,7 +1431,7 @@ impl AuthStore {
         // Persist first, publish second: a failed write must be a
         // failed change (old password still works), never a false
         // success that a restart silently reverts.
-        if self.write_blocked || self.read_only {
+        if self.write_blocked() || self.read_only {
             return Err(ChangePasswordError::Persist(
                 "auth store is write-blocked/read-only; password not changed".into(),
             ));
@@ -1114,29 +1497,32 @@ impl AuthStore {
         &self,
         ip: std::net::IpAddr,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) -> Option<u64> {
-        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, exempt_global)
+        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, direct_loopback)
     }
 
     fn login_retry_after_identity(
         &self,
         identity: LoginIdentity,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) -> Option<u64> {
         let lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
-        Self::retry_after_locked(&lockout, identity, now_ms, exempt_global)
+        Self::retry_after_locked(&lockout, identity, now_ms, direct_loopback)
     }
 
     fn retry_after_locked(
         lockout: &LoginLockout,
         identity: LoginIdentity,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) -> Option<u64> {
+        if direct_loopback {
+            return None;
+        }
         let mut retry: Option<u128> = None;
-        if !exempt_global
+        if !direct_loopback
             && lockout.global.0 >= LOGIN_GLOBAL_MAX_FAILS
             && now_ms.saturating_sub(lockout.global.1) < LOGIN_WINDOW_MS
         {
@@ -1167,13 +1553,13 @@ impl AuthStore {
         &self,
         identity: LoginIdentity,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) -> Result<(), u64> {
         let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(retry) = Self::retry_after_locked(&lockout, identity, now_ms, exempt_global) {
+        if let Some(retry) = Self::retry_after_locked(&lockout, identity, now_ms, direct_loopback) {
             return Err(retry);
         }
-        Self::count_failure_locked(&mut lockout, identity, now_ms, exempt_global);
+        Self::count_failure_locked(&mut lockout, identity, now_ms, direct_loopback);
         Ok(())
     }
 
@@ -1181,9 +1567,12 @@ impl AuthStore {
         lockout: &mut LoginLockout,
         identity: LoginIdentity,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) {
-        if !exempt_global {
+        if direct_loopback {
+            return;
+        }
+        if !direct_loopback {
             if now_ms.saturating_sub(lockout.global.1) > LOGIN_WINDOW_MS {
                 lockout.global = (0, now_ms);
             }
@@ -1225,7 +1614,7 @@ impl AuthStore {
 
     /// Refund a reserved attempt that never reached password
     /// verification, restoring both counters to their prior values.
-    pub fn release_login_attempt(&self, identity: LoginIdentity, exempt_global: bool) {
+    pub fn release_login_attempt(&self, identity: LoginIdentity, direct_loopback: bool) {
         let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = lockout.attempts.get_mut(&identity) {
             entry.0 = entry.0.saturating_sub(1);
@@ -1233,13 +1622,13 @@ impl AuthStore {
                 lockout.attempts.remove(&identity);
             }
         }
-        if !exempt_global {
+        if !direct_loopback {
             lockout.global.0 = lockout.global.0.saturating_sub(1);
         }
     }
 
     pub fn login_allowed(&self, ip: std::net::IpAddr, now_ms: u128) -> bool {
-        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, true)
+        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, ip.is_loopback())
             .is_none()
     }
 
@@ -1301,7 +1690,7 @@ impl AuthStore {
 
     /// A successful login clears the failure counter for `ip`.
     pub fn record_successful_login(&self, ip: std::net::IpAddr) {
-        self.record_successful_login_identity(LoginIdentity::from(ip), true);
+        self.record_successful_login_identity(LoginIdentity::from(ip), ip.is_loopback());
     }
 
     /// Settle a reserved attempt that verified: the identity's
@@ -1311,11 +1700,11 @@ impl AuthStore {
     pub fn record_successful_login_identity(
         &self,
         identity: LoginIdentity,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) {
         let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
         lockout.attempts.remove(&identity);
-        if !exempt_global {
+        if !direct_loopback {
             lockout.global.0 = lockout.global.0.saturating_sub(1);
         }
     }
@@ -1380,6 +1769,14 @@ impl AuthStore {
     /// `Ok(None)` means the generation moved; `Err` means the
     /// session could not be persisted and was removed again.
     fn mint_session(&self, generation: Option<u64>) -> Result<Option<String>, String> {
+        // Writer gate before sessions_io (Eli BLOCK7, the
+        // established order): a mint persisting the sessions
+        // document mid-restore could land over the restored
+        // sessions or bind a pre-restore login to the restored
+        // record. Gated, the generation recheck below runs
+        // after any restore/password change and refuses a
+        // stale mint; login then re-verifies fresh.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         // Unconditional mints capture the generation at check time
         // and retry bounded if it moves mid-mint, so they never
@@ -1440,7 +1837,9 @@ impl AuthStore {
     ) -> Result<Option<String>, String> {
         if self.record_generation() != tag {
             self.sessions.remove(&session_key(&token));
-            let _ = self.persist_sessions_locked();
+            if let Err(error) = self.persist_sessions_locked() {
+                tracing::warn!(%error, "failed to persist dashboard sessions after mint rollback");
+            }
             return Ok(None);
         }
         match persisted {
@@ -1466,6 +1865,10 @@ impl AuthStore {
     }
 
     fn persist_sessions(&self) -> Result<(), String> {
+        // Gated entry point (Eli BLOCK7); the `_locked` form
+        // assumes the caller already crossed the gate
+        // (change_password, adoption, reload, mint, logout).
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         self.persist_sessions_locked().map(|_| ())
     }
@@ -1539,6 +1942,10 @@ impl AuthStore {
     /// revocation stands but a restart could resurrect the token
     /// from the stale file; the caller must not report success.
     pub fn logout(&self, token: &str) -> Result<(), String> {
+        // Gated like mint (Eli BLOCK7): the persist must not
+        // land a pre-restore session snapshot over the restored
+        // sessions document.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         self.sessions.remove(&session_key(token));
         self.persist_sessions_locked().map(|_| ())
@@ -1588,19 +1995,22 @@ pub struct ApiKeyStore {
     /// configured: disabling/revoking every key must not reopen it, and
     /// a corrupt file counts as configured (fail closed).
     ever_configured: std::sync::atomic::AtomicBool,
-    load_error: Option<String>,
-    write_blocked: bool,
+    health: crate::StoreHealth,
     read_only: bool,
     /// In-flight spend reservations per key id (USD). Admission reserves
     /// the estimated maximum so a concurrent burst cannot all pass a cap
     /// none of them has been charged for yet.
     spend_reservations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f64>>>,
-    /// Key ids with a rotate currently in flight. Parallel rotates
-    /// each mint a secret but only the last persists as valid, so
-    /// every earlier caller walks away holding a dead secret it
-    /// believes is live. The loser must get a 409 and retry, not a
-    /// silently-invalidated secret.
-    rotate_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Key ids with a rotate in flight or just completed. Parallel
+    /// rotates each mint a secret but only the last persists as
+    /// valid, so every earlier caller walks away holding a dead
+    /// secret it believes is live. The in-flight set alone missed
+    /// sequentialised racers: each arrived after the previous
+    /// finished, minted again, and invalidated the prior winner.
+    /// A short completion grace window makes those losers 409.
+    rotate_in_flight: std::sync::Mutex<
+        std::collections::HashMap<String, Option<std::time::Instant>>,
+    >,
 }
 
 /// Why a rotate did not happen.
@@ -1742,9 +2152,28 @@ impl ApiKeyStore {
                                 kept.len()
                             ));
                             if !read_only {
-                                if let Err(e) = crate::quarantine_corrupt_file(&path) {
-                                    write_blocked = true;
-                                    tracing::error!(error = %e, "api-keys quarantine failed; writes blocked");
+                                match crate::quarantine_corrupt_file(&path) {
+                                    Ok(q) => {
+                                        let payload = serde_json::to_string_pretty(&kept)
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|text| {
+                                                crate::write_secret_file(&path, &text)
+                                                    .map_err(|e| e.to_string())
+                                            });
+                                        if let Err(e) = payload {
+                                            write_blocked = true;
+                                            load_error = Some(format!(
+                                                "api-keys.json had {dropped} invalid/duplicate record(s); salvaged {} key(s) in memory, original quarantined to {}, but persisting the salvaged keys failed ({e}); writes blocked",
+                                                kept.len(),
+                                                q.display()
+                                            ));
+                                            tracing::error!(error = %e, "api-keys salvage persist failed; writes blocked");
+                                        }
+                                    }
+                                    Err(e) => {
+                                        write_blocked = true;
+                                        tracing::error!(error = %e, "api-keys quarantine failed; writes blocked");
+                                    }
                                 }
                             } else {
                                 write_blocked = true;
@@ -1804,7 +2233,9 @@ impl ApiKeyStore {
             ever_configured = true;
         }
         if ever_configured && !marker_present && !read_only {
-            let _ = crate::write_secret_file(&marker_path, "1\n");
+            if let Err(error) = crate::write_secret_file(&marker_path, "1\n") {
+                tracing::warn!(%error, "failed to write api-keys ever-configured marker");
+            }
         }
         let mut normalized = false;
         for entry in keys.iter_mut() {
@@ -1832,7 +2263,20 @@ impl ApiKeyStore {
             }
         }
         if normalized && !read_only && !write_blocked {
-            Self::write_normalized(&path, &keys);
+            // Never let boot normalization drop unknown/future fields.
+            const KNOWN: &[&str] = &[
+                "id", "name", "key", "model_access_mode", "allowed_models",
+                "allowed_combos", "allowed_providers", "role", "enabled",
+                "no_log", "allow_usage_command", "usage_limit_enabled",
+                "daily_usage_limit_usd", "weekly_usage_limit_usd",
+                "chaos_mode_enabled", "key_type", "expires_at_ms", "cost_usd",
+                "daily_spent_usd", "weekly_spent_usd", "spend_day",
+                "spend_week", "unpriced_requests", "created_at_ms",
+                "last_used_at_ms", "total_requests",
+            ];
+            if crate::unknown_array_record_fields(&path, KNOWN, None).is_empty() {
+                Self::write_normalized(&path, &keys);
+            }
         }
         Self {
             keys: RwLock::new(keys),
@@ -1842,11 +2286,10 @@ impl ApiKeyStore {
             last_touch_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
             last_spend_persist_attempt_ms: std::sync::atomic::AtomicU64::new(0),
             ever_configured: std::sync::atomic::AtomicBool::new(ever_configured),
-            load_error,
-            write_blocked,
+            health: crate::StoreHealth::new(load_error, write_blocked),
             read_only,
             spend_reservations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            rotate_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            rotate_in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -1856,17 +2299,29 @@ impl ApiKeyStore {
             || !self.list().is_empty()
     }
 
-    pub fn load_error(&self) -> Option<&str> {
-        self.load_error.as_deref()
+    pub fn load_error(&self) -> Option<String> {
+        self.health.load_error()
     }
 
     /// Reload from disk after a backup restore, so restored keys are
     /// active immediately and a later mutation cannot overwrite the
     /// restore with stale in-memory state.
     pub fn reload(&self) {
+        // Invalidate snapshots taken before the reload: an
+        // in-flight flush holding pre-restore keys must find its
+        // generation already persisted and drop it.
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.persist_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .persisted_generation = generation;
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
-                if let Ok(mut keys) = serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
+                match serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
+                    Ok(mut keys) => {
                     for entry in keys.iter_mut() {
                         entry.allowed_providers =
                             normalize_allowed_providers(entry.allowed_providers.clone());
@@ -1888,25 +2343,78 @@ impl ApiKeyStore {
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                         if !self.read_only {
                             if let Some(dir) = self.path.parent() {
-                                let _ = crate::write_secret_file(
+                                if let Err(error) = crate::write_secret_file(
                                     &dir.join("api-keys.ever-configured"),
                                     "1\n",
-                                );
+                                ) {
+                                    tracing::warn!(%error,
+                                        "failed to write api-keys ever-configured marker");
+                                }
                             }
                         }
+                    } else {
+                        // Empty restored key list: ever-configured
+                        // follows the restored marker file, not the
+                        // pre-restore live flag.
+                        let marker = self
+                            .path
+                            .parent()
+                            .map(|dir| dir.join("api-keys.ever-configured").exists())
+                            .unwrap_or(false);
+                        self.ever_configured
+                            .store(marker, std::sync::atomic::Ordering::SeqCst);
                     }
                     *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
+                    if !self.read_only {
+                        self.health.clear_after_reload();
+                    }
+                    }
+                    Err(e) => self.health.block_after_reload(format!(
+                        "api-keys.json is corrupt ({e}); writes blocked"
+                    )),
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+                let marker = self
+                    .path
+                    .parent()
+                    .map(|dir| dir.join("api-keys.ever-configured").exists())
+                    .unwrap_or(false);
+                self.ever_configured
+                    .store(marker, std::sync::atomic::Ordering::SeqCst);
+                if !self.read_only {
+                    self.health.clear_after_reload();
+                }
             }
-            Err(_) => {}
+            Err(e) => self.health.block_after_reload(format!(
+                "api-keys.json cannot be read ({e}); writes blocked"
+            )),
         }
     }
 
     /// Write one snapshot, unless a newer generation already reached disk.
     fn persist_snapshot(&self, keys: &[ApiKeyEntry], generation: u64) -> Result<(), String> {
+        // Unknown/future key fields on disk would be dropped by
+        // this rewrite; refuse instead (GAP6 G2). Checked before
+        // the generation gate so a flush cannot slip past either.
+        const KNOWN: &[&str] = &[
+            "id", "name", "key", "model_access_mode", "allowed_models",
+            "allowed_combos", "allowed_providers", "role", "enabled",
+            "no_log", "allow_usage_command", "usage_limit_enabled",
+            "daily_usage_limit_usd", "weekly_usage_limit_usd",
+            "chaos_mode_enabled", "key_type", "expires_at_ms", "cost_usd",
+            "daily_spent_usd", "weekly_spent_usd", "spend_day",
+            "spend_week", "unpriced_requests", "created_at_ms",
+            "last_used_at_ms", "total_requests",
+        ];
+        let unknown = crate::unknown_array_record_fields(&self.path, KNOWN, None);
+        if !unknown.is_empty() {
+            return Err(crate::unknown_fields_persist_error(
+                "api-keys.json",
+                &unknown,
+            ));
+        }
         let mut state = self
             .persist_state
             .lock()
@@ -1940,14 +2448,21 @@ impl ApiKeyStore {
         &self,
         apply: impl FnOnce(&mut Vec<ApiKeyEntry>) -> Option<T>,
     ) -> Result<Option<T>, String> {
-        if self.write_blocked || self.read_only {
+        if self.read_only {
             return Err(format!(
                 "persist blocked: {}",
-                self.load_error
-                    .clone()
+                self.health
+                    .load_error()
                     .unwrap_or_else(|| "api key store is read-only".to_string())
             ));
         }
+        self.health
+            .check_persist("api key store is read-only")
+            .map_err(|e| format!("persist blocked: {e}"))?;
+        // Writer gate across mutate+persist: a credential change
+        // racing a restore + reload must apply to the restored
+        // keys, never persist a pre-restore snapshot over them.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
         let backup = keys.clone();
         let Some(out) = apply(&mut keys) else {
@@ -1976,9 +2491,10 @@ impl ApiKeyStore {
 
     /// Persist pending `touch` counters now (shutdown / tests).
     pub fn flush(&self) -> Result<(), String> {
-        if self.write_blocked || self.read_only {
+        if self.health.write_blocked() || self.read_only {
             return Ok(());
         }
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let keys = self.list();
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         self.persist_snapshot(&keys, generation)
@@ -2200,14 +2716,27 @@ impl ApiKeyStore {
     /// [`RotateError::Conflict`] instead of minting a secret the
     /// winner immediately invalidates.
     pub fn rotate(&self, id: &str) -> Result<Option<ApiKeyEntry>, RotateError> {
+        self.rotate_at(id, std::time::Instant::now())
+    }
+
+    fn rotate_at(
+        &self,
+        id: &str,
+        now: std::time::Instant,
+    ) -> Result<Option<ApiKeyEntry>, RotateError> {
+        const CONFLICT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
         {
             let mut in_flight = self
                 .rotate_in_flight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !in_flight.insert(id.to_string()) {
+            in_flight.retain(|_, done| {
+                done.is_none_or(|at| now.duration_since(at) < CONFLICT_WINDOW)
+            });
+            if in_flight.contains_key(id) {
                 return Err(RotateError::Conflict);
             }
+            in_flight.insert(id.to_string(), None);
         }
         let result = self.mutate(|keys| {
             let entry = keys.iter_mut().find(|x| x.id == id)?;
@@ -2215,10 +2744,18 @@ impl ApiKeyStore {
             entry.last_used_at_ms = None;
             Some(entry.clone())
         });
-        self.rotate_in_flight
+        let mut in_flight = self
+            .rotate_in_flight
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+            .unwrap_or_else(|e| e.into_inner());
+        match &result {
+            Ok(Some(_)) => {
+                in_flight.insert(id.to_string(), Some(std::time::Instant::now()));
+            }
+            _ => {
+                in_flight.remove(id);
+            }
+        }
         result.map_err(RotateError::Persist)
     }
 
@@ -2439,6 +2976,13 @@ impl ApiKeyStore {
     /// priced response. Best-effort: a persist failure is logged,
     /// not surfaced to the request that already completed.
     pub fn record_spend(&self, id: &str, cost_usd: Option<f64>) {
+        // Writer gate across snapshot+persist: spend settling
+        // during a restore + reload must charge the restored key
+        // set; ungated, its snapshot could land between the
+        // restore's file write and the reload and resurrect the
+        // pre-restore keys (generation ordering only drops it
+        // after the reload bumps the generation).
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let now = now_ms();
         let snapshot = {
             let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
@@ -2517,6 +3061,9 @@ impl ApiKeyStore {
     }
 
     fn touch_inner(&self, key: Option<&str>, id: Option<&str>, count: bool) {
+        // Same writer gate as record_spend: touch/record_request
+        // snapshots must not land over a restore in flight.
+        let _writer_gate = crate::server::backup::restore_writer_gate();
         let now = now_ms() as u64;
         let snapshot = {
             let mut keys = self.keys.write().unwrap_or_else(|e| e.into_inner());
@@ -2560,8 +3107,9 @@ impl ApiKeyStore {
 
     /// Does this key admit a request for `model` (a bare id or
     /// `provider/model`)? `all` mode admits everything; `restricted` matches the
-    /// allow lists: a bare allow-list entry matches any provider that carries
-    /// the id, a `provider/model` entry must match exactly, and combo names are
+    /// allow lists: a bare allow-list entry matches any provider carrying that
+    /// exact no-slash model id, a `provider/model` entry must match the
+    /// provider+remainder identity exactly (no suffix matching), and combo names are
     /// checked separately against `allowed_combos`.
     pub fn admits_model(&self, entry: &ApiKeyEntry, model: &str, is_combo: bool) -> bool {
         self.admits_model_checked(entry, model, is_combo, true)
@@ -2594,13 +3142,16 @@ impl ApiKeyStore {
         // (`all` and `restricted` are the only values create/update produce,
         // but hand-edited or older files can carry anything.) Admins bypass
         // every list; a restricted default key falls through to the lists.
+        // Admin bypasses the lists whatever the mode spelling (the
+        // provider-prefix gate above still binds); every other
+        // admission verdict already judged admin before the mode,
+        // and an unknown mode on an admin key denied here alone.
+        if entry.role == "admin" {
+            return true;
+        }
         match entry.model_access_mode.as_str() {
             "all" => return true,
-            "restricted" => {
-                if entry.role == "admin" {
-                    return true;
-                }
-            }
+            "restricted" => {}
             _ => return false,
         }
         if is_combo {
@@ -2613,22 +3164,47 @@ impl ApiKeyStore {
                 .iter()
                 .any(|allowed| allowed.to_ascii_lowercase() == requested);
         }
-        let requested = canonical_lane(&model.to_ascii_lowercase());
-        entry
-            .allowed_models
-            .iter()
-            .any(|allowed| {
-                let allowed = canonical_lane(&allowed.to_ascii_lowercase());
-                allowed == "*"
-                    || allowed.strip_suffix("/*").is_some_and(|p| {
-                        requested.starts_with(&format!("{p}/"))
-                    })
-                    || allowed == requested
-                    || requested
-                        .strip_suffix(&format!("/{allowed}"))
-                        .map(|provider| !provider.is_empty())
-                        .unwrap_or(false)
-            })
+        // Identity choke: parse the requested id at the FIRST slash
+        // as provider + remainder. A qualified allow entry
+        // (`provider/model`, remainder may itself contain slashes)
+        // matches that identity exactly and nothing else — the old
+        // suffix match let `alpha/fast-1` admit the aggregator id
+        // `beta/alpha/fast-1` served by beta. A bare allow entry
+        // (no slash) matches only a candidate whose model remainder
+        // has no slash: `fast-1` admits `alpha/fast-1` on any
+        // provider, never `beta/alpha/fast-1` (model
+        // `alpha/fast-1`) and never a namespaced model id that
+        // merely ends in `/fast-1`.
+        let requested = canonical_lane(&model.trim().to_ascii_lowercase());
+        let (req_provider, req_model) = match requested.split_once('/') {
+            Some((provider, rest)) => (Some(provider), rest),
+            None => (None, requested.as_str()),
+        };
+        entry.allowed_models.iter().any(|allowed| {
+            let allowed = canonical_lane(&allowed.trim().to_ascii_lowercase());
+            if allowed == "*" {
+                return true;
+            }
+            if let Some(provider) = allowed.strip_suffix("/*") {
+                return !provider.is_empty()
+                    && req_provider == Some(provider)
+                    && !req_model.is_empty();
+            }
+            if allowed.contains('/') {
+                return allowed == requested;
+            }
+            // `search` is the reserved search pseudo-model: a bare
+            // `search` entry must not remainder-match every
+            // provider's `{provider}/search` on any sibling surface
+            // (chat, messages, models, passthrough) — that grant is
+            // `admits_search_candidate`, qualified entries only.
+            if req_model == "search"
+                && req_provider.is_some_and(|provider| provider != "search")
+            {
+                return false;
+            }
+            !allowed.is_empty() && !req_model.contains('/') && req_model == allowed
+        })
     }
 
     /// Does this key admit *any* model of `provider`? Used by the provider-only
@@ -2657,9 +3233,82 @@ impl ApiKeyStore {
         // fall back to this wildcard verdict only when none is named.
         entry.allowed_models.iter().any(|allowed| {
             let allowed = allowed.trim().to_ascii_lowercase();
-            allowed == format!("{provider}/*")
-                || allowed == format!("{provider}/")
-                || allowed == "*"
+            // `provider/` (empty model) is not a wildcard grant:
+            // admits_model matches it only against an empty model,
+            // so provider-wide access must not read it as `/*`.
+            allowed == format!("{provider}/*") || allowed == "*"
+        })
+    }
+
+    pub fn admits_candidate(&self, entry: &ApiKeyEntry, provider: &str, model: &str) -> bool {
+        if !entry.provider_access_allows(provider) {
+            return false;
+        }
+        if entry.role == "admin" || entry.model_access_mode == "all" {
+            return true;
+        }
+        if entry.model_access_mode != "restricted" {
+            return false;
+        }
+        let model = crate::model::strip_context_window_suffix(model).0;
+        // One identity verdict only: provider + remainder judged as
+        // a unit. A second bare-model call re-parsed a slash model
+        // id's namespace as a provider (`deepseek/deepseek-v4` on
+        // openrouter admitted by a bare `deepseek-v4` entry).
+        self.admits_model(entry, &format!("{provider}/{model}"), false)
+    }
+
+    /// Whole-roster search route grant (`search/auto`): exact route
+    /// entries only. A bare `auto` entry names a model some provider
+    /// may carry; judged through `admits_model("search/auto")` its
+    /// remainder match waived deny-whole for the entire search
+    /// roster. `search/auto`, `search/*` and `*` are the only
+    /// restricted grants, and the provider list still intersects
+    /// (the route itself plus every roster candidate downstream).
+    pub fn admits_search_route(&self, entry: &ApiKeyEntry) -> bool {
+        if !entry.provider_access_allows("search") {
+            return false;
+        }
+        if entry.role == "admin" || entry.model_access_mode == "all" {
+            return true;
+        }
+        if entry.model_access_mode != "restricted" {
+            return false;
+        }
+        entry.allowed_models.iter().any(|allowed| {
+            matches!(
+                allowed.trim().to_ascii_lowercase().as_str(),
+                "search/auto" | "search/*" | "*"
+            )
+        })
+    }
+
+    /// One search roster candidate (`{provider}/search`): exact
+    /// qualified entries only. A bare `search` entry judged through
+    /// `admits_model` matched every provider's pseudo-model and so
+    /// admitted the whole roster member by member; the qualified
+    /// `{provider}/search`, `{provider}/*` and `*` grants remain,
+    /// still intersected with the provider list.
+    pub fn admits_search_candidate(&self, entry: &ApiKeyEntry, provider: &str) -> bool {
+        if !entry.provider_access_allows(provider) {
+            return false;
+        }
+        if entry.role == "admin" || entry.model_access_mode == "all" {
+            return true;
+        }
+        if entry.model_access_mode != "restricted" {
+            return false;
+        }
+        let provider = provider.trim().to_ascii_lowercase();
+        entry.allowed_models.iter().any(|allowed| {
+            let allowed = allowed.trim().to_ascii_lowercase();
+            // `provider/` (empty model) grants nothing here either:
+            // `admits_provider` and `admits_model` already refuse
+            // it, and the search verdict must not read it as a
+            // wildcard the other surfaces deny.
+            allowed == "*"
+                || allowed == format!("{provider}/search")
+                || allowed == format!("{provider}/*")
         })
     }
 
@@ -2726,6 +3375,631 @@ mod auth_tests {
         assert!(auth
             .login_retry_after_exempt("127.0.0.1".parse().unwrap(), now, true)
             .is_none());
+    }
+
+    #[test]
+    fn block5_reload_after_restore_auth_state_matrix() {
+        // Absent document (complete restore deleted it): old
+        // password + sessions die immediately, CHANGEME fallback
+        // is live and persisted, exactly as a fresh boot.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        auth.change_password("old-password", None, auth.record_generation()).unwrap();
+        let session = auth.login("old-password").expect("login");
+        assert!(auth.session_valid(&session));
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session), "session evicted");
+        assert!(!auth.verify("old-password"), "old password dead");
+        assert!(auth.is_default_password());
+        assert!(auth.verify(CHANGEME));
+        assert!(auth.load_error().is_none());
+        assert!(
+            dir.path().join("dashboard-auth.json").exists(),
+            "fallback record persisted like boot"
+        );
+
+        // Present + changed record: adopted, old sessions evicted.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        auth.change_password("first-password", None, auth.record_generation()).unwrap();
+        let session = auth.login("first-password").expect("login");
+        let other = tempdir().unwrap();
+        let _ = AuthStore::new(other.path(), Some("second-password".into()));
+        std::fs::copy(
+            other.path().join("dashboard-auth.json"),
+            dir.path().join("dashboard-auth.json"),
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session), "session evicted on adoption");
+        assert!(!auth.verify("first-password"));
+        assert!(auth.verify("second-password"));
+
+        // Present + unchanged record: no eviction (sqlite import /
+        // filtered restore reload must not log the operator out).
+        let session = auth.login("second-password").expect("login");
+        auth.reload_after_restore();
+        assert!(auth.session_valid(&session), "unchanged record keeps session");
+
+        // Absent beside a quarantined corrupt record: locked,
+        // never CHANGEME, sessions evicted.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        auth.change_password("old-password", None, auth.record_generation()).unwrap();
+        let session = auth.login("old-password").expect("login");
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        std::fs::write(
+            dir.path().join("dashboard-auth.json.corrupt-1-2-0"),
+            "{corrupt",
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session));
+        assert!(!auth.verify("old-password"));
+        assert!(!auth.verify(CHANGEME), "no CHANGEME resurrection");
+        assert!(auth.load_error().is_some());
+
+        // Present + corrupt: locked, corrupt bytes quarantined,
+        // stale cached password dead.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), None);
+        auth.change_password("old-password", None, auth.record_generation()).unwrap();
+        let session = auth.login("old-password").expect("login");
+        std::fs::write(dir.path().join("dashboard-auth.json"), "{corrupt").unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session));
+        assert!(!auth.verify("old-password"));
+        assert!(!auth.verify(CHANGEME));
+        assert!(auth.load_error().is_some());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("dashboard-auth.json.corrupt-")
+            });
+        assert!(quarantined, "corrupt bytes quarantined, not overwritten");
+    }
+
+    #[test]
+    fn block6_env_pin_wins_reload_matrix() {
+        // B1: reload must mirror boot. With OMNIROUTE_ADMIN_PASSWORD
+        // pinned, no restored/absent/corrupt auth state may downgrade
+        // login to CHANGEME, a restored password, or a lockout.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pinned-password".into()));
+        let session = auth.login("pinned-password").expect("login");
+        // Absent document.
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session), "session evicted");
+        assert!(auth.verify("pinned-password"), "pin re-applied, not CHANGEME");
+        assert!(!auth.verify(CHANGEME));
+        assert!(!auth.is_default_password());
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        assert!(
+            AuthStore::new(dir.path(), None).verify("pinned-password"),
+            "re-pinned record persisted"
+        );
+        // Absent beside a quarantine marker: pin wins over the lock.
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        std::fs::write(
+            dir.path().join("dashboard-auth.json.corrupt-1-2-0"),
+            "{corrupt",
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(auth.verify("pinned-password"), "pin beats quarantine lock");
+        assert!(!auth.verify(CHANGEME));
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        // Present + different restored record: pin overrides it now,
+        // not only at the next restart.
+        let other = tempdir().unwrap();
+        let _ = AuthStore::new(other.path(), Some("restored-password".into()));
+        std::fs::copy(
+            other.path().join("dashboard-auth.json"),
+            dir.path().join("dashboard-auth.json"),
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(auth.verify("pinned-password"), "pin overrides restored record");
+        assert!(!auth.verify("restored-password"));
+        assert!(auth.load_error().is_none());
+        // Present + corrupt: quarantined, pin live, not locked.
+        std::fs::write(dir.path().join("dashboard-auth.json"), "{corrupt").unwrap();
+        auth.reload_after_restore();
+        assert!(auth.verify("pinned-password"), "pin beats corrupt record");
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        // Present + redacted placeholder: pin replaces it.
+        std::fs::write(
+            dir.path().join("dashboard-auth.json"),
+            format!(
+                r#"{{"salt":"ab****","password_sha256":"{}","created_at_ms":1,"redacted_placeholder":true}}"#,
+                "0".repeat(64)
+            ),
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(auth.verify("pinned-password"), "pin beats placeholder");
+        assert!(!auth.is_redacted_placeholder_password());
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+    }
+
+    #[test]
+    fn block6_auth_writers_wait_for_restore_gate() {
+        // B2: change_password blocks on the restore writer gate (a
+        // rotation mid-restore must not be overwritten/resurrected by
+        // the restore), and the KDF upgrade skips while it is held.
+        let dir = tempdir().unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(dir.path(), None));
+        auth.change_password("first-password", None, auth.record_generation())
+            .unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let result =
+                    auth.change_password("second-password", None, auth.record_generation());
+                let _ = tx.send(result.is_ok());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(700)).is_err(),
+            "change_password must wait out a restore in flight"
+        );
+        drop(gate);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap());
+        writer.join().unwrap();
+        assert!(auth.verify("second-password"));
+
+        // KDF upgrade: legacy record verifies under the gate but the
+        // upgrade write is skipped, leaving the legacy bytes for the
+        // restore to replace; after the gate it upgrades.
+        let dir2 = tempdir().unwrap();
+        let salt = "0123456789abcdef".to_string();
+        let legacy = DashboardAuth {
+            password_sha256: hash_with_salt("legacy-password", &salt),
+            salt,
+            created_at_ms: 1,
+            kdf: None,
+            kdf_iterations: None,
+            default_password: false,
+            redacted_placeholder: false,
+        };
+        std::fs::write(
+            dir2.path().join("dashboard-auth.json"),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let auth2 = std::sync::Arc::new(AuthStore::new(dir2.path(), None));
+        let gate = crate::server::backup::restore_writer_gate();
+        let verifier = {
+            let auth2 = auth2.clone();
+            std::thread::spawn(move || auth2.verify("legacy-password"))
+        };
+        assert!(verifier.join().unwrap(), "verify still succeeds");
+        let on_disk: DashboardAuth = serde_json::from_str(
+            &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk.kdf, None, "KDF upgrade skipped under restore gate");
+        drop(gate);
+        assert!(auth2.verify("legacy-password"));
+        let upgraded: DashboardAuth = serde_json::from_str(
+            &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(upgraded.kdf.as_deref(), Some(PASSWORD_KDF));
+    }
+
+    #[test]
+    fn block7_adoption_waits_for_restore_gate_env_pin() {
+        // Eli BLOCK7 major: a login/session check landing
+        // between a restore's auth-document write and its reload
+        // adopted the restored record first — the reload then
+        // captured the moved generation (vault stayed unlocked)
+        // and, under an env pin, the restored password verified
+        // until the reload re-pinned. Adoption now crosses the
+        // writer gate and answers from the post-gate cache.
+        let dir = tempdir().unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(
+            dir.path(),
+            Some("pinned-password".into()),
+        ));
+        let session = auth.login("pinned-password").expect("login");
+        let gate = crate::server::backup::restore_writer_gate();
+        // Restore writes the restored record under the gate.
+        let other = tempdir().unwrap();
+        let _ = AuthStore::new(other.path(), Some("restored-password".into()));
+        std::fs::copy(
+            other.path().join("dashboard-auth.json"),
+            dir.path().join("dashboard-auth.json"),
+        )
+        .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let login = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(auth.verify("restored-password"));
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(700)).is_err(),
+            "adoption must wait out the restore gated section"
+        );
+        // Reload (reentrant under the gate) re-pins.
+        auth.reload_after_restore();
+        drop(gate);
+        assert!(
+            !rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            "restored password must never verify under an env pin"
+        );
+        login.join().unwrap();
+        assert!(auth.verify("pinned-password"));
+        assert!(!auth.verify("restored-password"));
+        assert!(!auth.session_valid(&session), "pre-restore session evicted");
+    }
+
+    #[test]
+    fn block7_session_writers_wait_for_gate_and_mint_rechecks_generation() {
+        // Writers x {restore, password change}: logout and the
+        // login mint persist the sessions document, so both
+        // cross the gate; a mint that waited out a password
+        // change rechecks the generation inside the gate and
+        // the login re-verifies (and fails) against the new
+        // record instead of binding to it.
+        let dir = tempdir().unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(dir.path(), None));
+        auth.change_password("first-password", None, auth.record_generation())
+            .unwrap();
+        let session = auth.login("first-password").expect("login");
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let logout = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(auth.logout(&session).is_ok());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "logout persist must wait out a restore in flight"
+        );
+        drop(gate);
+        assert!(rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap());
+        logout.join().unwrap();
+
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let login = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(auth.login_result("first-password"));
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "login mint must wait out a restore in flight"
+        );
+        // Password change inside the gated section (reentrant).
+        auth.change_password("second-password", None, auth.record_generation())
+            .unwrap();
+        drop(gate);
+        let result = rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+        login.join().unwrap();
+        assert!(
+            matches!(result, Ok(None)),
+            "stale-password login must not mint under the new record: {result:?}"
+        );
+        assert!(auth.login("second-password").is_some());
+    }
+
+    #[test]
+    fn block7_proof_recheck_inside_gate_after_password_change() {
+        // The vault unlock/rekey choke: a proof captured before
+        // a password-change/force-lock composite is rechecked
+        // inside the gate, so the stale session's writer never
+        // runs after the force-lock; the keeper's fresh proof
+        // still applies.
+        let dir = tempdir().unwrap();
+        let auth = std::sync::Arc::new(AuthStore::new(dir.path(), None));
+        auth.change_password("first-password", None, auth.record_generation())
+            .unwrap();
+        let keeper = auth.login("first-password").expect("keeper login");
+        let stale = auth.login("first-password").expect("stale login");
+        let generation = auth.record_generation();
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let auth = auth.clone();
+            std::thread::spawn(move || {
+                let applied =
+                    auth.apply_with_current_proof(&stale, generation, || true);
+                let _ = tx.send(applied);
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "proof writer must wait out the gated section"
+        );
+        auth.change_password(
+            "second-password",
+            Some(&keeper),
+            auth.record_generation(),
+        )
+        .unwrap();
+        drop(gate);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            None,
+            "stale proof must not apply after the rotation"
+        );
+        writer.join().unwrap();
+        assert_eq!(
+            auth.apply_with_current_proof(
+                &keeper,
+                auth.record_generation(),
+                || true
+            ),
+            Some(true),
+            "keeper proof at the new generation applies"
+        );
+    }
+
+    #[test]
+    fn block6_changeme_persist_failure_locks_and_reload_clears_write_blocked() {
+        // Majors: an unpersistable CHANGEME fallback must surface as
+        // a locked login (load_error), not warn-only; and a later
+        // successful reload clears write_blocked so password change
+        // works again without a restart. Persist failure is
+        // injected with a data dir under a regular file (chmod
+        // does not stop root, and this suite runs as root here).
+        let dir = tempdir().unwrap();
+        let mut auth = AuthStore::new(dir.path(), None);
+        auth.change_password("old-password", None, auth.record_generation())
+            .unwrap();
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").unwrap();
+        auth.record_data_dir = Some(blocker.join("sub"));
+        auth.adopt_restored_record(hashed(CHANGEME), None, true);
+        assert!(
+            auth.load_error().is_some(),
+            "unpersisted CHANGEME fallback must lock login, not warn only"
+        );
+        assert!(auth.write_blocked());
+        // Writable again: reload persists the fallback and unblocks.
+        auth.record_data_dir = Some(dir.path().to_path_buf());
+        auth.reload_after_restore();
+        assert!(auth.load_error().is_none(), "{:?}", auth.load_error());
+        assert!(!auth.write_blocked());
+        assert!(auth.verify(CHANGEME));
+        auth.change_password("new-password", None, auth.record_generation())
+            .expect("write_blocked cleared by successful reload");
+        assert!(auth.verify("new-password"));
+    }
+
+    #[test]
+    fn block6_store_write_blocked_clears_on_valid_reload() {
+        // Major family (StoreHealth): a store write-blocked at
+        // boot (corrupt document, quarantine impossible) must
+        // recover when a restore reload lands a valid document,
+        // without a restart; a still-corrupt reload re-blocks.
+        // The boot verdict is injected directly: chmod-based
+        // quarantine failure does not reproduce as root.
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("api-keys.json"), "{corrupt").unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        assert!(store.load_error().is_some(), "corrupt boot surfaces load_error");
+        store.health.block_after_reload(
+            "api-keys.json is corrupt and could not be quarantined; writes blocked"
+                .to_string(),
+        );
+        assert!(
+            store
+                .try_create(
+                    "k", "default", None, vec![], vec![], false, false, false, None,
+                    None, false, None,
+                )
+                .is_err(),
+            "write-blocked store refuses mutation"
+        );
+        // Restore lands a valid document; reload unblocks.
+        std::fs::write(dir.path().join("api-keys.json"), "[]").unwrap();
+        store.reload();
+        assert!(store.load_error().is_none(), "{:?}", store.load_error());
+        store
+            .try_create(
+                "k", "default", None, vec![], vec![], false, false, false, None, None,
+                false, None,
+            )
+            .expect("mutation works after valid reload");
+        // Still-corrupt reload re-blocks with a fresh error.
+        std::fs::write(dir.path().join("api-keys.json"), "{corrupt").unwrap();
+        store.reload();
+        assert!(store.load_error().is_some());
+        assert!(
+            store
+                .try_create(
+                    "k2", "default", None, vec![], vec![], false, false, false, None,
+                    None, false, None,
+                )
+                .is_err(),
+            "corrupt reload re-blocks writes"
+        );
+    }
+
+    #[test]
+    fn direct_loopback_never_locks_but_proxied_and_rotating_lanes_do() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw".into()));
+        let now = now_ms();
+        let loopback = LoginIdentity::Ip("127.0.0.1".parse().unwrap());
+        for _ in 0..50 {
+            assert!(auth.reserve_login_attempt(loopback, now, true).is_ok());
+        }
+        assert!(auth.login_retry_after_exempt("127.0.0.1".parse().unwrap(), now, true).is_none());
+        let released = LoginIdentity::ProxiedUnknown;
+        for _ in 0..(LOGIN_MAX_FAILS + 5) {
+            assert!(auth.reserve_login_attempt(released, now, false).is_ok());
+            auth.release_login_attempt(released, false);
+        }
+        let proxied = LoginIdentity::Ip("203.0.113.9".parse().unwrap());
+        for _ in 0..LOGIN_MAX_FAILS {
+            assert!(auth.reserve_login_attempt(proxied, now, false).is_ok());
+        }
+        assert!(auth.reserve_login_attempt(proxied, now, false).is_err());
+        for i in 0..LOGIN_GLOBAL_MAX_FAILS {
+            let identity = LoginIdentity::Ip(format!("198.51.100.{i}").parse().unwrap());
+            let _ = auth.reserve_login_attempt(identity, now, false);
+        }
+        let fresh = LoginIdentity::Ip("192.0.2.55".parse().unwrap());
+        assert!(
+            auth.reserve_login_attempt(fresh, now, false).is_err(),
+            "rotating forwarded identities share the global ceiling"
+        );
+        assert!(auth.reserve_login_attempt(loopback, now, true).is_ok());
+    }
+
+    #[test]
+    fn candidate_admission_judges_every_combo_member() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let mut entry = store
+            .try_create("k", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        entry.model_access_mode = "restricted".to_string();
+        entry.allowed_models = vec!["fast-1".to_string()];
+        entry.allowed_combos = vec!["mix".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "slow-1"));
+        entry.allowed_models = vec!["alpha/*".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "anything"));
+        assert!(!store.admits_candidate(&entry, "beta", "anything"));
+        entry.allowed_models = vec!["alpha/fast-1".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "fast-1"));
+        entry.allowed_providers = vec!["beta".to_string()];
+        assert!(!store.admits_candidate(&entry, "alpha", "fast-1"));
+        entry.model_access_mode = "all".to_string();
+        assert!(store.admits_candidate(&entry, "beta", "slow-1"));
+        assert!(!store.admits_candidate(&entry, "alpha", "fast-1"));
+        entry.role = "admin".to_string();
+        assert!(!store.admits_candidate(&entry, "alpha", "fast-1"));
+        entry.allowed_providers = Vec::new();
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+    }
+
+    #[test]
+    fn slash_model_ids_never_suffix_match_an_allow_entry() {
+        // Eli BLOCK #344 blocker 1: identity is provider + remainder
+        // split at the first slash. Qualified entries are exact;
+        // bare entries match only a no-slash model remainder.
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let mut entry = store
+            .try_create(
+                "k", "user", None, vec![], vec![], false, false, false, None, None, false,
+                None,
+            )
+            .unwrap();
+        entry.model_access_mode = "restricted".to_string();
+        // Qualified entry: aggregator id on another provider refused.
+        entry.allowed_models = vec!["alpha/fast-1".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "alpha/fast-1"));
+        assert!(!store.admits_model(&entry, "beta/alpha/fast-1", false));
+        assert!(!store.admits_model(&entry, "fast-1", false));
+        // Bare entry: any provider carrying the no-slash id, never a
+        // slash model id ending in it.
+        entry.allowed_models = vec!["fast-1".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+        assert!(store.admits_candidate(&entry, "beta", "fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "alpha/fast-1"));
+        assert!(!store.admits_model(&entry, "beta/alpha/fast-1", false));
+        // Namespaced model id: bare entry for its last segment does
+        // not admit it on an aggregator; the full qualified entry does.
+        entry.allowed_models = vec!["deepseek-v4".to_string()];
+        assert!(!store.admits_candidate(&entry, "openrouter", "deepseek/deepseek-v4"));
+        entry.allowed_models = vec!["openrouter/deepseek/deepseek-v4".to_string()];
+        assert!(store.admits_candidate(&entry, "openrouter", "deepseek/deepseek-v4"));
+        assert!(!store.admits_candidate(&entry, "beta", "openrouter/deepseek/deepseek-v4"));
+        // Provider wildcard is provider-exact, slash models included.
+        entry.allowed_models = vec!["alpha/*".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "beta/fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "alpha/fast-1"));
+        assert!(!store.admits_model(&entry, "alpha/", false));
+    }
+
+    #[test]
+    fn search_route_grant_is_exact_never_bare_auto_or_search() {
+        // Eli BLOCK #344 round 2 blocker 1: bare `auto` remainder-
+        // matched `search/auto` and waived deny-whole roster-wide.
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let mut entry = store
+            .try_create(
+                "k", "user", None, vec![], vec![], false, false, false, None, None, false,
+                None,
+            )
+            .unwrap();
+        entry.model_access_mode = "restricted".to_string();
+        entry.allowed_models = vec!["auto".to_string()];
+        assert!(!store.admits_search_route(&entry));
+        // Bare `auto` still names a real chat model on any provider,
+        // and still does not grant the auto/* combos.
+        assert!(store.admits_candidate(&entry, "alpha", "auto"));
+        assert!(!store.admits_model(&entry, "auto/best", true));
+        assert!(!store.admits_model(&entry, "auto/free", true));
+        // Bare `search` admits no roster candidate either, on any
+        // sibling surface judging the generic model verdict.
+        entry.allowed_models = vec!["search".to_string()];
+        assert!(!store.admits_search_route(&entry));
+        assert!(!store.admits_search_candidate(&entry, "tavily"));
+        assert!(!store.admits_model(&entry, "tavily/search", false));
+        assert!(!store.admits_candidate(&entry, "tavily", "search"));
+        entry.allowed_models = vec!["tavily/search".to_string()];
+        assert!(store.admits_model(&entry, "tavily/search", false));
+        assert!(store.admits_candidate(&entry, "tavily", "search"));
+        assert!(!store.admits_candidate(&entry, "exa", "search"));
+        // Exact route grants, each still provider-intersected.
+        for grant in ["search/auto", "search/*", "*"] {
+            entry.allowed_models = vec![grant.to_string()];
+            entry.allowed_providers = Vec::new();
+            assert!(store.admits_search_route(&entry), "{grant}");
+            entry.allowed_providers = vec!["exa".to_string()];
+            assert!(!store.admits_search_route(&entry), "{grant} provider gate");
+        }
+        // Qualified candidate grants stay provider-exact.
+        entry.allowed_providers = Vec::new();
+        entry.allowed_models = vec!["exa/search".to_string()];
+        assert!(store.admits_search_candidate(&entry, "exa"));
+        assert!(!store.admits_search_candidate(&entry, "tavily"));
+        entry.allowed_models = vec!["exa/*".to_string()];
+        assert!(store.admits_search_candidate(&entry, "exa"));
+        // `provider/` (empty model) is not a grant on any surface.
+        entry.allowed_models = vec!["exa/".to_string()];
+        assert!(!store.admits_search_candidate(&entry, "exa"));
+        assert!(!store.admits_provider(&entry, "exa"));
+        assert!(!store.admits_model(&entry, "exa/search", false));
+        entry.allowed_providers = vec!["tavily".to_string()];
+        assert!(!store.admits_search_candidate(&entry, "exa"));
+        // Admin + unknown mode: same bypass as every other verdict,
+        // provider list still binds.
+        entry.role = "admin".to_string();
+        entry.model_access_mode = "bogus".to_string();
+        entry.allowed_providers = Vec::new();
+        assert!(store.admits_model(&entry, "exa/search", false));
+        assert!(store.admits_search_candidate(&entry, "exa"));
+        entry.allowed_providers = vec!["tavily".to_string()];
+        assert!(!store.admits_model(&entry, "exa/search", false));
+        // Non-admin unknown mode stays fail-closed.
+        entry.role = "user".to_string();
+        entry.allowed_providers = Vec::new();
+        assert!(!store.admits_model(&entry, "exa/search", false));
     }
 
     #[test]
@@ -3147,6 +4421,24 @@ mod auth_tests {
         assert!(cleared.provider_access_allows("anthropic"));
     }
 
+
+    #[test]
+    fn salvaged_api_keys_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("api-keys.json"),
+            r#"[{"id":"good","name":"g","key":"sk-good-key","enabled":true},{"id":"bad","key":123},{"id":"good","name":"dupe","key":"sk-dupe-key","enabled":true}]"#,
+        )
+        .unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        assert_eq!(store.list().len(), 1);
+        drop(store);
+        let restarted = ApiKeyStore::new(dir.path());
+        assert_eq!(restarted.list().len(), 1);
+        assert_eq!(restarted.list()[0].id, "good");
+        assert!(restarted.ever_configured());
+    }
+
     #[test]
     fn loading_normalizes_pre_scoping_keys_to_all() {
         let dir = tempdir().unwrap();
@@ -3346,7 +4638,20 @@ mod auth_tests {
         .unwrap();
         let auth2 = AuthStore::new(dir2.path(), None);
         assert!(!auth2.is_default_password());
-        assert!(auth2.login("legacy-password").is_some());
+        // KDF upgrade is try-gated and skips while a parallel
+        // test holds the process-global writer gate; retry the
+        // login until the upgrade lands (bounded).
+        for _ in 0..200 {
+            assert!(auth2.login("legacy-password").is_some());
+            let doc: DashboardAuth = serde_json::from_str(
+                &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
+            )
+            .unwrap();
+            if doc.kdf.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         let upgraded: DashboardAuth = serde_json::from_str(
             &std::fs::read_to_string(dir2.path().join("dashboard-auth.json")).unwrap(),
         )
@@ -3492,6 +4797,58 @@ mod auth_tests {
         assert!(patched.daily_usage_limit_usd.is_none());
         assert!(patched.no_log);
         assert!(patched.usage_limit_enabled, "weekly limit remains");
+    }
+
+    #[test]
+    fn block4_spend_touch_flush_wait_for_restore_writer_gate() {
+        // B2: spend/touch/flush snapshots must not land between a
+        // restore's file write and its reload. While the gate is
+        // held they wait; after it they apply to the restored set.
+        let dir = tempdir().unwrap();
+        let store = std::sync::Arc::new(ApiKeyStore::new(dir.path()));
+        let created = store.create(
+            "capped", "default", Some("all"), vec![], vec![],
+            false, false, false, Some(100.0), None, false, None,
+        );
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let writer = {
+            let store = store.clone();
+            let id = created.id.clone();
+            let key = created.key.clone();
+            std::thread::spawn(move || {
+                store.record_spend(&id, Some(0.5));
+                store.touch(&key);
+                store.record_request(&id);
+                store.flush().unwrap();
+                let _ = tx.send(());
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "spend/touch/flush must wait out a restore in flight"
+        );
+        // Simulate restore + reload under the gate: restored ledger
+        // starts at 10.0, and the waiting writers must charge it,
+        // not resurrect the pre-restore snapshot over it.
+        let mut restored = store.list();
+        restored[0].cost_usd = 10.0;
+        restored[0].daily_spent_usd = 10.0;
+        std::fs::write(
+            dir.path().join("api-keys.json"),
+            serde_json::to_string_pretty(&restored).unwrap(),
+        )
+        .unwrap();
+        store.reload();
+        drop(gate);
+        rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap();
+        writer.join().unwrap();
+        let after = store.by_id(&created.id).unwrap();
+        assert!((after.cost_usd - 10.5).abs() < 1e-9, "cost {}", after.cost_usd);
+        assert_eq!(after.total_requests, 1);
+        let on_disk = ApiKeyStore::new(dir.path());
+        let disk = on_disk.by_id(&created.id).unwrap();
+        assert!((disk.cost_usd - 10.5).abs() < 1e-9, "disk cost {}", disk.cost_usd);
     }
 
     #[test]
@@ -3876,7 +5233,7 @@ mod rotate_race_tests {
             .rotate_in_flight
             .lock()
             .unwrap()
-            .insert(created.id.clone());
+            .insert(created.id.clone(), None);
         assert!(matches!(
             store.rotate(&created.id),
             Err(RotateError::Conflict)
@@ -3892,7 +5249,48 @@ mod rotate_race_tests {
         assert_ne!(rotated.key, created.key);
         assert!(store.matches_enabled(&rotated.key));
         assert!(!store.matches_enabled(&created.key));
-        // Unknown id still 404s (None), not a conflict.
+        assert!(
+            matches!(store.rotate(&created.id), Err(RotateError::Conflict)),
+            "sequentialised racer inside the grace window loses with 409"
+        );
+        assert!(store.matches_enabled(&rotated.key), "loser minted nothing");
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let rotated_again = store.rotate_at(&created.id, later).unwrap().unwrap();
+        assert!(store.matches_enabled(&rotated_again.key));
+        assert!(!store.matches_enabled(&rotated.key));
         assert!(store.rotate("key_missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn ten_parallel_rotates_have_exactly_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(ApiKeyStore::new(dir.path()));
+        let created = store
+            .try_create("k", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(10));
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let store = store.clone();
+                let barrier = barrier.clone();
+                let id = created.id.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.rotate(&id)
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        let mut conflicts = 0;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(Some(entry)) => winners.push(entry),
+                Err(RotateError::Conflict) => conflicts += 1,
+                other => panic!("unexpected rotate outcome: {other:?}"),
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(conflicts, 9);
+        assert!(store.matches_enabled(&winners[0].key));
     }
 }

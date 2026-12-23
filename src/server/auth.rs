@@ -51,11 +51,16 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| {
-            let (scheme, rest) = v.split_once(char::is_whitespace)?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+            let (scheme, rest) = v.split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+            let token = rest.trim_start_matches(' ');
+            if token.is_empty() || token.chars().any(char::is_whitespace) {
+                return None;
+            }
+            Some(token.to_string())
         })
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
 }
 
 /// Duplicated credential headers are ambiguous: `HeaderMap::get`
@@ -209,23 +214,116 @@ pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
 /// no header names a client, bucketing lockout separately from the
 /// operator). A proxy that strips `X-Forwarded-For` but sets e.g.
 /// `CF-Connecting-IP` or `Via` must not present remote users as
-/// direct loopback peers. Any `x-forwarded-*` header counts, so a
-/// future spelling cannot slip the list.
+/// direct loopback peers. See `has_proxy_indication`: allowlist-grade, never an
+/// enumerated denylist of spellings.
+pub const PROXY_CLIENT_HEADERS: [&str; 26] = [
+    "x-forwarded-for",
+    "x-real-ip",
+    "real-ip",
+    "x-remote-ip",
+    "remote-ip",
+    "x-remote-addr",
+    "remote-addr",
+    "x-originating-ip",
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "true-client-ip",
+    "x-cluster-client-ip",
+    "x-original-forwarded-for",
+    "x-client-ip",
+    "client-ip",
+    "x-clientip",
+    "clientip",
+    "fastly-client-ip",
+    "x-azure-clientip",
+    "x-proxyuser-ip",
+    "x-proxy-ip",
+    "proxy-ip",
+    "x-envoy-external-address",
+    "x-forwarded",
+    "forwarded-for",
+    "x-forwarded-ip",
+];
+
+/// Allowlist-grade proxy indication: bootstrap privilege (CHANGEME
+/// login, lockout exemption, stop token) is granted only when every
+/// header is one a direct client is known to send. The old
+/// denylist of spellings kept missing the next proxy's header
+/// (`x-remote-ip`, `cf-ray`, `fly-request-id`, `traceparent`, …),
+/// presenting remote users behind a same-host proxy as direct
+/// loopback. Inverted: an unrecognised header — any unknown `x-*`,
+/// CDN/trace/cache family, or nonstandard name — removes the
+/// privilege. A false positive only refuses the bootstrap lane to
+/// a client sending exotic headers; it never grants anything.
 pub fn has_proxy_indication(headers: &HeaderMap) -> bool {
-    headers.keys().any(|name| {
-        let name = name.as_str();
-        name.starts_with("x-forwarded-")
-            || matches!(
-                name,
-                "forwarded"
-                    | "via"
-                    | "cf-connecting-ip"
-                    | "true-client-ip"
-                    | "x-real-ip"
-                    | "x-cluster-client-ip"
-                    | "x-original-forwarded-for"
-            )
-    })
+    headers.keys().any(|name| !is_direct_client_header(name.as_str()))
+}
+
+fn is_direct_client_header(name: &str) -> bool {
+    // Known client/SDK header families.
+    if name.starts_with("sec-")
+        || name.starts_with("x-omniroute-")
+        || name.starts_with("x-stainless-")
+        || name.starts_with("x-claude-")
+        || name.starts_with("anthropic-")
+        || name.starts_with("openai-")
+        || name.starts_with("x-openai-")
+        || name.starts_with("x-anthropic-")
+        || name.starts_with("accept")
+        || name.starts_with("content-")
+        || name.starts_with("if-")
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "host" | "connection" | "authorization" | "cookie" | "origin"
+            | "referer" | "user-agent" | "cache-control" | "pragma"
+            | "dnt" | "upgrade-insecure-requests" | "te" | "trailer"
+            | "transfer-encoding" | "expect" | "range" | "date"
+            | "x-api-key" | "x-request-id" | "x-correlation-id"
+            | "x-app" | "x-purpose" | "x-moz" | "purpose"
+            | "priority" | "viewport-width" | "width" | "device-memory"
+            | "downlink" | "ect" | "rtt" | "save-data" | "keep-alive"
+            | "upgrade" | "from" | "idempotency-key"
+    )
+}
+
+pub fn forwarded_proto(
+    remote: std::net::SocketAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> Option<String> {
+    if !is_trusted_proxy_peer(remote.ip(), trusted_proxies) {
+        return None;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v == "http" || v == "https")
+}
+
+pub fn forwarded_host(
+    remote: std::net::SocketAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> Option<String> {
+    if !is_trusted_proxy_peer(remote.ip(), trusted_proxies) {
+        return None;
+    }
+    let raw = headers.get("x-forwarded-host").and_then(|v| v.to_str().ok())?;
+    let host = raw.split(',').next()?.trim().to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?' | '#' | '_')
+        })
+    {
+        return None;
+    }
+    Some(host)
 }
 
 /// Parse one forwarded client header strictly: every chain entry
@@ -306,14 +404,7 @@ pub fn login_identity(
     }
     // First present client header decides; a present-but-broken
     // header must not fall through to a later header or the peer.
-    for name in [
-        "x-forwarded-for",
-        "x-real-ip",
-        "cf-connecting-ip",
-        "true-client-ip",
-        "x-cluster-client-ip",
-        "x-original-forwarded-for",
-    ] {
+    for name in PROXY_CLIENT_HEADERS {
         if let Some(raw) = headers.get(name) {
             let Some(entries) = raw.to_str().ok().and_then(parse_forwarded_chain) else {
                 return LoginIdentity::UnparseableProxy;
@@ -452,6 +543,35 @@ pub fn session_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+/// Unconfigured local-dev default: no master key, no ACTIVE
+/// dashboard key (expired/disabled/placeholder keys do not count
+/// as enabled anywhere), keys never configured, login disabled.
+/// The `ever_configured` leg is load-bearing: an expired-only key
+/// store must stay closed, never resurrect the open default.
+pub fn open_dev_default(state: &AppState) -> bool {
+    let now = crate::server::security::now_ms();
+    state.config.api_key.is_none()
+        && state.api_keys.list().iter().all(|k| !k.is_active_at(now))
+        && !state.api_keys.ever_configured()
+        && !state.auth.login_enabled
+}
+
+/// Truthful `api_auth` label: key-required whenever inference
+/// would refuse a keyless caller (master key set, any active key,
+/// or keys ever configured — expired/disabled-only stores stay
+/// closed), open only on a genuinely unconfigured install.
+pub fn api_auth_label(state: &AppState) -> &'static str {
+    let now = crate::server::security::now_ms();
+    if state.config.api_key.is_some()
+        || state.api_keys.ever_configured()
+        || state.api_keys.list().iter().any(|k| k.is_active_at(now))
+    {
+        "key-required"
+    } else {
+        "open"
+    }
+}
+
 /// Management authorization: session token, admin API key, or master key.
 pub fn management_allowed(
     state: &Arc<AppState>,
@@ -488,12 +608,7 @@ pub fn management_allowed(
             return Ok(());
         }
     }
-    let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
-    if state.config.api_key.is_none()
-        && keys_empty
-        && !state.api_keys.ever_configured()
-        && !state.auth.login_enabled
-    {
+    if open_dev_default(state) {
         return Ok(()); // nothing configured → local dev default
     }
     Err(crate::errors::ApiError::new(
@@ -619,10 +734,20 @@ pub fn require_operator(
     // An explicit API-key Bearer decides alone: it must not reach an
     // operator surface by riding a valid session cookie.
     if bearer(headers).is_some_and(|b| !b.starts_with("sess_")) {
-        return Err(crate::errors::ApiError::new(
-            403,
-            format!("an API key is not accepted for {surface}: log in via /v1/auth/login"),
-        ));
+        // Cookie + API key together: name the conflict instead of
+        // telling a logged-in operator to log in. One credential
+        // decides, and for operator surfaces it must be the session.
+        let cookie_valid = session_token(headers)
+            .map(|t| state.auth.session_valid(&t))
+            .unwrap_or(false);
+        let message = if cookie_valid {
+            format!(
+                "conflicting credentials for {surface}: a valid session cookie and an API key were both sent; remove the Authorization API key and send only the session cookie"
+            )
+        } else {
+            format!("an API key is not accepted for {surface}: log in via /v1/auth/login")
+        };
+        return Err(crate::errors::ApiError::new(403, message));
     }
     if session_token(headers)
         .map(|t| state.auth.session_valid(&t))
@@ -630,12 +755,7 @@ pub fn require_operator(
     {
         return Ok(());
     }
-    let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
-    if state.config.api_key.is_none()
-        && keys_empty
-        && !state.api_keys.ever_configured()
-        && !state.auth.login_enabled
-    {
+    if open_dev_default(state) {
         return Ok(()); // local-dev default, same policy as management
     }
     // An invalid/expired session token is 401 (log in again); a
@@ -663,6 +783,149 @@ pub fn require_management(
     headers: &HeaderMap,
 ) -> Result<(), crate::errors::ApiError> {
     management_allowed(state, headers)
+}
+
+/// The credential proof that authorized one gated writer, captured
+/// BEFORE the handler's authorization check (Eli BLOCK8). A writer
+/// that authorizes once and then waits on the restore writer gate
+/// inside its store must recheck the proof after the gate acquire:
+/// a restore or password rotation landing during the wait evicts
+/// the session / revokes the admin key / closes the open-dev
+/// default, and the queued write must not land on the restored
+/// state under the stale proof. Each kind rechecks what can
+/// actually go stale for it: session = token + record generation
+/// (+ on-disk record), admin = same key id still active admin
+/// under the presented secret, master = presented secret still
+/// the configured master key, open-dev = the unconfigured default
+/// still holds. Secrets ride in memory only, exactly as in the
+/// request headers; never log or persist a proof.
+pub enum CredentialProof {
+    Session { token: String, generation: u64 },
+    Master { key: String },
+    Admin { id: String, key: String },
+    OpenDev,
+}
+
+impl CredentialProof {
+    pub fn is_admin(&self) -> bool {
+        matches!(self, CredentialProof::Admin { .. })
+    }
+
+    /// Is the proof still current right now? Callers that write
+    /// must use [`Self::acquire_writer_gate`] instead, so the
+    /// recheck and the write are atomic against every gated
+    /// revoker (restore, rotation composite, logout, key CRUD);
+    /// this bare form is for read-only previews after a long
+    /// upload, where no gate is held.
+    pub fn still_current(&self, state: &Arc<AppState>) -> bool {
+        match self {
+            CredentialProof::Session { token, generation } => {
+                state.auth.proof_current(token, *generation)
+            }
+            CredentialProof::Master { key } => state
+                .config
+                .api_key
+                .as_deref()
+                .is_some_and(|expected| crate::constant_time_eq(key, expected)),
+            CredentialProof::Admin { id, key } => {
+                state.api_keys.by_key(key).is_some_and(|e| {
+                    e.id == *id
+                        && e.role == "admin"
+                        && e.is_active_at(crate::server::security::now_ms())
+                })
+            }
+            CredentialProof::OpenDev => open_dev_default(state),
+        }
+    }
+
+    /// Take the restore writer gate, then recheck the proof
+    /// inside it. `Some(guard)` = proof current; hold the guard
+    /// across the whole writer so no gated revoker can interleave
+    /// between the recheck and the write (store writers reenter
+    /// the gate on the same thread). `None` = stale proof; the
+    /// writer must not run and the caller answers 401.
+    pub(crate) fn acquire_writer_gate(
+        &self,
+        state: &Arc<AppState>,
+    ) -> Option<crate::server::backup::RestoreWriterGuard> {
+        let guard = crate::server::backup::restore_writer_gate();
+        if self.still_current(state) {
+            Some(guard)
+        } else {
+            None
+        }
+    }
+}
+
+/// Capture the management proof a request presents, mirroring
+/// `management_allowed` precedence exactly (one credential
+/// decides): non-session Bearer first (master, then active admin
+/// key), then a valid session, then the open-dev default. `None`
+/// means no management proof was presented; the handler's
+/// `require_management` produces the refusal. Capture BEFORE that
+/// check: its admin `touch` and the session adoption check can
+/// themselves wait on the writer gate.
+pub fn capture_management_proof(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Option<CredentialProof> {
+    let generation = state.auth.record_generation();
+    if ambiguous_credentials(headers) {
+        return None;
+    }
+    if let Some(b) = bearer(headers).filter(|b| !b.starts_with("sess_")) {
+        if let Some(expected) = state.config.api_key.as_deref() {
+            if crate::constant_time_eq(&b, expected) {
+                return Some(CredentialProof::Master { key: b });
+            }
+        }
+        if let Some(e) = state.api_keys.by_key(&b) {
+            if e.is_active_at(crate::server::security::now_ms()) && e.role == "admin" {
+                return Some(CredentialProof::Admin { id: e.id, key: b });
+            }
+        }
+        return None;
+    }
+    if let Some(t) = session_token(headers) {
+        if state.auth.session_valid(&t) {
+            return Some(CredentialProof::Session {
+                token: t,
+                generation,
+            });
+        }
+    }
+    if open_dev_default(state) {
+        return Some(CredentialProof::OpenDev);
+    }
+    None
+}
+
+/// Capture the operator proof a request presents, mirroring
+/// `require_operator` exactly: an explicit API-key Bearer is
+/// never an operator proof (not even beside a valid cookie or
+/// under the open-dev default); a valid session is, and the
+/// open-dev default is when no session was presented. Capture
+/// BEFORE the operator check / any long upload.
+pub fn capture_operator_proof(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+) -> Option<CredentialProof> {
+    let generation = state.auth.record_generation();
+    if ambiguous_credentials(headers) || explicit_api_key_bearer(headers) {
+        return None;
+    }
+    if let Some(t) = session_token(headers) {
+        if state.auth.session_valid(&t) {
+            return Some(CredentialProof::Session {
+                token: t,
+                generation,
+            });
+        }
+    }
+    if open_dev_default(state) {
+        return Some(CredentialProof::OpenDev);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1057,7 +1320,23 @@ mod g4_identity_tests {
                 "x-forwarded-for", "x-real-ip", "forwarded", "via",
                 "cf-connecting-ip", "true-client-ip", "x-cluster-client-ip",
                 "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
-                "x-forwarded-server",
+                "x-forwarded-server", "x-client-ip", "client-ip",
+                "fastly-client-ip", "x-azure-clientip", "x-original-host",
+                "x-host", "forwarded-for", "x-proxyuser-ip", "proxy-connection",
+                "x-original-url", "x-rewrite-url", "x-envoy-external-address",
+                "x-varnish", "x-amzn-trace-id", "x-some-future-forwarded-thing",
+                "x-acme-client-ip", "x-acme-proxy-ip",
+                // Eli BLOCK #344 blocker 2 + GAP3 42-header matrix:
+                "x-remote-ip", "x-remote-addr", "remote-addr", "remote-ip",
+                "real-ip", "x-originating-ip", "x-clientip", "clientip",
+                "cf-connecting-ipv6", "cf-ray", "cf-ipcountry", "cf-visitor",
+                "x-cache", "x-cache-hits", "age", "fly-request-id",
+                "fly-client-ip", "traceparent", "tracestate", "baggage",
+                "x-b3-traceid", "x-trace-id", "x-served-by", "x-backend",
+                "x-upstream", "x-forwarded", "x-proxy-ip", "proxy-ip",
+                "x-akamai-edgescape", "x-sucuri-id", "x-iinfo",
+                "x-vercel-id", "x-netlify-id", "x-fastly-request-id",
+                "x-azure-ref", "x-envoy-attempt-count", "x-unknown-future",
             ] {
                 assert!(
                     !effectively_loopback(remote(peer), &headers(&[(name, "x")])),
@@ -1074,6 +1353,70 @@ mod g4_identity_tests {
             "::ffff:10.0.0.5".parse().unwrap(),
             &["10.0.0.0/8".to_string()]
         ));
+    }
+
+    #[test]
+    fn benign_headers_are_not_proxy_indication() {
+        for name in [
+            "authorization", "cookie", "x-api-key", "content-type", "origin",
+            "referer", "user-agent", "x-request-id", "x-correlation-id",
+            "x-omniroute-compression", "x-omniroute-stop-token",
+            "accept", "host", "sec-fetch-mode", "sec-ch-ua",
+            "x-stainless-lang", "anthropic-beta", "priority",
+        ] {
+            assert!(
+                effectively_loopback(remote("127.0.0.1:1"), &headers(&[(name, "x")])),
+                "{name} must not remove the direct-loopback lane"
+            );
+        }
+    }
+
+    #[test]
+    fn every_client_header_names_lockout_identity_from_trusted_peer() {
+        let peer = remote("127.0.0.1:1234");
+        for name in PROXY_CLIENT_HEADERS {
+            assert_eq!(
+                login_identity(peer, &headers(&[(name, "203.0.113.30")]), &[]),
+                ip("203.0.113.30"),
+                "{name}"
+            );
+            assert_eq!(
+                login_identity(peer, &headers(&[(name, "junk")]), &[]),
+                LoginIdentity::UnparseableProxy,
+                "{name} junk"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_proto_and_host_require_trusted_peer() {
+        let h = headers(&[
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "Example.COM:8443"),
+        ]);
+        assert_eq!(forwarded_proto(remote("127.0.0.1:1"), &h, &[]).as_deref(), Some("https"));
+        assert_eq!(
+            forwarded_host(remote("127.0.0.1:1"), &h, &[]).as_deref(),
+            Some("example.com:8443")
+        );
+        assert_eq!(forwarded_proto(remote("203.0.113.7:1"), &h, &[]), None);
+        assert_eq!(forwarded_host(remote("203.0.113.7:1"), &h, &[]), None);
+        for bad in ["evil.com/path", "user@evil.com", "evil com", ""] {
+            let h = headers(&[("x-forwarded-host", bad)]);
+            assert_eq!(forwarded_host(remote("127.0.0.1:1"), &h, &[]), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn bearer_presentation_is_strict_about_whitespace() {
+        let ok = |v: &str| bearer(&headers(&[("authorization", v)]));
+        assert_eq!(ok("Bearer sk-1").as_deref(), Some("sk-1"));
+        assert_eq!(ok("bearer  sk-1").as_deref(), Some("sk-1"));
+        assert_eq!(ok("Bearer\tsk-1"), None);
+        assert_eq!(ok("Bearer sk-1 extra"), None);
+        assert_eq!(ok("Bearer sk-1 "), None);
+        assert_eq!(ok("Bearer"), None);
+        assert_eq!(ok("Basic sk-1"), None);
     }
 }
 
@@ -1171,5 +1514,139 @@ mod ambiguous_credential_tests {
         assert!(!ambiguous_credentials(&h));
         assert!(inference_allowed(&state, &h));
         assert!(management_allowed(&state, &h).is_ok());
+    }
+
+    #[test]
+    fn block8_credential_proof_matrix_rechecks_every_kind() {
+        // Writers x gate x proof-recheck matrix, proof half
+        // (Eli BLOCK8): every credential kind that can authorize
+        // a gated writer is captured before authorization and
+        // rechecked inside the gate; each revocation shape that
+        // can land during the gate wait makes it stale, and a
+        // still-current proof still acquires.
+        fn headers_with_bearer(value: Option<&str>) -> HeaderMap {
+            let mut headers = HeaderMap::new();
+            if let Some(v) = value {
+                headers.insert(
+                    axum::http::header::AUTHORIZATION,
+                    format!("Bearer {v}").parse().unwrap(),
+                );
+            }
+            headers
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        raw.config.api_key = Some("master-secret".into());
+        let state = Arc::new(raw);
+        state
+            .auth
+            .change_password("first-password", None, state.auth.record_generation())
+            .unwrap();
+
+        // Session: current, then stale after logout; fresh
+        // session stale after a rotation evicts it (generation).
+        let token = state.auth.login("first-password").unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&token))).unwrap();
+        assert!(matches!(proof, CredentialProof::Session { .. }));
+        assert!(proof.still_current(&state));
+        assert!(proof.acquire_writer_gate(&state).is_some());
+        state.auth.logout(&token).unwrap();
+        assert!(!proof.still_current(&state), "logout revokes the proof");
+        let token = state.auth.login("first-password").unwrap();
+        let proof =
+            capture_operator_proof(&state, &headers_with_bearer(Some(&token))).unwrap();
+        state
+            .auth
+            .change_password("second-password", None, state.auth.record_generation())
+            .unwrap();
+        assert!(!proof.still_current(&state), "rotation evicts the proof");
+
+        // Admin key: stale after rotate (secret), demote,
+        // disable, and revoke. Operator capture never yields
+        // an admin (or master) proof.
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let admin_headers = headers_with_bearer(Some(&admin.key));
+        assert!(capture_operator_proof(&state, &admin_headers).is_none());
+        let proof = capture_management_proof(&state, &admin_headers).unwrap();
+        assert!(proof.is_admin() && proof.still_current(&state));
+        state.api_keys.rotate(&admin.id).unwrap().unwrap();
+        assert!(!proof.still_current(&state), "rotated admin secret is stale");
+        let admin = state.api_keys.reveal(&admin.id).unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&admin.key))).unwrap();
+        state
+            .api_keys
+            .update_fields(&admin.id, &serde_json::json!({"type": "standard"}))
+            .unwrap();
+        assert!(!proof.still_current(&state), "demoted admin is stale");
+        state
+            .api_keys
+            .update_fields(&admin.id, &serde_json::json!({"type": "admin"}))
+            .unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&admin.key))).unwrap();
+        state.api_keys.set_enabled(&admin.id, false).unwrap();
+        assert!(!proof.still_current(&state), "disabled admin is stale");
+        state.api_keys.set_enabled(&admin.id, true).unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&admin.key))).unwrap();
+        state.api_keys.revoke(&admin.id).unwrap();
+        assert!(!proof.still_current(&state), "revoked admin is stale");
+
+        // Master: config-static, still current across the
+        // rotation + admin revocation above; never operator.
+        let master_headers = headers_with_bearer(Some("master-secret"));
+        assert!(capture_operator_proof(&state, &master_headers).is_none());
+        let proof = capture_management_proof(&state, &master_headers).unwrap();
+        assert!(matches!(proof, CredentialProof::Master { .. }));
+        assert!(proof.still_current(&state));
+        assert!(proof.acquire_writer_gate(&state).is_some());
+
+        // Gate wait: a session proof queued behind the gate is
+        // refused when a rotation lands inside the gated
+        // section; the writer never acquires.
+        let token = state.auth.login("second-password").unwrap();
+        let proof =
+            capture_management_proof(&state, &headers_with_bearer(Some(&token))).unwrap();
+        let gate = crate::server::backup::restore_writer_gate();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let queued_state = state.clone();
+        let queued = std::thread::spawn(move || {
+            let _ = tx.send(proof.acquire_writer_gate(&queued_state).is_some());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+            "proof writer must wait out the gated section"
+        );
+        state
+            .auth
+            .change_password("third-password", None, state.auth.record_generation())
+            .unwrap();
+        drop(gate);
+        assert!(
+            !rx.recv_timeout(std::time::Duration::from_secs(90)).unwrap(),
+            "stale session proof must not acquire after rotation"
+        );
+        queued.join().unwrap();
+
+        // Open-dev: current only while unconfigured; the first
+        // key creation closes it and stales the proof.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut raw = AppState::for_tests(Vec::new(), Some(dir2.path().to_path_buf()));
+        raw.auth.login_enabled = false;
+        let state = Arc::new(raw);
+        let proof = capture_operator_proof(&state, &HeaderMap::new()).unwrap();
+        assert!(matches!(proof, CredentialProof::OpenDev));
+        assert!(proof.still_current(&state));
+        state
+            .api_keys
+            .try_create("first", "default", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        assert!(!proof.still_current(&state), "first key closes open-dev");
+        assert!(capture_operator_proof(&state, &HeaderMap::new()).is_none());
     }
 }

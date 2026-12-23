@@ -1023,10 +1023,8 @@ pub fn persist(data_dir: &std::path::Path, candidates: &[Candidate]) -> std::io:
 /// Load previously persisted candidates, if any.
 pub fn load(data_dir: &std::path::Path) -> Vec<Candidate> {
     let path = data_dir.join(DISCOVERED_FILE);
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    let (kept, _, _) = crate::load_json_array_salvage::<Candidate, _>(&path, |_| true);
+    kept
 }
 
 /// Fetch the primary catalog and refresh the candidate file in `data_dir`.
@@ -1035,6 +1033,7 @@ pub fn load(data_dir: &std::path::Path) -> Vec<Candidate> {
 /// whether a stale candidate file is acceptable (it usually is).
 pub async fn refresh(data_dir: &std::path::Path) -> Result<Vec<Candidate>, String> {
     let client = reqwest::Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .timeout(std::time::Duration::from_secs(30))

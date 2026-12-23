@@ -89,6 +89,11 @@ use serde::{Deserialize, Serialize};
 
 /// File (under `$DATA_DIR`) holding the [`QuotaLimits`] document.
 pub const FILE_NAME: &str = "quota-limits.json";
+/// Semantic restore validation for this store's persisted document.
+pub fn validate_persisted_document(text: &str) -> Result<(), String> {
+    serde_json::from_str::<PersistedUsage>(text).map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// File holding persisted per-account usage counters (bucket rings), so
 /// budgets/pacing are not blind for the first window after a restart.
 pub const USAGE_FILE_NAME: &str = "quota-usage.json";
@@ -162,7 +167,6 @@ pub struct LimitWindows {
     pub rp_month: WindowMode,
     pub tp_month: WindowMode,
 }
-
 
 /// What a limit set's token-side (`t*`) budgets measure. The request-side
 /// (`r*`) budgets always count requests. Absent in a stored document =
@@ -247,8 +251,54 @@ fn is_default_unit(unit: &QuotaUnit) -> bool {
 }
 
 impl LimitSet {
-    /// Validate unit metadata. `label` names the set in error messages.
+    /// Validate unit + anchor metadata. Anchors are UTC only
+    /// (Pedro's call): out-of-range anchors are errors, never
+    /// silently modulo/clamped into a different reset time.
     pub fn validate_unit(&self, label: &str) -> Result<(), String> {
+        for (name, mode, monthly, weekly) in [
+            ("rps", self.windows.rps, false, false),
+            ("tps", self.windows.tps, false, false),
+            ("rpm", self.windows.rpm, false, false),
+            ("tpm", self.windows.tpm, false, false),
+            ("rph", self.windows.rph, false, false),
+            ("tph", self.windows.tph, false, false),
+            ("rpd", self.windows.rpd, false, false),
+            ("tpd", self.windows.tpd, false, false),
+            ("rpw", self.windows.rpw, false, true),
+            ("tpw", self.windows.tpw, false, true),
+            ("rpMonth", self.windows.rp_month, true, false),
+            ("tpMonth", self.windows.tp_month, true, false),
+        ] {
+            if let WindowMode::Fixed {
+                anchor_minute,
+                anchor_weekday,
+            } = mode
+            {
+                if monthly {
+                    if !(1..=28).contains(&anchor_minute) {
+                        return Err(format!(
+                            "{label}: {name} anchorMinute is a UTC day-of-month 1..=28, got {anchor_minute}"
+                        ));
+                    }
+                } else if anchor_minute > 1439 {
+                    return Err(format!(
+                        "{label}: {name} anchorMinute must be 0..=1439 (minutes past UTC midnight), got {anchor_minute}"
+                    ));
+                }
+                if let Some(weekday) = anchor_weekday {
+                    if !weekly {
+                        return Err(format!(
+                            "{label}: {name} anchorWeekday only applies to weekly windows"
+                        ));
+                    }
+                    if weekday > 6 {
+                        return Err(format!(
+                            "{label}: {name} anchorWeekday must be 0 (Sunday) ..= 6 (Saturday), got {weekday}"
+                        ));
+                    }
+                }
+            }
+        }
         if let Some(rate) = self.units_per_1k_tokens {
             if !rate.is_finite() || rate <= 0.0 || rate > 1_000_000.0 {
                 return Err(format!(
@@ -400,9 +450,7 @@ impl QuotaPool {
             }
             let key = (member.provider.as_deref(), connection_id);
             if seen.contains(&key) {
-                return Err(format!(
-                    "pool '{id}' lists member '{connection_id}' twice"
-                ));
+                return Err(format!("pool '{id}' lists member '{connection_id}' twice"));
             }
             seen.push(key);
         }
@@ -450,48 +498,157 @@ impl QuotaLimits {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return Self::default();
         };
-        match serde_json::from_str::<Self>(&text).and_then(|mut limits| {
-            // Stored 0 is the document spelling for unlimited; a
-            // hand-edited rpm:0 must not brick the account forever.
-            let sanitize = |set: &mut LimitSet| {
-                for slot in [
-                    &mut set.rps, &mut set.tps, &mut set.rpm, &mut set.tpm,
-                    &mut set.rph, &mut set.tph, &mut set.rpd, &mut set.tpd,
-                    &mut set.rpw, &mut set.tpw, &mut set.rp_month, &mut set.tp_month,
-                ] {
-                    if *slot == Some(0) {
-                        *slot = None;
+        // Per-entry/field salvage: one bad field must not erase every
+        // limit (fail-open for the whole document). Valid siblings
+        // survive; only the invalid field/entry is dropped, and the
+        // original is quarantined when anything was dropped.
+        let parsed: Result<serde_json::Value, _> = serde_json::from_str(&text);
+        let Ok(mut document) = parsed else {
+            let quarantine = path.with_extension(format!("json.corrupt-{}", now_ms()));
+            let _ = std::fs::rename(&path, &quarantine);
+            tracing::warn!(
+                quarantined = %quarantine.display(),
+                "quota limits unparseable; quarantined, starting with no limits"
+            );
+            return Self::default();
+        };
+        let mut dropped = false;
+        fn salvage_set(value: &mut serde_json::Value, dropped: &mut bool) {
+            let Some(object) = value.as_object_mut() else {
+                *value = serde_json::json!({});
+                *dropped = true;
+                return;
+            };
+            const KNOWN: &[&str] = &[
+                "rps",
+                "tps",
+                "rpm",
+                "tpm",
+                "rph",
+                "tph",
+                "rpd",
+                "tpd",
+                "rpw",
+                "tpw",
+                "rpMonth",
+                "tpMonth",
+                "rp_month",
+                "tp_month",
+                "windows",
+                "unit",
+                "unitsPer1kTokens",
+                "units_per_1k_tokens",
+            ];
+            let keys: Vec<String> = object.keys().cloned().collect();
+            for key in keys {
+                if !KNOWN.contains(&key.as_str()) {
+                    object.remove(&key);
+                    *dropped = true;
+                    continue;
+                }
+                let invalid = match key.as_str() {
+                    "windows" => {
+                        serde_json::from_value::<LimitWindows>(object[&key].clone()).is_err()
+                    }
+                    "unit" => serde_json::from_value::<QuotaUnit>(object[&key].clone()).is_err(),
+                    "unitsPer1kTokens" | "units_per_1k_tokens" => object[&key]
+                        .as_f64()
+                        .is_none_or(|rate| !rate.is_finite() || rate <= 0.0),
+                    _ => !(object[&key].is_null() || object[&key].as_u64().is_some()),
+                };
+                if invalid {
+                    object.remove(&key);
+                    *dropped = true;
+                }
+            }
+        }
+        if let Some(object) = document.as_object_mut() {
+            for section in ["providerDefaults", "accounts"] {
+                if let Some(entries) = object
+                    .get_mut(section)
+                    .and_then(|value| value.as_object_mut())
+                {
+                    for entry in entries.values_mut() {
+                        salvage_set(entry, &mut dropped);
                     }
                 }
-            };
-            for set in limits.provider_defaults.values_mut() {
-                sanitize(set);
             }
-            for set in limits.accounts.values_mut() {
-                sanitize(set);
+            if let Some(pools) = object
+                .get_mut("pools")
+                .and_then(|value| value.as_array_mut())
+            {
+                for pool in pools.iter_mut() {
+                    if let Some(limits) = pool.get_mut("limits") {
+                        salvage_set(limits, &mut dropped);
+                    }
+                }
             }
-            for pool in &mut limits.pools {
-                sanitize(&mut pool.limits);
-            }
-            limits.queue_wait_ms = limits.queue_wait_ms.min(300_000);
-            limits
-                .validate()
-                .map(|()| limits)
-                .map_err(serde::de::Error::custom)
-        }) {
+        }
+        let mut limits: Self = match serde_json::from_value(document) {
             Ok(limits) => limits,
             Err(error) => {
-                let quarantine =
-                    path.with_extension(format!("json.corrupt-{}", now_ms()));
+                let quarantine = path.with_extension(format!("json.corrupt-{}", now_ms()));
                 let _ = std::fs::rename(&path, &quarantine);
                 tracing::warn!(
                     %error,
                     quarantined = %quarantine.display(),
                     "quota limits corrupt; quarantined, starting with no limits"
                 );
-                Self::default()
+                return Self::default();
             }
+        };
+        let sanitize = |set: &mut LimitSet| {
+            for slot in [
+                &mut set.rps,
+                &mut set.tps,
+                &mut set.rpm,
+                &mut set.tpm,
+                &mut set.rph,
+                &mut set.tph,
+                &mut set.rpd,
+                &mut set.tpd,
+                &mut set.rpw,
+                &mut set.tpw,
+                &mut set.rp_month,
+                &mut set.tp_month,
+            ] {
+                if *slot == Some(0) {
+                    *slot = None;
+                }
+            }
+        };
+        // Drop entries that fail validation (bad anchors/unit/pool)
+        // individually instead of the whole document.
+        limits.provider_defaults.retain(|provider, set| {
+            sanitize(set);
+            let ok = set.validate_unit(&format!("provider '{provider}'")).is_ok();
+            dropped |= !ok;
+            ok
+        });
+        limits.accounts.retain(|account, set| {
+            sanitize(set);
+            let ok = set.validate_unit(&format!("account '{account}'")).is_ok();
+            dropped |= !ok;
+            ok
+        });
+        limits.pools.retain(|pool| {
+            let ok = pool.validate().is_ok();
+            dropped |= !ok;
+            ok
+        });
+        for pool in &mut limits.pools {
+            sanitize(&mut pool.limits);
         }
+        limits.queue_wait_ms = limits.queue_wait_ms.min(300_000);
+        if dropped {
+            let quarantine = path.with_extension(format!("json.corrupt-{}", now_ms()));
+            let _ = std::fs::copy(&path, &quarantine);
+            tracing::warn!(
+                quarantined = %quarantine.display(),
+                "quota limits had invalid fields/entries; salvaged valid limits, original quarantined"
+            );
+        }
+        limits
     }
 
     /// Persist atomically: write a sibling temp file, then rename over the
@@ -585,10 +742,18 @@ pub struct TokenReserve {
 
 impl TokenReserve {
     pub fn declared(prompt_tokens: u64, output_tokens: u64) -> Self {
-        Self { prompt_tokens, output_tokens, output_declared: true }
+        Self {
+            prompt_tokens,
+            output_tokens,
+            output_declared: true,
+        }
     }
     pub fn assumed(prompt_tokens: u64, output_tokens: u64) -> Self {
-        Self { prompt_tokens, output_tokens, output_declared: false }
+        Self {
+            prompt_tokens,
+            output_tokens,
+            output_declared: false,
+        }
     }
     pub fn total(&self) -> u64 {
         self.prompt_tokens.saturating_add(self.output_tokens)
@@ -608,7 +773,11 @@ impl TokenReserve {
     /// output only — assumed output is not evidence about the
     /// provider's token ceiling.
     pub fn attribution_tokens(&self) -> u64 {
-        if self.output_declared { self.total() } else { self.prompt_tokens }
+        if self.output_declared {
+            self.total()
+        } else {
+            self.prompt_tokens
+        }
     }
 }
 
@@ -616,9 +785,14 @@ impl TokenReserve {
 pub enum Verdict {
     Allowed,
     /// A counter is at or over its limit; no request may start yet.
-    Exhausted { retry_after_ms: u64, limit: &'static str },
+    Exhausted {
+        retry_after_ms: u64,
+        limit: &'static str,
+    },
     /// The in-flight cap is reached; a slot must free up first.
-    Busy { retry_after_ms: u64 },
+    Busy {
+        retry_after_ms: u64,
+    },
 }
 
 /// A charged request, handed out as `Arc<Permit>`.
@@ -749,8 +923,7 @@ impl Drop for Permit {
 }
 
 const LIMIT_NAMES: [&str; 12] = [
-    "rps", "tps", "rpm", "tpm", "rph", "tph", "rpd", "tpd", "rpw", "tpw", "rp_month",
-    "tp_month",
+    "rps", "tps", "rpm", "tpm", "rph", "tph", "rpd", "tpd", "rpw", "tpw", "rp_month", "tp_month",
 ];
 
 #[derive(Serialize, Deserialize)]
@@ -882,7 +1055,12 @@ impl QuotaTracker {
         let tracker = Self::new(QuotaLimits::load(data_dir));
         let path = data_dir.join(USAGE_FILE_NAME);
         tracker.restore_usage(&path, now_ms());
-        tracker.inner.persist.lock().unwrap_or_else(|e| e.into_inner()).path = Some(path);
+        tracker
+            .inner
+            .persist
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .path = Some(path);
         tracker
     }
 
@@ -891,12 +1069,16 @@ impl QuotaTracker {
     /// a corrupt file is quarantined and the tracker starts empty
     /// (fail-open: a gateway that starts beats perfect accounting).
     fn restore_usage(&self, path: &Path, now: u64) {
-        let Ok(meta) = std::fs::metadata(path) else { return };
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
         if meta.len() > MAX_USAGE_FILE_BYTES {
             tracing::warn!(path = %path.display(), "quota usage file oversized; ignoring");
             return;
         }
-        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return;
+        };
         let persisted: PersistedUsage = match serde_json::from_str(&text) {
             Ok(p) => p,
             Err(error) => {
@@ -952,7 +1134,9 @@ impl QuotaTracker {
                         ring.add(bucket, used);
                     }
                 }
-                entry.counters.push((static_name, Counter::with_ring(shape, ring)));
+                entry
+                    .counters
+                    .push((static_name, Counter::with_ring(shape, ring)));
             }
             if !entry.counters.is_empty() {
                 state.insert(key, entry);
@@ -960,8 +1144,26 @@ impl QuotaTracker {
         }
     }
 
+    pub fn reload(&self, data_dir: &Path) {
+        let fresh = Self::load(data_dir);
+        *self.inner.limits.write().unwrap_or_else(|e| e.into_inner()) = fresh
+            .inner
+            .limits
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        *self.lock_state() = std::mem::take(&mut *fresh.lock_state());
+        let mut persist = self.inner.persist.lock().unwrap_or_else(|e| e.into_inner());
+        persist.path = Some(data_dir.join(USAGE_FILE_NAME));
+        persist.dirty = false;
+    }
+
     fn mark_dirty(&self) {
-        self.inner.persist.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
+        self.inner
+            .persist
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dirty = true;
     }
 
     /// Persist counters if dirty and the throttle elapsed. Called after
@@ -972,12 +1174,36 @@ impl QuotaTracker {
     /// for the next call instead of queueing behind disk IO.
     fn maybe_save_usage(&self, now: u64, force: bool) {
         let _save_guard = if force {
-            self.inner.save_lock.lock().unwrap_or_else(|e| e.into_inner())
+            self.inner
+                .save_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
         } else {
             match self.inner.save_lock.try_lock() {
                 Ok(guard) => guard,
                 Err(std::sync::TryLockError::WouldBlock) => return,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            }
+        };
+        // A restore + reload owns quota-usage.json: skip this save
+        // (dirty stays set) instead of landing a pre-restore
+        // snapshot over it. Held across snapshot + write, so a
+        // saver that started first finishes before the restore
+        // handler can acquire the gate and overwrite.
+        // Force flush (shutdown / pre-restore snapshot) writes
+        // while this thread owns the gate, but must skip while
+        // another thread's restore owns the state: blocking then
+        // writing would land a pre-restore dirty flag over the
+        // reloaded counters. Dirty stays set for the next save.
+        if force && crate::server::backup::restore_writer_gate_held_by_other() {
+            return;
+        }
+        let _writer_gate = if force {
+            crate::server::backup::restore_writer_gate()
+        } else {
+            match crate::server::backup::try_restore_writer_gate() {
+                Some(guard) => guard,
+                None => return,
             }
         };
         let path = {
@@ -1091,10 +1317,8 @@ impl QuotaTracker {
             .inner
             .provider_cutoffs
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = cutoffs
-            .into_iter()
-            .filter(|(_, cap)| *cap > 0)
-            .collect();
+            .unwrap_or_else(|e| e.into_inner()) =
+            cutoffs.into_iter().filter(|(_, cap)| *cap > 0).collect();
     }
 
     pub fn provider_cutoff(&self, provider: &str) -> Option<u64> {
@@ -1110,11 +1334,7 @@ impl QuotaTracker {
     /// folded in as the rpm cap, or `None` when neither exists.
     /// Pacing/headroom readers use this so they see the same cap
     /// admission enforces.
-    pub fn effective_limit_set(
-        &self,
-        provider: &str,
-        account_key: &str,
-    ) -> Option<LimitSet> {
+    pub fn effective_limit_set(&self, provider: &str, account_key: &str) -> Option<LimitSet> {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let mut set = limits.resolve(provider, account_key).cloned();
         if let Some(cap) = self.provider_cutoff(provider) {
@@ -1176,24 +1396,45 @@ impl QuotaTracker {
     /// can serve — but that aggregation is the caller's, not this verdict's.)
     /// Pool budgets verdict exactly like account budgets.
     pub fn check(&self, provider: &str, account_key: &str, now_ms: u64) -> Verdict {
+        self.check_with_reserve(
+            provider,
+            account_key,
+            now_ms,
+            TokenReserve::declared(0, 0),
+        )
+    }
+
+    /// [`QuotaTracker::check`] judged with the request's token
+    /// reserve, exactly as admission's fit test judges it: a
+    /// partly-spent token window that cannot fit this request is
+    /// exhausted for this request, however healthy it reads for a
+    /// one-token probe. Lane truth with a real reserve and
+    /// admission must never disagree on that.
+    pub fn check_with_reserve(
+        &self,
+        provider: &str,
+        account_key: &str,
+        now_ms: u64,
+        reserve: TokenReserve,
+    ) -> Verdict {
         let limits = self.inner.limits.read().unwrap_or_else(|e| e.into_inner());
         let sets = self.budget_sets(&limits, provider, account_key);
         if sets.is_empty() {
             return Verdict::Allowed;
         }
-        let mut state = self.lock_state();
+        // Read-only: lane-truth surfaces (ordering, skip reasons,
+        // health) call check constantly, including for candidates
+        // that will be denied — a check must not create entries,
+        // bump generations on shape change, or persist usage.
+        // Admission (try_acquire) owns every mutation.
+        let state = self.lock_state();
         let mut verdict = Verdict::Allowed;
         for (key, limiters) in &sets {
-            let entry = state.entry(key.clone()).or_default();
-            entry.active = true;
-            entry.prune_to(limiters);
-            for limiter in limiters {
-                entry.ensure(limiter);
-            }
-            verdict = combine_verdicts(verdict, verdict_for(entry, limiters, now_ms));
+            verdict = combine_verdicts(
+                verdict,
+                verdict_for_readonly_reservation(state.get(key), limiters, now_ms, reserve),
+            );
         }
-        drop(state);
-        self.maybe_save_usage(now_ms, false);
         verdict
     }
 
@@ -1365,7 +1606,7 @@ impl QuotaTracker {
                 match limiter.metric {
                     Metric::Requests => counter.add(bucket, 1),
                     Metric::Tokens => {
-                        let amount = limiter.reserve_amount(&reserve);
+                        let amount = limiter.charge_reserve_amount(&reserve);
                         if amount > 0 {
                             counter.add(bucket, amount);
                             reserved_buckets.push(Some(bucket));
@@ -1576,22 +1817,51 @@ fn combine_verdicts(a: Verdict, b: Verdict) -> Verdict {
         (Allowed, other) => other,
         (other, Allowed) => other,
         (
-            Exhausted { retry_after_ms: ra, limit: la },
-            Exhausted { retry_after_ms: rb, limit: lb },
+            Exhausted {
+                retry_after_ms: ra,
+                limit: la,
+            },
+            Exhausted {
+                retry_after_ms: rb,
+                limit: lb,
+            },
         ) => {
             if rb > ra {
-                Exhausted { retry_after_ms: rb, limit: lb }
+                Exhausted {
+                    retry_after_ms: rb,
+                    limit: lb,
+                }
             } else {
-                Exhausted { retry_after_ms: ra, limit: la }
+                Exhausted {
+                    retry_after_ms: ra,
+                    limit: la,
+                }
             }
         }
-        (Exhausted { retry_after_ms, limit }, Busy { retry_after_ms: busy })
-        | (Busy { retry_after_ms: busy }, Exhausted { retry_after_ms, limit }) => {
-            Exhausted { retry_after_ms: retry_after_ms.max(busy), limit }
-        }
-        (Busy { retry_after_ms: ra }, Busy { retry_after_ms: rb }) => {
-            Busy { retry_after_ms: ra.max(rb) }
-        }
+        (
+            Exhausted {
+                retry_after_ms,
+                limit,
+            },
+            Busy {
+                retry_after_ms: busy,
+            },
+        )
+        | (
+            Busy {
+                retry_after_ms: busy,
+            },
+            Exhausted {
+                retry_after_ms,
+                limit,
+            },
+        ) => Exhausted {
+            retry_after_ms: retry_after_ms.max(busy),
+            limit,
+        },
+        (Busy { retry_after_ms: ra }, Busy { retry_after_ms: rb }) => Busy {
+            retry_after_ms: ra.max(rb),
+        },
     }
 }
 
@@ -1599,11 +1869,105 @@ fn combine_verdicts(a: Verdict, b: Verdict) -> Verdict {
 /// violated limit (the in-flight cap included), naming the limit that
 /// resets last. Exhaustion outranks busy — queueing for a slot cannot help
 /// while a budget is spent — but the wait still covers the busy slot.
+/// [`verdict_for`] without touching the entry: a missing entry or
+/// counter reads as fresh (admission would create/reset it), and a
+/// shape-changed counter reads as the reset admission would apply.
+fn verdict_for_readonly(
+    entry: Option<&AccountState>,
+    limiters: &[Limiter],
+    now_ms: u64,
+) -> Verdict {
+    let mut worst: Option<(u64, &'static str)> = None;
+    for limiter in limiters {
+        let counter = entry.and_then(|entry| {
+            entry
+                .counters
+                .iter()
+                .find(|(name, counter)| {
+                    *name == limiter.name && counter.shape == Shape::of(limiter)
+                })
+                .map(|(_, counter)| counter)
+        });
+        let used = counter.map(|counter| counter.used_readonly(now_ms)).unwrap_or(0);
+        if used >= limiter.limit {
+            let retry_after_ms = counter
+                .map(|counter| counter.retry_after_readonly(limiter, now_ms))
+                .unwrap_or_else(|| next_second_boundary(now_ms));
+            if worst.is_none_or(|(known, _)| retry_after_ms > known) {
+                worst = Some((retry_after_ms, limiter.name));
+            }
+        }
+    }
+    let busy = is_capped(limiters)
+        && entry.is_some_and(|entry| entry.in_flight >= IN_FLIGHT_CAP);
+    match (worst, busy) {
+        (Some((retry_after_ms, limit)), true) => Verdict::Exhausted {
+            retry_after_ms: retry_after_ms.max(next_second_boundary(now_ms)),
+            limit,
+        },
+        (Some((retry_after_ms, limit)), false) => Verdict::Exhausted {
+            retry_after_ms,
+            limit,
+        },
+        (None, true) => Verdict::Busy {
+            retry_after_ms: next_second_boundary(now_ms),
+        },
+        (None, false) => Verdict::Allowed,
+    }
+}
+
+/// [`verdict_for_readonly`] plus admission's reservation fit test,
+/// mutating nothing: the same empty-window oversize admission, the
+/// same below-threshold retry instant.
+fn verdict_for_readonly_reservation(
+    entry: Option<&AccountState>,
+    limiters: &[Limiter],
+    now_ms: u64,
+    reserve: TokenReserve,
+) -> Verdict {
+    let verdict = verdict_for_readonly(entry, limiters, now_ms);
+    if verdict != Verdict::Allowed || reserve.total() == 0 {
+        return verdict;
+    }
+    let mut worst: Option<(u64, &'static str)> = None;
+    for limiter in limiters
+        .iter()
+        .filter(|l| l.metric == Metric::Tokens && l.unit != QuotaUnit::Requests)
+    {
+        let Some(counter) = entry.and_then(|entry| {
+            entry
+                .counters
+                .iter()
+                .find(|(name, counter)| {
+                    *name == limiter.name && counter.shape == Shape::of(limiter)
+                })
+                .map(|(_, counter)| counter)
+        }) else {
+            continue;
+        };
+        let used = counter.used_readonly(now_ms);
+        let charge = limiter.fit_amount(&reserve);
+        if used > 0 && charge > 0 && used.saturating_add(charge) > limiter.limit {
+            let threshold = limiter.limit.saturating_sub(charge).saturating_add(1);
+            let retry_after_ms = counter.retry_after_readonly_below(limiter, now_ms, threshold);
+            if worst.is_none_or(|(known, _)| retry_after_ms > known) {
+                worst = Some((retry_after_ms, limiter.name));
+            }
+        }
+    }
+    match worst {
+        Some((retry_after_ms, limit)) => Verdict::Exhausted {
+            retry_after_ms,
+            limit,
+        },
+        None => Verdict::Allowed,
+    }
+}
+
 fn verdict_for(entry: &mut AccountState, limiters: &[Limiter], now_ms: u64) -> Verdict {
     let mut worst: Option<(u64, &'static str)> = None;
     for limiter in limiters {
-        let Some((_, counter)) = entry.counters.iter_mut().find(|(n, _)| *n == limiter.name)
-        else {
+        let Some((_, counter)) = entry.counters.iter_mut().find(|(n, _)| *n == limiter.name) else {
             continue;
         };
         if counter.used(now_ms) >= limiter.limit {
@@ -1649,12 +2013,11 @@ fn verdict_for_reservation(
         .iter()
         .filter(|l| l.metric == Metric::Tokens && l.unit != QuotaUnit::Requests)
     {
-        let Some((_, counter)) = entry.counters.iter_mut().find(|(n, _)| *n == limiter.name)
-        else {
+        let Some((_, counter)) = entry.counters.iter_mut().find(|(n, _)| *n == limiter.name) else {
             continue;
         };
         let used = counter.used(now_ms);
-        let charge = limiter.reserve_amount(&reserve);
+        let charge = limiter.fit_amount(&reserve);
         // Empty window: admit one oversize request rather than
         // deadlocking a budget smaller than a single estimate.
         if used > 0 && charge > 0 && used.saturating_add(charge) > limiter.limit {
@@ -1670,7 +2033,10 @@ fn verdict_for_reservation(
         }
     }
     match worst {
-        Some((retry_after_ms, limit)) => Verdict::Exhausted { retry_after_ms, limit },
+        Some((retry_after_ms, limit)) => Verdict::Exhausted {
+            retry_after_ms,
+            limit,
+        },
         None => Verdict::Allowed,
     }
 }
@@ -1775,13 +2141,24 @@ impl Limiter {
     /// tenth of this limit (plus the prompt charge), so a default
     /// reserve cannot brick a small cap. Converted units cap in
     /// counter units, which is the same fraction of the budget.
-    fn reserve_amount(&self, reserve: &TokenReserve) -> u64 {
+    /// Fit-test amount: assumed output capped so a small quota is
+    /// not bricked by the gateway's own guess.
+    fn fit_amount(&self, reserve: &TokenReserve) -> u64 {
         if reserve.output_declared {
             return self.charge_amount(reserve.total());
         }
         let prompt_charge = self.charge_amount(reserve.prompt_tokens);
         let assumed_cap = prompt_charge.saturating_add((self.limit / 10).max(1));
         self.charge_amount(reserve.total()).min(assumed_cap)
+    }
+
+    /// Admission charge: prompt + full assumed output. Charging only
+    /// the capped fit amount let N concurrent requests each settle
+    /// far above what admission saw (TPM overshoot by herd).
+    /// Settlement refunds this and records actual usage exactly once,
+    /// so sequential traffic on a small quota is unaffected.
+    fn charge_reserve_amount(&self, reserve: &TokenReserve) -> u64 {
+        self.charge_amount(reserve.total())
     }
 
     /// Counter value back in display units (whole neurons/dollars).
@@ -1856,9 +2233,7 @@ fn limiters_of(set: &LimitSet) -> Vec<Limiter> {
         // converted units scale the ceiling into milli-units.
         let (metric, limit) = match (metric, set.unit) {
             (Metric::Tokens, QuotaUnit::Requests) => (Metric::Requests, limit),
-            (Metric::Tokens, unit) if unit.milli_scaled() => {
-                (metric, limit.saturating_mul(1000))
-            }
+            (Metric::Tokens, unit) if unit.milli_scaled() => (metric, limit.saturating_mul(1000)),
             _ => (metric, limit),
         };
         out.push(Limiter {
@@ -1876,9 +2251,21 @@ fn limiters_of(set: &LimitSet) -> Vec<Limiter> {
         });
     };
 
-    push("rps", Window::Second, Metric::Requests, set.rps, windows.rps);
+    push(
+        "rps",
+        Window::Second,
+        Metric::Requests,
+        set.rps,
+        windows.rps,
+    );
     push("tps", Window::Second, Metric::Tokens, set.tps, windows.tps);
-    push("rpm", Window::Minute, Metric::Requests, set.rpm, windows.rpm);
+    push(
+        "rpm",
+        Window::Minute,
+        Metric::Requests,
+        set.rpm,
+        windows.rpm,
+    );
     push("tpm", Window::Minute, Metric::Tokens, set.tpm, windows.tpm);
     push("rph", Window::Hour, Metric::Requests, set.rph, windows.rph);
     push("tph", Window::Hour, Metric::Tokens, set.tph, windows.tph);
@@ -1945,7 +2332,6 @@ impl Ring {
         }
         self.buckets[index].used = self.buckets[index].used.saturating_add(amount);
     }
-
 }
 
 /// Shape of a counter; when the resolved limiter no longer matches, the
@@ -2062,6 +2448,66 @@ impl Counter {
         self.total
     }
 
+    /// [`Counter::used`] from the ring alone, mutating nothing.
+    fn used_readonly(&self, now_ms: u64) -> u64 {
+        let key = self.key(now_ms);
+        let span = self.shape.span as i64;
+        self.ring
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.key > key - span && bucket.key <= key)
+            .map(|bucket| bucket.used)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// [`Counter::retry_after`] mutating nothing.
+    fn retry_after_readonly(&self, limiter: &Limiter, now_ms: u64) -> u64 {
+        self.retry_after_readonly_below(limiter, now_ms, limiter.limit)
+    }
+
+    /// [`Counter::retry_after_below`] mutating nothing.
+    fn retry_after_readonly_below(
+        &self,
+        limiter: &Limiter,
+        now_ms: u64,
+        threshold: u64,
+    ) -> u64 {
+        if self.shape.window == Window::Month {
+            return month_retry_after(self.shape.month_anchor_day, now_ms);
+        }
+        let key = self.key(now_ms);
+        if limiter.fixed {
+            return bucket_end(key, self.shape.basis_ms, self.shape.anchor_ms)
+                .saturating_sub(now_ms)
+                .max(1)
+                .min(limiter.window.width_ms());
+        }
+        let mut remaining = self.used_readonly(now_ms);
+        for offset in (0..self.shape.span as i64).rev() {
+            remaining = remaining.saturating_sub(self.ring.get(key - offset));
+            if remaining < threshold {
+                return rolling_exit_ms(
+                    key - offset,
+                    self.shape.span,
+                    self.shape.basis_ms,
+                    self.shape.anchor_ms,
+                )
+                .saturating_sub(now_ms)
+                .max(1)
+                .min(limiter.window.width_ms());
+            }
+        }
+        rolling_exit_ms(
+            key,
+            self.shape.span,
+            self.shape.basis_ms,
+            self.shape.anchor_ms,
+        )
+        .saturating_sub(now_ms)
+        .max(1)
+        .min(limiter.window.width_ms())
+    }
+
     /// Roll the running total forward to the window ending at `key`.
     fn advance_total(&mut self, key: i64) {
         let span = self.shape.span as i64;
@@ -2149,10 +2595,15 @@ impl Counter {
         }
         // limit == 0 (always blocked) or a saturated sum: the whole window has
         // to drain.
-        rolling_exit_ms(key, self.shape.span, self.shape.basis_ms, self.shape.anchor_ms)
-            .saturating_sub(now_ms)
-            .max(1)
-            .min(limiter.window.width_ms())
+        rolling_exit_ms(
+            key,
+            self.shape.span,
+            self.shape.basis_ms,
+            self.shape.anchor_ms,
+        )
+        .saturating_sub(now_ms)
+        .max(1)
+        .min(limiter.window.width_ms())
     }
 }
 
@@ -2348,16 +2799,21 @@ mod tests {
         let mut limits = QuotaLimits::default();
         let mut set = LimitSet::default();
         set.rpm = Some(2);
-        limits.pools.push(pool("shared", &["conn-a", "conn-b"], set));
+        limits
+            .pools
+            .push(pool("shared", &["conn-a", "conn-b"], set));
         let tracker = QuotaTracker::new(limits);
         let now = ts(2026, 6, 15, 12, 0, 0);
         // No account/provider set at all: the pool alone governs members.
         drop(tracker.try_acquire(P, "conn-a", now).unwrap());
         drop(tracker.try_acquire(P, "conn-b", now).unwrap());
-        assert!(matches!(
-            tracker.try_acquire(P, "conn-a", now),
-            Err(Verdict::Exhausted { limit: "rpm", .. })
-        ), "either member hits the shared ceiling");
+        assert!(
+            matches!(
+                tracker.try_acquire(P, "conn-a", now),
+                Err(Verdict::Exhausted { limit: "rpm", .. })
+            ),
+            "either member hits the shared ceiling"
+        );
         assert!(matches!(
             tracker.check(P, "conn-b", now),
             Verdict::Exhausted { limit: "rpm", .. }
@@ -2381,9 +2837,13 @@ mod tests {
         let mut account = LimitSet::default();
         account.rpm = Some(100);
         limits.provider_defaults.insert(P.to_string(), account);
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
-        limits.pools.push(pool("shared", &["conn-a", "conn-b"], set));
+        let set = LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        };
+        limits
+            .pools
+            .push(pool("shared", &["conn-a", "conn-b"], set));
         let tracker = QuotaTracker::new(limits);
         let now = ts(2026, 6, 15, 12, 0, 0);
         drop(tracker.try_acquire(P, "conn-b", now).unwrap());
@@ -2410,16 +2870,27 @@ mod tests {
         let permit = tracker
             .try_acquire_with_reservation(P, "conn-a", now, 250_000)
             .unwrap();
-        assert_eq!(tracker.pool_used("cf", "tpd", now), Some(5.0), "reservation converts");
+        assert_eq!(
+            tracker.pool_used("cf", "tpd", now),
+            Some(5.0),
+            "reservation converts"
+        );
         permit.release_at(now, 200_000, 50_000);
-        assert_eq!(tracker.pool_used("cf", "tpd", now), Some(5.0), "settlement reconciles");
+        assert_eq!(
+            tracker.pool_used("cf", "tpd", now),
+            Some(5.0),
+            "settlement reconciles"
+        );
         let permit = tracker.try_acquire(P, "conn-b", now).unwrap();
         permit.release_at(now, 250_000, 0);
         assert_eq!(tracker.pool_used("cf", "tpd", now), Some(10.0));
-        assert!(matches!(
-            tracker.check(P, "conn-a", now),
-            Verdict::Exhausted { limit: "tpd", .. }
-        ), "shared neuron budget spent by both members");
+        assert!(
+            matches!(
+                tracker.check(P, "conn-a", now),
+                Verdict::Exhausted { limit: "tpd", .. }
+            ),
+            "shared neuron budget spent by both members"
+        );
 
         // USD with milli precision: $5/day at $0.003 per 1k tokens.
         let mut limits = QuotaLimits::default();
@@ -2436,6 +2907,53 @@ mod tests {
             Some(300),
             "100k tokens at $0.003/1k = $0.300 = 300 milli-dollars"
         );
+    }
+
+    #[test]
+    fn check_is_read_only_and_creates_no_entry() {
+        let set = LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        };
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        assert_eq!(tracker.check(P, "acct", now), Verdict::Allowed);
+        assert!(
+            tracker.lock_state().is_empty(),
+            "a denied/read check must not create counters"
+        );
+        let permit = tracker.try_acquire(P, "acct", now).unwrap();
+        permit.release_at(now, 0, 0);
+        assert!(matches!(
+            tracker.check(P, "acct", now),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+    }
+
+    #[test]
+    fn check_with_reserve_mirrors_admission_fit_test() {
+        let set = LimitSet {
+            tpm: Some(1_000),
+            ..Default::default()
+        };
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        let permit = tracker.try_acquire(P, "acct", now).unwrap();
+        permit.release_at(now, 900, 0);
+        // Healthy for a small request, exhausted for one whose
+        // reserve cannot fit the partly-spent window — admission
+        // and the readonly check must agree.
+        assert_eq!(
+            tracker.check_with_reserve(P, "acct", now, TokenReserve::declared(50, 0)),
+            Verdict::Allowed
+        );
+        assert!(matches!(
+            tracker.check_with_reserve(P, "acct", now, TokenReserve::declared(200, 0)),
+            Verdict::Exhausted { limit: "tpm", .. }
+        ));
+        assert!(tracker
+            .try_acquire_with_reservation(P, "acct", now, 200)
+            .is_err());
     }
 
     #[test]
@@ -2462,10 +2980,12 @@ mod tests {
     fn pools_and_units_persist_and_disabled_pools_do_not_enforce() {
         let dir = tempfile::tempdir().unwrap();
         let mut limits = QuotaLimits::default();
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
-        set.unit = QuotaUnit::Neurons;
-        set.units_per_1k_tokens = Some(1.5);
+        let set = LimitSet {
+            rpm: Some(1),
+            unit: QuotaUnit::Neurons,
+            units_per_1k_tokens: Some(1.5),
+            ..Default::default()
+        };
         let mut shared = pool("shared", &["conn-a"], set);
         limits.pools.push(shared.clone());
         limits.save(dir.path()).unwrap();
@@ -2473,7 +2993,15 @@ mod tests {
         assert_eq!(tracker.limits(), limits, "pool + unit metadata round-trip");
         let now = now_ms();
         drop(tracker.try_acquire(P, "conn-a", now).unwrap());
-        tracker.flush_usage();
+        {
+            // The writer gate is process-global and a force flush
+            // skips while another thread's restore holds it, so a
+            // parallel gate test would silently drop this write.
+            // Owning the gate makes the flush deterministic
+            // (held-by-other semantics let the owner proceed).
+            let _gate = crate::server::backup::restore_writer_gate();
+            tracker.flush_usage();
+        }
         let reloaded = QuotaTracker::load(dir.path());
         assert_eq!(
             reloaded.pool_used("shared", "rpm", now_ms()),
@@ -2499,9 +3027,13 @@ mod tests {
         assert!(set.validate_unit("pool 'x'").is_err(), "rate must be > 0");
         set.units_per_1k_tokens = Some(1.0);
         assert!(set.validate_unit("pool 'x'").is_ok());
-        assert!(pool("bad id!", &["a"], LimitSet::default()).validate().is_err());
+        assert!(pool("bad id!", &["a"], LimitSet::default())
+            .validate()
+            .is_err());
         assert!(pool("ok", &[], LimitSet::default()).validate().is_err());
-        assert!(pool("ok", &["a", "a"], LimitSet::default()).validate().is_err());
+        assert!(pool("ok", &["a", "a"], LimitSet::default())
+            .validate()
+            .is_err());
         let mut limits = QuotaLimits::default();
         limits.pools.push(pool("dup", &["a"], LimitSet::default()));
         limits.pools.push(pool("dup", &["b"], LimitSet::default()));
@@ -2523,9 +3055,7 @@ mod tests {
         let now = ts(2026, 6, 15, 12, 0, 30);
         for i in 0..5 {
             let permit = tracker
-                .try_acquire_with_token_reserve(
-                    P, "acct", now + i, TokenReserve::assumed(5, 4096),
-                )
+                .try_acquire_with_token_reserve(P, "acct", now + i, TokenReserve::assumed(5, 4096))
                 .unwrap_or_else(|v| panic!("request {} must serve: {v:?}", i + 1));
             permit.release_at(now + i, 5, 5);
         }
@@ -2538,14 +3068,19 @@ mod tests {
         let tracker = tracker_for(set);
         let permit = tracker.try_acquire(P, "acct", now).unwrap();
         permit.release_at(now, 10, 0);
-        match tracker.try_acquire_with_token_reserve(
-            P, "acct", now, TokenReserve::declared(5, 59),
-        ) {
-            Err(Verdict::Exhausted { retry_after_ms, limit }) => {
+        match tracker.try_acquire_with_token_reserve(P, "acct", now, TokenReserve::declared(5, 59))
+        {
+            Err(Verdict::Exhausted {
+                retry_after_ms,
+                limit,
+            }) => {
                 assert_eq!(limit, "tpm");
                 assert!(retry_after_ms > 30_000, "fit RA {retry_after_ms}ms lies");
             }
-            other => panic!("declared oversize reserve must refuse: {:?}", other.map(|_| ())),
+            other => panic!(
+                "declared oversize reserve must refuse: {:?}",
+                other.map(|_| ())
+            ),
         }
         // Reserve > whole quota, empty window: admit once, then RA
         // is the window drain for successors.
@@ -2559,7 +3094,10 @@ mod tests {
             .expect("empty window admits one oversize request");
         permit.release_at(now, 5, 5);
         match tracker.try_acquire_with_token_reserve(
-            P, "acct", now, TokenReserve::declared(5, 100_000),
+            P,
+            "acct",
+            now,
+            TokenReserve::declared(5, 100_000),
         ) {
             Err(Verdict::Exhausted { retry_after_ms, .. }) => {
                 assert!(retry_after_ms > 30_000, "RA {retry_after_ms}ms");
@@ -2569,7 +3107,10 @@ mod tests {
         // Declared zero output reserves prompt only.
         assert_eq!(TokenReserve::declared(5, 0).effective_for_cap(50), 5);
         assert_eq!(TokenReserve::assumed(5, 4096).effective_for_cap(1000), 105);
-        assert_eq!(TokenReserve::declared(5, 100_000).effective_for_cap(1000), 100_005);
+        assert_eq!(
+            TokenReserve::declared(5, 100_000).effective_for_cap(1000),
+            100_005
+        );
     }
 
     #[test]
@@ -2718,8 +3259,10 @@ mod tests {
 
     #[test]
     fn reset_clears_counters_without_touching_the_limits() {
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
+        let set = LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 0);
         tracker.acquire(P, "acct-a", now);
@@ -2736,10 +3279,9 @@ mod tests {
             tracker.check(P, "acct-b", now),
             Verdict::Exhausted { limit: "rpm", .. }
         ));
-        // Two keys are live at this point: the earlier `check` calls re-created
-        // acct-a's entry. `reset` reports the entries it dropped, not the
-        // accounts that ever held usage.
-        assert_eq!(tracker.reset(None, None), 2);
+        // check is read-only and does not re-create acct-a's entry;
+        // only acct-b's entry remains to drop.
+        assert_eq!(tracker.reset(None, None), 1);
         assert_eq!(tracker.check(P, "acct-b", now), Verdict::Allowed);
         // The configuration is untouched by a reset.
         assert_eq!(tracker.limits().provider_defaults[P].rpm, Some(1));
@@ -2793,8 +3335,10 @@ mod tests {
 
     #[test]
     fn tokens_are_counted_only_on_release() {
-        let mut set = LimitSet::default();
-        set.tpm = Some(1_000);
+        let set = LimitSet {
+            tpm: Some(1_000),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 0);
         let permit = tracker.acquire(P, "acct", now);
@@ -2849,7 +3393,9 @@ mod tests {
 
         let mut limits = QuotaLimits::default();
         limits.provider_defaults.insert(P.to_string(), defaults);
-        limits.accounts.insert("acct-heavy".to_string(), override_set);
+        limits
+            .accounts
+            .insert("acct-heavy".to_string(), override_set);
         let tracker = QuotaTracker::new(limits);
         let now = ts(2026, 6, 15, 12, 0, 0);
 
@@ -2970,7 +3516,13 @@ mod tests {
         let limits: QuotaLimits = serde_json::from_str(json).unwrap();
         let set = &limits.provider_defaults["p"];
         assert_eq!(set.rpm, Some(60));
-        assert_eq!(set.windows.rpm, WindowMode::Fixed { anchor_minute: 540, anchor_weekday: None });
+        assert_eq!(
+            set.windows.rpm,
+            WindowMode::Fixed {
+                anchor_minute: 540,
+                anchor_weekday: None
+            }
+        );
         assert_eq!(limits.queue_wait_ms, 250);
     }
 
@@ -2981,10 +3533,7 @@ mod tests {
         assert_eq!(civil_from_days(20_619), (2026, 6, 15));
         assert_eq!(days_from_civil(2026, 6, 15), 20_619);
         assert_eq!(month_key(ts(2026, 1, 1, 0, 0, 0), None), 2026 * 12);
-        assert_eq!(
-            month_key(ts(2025, 12, 31, 23, 59, 59), None),
-            2026 * 12 - 1
-        );
+        assert_eq!(month_key(ts(2025, 12, 31, 23, 59, 59), None), 2026 * 12 - 1);
     }
 
     /// `try_acquire` is the atomic form of `check` + `acquire`: it charges on
@@ -3110,8 +3659,10 @@ mod tests {
     /// window than the reservation.
     #[test]
     fn reservation_charges_at_admission_and_settles_actual() {
-        let mut set = LimitSet::default();
-        set.tpm = Some(1_000);
+        let set = LimitSet {
+            tpm: Some(1_000),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 0);
 
@@ -3224,8 +3775,10 @@ mod tests {
     /// second early.
     #[test]
     fn rolling_window_does_not_forget_entries_early() {
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
+        let set = LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let burst = ts(2026, 6, 15, 12, 0, 30) + 999;
         drop(tracker.acquire(P, "acct", burst));
@@ -3249,9 +3802,11 @@ mod tests {
     /// limiter happens to be evaluated first.
     #[test]
     fn retry_after_is_the_max_across_violated_limits() {
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
-        set.rpd = Some(1);
+        let set = LimitSet {
+            rpm: Some(1),
+            rpd: Some(1),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 0);
         drop(tracker.acquire(P, "acct", now));
@@ -3291,17 +3846,44 @@ mod tests {
         // bucket past the window, so the raw exit quoted window +
         // bucket width (60.1s for rpm, 24h10m for rpd, 7d1h for rpw).
         for (set, limit, window_ms) in [
-            (LimitSet { rpm: Some(1), ..Default::default() }, "rpm", 60_000),
-            (LimitSet { rpd: Some(1), ..Default::default() }, "rpd", 86_400_000),
-            (LimitSet { rpw: Some(1), ..Default::default() }, "rpw", 604_800_000),
+            (
+                LimitSet {
+                    rpm: Some(1),
+                    ..Default::default()
+                },
+                "rpm",
+                60_000,
+            ),
+            (
+                LimitSet {
+                    rpd: Some(1),
+                    ..Default::default()
+                },
+                "rpd",
+                86_400_000,
+            ),
+            (
+                LimitSet {
+                    rpw: Some(1),
+                    ..Default::default()
+                },
+                "rpw",
+                604_800_000,
+            ),
         ] {
             let tracker = tracker_for(set);
             let now = ts(2026, 6, 15, 12, 0, 0);
             drop(tracker.acquire(P, "acct", now));
             match tracker.check(P, "acct", now) {
-                Verdict::Exhausted { retry_after_ms, limit: got } => {
+                Verdict::Exhausted {
+                    retry_after_ms,
+                    limit: got,
+                } => {
                     assert_eq!(got, limit);
-                    assert_eq!(retry_after_ms, window_ms, "{limit} Retry-After past its window");
+                    assert_eq!(
+                        retry_after_ms, window_ms,
+                        "{limit} Retry-After past its window"
+                    );
                 }
                 other => panic!("{limit}: expected Exhausted, got {other:?}"),
             }
@@ -3325,6 +3907,9 @@ mod tests {
                 let permit = tracker.acquire(P, "acct", now);
                 permit.release_at(now, 60, 40);
             }
+            // Own the process-global writer gate: a force flush
+            // skips while a parallel test's restore holds it.
+            let _gate = crate::server::backup::restore_writer_gate();
             tracker.flush_usage();
         }
         // Restart: same window, budget still spent.
@@ -3337,7 +3922,10 @@ mod tests {
         assert_eq!(tracker.used(P, "acct", "tp_month", now), Some(500));
         // Two minutes later the minute windows have drained; month has not.
         assert_eq!(tracker.used(P, "acct", "rpm", now + 121_000), Some(0));
-        assert_eq!(tracker.used(P, "acct", "tp_month", now + 121_000), Some(500));
+        assert_eq!(
+            tracker.used(P, "acct", "tp_month", now + 121_000),
+            Some(500)
+        );
     }
 
     #[test]
@@ -3382,7 +3970,11 @@ mod tests {
         for thread in threads {
             thread.join().unwrap();
         }
+        // Own the process-global writer gate for the asserted
+        // final flush (see usage_counters_survive_restart).
+        let _gate = crate::server::backup::restore_writer_gate();
         tracker.flush_usage();
+        drop(_gate);
         // File parses (not torn) and a restart sees every charge:
         // 8 threads x 50 releases x 10 tokens.
         let text = std::fs::read_to_string(dir.path().join(USAGE_FILE_NAME)).unwrap();
@@ -3466,8 +4058,92 @@ mod tests {
         tracker.set_provider_cutoffs(HashMap::new());
         assert!(tracker.try_acquire(P, "conn-a", now + 3).is_ok());
         // A cutoff looser than a configured rpm never raises it.
-        let tracker = tracker_for(LimitSet { rpm: Some(1), ..Default::default() });
+        let tracker = tracker_for(LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        });
         tracker.set_provider_cutoffs(HashMap::from([(P.to_string(), 100)]));
-        assert_eq!(tracker.effective_limit_set(P, "conn-a").unwrap().rpm, Some(1));
+        assert_eq!(
+            tracker.effective_limit_set(P, "conn-a").unwrap().rpm,
+            Some(1)
+        );
+    }
+    #[test]
+    fn one_bad_field_salvages_valid_limits_and_anchors_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            QuotaLimits::path_in(dir.path()),
+            r#"{"providerDefaults":{"p":{"rpm":5,"tpm":"banana","mystery":1},"q":{"rpd":10}},"accounts":{"a":{"rpm":2,"windows":{"rpm":{"fixed":{"anchorMinute":1440}}}}}}"#,
+        )
+        .unwrap();
+        let limits = QuotaLimits::load(dir.path());
+        assert_eq!(limits.provider_defaults["p"].rpm, Some(5));
+        assert_eq!(limits.provider_defaults["p"].tpm, None);
+        assert_eq!(limits.provider_defaults["q"].rpd, Some(10));
+        assert!(
+            !limits.accounts.contains_key("a"),
+            "bad anchor entry dropped alone"
+        );
+        let mut set = LimitSet::default();
+        set.windows.rp_month = WindowMode::Fixed {
+            anchor_minute: 29,
+            anchor_weekday: None,
+        };
+        assert!(set.validate_unit("x").is_err());
+        set.windows.rp_month = WindowMode::Fixed {
+            anchor_minute: 15,
+            anchor_weekday: Some(1),
+        };
+        assert!(set.validate_unit("x").is_err(), "weekday only weekly");
+    }
+
+    #[test]
+    fn assumed_output_charges_full_but_fits_small_quota_sequentially() {
+        let set = LimitSet {
+            tpm: Some(1_000),
+            ..Default::default()
+        };
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        let first = tracker
+            .try_acquire_with_token_reserve(P, "acct", now, TokenReserve::assumed(100, 4_096))
+            .unwrap();
+        // Concurrent herd sees the full assumed charge, not cap/10.
+        assert!(tracker
+            .try_acquire_with_token_reserve(P, "acct", now, TokenReserve::assumed(100, 4_096))
+            .is_err());
+        first.release_at(now, 100, 50);
+        // Sequential small quota still serves after settlement.
+        assert!(tracker
+            .try_acquire_with_token_reserve(P, "acct", now, TokenReserve::assumed(100, 4_096))
+            .is_ok());
+    }
+    #[test]
+    fn usage_save_skips_while_a_restore_holds_the_writer_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = QuotaTracker::load(dir.path());
+        {
+            // Restore runs on another thread in production; the
+            // saver must skip (not block-then-write) while that
+            // thread owns the gate. Same-thread ownership is the
+            // legitimate pre-restore flush and does write.
+            let _gate = crate::server::backup::restore_writer_gate();
+            let other = tracker.clone();
+            std::thread::spawn(move || other.flush_usage())
+                .join()
+                .unwrap();
+            assert!(
+                !dir.path().join(USAGE_FILE_NAME).exists(),
+                "quota usage saver must not write during restore + reload"
+            );
+        }
+        // Re-own the gate so a parallel holder cannot skip the
+        // asserted landing flush either.
+        let _gate = crate::server::backup::restore_writer_gate();
+        tracker.flush_usage();
+        assert!(
+            dir.path().join(USAGE_FILE_NAME).exists(),
+            "dirty state survives the skipped save and lands after"
+        );
     }
 }

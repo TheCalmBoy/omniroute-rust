@@ -31,7 +31,9 @@ fn free_tiers_models_are_free_only_and_fully_listed() {
     assert!(DASHBOARD_RS.contains("fn free_tier_models("));
     // Connected providers: visible models only, catalogue seed excluded
     // so hidden free models cannot leak back in.
-    assert!(DASHBOARD_RS.contains("if matching.is_empty() { &catalog_free } else { &empty }"));
+    assert!(DASHBOARD_RS.contains(
+        "if matching.is_empty() {\n                    &catalog_free\n                } else {\n                    &empty"
+    ));
     // UI lists every free model in a fixed-height internally scrolling
     // grid/list instead of truncating with a dead "+N more".
     assert!(SETTINGS_JS.contains("${models.map((m) => html`<li key=${m}>${m}</li>`)}"));

@@ -565,13 +565,23 @@ impl ClaudeToOpenaiStream {
                     "citations_delta" => {
                         let citation = data.pointer("/delta/citation").cloned();
                         match citation {
-                            Some(c) => vec![openai_chunk(
-                                &self.cid(),
-                                self.created,
-                                &self.model,
-                                json!({"annotations": [c]}),
-                                None,
-                            )],
+                            Some(c) => {
+                                let annotations =
+                                    crate::translate::responses::normalize_annotations(
+                                        &Value::Array(vec![c]),
+                                    );
+                                if annotations.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![openai_chunk(
+                                        &self.cid(),
+                                        self.created,
+                                        &self.model,
+                                        json!({"annotations": annotations}),
+                                        None,
+                                    )]
+                                }
+                            }
                             None => Vec::new(),
                         }
                     }

@@ -84,6 +84,10 @@ impl PassthroughCtx {
                 "idempotency-key",
                 "openai-organization",
                 "openai-project",
+                "openai-beta",
+                "anthropic-beta",
+                "range",
+                "if-range",
                 "accept",
             ]
             .iter()
@@ -156,7 +160,11 @@ fn admit_passthrough(
     provider: &str,
     quota_key: &str,
     est_tokens: u64,
-) -> Result<std::sync::Arc<crate::router::quota::Permit>, (u64, &'static str)> {
+) -> Result<std::sync::Arc<crate::router::quota::Permit>, (u64, &'static str, bool)> {
+    // Third field: true quota exhaustion (reserve unlock). Busy
+    // (in-flight cap) is saturation, not exhaustion — search
+    // unlocking its quota-only reserve on Busy diverged from
+    // dispatch, where Busy never sets quota_seen.
     use crate::router::quota::Verdict;
     match state.quota.try_acquire_with_token_reserve(
         provider,
@@ -166,27 +174,163 @@ fn admit_passthrough(
         crate::router::quota::TokenReserve::declared(est_tokens, 0),
     ) {
         Ok(permit) => Ok(permit),
-        Err(Verdict::Exhausted { retry_after_ms, limit }) => Err((retry_after_ms, limit)),
-        Err(Verdict::Busy { retry_after_ms }) => Err((retry_after_ms, "in-flight")),
-        Err(Verdict::Allowed) => Err((0, "quota")),
+        Err(Verdict::Exhausted { retry_after_ms, limit }) => {
+            Err((retry_after_ms, limit, true))
+        }
+        Err(Verdict::Busy { retry_after_ms }) => Err((retry_after_ms, "in-flight", false)),
+        Err(Verdict::Allowed) => Err((0, "quota", false)),
     }
 }
 
-fn quota_denied_response(retry_after_ms: u64, limit: &str) -> axum::response::Response {
-    let mut err = ApiError::new(
-        429,
-        format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)"),
-    );
-    err.code = "quota_exhausted".to_string();
+fn quota_denied_response(
+    retry_after_ms: u64,
+    limit: &str,
+    earliest_wait_ms: u64,
+) -> axum::response::Response {
+    // A 0/unknown wait still carries Retry-After, floored to a
+    // beat: headerless 429s make clients retry blindly.
+    let retry_after_ms = retry_after_ms.max(1_000);
+    let earliest_wait_ms = earliest_wait_ms.max(1_000).min(retry_after_ms);
+    let sooner = if earliest_wait_ms < retry_after_ms {
+        format!("; earliest lane frees in {earliest_wait_ms}ms")
+    } else {
+        String::new()
+    };
+    // In-flight saturation is not quota exhaustion; name it so.
+    let (message, code) = if limit == "in-flight" {
+        (
+            format!("provider busy (in-flight cap, retry in {retry_after_ms}ms{sooner})"),
+            "provider_busy",
+        )
+    } else if sooner.is_empty() {
+        (
+            format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)"),
+            "quota_exhausted",
+        )
+    } else {
+        (
+            format!("quota exhausted ({limit} limit, reset in {retry_after_ms}ms{sooner})"),
+            "quota_exhausted",
+        )
+    };
+    let mut err = ApiError::new(429, message);
+    err.code = code.to_string();
     err.etype = "rate_limit_error".to_string();
     let mut resp: axum::response::Response = err.into();
-    if retry_after_ms > 0 {
-        let secs = ((retry_after_ms + 999) / 1000).max(1);
-        if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
-            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
-        }
+    let secs = earliest_wait_ms.div_ceil(1000).max(1);
+    if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
+        resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
     }
     resp
+}
+
+/// Retry-After to forward on a passthrough response: a 429
+/// always carries one, floored to a beat when upstream sent
+/// none or `0`; other statuses keep the upstream value.
+fn passthrough_retry_after(status: u16, upstream: Option<std::time::Duration>) -> Option<String> {
+    if status == 429 {
+        let secs = upstream
+            .map(|d| (d.as_millis() as u64).div_ceil(1000))
+            .unwrap_or(1)
+            .max(1);
+        Some(secs.to_string())
+    } else {
+        upstream.map(|d| (d.as_millis() as u64).div_ceil(1000).max(1).to_string())
+    }
+}
+
+/// BLOCK7/8: a quota verdict already answered by sibling A in
+/// a passthrough replay chain — 429, 402, or a quota-classified
+/// 403. B's pre-dispatch terminal reason (admission
+/// exhausted/saturated, no credential/base, OAuth or egress
+/// local failure) must not discard it: the terminal answer
+/// keeps A's status as `quota_exhausted` carrying the earliest
+/// known Retry-After. A dispatched B verdict (200/500/…) still
+/// stands — this only outranks local refusals.
+#[derive(Clone)]
+struct PriorQuota {
+    provider: String,
+    status: u16,
+    retry_after_ms: Option<u64>,
+}
+
+/// Whether a passthrough sibling verdict is a quota verdict
+/// worth carrying: 429 and 402 by status, 403 only when its
+/// body carries a terminal-quota code/phrase (a bare 403 is a
+/// permission refusal, never quota).
+fn passthrough_quota_verdict(status: u16, body_text: &str) -> bool {
+    match status {
+        429 | 402 => true,
+        403 => {
+            let body_json = serde_json::from_str::<Value>(body_text).ok();
+            let error = crate::upstream::executor::upstream_error_with_text(
+                status,
+                body_json,
+                Some(body_text),
+            );
+            crate::errors::has_terminal_quota_text(&error.message)
+                || crate::errors::has_terminal_quota_code(&error.code, &error.etype)
+                || crate::errors::has_terminal_quota_text(body_text)
+        }
+        _ => false,
+    }
+}
+
+fn merge_prior_quota(
+    prior: Option<PriorQuota>,
+    provider: &str,
+    status: u16,
+    retry_after: Option<std::time::Duration>,
+) -> PriorQuota {
+    let retry_after_ms = retry_after
+        .map(|d| d.as_millis() as u64)
+        .filter(|ms| *ms > 0);
+    match prior {
+        Some(mut prior) => {
+            prior.retry_after_ms = match (prior.retry_after_ms, retry_after_ms) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (known, None) => known,
+                (None, known) => known,
+            };
+            prior
+        }
+        None => PriorQuota {
+            provider: provider.to_string(),
+            status,
+            retry_after_ms,
+        },
+    }
+}
+
+fn prior_quota_response(
+    prior: &PriorQuota,
+    sooner_ms: Option<u64>,
+) -> axum::response::Response {
+    let wait_ms = [prior.retry_after_ms, sooner_ms]
+        .into_iter()
+        .flatten()
+        .filter(|ms| *ms > 0)
+        .min()
+        .unwrap_or(1_000);
+    let mut error = ApiError::new(
+        prior.status,
+        format!(
+            "quota exhausted: provider '{}' returned {}",
+            prior.provider, prior.status
+        ),
+    );
+    error.code = "quota_exhausted".to_string();
+    error.etype = if prior.status == 429 {
+        "rate_limit_error".to_string()
+    } else {
+        "insufficient_quota".to_string()
+    };
+    error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+        retry_after_ms: Some(wait_ms),
+        source: "retry-after".to_string(),
+        ..Default::default()
+    });
+    error.into_response()
 }
 
 /// The provider-native id for `model` when it is a routing id addressed
@@ -291,6 +435,9 @@ async fn run(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
+    if let Err(e) = crate::server::body::require_json_content_type(&headers) {
+        return e.into();
+    }
     let mut body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(e) => return e.into(),
@@ -339,6 +486,7 @@ async fn run(
         body_tokens: 0,
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
         require_parameters: false,
+        forward_headers: crate::core::chat_core::protocol_headers_from(&headers),
     };
     let response = handle_chat(state, req).await;
     match redaction {
@@ -822,12 +970,80 @@ fn scope_allows(
         } else {
             model.to_string()
         };
-        return state
-            .api_keys
-            .admits_model(&entry, &format!("{provider}/{native}"), false)
-            || state.api_keys.admits_model(&entry, model, false);
+        // Identity choke: judge provider + remainder as one unit.
+        // A bare-model second call re-parsed a slash model id's
+        // namespace as a provider and widened the key.
+        return state.api_keys.admits_candidate(&entry, provider, &native);
     }
     state.api_keys.admits_provider(&entry, provider)
+}
+
+/// Search-surface scope verdict for one named provider: every
+/// sibling route that can reach search (header-named, body-named,
+/// legacy passthrough) judges `admits_search_candidate`, never the
+/// generic model verdict — a bare `search` (or bare native-model)
+/// allow entry remainder-matched `{provider}/search` there and
+/// admitted every search provider. Deny-whole over the matched
+/// candidates' identity spellings, exactly like
+/// `admit_search_candidates`; with no configured candidate the
+/// named provider itself is judged (keyless dispatch).
+fn search_provider_scope_allows(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: &str,
+) -> bool {
+    let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
+        return true;
+    };
+    let matched: Vec<SearchCandidate> = search_candidates(state)
+        .into_iter()
+        .filter(|c| search_candidate_matches_provider(c, provider))
+        .collect();
+    if matched.is_empty() {
+        return state.api_keys.admits_search_candidate(&entry, provider);
+    }
+    matched.iter().all(|c| {
+        search_candidate_identity_ids(c)
+            .iter()
+            .any(|id| state.api_keys.admits_search_candidate(&entry, id))
+    })
+}
+
+/// Default provider for stock model-less shapes (moderations
+/// without a model, files, batches): the configured `openai`
+/// provider when usable, else the sole eligible provider, else
+/// None (caller 400s naming the header — ambiguity is never
+/// guessed). Eligible = usable credential, OpenAI/Responses wire
+/// (Claude too for batches, which Anthropic also serves), not the
+/// free lane, and inside the caller's key scope.
+fn default_passthrough_provider(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    sub: &str,
+) -> Option<String> {
+    let eligible: Vec<String> = state
+        .providers_with_keys()
+        .into_iter()
+        .filter(|provider| {
+            !crate::opencode_free::is_free_lane_provider(provider)
+                && state.registry.get(provider).is_some_and(|entry| {
+                    matches!(
+                        entry.format,
+                        crate::registry::ProviderFormat::OpenAI
+                            | crate::registry::ProviderFormat::OpenAIResponses
+                    ) || (sub.starts_with("batches")
+                        && entry.format == crate::registry::ProviderFormat::Claude)
+                })
+                && scope_allows(state, headers, provider, None)
+        })
+        .collect();
+    if eligible.iter().any(|p| p == "openai") {
+        return Some("openai".to_string());
+    }
+    match eligible.len() {
+        1 => eligible.into_iter().next(),
+        _ => None,
+    }
 }
 
 /// Honest denial for a scope check: provider-scope when the key's
@@ -1033,7 +1249,27 @@ fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
             )?;
             need("top_n", positive_int(body.get("top_n")))
         }
-        "moderations" => need("input", text_input(body.get("input"))),
+        "moderations" => {
+            // Stock multimodal shape: input is an array of
+            // {type:"text",text} / {type:"image_url",image_url:{url}}
+            // parts (omni-moderation). Text-only validation 400'd
+            // every image moderation request.
+            let multimodal = match body.get("input") {
+                Some(Value::Array(parts)) => {
+                    !parts.is_empty()
+                        && parts.iter().all(|part| match part.get("type").and_then(Value::as_str) {
+                            Some("text") => nonempty_str(part.get("text")),
+                            Some("image_url") => {
+                                nonempty_str(part.pointer("/image_url/url"))
+                                    || nonempty_str(part.get("image_url"))
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            };
+            need("input", text_input(body.get("input")) || multimodal)
+        }
         "images/generations" => {
             need("prompt", nonempty_str(body.get("prompt")))?;
             need("n", positive_int(body.get("n")))
@@ -1147,7 +1383,14 @@ async fn passthrough(
         {
             return e.into();
         }
-        if !scope_allows(&state, &headers, &provider, body_model.as_deref()) {
+        // The search passthrough is a search surface whatever the
+        // body model spelling; other subs keep the generic verdict.
+        let scope_ok = if sub == "search" {
+            search_provider_scope_allows(&state, &headers, &provider)
+        } else {
+            scope_allows(&state, &headers, &provider, body_model.as_deref())
+        };
+        if !scope_ok {
             return scope_denied_error(
                 &state,
                 &headers,
@@ -1259,39 +1502,95 @@ async fn passthrough(
     if let Err(e) = validate_aux_body(sub, &body) {
         return e.into();
     }
-    // Moderations model is spec-optional, but without a model or a
-    // provider header there is no provider to route to: say so (400
-    // naming the header) instead of inventing an unroutable default.
-    if sub == "moderations" && body.get("model").and_then(Value::as_str).is_none() {
-        return ApiError::invalid_param(
-            "x-omniroute-provider",
-            "moderations without a model requires an x-omniroute-provider header",
+    // Moderations model is spec-optional and batches have no model
+    // field: stock clients send neither model nor our provider
+    // header. Route to the default provider (configured openai,
+    // else sole eligible); only ambiguity 400s naming the header.
+    if (sub == "moderations" || sub == "batches")
+        && body.get("model").and_then(Value::as_str).is_none()
+    {
+        let Some(provider) = default_passthrough_provider(&state, &headers, sub) else {
+            return ApiError::invalid_param(
+                "x-omniroute-provider",
+                format!(
+                    "/v1/{sub} without a model needs an x-omniroute-provider header: no single default provider is configured"
+                ),
+            )
+            .into();
+        };
+        if let Some(e) = free_lane_passthrough_refusal(&state, &provider, None) {
+            return e.into();
+        }
+        let (body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
+            state.clone(),
+            headers.clone(),
+            body,
+            false,
+            bytes.len(),
         )
-        .into();
+        .await;
+        let redaction = match redaction {
+            Ok(outcome) => outcome,
+            Err(e) => return e.into(),
+        };
+        let bytes = Bytes::from(body.to_string());
+        let est = est_json_tokens(&bytes);
+        let ctx = PassthroughCtx::new(
+            &state,
+            &headers,
+            format!("{provider}/{sub}"),
+            Some(format!("{provider}/{sub}")),
+            sub,
+            est,
+        );
+        let response =
+            forward_single_provider(state, provider, sub, bytes, None, reqwest::Method::POST, ctx)
+                .await;
+        return match redaction {
+            Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+            None => response,
+        };
     }
     let model = match extract_model(&body) {
         Ok(m) => m,
-        Err(e) => {
-            if sub == "batches" {
-                return ApiError::invalid_param(
-                    "x-omniroute-provider",
-                    "batch creation requires an x-omniroute-provider header (batches have no model field)",
-                )
-                .into();
-            }
-            return e.into();
-        }
+        Err(e) => return e.into(),
     };
     let parsed = parse_model_with_registry(&state, &model);
-    let Some(provider) = parsed.provider else {
-        return ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header").into();
+    // Search-provider spelling (`TAVILY/search`, `tavily-search/…`)
+    // resolves even when the registry token is case-mismatched.
+    let (provider, parsed_model) = match parsed.provider {
+        Some(provider) => (provider, parsed.model.clone()),
+        None if sub == "search" => match model.split_once('/') {
+            Some((head, rest))
+                if !rest.is_empty()
+                    && crate::search::SearchKind::for_provider(head).is_some() =>
+            {
+                (head.to_ascii_lowercase(), rest.to_string())
+            }
+            _ => {
+                return ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header").into();
+            }
+        },
+        None => {
+            return ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header").into();
+        }
+    };
+    let parsed = crate::model::ParsedModel {
+        provider: Some(provider.clone()),
+        model: parsed_model,
+        extended_context: parsed.extended_context,
+        is_alias: parsed.is_alias,
     };
     if let Some(e) = free_lane_passthrough_refusal(&state, &provider, Some(&parsed.model)) {
         return e.into();
     }
-    // Same allow-list verdict as the chat funnel, judged on the full
-    // `provider/model` id the dispatch will use.
-    if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
+    if sub == "search" {
+        if !search_provider_scope_allows(&state, &headers, &provider) {
+            return scope_denied_error(&state, &headers, &provider, &model).into();
+        }
+    } else if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
+        // Same allow-list verdict as the chat funnel, judged on the
+        // full `provider/model` id the dispatch will use.
         if !state
             .api_keys
             .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
@@ -1480,9 +1779,11 @@ fn search_candidates(state: &AppState) -> Vec<SearchCandidate> {
 }
 
 /// Step restrictions a search combo expansion carries down through nested
-/// combos. Outer and inner restrictions both apply (pin must agree, subsets
-/// intersect, quota-only accumulates) — a nested step never widens what an
-/// enclosing step allowed.
+/// combos, mirroring chat dispatch exactly: innermost pin wins,
+/// innermost subset wins independently, pin and subset from
+/// different levels both apply, quota-only accumulates. (The old
+/// merge made conflicting pins dead and intersected subsets, so
+/// search served nobody where chat served the inner account.)
 #[derive(Clone, Default)]
 struct SearchStepRestriction {
     pin: Option<String>,
@@ -1497,30 +1798,13 @@ impl SearchStepRestriction {
         &self,
         target: &crate::server::combos_admin::ComboTarget,
     ) -> Option<Self> {
-        let pin = match (&self.pin, &target.connection_id) {
-            (Some(outer), Some(inner)) if outer != inner => return None,
-            (Some(outer), _) => Some(outer.clone()),
-            (None, inner) => inner.clone(),
-        };
-        let subset = if self.subset.is_empty() {
-            target.allowed_connection_ids.clone()
-        } else if target.allowed_connection_ids.is_empty() {
-            self.subset.clone()
-        } else {
-            let intersection: Vec<String> = self
-                .subset
-                .iter()
-                .filter(|id| target.allowed_connection_ids.contains(id))
-                .cloned()
-                .collect();
-            if intersection.is_empty() {
-                return None;
-            }
-            intersection
-        };
         Some(Self {
-            pin,
-            subset,
+            pin: target.connection_id.clone().or_else(|| self.pin.clone()),
+            subset: if target.allowed_connection_ids.is_empty() {
+                self.subset.clone()
+            } else {
+                target.allowed_connection_ids.clone()
+            },
             quota_only: self.quota_only || target.fallback_only_on_quota_exhaustion,
         })
     }
@@ -1557,11 +1841,47 @@ fn search_combo_steps(
         .into_iter()
         .find(|c| c.enabled && c.name == name)
     {
-        return Some(if combo.targets.is_empty() {
-            lift(&combo.providers)
-        } else {
-            combo.targets
-        });
+        if combo.providers.is_empty() {
+            return Some(combo.targets);
+        }
+        // Dispatch expands `providers`; targets are metadata
+        // matched positionally by spec. A stale targets mirror
+        // must not hide a providers-only search member (or
+        // resurrect a targets-only one chat would not serve).
+        let mut meta: std::collections::HashMap<
+            &str,
+            std::collections::VecDeque<&crate::server::combos_admin::ComboTarget>,
+        > = std::collections::HashMap::new();
+        for target in combo.targets.iter().filter(|t| t.enabled) {
+            meta.entry(target.target.as_str()).or_default().push_back(target);
+        }
+        return Some(
+            combo
+                .providers
+                .iter()
+                .map(|spec| {
+                    let spec_name = spec
+                        .rsplit_once('=')
+                        .map(|(head, _)| head)
+                        .filter(|head| !head.is_empty())
+                        .unwrap_or(spec.as_str());
+                    let target = meta
+                        .get_mut(spec.as_str())
+                        .and_then(|queue| queue.pop_front())
+                        .or_else(|| {
+                            meta.get_mut(spec_name).and_then(|queue| queue.pop_front())
+                        });
+                    match target {
+                        Some(target) => target.clone(),
+                        None => crate::server::combos_admin::ComboTarget {
+                            target: spec.clone(),
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    }
+                })
+                .collect(),
+        );
     }
     state
         .config
@@ -1704,7 +2024,11 @@ fn search_candidate_identity_ids(c: &SearchCandidate) -> Vec<&str> {
 }
 
 fn search_candidate_matches_provider(c: &SearchCandidate, provider: &str) -> bool {
-    search_candidate_identity_ids(c).contains(&provider)
+    // Provider spelling is case-insensitive on the search surface
+    // (`TAVILY`, `Tavily-Search`), like the admission verdicts.
+    search_candidate_identity_ids(c)
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(provider))
 }
 
 /// Whether `provider` can serve normalized search (known search
@@ -1730,6 +2054,111 @@ fn search_ctx(
         "search",
         (req.query.len() as u64 / 4).max(1),
     )
+}
+
+/// Terminal search verdict: a 429 always carries Retry-After —
+/// the earliest quota signal seen (local denial or upstream
+/// header), never a later candidate's longer wait and never
+/// headerless. Non-429 verdicts keep their own shape.
+fn search_terminal_error(
+    last_error: Option<ApiError>,
+    held_quota_only: bool,
+    quota_retry_after_ms: Option<u64>,
+) -> ApiError {
+    let mut error = last_error.unwrap_or_else(|| {
+        if held_quota_only {
+            ApiError::new(
+                503,
+                "quota-only search fallback held until an earlier candidate exhausts quota",
+            )
+        } else {
+            ApiError::new(502, "all search providers failed")
+        }
+    });
+    if matches!(error.status, 429 | 402 | 403) {
+        let existing = error
+            .rate_limit
+            .as_ref()
+            .and_then(|signal| signal.retry_after_ms)
+            .filter(|ms| *ms > 0);
+        let signal_ms = match (existing, quota_retry_after_ms.filter(|ms| *ms > 0)) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            // Only a 429 floors to a beat; a 402/403 with no
+            // known wait promises no instant.
+            (None, None) if error.status == 429 => 1_000,
+            (None, None) => return error,
+        };
+        let signal = error.rate_limit.get_or_insert_with(Default::default);
+        signal.retry_after_ms = Some(signal_ms);
+        if signal.source.is_empty() {
+            signal.source = "retry-after".to_string();
+        }
+    }
+    error
+}
+
+/// Fold one search admission denial into the terminal slots.
+/// A true quota denial outranks a Busy (in-flight) sibling in
+/// the naming slot however soon the sibling frees, but the
+/// Retry-After signal is the earliest freeing lane: naming
+/// quota must not over-wait a busy sibling that frees sooner.
+fn note_search_denial(
+    quota_denial: &mut Option<(u64, &'static str, bool)>,
+    quota_retry_after_ms: &mut Option<u64>,
+    denial: (u64, &'static str, bool),
+) {
+    let replace = match *quota_denial {
+        None => true,
+        Some((known, _, known_quota)) => {
+            (denial.2 && !known_quota) || (denial.2 == known_quota && denial.0 < known)
+        }
+    };
+    if replace {
+        *quota_denial = Some(denial);
+    }
+    if denial.0 > 0 {
+        *quota_retry_after_ms =
+            Some(quota_retry_after_ms.map_or(denial.0, |known| known.min(denial.0)));
+    }
+}
+
+/// BLOCK7: a search candidate's local pre-dispatch failure
+/// (OAuth credential resolution, refresh after a sibling's
+/// verdict) must not overwrite an already-dispatched verdict —
+/// above all a quota 429 with its Retry-After. The first
+/// verdict stands; local errors only fill an empty slot.
+/// Admission denials already fold through `note_search_denial`
+/// without touching `last_error`, and a dispatched B verdict
+/// still replaces A through the normal path.
+fn note_search_local_error(last_error: &mut Option<ApiError>, error: ApiError) {
+    if last_error.is_none() {
+        *last_error = Some(error);
+    }
+}
+
+/// BLOCK9: carry one search quota verdict (402, or a
+/// quota-classified 403 — a bare 403 stays permission): it
+/// unlocks the quota-only reserve and its Retry-After folds
+/// into the earliest known wait, on the error and in the
+/// request-level signal alike.
+fn note_search_quota_verdict(
+    quota_seen: &mut bool,
+    quota_retry_after_ms: &mut Option<u64>,
+    error: &mut ApiError,
+    retry_after_ms: Option<u64>,
+) {
+    *quota_seen = true;
+    if let Some(signal_ms) = retry_after_ms.filter(|ms| *ms > 0) {
+        *quota_retry_after_ms =
+            Some(quota_retry_after_ms.map_or(signal_ms, |known| known.min(signal_ms)));
+        error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+            retry_after_ms: Some(signal_ms),
+            source: "retry-after".to_string(),
+            ..Default::default()
+        });
+    }
 }
 
 async fn execute_search(
@@ -1776,11 +2205,24 @@ async fn execute_search(
     } else {
         available
     };
+    // Reserve last, stable: a quota-only candidate declared
+    // before the normal sibling that must exhaust quota first
+    // was held, skipped, and never revisited in this request.
+    let reserve_flags: Vec<bool> = ordered.iter().map(|c| c.quota_only).collect();
+    let ordered: Vec<&SearchCandidate> =
+        crate::router::combo::quota_only_last_order(&reserve_flags)
+            .into_iter()
+            .map(|index| ordered[index])
+            .collect();
 
     let mut last_error: Option<ApiError> = None;
     let mut last_provider: Option<String> = None;
     let mut last_account: Option<String> = None;
-    let mut quota_denial: Option<(u64, &'static str)> = None;
+    let mut quota_denial: Option<(u64, &'static str, bool)> = None;
+    // Earliest freeing signal (local denial incl. busy, or
+    // upstream 429 Retry-After): the terminal 429 promises
+    // that, not the last candidate's longer wait.
+    let mut quota_retry_after_ms: Option<u64> = None;
     let mut dispatched_any = false;
     // Quota-only combo steps are a reserve: tried only after an earlier
     // candidate actually exhausts quota (admission denial or upstream
@@ -1807,7 +2249,7 @@ async fn execute_search(
                         api_key = oauth_token.clone();
                     }
                     Err(e) => {
-                        last_error = Some(e);
+                        note_search_local_error(&mut last_error, e);
                         continue;
                     }
                 }
@@ -1829,11 +2271,8 @@ async fn execute_search(
             {
                 Ok(permit) => permit,
                 Err(denial) => {
-                    quota_seen = true;
-                    quota_denial = Some(match quota_denial {
-                        Some((known, limit)) if known <= denial.0 => (known, limit),
-                        _ => denial,
-                    });
+                    quota_seen |= denial.2;
+                    note_search_denial(&mut quota_denial, &mut quota_retry_after_ms, denial);
                     break;
                 }
             };
@@ -1863,6 +2302,18 @@ async fn execute_search(
                 Ok(r) => r,
                 Err(e) => {
                     permit.release(0, 0);
+                    // Egress resolution/throttle or connect/
+                    // egress transport failed before the
+                    // upstream saw the request (BLOCK9):
+                    // local, never overwrites a prior
+                    // dispatched (quota) verdict, no cooldown.
+                    if e.code == crate::upstream::egress::EGRESS_ERROR_CODE
+                        || e.code == "egress_throttle"
+                        || e.code == crate::upstream::executor::CONNECT_PHASE_CODE
+                    {
+                        note_search_local_error(&mut last_error, e);
+                        break;
+                    }
                     state.circuits.record_failure(
                         &cand.circuit_key(),
                         FailureKind::Network,
@@ -1893,7 +2344,7 @@ async fn execute_search(
                         }
                         Err(e) => {
                             permit.release(0, 0);
-                            last_error = Some(e);
+                            note_search_local_error(&mut last_error, e);
                             break;
                         }
                     }
@@ -1901,8 +2352,34 @@ async fn execute_search(
             }
             if !(200..300).contains(&status) {
                 permit.release(0, 0);
-                // Never relay the upstream body: it can echo the key.
+                // The upstream's Retry-After (delta-seconds or
+                // HTTP-date) is the client's wait and the circuit's
+                // cooldown; dropping it left search 429s headerless.
+                let retry_after_ms = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        crate::router::ratelimit::parse_retry_after(
+                            v,
+                            crate::router::quota::now_ms(),
+                        )
+                    })
+                    .filter(|ms| *ms > 0);
+                // BLOCK9: a 403 is a quota verdict only when
+                // its body carries a terminal-quota code/phrase
+                // (bare 403 stays permission). Read capped for
+                // classification only — never relay the body:
+                // it can echo the key.
+                let quota_403 = if status == 403 {
+                    let body_text =
+                        response.text_capped(64 * 1024).await.unwrap_or_default();
+                    passthrough_quota_verdict(status, &body_text)
+                } else {
+                    false
+                };
                 let kind = match status {
+                    403 if quota_403 => Some(FailureKind::Payment),
                     401 | 403 => Some(FailureKind::Auth),
                     402 => Some(FailureKind::Payment),
                     429 => Some(FailureKind::RateLimit),
@@ -1910,23 +2387,51 @@ async fn execute_search(
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    state.circuits.record_failure(
+                    state.circuits.record_failure_with_retry_after(
                         &cand.circuit_key(),
                         kind,
                         false,
                         crate::registry::AuthType::ApiKey,
+                        retry_after_ms.map(std::time::Duration::from_millis),
                     );
                 }
-                if status == 429 {
-                    quota_seen = true;
-                }
-                last_error = Some(ApiError::new(
+                let mut error = ApiError::new(
                     status,
                     format!(
                         "search provider '{}' returned {status}",
                         cand.provider
                     ),
-                ));
+                );
+                if status == 402 || quota_403 {
+                    // Payment/quota verdict (BLOCK9: incl.
+                    // quota-classified 403): unlocks the
+                    // quota-only reserve and carries its
+                    // Retry-After like a 429.
+                    note_search_quota_verdict(
+                        &mut quota_seen,
+                        &mut quota_retry_after_ms,
+                        &mut error,
+                        retry_after_ms,
+                    );
+                }
+                if status == 429 {
+                    quota_seen = true;
+                    // No header: the circuit cooldown just recorded
+                    // is the honest wait, never a bare 429.
+                    let signal_ms = retry_after_ms.unwrap_or_else(|| {
+                        (state.circuits.cooldown_remaining_ms(&cand.circuit_key()).max(1))
+                            as u64
+                    });
+                    quota_retry_after_ms = Some(
+                        quota_retry_after_ms.map_or(signal_ms, |known| known.min(signal_ms)),
+                    );
+                    error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                        retry_after_ms: Some(signal_ms),
+                        source: "retry-after".to_string(),
+                        ..Default::default()
+                    });
+                }
+                last_error = Some(error);
                 break;
             }
             let text = match response.text_capped(4 * 1024 * 1024).await {
@@ -1995,21 +2500,16 @@ async fn execute_search(
         }
     }
     if !dispatched_any {
-        if let Some((retry_after_ms, limit)) = quota_denial {
+        if let Some((retry_after_ms, limit, _quota)) = quota_denial {
             ctx.log(&state, None, None, 429, Default::default());
-            return quota_denied_response(retry_after_ms, limit);
+            return quota_denied_response(
+                retry_after_ms,
+                limit,
+                quota_retry_after_ms.unwrap_or(retry_after_ms),
+            );
         }
     }
-    let error = last_error.unwrap_or_else(|| {
-        if held_quota_only {
-            ApiError::new(
-                503,
-                "quota-only search fallback held until an earlier candidate exhausts quota",
-            )
-        } else {
-            ApiError::new(502, "all search providers failed")
-        }
-    });
+    let error = search_terminal_error(last_error, held_quota_only, quota_retry_after_ms);
     ctx.log(
         &state,
         last_provider.as_deref(),
@@ -2020,9 +2520,12 @@ async fn execute_search(
     error.into_response()
 }
 
-/// Filter candidates through the caller's model allow-list. `unscoped`
-/// means the caller named the whole route (search/auto or a combo the
-/// key may use), so every candidate is admitted.
+/// Deny-whole scope verdict for search candidates (Pedro: a
+/// restricted key reaching any combo member outside its allow
+/// lists is refused whole, never narrowed to the allowed members
+/// — the old filter did exactly that narrowing). `unscoped` means
+/// the caller named the whole route (search/auto or a combo the
+/// key may use), waiving the model list, never the provider list.
 fn admit_search_candidates(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -2033,47 +2536,16 @@ fn admit_search_candidates(
     let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
         return Ok(candidates);
     };
-    if unscoped {
-        // Naming the whole route waives the model list, never the
-        // provider list: search/auto must not fail over to a search
-        // provider this key may not use.
-        if entry.allowed_providers.is_empty() {
-            return Ok(candidates);
-        }
-        let admitted: Vec<SearchCandidate> = candidates
-            .into_iter()
-            .filter(|c| {
-                search_candidate_identity_ids(c)
-                    .iter()
-                    .any(|id| entry.provider_access_allows(id))
-            })
-            .collect();
-        if admitted.is_empty() {
-            return Err(crate::errors::ApiError::provider_not_allowed(
-                &entry.name,
-                label,
-                &entry.allowed_providers,
-            )
-            .into());
-        }
-        return Ok(admitted);
-    }
-    let admitted: Vec<SearchCandidate> = candidates
-        .into_iter()
-        .filter(|c| {
-            // Provider identity only: a search kind derived from a tag
-            // or base host must never widen a key's provider scope to
-            // a differently-named connection.
-            search_candidate_identity_ids(c).iter().any(|id| {
-                entry.provider_access_allows(id)
-                    && (state
-                        .api_keys
-                        .admits_model(&entry, &format!("{id}/search"), false)
-                        || state.api_keys.admits_provider(&entry, id))
-            })
+    let outside = candidates.iter().any(|c| {
+        // Provider identity only: a search kind derived from a tag
+        // or base host must never widen a key's provider scope to
+        // a differently-named connection.
+        !search_candidate_identity_ids(c).iter().any(|id| {
+            entry.provider_access_allows(id)
+                && (unscoped || state.api_keys.admits_search_candidate(&entry, id))
         })
-        .collect();
-    if admitted.is_empty() {
+    });
+    if outside {
         let e = if entry.allowed_providers.is_empty() {
             crate::errors::ApiError::model_not_allowed(&entry.name, label)
         } else {
@@ -2085,7 +2557,103 @@ fn admit_search_candidates(
         };
         return Err(e.into());
     }
-    Ok(admitted)
+    Ok(candidates)
+}
+
+/// Configured step providers of a named search combo, judged
+/// before pruning (disabled steps excepted — the operator removed
+/// them; hidden/schedule/pin/subset pruning must not narrow the
+/// combo for a scoped key). `None` = not a combo; a cycle/depth
+/// overflow yields an empty-string sentinel that no scope admits.
+fn search_configured_providers(state: &AppState, model: &str) -> Option<Vec<String>> {
+    fn expand(
+        state: &AppState,
+        name: &str,
+        depth: usize,
+        chain: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) {
+        let Some(steps) = search_combo_steps(state, name) else {
+            return;
+        };
+        for step in &steps {
+            if !step.enabled || step.target.trim().is_empty() {
+                continue;
+            }
+            let target = step.target.trim();
+            let spec_name = target
+                .rsplit_once('=')
+                .map(|(head, _)| head)
+                .filter(|head| !head.is_empty())
+                .unwrap_or(target);
+            let head = spec_name.split('/').next().unwrap_or(spec_name);
+            if !state.registry.contains(head) {
+                let nested = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
+                if search_combo_steps(state, nested).is_some() {
+                    if depth >= crate::router::combo::MAX_COMBO_DEPTH
+                        || chain.iter().any(|seen| seen == nested)
+                    {
+                        out.push(String::new());
+                        continue;
+                    }
+                    chain.push(nested.to_string());
+                    expand(state, nested, depth + 1, chain, out);
+                    chain.pop();
+                    continue;
+                }
+            }
+            let parsed = parse_model_with_registry(state, spec_name);
+            out.push(
+                parsed
+                    .provider
+                    .unwrap_or_else(|| state.resolve_provider_token(head)),
+            );
+        }
+    }
+    let name = model.strip_prefix("combo/").unwrap_or(model);
+    search_combo_steps(state, name)?;
+    let mut out = Vec::new();
+    expand(state, name, 0, &mut vec![name.to_string()], &mut out);
+    Some(out)
+}
+
+/// Deny-whole verdict over a search combo's configured members.
+fn admit_search_configured(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    model: &str,
+    unscoped: bool,
+) -> Result<(), axum::response::Response> {
+    let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
+        return Ok(());
+    };
+    let Some(providers) = search_configured_providers(state, model) else {
+        return Ok(());
+    };
+    let outside = providers.iter().any(|id| {
+        // Same identity spellings as candidate admission
+        // (`tavily-search` answers to `tavily`).
+        let kind_id = crate::search::SearchKind::for_provider(id).map(|k| k.id());
+        let ids = std::iter::once(id.as_str()).chain(kind_id);
+        id.is_empty()
+            || !ids.clone().any(|id| {
+                entry.provider_access_allows(id)
+                    && (unscoped || state.api_keys.admits_search_candidate(&entry, id))
+            })
+    });
+    if outside {
+        let e = if entry.allowed_providers.is_empty() {
+            crate::errors::ApiError::model_not_allowed(&entry.name, model)
+        } else {
+            crate::errors::ApiError::provider_not_allowed(
+                &entry.name,
+                model,
+                &entry.allowed_providers,
+            )
+        };
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// `POST /v1/search` — normalized search executors with failover;
@@ -2160,7 +2728,7 @@ async fn passthrough_search_inner(
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
-        if p == "search" || p == "search/auto" {
+        if p.eq_ignore_ascii_case("search") || p.eq_ignore_ascii_case("search/auto") {
             let body = match parse_body(&bytes) {
                 Ok(b) => b,
                 Err(e) => return e.into(),
@@ -2173,7 +2741,7 @@ async fn passthrough_search_inner(
             }
             let unscoped = crate::server::auth::model_access_entry(&state, &headers)
                 .is_some_and(|entry| {
-                    state.api_keys.admits_model(&entry, "search/auto", false)
+                    state.api_keys.admits_search_route(&entry)
                 });
             let candidates = match admit_search_candidates(
                 &state,
@@ -2198,7 +2766,7 @@ async fn passthrough_search_inner(
                     if let Some(r) = search_validation_error(&body) {
                         return r;
                     }
-                    if !scope_allows(&state, &headers, &provider, Some("search")) {
+                    if !search_provider_scope_allows(&state, &headers, &provider) {
                         return scope_denied_error(
                             &state,
                             &headers,
@@ -2237,13 +2805,13 @@ async fn passthrough_search_inner(
         return passthrough(state, headers, bytes, "search").await;
     };
 
-    if model == "search" || model == "search/auto" {
+    if model.eq_ignore_ascii_case("search") || model.eq_ignore_ascii_case("search/auto") {
         if let Some(r) = search_validation_error(&body) {
             return r;
         }
         let unscoped = crate::server::auth::model_access_entry(&state, &headers)
             .is_some_and(|entry| {
-                state.api_keys.admits_model(&entry, "search/auto", false)
+                state.api_keys.admits_search_route(&entry)
             });
         let candidates = match admit_search_candidates(
             &state,
@@ -2282,6 +2850,9 @@ async fn passthrough_search_inner(
         }
         let unscoped = crate::server::auth::model_access_entry(&state, &headers)
             .is_some_and(|entry| state.api_keys.admits_model(&entry, &model, true));
+        if let Err(r) = admit_search_configured(&state, &headers, &model, unscoped) {
+            return r;
+        }
         let candidates = match admit_search_candidates(
             &state,
             &headers,
@@ -2296,8 +2867,19 @@ async fn passthrough_search_inner(
     }
 
     let parsed = parse_model_with_registry(&state, &model);
-    let Some(provider) = parsed.provider.clone() else {
-        return passthrough(state, headers, bytes, "search").await;
+    let provider = match parsed.provider.clone() {
+        Some(provider) => provider,
+        // `TAVILY/search`: the registry token is case-sensitive, the
+        // search surface is not.
+        None => match model.split_once('/') {
+            Some((head, rest))
+                if !rest.is_empty()
+                    && crate::search::SearchKind::for_provider(head).is_some() =>
+            {
+                head.to_ascii_lowercase()
+            }
+            _ => return passthrough(state, headers, bytes, "search").await,
+        },
     };
     if !provider_is_search_capable(&state, &provider) {
         // Legacy passthrough: provider-native fields go verbatim,
@@ -2307,14 +2889,11 @@ async fn passthrough_search_inner(
     if let Some(r) = search_validation_error(&body) {
         return r;
     }
-    // Same allow-list verdict as the chat funnel / old passthrough.
-    if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
-        if !state
-            .api_keys
-            .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
-        {
-            return scope_denied_error(&state, &headers, &provider, &model).into();
-        }
+    // Search verdict, not the generic model verdict: the body
+    // remainder (`search`, a native model name, …) must not let a
+    // bare allow entry admit this provider's search surface.
+    if !search_provider_scope_allows(&state, &headers, &provider) {
+        return scope_denied_error(&state, &headers, &provider, &model).into();
     }
     let mut candidates: Vec<SearchCandidate> = search_candidates(&state)
         .into_iter()
@@ -2363,6 +2942,13 @@ async fn passthrough_raw(
     }
     let (provider, model) = match resolve_passthrough_provider(&state, &headers, &bytes) {
         Ok(v) => v,
+        // Stock files/uploads shapes carry no model field at all.
+        Err(e) if matches!(sub, "files" | "uploads") => {
+            match default_passthrough_provider(&state, &headers, sub) {
+                Some(provider) => (provider, None),
+                None => return e.into(),
+            }
+        }
         Err(e) => return e.into(),
     };
     if !scope_allows(&state, &headers, &provider, model.as_deref()) {
@@ -2659,13 +3245,18 @@ async fn passthrough_provider_path_body(
                 .provider
                 .unwrap_or_else(|| state.resolve_provider_token(p))
         }
-        None => {
-            return ApiError::invalid_param(
-                "x-omniroute-provider",
-                format!("/{sub} requires an x-omniroute-provider header"),
-            )
-            .into_response()
-        }
+        None => match default_passthrough_provider(&state, &headers, &sub) {
+            Some(provider) => provider,
+            None => {
+                return ApiError::invalid_param(
+                    "x-omniroute-provider",
+                    format!(
+                        "/{sub} requires an x-omniroute-provider header: no single default provider is configured"
+                    ),
+                )
+                .into_response()
+            }
+        },
     };
     if !scope_allows(&state, &headers, &provider, None) {
         return scope_denied_error(&state, &headers, &provider, &provider).into();
@@ -2708,7 +3299,7 @@ async fn passthrough_provider_path_body(
 }
 
 fn valid_resource_id(id: &str) -> Option<String> {
-    let decoded = percent_decode(id);
+    let decoded = crate::percent_decode(id, false);
     if decoded.is_empty()
         || decoded.contains('/')
         || decoded.contains('\\')
@@ -2947,26 +3538,6 @@ upload_handler!(passthrough_uploads_part, "parts");
 upload_handler!(passthrough_uploads_complete, "complete");
 upload_handler!(passthrough_uploads_cancel, "cancel");
 
-/// Percent-decode a path segment, leaving an invalid sequence as-is.
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &value[i + 1..i + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Settles the quota permit and writes the request-log/history row when a
 /// passthrough response stream ends (or is dropped by a disconnect).
 /// Collects up to 256 KiB to read reported usage (embeddings etc.) without
@@ -3189,10 +3760,21 @@ async fn forward_single_provider_owned(
     method: reqwest::Method,
     ctx: PassthroughCtx,
 ) -> axum::response::Response {
-    forward_passthrough_attempt(state, provider, sub, bytes, content_type, method, ctx, Vec::new())
-        .await
+    forward_passthrough_attempt(
+        state,
+        provider,
+        sub,
+        bytes,
+        content_type,
+        method,
+        ctx,
+        Vec::new(),
+        None,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn forward_passthrough_attempt(
     state: Arc<AppState>,
     provider: String,
@@ -3202,6 +3784,10 @@ async fn forward_passthrough_attempt(
     method: reqwest::Method,
     ctx: PassthroughCtx,
     exclude: Vec<String>,
+    // BLOCK7: quota 429 a sibling already answered in this
+    // replay chain; local terminal reasons below return it
+    // instead of discarding it.
+    prior_quota: Option<PriorQuota>,
 ) -> axum::response::Response {
     let mut ctx = ctx;
     if ctx.routed_model.is_none() {
@@ -3220,6 +3806,10 @@ async fn forward_passthrough_attempt(
             | reqwest::Method::PUT
     ) || sub.ends_with("/cancel");
     let Some(entry) = state.registry.get(&provider) else {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 404, Default::default());
         return ApiError::unknown_provider(404, &provider).into_response();
     };
@@ -3294,6 +3884,10 @@ async fn forward_passthrough_attempt(
         (None, None, state.config.base_url_for(&state.registry, &provider))
     };
     let Some(base) = base else {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 500, Default::default());
         return ApiError::new(
             500,
@@ -3311,6 +3905,10 @@ async fn forward_passthrough_attempt(
         ) {
             Some(resolved) => resolved,
             None => {
+                if let Some(prior) = &prior_quota {
+                    ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+                    return prior_quota_response(prior, None);
+                }
                 ctx.log(&state, Some(&provider), None, 500, Default::default());
                 return ApiError::new(
                     500,
@@ -3328,6 +3926,10 @@ async fn forward_passthrough_attempt(
     // `api.tavily.com/v1/embeddings` with the account's credential,
     // is a guaranteed nonsense call against the operator's key.
     if base.contains('{') || base.contains('}') {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 500, Default::default());
         return ApiError::new(
             500,
@@ -3341,6 +3943,10 @@ async fn forward_passthrough_attempt(
     if (crate::search::SearchKind::for_provider(&provider).is_some() && sub != "search")
         || crate::oauth::is_subscription_provider(&provider)
     {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 400, Default::default());
         return ApiError::unsupported_param(&sub, "non-chat provider").into_response();
     }
@@ -3358,6 +3964,10 @@ async fn forward_passthrough_attempt(
         && !sub.starts_with("files")
         && !gemini_embeddings
     {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 400, Default::default());
         let mut error = ApiError::unsupported_param(&sub, entry.format.as_str());
         error.message = format!(
@@ -3396,6 +4006,10 @@ async fn forward_passthrough_attempt(
                 gemini_embedding_model = Some((model, batch));
             }
             Err(e) => {
+                if let Some(prior) = &prior_quota {
+                    ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+                    return prior_quota_response(prior, None);
+                }
                 ctx.log(&state, Some(&provider), None, e.status, Default::default());
                 return e.into_response();
             }
@@ -3412,6 +4026,10 @@ async fn forward_passthrough_attempt(
         && entry.auth_type == crate::registry::AuthType::ApiKey
         && !entry.is_local
     {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 404, Default::default());
         return ApiError::new(
             404,
@@ -3472,9 +4090,20 @@ async fn forward_passthrough_attempt(
     };
     let permit = match admit_passthrough(&state, &provider, &quota_key, ctx.est_tokens) {
         Ok(permit) => permit,
-        Err((retry_after_ms, limit)) => {
-            ctx.log(&state, Some(&provider), account_label, 429, Default::default());
-            return quota_denied_response(retry_after_ms, limit);
+        Err((retry_after_ms, limit, _quota_exhausted)) => {
+            ctx.log(
+                &state,
+                Some(&provider),
+                account_label,
+                prior_quota.as_ref().map(|prior| prior.status).unwrap_or(429),
+                Default::default(),
+            );
+            // BLOCK7: B exhausted/saturated locally; A's quota
+            // verdict names the terminal, earliest wait wins.
+            if let Some(prior) = &prior_quota {
+                return prior_quota_response(prior, Some(retry_after_ms));
+            }
+            return quota_denied_response(retry_after_ms, limit, retry_after_ms);
         }
     };
 
@@ -3503,6 +4132,10 @@ async fn forward_passthrough_attempt(
                     }
                     Err(e) => {
                         permit.release(0, 0);
+                        if let Some(prior) = &prior_quota {
+                            ctx.log(&state, Some(&provider), account_label.clone(), prior.status, Default::default());
+                            return prior_quota_response(prior, None);
+                        }
                         ctx.log(&state, Some(&provider), account_label, e.status, Default::default());
                         return e.into_response();
                     }
@@ -3524,6 +4157,10 @@ async fn forward_passthrough_attempt(
         // be dialled must not silently fall back to this host's real IP.
         Err(e) => {
             permit.release(0, 0);
+            if let Some(prior) = &prior_quota {
+                ctx.log(&state, Some(&provider), account_label.clone(), prior.status, Default::default());
+                return prior_quota_response(prior, None);
+            }
             ctx.log(&state, Some(&provider), account_label, e.status, Default::default());
             return e.into_response();
         }
@@ -3555,8 +4192,13 @@ async fn forward_passthrough_attempt(
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map(std::time::Duration::from_secs);
+                .and_then(|v| {
+                    crate::router::ratelimit::parse_retry_after(
+                        v,
+                        crate::router::quota::now_ms(),
+                    )
+                })
+                .map(std::time::Duration::from_millis);
             let circuit_key = if conn_id.is_empty() {
                 provider.clone()
             } else {
@@ -3578,6 +4220,27 @@ async fn forward_passthrough_attempt(
                 permit.release(0, 0);
                 let mut exclude = exclude;
                 exclude.push(conn_id.clone());
+                // BLOCK7/8: carry A's quota verdict (429, 402,
+                // quota-classified 403) into the sibling attempt;
+                // B's local terminal must not erase it. The 403
+                // body is read capped here — it is discarded on
+                // replay either way — to tell quota from a bare
+                // permission refusal.
+                let body_text = if status.as_u16() == 403 {
+                    r.text_capped(64 * 1024).await.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let prior_quota = if passthrough_quota_verdict(status.as_u16(), &body_text) {
+                    Some(merge_prior_quota(
+                        prior_quota,
+                        &provider,
+                        status.as_u16(),
+                        retry_after,
+                    ))
+                } else {
+                    prior_quota
+                };
                 return Box::pin(forward_passthrough_attempt(
                     state,
                     provider,
@@ -3587,6 +4250,7 @@ async fn forward_passthrough_attempt(
                     method,
                     ctx,
                     exclude,
+                    prior_quota,
                 ))
                 .await;
             }
@@ -3598,14 +4262,17 @@ async fn forward_passthrough_attempt(
                 .to_string();
             // Response fidelity: Retry-After, request id, download
             // filename and rate-limit headers used to be stripped.
-            let forward_response_headers: Vec<(String, String)> = r
+            let mut forward_response_headers: Vec<(String, String)> = r
                 .headers()
                 .iter()
                 .filter(|(name, _)| {
                     let name = name.as_str();
                     matches!(
                         name,
-                        "retry-after" | "x-request-id" | "content-disposition"
+                        "x-request-id"
+                            | "content-disposition"
+                            | "content-range"
+                            | "accept-ranges"
                     ) || name.starts_with("x-ratelimit-")
                         || name.starts_with("ratelimit-")
                 })
@@ -3616,6 +4283,9 @@ async fn forward_passthrough_attempt(
                         .map(|v| (name.to_string(), v.to_string()))
                 })
                 .collect();
+            if let Some(value) = passthrough_retry_after(status.as_u16(), retry_after) {
+                forward_response_headers.push(("retry-after".to_string(), value));
+            }
             if (gemini_embedding_model.is_some() || sub == "embeddings") && status.is_success() {
                     let idle = std::time::Duration::from_millis(
                         state.effective_timeouts().stream_idle_ms.max(1),
@@ -3771,8 +4441,27 @@ async fn forward_passthrough_attempt(
                     method,
                     ctx,
                     exclude,
+                    prior_quota,
                 ))
                 .await;
+            }
+            // BLOCK9: B died in connect/egress transport — the
+            // upstream never saw it, so A's proven quota
+            // verdict (status + earliest Retry-After) is the
+            // terminal, not B's 502. A dispatched transport
+            // failure (request may have reached upstream)
+            // still stands below.
+            if e.is_connect_phase() {
+                if let Some(prior) = &prior_quota {
+                    ctx.log(
+                        &state,
+                        Some(&provider),
+                        account_label,
+                        prior.status,
+                        Default::default(),
+                    );
+                    return prior_quota_response(prior, None);
+                }
             }
             ctx.log(&state, Some(&provider), account_label, 502, Default::default());
             ApiError::network_error(&e).into_response()
@@ -3782,6 +4471,432 @@ async fn forward_passthrough_attempt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn block5_search_terminal_429_always_carries_earliest_retry_after() {
+        // Matrix: upstream signal, local denial sooner, neither,
+        // and a non-429 verdict that must stay untouched.
+        let with_signal = |ms: u64| {
+            let mut error = super::ApiError::new(429, "search 429");
+            error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                retry_after_ms: Some(ms),
+                source: "retry-after".to_string(),
+                ..Default::default()
+            });
+            error
+        };
+        for (last, quota_ms, expected) in [
+            (Some(with_signal(120_000)), None, Some(120_000)),
+            (Some(with_signal(120_000)), Some(5_000), Some(5_000)),
+            (Some(super::ApiError::new(429, "bare")), Some(7_000), Some(7_000)),
+            (Some(super::ApiError::new(429, "bare")), None, Some(1_000)),
+            (Some(super::ApiError::new(500, "boom")), Some(5_000), None),
+        ] {
+            let error = super::search_terminal_error(last, false, quota_ms);
+            assert_eq!(
+                error.rate_limit.as_ref().and_then(|signal| signal.retry_after_ms),
+                expected,
+                "status {}",
+                error.status
+            );
+            if error.status == 429 {
+                let resp: axum::response::Response = error.into();
+                assert_eq!(
+                    resp.headers()
+                        .get(axum::http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    expected.map(|ms| (ms.div_ceil(1000)).to_string()).as_deref(),
+                );
+            }
+        }
+        let held = super::search_terminal_error(None, true, None);
+        assert_eq!(held.status, 503);
+        // Denial folding matrix: true quota outranks Busy in
+        // naming in either order; Retry-After is the earliest
+        // freeing lane; Busy alone still names itself.
+        for (denials, expected) in [
+            (vec![(5_000, "in-flight", false), (60_000, "rpm", true)], (60_000, "rpm", true)),
+            (vec![(60_000, "rpm", true), (5_000, "in-flight", false)], (60_000, "rpm", true)),
+            (vec![(5_000, "in-flight", false)], (5_000, "in-flight", false)),
+            (vec![(60_000, "rpm", true), (30_000, "tpd", true)], (30_000, "tpd", true)),
+        ] {
+            let mut slot = None;
+            let mut signal = None;
+            for denial in &denials {
+                super::note_search_denial(&mut slot, &mut signal, *denial);
+            }
+            assert_eq!(slot, Some(expected));
+            // Signal is the earliest freeing lane, busy included.
+            let earliest = denials.iter().map(|d| d.0).min();
+            assert_eq!(signal, earliest);
+        }
+        // Busy (in-flight) denial: still 429 + Retry-After, but
+        // it is saturation, not quota exhaustion (admit kind
+        // false, so the reserve stays locked).
+        for limit in ["in-flight", "rpm"] {
+            let resp = super::quota_denied_response(5_000, limit, 5_000);
+            assert_eq!(resp.status(), 429);
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("5")
+            );
+        }
+    }
+
+    #[test]
+    fn block6_search_earliest_wait_and_passthrough_zero_retry_after() {
+        // Naming stays quota, but Retry-After must not over-wait
+        // a busy sibling that frees sooner, in either order.
+        for denials in [
+            vec![(5_000, "in-flight", false), (60_000, "rpm", true)],
+            vec![(60_000, "rpm", true), (5_000, "in-flight", false)],
+        ] {
+            let mut slot = None;
+            let mut signal = None;
+            for denial in denials {
+                super::note_search_denial(&mut slot, &mut signal, denial);
+            }
+            assert_eq!(slot, Some((60_000, "rpm", true)), "quota names terminal");
+            assert_eq!(signal, Some(5_000), "earliest freeing lane is the wait");
+        }
+        // Passthrough 429 with a 0/unknown wait still carries
+        // Retry-After (floored to a beat), for quota and busy.
+        assert_eq!(super::passthrough_retry_after(429, None).as_deref(), Some("1"));
+        assert_eq!(
+            super::passthrough_retry_after(429, Some(std::time::Duration::ZERO)).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            super::passthrough_retry_after(429, Some(std::time::Duration::from_secs(30)))
+                .as_deref(),
+            Some("30")
+        );
+        assert_eq!(super::passthrough_retry_after(500, None), None);
+        for limit in ["rpm", "in-flight", "quota"] {
+            let resp = super::quota_denied_response(0, limit, 0);
+            assert_eq!(resp.status(), 429);
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("1"),
+                "{limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn block7_search_and_passthrough_quota_survives_terminal_reasons() {
+        // Search lane: A dispatched quota 429 (Retry-After
+        // 120s). B in {saturated, exhausted} folds as an
+        // admission denial without touching last_error; B in
+        // {no-credential/oauth, refresh} is a local error that
+        // must not overwrite A; B=no-account/circuit leaves A
+        // as the terminal verdict. Earliest wait wins.
+        let quota_a = || {
+            let mut error = super::ApiError::new(429, "search provider 'a' returned 429");
+            error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                retry_after_ms: Some(120_000),
+                source: "retry-after".to_string(),
+                ..Default::default()
+            });
+            error
+        };
+        for (label, denial, expected_wait) in [
+            ("saturated", Some((5_000, "in-flight", false)), 5_000),
+            ("exhausted", Some((60_000, "rpm", true)), 60_000),
+            ("no-account", None, 120_000),
+            ("circuit", None, 120_000),
+        ] {
+            let mut slot = None;
+            let mut signal = Some(120_000);
+            if let Some(denial) = denial {
+                super::note_search_denial(&mut slot, &mut signal, denial);
+            }
+            let error = super::search_terminal_error(Some(quota_a()), false, signal);
+            assert_eq!(error.status, 429, "{label}");
+            assert_eq!(
+                error
+                    .rate_limit
+                    .as_ref()
+                    .and_then(|signal| signal.retry_after_ms),
+                Some(expected_wait),
+                "{label}: earliest Retry-After survives"
+            );
+        }
+        for label in ["no-credential", "oauth-refresh"] {
+            let mut last_error = Some(quota_a());
+            super::note_search_local_error(
+                &mut last_error,
+                super::ApiError::new(401, label),
+            );
+            let error = super::search_terminal_error(last_error, false, Some(120_000));
+            assert_eq!(error.status, 429, "{label}: A stands over local B");
+            assert_eq!(
+                error
+                    .rate_limit
+                    .as_ref()
+                    .and_then(|signal| signal.retry_after_ms),
+                Some(120_000),
+                "{label}"
+            );
+        }
+        // Local error with nothing dispatched still stands.
+        let mut last_error = None;
+        super::note_search_local_error(
+            &mut last_error,
+            super::ApiError::new(401, "no credential"),
+        );
+        assert_eq!(last_error.map(|e| e.status), Some(401));
+
+        // Passthrough lane: prior quota A (120s) outranks every
+        // B local terminal; sooner B wait wins the header, and
+        // a second quota sibling merges to the earliest wait.
+        let prior = super::merge_prior_quota(
+            None,
+            "alpha",
+            429,
+            Some(std::time::Duration::from_secs(120)),
+        );
+        for (label, sooner, expected) in [
+            ("saturated", Some(5_000), "5"),
+            ("exhausted", Some(60_000), "60"),
+            ("no-credential", None, "120"),
+            ("no-account", None, "120"),
+            ("circuit", None, "120"),
+            ("oauth", None, "120"),
+            ("egress", None, "120"),
+        ] {
+            let resp = super::prior_quota_response(&prior, sooner);
+            assert_eq!(resp.status(), 429, "{label}");
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected),
+                "{label}"
+            );
+        }
+        let merged = super::merge_prior_quota(
+            Some(prior),
+            "alpha",
+            429,
+            Some(std::time::Duration::from_secs(30)),
+        );
+        assert_eq!(merged.retry_after_ms, Some(30_000));
+        // Unknown wait floors to a beat, never headerless.
+        let bare = super::merge_prior_quota(None, "alpha", 429, None);
+        let resp = super::prior_quota_response(&bare, None);
+        assert_eq!(
+            resp.headers()
+                .get(axum::http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+    }
+
+    #[test]
+    fn block8_passthrough_and_search_quota_verdict_matrix() {
+        // Passthrough carry classification: 429/402 by status,
+        // 403 only with a terminal-quota body, bare 403 never.
+        for (status, body, expected) in [
+            (429, "", true),
+            (402, "", true),
+            (402, "payment required", true),
+            (403, r#"{"error":{"code":"insufficient_quota"}}"#, true),
+            (403, r#"{"error":{"message":"credits exhausted"}}"#, true),
+            (403, r#"{"error":{"message":"forbidden"}}"#, false),
+            (403, "", false),
+            (401, r#"{"error":{"code":"insufficient_quota"}}"#, false),
+            (500, "quota exhausted", false),
+        ] {
+            assert_eq!(
+                super::passthrough_quota_verdict(status, body),
+                expected,
+                "{status} {body}"
+            );
+        }
+        // A 402/403 quota verdict keeps its own status over
+        // every B local terminal, earliest Retry-After wins,
+        // and a later sibling only shortens the wait.
+        for status in [402u16, 403] {
+            let prior = super::merge_prior_quota(
+                None,
+                "alpha",
+                status,
+                Some(std::time::Duration::from_secs(120)),
+            );
+            for label in ["oauth", "egress", "no-base", "unsupported", "saturated"] {
+                let resp = super::prior_quota_response(&prior, None);
+                assert_eq!(resp.status(), status, "{label}");
+                assert_eq!(
+                    resp.headers()
+                        .get(axum::http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("120"),
+                    "{label}"
+                );
+            }
+            let merged = super::merge_prior_quota(
+                Some(prior),
+                "beta",
+                429,
+                Some(std::time::Duration::from_secs(30)),
+            );
+            assert_eq!(merged.status, status, "earliest verdict stands");
+            assert_eq!(merged.retry_after_ms, Some(30_000), "earliest wait wins");
+        }
+        // Search: a 402 quota verdict carries the earliest
+        // Retry-After; a bare 403 promises no instant.
+        let mut quota402 = super::ApiError::new(402, "search provider 'a' returned 402");
+        quota402.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+            retry_after_ms: Some(120_000),
+            source: "retry-after".to_string(),
+            ..Default::default()
+        });
+        let error = super::search_terminal_error(Some(quota402), false, Some(30_000));
+        assert_eq!(error.status, 402);
+        assert_eq!(
+            error.rate_limit.and_then(|s| s.retry_after_ms),
+            Some(30_000)
+        );
+        let error = super::search_terminal_error(
+            Some(super::ApiError::new(403, "forbidden")),
+            false,
+            None,
+        );
+        assert_eq!(error.status, 403);
+        assert!(error.rate_limit.is_none());
+    }
+
+    #[test]
+    fn block9_search_403_quota_carried_and_connect_b_preserves_quota_a() {
+        // Search 403 classification: quota body carries,
+        // bare 403 stays permission (no quota flag, no wait).
+        for (body, expected) in [
+            (r#"{"error":{"code":"insufficient_quota"}}"#, true),
+            (r#"{"error":{"message":"credits exhausted"}}"#, true),
+            (r#"{"error":{"message":"forbidden"}}"#, false),
+            ("", false),
+        ] {
+            assert_eq!(super::passthrough_quota_verdict(403, body), expected, "{body}");
+        }
+        // Carried 403: quota_seen unlocks the reserve, the
+        // earliest Retry-After wins in either order, and the
+        // terminal keeps 403 with that wait.
+        for (prior_ms, signal_ms, expected_ms) in [
+            (Some(30_000u64), Some(120_000u64), 30_000u64),
+            (Some(120_000), Some(30_000), 30_000),
+            (None, Some(120_000), 120_000),
+        ] {
+            let mut quota_seen = false;
+            let mut quota_retry_after_ms = prior_ms;
+            let mut error =
+                super::ApiError::new(403, "search provider 'a' returned 403");
+            super::note_search_quota_verdict(
+                &mut quota_seen,
+                &mut quota_retry_after_ms,
+                &mut error,
+                signal_ms,
+            );
+            assert!(quota_seen, "quota 403 unlocks the reserve");
+            assert_eq!(quota_retry_after_ms, Some(expected_ms));
+            let terminal =
+                super::search_terminal_error(Some(error), false, quota_retry_after_ms);
+            assert_eq!(terminal.status, 403);
+            assert_eq!(
+                terminal.rate_limit.and_then(|s| s.retry_after_ms),
+                Some(expected_ms),
+                "earliest wait carried"
+            );
+        }
+        // Quota 403 with no known wait: still quota, promises
+        // no instant.
+        let mut quota_seen = false;
+        let mut quota_retry_after_ms = None;
+        let mut error = super::ApiError::new(403, "search provider 'a' returned 403");
+        super::note_search_quota_verdict(
+            &mut quota_seen,
+            &mut quota_retry_after_ms,
+            &mut error,
+            None,
+        );
+        assert!(quota_seen);
+        assert!(error.rate_limit.is_none());
+        // Connect/egress B (local-class) never overwrites
+        // search quota A (429 or carried 403).
+        for status in [429u16, 403] {
+            let mut quota_a =
+                super::ApiError::new(status, format!("search provider 'a' returned {status}"));
+            quota_a.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                retry_after_ms: Some(120_000),
+                source: "retry-after".to_string(),
+                ..Default::default()
+            });
+            for code in [
+                crate::upstream::executor::CONNECT_PHASE_CODE,
+                crate::upstream::egress::EGRESS_ERROR_CODE,
+                "egress_throttle",
+            ] {
+                let mut last_error = Some(quota_a.clone());
+                let mut transport = super::ApiError::new(502, "transport");
+                transport.code = code.to_string();
+                super::note_search_local_error(&mut last_error, transport);
+                let terminal =
+                    super::search_terminal_error(last_error, false, Some(120_000));
+                assert_eq!(terminal.status, status, "{code}: A stands");
+                assert_eq!(
+                    terminal.rate_limit.and_then(|s| s.retry_after_ms),
+                    Some(120_000),
+                    "{code}"
+                );
+            }
+        }
+        // Passthrough: prior quota A outranks a terminal
+        // connect/egress B, keeping A's status and wait.
+        for status in [429u16, 402, 403] {
+            let prior = super::merge_prior_quota(
+                None,
+                "alpha",
+                status,
+                Some(std::time::Duration::from_secs(120)),
+            );
+            let resp = super::prior_quota_response(&prior, None);
+            assert_eq!(resp.status(), status);
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("120")
+            );
+        }
+    }
+
+    #[test]
+    fn valid_resource_id_never_panics_on_multibyte_after_percent() {
+        assert!(super::valid_resource_id("%a\u{e9}").is_some());
+        assert!(super::valid_resource_id("%\u{e9}x").is_some());
+        assert_eq!(super::valid_resource_id("a%2Fb"), None);
+    }
+
+    #[test]
+    fn moderations_accepts_multimodal_input() {
+        assert!(super::validate_aux_body(
+            "moderations",
+            &serde_json::json!({"input": [
+                {"type": "text", "text": "hello"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
+            ]})
+        )
+        .is_ok());
+        assert!(super::validate_aux_body(
+            "moderations",
+            &serde_json::json!({"input": [{"type": "image_url", "image_url": {}}]})
+        )
+        .is_err());
+    }
+
     #[test]
     fn embeddings_shape_validation_rejects_chat_completion() {
         assert!(super::valid_embeddings_response(&serde_json::json!({
@@ -3852,16 +4967,16 @@ mod tests {
             &search_candidate("tavily-search"),
             "tavily"
         ));
-        let admitted = admit_search_candidates(
+        // Deny-whole: one member outside the provider list refuses
+        // the whole route, never narrows to the allowed member.
+        assert!(admit_search_candidates(
             &state,
             &headers,
             vec![alpha, search_candidate("tavily-search")],
             true,
             "search/auto",
         )
-        .unwrap();
-        assert_eq!(admitted.len(), 1);
-        assert_eq!(admitted[0].provider, "tavily-search");
+        .is_err());
         // Combo/scoped admission accepts either identity spelling.
         assert_eq!(
             admit_search_candidates(
@@ -3956,6 +5071,60 @@ mod tests {
         headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", key.key).parse().unwrap());
         assert!(!super::scope_allows(&state, &headers, "openai", Some("gpt-x")));
         assert!(super::scope_allows(&state, &headers, "anthropic", Some("gpt-x")));
+    }
+
+    #[test]
+    fn bare_search_entry_admits_no_search_sibling_route() {
+        // Header-named, body-named and passthrough search all judge
+        // `search_provider_scope_allows`: a bare `search` entry (or a
+        // bare native-model entry) admits none of them; the
+        // qualified grant admits exactly its provider, any spelling.
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let headers_for = |models: Vec<&str>| {
+            let key = state
+                .api_keys
+                .try_create_scoped(
+                    "scoped",
+                    "user",
+                    Some("restricted"),
+                    models.into_iter().map(str::to_string).collect(),
+                    vec![],
+                    vec![],
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {}", key.key).parse().unwrap(),
+            );
+            headers
+        };
+        for models in [vec!["search"], vec!["advanced"], vec!["auto"]] {
+            let headers = headers_for(models);
+            assert!(
+                !super::search_provider_scope_allows(&state, &headers, "tavily"),
+                "bare entry must not admit tavily search"
+            );
+        }
+        let headers = headers_for(vec!["tavily/search"]);
+        assert!(super::search_provider_scope_allows(&state, &headers, "tavily"));
+        assert!(super::search_provider_scope_allows(&state, &headers, "TAVILY"));
+        assert!(!super::search_provider_scope_allows(&state, &headers, "exa"));
+        assert!(search_candidate_matches_provider(
+            &search_candidate("tavily-search"),
+            "Tavily"
+        ));
     }
 
     #[test]
@@ -4066,6 +5235,15 @@ mod tests {
                 ..Default::default()
             });
         };
+        let combo_unchecked = |name: &str, targets: Vec<ComboTarget>| {
+            state.combos.seed_unchecked_for_tests(ManagedCombo {
+                id: format!("combo_{name}"),
+                name: name.into(),
+                targets,
+                enabled: true,
+                ..Default::default()
+            });
+        };
         let ids = |name: &str| {
             search_combo_candidates(&state, name)
                 .unwrap_or_else(|| panic!("{name} is a combo"))
@@ -4123,7 +5301,9 @@ mod tests {
         ]);
         assert_eq!(ids("hidden-step"), vec![("conn-e1".to_string(), false)]);
 
-        combo("scheduled", vec![
+        // Empty-window schedule is a legacy stored shape write
+        // validation now rejects; routing must still exclude it.
+        combo_unchecked("scheduled", vec![
             ComboTarget {
                 schedule: Some(crate::router::schedule::TargetSchedule {
                     timezone: "UTC".into(),
@@ -4137,9 +5317,38 @@ mod tests {
         assert_eq!(ids("scheduled"), vec![("conn-e1".to_string(), false)]);
 
         // Cycles terminate and still field the reachable leaf.
-        combo("cycle-a", vec![step("cycle-b")]);
-        combo("cycle-b", vec![step("cycle-a"), step("exa/search")]);
+        combo_unchecked("cycle-a", vec![step("cycle-b")]);
+        combo_unchecked("cycle-b", vec![step("cycle-a"), step("exa/search")]);
         assert_eq!(ids("cycle-a"), vec![("conn-e1".to_string(), false)]);
+
+        // Innermost wins, independently per kind, exactly as chat
+        // dispatch: inner pin B under outer pin A serves B (not
+        // nobody); inner subset [t2] under outer subset [t1]
+        // serves t2 (not the empty intersection).
+        combo("inner-pinned", vec![ComboTarget {
+            connection_id: Some("conn-t2".into()),
+            ..step("tavily/search")
+        }]);
+        combo_unchecked("outer-pinned", vec![ComboTarget {
+            connection_id: Some("conn-t1".into()),
+            ..step("inner-pinned")
+        }]);
+        assert_eq!(ids("outer-pinned"), vec![("conn-t2".to_string(), false)]);
+        combo("inner-subset", vec![ComboTarget {
+            allowed_connection_ids: vec!["conn-t2".into()],
+            ..step("tavily/search")
+        }]);
+        combo_unchecked("outer-subset", vec![ComboTarget {
+            allowed_connection_ids: vec!["conn-t1".into()],
+            ..step("inner-subset")
+        }]);
+        assert_eq!(ids("outer-subset"), vec![("conn-t2".to_string(), false)]);
+        // Pin and subset from different levels both apply.
+        combo_unchecked("outer-pin-inner-subset", vec![ComboTarget {
+            connection_id: Some("conn-t1".into()),
+            ..step("inner-subset")
+        }]);
+        assert!(ids("outer-pin-inner-subset").is_empty());
 
         assert!(search_combo_candidates(&state, "not-a-combo").is_none());
     }

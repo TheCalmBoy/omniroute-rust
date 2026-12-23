@@ -1,0 +1,6 @@
+# Single toolchain pin. CI (ci.yml, tauri-gui.yml) and the
+# Containerfile must name the same version; tools/check_toolchain_pins.py
+# (supply_chain CI job) fails when they drift.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

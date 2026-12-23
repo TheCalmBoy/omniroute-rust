@@ -15,6 +15,11 @@ post_install() {
 }
 
 post_upgrade() {
+  if [ -n "$2" ] && [ "$(vercmp "$1" "$2")" -lt 0 ]; then
+    echo "==> omniroute-rust downgraded. Downgrade omniroute-rust-gui"
+    echo "    to the same version too; the GUI exact-pins its"
+    echo "    gateway build."
+  fi
   echo "==> omniroute-rust upgraded. A running gateway keeps executing"
   echo "    the old binary until restarted:"
   echo "      systemctl --user restart omniroute-rust"
