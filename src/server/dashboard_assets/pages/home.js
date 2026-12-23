@@ -665,7 +665,7 @@ function Overview() {
           : html`
             <${Kpi} icon="compare_arrows" label="Requests / min"
               value=${(live15.floor ? '≥' : '') + (live15.req < 10 ? live15.req.toFixed(1) : fmtCompact(Math.round(live15.req)))}
-              sub=${`avg over last 15 min · ${fmtExact(live15.rows)} requests`} />
+              sub=${`avg over last 15 min · ${fmtExact(live15.rows)} request${live15.rows===1?'':'s'}`} />
             <${Kpi} icon="token" label="Tokens / min"
               value=${(live15.floor ? '≥' : '') + fmtCompact(Math.round(live15.tok))}
               title=${fmtExact(Math.round(live15.tok))}

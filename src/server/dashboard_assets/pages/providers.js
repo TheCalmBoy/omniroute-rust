@@ -122,7 +122,7 @@
 .pv2-acct .pv2-acts{margin-top:auto;border-top:1px solid var(--table-cell-border);padding-top:12px;justify-content:flex-start;flex-wrap:wrap;gap:3px;min-width:0;align-items:center}
 .pv2-acct .pv2-acts .ui-btn{padding:0 6px;flex:0 0 auto;border-radius:8px;font-size:12.5px} .pv2-acct .pv2-acts .ui-iconbtn{flex:0 0 auto;width:24px;min-width:24px;height:28px;border-radius:8px}
 .pv2-acct .ui-switch{margin-left:auto;gap:5px;font-size:12.5px;color:var(--color-text-muted);white-space:nowrap}
-.pv2-acct .ui-switch input{width:34px;height:19px;flex:none} .pv2-acct .ui-switch input::after{width:13px;height:13px} .pv2-acct .ui-switch input:checked::after{transform:translateX(15px)} .pv2-acct .ui-switch input:checked{background:#249e5f;border-color:#249e5f} .pv2-acct .ui-switch input:checked::after{background:#fff}
+.pv2-acct .ui-switch input{width:38px;height:24px;flex:none} .pv2-acct .ui-switch input::after{width:13px;height:13px} .pv2-acct .ui-switch input:checked::after{transform:translateX(15px)} .pv2-acct .ui-switch input:checked{background:#249e5f;border-color:#249e5f} .pv2-acct .ui-switch input:checked::after{background:#fff}
 .pv2-acct .pv2-actspace{flex:1 1 8px}
 @media(max-width:560px){.pv2-acct .ui-switch .pv2-enlabel{display:none}.pv2-acct .pv2-acts{gap:3px}.pv2-acct .pv2-acts .ui-btn{padding:0 5px;font-size:12px}.pv2-acct .pv2-acts .ui-iconbtn{width:24px;min-width:24px}}
 .pv2-acct.sel{border-color:var(--color-primary);background:rgba(229,172,130,.06)}
@@ -1019,8 +1019,8 @@
         try { history.pushState(null, '', '/dashboard/providers'); } catch (e) {} };
       const nokey = data.conns.filter((c) => rowStatus(c, meta(c.provider)).k === 'nokey').length;
       const sub = data.loading && !data.conns.length ? 'Loading accounts…' : data.error ? 'Accounts unavailable'
-        : [groups.length + ' configured providers', data.conns.length + ' accounts',
-           data.modelCount ? data.modelCount + ' models routable' : '',
+        : [groups.length + ' configured provider' + (groups.length===1?'':'s'), data.conns.length + ' account' + (data.conns.length===1?'':'s'),
+           data.modelCount ? data.modelCount + ' model' + (data.modelCount===1?'':'s') + ' routable' : '',
            nokey ? nokey + ' without a credential' : ''].filter(Boolean).join(' · ');
       const clearF = () => { setFilt({ cat:'', media:'', model:'', free:false }); };
       useEffect(() => { if (!pop) return;

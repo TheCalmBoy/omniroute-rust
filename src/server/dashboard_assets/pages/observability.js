@@ -71,7 +71,7 @@
 .lg-chip { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; max-width: 100%; padding: 2px 4px 2px 8px; border: 1px solid var(--color-border); border-radius: 999px; background: var(--color-bg-alt); font-size: var(--fs-2); }
 .lg-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lg-chip button { flex: 0 0 auto; }
-.lg-chip button { display: inline-flex; background: none; border: 0; cursor: pointer; color: var(--color-text-muted); padding: 2px; border-radius: 999px; }
+.lg-chip button { min-width:24px;min-height:24px;align-items:center;justify-content:center;display: inline-flex; background: none; border: 0; cursor: pointer; color: var(--color-text-muted); padding: 2px; border-radius: 999px; }
 .lg-chip button:hover { color: var(--color-text-main); }
 .lg-chip .material-symbols-outlined { font-size: 14px; }
 .lg-new { align-self: center; margin: var(--sp-2) auto 0; }

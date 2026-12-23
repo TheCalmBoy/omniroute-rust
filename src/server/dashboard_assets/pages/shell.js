@@ -833,6 +833,7 @@ html[data-density="compact"] .ui-tbl tbody td { padding-left: 8px; padding-right
       empty.className = 'shell-pal-empty';
       empty.textContent = 'No page matches “' + q + '”';
       list.appendChild(empty);
+      pal.querySelector('#shell-pal-input').removeAttribute('aria-activedescendant');
       count.textContent = '0 / ' + all.length;
       return;
     }
