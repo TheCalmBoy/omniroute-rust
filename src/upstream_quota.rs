@@ -1761,15 +1761,12 @@ async fn refresh_all_scoped(state: &crate::state::AppState, admin_triggered: boo
     let now = crate::usage_probe::now_ms();
     let targets = targets(state, admin_triggered);
     let results: Vec<(Target, Option<FetchOutcome>)> =
-        stream::iter(targets.into_iter().map(|target| {
-            let state = state;
-            async move {
-                if admin_triggered && !admin_target_still_allowed(state, &target) {
-                    return (target, None);
-                }
-                let outcome = fetch_one(state, &target, now, admin_triggered).await;
-                (target, Some(outcome))
+        stream::iter(targets.into_iter().map(|target| async move {
+            if admin_triggered && !admin_target_still_allowed(state, &target) {
+                return (target, None);
             }
+            let outcome = fetch_one(state, &target, now, admin_triggered).await;
+            (target, Some(outcome))
         }))
         .buffer_unordered(REFRESH_CONCURRENCY)
         .collect()
