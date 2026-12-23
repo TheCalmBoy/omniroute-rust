@@ -207,7 +207,7 @@ jobs:
           PKGREL_INPUT: ${{ inputs.pkgrel || '1' }}
         run: |
           # workflow_dispatch input reaches shell only through env,
-          # never ${{ }} interpolation in run: (script injection),
+          # never expression interpolation in run: (script injection),
           # and must be an Arch pkgrel before it is baked anywhere.
           if [[ ! "$PKGREL_INPUT" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]]; then
             echo "invalid pkgrel input: $PKGREL_INPUT" >&2
@@ -317,7 +317,7 @@ jobs:
           PKGREL_INPUT: ${{ inputs.pkgrel || '1' }}
         run: |
           # workflow_dispatch input reaches shell only through env,
-          # never ${{ }} interpolation in run: (script injection),
+          # never expression interpolation in run: (script injection),
           # and must be an Arch pkgrel before it is baked anywhere.
           if [[ ! "$PKGREL_INPUT" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]]; then
             echo "invalid pkgrel input: $PKGREL_INPUT" >&2
