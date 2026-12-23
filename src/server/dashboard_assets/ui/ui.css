@@ -1055,6 +1055,16 @@ html[data-theme="light"][data-accent="red"] .ui-select {
    from inside a secret dialog was hidden behind its own scrim at z-70. */
 #toast { z-index: 300; }
 
+/* ── target-size floor (Roxy cycle 4): row actions 32px, nothing
+   interactive under 24px on fine pointers either ─────────────────── */
+.ui-seg button { min-height: 32px; }
+button.ui-chip, button.ui-badge { min-height: 32px; cursor: pointer; }
+.ui-row-actions button, .row-actions button { min-height: 32px; min-width: 32px; }
+label:has(> input[type="checkbox"]):not(.ui-switch):not(.ui-toggle),
+label:has(> input[type="radio"]) { min-height: 32px; }
+.ui-search { min-height: 32px; }
+.ui-cselect-item { min-height: 32px; }
+
 /* Coarse pointers: mouse-sized targets become touch-sized; desktop
    density unchanged. The first version of this block silently missed most
    of what it targeted: `.ui-btn-sm` is not a class (it is `.ui-btn.sm`),
@@ -1127,12 +1137,3 @@ html[data-theme="light"][data-accent="red"] .ui-select {
   .ui-page .ui-page { padding-left: 0; padding-right: 0; }
 }
 
-/* ── target-size floor (Roxy cycle 4): row actions 32px, nothing
-   interactive under 24px on fine pointers either ─────────────────── */
-.ui-seg button { min-height: 32px; }
-button.ui-chip, button.ui-badge { min-height: 32px; cursor: pointer; }
-.ui-row-actions button, .row-actions button { min-height: 32px; min-width: 32px; }
-label:has(> input[type="checkbox"]):not(.ui-switch):not(.ui-toggle),
-label:has(> input[type="radio"]) { min-height: 32px; }
-.ui-search { min-height: 32px; }
-.ui-cselect-item { min-height: 32px; }

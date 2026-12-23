@@ -2218,20 +2218,17 @@ label.keys-opt {
     const url = rootUrl + (e.path || '');
     const models = e.models == null || !Number.isFinite(Number(e.models))
       ? null : Number(e.models);
-    // The catalogue count is not always models: for media/search schemes the
-    // server counts connected providers that offer the capability.
-    const providerCounted = ['search', 'embeddings', 'images-generations', 'images-edits',
-      'images-upscale', 'videos', 'videos-generations', 'music-generations',
-      'audio-transcriptions', 'audio-translations', 'audio-speech',
-      'speech-to-text', 'text-to-speech', 'ocr'].includes(e.id);
+    // Backend counts are measured model counts for every endpoint
+    // (kind/input/output per connected visible model); only
+    // batches/files report a hard 0 instead of a measurement.
     let meta = '';
     let unservable = false;
     if (e.id === 'search') {
       desc = 'POST a query, or use model search/auto in chat.';
-      meta = models == null ? 'Search provider count not reported.'
+      meta = models == null ? 'Search model count not reported.'
         : models > 0
-          ? fmtInt(models) + (models === 1 ? ' search provider connected' : ' search providers connected')
-          : 'No search provider connected yet — connect one on Providers first.';
+          ? fmtInt(models) + (models === 1 ? ' search model routable' : ' search models routable')
+          : 'No search model routable yet — connect a search provider on Providers first.';
       unservable = models === 0;
     } else if (e.id === 'count-tokens') {
       meta = models == null
@@ -2239,17 +2236,15 @@ label.keys-opt {
         : 'Counts tokens for the same ' + fmtInt(models) + ' chat model ids — not a separate model pool.';
       unservable = models === 0;
     } else if (models == null) {
-      meta = (providerCounted ? 'Provider' : 'Model') + ' count not reported — availability unknown.';
+      meta = 'Model count not reported — availability unknown.';
     } else if (models > 0) {
-      meta = fmtInt(models) + ' ' + (providerCounted
-        ? (models === 1 ? 'connected provider can serve this' : 'connected providers can serve this')
-        : cw('models', 'models') + ' routable');
-    } else if (['ocr', 'rerank', 'moderations', 'batches', 'files'].includes(e.id)) {
+      meta = fmtInt(models) + ' ' + (models === 1 ? 'model' : cw('models', 'models')) + ' routable';
+    } else if (['batches', 'files'].includes(e.id)) {
       // Backend reports a hard-coded 0 for these, not a measured
       // count — do not present it as "nothing can serve this".
-      meta = 'Serving providers are not counted for this endpoint — availability unknown.';
+      meta = 'Models are not counted for this endpoint — availability unknown.';
     } else {
-      meta = 'No connected provider can serve this yet — the route exists, requests will fail until one is connected.';
+      meta = 'No routable model can serve this yet — the route exists, requests will fail until one is connected.';
       unservable = true;
     }
     return `<article class="keys-epcard${unservable ? ' is-unservable' : ''}" data-ep="${esc(e.id)}">

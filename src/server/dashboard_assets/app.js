@@ -4598,7 +4598,8 @@ PAGES.playground = {
       const mods = arr(m.modalities).length ? arr(m.modalities) : arr(m.input);
       if (mods.length) parts.push('input: ' + mods.map(String).join('+'));
       if (window.modelTagLabel) { const tl = window.modelTagLabel(m); if (tl) parts.push(tl); }
-      if (m.free || m.freeLane) parts.push('built-in free lane — your prompt goes to that provider, not a local test');
+      if (m.freeLane) parts.push('built-in free lane — your prompt goes to that provider, not a local test');
+      else if (m.free) parts.push('free model');
       if (m.isCombo) parts.push('combo — routes across providers, served-by shown after send');
       if (m.api) parts.push(String(m.api) + ' format');
       return parts.join(' · ');
@@ -4651,13 +4652,14 @@ PAGES.playground = {
         const mockish = (m) => /(^|[-_/])(mock|test|echo|error|400|500)([-_/]|$)/i.test(m.id);
         const pick = (wanted && models.find((m) => m.id === wanted))
           || models.find((m) => m.isCombo)
-          || models.find((m) => (m.free || m.freeLane) && !mockish(m))
+          || models.find((m) => m.freeLane && !mockish(m))
+          || models.find((m) => m.free && !mockish(m))
           || models.find((m) => !mockish(m))
           || models[0];
         if (pick) {
           modelSel.value = pick.id;
           pickNote = 'default: ' + pick.id + (pick.isCombo ? ' (combo)'
-            : (pick.free || pick.freeLane) ? ' (built-in free lane)' : '');
+            : pick.freeLane ? ' (built-in free lane)' : pick.free ? ' (free)' : '');
         }
       } catch (e) {}
       drawCaps();
@@ -4665,7 +4667,7 @@ PAGES.playground = {
       drawCaps();
       syncSend();
       const nCombos = models.filter((m) => m.isCombo).length;
-      const nFree = models.filter((m) => !m.isCombo && (m.free || m.freeLane)).length;
+      const nFree = models.filter((m) => !m.isCombo && m.freeLane).length;
       $('pg-summary').textContent = models.length
         ? `${models.length} model ids (${nCombos} combos · ${nFree} built-in free lane · ${models.length - nCombos - nFree} provider models)${pickNote ? ' · ' + pickNote : ''}`
         : '—';

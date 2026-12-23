@@ -227,3 +227,53 @@ fn backend_ask_fields_are_consumed_not_rederived() {
     assert!(QUOTA_JS.contains("statedRemaining: Array.isArray(a.statedRemaining)"));
     assert!(QUOTA_JS.contains("'provider stated'"));
 }
+
+#[test]
+fn oauth_paste_parses_code_and_never_burns_flow_on_malformed() {
+    // B2: backend reads only `code` and consumes the pending flow
+    // before exchanging — a pasted callback URL must be parsed (and
+    // state-checked) client-side, malformed pastes never POST.
+    assert!(PROVIDERS_JS.contains("const parsePaste = (paste) => {"));
+    assert!(PROVIDERS_JS.contains("params.get('code')"));
+    assert!(PROVIDERS_JS.contains("st8 !== expectedState.current"));
+    assert!(PROVIDERS_JS.contains("code:parsed.code"));
+    assert!(!PROVIDERS_JS.contains("body.callbackUrl"));
+    assert!(!PROVIDERS_JS.contains("{ connectionId:connId, code:paste }"));
+}
+
+#[test]
+fn oauth_drawer_can_set_authorize_url() {
+    // B3: catalog OAuth providers 422 without
+    // oauth.providerSpecificData.authorizeUrl — the drawer must be
+    // able to set the field its own error copy names.
+    assert!(PROVIDERS_JS.contains("meta2.authorizeUrl = f.authorizeUrl.trim()"));
+    assert!(PROVIDERS_JS.contains("id=\"pv2-oa-authorize\" label=\"Authorize URL\""));
+}
+
+#[test]
+fn endpoint_cards_use_measured_model_counts() {
+    // B4: counts are measured models now; only batches/files are
+    // uncounted. No provider-count wording may remain.
+    assert!(KEYS_JS.contains("['batches', 'files'].includes(e.id)"));
+    assert!(KEYS_JS.contains("' search models routable'"));
+    assert!(!KEYS_JS.contains("search providers connected"));
+    assert!(!KEYS_JS.contains("connected providers can serve this"));
+    assert!(!KEYS_JS.contains("'ocr', 'rerank', 'moderations', 'batches', 'files'"));
+}
+
+#[test]
+fn coarse_pointer_floor_wins_cascade_and_picker_fetches_candidates() {
+    // 32px floor must precede the coarse block or it defeats 40px.
+    let floor = UI_CSS.find("target-size floor").expect("floor block");
+    let coarse = UI_CSS.find("@media (pointer: coarse)").expect("coarse block");
+    assert!(floor < coarse, "32px floor after coarse block defeats 40px targets");
+    // Test picker reads candidates from /{id}/models, not the list row.
+    assert!(PROVIDERS_JS.contains("encodeURIComponent(c.id) + '/models'"));
+    assert!(PROVIDERS_JS.contains("mapCandidates(v && v.messageCandidates)"));
+    assert!(!PROVIDERS_JS.contains("arr(c.messageCandidates)"));
+    assert!(!PROVIDERS_JS.contains("c.defaultMessageModel"));
+    // Playground: only freeLane is the built-in lane, free is just free.
+    assert!(APP_JS.contains("if (m.freeLane) parts.push('built-in free lane"));
+    assert!(!APP_JS.contains("(m.free || m.freeLane) parts.push"));
+    assert!(APP_JS.contains("!m.isCombo && m.freeLane"));
+}

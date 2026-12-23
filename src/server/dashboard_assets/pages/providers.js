@@ -885,29 +885,41 @@
         say((c.name || c.id) + ' ' + (m === 'key' ? 'Test key: ' : 'Test with message: ')
           + r.text, r.ok);
         load(); });
-      // Candidate models for the message picker: this account's own
-      // models first, free ones first (cheapest known = free), then
-      // the provider's routable list. Default = first candidate.
-      const testCandidates = (c) => { const backend = arr(c.messageCandidates)
-          .map((x) => ({ model:String((x && x.model) || x || '').trim(),
-            free:!!(x && x.free), own:true, source:(x && x.source) || '' }))
-          .filter((x) => x.model);
-        if (backend.length) return backend;
+      // Candidate models for the message picker come from the backend
+      // seam on GET /{id}/models (messageCandidates/defaultMessageModel,
+      // cheapest/free first) — the connection list never carries them.
+      // Fallback if that fetch fails: only models on this account
+      // (manual + synced), never directory-only models it may not serve.
+      const mapCandidates = (list) => arr(list)
+        .map((x) => ({ model:String((x && x.model) || x || '').trim(),
+          free:!!(x && x.free), own:true, source:(x && x.source) || '' }))
+        .filter((x) => x.model);
+      const ownCandidates = (c) => {
         const freeIds = new Set(arr(data.models)
           .filter((x) => x && x.provider === c.provider && (x.free || x.freeLane))
           .map((x) => x.name || String(x.id || '').split('/').slice(1).join('/')));
         const seen = new Set(); const out = [];
-        const push = (m, own) => { const v = String(m || '').trim();
+        const push = (m) => { const v = String(m || '').trim();
           if (v && !seen.has(v)) { seen.add(v);
-            out.push({ model:v, free:freeIds.has(v) || /(:free|-free)$/.test(v), own:!!own }); } };
-        cModels(c).forEach((m) => push(m, true));
-        arr(c.syncedModels || c.synced_models).forEach((m) => push(m, true));
-        arr(meta(c.provider).models).forEach((m) => push(m, false));
-        arr(data.models).filter((x) => x && x.provider === c.provider)
-          .forEach((x) => push(x.name || String(x.id || '').split('/').slice(1).join('/'), false));
-        return out.sort((a, b) => (b.free - a.free) || (b.own - a.own)
-          || a.model.localeCompare(b.model)); };
-      const [testPick, setTestPick] = useState(null); // {conn, model} picker drawer
+            out.push({ model:v, free:freeIds.has(v) || /(:free|-free)$/.test(v), own:true }); } };
+        cModels(c).forEach(push);
+        arr(c.syncedModels || c.synced_models).forEach(push);
+        return out.sort((a, b) => (b.free - a.free) || a.model.localeCompare(b.model)); };
+      const [testPick, setTestPick] = useState(null); // {conn, model, cand, loading, note}
+      const openTestPick = async (c) => {
+        setTestPick({ conn:c, model:'', cand:[], loading:true, note:'' });
+        let cand = []; let def = ''; let note = '';
+        try {
+          const v = checked(await api('/v1/provider-connections/'
+            + encodeURIComponent(c.id) + '/models', { cache:false }));
+          cand = mapCandidates(v && v.messageCandidates);
+          def = String((v && v.defaultMessageModel) || '');
+        } catch (e) { note = 'Could not load the gateway candidate list — showing only models on this account.'; }
+        if (!cand.length) cand = ownCandidates(c);
+        const model = (cand.some((x) => x.model === def) && def)
+          || (cand[0] && cand[0].model) || '';
+        setTestPick((x) => (x && x.conn.id === c.id
+          ? { conn:c, model, cand, loading:false, note } : x)); };
       // Split button: main = Test key (no message); caret = dropdown
       // with the one message-sending option, labelled as such.
       const TestSplit = ({ c }) => { const [open, setOpen] = useState(false);
@@ -922,9 +934,7 @@
             title="More tests" onClick=${() => setOpen(!open)}>
             <${Icon} name="arrow_drop_down" /></button>
           ${open && html`<span class="pv2-pop" role="menu" style="width:260px;top:auto;bottom:calc(100% + 6px);left:0">
-            <${Button} variant="ghost" sm onClick=${() => { setOpen(false);
-              const cand = testCandidates(c);
-              setTestPick({ conn:c, model:c.defaultMessageModel || (cand[0] && cand[0].model) || '' }); }}>
+            <${Button} variant="ghost" sm onClick=${() => { setOpen(false); openTestPick(c); }}>
               Test with message…<//>
             <span class="ui-small ui-muted">Sends one minimal 1-token message to a model you choose — may count against quota. Test key above sends nothing.</span>
           </span>`}
@@ -1241,31 +1251,33 @@
               ${fails.map(trow)}${passes.map(trow)}
             </div>` : html`<${Empty} icon="info" text="No account was tested." />`}
           </div><//>`; })()}
-        ${testPick && (() => { const c = testPick.conn; const cand = testCandidates(c);
+        ${testPick && (() => { const c = testPick.conn; const cand = testPick.cand || [];
           const chosen = cand.find((x) => x.model === testPick.model);
           return html`<${Drawer} open title=${'Test with message — ' + (c.name || c.id)}
             onClose=${() => setTestPick(null)}
             footer=${html`<${Button} variant="ghost" onClick=${() => setTestPick(null)}>Cancel<//>
-              <${Button} variant="primary" disabled=${!testPick.model.trim() || busy === 'test' + c.id}
+              <${Button} variant="primary" disabled=${testPick.loading || !testPick.model.trim() || busy === 'test' + c.id}
                 onClick=${() => { const m = testPick.model.trim(); setTestPick(null);
                   testConn(c, 'message', m); }}>Send 1-token test<//>`}>
             <div class="pv2-stack">
               <p class="ui-small" style="margin:0">This sends <b>one minimal message (1 token)</b>
                 through this account to the model below. It may count against that
                 model's quota. The plain <b>Test key</b> button sends no message at all.</p>
-              ${cand.length ? html`<${Field} id="pv2-test-model" label="Model to probe"
+              ${testPick.loading ? html`<p class="ui-small ui-muted" role="status" style="margin:0">Loading candidate models for this account…</p>`
+              : cand.length ? html`<${Field} id="pv2-test-model" label="Model to probe"
                   help=${chosen && chosen.free
                     ? 'Default is the cheapest free model we know for this account.'
                     : 'No free model is known for this account, so the default is its first listed model — pick another if you prefer.'}>
                   <select class="ui-select" id="pv2-test-model" value=${testPick.model}
-                    onChange=${(e) => setTestPick({ conn:c, model:e.currentTarget.value })}>
+                    onChange=${(e) => setTestPick({ ...testPick, model:e.currentTarget.value })}>
                     ${cand.map((x) => html`<option value=${x.model}>${x.model}${x.free ? ' · free' : ''}${x.own ? ' · on this account' : ' · directory only, may not be on this account'}</option>`)}
                   </select><//>`
                 : html`<${Field} id="pv2-test-model" label="Model to probe"
                     help="No candidate models are known for this account yet — type one it can serve, or sync its models first. A model it cannot serve proves nothing about the key.">
                     <input class="ui-input" id="pv2-test-model" value=${testPick.model}
                       placeholder="model id" spellcheck="false"
-                      onInput=${(e) => setTestPick({ conn:c, model:e.currentTarget.value })} /><//>`}
+                      onInput=${(e) => setTestPick({ ...testPick, model:e.currentTarget.value })} /><//>`}
+              ${testPick.note && html`<p class="ui-small ui-muted" role="status" style="margin:0">${testPick.note}</p>`}
               <p class="ui-small ui-muted" style="margin:0">Reading the result: <b>proven</b> = a
                 model answered; <b>key rejected</b> = 401/403; <b>valid, quota hit</b> = 429;
                 <b>inconclusive</b> = no candidate proved it either way.</p>
@@ -3327,7 +3339,11 @@
         const grp = groups.find((g) => g.id === dr.provider);
         const existing = dr.conn || (grp && (grp.conns.find((c) => !hasCredential(c)) || grp.conns[0])) || null;
         const [connId, setConnId] = useState(existing ? existing.id : '');
-        const [f, setF] = useState({ clientId:'', clientSecret:'', tokenUrl:'', scope:'', paste:'' });
+        const [f, setF] = useState({ clientId:(existing && oauthOf(existing) && oauthOf(existing).clientId) || '',
+          clientSecret:'', authorizeUrl:'',
+          tokenUrl:(existing && oauthOf(existing) && oauthOf(existing).tokenUrl) || '',
+          scope:'', paste:'' });
+        const expectedState = useRef('');
         const [st, setSt] = useState({ phase:'idle', msg:'', url:'', redirectUri:'' });
         const pollRef = useRef(null); const createdDraft = useRef(false);
         useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
@@ -3375,6 +3391,7 @@
             const meta2 = {};
             if (f.clientId.trim()) meta2.clientId = f.clientId.trim();
             if (f.clientSecret.trim()) meta2.clientSecret = f.clientSecret.trim();
+            if (f.authorizeUrl.trim()) meta2.authorizeUrl = f.authorizeUrl.trim();
             if (f.tokenUrl.trim()) meta2.tokenUrl = f.tokenUrl.trim();
             if (f.scope.trim()) meta2.scope = f.scope.trim();
             if (Object.keys(meta2).length)
@@ -3384,6 +3401,8 @@
               body: JSON.stringify({ connectionId:id }) }));
             const url = r && (r.authorizeUrl || r.authorize_url || r.url);
             if (!url) throw new Error('the gateway returned no sign-in link');
+            try { expectedState.current = new URL(url).searchParams.get('state') || ''; }
+            catch (e) { expectedState.current = ''; }
             setSt({ phase:'waiting', url, redirectUri:(r && r.redirectUri) || '',
               msg:'Sign-in opened in a new tab. Finish there, then come back — this page checks automatically.'
                 + (r && r.expiresAt ? ' Link expires ' + abs(typeof r.expiresAt === 'number' ? r.expiresAt : Date.parse(r.expiresAt)) + '.' : '') });
@@ -3391,11 +3410,32 @@
             poll(id); load();
           } catch (e) { setSt({ phase:'error', url:'', redirectUri:'',
             msg:friendlyErr(e) }); } };
+        // Parse a pasted callback URL client-side: the backend reads
+        // only `code` and consumes the pending flow before exchanging,
+        // so a malformed paste must fail here, never burn the flow.
+        const parsePaste = (paste) => {
+          const looksUrl = /^https?:\/\//i.test(paste) || paste.startsWith('?')
+            || /(^|[?&#])code=/.test(paste) || /(^|[?&#])error=/.test(paste);
+          if (!looksUrl) return { code:paste };
+          let params;
+          try { params = new URL(paste.startsWith('?') ? 'http://localhost/' + paste
+              : /^https?:\/\//i.test(paste) ? paste : 'http://localhost/?' + paste.replace(/^#/, ''))
+            .searchParams; } catch (e) {
+            return { error:'That paste is not a readable callback URL or code — nothing was sent, the sign-in is still waiting. Paste the full URL from the address bar, or just the code.' }; }
+          if (params.get('error')) return { error:'The provider returned an error ('
+            + params.get('error') + ') instead of a code — nothing was sent. Start sign-in again.' };
+          const code = (params.get('code') || '').trim();
+          if (!code) return { error:'No code=… found in that URL — nothing was sent, the sign-in is still waiting. Paste the full callback URL, or just the code.' };
+          const st8 = params.get('state') || '';
+          if (st8 && expectedState.current && st8 !== expectedState.current)
+            return { error:'That callback belongs to a different sign-in attempt (state mismatch) — nothing was sent. Use the URL from the tab this page opened, or start again.' };
+          return { code }; };
         const complete = async () => { if (!connId || !f.paste.trim()) return;
+          const parsed = parsePaste(f.paste.trim());
+          if (parsed.error) { setSt((x) => ({ ...x, phase:'error', msg:parsed.error })); return; }
           setSt((x) => ({ ...x, phase:'starting', msg:'Completing sign-in…' }));
-          try { const paste = f.paste.trim();
-            const body = { connectionId:connId, code:paste };
-            if (/^https?:\/\//.test(paste)) body.callbackUrl = paste;
+          try {
+            const body = { connectionId:connId, code:parsed.code };
             const r = checked(await api('/v1/oauth/complete', { method:'POST',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) }));
             if (pollRef.current) clearInterval(pollRef.current);
@@ -3436,15 +3476,20 @@
             </div>`}
             <details class="pv2-adv"><summary>Your own OAuth client (only if this provider needs one)</summary>
               <div class="pv2-stack" style="margin-top:var(--sp-3)">
-                <p class="ui-small ui-muted" style="margin:0">Leave blank to use the gateway’s
-                  configured client. Values are stored on this account; the secret is never shown back.</p>
+                <p class="ui-small ui-muted" style="margin:0">Catalog OAuth providers need an
+                  authorize URL, token URL and client ID here (built-in sign-in covers only a
+                  few providers). Leave a field blank to keep what is already stored; values
+                  are stored on this account and the secret is never shown back.</p>
                 <${Field} id="pv2-oa-cid" label="Client ID"><input class="ui-input" id="pv2-oa-cid"
                   value=${f.clientId} spellcheck="false" autocomplete="off"
                   onInput=${(e) => set('clientId', e.currentTarget.value)} /><//>
                 <${Field} id="pv2-oa-secret" label="Client secret"><input class="ui-input" id="pv2-oa-secret"
                   type="password" value=${f.clientSecret} spellcheck="false" autocomplete="off"
                   onInput=${(e) => set('clientSecret', e.currentTarget.value)} /><//>
-                <${Field} id="pv2-oa-token" label="Token URL (generic OAuth only)"><input class="ui-input" id="pv2-oa-token"
+                <${Field} id="pv2-oa-authorize" label="Authorize URL"><input class="ui-input" id="pv2-oa-authorize"
+                  value=${f.authorizeUrl} spellcheck="false" placeholder="https://…/oauth/authorize"
+                  onInput=${(e) => set('authorizeUrl', e.currentTarget.value)} /><//>
+                <${Field} id="pv2-oa-token" label="Token URL"><input class="ui-input" id="pv2-oa-token"
                   value=${f.tokenUrl} spellcheck="false" placeholder="https://…/oauth/token"
                   onInput=${(e) => set('tokenUrl', e.currentTarget.value)} /><//>
                 <${Field} id="pv2-oa-scope" label="Scope (optional)"><input class="ui-input" id="pv2-oa-scope"
