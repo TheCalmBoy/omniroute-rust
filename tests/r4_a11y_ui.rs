@@ -265,8 +265,13 @@ fn endpoint_cards_use_measured_model_counts() {
 fn coarse_pointer_floor_wins_cascade_and_picker_fetches_candidates() {
     // 32px floor must precede the coarse block or it defeats 40px.
     let floor = UI_CSS.find("target-size floor").expect("floor block");
-    let coarse = UI_CSS.find("@media (pointer: coarse)").expect("coarse block");
-    assert!(floor < coarse, "32px floor after coarse block defeats 40px targets");
+    let coarse = UI_CSS
+        .find("@media (pointer: coarse)")
+        .expect("coarse block");
+    assert!(
+        floor < coarse,
+        "32px floor after coarse block defeats 40px targets"
+    );
     // Test picker reads candidates from /{id}/models, not the list row.
     assert!(PROVIDERS_JS.contains("encodeURIComponent(c.id) + '/models'"));
     assert!(PROVIDERS_JS.contains("mapCandidates(v && v.messageCandidates)"));
