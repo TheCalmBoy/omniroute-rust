@@ -1811,7 +1811,7 @@
     "step1Title": "1. Create API key",
     "step1Desc": "Go to <endpoint>API Keys</endpoint>. Generate one key per environment.",
     "step2Title": "2. Connect providers",
-    "step2Desc": "Add accounts in <providers>Providers</providers>. Supports OAuth, API Key, and free tiers.",
+    "step2Desc": "Add accounts in <providers>Providers</providers> — API key, OAuth sign-in where the provider offers it, or a free tier. The built-in OpenCode free lane is separate and stays off until you opt in there.",
     "step3Title": "3. Point your client",
     "step3Desc": "Set base URL to {url} in your IDE or API client.",
     "step4Title": "4. Monitor & optimize",

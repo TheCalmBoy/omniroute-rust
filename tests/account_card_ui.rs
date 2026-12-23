@@ -10,14 +10,31 @@ fn account_card_matches_row_actions_and_shortens_id() {
     let card = &card[..card.find("const models = arr(p.models)").expect("card ends")];
     for needle in [
         "shortId(c.id)",
-        "Test message",
-        "Test key",
+        "<${TestSplit} c=${c} />",
         "proxy:",
         "randomProxy(c)",
         "List position (no priority set)",
     ] {
         assert!(card.contains(needle), "card missing {needle}");
     }
+    // Pedro split button: the card (and row) render the shared
+    // TestSplit helper — main action is the no-message key check,
+    // the caret menu holds the only message-sending option.
+    for needle in [
+        "const TestSplit = ({ c }) =>",
+        "onClick=${() => testConn(c, 'key')}>Test key<//>",
+        "title=\"Checks auth/quota/models only — sends no message\"",
+        "aria-haspopup=\"menu\"",
+        "Test with message…<//>",
+        "Test key above sends nothing.",
+    ] {
+        assert!(PROVIDERS_JS.contains(needle), "split test button missing {needle}");
+    }
+    assert_eq!(
+        PROVIDERS_JS.matches("<${TestSplit} c=${c} />").count(),
+        2,
+        "account card and row both use the split test button"
+    );
     assert!(
         !card.contains("Priority within provider"),
         "card position chip must not claim list position is priority"

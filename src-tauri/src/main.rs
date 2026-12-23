@@ -7,9 +7,11 @@
 //!
 //! Supervisor rules (Electron parity, with its unbounded restart fixed):
 //! - reuse a gateway already on the port only if /healthz identifies it
-//!   as omniroute-rust (catchup/TAURI-HEALTH-CONTRACT.md); a foreign 200
-//!   is a tray warning — never load the dashboard from it, never kill it,
-//!   and Quit never kills a gateway we did not spawn
+//!   as omniroute-rust (catchup/TAURI-HEALTH-CONTRACT.md); anything else
+//!   listening there (any HTTP status, garbage, or silence after accept)
+//!   is a foreign port owner: tray/splash warning, no spawn attempts
+//!   over it, never load the dashboard from it, never kill it, and Quit
+//!   never kills a gateway we did not spawn
 //! - spawn `omniroute serve --port <port> --no-open` otherwise; the
 //!   binary must be an executable file (override, sibling, /usr/bin,
 //!   then PATH — empty PATH entries never mean the cwd)
@@ -38,7 +40,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent, PermissionResponse};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
@@ -56,6 +58,10 @@ const RESTART_WINDOW: Duration = Duration::from_secs(300);
 /// failure at 90 s so the failure budget eventually stops the loop.
 const STARTUP_WARN: Duration = Duration::from_secs(30);
 const STARTUP_DEADLINE: Duration = Duration::from_secs(90);
+/// SIGTERM grace cap when stopping a wedged child: it is not answering
+/// health checks, so waiting out the full drain grace (up to 62 s)
+/// only delays the kill deadline and freezes the supervisor loop.
+const WEDGED_KILL_GRACE: Duration = Duration::from_secs(5);
 /// Total budget for one health probe, connect through header block.
 /// A drip-feeding peer cannot stretch this: the read timeout is the
 /// remaining budget, recomputed before every read.
@@ -63,6 +69,37 @@ const PROBE_DEADLINE: Duration = Duration::from_millis(1200);
 /// Dashboard navigation that never finishes loading is retried.
 const NAV_PENDING_TIMEOUT: Duration = Duration::from_secs(15);
 const GATEWAY_LOG_MAX: u64 = 5 * 1024 * 1024;
+
+/// Command line: only --hidden/--version/--help exist. An unknown flag
+/// is a usage error (exit 2), never a silent GUI launch — a typo'd
+/// autostart or script invocation must fail where it was typed.
+#[derive(Debug, PartialEq)]
+enum CliAction {
+    Run { hidden: bool },
+    Version,
+    Help,
+}
+
+fn parse_args(args: &[String]) -> Result<CliAction, String> {
+    let (mut hidden, mut version, mut help) = (false, false, false);
+    for arg in args {
+        match arg.as_str() {
+            "--hidden" => hidden = true,
+            "--version" | "-V" => version = true,
+            "--help" | "-h" => help = true,
+            other => return Err(other.to_string()),
+        }
+    }
+    Ok(if version {
+        CliAction::Version
+    } else if help {
+        CliAction::Help
+    } else {
+        CliAction::Run { hidden }
+    })
+}
+
+const USAGE: &str = "usage: omniroute-gui [--hidden] [--version] [--help]";
 
 /// What the supervisor does when the spawned gateway exits.
 /// `crashes_in_window` counts this exit when it is a crash.
@@ -332,10 +369,15 @@ fn open_external(url: &str) {
 
 /// What answered on the port. A bare 200 proves only that something
 /// listens; the gateway identifies itself with x-omniroute-* headers.
+/// `Down` means only "connection refused" — nothing is listening, so
+/// spawning is safe. Anything that accepted a connection but did not
+/// identify as omniroute-rust (non-200, garbage, silence) is `Foreign`:
+/// spawning over it just crash-loops on bind failure and misreports
+/// the port owner as a crashing gateway.
 #[derive(Debug, PartialEq)]
 enum Probe {
     Down,
-    /// A 200 from something that is not omniroute-rust.
+    /// Something listens, but it is not (answering as) omniroute-rust.
     Foreign,
     Ours {
         instance_id: Option<String>,
@@ -359,6 +401,9 @@ fn parse_probe_response(raw: &[u8]) -> Probe {
         },
     };
     let mut lines = head.lines();
+    // Any HTTP status other than an identified 200, and any non-HTTP
+    // answer (including silence: empty input after a successful
+    // connect), means the port has an owner that is not us.
     let status_ok = lines
         .next()
         .map(|l| {
@@ -368,7 +413,7 @@ fn parse_probe_response(raw: &[u8]) -> Probe {
         })
         .unwrap_or(false);
     if !status_ok {
-        return Probe::Down;
+        return Probe::Foreign;
     }
     let mut service: Option<String> = None;
     let mut instance_id: Option<String> = None;
@@ -418,16 +463,20 @@ fn probe(port: u16) -> Probe {
     let deadline = Instant::now() + PROBE_DEADLINE;
     let addr = format!("127.0.0.1:{port}");
     let Ok(sock) = addr.parse() else { return Probe::Down };
-    let Ok(mut stream) =
-        TcpStream::connect_timeout(&sock, Duration::from_millis(800).min(PROBE_DEADLINE))
-    else {
-        return Probe::Down;
-    };
+    let mut stream =
+        match TcpStream::connect_timeout(&sock, Duration::from_millis(800).min(PROBE_DEADLINE)) {
+            Ok(stream) => stream,
+            // Refused = nothing listening = safe to spawn. Any other
+            // connect failure (timeout, reset) means something is
+            // there but not answering: foreign, do not spawn over it.
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return Probe::Down,
+            Err(_) => return Probe::Foreign,
+        };
     let req = format!(
         "GET /healthz HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\n\r\n"
     );
     if stream.write_all(req.as_bytes()).is_err() {
-        return Probe::Down;
+        return Probe::Foreign;
     }
     let mut raw = Vec::new();
     let mut buf = [0u8; 1024];
@@ -479,6 +528,78 @@ fn unique_download_path(dir: &Path, file_name: &str) -> PathBuf {
     first
 }
 
+/// Splash hint for a supervisor status: the splash mirrors the tray
+/// status text verbatim, this adds the plain-language next step.
+fn splash_hint(status: &str) -> &'static str {
+    if status.contains("port occupied") {
+        "Another program holds this port. OmniRoute will not load or kill it — free the port and the gateway will start, or relaunch with OMNIROUTE_PORT set to a free port."
+    } else if status.contains("keeps failing") {
+        "Restart attempts have stopped. Check the gateway log named above, fix the cause, then use tray Restart server."
+    } else if status.contains("not answering") || status.contains("wedged") {
+        "The gateway process is alive but not answering. If it stays silent the shell will stop and restart it at the deadline."
+    } else if status.contains("— stopped") {
+        "The shell has stopped trying. Fix the cause named above, then use tray Restart server."
+    } else if status.starts_with("stopped") {
+        "The gateway is stopped. Use tray Restart server to start it."
+    } else {
+        ""
+    }
+}
+
+/// States where a loaded dashboard is dead weight: show the splash
+/// (with the true status) instead of a stale dashboard page.
+fn needs_splash(status: &str) -> bool {
+    status.starts_with("stopped")
+        || status.contains("port occupied")
+        || status.contains("keeps failing")
+        || status.contains("— stopped")
+        || status.contains("not answering")
+        || status.contains("wedged")
+}
+
+/// Short tray title word for non-running states (Linux appindicator
+/// shows the title beside the icon; the full status is in the menu
+/// and tooltip). Running clears it — no panel clutter in the norm.
+fn tray_title(status: &str) -> Option<&'static str> {
+    if status.starts_with("running") {
+        None
+    } else if status.contains("port occupied") {
+        Some("port taken")
+    } else if status.contains("keeps failing") {
+        Some("failed")
+    } else if status.contains("not answering") || status.contains("wedged") {
+        Some("not answering")
+    } else if status.starts_with("stopped") {
+        Some("stopped")
+    } else if status.contains("invalid") {
+        Some("check port")
+    } else if status.contains("restarting") || status.contains("retrying") {
+        Some("restarting")
+    } else {
+        Some("starting")
+    }
+}
+
+/// JSON-escape a string for the splash eval call.
+fn js_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for c in raw.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '<' => out.push_str("\\u003c"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 struct Inner {
     child: Option<Child>,
     owned: bool,
@@ -489,6 +610,8 @@ struct Inner {
     /// a navigate() call that errored or hung must be retried.
     navigated: bool,
     nav_pending_since: Option<Instant>,
+    /// Splash page finished loading, so a status eval will land.
+    splash_loaded: bool,
     restart_requested: bool,
     /// Latched by a clean exit 0; cleared by tray Restart or by a
     /// gateway answering on the port again.
@@ -552,6 +675,7 @@ impl Supervisor {
                 instance_id: None,
                 navigated: false,
                 nav_pending_since: None,
+                splash_loaded: false,
                 restart_requested: false,
                 stopped_cleanly: false,
                 adopted_external: false,
@@ -596,6 +720,12 @@ impl Supervisor {
     /// without it — holding the mutex for the whole drain blocked the
     /// tray, status and quit paths for up to the full grace.
     fn stop_owned(&self) {
+        self.stop_owned_within(None);
+    }
+
+    /// `grace_cap` bounds the SIGTERM wait (wedged child); None waits
+    /// the full configured drain grace (normal quit/restart).
+    fn stop_owned_within(&self, grace_cap: Option<Duration>) {
         let (child, owned) = {
             let mut inner = self.inner.lock().unwrap();
             let owned = inner.owned;
@@ -633,6 +763,7 @@ impl Supervisor {
                 );
                 #[cfg(not(unix))]
                 let grace = Duration::ZERO;
+                let grace = grace_cap.map_or(grace, |cap| grace.min(cap));
                 let deadline = Instant::now() + grace;
                 while Instant::now() < deadline {
                     if matches!(child.try_wait(), Ok(Some(_))) {
@@ -764,9 +895,13 @@ fn supervise(
     sup: Arc<Supervisor>,
     status_item: MenuItem<tauri::Wry>,
     restart_item: MenuItem<tauri::Wry>,
+    tray: Option<TrayIcon<tauri::Wry>>,
 ) {
     let mut last_status = String::new();
+    let mut last_splash_status = String::new();
+    let mut last_splash_nav = String::new();
     let mut last_restart_label = String::new();
+    let mut last_restart_enabled: Option<bool> = None;
     while !sup.quitting.load(Ordering::SeqCst) {
         // Manual restart from the tray.
         if sup.inner.lock().unwrap().restart_requested {
@@ -823,13 +958,16 @@ fn supervise(
 
         let has_child = sup.inner.lock().unwrap().child.is_some();
         let probe = probe(sup.port);
-        if let Probe::Foreign = probe {
+        if matches!(probe, Probe::Foreign) && !has_child {
             // Something else owns the port: warn, do not load the
-            // dashboard from it, do not kill it, do not spawn over it.
-            // If it replaced a gateway we owned, our child is gone or
-            // will exit on its own; the reap path above handles that.
+            // dashboard from it, do not kill it, do not spawn over it
+            // (spawning would crash-loop on bind failure and misreport
+            // the owner as a crashing gateway). With a child of our
+            // own alive, a Foreign/Down probe is the wedged-child path
+            // below instead: our child gets its kill deadline first,
+            // and only then does the foreign owner get reported.
             let mut inner = sup.inner.lock().unwrap();
-            inner.status = "port taken by another program — not OmniRoute".into();
+            inner.status = "port occupied by a program that is not answering as OmniRoute".into();
             inner.navigated = false;
             inner.nav_pending_since = None;
         } else if let Probe::Ours {
@@ -920,7 +1058,8 @@ fn supervise(
                     Some(since) if since.elapsed() > STARTUP_WARN && !inner.startup_warned => {
                         inner.startup_warned = true;
                         inner.status = format!(
-                            "gateway not answering yet — see {}",
+                            "gateway not answering — will stop and restart it if still silent at {}s (see {})",
+                            STARTUP_DEADLINE.as_secs(),
                             gateway_log_path().display()
                         );
                         false
@@ -933,7 +1072,8 @@ fn supervise(
                     "[omniroute-gui] gateway did not answer within {}s; stopping it",
                     STARTUP_DEADLINE.as_secs()
                 );
-                sup.stop_owned();
+                sup.set_status("gateway wedged — stopping it");
+                sup.stop_owned_within(Some(WEDGED_KILL_GRACE));
                 let action = sup.inner.lock().unwrap().record_failure();
                 match action {
                     ExitAction::CrashCap => sup.set_status(&format!(
@@ -994,20 +1134,80 @@ fn supervise(
 
         let status = sup.status();
         if status != last_status {
-            let _ = status_item.set_text(format!("Server: 127.0.0.1:{} · {status}", sup.port));
-            last_status = status;
+            let line = format!("Server: 127.0.0.1:{} · {status}", sup.port);
+            let _ = status_item.set_text(&line);
+            if let Some(tray) = &tray {
+                // Tooltip carries the full truth where the platform
+                // supports it (Linux appindicator ignores tooltips);
+                // the short title word shows beside the icon there.
+                let _ = tray.set_tooltip(Some(format!("OmniRoute — {line}")));
+                let _ = tray.set_title(tray_title(&status));
+            }
+            if !needs_splash(&status) {
+                last_splash_nav.clear();
+            }
+            last_status = status.clone();
         }
-        let restart_label = {
+        let (restart_label, restart_enabled) = {
             let inner = sup.inner.lock().unwrap();
             if inner.adopted_external && inner.child.is_none() && !inner.stopped_cleanly {
-                "Restart server (external — not started by shell)".to_string()
+                // Adopted gateway: Restart cannot restart a process
+                // the shell did not start, so disable it (label says
+                // why) instead of a click that only explains itself.
+                (
+                    "Restart server (external — not started by shell)".to_string(),
+                    false,
+                )
             } else {
-                "Restart server".to_string()
+                ("Restart server".to_string(), true)
             }
         };
         if restart_label != last_restart_label {
             let _ = restart_item.set_text(&restart_label);
             last_restart_label = restart_label;
+        }
+        if last_restart_enabled != Some(restart_enabled) {
+            let _ = restart_item.set_enabled(restart_enabled);
+            last_restart_enabled = Some(restart_enabled);
+        }
+        // Splash mirrors tray truth: a dead dashboard (stopped latch,
+        // crash cap, foreign owner, wedged) goes back to the splash,
+        // and the splash text is the same status line as the tray.
+        let (navigated, splash_loaded) = {
+            let inner = sup.inner.lock().unwrap();
+            (inner.navigated, inner.splash_loaded)
+        };
+        // Keyed on splash_loaded, not navigated: several paths clear
+        // navigated before this sync, and the dashboard page is
+        // still what is on screen. Navigate once per status entry.
+        if needs_splash(&status) && !splash_loaded && last_splash_nav != status {
+            if let Some(win) = app.get_webview_window("main") {
+                match "tauri://localhost/index.html".parse() {
+                    Ok(url) => {
+                        if let Err(e) = win.navigate(url) {
+                            eprintln!("[omniroute-gui] navigate to splash failed: {e}");
+                        }
+                    }
+                    Err(e) => eprintln!("[omniroute-gui] splash url invalid: {e}"),
+                }
+            }
+            let mut inner = sup.inner.lock().unwrap();
+            inner.navigated = false;
+            inner.nav_pending_since = None;
+            inner.splash_loaded = false;
+            last_splash_nav = status.clone();
+            last_splash_status.clear();
+        } else if !navigated && splash_loaded && last_splash_status != status {
+            if let Some(win) = app.get_webview_window("main") {
+                let js = format!(
+                    "window.__omnirouteStatus && window.__omnirouteStatus({}, {});",
+                    js_string(&format!("Server: 127.0.0.1:{} · {status}", sup.port)),
+                    js_string(splash_hint(&status)),
+                );
+                if win.eval(js).is_ok() {
+                    last_splash_status = status.clone();
+                }
+            }
         }
         std::thread::sleep(Duration::from_millis(500));
     }
@@ -1024,17 +1224,29 @@ fn show_window(app: &tauri::AppHandle) {
 fn main() {
     // Identity flags answer without launching the GUI, so a bug report
     // can name the shell build (parity with the gateway's --version).
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("omniroute-gui {VERSION_LONG}");
-        return;
-    }
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("omniroute-gui {VERSION_LONG} — OmniRoute desktop shell");
-        println!("usage: omniroute-gui [--hidden] [--version] [--help]");
-        return;
-    }
-    let hidden = args.iter().any(|a| a == "--hidden");
+    // args_os + lossy: a non-UTF8 argument is an unknown argument
+    // (exit 2), not a panic from env::args.
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let hidden = match parse_args(&args) {
+        Ok(CliAction::Version) => {
+            println!("omniroute-gui {VERSION_LONG}");
+            return;
+        }
+        Ok(CliAction::Help) => {
+            println!("omniroute-gui {VERSION_LONG} — OmniRoute desktop shell");
+            println!("{USAGE}");
+            return;
+        }
+        Ok(CliAction::Run { hidden }) => hidden,
+        Err(unknown) => {
+            eprintln!("omniroute-gui: unknown argument {unknown:?}");
+            eprintln!("{USAGE}");
+            std::process::exit(2);
+        }
+    };
     let (port, port_warning) = port();
     if let Some(w) = &port_warning {
         eprintln!("[omniroute-gui] {w}");
@@ -1059,12 +1271,41 @@ fn main() {
             let sup_nav = sup_setup.clone();
             let sup_new_window = sup_setup.clone();
             let app_new_window = app.handle().clone();
-            let win = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("OmniRoute")
-                .inner_size(1280.0, 840.0)
-                .min_inner_size(900.0, 600.0)
-                .background_color(tauri::window::Color(20, 18, 16, 255))
-                .visible(!hidden)
+            // Pin the webview data directory explicitly (the app
+            // local data dir, Tauri's Linux default) so cookies and
+            // localStorage — the dashboard's 7-day session cookie —
+            // persist across GUI restarts by construction, not by
+            // framework-default luck. Note the other half: sessions
+            // are server-side state, so restarting a shell-owned
+            // gateway still invalidates them until the gateway
+            // persists sessions; an adopted/external gateway keeps
+            // the session across a GUI restart.
+            let webview_data_dir = match app.path().app_local_data_dir() {
+                Ok(dir) => {
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        eprintln!(
+                            "[omniroute-gui] cannot create webview data dir {}: {e}",
+                            dir.display()
+                        );
+                    }
+                    Some(dir)
+                }
+                Err(e) => {
+                    eprintln!("[omniroute-gui] cannot resolve app local data dir: {e}");
+                    None
+                }
+            };
+            let mut win_builder =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("OmniRoute")
+                    .inner_size(1280.0, 840.0)
+                    .min_inner_size(900.0, 600.0)
+                    .background_color(tauri::window::Color(20, 18, 16, 255))
+                    .visible(!hidden);
+            if let Some(dir) = webview_data_dir {
+                win_builder = win_builder.data_directory(dir);
+            }
+            let win = win_builder
                 .on_navigation(move |url| {
                     // Dashboard + splash stay in-window; everything else
                     // goes to the system browser.
@@ -1144,17 +1385,26 @@ fn main() {
                     PermissionResponse::Deny
                 })
                 .on_page_load(move |_window, payload| {
-                    if payload.event() == PageLoadEvent::Finished
+                    if payload.event() != PageLoadEvent::Finished {
+                        return;
+                    }
+                    if payload.url().scheme() == "http"
                         && classify_url(
                             payload.url().scheme(),
                             payload.url().host_str(),
                             payload.url().port(),
                             sup_nav.port,
                         ) == NavAction::InWindow
-                        && payload.url().scheme() == "http"
                     {
                         let mut inner = sup_nav.inner.lock().unwrap();
                         inner.navigated = true;
+                        inner.splash_loaded = false;
+                        inner.nav_pending_since = None;
+                    } else if matches!(payload.url().scheme(), "tauri" | "about") {
+                        // Splash is up: supervisor status evals land now.
+                        let mut inner = sup_nav.inner.lock().unwrap();
+                        inner.splash_loaded = true;
+                        inner.navigated = false;
                         inner.nav_pending_since = None;
                     }
                 })
@@ -1251,13 +1501,17 @@ fn main() {
             // appindicator) must not abort the app: the window and
             // supervisor still work, close-to-tray just has no tray
             // to reopen from — say so in the log.
-            if let Err(e) = tray.build(app) {
-                eprintln!("[omniroute-gui] tray unavailable, continuing without it: {e}");
-            }
+            let tray_icon = match tray.build(app) {
+                Ok(icon) => Some(icon),
+                Err(e) => {
+                    eprintln!("[omniroute-gui] tray unavailable, continuing without it: {e}");
+                    None
+                }
+            };
 
             let app_handle = app.handle().clone();
             std::thread::spawn(move || {
-                supervise(app_handle, sup_setup, status_item, restart_item)
+                supervise(app_handle, sup_setup, status_item, restart_item, tray_icon)
             });
             Ok(())
         })
@@ -1279,6 +1533,42 @@ mod tests {
     fn r30f_version_long_carries_build_id() {
         assert!(VERSION_LONG.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")));
         assert!(VERSION_LONG.len() > env!("CARGO_PKG_VERSION").len() + 1);
+    }
+
+    #[test]
+    fn unknown_flags_are_usage_errors_not_launches() {
+        let args = |v: &[&str]| v.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_args(&args(&[])), Ok(CliAction::Run { hidden: false }));
+        assert_eq!(
+            parse_args(&args(&["--hidden"])),
+            Ok(CliAction::Run { hidden: true })
+        );
+        assert_eq!(parse_args(&args(&["--version"])), Ok(CliAction::Version));
+        assert_eq!(parse_args(&args(&["-h"])), Ok(CliAction::Help));
+        // Unknown flag, positional, and unknown-alongside-version all
+        // error (main exits 2) instead of launching the GUI.
+        assert!(parse_args(&args(&["--bogus"])).is_err());
+        assert!(parse_args(&args(&["serve"])).is_err());
+        assert!(parse_args(&args(&["--version", "--bogus"])).is_err());
+        assert!(parse_args(&args(&["--hidden=true"])).is_err());
+    }
+
+    #[test]
+    fn splash_and_tray_mirror_supervisor_truth() {
+        let foreign = "port occupied by a program that is not answering as OmniRoute";
+        assert!(needs_splash(foreign));
+        assert!(needs_splash("stopped — Restart server to start"));
+        assert!(needs_splash("gateway keeps failing — stopped (see /tmp/x)"));
+        assert!(needs_splash("gateway not answering — will stop and restart it"));
+        assert!(!needs_splash("running"));
+        assert!(!needs_splash("starting"));
+        assert!(splash_hint(foreign).contains("Another program holds this port"));
+        assert!(splash_hint("stopped — Restart server to start").contains("tray Restart"));
+        assert_eq!(splash_hint("running"), "");
+        assert_eq!(tray_title("running (external)"), None);
+        assert_eq!(tray_title(foreign), Some("port taken"));
+        assert_eq!(tray_title("stopped — Restart server to start"), Some("stopped"));
+        assert_eq!(js_string("a\"b<c\\d"), "\"a\\\"b\\u003cc\\\\d\"");
     }
 
     #[test]
@@ -1366,10 +1656,17 @@ mod tests {
         // Conflicting duplicate identity headers are foreign.
         let dup = b"HTTP/1.1 200 OK\r\nx-omniroute-service: omniroute-rust\r\nx-omniroute-service: other\r\n\r\n";
         assert_eq!(parse_probe_response(dup), Probe::Foreign);
-        // Non-200 and garbage are Down, not Foreign.
-        assert_eq!(parse_probe_response(b"HTTP/1.1 503 Nope\r\n\r\n"), Probe::Down);
-        assert_eq!(parse_probe_response(b""), Probe::Down);
-        assert_eq!(parse_probe_response(b"200 OK\r\n\r\n"), Probe::Down);
+        // Anything that answered (or accepted then stayed silent)
+        // without identifying is Foreign, never Down: Down is only
+        // connection-refused, the one case where spawning is safe.
+        // A foreign 503/404 or a silent listener used to read as
+        // Down, so the shell spawned over it and crash-looped on
+        // bind failure, misreporting the owner as a crashing gateway.
+        assert_eq!(parse_probe_response(b"HTTP/1.1 503 Nope\r\n\r\n"), Probe::Foreign);
+        assert_eq!(parse_probe_response(b"HTTP/1.1 404 Nope\r\n\r\n"), Probe::Foreign);
+        assert_eq!(parse_probe_response(b""), Probe::Foreign);
+        assert_eq!(parse_probe_response(b"200 OK\r\n\r\n"), Probe::Foreign);
+        assert_eq!(parse_probe_response(b"hello\r\n\r\n"), Probe::Foreign);
         // Junk identity values are dropped, service still identifies.
         let junk = b"HTTP/1.1 200 OK\r\nx-omniroute-service: omniroute-rust\r\nx-omniroute-version: <script>\r\n\r\n";
         assert_eq!(

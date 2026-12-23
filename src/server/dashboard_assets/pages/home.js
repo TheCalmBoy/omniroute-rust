@@ -92,28 +92,83 @@ const money = (v, cur) => {
 };
 
 const quotaTone = (left) => left == null ? '' : left < 10 ? 'err' : left < 25 ? 'warn' : '';
-const QuotaWindow = ({ kind, left, resets }) => {
+const fmtN = (v) => { const n = numOr(v); return n == null ? '—'
+  : n.toLocaleString('en-US', { maximumFractionDigits: 2 }); };
+/* One window as the backend seam states it. Remaining percent only
+   when reported (never derived from a learned floor or a ceiling);
+   a reported ceiling shows used/ceiling with remaining unknown; a
+   floor shows ≥floor. Anything else is unknown and collapses. */
+const windowDisplay = (w) => {
+  const name = w.name || '';
+  const kindLabel = { rpm: 'req/min', tpm: 'tok/min', rph: 'req/hour',
+    tph: 'tok/hour', rpd: 'req/day', tpd: 'tok/day', rpw: 'req/week',
+    tpw: 'tok/week', rp_month: 'req/month', tp_month: 'tok/month',
+    rps: 'req/sec', tps: 'tok/sec' }[name] || w.kind || name || 'window';
+  const limit = numOr(w.limit), used = numOr(w.used);
+  const remaining = numOr(w.remaining), floor = numOr(w.limitLower);
+  const floorOnly = floor != null && limit == null && numOr(w.limitUpper) == null;
+  let pct = floorOnly ? null : numOr(w.remainingPercent);
+  if (pct == null && !floorOnly && remaining != null && limit) {
+    pct = Math.min(100, Math.max(0, remaining / limit * 100));
+  }
+  if (pct != null) return { kind: kindLabel, left: pct, resets: w.resetsAtMs,
+    rank: 0, text: null,
+    note: remaining != null && limit != null
+      ? fmtN(remaining) + ' / ' + fmtN(limit) + (w.unit ? ' ' + w.unit : '') + ' left'
+      : null };
+  if (limit != null) return { kind: kindLabel, left: null, resets: w.resetsAtMs,
+    rank: 1, text: (used != null ? fmtN(used) + ' / ' : '') + fmtN(limit),
+    note: 'ceiling reported · remaining not reported' };
+  if (floorOnly) return { kind: kindLabel, left: null, resets: w.resetsAtMs,
+    rank: 2, text: '≥' + fmtN(floor),
+    note: 'learned floor · no ceiling known' };
+  if (remaining != null) return { kind: kindLabel, left: null,
+    resets: w.resetsAtMs, rank: 1, text: fmtN(remaining),
+    note: (w.unit ? w.unit + ' ' : '') + 'left · no total reported' };
+  return { kind: kindLabel, left: null, resets: w.resetsAtMs, rank: 3,
+    text: null, note: 'unknown' };
+};
+/* Lead with the binding window: lowest reported percent, then a
+   reported ceiling, then learned rpm/tpm floors. Unknown windows
+   collapse into one line instead of a wall of "— left". */
+const tileWindows = (windows) => {
+  const all = arr(windows).map(windowDisplay);
+  const known = all.filter((w) => w.rank < 3).sort((a, b) =>
+    a.rank - b.rank || ((a.left ?? 101) - (b.left ?? 101)));
+  const unknown = all.length - known.length;
+  return { shown: known.slice(0, 3), unknown,
+    hiddenKnown: Math.max(0, known.length - 3) };
+};
+const QuotaWindow = ({ kind, left, resets, text, note }) => {
   const v = numOr(left);
   const tone = quotaTone(v);
   return html`<div class="ui-quota-window">
     <div class="ui-quota-kind">${kind}</div>
-    <div class=${'ui-quota-left' + (tone ? ' ' + tone : '')}>${v == null ? '—' : fmtPct(v, 0)}<small> left</small></div>
-    <div class="ui-quota-meter" role="img" aria-label=${kind + ' ' + (v == null ? 'unknown' : fmtPct(v, 0) + ' left')}>
-      <div class=${tone} style=${'width:' + Math.max(0, Math.min(100, v ?? 0)) + '%'}></div>
-    </div>
-    <div class="ui-quota-reset">${untilLabel(resets)}</div>
+    <div class=${'ui-quota-left' + (tone ? ' ' + tone : '')}>${v != null
+      ? html`${fmtPct(v, 0)}<small> left</small>` : (text || '—')}</div>
+    ${v != null ? html`<div class="ui-quota-meter" role="img"
+      aria-label=${kind + ' ' + fmtPct(v, 0) + ' left'}>
+      <div class=${tone} style=${'width:' + Math.max(0, Math.min(100, v)) + '%'}></div>
+    </div>` : null}
+    <div class="ui-quota-reset">${note || untilLabel(resets)}</div>
+    ${note && resets ? html`<div class="ui-quota-reset">${untilLabel(resets)}</div>` : null}
   </div>`;
 };
 const QuotaTile = ({ title, meta, badge, error, windows }) => {
-  const worst = windows.map((w) => numOr(w.left)).filter((v) => v != null).sort((a, b) => a - b)[0] ?? null;
+  const { shown, unknown, hiddenKnown } = tileWindows(windows);
+  const worst = shown.map((w) => numOr(w.left)).filter((v) => v != null).sort((a, b) => a - b)[0] ?? null;
   const tone = quotaTone(worst);
   return html`<article class=${'ui-quota-tile' + (tone ? ' ' + tone : '')}>
     <div class="ui-quota-head"><span class="ui-quota-name" title=${title}>${title}</span>${badge || null}</div>
     ${meta ? html`<div class="ui-quota-meta">${meta}</div>` : null}
     ${error ? html`<div class="ui-quota-meta">${String(error).slice(0, 96)}</div>` : null}
-    ${windows.length
-      ? html`<div class="ui-quota-windows">${windows.map((w) => html`<${QuotaWindow} key=${w.kind} ...${w} />`)}</div>`
-      : html`<div class="ui-quota-meta">no window reading yet</div>`}
+    ${shown.length
+      ? html`<div class="ui-quota-windows">${shown.map((w, i) => html`<${QuotaWindow} key=${w.kind + i} ...${w} />`)}</div>`
+      : html`<div class="ui-quota-meta">no quota reading yet — unknown, not zero</div>`}
+    ${unknown || hiddenKnown ? html`<div class="ui-quota-meta">${[
+      hiddenKnown ? '+' + hiddenKnown + ' more window' + (hiddenKnown === 1 ? '' : 's') : null,
+      unknown ? unknown + ' window' + (unknown === 1 ? '' : 's') + ' unknown' : null,
+    ].filter(Boolean).join(' · ')} — see Quota</div>` : null}
   </article>`;
 };
 
@@ -193,6 +248,8 @@ function Overview() {
   const lanes = useHomeApi('/v1/quotas');
   const cacheHealth = useHomeApi('/v1/cache/health');
   const comboHealth = useHomeApi('/v1/combo-health');
+  const authMe = useHomeApi('/v1/auth/me');
+  const gatewaySettings = useHomeApi('/v1/settings');
   /* days counts whole UTC days (1 = today UTC): east of UTC the last
      hour of traffic is still "yesterday" for the first hours after local
      midnight, so days=1 read zero every night. Fetch 2 UTC days and let
@@ -200,10 +257,11 @@ function Overview() {
      500-row newest-first cap is unchanged. */
   const history = useHomeApi('/v1/history?days=2&limit=500', needEntries);
   const [showAllProviders, setShowAllProviders] = useState(false);
+  const [showAllQuota, setShowAllQuota] = useState(false);
   const [updatedAt, setUpdatedAt] = useState(0);
   const parts = [analytics, stats, providerStats, providers, quotas,
     accountQuotas, opencodeUsage, opencodeFree, lanes, cacheHealth,
-    comboHealth, history];
+    comboHealth, history, authMe, gatewaySettings];
   const anyLoading = parts.some((r) => r.loading);
   const reloadAll = () => { parts.forEach((r) => r.reload()); };
   /* The stamp advances when a load cycle settles with at least the core
@@ -286,6 +344,9 @@ function Overview() {
   const activeCount = healthRows.filter((r) => r._status === 'ok').length;
   const configuredCount = healthRows.filter((r) => r._status === 'configured').length;
   const cooldownCount = healthRows.filter((r) => r._status === 'cooldown').length;
+  const errorCount = healthRows.filter((r) => r._status === 'error').length;
+  const disabledCount = healthRows.filter((r) => r._status === 'disabled').length;
+  const isFreeLaneRow = (r) => ['opencode', 'opencode-zen'].includes(r.provider || r.id || r.name);
   const healthFromList = !statRows.length && listRows.length > 0;
   const inFlight = healthRows.reduce((s, r) =>
     s + numOr(r.in_flight ?? r.inFlight ?? r.concurrent, 0), 0);
@@ -296,13 +357,25 @@ function Overview() {
       label: arr(a.accounts).map((x) => x.account).filter(Boolean).join(', ') ||
         arr(a.providers).join(', ') || 'account',
       providers: arr(a.providers).join(', '),
-      windows: arr(a.windows), source: a.source, error: a.error,
+      windows: arr(a.windows).concat(
+        a.freeRequests && !arr(a.windows).some((w) => w && w.name === 'free models')
+          ? [{ kind: 'daily', name: 'free models', unit: 'requests',
+              used: a.freeRequests.used, limit: a.freeRequests.limit,
+              remaining: a.freeRequests.remaining }] : [],
+        (a.limit != null || a.limitRemaining != null)
+          && !arr(a.windows).some((w) => w && w.name === 'key limit')
+          ? [{ kind: a.limitReset || 'cap', name: 'key limit',
+              unit: String(a.currency || 'usd').toLowerCase(),
+              limit: a.limit, remaining: a.limitRemaining,
+              used: a.limit != null && a.limitRemaining != null
+                ? Math.max(0, a.limit - a.limitRemaining) : null }] : []),
+      source: a.source, error: a.error,
       balance: money(a.balance ?? a.manualBalance, a.currency),
       manual: a.balance == null && a.manualBalance != null,
       fetchedAtMs: numOr(a.fetchedAtMs),
     })));
   const lowestRemaining = accountRows.flatMap((a) => a.windows)
-    .map((w) => numOr(w.remainingPercent)).filter((v) => v != null)
+    .map((w) => windowDisplay(w).left).filter((v) => v != null)
     .sort((a, b) => a - b)[0] ?? null;
 
   const sub = opencodeUsage.data?.usage || lanes.data?.opencodeSubscription || null;
@@ -336,7 +409,48 @@ function Overview() {
     return members.length && members.some((m) => m.reachable === false);
   });
 
+  /* First-run setup state. Each flag is only true on a known reading:
+     a failed/loading fetch is unknown, never "fine" and never "broken".
+     api_auth 'open' means no enabled key and no env key, and inference
+     is refused (401) in that state. The built-in OpenCode free lane is
+     seeded, not a provider the user added. */
+  const builtInIds = new Set(listRows
+    .filter((r) => (r.keyless === true || r.builtIn === true) && r.hasKey !== true)
+    .map((r) => r.id || r.provider || r.name));
+  // Traffic rows carry no keyless flag, so match them by provider id too.
+  const isBuiltInLane = (r) => r.hasKey !== true
+    && (r.keyless === true || r.builtIn === true
+      || builtInIds.has(r.id || r.provider || r.name));
+  const builtInRows = listRows.filter(isBuiltInLane);
+  const ownProviders = listRows.filter((r) => !isBuiltInLane(r));
+  const defaultPassword = authMe.data?.using_default_password === true;
+  const noApiKey = gatewaySettings.data?.api_auth === 'open';
+  const noOwnProvider = !!providers.data && ownProviders.length === 0;
+  const setupNeeded = defaultPassword || noApiKey || noOwnProvider;
+  const setupChecking = !setupNeeded && [authMe, gatewaySettings, providers]
+    .some((r) => r.loading && !r.data && !r.error);
+
   const attention = [];
+  if (defaultPassword) {
+    attention.push({ tone: 'err', icon: 'lock',
+      text: 'The default admin password is still active',
+      sub: 'change it before anyone else can reach this dashboard',
+      action: { label: 'Change password', path: '/dashboard/settings/security' } });
+  }
+  if (noOwnProvider) {
+    attention.push({ tone: 'err', icon: 'dns',
+      text: 'No provider of your own yet',
+      sub: builtInRows.length
+        ? 'only the built-in OpenCode free lane is available — add a provider account to use your own models'
+        : 'add a provider account so the gateway has models to call',
+      action: { label: 'Add a provider', path: '/dashboard/providers' } });
+  }
+  if (noApiKey) {
+    attention.push({ tone: 'err', icon: 'key',
+      text: 'Inference is refused — no API key yet',
+      sub: 'model calls get 401 until you create an API key',
+      action: { label: 'Create an API key', path: '/dashboard/api-manager' } });
+  }
   for (const r of healthRows) {
     if (r._status === 'cooldown') {
       attention.push({ tone: 'warn', icon: 'schedule',
@@ -393,7 +507,8 @@ function Overview() {
     ['account quotas', accountQuotas], ['OpenCode usage', opencodeUsage],
     ['OpenCode free lane', opencodeFree], ['quota lanes', lanes],
     ['cache health', cacheHealth], ['combo health', comboHealth],
-    ['recent history', history],
+    ['recent history', history], ['sign-in state', authMe],
+    ['gateway settings', gatewaySettings],
   ].filter(([, r]) => r.failed).map(([name]) => name);
   const attentionUnknown = failedParts.length > 0;
   /* First paint is not an all-clear: while a part has neither data nor
@@ -407,6 +522,10 @@ function Overview() {
     ? Math.max(0, numOr(quotaSummary.total, 0) - numOr(quotaSummary.critical, 0)
       - numOr(quotaSummary.warning, 0) - numOr(quotaSummary.healthy, 0))
     : 0;
+  const quotaAccountRows = arr(quotas.data?.accounts);
+  const quotaDisabled = quotaAccountRows.filter((a) => a
+    && (a.enabled === false || a.hasKey === false
+      || ['disabled', 'no-credential', 'not-connected'].includes(a.verdict))).length;
   const quotaStatusReason = [...new Set(arr(quotas.data?.accounts)
     .map((a) => a && typeof a.quotaStatus === 'string' ? a.quotaStatus.trim() : '')
     .filter(Boolean))][0] || null;
@@ -441,6 +560,44 @@ function Overview() {
   };
   const grid2 = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:12px';
 
+  const attentionCard = html`
+    <${Card} title="Needs attention"
+      chip=${attention.length
+        ? html`<${Badge} tone="warn">${attention.length}</${Badge}>`
+        : attentionUnknown
+          ? html`<${Badge} tone="warn">unknown</${Badge}>`
+          : attentionLoading
+            ? html`<${Badge}>checking</${Badge}>`
+            : html`<${Badge} tone="ok">clear</${Badge}>`}>
+      ${attention.length
+        ? html`<div class="ui-stack">
+            ${attention.slice(0, 6).map((a, i) => html`
+              <div key=${i} style="display:flex;gap:8px;align-items:flex-start">
+                <${Icon} name=${a.icon} />
+                <div style="min-width:0">
+                  <div>${a.text}</div>
+                  <div class="ui-small ui-muted">${a.sub}</div>
+                </div>
+                <span style="margin-left:auto;display:flex;gap:8px;align-items:center">
+                  ${a.action ? html`<${Button} variant="ghost" sm
+                    onClick=${go(a.action.path)}>${a.action.label}</${Button}>` : null}
+                  <${Badge} tone=${a.tone}>${a.tone === 'err' ? 'error' : 'warning'}</${Badge}>
+                </span>
+              </div>`)}
+            ${attention.length > 6
+              ? html`<div class="ui-small ui-muted">+${fmtExact(attention.length - 6)} more</div>`
+              : null}
+          </div>`
+        : attentionUnknown
+          ? html`<${Empty} icon="help"
+              text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load.'} />`
+          : attentionLoading
+            ? html`<${Empty} icon="hourglass_top"
+                text="Checking providers, quotas and recent errors…" />`
+            : html`<${Empty} icon="check_circle"
+                text="Nothing needs attention." />`}
+    </${Card}>`;
+
   return html`
     <div class="ui-page">
       <${PageHeader} title="Overview"
@@ -450,9 +607,20 @@ function Overview() {
           .filter(Boolean).join(' · ') || null}
         actions=${html`
           <${Button} icon="refresh" onClick=${reloadAll}>Refresh</${Button}>
-          <${Button} variant="primary" icon="play_arrow" onClick=${go('/dashboard/playground')}>
-            Send a test
-          </${Button}>`} />
+          ${setupNeeded
+            ? html`<${Button} variant="primary"
+                icon=${noOwnProvider ? 'add' : noApiKey ? 'key' : 'lock'}
+                onClick=${go(noOwnProvider ? '/dashboard/providers'
+                  : noApiKey ? '/dashboard/api-manager'
+                  : '/dashboard/settings/security')}>
+                ${noOwnProvider ? 'Add a provider'
+                  : noApiKey ? 'Create an API key' : 'Change password'}
+              </${Button}>`
+            : html`<${Button} variant="primary" icon="play_arrow"
+                disabled=${setupChecking || null}
+                onClick=${go('/dashboard/playground')}>
+                ${setupChecking ? 'Checking setup…' : 'Send a test'}
+              </${Button}>`}`} />
 
       ${analytics.error
         ? html`<${ErrorBox} message=${'Could not load usage — ' + analytics.error}
@@ -465,6 +633,8 @@ function Overview() {
               ') — those sections are unknown, not clear.'}
             onRetry=${reloadAll} />`
         : null}
+
+      ${setupNeeded ? attentionCard : null}
 
       <div class="ui-kpi-grid" aria-label="Live traffic">
         ${history.loading && !history.data
@@ -531,7 +701,11 @@ function Overview() {
                 </${CompactStatSection}>
               </div>`
             : html`<${Empty} icon="analytics"
-                text=${analytics.error ? 'Usage unavailable — analytics failed to load.' : 'No usage yet.'} />`}
+                text=${analytics.error ? 'Usage unavailable — analytics failed to load.'
+                  : setupNeeded
+                    ? 'No usage yet — finish setup above first.'
+                      + (noApiKey ? ' Inference is refused until an API key exists.' : '')
+                    : 'No usage yet.'} />`}
       </${Card}>
 
       <div style=${grid2}>
@@ -546,40 +720,58 @@ function Overview() {
             : (accountRows.length || subWindows.length)
               ? html`<div class="ui-quota-grid">
                   ${accountRows.slice()
-                    .sort((a, b) => (Math.min(...a.windows.map((w) => numOr(w.remainingPercent, 101)), 101) -
-                      Math.min(...b.windows.map((w) => numOr(w.remainingPercent, 101)), 101)))
-                    .slice(0, 6).map((a) => html`
+                    .sort((a, b) => {
+                      const rank = (x) => Math.min(...x.windows.map((w) => {
+                        const d = windowDisplay(w);
+                        return d.rank * 1000 + (d.left ?? 500);
+                      }), 9999);
+                      return rank(a) - rank(b);
+                    })
+                    .slice(0, showAllQuota ? accountRows.length : 6).map((a) => html`
                     <${QuotaTile} key=${a.label + a.providers} title=${a.label}
                       meta=${[a.providers, a.balance ? a.balance + (a.manual ? ' (manual)' : '') : null,
                         a.fetchedAtMs ? 'read ' + agoLabel(a.fetchedAtMs) : null].filter(Boolean).join(' · ')}
                       badge=${a.source && a.source !== 'upstream'
-                        ? html`<${Badge} tone="warn">${a.source}</${Badge}>` : null}
+                        ? html`<${Badge} tone=${a.source === 'error' ? 'err' : 'warn'}>${{ learned: 'learned ceiling', observed: 'observed floor', unknown: 'no reading', error: 'read failed' }[a.source] || a.source}</${Badge}>` : null}
                       error=${a.error}
-                      windows=${a.windows.map((w) => ({ kind: w.kind, left: w.remainingPercent, resets: w.resetsAtMs }))} />`)}
+                      windows=${a.windows} />`)}
                   ${subWindows.length ? html`
                     <${QuotaTile} title="OpenCode · subscription"
                       meta=${sub?.fetchedAtMs || sub?.fetched_at_ms
                         ? 'read ' + agoLabel(sub.fetchedAtMs ?? sub.fetched_at_ms) : null}
                       badge=${gatedMs > 0 ? html`<${Badge} tone="warn">gated ${fmtDur(gatedMs)}</${Badge}>` : null}
                       windows=${subWindows.map((w) => ({ kind: w.kind,
-                        left: w.used == null ? null : 100 - w.used, resets: w.resets }))} />` : null}
+                        remainingPercent: w.used == null ? null : 100 - w.used,
+                        resetsAtMs: w.resets }))} />` : null}
                 </div>
-                ${accountRows.length > 6
-                  ? html`<div class="ui-quota-meta" style="margin-top:8px">6 lowest of ${fmtExact(accountRows.length)} accounts</div>`
-                  : null}`
+                <div class="ui-quota-meta" style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                  <span>${showAllQuota || accountRows.length <= 6
+                    ? 'all ' + fmtExact(accountRows.length) + ' accounts with quota rows'
+                    : '6 most binding of ' + fmtExact(accountRows.length) + ' accounts with quota rows'}${quotaAccountRows.length
+                      ? ' · ' + fmtExact(quotaAccountRows.length) + ' configured accounts total'
+                        + (quotaDisabled ? ', incl. ' + fmtExact(quotaDisabled) + ' disabled/no credential (no reading rows)' : '')
+                      : ''}</span>
+                  ${accountRows.length > 6 ? html`<${Button} variant="ghost" sm
+                    icon=${showAllQuota ? 'expand_less' : 'expand_more'}
+                    onClick=${() => setShowAllQuota((v) => !v)}>${showAllQuota ? 'Show less' : 'Show all ' + fmtExact(accountRows.length)}</${Button}>` : null}
+                </div>`
               : html`<${Empty} icon="speed"
                     text=${accountQuotas.error
                       ? 'Account quota readings unavailable — that source failed to load.'
                       : accountQuotas.loading
                         ? 'Reading account quotas…'
-                        : 'No account quota readings yet.'} />`}
+                        : setupNeeded
+                          ? 'No account quota readings yet — add a provider account first.'
+                          : 'No account quota readings yet.'} />`}
           ${quotaSummary ? html`<div class="ui-quota-severity" aria-label="Local window severity">
             <${Badge} tone=${numOr(quotaSummary.critical,0) ? 'err' : ''}>${fmtExact(quotaSummary.critical)} critical</${Badge}>
             <${Badge} tone=${numOr(quotaSummary.warning,0) ? 'warn' : ''}>${fmtExact(quotaSummary.warning)} warning</${Badge}>
             <${Badge} tone=${numOr(quotaSummary.healthy,0) ? 'ok' : ''}>${fmtExact(quotaSummary.healthy)} healthy</${Badge}>
             ${quotaUnknown ? html`<${Badge}>${fmtExact(quotaUnknown)} unknown</${Badge}>` : null}
-            <${Badge}>${fmtExact(quotaSummary.total)} accounts</${Badge}>
+            <${Badge}>${fmtExact(quotaSummary.total)} accounts${quotaDisabled
+              ? ' incl. ' + fmtExact(quotaDisabled) + ' disabled/no credential' : ''}</${Badge}>
           </div>
+          <div class="ui-small ui-muted" style="margin-top:4px">Severity is the local per-minute cutoff only — learned ceilings/floors do not mint healthy or critical.</div>
           ${quotaStatusReason ? html`<div class="ui-small ui-muted" style="margin-top:8px"
               title=${quotaStatusReason}>${quotaStatusReason}</div>` : null}` : null}
         </${Card}>
@@ -628,38 +820,7 @@ function Overview() {
           </div>
         </${Card}>
 
-        <${Card} title="Needs attention"
-          chip=${attention.length
-            ? html`<${Badge} tone="warn">${attention.length}</${Badge}>`
-            : attentionUnknown
-              ? html`<${Badge} tone="warn">unknown</${Badge}>`
-              : attentionLoading
-                ? html`<${Badge}>checking</${Badge}>`
-                : html`<${Badge} tone="ok">clear</${Badge}>`}>
-          ${attention.length
-            ? html`<div class="ui-stack">
-                ${attention.slice(0, 6).map((a, i) => html`
-                  <div key=${i} style="display:flex;gap:8px;align-items:flex-start">
-                    <${Icon} name=${a.icon} />
-                    <div style="min-width:0">
-                      <div>${a.text}</div>
-                      <div class="ui-small ui-muted">${a.sub}</div>
-                    </div>
-                    <span style="margin-left:auto"><${Badge} tone=${a.tone}>${a.tone === 'err' ? 'error' : 'warning'}</${Badge}></span>
-                  </div>`)}
-                ${attention.length > 6
-                  ? html`<div class="ui-small ui-muted">+${fmtExact(attention.length - 6)} more</div>`
-                  : null}
-              </div>`
-            : attentionUnknown
-              ? html`<${Empty} icon="help"
-                  text=${'Could not check everything — ' + failedParts.join(', ') + ' failed to load.'} />`
-              : attentionLoading
-                ? html`<${Empty} icon="hourglass_top"
-                    text="Checking providers, quotas and recent errors…" />`
-                : html`<${Empty} icon="check_circle"
-                    text="Nothing needs attention." />`}
-        </${Card}>
+        ${setupNeeded ? null : attentionCard}
       </div>
 
       <${Card} title="Quick actions">
@@ -717,7 +878,9 @@ function Overview() {
           ? html`<${Badge}>checking</${Badge}>`
           : providerStats.error && providers.error && !healthRows.length
             ? html`<${Badge} tone="warn">unknown</${Badge}>`
-            : html`<${Badge}>${activeCount} active${configuredCount ? ` · ${configuredCount} configured` : ''}${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}</${Badge}>`}
+            : noOwnProvider && builtInRows.length
+              ? html`<${Badge} tone="warn">built-in free lane only · no provider of your own</${Badge}>`
+              : html`<${Badge}>${activeCount} active${configuredCount ? ` · ${configuredCount} configured, no traffic` : ''}${errorCount ? ` · ${errorCount} erroring` : ''}${cooldownCount ? ` · ${cooldownCount} cooldown` : ''}${disabledCount ? ` · ${disabledCount} disabled/no key` : ''} · of ${healthRows.length} providers listed</${Badge}>`}
         actions=${html`<${Button} variant="ghost" sm icon="dns"
           onClick=${go('/dashboard/providers')}>Manage</${Button}>`}
         footer=${healthRows.length > 6
@@ -759,6 +922,8 @@ function Overview() {
                   <div style="display:flex;align-items:center;gap:8px;min-width:0">
                     <${Icon} name="dns" />
                     <span>${r.name || r.provider || r.id || '—'}</span>
+                    ${(isBuiltInLane(r) || isFreeLaneRow(r))
+                      ? html`<${Badge} tone="warn">built-in free lane</${Badge}>` : null}
                     ${numOr(r.in_flight ?? r.inFlight, 0) > 0
                       ? html`<${Badge} tone="accent">${r.in_flight ?? r.inFlight} in flight</${Badge}>` : null}
                   </div>`;
@@ -787,6 +952,9 @@ function Overview() {
                   }
                   if (r._status === 'disabled') {
                     return html`<span class="ui-small ui-muted">${r.hasKey === false || r.has_key === false ? 'no key configured' : 'disabled'}</span>`;
+                  }
+                  if (isBuiltInLane(r)) {
+                    return html`<span class="ui-small ui-muted">built-in free lane — not your provider</span>`;
                   }
                   return html`<span class="ui-small ui-muted">${r._status === 'configured'
                     ? 'configured — no traffic in window' : 'ready'}</span>`;
@@ -818,7 +986,7 @@ function Overview() {
                   <div style="min-width:0">
                     <div class="ui-mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
                       title=${r.model || ''}>${r.model || '—'}</div>
-                    <div class="ui-small ui-muted">${r.provider || '—'}${r.account ? ' · ' + r.account : ''}${r.combo ? ' · ' + r.combo : ''}</div>
+                    <div class="ui-small ui-muted">${(r.routing_info && r.routing_info.provider) || r.provider || '—'}${r.account ? ' · ' + r.account : ''}${r.combo ? ' · ' + r.combo : ''}${(r.is_fallback ?? (r.routing_info && r.routing_info.is_fallback)) === true ? ' · fallback' : ''}</div>
                   </div>`;
                 if (c.key === 'requester') return html`
                   <span class="ui-small" title=${r.requester || ''}>${r.requester || '—'}</span>`;

@@ -403,7 +403,15 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
   let LOG_PAGE = 100;
   let SHOW_TOKEN_BREAKDOWN = true;
   const WINDOW_MS = { '15m': 9e5, '1h': 36e5, '24h': 864e5 };
-  const providerOf = (r) => r.provider || '(unrouted)';
+  // routing_info (when present) names who actually served; the flat
+  // provider/is_fallback log fields are the same truth older rows carry.
+  const providerOf = (r) => (r.routing_info && r.routing_info.provider)
+    || r.provider || '(unrouted)';
+  const fallbackOf = (r) => {
+    const v = r.is_fallback != null ? r.is_fallback
+      : (r.routing_info ? r.routing_info.is_fallback : null);
+    return typeof v === 'boolean' ? v : null;
+  };
   const modelOf = (r) => r.routed_model || r.model || '(none)';
   const comboOf = (r) => r.combo || '(none)';
   const requesterOf = (r) => r.requester || '(no key)';
@@ -494,7 +502,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
       const [detailTab, setDetailTab] = useState('overview');
       const [exp, setExp] = useState({ format:'csv', days:'7', limit:'1000',
         provider:'', model:'', combo:'', cls:'', errors:false, stream:false,
-        cols:['ts_ms','model','routed_model','provider','combo','status','latency_ms',
+        cols:['ts_ms','model','routed_model','provider','is_fallback','combo','status','latency_ms',
           'prompt_tokens','completion_tokens','cache_read_tokens','tokens_saved','stream'] });
       const seqRef = useRef(0);
       const failRef = useRef(0);
@@ -969,7 +977,9 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
         if (r.client_ip) req.client_ip = maskIp(r.client_ip);
         if (r.reasoning_effort) req.reasoning_effort = r.reasoning_effort;
         const res = { status: st, latency_ms: lat };
-        if (r.provider) res.provider = r.provider;
+        if (providerOf(r) !== '(unrouted)') res.provider = providerOf(r);
+        if (fallbackOf(r) != null) res.is_fallback = fallbackOf(r);
+        if (r.routing_info) res.routing_info = r.routing_info;
         if (r.routed_model) res.routed_model = r.routed_model;
         if (r.account) res.account = r.account;
         res.usage = {
@@ -1046,7 +1056,10 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
             ${kv('Endpoint', r.endpoint || '—')}
             ${kv('Model asked', r.model || '—')}
             ${r.routed_model && r.routed_model !== r.model ? kv('Served as', r.routed_model) : null}
-            ${kv('Provider', providerOf(r))}
+            ${kv('Served by provider', providerOf(r))}
+            ${kv('Fallback', fallbackOf(r) == null ? 'not recorded'
+              : fallbackOf(r) ? 'yes — a later candidate served after an earlier one failed or was skipped'
+              : 'no — first candidate served')}
             ${kv('Account', r.account || '—')}
             ${kv('Combo', r.combo || '—')}
             ${kv('API key', r.requester || 'no key recorded for this request')}
@@ -1253,7 +1266,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
                                     ${r.routed_model && r.model && r.routed_model !== r.model
                                       ? html`<small>asked ${r.model}</small>` : null}
                                   </td>
-                                  <td class="prov" title=${providerOf(r)}><span class="lg-pill"><span class="lg-prov-dot" style=${'background:hsl(' + provHue(providerOf(r)) + ' 55% 62%)'}></span>${providerOf(r)}</span></td>
+                                  <td class="prov" title=${providerOf(r) + (fallbackOf(r) ? ' (fallback)' : '')}><span class="lg-pill"><span class="lg-prov-dot" style=${'background:hsl(' + provHue(providerOf(r)) + ' 55% 62%)'}></span>${providerOf(r)}</span>${fallbackOf(r) ? html` <span class="lg-pill saved" title="Served by a fallback candidate">fallback</span>` : null}</td>
                                   <td class="lg-combo c-combo" title=${comboOf(r)}>${r.combo ? html`<span class="lg-pill saved">${r.combo}</span>` : '—'}</td>
                                   <td class="lg-key c-key" title=${r.requester ? requesterOf(r) : 'No API key was recorded for this request — it may predate key attribution, or no key was presented'}>${r.requester ? html`<span class="lg-pill">${r.requester}</span>` : html`<span class="ui-muted">no key recorded</span>`}</td>
                                   <td class="lg-acct c-acct" title=${accountOf(r)}>${r.account || '—'}</td>
@@ -1353,7 +1366,7 @@ table.ua-sr { table-layout: fixed; } table.ua-sr td, table.ua-sr th { overflow: 
               <div>
                 <div class="obs-sec-h" style="margin-top:0">Columns</div>
                 <div class="lg-exp-cols">
-                  ${['id','ts_ms','model','routed_model','provider','combo','account','requester','api_key_id','endpoint',
+                  ${['id','ts_ms','model','routed_model','provider','is_fallback','combo','account','requester','api_key_id','endpoint',
                      'status','latency_ms','prompt_tokens','completion_tokens','cache_read_tokens',
                      'cache_write_tokens','reasoning_tokens','tokens_saved','compressed','stream',
                      'selection_reason','neurons']

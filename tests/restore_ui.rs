@@ -5,10 +5,14 @@ const APP_JS: &str = include_str!("../src/server/dashboard_assets/app.js");
 
 #[test]
 fn picking_restore_file_keeps_input_and_sqlite_options() {
+    // Pick logic lives in onRestoreFile; the change listener only
+    // forwards to it with a visible-error catch.
+    assert!(APP_JS.contains("$('st2-file').addEventListener('change'"));
+    assert!(APP_JS.contains("onRestoreFile().catch"));
     let handler = APP_JS
-        .split("$('st2-file').addEventListener('change'")
+        .split("const onRestoreFile = async () => {")
         .nth(1)
-        .expect("restore file change handler exists");
+        .expect("restore file pick handler exists");
     let handler = &handler[..handler.find("const doRestore").expect("handler ends")];
     assert!(
         handler.contains("clearRestore(true)"),

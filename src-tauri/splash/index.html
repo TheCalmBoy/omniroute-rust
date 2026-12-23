@@ -67,16 +67,27 @@
 <circle cx="94.9" cy="405.9" r="18" fill="url(#node)"/>
     </svg>
     <h1>Omni<span>Route</span></h1>
-    <p><span class="dot"></span>Starting gateway…</p>
-    <p id="hint" style="margin-top:12px;font-size:13px"></p>
+    <p><span class="dot" id="dot"></span><span id="status">Starting gateway…</span></p>
+    <p id="hint" style="margin:12px auto 0;font-size:13px;max-width:520px"></p>
   </div>
 <script>
-  // If we are still here after 20s the gateway likely failed to start;
-  // the tray menu can restart it. The shell navigates away when healthy.
-  setTimeout(() => {
-    document.getElementById('hint').textContent =
-      'Taking a while — check the tray menu (Restart server), or that no other process holds the port.';
-  }, 20000);
+  // The supervisor pushes the same status line the tray shows
+  // (starting / stopped latch / crash cap / foreign port owner /
+  // wedged) plus a plain-language hint. No guessing timers: if the
+  // shell has not said otherwise, it is still starting. The shell
+  // navigates to the dashboard when the gateway answers healthy.
+  window.__omnirouteStatus = (status, hint) => {
+    document.getElementById('status').textContent = status;
+    document.getElementById('hint').textContent = hint || '';
+    const stuck = /stopped|port occupied|keeps failing/.test(status);
+    document.getElementById('dot').style.animation = stuck ? 'none' : '';
+  };
+  // Hidden to tray: stop the pulse animation instead of repainting
+  // a window nobody can see.
+  document.addEventListener('visibilitychange', () => {
+    document.getElementById('dot').style.animationPlayState =
+      document.hidden ? 'paused' : '';
+  });
 </script>
 </body>
 </html>

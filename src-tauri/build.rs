@@ -3,13 +3,17 @@
 //! bumps otherwise ship many shells all calling themselves "1.2.3",
 //! and a GUI bug report cannot name its build. Priority: explicit
 //! `OMNIROUTE_BUILD_ID` from the packaging pipeline, else the git
-//! commit of the checkout, else "unknown" (tarball builds).
+//! commit of the checkout, else "unknown" (tarball builds). When the
+//! packaging pipeline also passes `OMNIROUTE_PKGREL`, it is appended
+//! as `.pkgrel<N>` so `--version` names the Arch package revision,
+//! not just the source commit (many pkgrels share one commit).
 
 use std::process::Command;
 
 fn main() {
     tauri_build::build();
     println!("cargo:rerun-if-env-changed=OMNIROUTE_BUILD_ID");
+    println!("cargo:rerun-if-env-changed=OMNIROUTE_PKGREL");
     println!("cargo:rerun-if-changed=../.git/HEAD");
     let id = std::env::var("OMNIROUTE_BUILD_ID")
         .ok()
@@ -38,5 +42,17 @@ fn main() {
             Some(if dirty { format!("{sha}-dirty") } else { sha })
         })
         .unwrap_or_else(|| "unknown".to_string());
+    let pkgrel = std::env::var("OMNIROUTE_PKGREL")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| {
+            v.len() <= 16
+                && v.split('.')
+                    .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        });
+    let id = match pkgrel {
+        Some(pkgrel) => format!("{id}.pkgrel{pkgrel}"),
+        None => id,
+    };
     println!("cargo:rustc-env=OMNIROUTE_BUILD_ID={id}");
 }

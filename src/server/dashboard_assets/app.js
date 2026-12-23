@@ -64,7 +64,36 @@ const scrubDetail = (v) => String(v ?? '')
 const plainErrorText = (v, depth = 0) => {
   // Every composed string (prefix included) is scrubbed and capped.
   const finish = (t) => {
-    const clean = scrubDetail(t).replace(/\s+/g, ' ').trim();
+    let clean = scrubDetail(t).replace(/\s+/g, ' ').trim();
+    // Raw JS failures and leaked function source are never the message.
+    if (/\b\w+ is not defined\b|TypeError|ReferenceError|=>\s*\{/.test(clean)) {
+      return 'Something went wrong in the dashboard. Reload the page and try again.';
+    }
+    clean = clean
+      .replace(/password must be 1\.\.=1024 chars/gi, 'Enter your password')
+      .replace(/\binvalid password\b/gi, "That password didn't match. Check it and try again")
+      .replace(/\bbaseUrl\b|\bbase_url\b/g, 'Base URL')
+      .replace(/\ballow_internal\b|\ballowInternal\b/g, '“Allow local/private addresses”')
+      .replace(/\binsufficient_quota\b/g, 'quota limit reached')
+      .replace(/^invalid Base URL:/i, "That Base URL won't work:")
+      .replace(/set “Allow local\/private addresses” to reach it deliberately/gi,
+        'turn on “Allow local/private addresses” if this is your own local service');
+    // One fact once: drop "(HTTP 502)" / bare "HTTP 502" when a human
+    // sentence already carries it, and collapse repeated clauses.
+    if (clean.replace(/\(?HTTP \d{3}\)?/g, '').trim().length > 12) {
+      clean = clean.replace(/\s*\(?HTTP \d{3}\)?\.?/g, '').trim();
+    }
+    const seen = new Set();
+    clean = clean.split(/(?<=[.!?])\s+/).filter((part) => {
+      const key = part.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      if (!key || seen.has(key)) return false;
+      seen.add(key); return true;
+    }).join(' ');
+    clean = clean.replace(/^(Request failed)[:.]\s*\1[:.]?\s*/i, '$1. ')
+      .replace(/[:\-\s]+$/, '').trim();
+    if (/^request failed$/i.test(clean) || /^HTTP \d{3}$/i.test(clean)) {
+      clean = 'Request failed. Try again.';
+    }
     return clean.length > 240 ? clean.slice(0, 237).trimEnd() + '…' : clean;
   };
   if (v && typeof v === 'object') {
@@ -107,8 +136,25 @@ const errorDetailFrom = (j, status) => {
   // Strict-DTO 400s name the offending field; keep it verbatim even
   // when it arrives beside (not inside) the message.
   const field = obj(o.error).field || obj(o.error).param || o.field || o.param || '';
-  const named = field && !clean.includes(String(field)) ? ` [field: ${field}]` : '';
-  return clean ? `${clean}${named} (HTTP ${status})` : field ? `Invalid field: ${field} (HTTP ${status})` : `HTTP ${status}`;
+  if (clean) return clean;
+  const plainField = String(field)
+    .replace(/baseUrl|base_url/g, 'Base URL')
+    .replace(/allow_internal|allowInternal/g, 'Allow local/private addresses')
+    .replace(/[_-]+/g, ' ').trim();
+  if (plainField) return `Check the ${plainField} field and try again.`;
+  const byStatus = {
+    400: "That request wasn't accepted. Check the values and try again.",
+    401: 'You need to sign in, or the key was not accepted.',
+    403: 'That is not allowed with the current sign-in or key.',
+    404: 'That was not found. It may have been deleted or renamed.',
+    409: 'That conflicts with what is already saved. Refresh and try again.',
+    422: "Some values weren't accepted. Check the form and try again.",
+    429: 'Too many requests just now. Wait a moment and try again.',
+    502: 'The provider did not answer properly. Try again, or pick another model.',
+    503: 'The service is unavailable right now. Try again in a moment.',
+    504: 'That took too long and timed out. Try again.',
+  };
+  return byStatus[status] || 'Something went wrong. Try again.';
 };
 window.errorDetailFrom = errorDetailFrom;
 // Some endpoints answer 200 with an error envelope ({error:{message}} or
@@ -578,7 +624,7 @@ function provIcon(p, box = 34, font = 19) {
     ? `color:${color};background:${color}15;border-radius:8px;width:${box}px;height:${box}px`
     : `color:${color};background:var(--ci-color-accent-surface-subtle);border-radius:8px;width:${box}px;height:${box}px`;
   if (p && p.iconText) return `<span class="plogo2 icon-text" style="${bg}">${esc(p.iconText)}</span>`;
-  return `<span class="plogo2" style="${bg}"><span class="material-symbols-outlined" style="font-size:${font}px">${esc((p && p.icon) || 'cloud')}</span></span>`;
+  return `<span class="plogo2" style="${bg}"><span class="material-symbols-outlined" aria-hidden="true" style="font-size:${font}px">${esc((p && p.icon) || 'cloud')}</span></span>`;
 }
 
 // ── icon accents: one accent only (UI-PLAN design contract). The old
@@ -611,12 +657,14 @@ const NAV = [
   { hideTitle: true, items: [
     { id: 'home', p: 'home', k: 'home', icon: 'home', label: 'Home', sub: 'Gateway status' },
   ]},
+  // Setup-first order (Pedro 2026-12-22, reorder only — no entry merged
+  // or hidden): add a provider, create a client key, then connect.
   { title: 'Gateway', k: 'gatewaySection', items: [
-    { id: 'endpoints', p: 'endpoints', k: 'endpoints', icon: 'api', label: 'Endpoints', sub: 'Served AI surface · connect a client' },
-    { id: 'api-manager', p: 'apikeys', k: 'apiManager', icon: 'vpn_key', label: 'API Manager', sub: 'Client API keys' },
     { id: 'providers', p: 'providers', k: 'providers', icon: 'dns', label: 'Providers', sub: 'Connections · catalog' },
-    { id: 'proxies', p: 'proxies', k: 'proxies', icon: 'lan', label: 'Proxies', sub: 'Egress pool' },
+    { id: 'api-manager', p: 'apikeys', k: 'apiManager', icon: 'vpn_key', label: 'API Manager', sub: 'Client API keys' },
+    { id: 'endpoints', p: 'endpoints', k: 'endpoints', icon: 'api', label: 'Endpoints', sub: 'Served AI surface · connect a client' },
     { id: 'combos', p: 'combos', k: 'combos', icon: 'layers', label: 'Combos', sub: 'Routing chains · live cascade' },
+    { id: 'proxies', p: 'proxies', k: 'proxies', icon: 'lan', label: 'Proxies', sub: 'Egress pool' },
     { id: 'context-settings', p: 'compression', k: 'compressionMerged', icon: 'compress', label: 'Compression', sub: 'Modes, engines & savings' },
   ]},
   { title: 'Quota & cost', k: 'quotaCostSection', items: [
@@ -639,8 +687,8 @@ const NAV = [
     { id: 'batch', p: 'batch', k: 'batch', icon: 'view_list', label: 'Batch', sub: 'Jobs · upload files' },
   ]},
   { title: 'Settings', k: 'settingsSection', items: [
-    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'General', sub: 'Limits, auth, appearance & sidebar', subKey: 'sidebar.settingsGeneralSubtitle' },
     { id: 'settings-security', p: 'security', k: 'settingsSecurity', icon: 'shield', label: 'Security', sub: 'Password & auth' },
+    { id: 'settings-general', p: 'settings', k: 'settingsGeneral', icon: 'tune', label: 'General', sub: 'Limits, auth, appearance & sidebar', subKey: 'sidebar.settingsGeneralSubtitle' },
     { id: 'settings-storage', p: 'backup', k: 'settingsBackup', icon: 'backup', label: 'Backup & Restore', sub: 'Snapshots, export & restore' },
   ]},
   { title: 'Help', k: 'helpSection', items: [
@@ -692,11 +740,11 @@ function buildSidebar(filter) {
       btn.className = 'grp-toggle';
       btn.setAttribute('aria-expanded', isExp ? 'true' : 'false');
       btn.setAttribute('aria-controls', 'grp-items-' + si);
-      btn.innerHTML = `<span class="dotmark"></span><span>${esc(label(sec.k, sec.title))}</span><span class="material-symbols-outlined">${isExp ? 'keyboard_arrow_up' : 'keyboard_arrow_down'}</span>`;
+      btn.innerHTML = `<span class="dotmark"></span><span>${esc(label(sec.k, sec.title))}</span><span class="material-symbols-outlined" aria-hidden="true">${isExp ? 'keyboard_arrow_up' : 'keyboard_arrow_down'}</span>`;
       btn.addEventListener('click', () => {
         if (isExp) expanded.delete(si); else expanded.add(si);
         saveExpanded();
-        buildSidebar($('nav-search').value);
+        buildSidebar(($('nav-search') || {}).value || '');
       });
       nav.appendChild(btn);
     }
@@ -717,7 +765,7 @@ function buildSidebar(filter) {
       else { a.href = itemPath(it.id); a.dataset.page = it.p; a.dataset.itemId = it.id; }
       const l = label(it.k, it.label);
       const sub = subLabel(it.k, it.sub) || it.sub;
-      const icon = it.icon ? `<span class="material-symbols-outlined" style="color:${iconAccent(it.id)}">${esc(it.icon)}</span>` : '';
+      const icon = it.icon ? `<span class="material-symbols-outlined" aria-hidden="true" style="color:${iconAccent(it.id)}">${esc(it.icon)}</span>` : '';
       a.innerHTML = icon + `<span class="txt"><div>${esc(l)}</div>` + (it.href ? '' : `<span title="${esc(sub)}">${esc(sub)}</span>`) + '</span>';
       if (!it.href) {
         if (CURRENT_ITEM ? it.id === CURRENT_ITEM : it.p === CURRENT_PAGE) {
@@ -1195,7 +1243,7 @@ function setPage(id, { sync = true, itemId = null, push = false, search = null }
     ...(crumbSection && crumbSection !== crumbHome && crumbSection !== crumbItem ? [crumbSection] : []),
     ...(crumbItem !== crumbHome ? [crumbItem] : [])];
   const crumb = '<div class="breadcrumb">' + crumbParts.map((part, i) =>
-    (i ? '<span class="material-symbols-outlined" style="font-size:14px">chevron_right</span>' : '')
+    (i ? '<span class="material-symbols-outlined" aria-hidden="true" style="font-size:14px">chevron_right</span>' : '')
     + (i === 0 ? `<a href="/home">${esc(part)}</a>`
       : i === crumbParts.length - 1 ? `<b>${esc(part)}</b>` : `<span>${esc(part)}</span>`)).join('') + '</div>';
   // Error boundary around body() too: a throwing body used to leave the
@@ -1258,6 +1306,17 @@ function toast(msg, ok = true, actionLabel, onAction) {
   const t = $('toast');
   const raw = typeof msg === 'string' ? msg : ((msg && msg.detail) || (msg && msg.ok ? 'saved \u2713' : 'error'));
   const text = ok ? raw : (plainErrorText(raw) || 'Something went wrong.');
+  // Same fact twice in a row is noise (and double screen-reader speech):
+  // refresh the visible toast instead of re-announcing it.
+  const now = Date.now();
+  if (!actionLabel && t.__lastText === text && t.__lastOk === ok && now - (t.__lastAt || 0) < 4000
+      && t.style.opacity !== '0') {
+    t.__lastAt = now;
+    clearTimeout(t.__hide);
+    t.__hide = setTimeout(() => { t.style.opacity = 0; t.style.pointerEvents = 'none'; }, ok ? 2400 : 8000);
+    return;
+  }
+  t.__lastText = text; t.__lastOk = ok; t.__lastAt = now;
   t.removeAttribute('role');
   t.textContent = text;
   t.style.background = ok ? 'var(--ok)' : 'var(--bad)';
@@ -1266,7 +1325,7 @@ function toast(msg, ok = true, actionLabel, onAction) {
     const b = document.createElement('button');
     b.type = 'button'; b.textContent = actionLabel;
     b.style.cssText = 'margin-left:10px;font:inherit;font-weight:700;background:none;border:0;'
-      + 'text-decoration:underline;cursor:pointer;color:inherit;padding:2px 4px';
+      + 'text-decoration:underline;cursor:pointer;color:inherit;padding:6px 8px;min-height:32px';
     b.addEventListener('click', () => { t.style.opacity = 0; t.style.pointerEvents = 'none'; onAction(); });
     t.appendChild(b);
   }
@@ -1312,7 +1371,7 @@ PAGES.home = {
     const cw = (k, fb) => T('common.' + k) || fb;
     const step = (n, icon, color, target, title, desc) => `
       <button type="button" class="qs-step" data-goto="${esc(target)}">
-        <span class="material-symbols-outlined" style="color:${color}">${icon}</span>
+        <span class="material-symbols-outlined" aria-hidden="true" style="color:${color}">${icon}</span>
         <div><b>${esc(title)}</b><span>${desc}</span></div>
       </button>`;
     const base = location.origin + '/v1/';
@@ -1328,12 +1387,12 @@ PAGES.home = {
             <p>${esc(hw('quickStartDesc', 'Four steps to connect providers, route models and watch the gateway.'))}</p>
           </div>
           <a class="docs-btn save" href="https://github.com/diegosouzapw/OmniRoute" target="_blank" style="text-decoration:none">
-            <span class="material-symbols-outlined" style="font-size:16px;vertical-align:-3px">menu_book</span> ${esc(hw('fullDocs', 'Full docs'))}
+            <span class="material-symbols-outlined" aria-hidden="true" style="font-size:16px;vertical-align:-3px">menu_book</span> ${esc(hw('fullDocs', 'Full docs'))}
           </a>
         </div>
         <div class="qs-grid">
           ${step(1, 'vpn_key', 'var(--color-accent-light)', 'apikeys', hw('step1Title', '1. Create an API key'), clean(hw('step1Desc', 'Go to <endpoint>API Manager</endpoint> and issue one key per environment.')))}
-          ${step(2, 'dns', '#38d39f', 'providers', hw('step2Title', '2. Connect a provider'), clean(hw('step2Desc', 'Add an account under Providers. API keys and free tiers are supported; OAuth accounts can be imported, but there is no dashboard sign-in flow yet.')))}
+          ${step(2, 'dns', '#38d39f', 'providers', hw('step2Title', '2. Connect a provider'), clean(hw('step2Desc', 'Add an account under Providers — API key, OAuth sign-in where the provider offers it, or a free tier. The built-in OpenCode free lane is separate and stays off until you opt in there.')))}
           ${step(3, 'terminal', '#f59e0b', 'endpoints', hw('step3Title', '3. Configure your client'), clean(hw('step3Desc', 'Point your IDE or API client at <code>' + base + '</code>.')))}
           ${step(4, 'monitoring', 'var(--color-primary)', 'logs', hw('step4Title', '4. Monitor &amp; optimise'), clean(hw('step4Desc', 'Track tokens, cost and errors in the request log and analytics.')))}
         </div>
@@ -1390,9 +1449,9 @@ function drawHomeProviders(providers, cw) {
     const list = $('home-providers');
     if (!list) return;
     list.innerHTML = connected.length
-      ? `<div class="topology-core"><span class="material-symbols-outlined">route</span><b>OmniRoute</b><span>${on.length} active</span></div><div class="topology-links">${connected.map((p) => {
+      ? `<div class="topology-core"><span class="material-symbols-outlined" aria-hidden="true">route</span><b>OmniRoute</b><span>${on.length} active</span></div><div class="topology-links">${connected.map((p) => {
           const ok = p.cooldownMs === 0 && (p.hasKey || p.isLocal);
-          return `<div class="topology-node ${ok ? 'is-ok' : 'is-error'}" data-home-provider="${esc(p.id)}" role="button" tabindex="0" title="Open provider details"><span class="material-symbols-outlined">${ok ? 'check_circle' : 'error'}</span><b>${esc(p.id)}</b><small>${esc(p.format)} · ${p.inFlight} in-flight</small></div>`;
+          return `<div class="topology-node ${ok ? 'is-ok' : 'is-error'}" data-home-provider="${esc(p.id)}" role="button" tabindex="0" title="Open provider details"><span class="material-symbols-outlined" aria-hidden="true">${ok ? 'check_circle' : 'error'}</span><b>${esc(p.id)}</b><small>${esc(p.format)} · ${p.inFlight} in-flight</small></div>`;
         }).join('')}</div>`
       : `<div class="na-note">${esc(cw('providerTopologyEmpty', 'No providers connected yet'))}</div>`;
     list.querySelectorAll('[data-home-provider]').forEach((node) => {
@@ -3073,7 +3132,7 @@ PAGES.storage = {
     <section class="ui-card st-card" aria-labelledby="st2-snapshots-h">
       <div class="ui-card-head"><h2 id="st2-snapshots-h">${esc(sw('snapshots', 'Saved snapshots'))}</h2></div>
       <div class="ui-card-body">
-        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are full backups — secrets and history included — kept on this gateway alongside the documents, so restoring one can recover credentials. Treat a downloaded snapshot like a secrets file.'))}</p>
+        <p class="muted small st-note">${esc(sw('snapshotsNote', 'Snapshots are kept on this gateway. A full-mode snapshot carries secrets as stored, so restoring one can recover credentials; a redacted one carries placeholders instead. This list does not report whether history is inside a snapshot — preview one to see what it would write. Treat a downloaded full snapshot like a secrets file.'))}</p>
         <div id="st2-snap-list"></div>
         <p class="muted small st-note st-keep">${esc(sw('snapshotKeepNote', 'Older snapshots are deleted past the keep limit.'))}</p>
       </div>
@@ -3172,8 +3231,43 @@ PAGES.storage = {
     // {ok, restart_required, report:{written[], skipped_absent[], unchanged[]}};
     // a dry run returns {dry_run, would_restore|mode, format_version?,
     // created_at_ms, documents} (upload) or {dry_run, id, mode, ...} (saved).
-    // Render whichever arrived — never invent fields the payload lacks.
+    // Either may also carry complete/history_included/omissions/warnings/
+    // pre_restore_snapshot_id (top level or inside report). Render
+    // whichever arrived — never invent fields the payload lacks.
     const docNames = (v) => arr(v).map((x) => String(x)).filter(Boolean);
+    // Completeness truth, when the gateway sends it: complete /
+    // history_included / omissions / warnings / pre_restore_snapshot_id
+    // may ride on inspect, preview, restore, export or snapshot-create
+    // payloads, and are shown verbatim-in-substance when present. Absent
+    // fields stay absent — mode alone never proves completeness or
+    // history (the snapshot list carries only mode/redacted/documents),
+    // so nothing here invents them.
+    const namedFacts = (v) => arr(v).map((x) => {
+      if (typeof x === 'string') return x;
+      const o = obj(x);
+      return [o.name || o.document || o.item || o.kind || o.message, o.reason]
+        .filter(Boolean).join(' \u2014 ');
+    }).filter(Boolean);
+    const backupTruth = (src) => {
+      const o = obj(src);
+      const facts = [];
+      if (o.complete === true) facts.push('complete');
+      else if (o.complete === false) facts.push('incomplete');
+      if (o.history_included === true) facts.push('history included');
+      else if (o.history_included === false) facts.push('history not included');
+      const omissions = namedFacts(o.omissions);
+      if (omissions.length) facts.push('omitted: ' + omissions.join(', '));
+      const warnings = namedFacts(o.warnings);
+      if (warnings.length) facts.push('warnings: ' + warnings.join('; '));
+      if (o.pre_restore_snapshot_id) {
+        facts.push('pre-restore snapshot ' + o.pre_restore_snapshot_id + ' (restore it to undo)');
+      }
+      return facts;
+    };
+    const backupTruthHTML = (src) => {
+      const facts = backupTruth(src);
+      return facts.length ? `<p class="small st-note">${esc(facts.join(' \u00b7 '))}</p>` : '';
+    };
     const reportSummary = (j) => {
       const rep = obj(obj(j).report);
       return `${docNames(rep.written).length} written · ${docNames(rep.skipped_absent).length} skipped (absent) · ${docNames(rep.unchanged).length} unchanged`;
@@ -3190,6 +3284,7 @@ PAGES.storage = {
           o.format_version != null ? `format v${o.format_version}` : '',
           o.created_at_ms ? `${sw('when', 'when')}: ${fmtWhen(o.created_at_ms)}` : '',
           o.documents != null ? `${o.documents} ${cw('items', 'items')}` : '',
+          ...backupTruth(o),
         ].filter(Boolean);
         const wouldWrite = docNames(o.would_write);
         rows = `<p class="muted small st-note">${esc(sw('dryRunNote', 'Preview only \u2014 nothing was written.'))}</p>`
@@ -3205,6 +3300,7 @@ PAGES.storage = {
         rows = group(sw('restoreWritten', 'written'), docNames(rep.written))
           + group(sw('restoreSkippedAbsent', 'skipped (absent in backup)'), docNames(rep.skipped_absent))
           + group(sw('restoreUnchanged', 'unchanged'), docNames(rep.unchanged))
+          + backupTruthHTML({ ...rep, ...o })
           + (o.restart_required ? `<p class="muted small st-note">${esc(sw('restartRequired', 'Restore applied. Restart the service for running connections to pick up the new configuration.'))}</p>` : '');
       }
       box.innerHTML = `<section class="ui-card st-card" aria-label="${esc(title)}">
@@ -3226,10 +3322,11 @@ PAGES.storage = {
         const rows = snaps.map((s) => {
           const when = fmtWhen(s.created_at_ms);
           const label = s.id || when;
+          const truth = backupTruth(s);
           return `
-          <tr data-snap="${esc(s.id)}" data-mode="${esc(s.mode)}" data-redacted="${s.redacted ? '1' : '0'}">
+          <tr data-snap="${esc(s.id)}" data-label="${esc(label)}" data-mode="${esc(s.mode)}" data-redacted="${s.redacted ? '1' : '0'}" data-history="${s.history_included === true ? '1' : s.history_included === false ? '0' : ''}">
             <th scope="row"><b>${esc(when)}</b></th>
-            <td>${window.ui && window.ui.badge ? window.ui.badge(s.mode, s.mode === 'redacted' ? 'warn' : '') : `<span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span>`}</td>
+            <td>${window.ui && window.ui.badge ? window.ui.badge(s.mode, s.mode === 'redacted' ? 'warn' : '') : `<span class="ui-chip${s.mode === 'redacted' ? ' warn' : ''}">${esc(s.mode)}</span>`}${truth.length ? `<div class="muted small">${esc(truth.join(' \u00b7 '))}</div>` : ''}</td>
             <td class="num">${esc(s.documents)} items</td>
             <td class="num">${esc(fmtBytes(s.bytes))}</td>
             <td><span class="muted small">${esc(s.app_version)}</span></td>
@@ -3255,7 +3352,7 @@ PAGES.storage = {
               allBtns.forEach((x) => { x.disabled = true; });
               try {
                 if (act === 'delete') {
-                  if (!(await confirmAction(cw('delete', 'Delete'), cw('confirmDeleteSnapshot', 'Delete this snapshot? This cannot be undone.'), cw('delete', 'Delete')))) return;
+                  if (!(await confirmAction(cw('delete', 'Delete'), `Delete snapshot ${tr.dataset.label || id}? This cannot be undone.`, cw('delete', 'Delete')))) return;
                   b.disabled = true;
                   await fetchChecked('/v1/backup/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeader() });
                   msg('ok', sw('snapshotDeleted', 'snapshot deleted'));
@@ -3270,13 +3367,16 @@ PAGES.storage = {
                   msg('err', sw('allowRedactedNeeded', 'tick "allow restoring redacted backups" to restore a redacted file'));
                   return;
                 }
+                const historyClaim = tr.dataset.history === '1' ? ', history included'
+                  : tr.dataset.history === '0' ? ', history not included'
+                  : ', whether history is inside is not reported in this list';
                 if (act === 'restore' && !(await confirmAction(sw('restore', 'Restore'),
-                  `Restore snapshot ${label} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholder secrets are disabled/cleared, password locked until reset' : ', secrets and history included'})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
+                  `Restore snapshot ${tr.dataset.label || id} (${tr.dataset.mode || 'full'}${tr.dataset.redacted === '1' ? ', redacted \u2014 placeholder secrets are disabled/cleared, password locked until reset' : ', full mode: secrets as stored'}${historyClaim})? This rewrites current state, including the dashboard password and API keys if they are in the snapshot.`,
                   sw('restore', 'Restore')))) return;
                 b.disabled = true;
                 if (act === 'download') {
                   if (tr.dataset.redacted !== '1' && !(await confirmAction(sw('download', 'Download'),
-                    'This snapshot contains live secrets and history. Download it only to a place you trust.',
+                    `Snapshot ${tr.dataset.label || id} is full mode, so it contains live secrets as stored${tr.dataset.history === '1' ? ' and history' : tr.dataset.history === '0' ? '; history is not included' : '; whether history is inside is not reported in this list'}. Download it only to a place you trust.`,
                     sw('download', 'Download')))) return;
                   const r = await fetchChecked('/v1/backup/' + encodeURIComponent(id)
                     + (tr.dataset.redacted === '1' ? '?redacted=1' : '?full=1'), { headers: authHeader() });
@@ -3334,7 +3434,7 @@ PAGES.storage = {
             <div class="st-stat"><dt>${esc(sw('snapshots', 'Snapshots'))}</dt><dd>${s.length}</dd></div>
             <div class="st-stat"><dt>${esc(sw('stored', 'Stored'))}</dt><dd>${fmtBytes(obj(v).total_bytes || 0)}</dd></div>
             <div class="st-stat"><dt>${esc(sw('snapshotModes', 'full / redacted'))}</dt><dd>${s.length - redacted} / ${redacted}</dd></div>
-            <div class="st-stat"><dt>${esc(sw('dataDir', 'data dir'))}</dt><dd class="st-stat-path" aria-label="${esc(sw('dataDirHidden', 'configured data directory, path hidden'))}">••••</dd></div>
+            <div class="st-stat"><dt>${esc(sw('dataDir', 'data dir'))}</dt><dd class="st-stat-path">on this gateway (path hidden)</dd></div>
             <div class="st-stat"><dt>${esc(sw('formatVersion', 'format'))}</dt><dd>v${esc(obj(v).format_version)}</dd></div>
           </dl>`;
       } catch (e) {
@@ -3370,6 +3470,7 @@ PAGES.storage = {
         const label = box.closest('label');
         if (label) {
           label.style.opacity = excluded ? '0.55' : '';
+          label.style.textDecoration = excluded ? 'line-through' : '';
           label.title = excluded ? 'Left out while Include secrets is off' : '';
         }
       });
@@ -3428,10 +3529,16 @@ PAGES.storage = {
           : 'omniroute-backup-selected.json';
         a.click();
         URL.revokeObjectURL(a.href);
+        const truth = backupTruth(backup);
         if (missing.length) {
-          msg('err', `Export downloaded, but ${missing.length} selected item${missing.length === 1 ? ' is' : 's are'} not on the gateway yet and not in the file: ${missing.join(', ')}`);
+          msg('err', `Export downloaded, but ${missing.length} selected item${missing.length === 1 ? ' is' : 's are'} not on the gateway yet and not in the file: ${missing.join(', ')}`
+            + (truth.length ? ' \u00b7 ' + truth.join(' \u00b7 ') : ''));
+        } else if (backup.complete === false) {
+          msg('err', 'Export downloaded, but the gateway reports it incomplete'
+            + (truth.length ? ' \u2014 ' + truth.join(' \u00b7 ') : ''));
         } else {
-          msg('ok', sw('exportDownloaded', 'export downloaded'));
+          msg('ok', sw('exportDownloaded', 'export downloaded')
+            + (truth.length ? ' \u2014 ' + truth.join(' \u00b7 ') : ''));
         }
       } catch (err) {
         msg('err', String(err.message || err));
@@ -3512,6 +3619,7 @@ PAGES.storage = {
           <div class="small muted st-summary-mode">
             ${esc(sw('importSummaryMode', 'mode'))}: <span class="ui-chip${j.mode === 'redacted' ? ' warn' : ''}">${esc(j.mode)}</span>${j.mode === 'redacted' ? ' — secret-bearing documents carry masked placeholders; untick them or allow redacted restores in Maintenance' : ''}
           </div>
+          ${backupTruthHTML(j)}
           <fieldset class="st-export-group">
             <legend>What to restore — untick a document to leave it untouched</legend>
             ${docs.map((d) => d.present
@@ -3520,13 +3628,15 @@ PAGES.storage = {
             ${j.history_db_bytes != null ? `<label class="st-export-doc"><input type="checkbox" data-restore-doc="history.db" checked><span><b>history.db</b><small>${esc(fmtBytes(j.history_db_bytes))} · usage &amp; audit history, replaces on restart</small></span></label>` : ''}
           </fieldset>`;
       } catch {
-        $('st2-summary').innerHTML = `<b>${esc(name)}</b>`;
+        pending = null;
+        $('st2-actions').hidden = true;
+        $('st2-summary').innerHTML = `<span class="s-err" role="alert">${esc(name)} isn't a backup this gateway can read. Pick an OmniRoute JSON backup or a TypeScript storage.sqlite file. Nothing was written.</span>`;
       }
       syncRestoreGate();
     };
 
     let restoreGen = 0; // stale inspect responses must not overwrite a newer pick
-    $('st2-file').addEventListener('change', async () => {
+    const onRestoreFile = async () => {
       const gen = ++restoreGen;
       const f = $('st2-file').files[0];
       if (!f) return;
@@ -3550,8 +3660,32 @@ PAGES.storage = {
         $('st2-summary').innerHTML = `<span class="s-err">${esc(f.name)} is ${esc(fmtBytes(f.size))} and is not a SQLite database — JSON backups are limited to 96 MB. Check the file; a TypeScript storage.sqlite is detected automatically.</span>`;
         return;
       }
-      const text = await f.text();
+      const fileEl = $('st2-file');
+      const showFileError = (detail) => {
+        if (gen !== restoreGen) return;
+        pending = null;
+        $('st2-actions').hidden = true;
+        $('st2-summary').innerHTML = `<span class="s-err" role="alert">${esc(detail)}</span>`;
+        if (fileEl) {
+          fileEl.setAttribute('aria-invalid', 'true');
+          fileEl.setAttribute('aria-describedby', 'st2-import-note st2-summary');
+        }
+      };
+      let text;
+      try { text = await f.text(); } catch {
+        showFileError(`Couldn't read “${f.name}”. Pick the backup file again. Nothing was written.`);
+        return;
+      }
       if (gen !== restoreGen) return;
+      // Reject a corrupt/wrong file here, visibly, instead of silence:
+      // the gateway inspect below still has the final say on format.
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch { /* handled below */ }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        showFileError(`“${f.name}” isn't a backup this gateway can read: it isn't valid JSON. Pick an OmniRoute JSON backup or a TypeScript storage.sqlite file. Nothing was written.`);
+        return;
+      }
+      if (fileEl) fileEl.removeAttribute('aria-invalid');
       if ($('st2-result')) $('st2-result').innerHTML = '';
       $('st2-summary').innerHTML = loadingHTML(sw('inspecting', 'Inspecting backup file'));
       try {
@@ -3565,10 +3699,19 @@ PAGES.storage = {
         if (gen !== restoreGen) return;
         showSummary(f.name, JSON.stringify(j), text);
       } catch (e) {
-        if (gen !== restoreGen) return;
-        $('st2-summary').innerHTML = `<span class="s-err">${esc(String(e.message || e))}</span>`;
-        $('st2-actions').hidden = true;
+        showFileError(`Couldn't use “${f.name}” as a backup: ${plainErrorText(e && e.message) || 'the gateway rejected it.'} Nothing was written.`);
       }
+    };
+    // Any unexpected throw in the pick handler must still land as a
+    // visible, named error — silence on this surface reads as success.
+    $('st2-file').addEventListener('change', () => {
+      onRestoreFile().catch(() => {
+        const f = $('st2-file').files[0];
+        pending = null;
+        $('st2-actions').hidden = true;
+        $('st2-summary').innerHTML = `<span class="s-err" role="alert">${f ? esc(f.name) + ' ' : ''}couldn't be read as a backup. Pick an OmniRoute JSON backup or a TypeScript storage.sqlite file. Nothing was written.</span>`;
+        $('st2-file').setAttribute('aria-invalid', 'true');
+      });
     });
 
     const doRestore = async (dry, btn) => {
@@ -3990,9 +4133,10 @@ PAGES.storage = {
     });
 
     // A snapshot is a recovery point kept on the gateway itself
-    // (0600, beside the documents it copies), so it is a full
-    // backup including history — a redacted snapshot could not
-    // restore credentials and its restore would write placeholders.
+    // (0600, beside the documents it copies), so it is requested full
+    // (?full=1): a redacted snapshot could not restore credentials and
+    // its restore would write placeholders. Completeness/history are
+    // only claimed when the response fields prove them (backupTruth).
     // Downloads are the redacted-by-default path, not snapshots.
     $('st2-snap-create').addEventListener('click', async () => {
       const btn = $('st2-snap-create');
@@ -4005,8 +4149,10 @@ PAGES.storage = {
           snap.bytes != null ? fmtBytes(snap.bytes) : '',
           snap.app_version ? 'app ' + snap.app_version : '',
           snap.created_at_ms ? fmtWhen(snap.created_at_ms) : '',
+          ...backupTruth(snap),
         ].filter(Boolean);
-        msg('ok', sw('snapshotCreated', 'snapshot created') + (facts.length ? ' — ' + facts.join(' · ') : ''));
+        msg(snap.complete === false ? 'err' : 'ok',
+          sw('snapshotCreated', 'snapshot created') + (facts.length ? ' — ' + facts.join(' · ') : ''));
         await loadSnapshots();
         await loadStatus();
       } catch (e) {
@@ -4361,7 +4507,7 @@ PAGES.playground = {
       <h2 style="margin:0">${esc(gw('title', 'Playground'))}</h2>
       <span class="muted small" id="pg-summary" role="status" aria-live="polite">—</span>
     </div>
-    <p class="muted small pg-intro">${esc(gw('description', 'Send a real request through this gateway (uses your configured providers)'))}</p>
+    <p class="muted small pg-intro">${esc(gw('description', 'Send a real request through this gateway. It goes to whichever provider serves the model you pick — including the built-in free lane if you pick one of its models.'))}</p>
     <div id="pg-state">${prim ? prim.stateLoading('Loading models') : ''}</div>
     <div class="pg-toolbar" role="toolbar" aria-label="${esc(gw('title', 'Playground'))}">
       <label for="pg-model">${esc(gw('model', 'model'))}</label>
@@ -4369,7 +4515,7 @@ PAGES.playground = {
       <label for="pg-stream">${esc(gw('stream', 'stream'))}</label>
       <select id="pg-stream"><option value="false">${esc(T('common.no') || 'no')}</option><option value="true">${esc(T('common.yes') || 'yes')}</option></select>
       <label for="pg-comp">${esc(gw('compressionLabel', 'compression'))}</label>
-      <select id="pg-comp"><option value="">default</option><option value="off">off</option><option value="lrc">lrc</option><option value="standard">standard</option><option value="rtk">rtk</option></select>
+      <select id="pg-comp"><option value="">default</option><option value="off">off — no compression</option><option value="lrc">lrc — light squeeze</option><option value="standard">standard</option><option value="rtk">rtk — trims tool logs</option></select>
       <button type="button" class="ui-btn primary" id="pg-send" disabled><span class="material-symbols-outlined" aria-hidden="true">send</span> ${esc(gw('send', 'Send'))}</button>
     </div>
     <p class="muted small pg-caps" id="pg-caps" aria-live="polite" aria-label="${esc(gw('modelCapabilities', 'Selected model capabilities'))}"></p>
@@ -4452,8 +4598,9 @@ PAGES.playground = {
       const mods = arr(m.modalities).length ? arr(m.modalities) : arr(m.input);
       if (mods.length) parts.push('input: ' + mods.map(String).join('+'));
       if (window.modelTagLabel) { const tl = window.modelTagLabel(m); if (tl) parts.push(tl); }
-      if (m.free || m.freeLane) parts.push('free lane');
-      if (m.isCombo) parts.push('combo');
+      if (m.freeLane) parts.push('built-in free lane — your prompt goes to that provider, not a local test');
+      else if (m.free) parts.push('free model');
+      if (m.isCombo) parts.push('combo — routes across providers, served-by shown after send');
       if (m.api) parts.push(String(m.api) + ' format');
       return parts.join(' · ');
     }
@@ -4505,20 +4652,24 @@ PAGES.playground = {
         const mockish = (m) => /(^|[-_/])(mock|test|echo|error|400|500)([-_/]|$)/i.test(m.id);
         const pick = (wanted && models.find((m) => m.id === wanted))
           || models.find((m) => m.isCombo)
-          || models.find((m) => (m.free || m.freeLane) && !mockish(m))
+          || models.find((m) => m.freeLane && !mockish(m))
+          || models.find((m) => m.free && !mockish(m))
           || models.find((m) => !mockish(m))
           || models[0];
         if (pick) {
           modelSel.value = pick.id;
-          pickNote = pick.isCombo ? 'default: combo' : (pick.free || pick.freeLane) ? 'default: free lane' : '';
+          pickNote = 'default: ' + pick.id + (pick.isCombo ? ' (combo)'
+            : pick.freeLane ? ' (built-in free lane)' : pick.free ? ' (free)' : '');
         }
       } catch (e) {}
       drawCaps();
       modelSel.disabled = !models.length;
       drawCaps();
       syncSend();
+      const nCombos = models.filter((m) => m.isCombo).length;
+      const nFree = models.filter((m) => !m.isCombo && m.freeLane).length;
       $('pg-summary').textContent = models.length
-        ? `${models.length} ${gw('model', 'model')}${models.length === 1 ? '' : 's'}${pickNote ? ' · ' + pickNote : ''}`
+        ? `${models.length} model ids (${nCombos} combos · ${nFree} built-in free lane · ${models.length - nCombos - nFree} provider models)${pickNote ? ' · ' + pickNote : ''}`
         : '—';
       state.innerHTML = models.length ? '' : (prim
         ? prim.stateEmpty('science', gw('noModels', 'no models') + ' — connect a provider first.')
@@ -4556,8 +4707,35 @@ PAGES.playground = {
       meta.textContent = '';
       setStatus(body.stream ? 'Streaming response…' : 'Sending…');
       const t0 = performance.now();
-      const finishMeta = (usage, comp) => {
-        meta.textContent = `— ${Math.round(performance.now() - t0)}ms · usage ${JSON.stringify(usage || {})} · compression ${comp || 'n/a'}`;
+      const finishMeta = (usage, comp, routing, headers) => {
+        const ri = obj(routing);
+        const provider = ri.provider
+          || (headers && headers.get('x-omniroute-serving-provider')) || null;
+        const fbRaw = ri.is_fallback != null ? ri.is_fallback
+          : (headers ? headers.get('x-omniroute-is-fallback') : null);
+        const isFallback = fbRaw === true || fbRaw === 'true' ? true
+          : fbRaw === false || fbRaw === 'false' ? false : null;
+        const u = obj(usage);
+        const tok = (v) => (Number.isFinite(Number(v)) && v != null
+          ? Number(v).toLocaleString('en-US') : null);
+        const usageText = usage
+          ? [tok(u.prompt_tokens ?? u.input_tokens) != null
+              ? tok(u.prompt_tokens ?? u.input_tokens) + ' in' : null,
+             tok(u.completion_tokens ?? u.output_tokens) != null
+              ? tok(u.completion_tokens ?? u.output_tokens) + ' out' : null,
+             tok(u.total_tokens) != null ? tok(u.total_tokens) + ' total' : null]
+              .filter(Boolean).join(' · ') || 'usage reported without token counts'
+          : 'usage not reported';
+        meta.textContent = [
+          provider ? 'served by ' + provider
+            + (ri.model ? ' · ' + ri.model : '')
+            + (isFallback === true ? ' · fallback' : isFallback === false ? ' · first candidate' : '')
+            : 'serving provider not reported',
+          Math.round(performance.now() - t0) + 'ms',
+          usageText + ' tokens',
+          'compression ' + (comp || 'not reported'),
+          'sent as dashboard session (no API key)',
+        ].join(' · ');
       };
       try {
         const r = await fetch('/v1/chat/completions', { method: 'POST', headers, body: JSON.stringify(body) });
@@ -4567,6 +4745,7 @@ PAGES.playground = {
           let raw = '';
           let text = '';
           let usage = null;
+          let routing = null;
           let pending = '';
           const feed = (chunk) => {
             raw += chunk;
@@ -4581,6 +4760,7 @@ PAGES.playground = {
               try {
                 const j = JSON.parse(payload);
                 if (obj(j).usage) usage = j.usage;
+                if (obj(j).routing_info) routing = j.routing_info;
                 text += chunkText(j);
               } catch { /* non-JSON frame: raw fallback below */ }
             }
@@ -4596,31 +4776,34 @@ PAGES.playground = {
           feed(dec.decode());
           if (pending.trim()) feed('\n');
           out.textContent = text || raw.slice(-4000) || '—';
-          finishMeta(usage, r.headers.get('x-omniroute-compression'));
+          finishMeta(usage, r.headers.get('x-omniroute-compression'), routing, r.headers);
           setStatus('Response complete.');
         } else {
           const rawText = await r.text();
           let j = null;
           try { j = JSON.parse(rawText); } catch { /* plain-text body */ }
           if (!r.ok) {
-            out.textContent = `HTTP ${r.status}\n` + (j ? JSON.stringify(j, null, 2) : rawText.slice(0, 4000));
-            setStatus(`Request failed: HTTP ${r.status}.`);
-            if (prim) prim.toast(`HTTP ${r.status}`, false);
+            const detail = j ? errorDetailFrom(j, r.status)
+              : (plainErrorText(rawText) || errorDetailFrom(null, r.status));
+            out.textContent = `Request failed. ${detail} Check the model/provider and try again.`;
+            setStatus('Request failed.');
+            finishMeta(null, r.headers.get('x-omniroute-compression'), null, r.headers);
           } else if (j) {
             const txt = j?.choices?.[0]?.message?.content ?? JSON.stringify(j, null, 2);
             out.textContent = txt;
-            finishMeta(j.usage, r.headers.get('x-omniroute-compression'));
+            finishMeta(j.usage, r.headers.get('x-omniroute-compression'),
+              j.routing_info, r.headers);
             setStatus('Response complete.');
           } else {
             out.textContent = rawText || '—';
-            finishMeta(null, r.headers.get('x-omniroute-compression'));
+            finishMeta(null, r.headers.get('x-omniroute-compression'), null, r.headers);
             setStatus('Response complete.');
           }
         }
       } catch (e) {
-        out.textContent = 'error: ' + e;
+        out.textContent = 'Request failed. ' + (plainErrorText(e && e.message)
+          || 'The gateway could not be reached.') + ' Check the gateway is running and try again.';
         setStatus('Request failed.');
-        if (prim) prim.toast(String(e && e.message ? e.message : e), false);
       } finally {
         setBusy(false);
         $('pg-clear').disabled = false;
@@ -5003,12 +5186,96 @@ async function pollHealth() {
   } finally { __healthInFlight = false; }
 }
 
+// Chrome inputs are created only when the app is actually shown (and the
+// banner only when the default password is active), and removed again on
+// logout. The login DOM therefore carries no hidden search/password
+// fields for password managers or assistive tech to trip over; the
+// containers in index.html stay empty until then.
+function ensureNavSearch() {
+  if ($('nav-search')) return;
+  const host = document.querySelector('.sb-search');
+  if (!host) return;
+  const inp = document.createElement('input');
+  inp.type = 'search';
+  inp.id = 'nav-search';
+  inp.setAttribute('aria-label', 'Search navigation');
+  inp.placeholder = T('common.search') || 'Search';
+  inp.autocomplete = 'off';
+  inp.addEventListener('input', () => buildSidebar(inp.value));
+  host.appendChild(inp);
+}
+function ensureDefaultBanner() {
+  const banner = $('default-pw-banner');
+  if (!banner || $('pw-change')) return;
+  banner.innerHTML = '<span aria-hidden="true">\u26a0</span> The default admin password is still active \u2014 '
+    + '<label class="sr-only" for="cur-pw">Current admin password</label>'
+    + '<input type="password" id="cur-pw" placeholder="current password" autocomplete="current-password" style="width:min(170px,calc(100vw - 32px))"> '
+    + '<label class="sr-only" for="new-pw">New admin password (minimum 8 characters)</label>'
+    + '<input type="password" id="new-pw" placeholder="new password (min 8)" autocomplete="new-password" aria-describedby="pw-msg" style="width:min(190px,calc(100vw - 32px));margin:0 8px"> '
+    + '<button id="pw-change" class="mini">change now</button> '
+    + '<span id="pw-msg" role="status" aria-live="polite"></span>';
+  $('pw-change').addEventListener('click', async () => {
+    const np = $('new-pw').value;
+    if (np.length < 8) {
+      $('pw-msg').innerHTML = '<span class="s-err">Use at least 8 characters.</span>';
+      $('new-pw').setAttribute('aria-invalid', 'true');
+      $('new-pw').focus();
+      return;
+    }
+    $('new-pw').removeAttribute('aria-invalid');
+    // The server checks the *current* password before accepting a change
+    // (admin::change_password validates it against the stored hash), so the
+    // form must send what was actually typed. Hardcoding 'CHANGEME' here made
+    // the button untestable by design: it could only ever fail with 401.
+    const cur = ($('cur-pw') && $('cur-pw').value) || '';
+    if (!cur) { $('pw-msg').innerHTML = '<span class="s-err">enter the current password first</span>'; return; }
+    try {
+      const r = await fetchTimed('/v1/auth/change-password', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ current_password: cur, new_password: np }),
+      }, 30000);
+      if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; if ($('cur-pw')) $('cur-pw').value = ''; }
+      else {
+        const v = await r.json().catch(() => null);
+        $('pw-msg').innerHTML = '<span class="s-err">change failed: '
+          + esc(v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status) + '</span>';
+      }
+    } catch (e) {
+      $('pw-msg').innerHTML = '<span class="s-err">change failed: '
+        + esc(plainErrorText(e && e.message) || 'network error') + '</span>';
+    }
+  });
+}
+function pruneChromeInputs() {
+  const nav = $('nav-search');
+  if (nav) nav.remove();
+  const banner = $('default-pw-banner');
+  if (banner) banner.innerHTML = '';
+}
 function showLogin(need) {
+  if (need) pruneChromeInputs(); else ensureNavSearch();
   $('login-screen').style.display = need ? 'flex' : 'none';
   $('app').style.display = need ? 'none' : 'flex';
   $('logout').classList.toggle('hidden', need);
 }
-function showDefaultBanner(need) { $('default-pw-banner').style.display = need ? 'flex' : 'none'; }
+function showDefaultBanner(need) {
+  if (need) ensureDefaultBanner();
+  $('default-pw-banner').style.display = need ? 'flex' : 'none';
+}
+// Re-read auth state and repaint only the banner. Used after login:
+// bootAuth ran before login (using_default_password is false then), so
+// without this the default-password warning missed the first login and
+// only appeared after a reload. A failed re-check keeps the app shown —
+// the login just succeeded; never bounce back to the login screen here.
+async function refreshDefaultBanner() {
+  try {
+    const r = await fetchTimed('/v1/auth/me', {}, 6000);
+    if (!r.ok) return;
+    const me = await r.json();
+    showDefaultBanner(me.using_default_password === true);
+  } catch { /* keep current banner state */ }
+}
 
 // ── auth boot (single writer of the login overlay) ──
 // The session cookie (Path=/) rides along automatically; the stored Bearer
@@ -5043,6 +5310,7 @@ async function bootAuth() {
     const left = Math.max(0, Math.ceil((loginLockUntil - Date.now()) / 1000));
     $('login-btn').disabled = loginBusy || left > 0;
     $('login-password').disabled = left > 0;
+    $('login-show').disabled = left > 0;
     if (left > 0) {
       $('login-error').textContent = 'Too many failed attempts \u2014 try again in ' + fmtWait(left) + '.';
       if (!loginLockTimer) loginLockTimer = setInterval(paintLoginLock, 500);
@@ -5054,7 +5322,7 @@ async function bootAuth() {
   // Retry-After is seconds (or an HTTP date) by spec, and the gateway
   // sends exactly that. Body fields are only trusted with explicit units:
   // *Seconds is seconds, *Ms is milliseconds, a bare retry_after is
-  // seconds. Never guess the unit from magnitude \u2014 a legitimate
+  // seconds. Never guess the unit from magnitude — a legitimate
   // 10800s lockout rendered as 11s and re-enabled into another 429.
   const loginWaitSeconds = async (r) => {
     const header = r.headers.get('retry-after');
@@ -5084,7 +5352,9 @@ async function bootAuth() {
         // Cookie-only: ignore v.token, never store it in localStorage.
         if (window.__apiCache) window.__apiCache.clear();
         $('login-error').textContent = '';
+        $('login-password').removeAttribute('aria-invalid');
         showLogin(false);
+        await refreshDefaultBanner();
         const ui = await window.__backendUi.reload().catch(() => null);
         const gatewayLang = ui && ui.locale === 'zh' ? 'zh-CN' : ui && ui.locale === 'en' ? 'en' : null;
         if (gatewayLang && gatewayLang !== storeGet('omniroute_locale')) {
@@ -5096,13 +5366,29 @@ async function bootAuth() {
         loginLockUntil = Date.now() + (await loginWaitSeconds(r)) * 1000;
       } else {
         const v = await r.json().catch(() => null);
-        $('login-error').textContent = r.status === 401 ? 'invalid password'
-          : (v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status);
+        $('login-error').textContent = !$('login-password').value
+          ? 'Enter your password.'
+          : r.status === 401 ? "That password didn't match. Check it and try again — repeated failures lock login for a while."
+          : (v ? errorDetailFrom(v, r.status) : errorDetailFrom(null, r.status));
+        $('login-password').setAttribute('aria-invalid', 'true');
+        $('login-password').focus();
       }
-    } catch (e) { $('login-error').textContent = plainErrorText(e && e.message) || String(e); }
+    } catch (e) { $('login-error').textContent = plainErrorText(e && e.message) || 'Could not reach the gateway. Check it is running and try again.'; }
     finally { loginBusy = false; paintLoginLock(); }
   });
   $('login-password').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('login-btn').click(); });
+  $('login-show').addEventListener('click', () => {
+    const input = $('login-password');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    $('login-show').textContent = show ? 'Hide' : 'Show';
+    $('login-show').setAttribute('aria-pressed', show ? 'true' : 'false');
+    input.focus();
+  });
+  $('login-password').addEventListener('input', () => {
+    $('login-password').removeAttribute('aria-invalid');
+    if (!loginLockUntil || Date.now() >= loginLockUntil) $('login-error').textContent = '';
+  });
   $('logout').classList.add('hidden');
   $('logout').addEventListener('click', async () => {
     try { await fetch('/v1/auth/logout', { method: 'POST' }); } catch {}
@@ -5111,34 +5397,12 @@ async function bootAuth() {
     try { const ks = await caches.keys(); await Promise.all(ks.filter((k) => k.startsWith('omniroute-dashboard-')).map((k) => caches.delete(k))); } catch {}
     if (window.__apiCache) window.__apiCache.clear();
     if (window.__backendUi) window.__backendUi.invalidate();
+    showDefaultBanner(false);
+    if ($('cur-pw')) $('cur-pw').value = '';
+    if ($('new-pw')) $('new-pw').value = '';
     showLogin(true);
   });
   $('sidebar-toggle').addEventListener('click', () => { $('sidebar').classList.toggle('hidden'); });
-  $('pw-change').addEventListener('click', async () => {
-    const np = $('new-pw').value;
-    if (np.length < 8) { $('pw-msg').innerHTML = '<span class="s-err">min 8 chars</span>'; return; }
-    // The server checks the *current* password before accepting a change
-    // (admin::change_password validates it against the stored hash), so the
-    // form must send what was actually typed. Hardcoding 'CHANGEME' here made
-    // the button untestable by design: it could only ever fail with 401.
-    const cur = ($('cur-pw') && $('cur-pw').value) || '';
-    try {
-      const r = await fetchTimed('/v1/auth/change-password', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ current_password: cur, new_password: np }),
-      }, 30000);
-      if (r.ok) { showDefaultBanner(false); toast('admin password changed'); $('new-pw').value = ''; }
-      else {
-        const v = await r.json().catch(() => null);
-        $('pw-msg').innerHTML = '<span class="s-err">change failed: '
-          + esc(v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status) + '</span>';
-      }
-    } catch (e) {
-      $('pw-msg').innerHTML = '<span class="s-err">change failed: '
-        + esc(plainErrorText(e && e.message) || 'network error') + '</span>';
-    }
-  });
   // language selector (flag + native name picks, LanguageSelector parity)
   const RTL = ['ar', 'fa', 'he', 'ur'];
   const setLang = async (opts = {}) => {
@@ -5159,7 +5423,7 @@ async function bootAuth() {
       $('svc-restart-label').textContent = T('sidebar.restart') || 'Restart';
       $('svc-stop-label').textContent = T('sidebar.shutdown') || 'Stop';
       $('quick-nav-label').textContent = T('common.quickNavigation') || 'Quick navigation';
-      $('nav-search').placeholder = T('common.search') || 'Search';
+      if ($('nav-search')) $('nav-search').placeholder = T('common.search') || 'Search';
     } catch {}
     buildSidebar($('nav-search') ? $('nav-search').value : '');
     if ($('login-screen').style.display === 'none') setPage(CURRENT_PAGE || 'home');
@@ -5171,8 +5435,8 @@ async function bootAuth() {
   }
   const current_page = 'home';
 
-  // ── chrome wiring: sidebar search, theme, quick nav, service actions ──
-  $('nav-search').addEventListener('input', () => buildSidebar($('nav-search').value));
+  // ── chrome wiring: theme, quick nav, service actions ──
+  // (sidebar search is wired in ensureNavSearch, at creation time)
   // One truth for theme: omniroute_theme_pref (system|dark|light, the
   // Appearance select) plus omniroute_theme (the resolved value).
   // The topbar toggle used to write only the resolved value, so after
@@ -5196,12 +5460,24 @@ async function bootAuth() {
   $('theme-toggle').addEventListener('click', () => {
     applyTheme(document.documentElement.dataset.theme === 'light' ? 'dark' : 'light');
   });
+  // Palette input exists only while the palette is open: created here,
+  // removed (with the results) on close, never left in the hidden modal.
+  let paletteOpen = false;
+  const closePalette = () => {
+    if (!paletteOpen) return;
+    paletteOpen = false;
+    $('modal').style.display = 'none';
+    $('modal-card').innerHTML = '';
+  };
   const openPalette = () => {
     if (window.uiOverlay && window.uiOverlay.depth() > 0) return;
     if ($('login-screen').style.display !== 'none') return;
+    paletteOpen = true;
     $('modal-card').innerHTML = `<h2 style="text-transform:none;letter-spacing:0;font-size:15px;color:var(--color-text-main)">${esc(T('common.quickNavigation') || 'Quick navigation')}</h2>`;
     const inp = document.createElement('input');
     inp.type = 'text';
+    inp.setAttribute('aria-label', 'Search pages (quick navigation)');
+    inp.autocomplete = 'off';
     inp.placeholder = T('common.search') || 'Search';
     inp.style.width = '100%';
     const box = document.createElement('div');
@@ -5216,9 +5492,9 @@ async function bootAuth() {
         if (q && !(l + ' ' + (it.sub || '')).toLowerCase().includes(q)) continue;
         const row = document.createElement('a');
         row.style.cssText = 'display:flex;gap:10px;align-items:center;padding:7px 10px;border-radius:8px;cursor:pointer';
-        row.innerHTML = `<span class="material-symbols-outlined" style="font-size:17px;color:${iconAccent(it.id)}">${esc(it.icon || 'widgets')}</span>` +
+        row.innerHTML = `<span class="material-symbols-outlined" aria-hidden="true" style="font-size:17px;color:${iconAccent(it.id)}">${esc(it.icon || 'widgets')}</span>` +
           `<b style="font-weight:500">${esc(l)}</b><span class="muted small" style="margin-left:auto">${esc(sec.title ? label(sec.k, sec.title) : '')}</span>`;
-        row.addEventListener('click', () => { $('modal').style.display = 'none'; setPage(it.p, { push: true }); });
+        row.addEventListener('click', () => { closePalette(); setPage(it.p, { push: true }); });
         box.appendChild(row);
         shown += 1;
       }
@@ -5241,17 +5517,24 @@ async function bootAuth() {
   $('quick-nav').addEventListener('click', openPalette);
   document.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); openPalette(); }
-    if (e.key === 'Escape' && !(window.uiOverlay && window.uiOverlay.depth() > 0)) $('modal').style.display = 'none';
+    if (e.key === 'Escape' && !(window.uiOverlay && window.uiOverlay.depth() > 0)) { if (paletteOpen) closePalette(); else $('modal').style.display = 'none'; }
   });
   const serviceAction = async (action, btn) => {
     const which = action === 'restart' ? (T('sidebar.restart') || 'Restart service') : (T('sidebar.shutdown') || 'Stop service');
-    if (!window.uiArmConfirm(btn, 'Confirm ' + (action === 'restart' ? 'restart' : 'stop'))) return;
+    const verb = action === 'restart' ? 'Restart service' : 'Stop service';
+    const consequence = action === 'restart'
+      ? 'Restart the gateway? Requests in flight will be cut off, then the gateway comes back on its own.'
+      : 'Stop the gateway? Requests in flight will be cut off and nothing will answer until you start it again (desktop app, service, or `omniroute serve`).';
+    const ok = typeof window.uiConfirmDialog === 'function'
+      ? await window.uiConfirmDialog(verb + '?', consequence, verb)
+      : window.uiArmConfirm(btn, 'Confirm ' + (action === 'restart' ? 'restart' : 'stop'));
+    if (!ok) return;
     try {
       const r = await fetchTimed('/v1/admin/service/' + action, { method: 'POST' }, 30000);
       if (r.ok) toast(which + ' \u2026', true);
       else {
         const v = await r.json().catch(() => null);
-        toast(v ? errorDetailFrom(v, r.status) : 'HTTP ' + r.status, false);
+        toast(v ? errorDetailFrom(v, r.status) : errorDetailFrom(null, r.status), false);
       }
     } catch (e) { toast((e && e.message) || String(e), false); }
   };

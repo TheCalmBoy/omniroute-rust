@@ -24,9 +24,16 @@ one accent colour, status always labelled in words.
   default and the design target; light must not break, not lead.
 - Legacy red accent (`html[data-accent="red"]`, `#e54d5e`) is an
   opt-out theme only. New work designs for copper.
-- No gradients except the 32px logo box
-  (`linear-gradient(135deg, primary, primary-hover)`). No glass,
-  no glow, no decorative illustration in the dashboard.
+- Gradients and blur are functional only, never decoration. The
+  shipped exceptions: the 32px logo box
+  (`linear-gradient(135deg, primary, primary-hover)`), the graph-paper
+  wallpaper lines, the legacy chart-bar fill (primary →
+  accent-light), the skeleton shimmer, and the solid indeterminate-
+  checkbox mark. Backdrop blur appears only where content scrolls
+  under a sticky/overlay surface (topbar, sticky table header,
+  login/modal scrims) to keep that surface legible. No glass cards,
+  no glow, no decorative illustration, and no new gradient/blur
+  surface without naming the functional job it does.
 
 ## 2. Color Palette & Roles
 
@@ -54,9 +61,11 @@ Dark theme (default, `:root` in `app.css`):
 
 Light theme (`html[data-theme="light"]`): bg `#f9f9fb`, card `#ffffff`,
 sidebar `#f5f5fa`, text `#1a1a24`, muted `#5b6472`,
-border `rgba(0,0,0,0.09)`, copper darkened to `#8f5d33`
+border `rgba(0,0,0,0.09)`, copper darkened to `#85552e`
 (hover `#764a1e`, active `#5f3a16`, white ink) so accent text and
-filled-button text both clear 4.5:1. Status: ok `#166534`,
+filled-button text both clear 4.5:1 — including active nav, where
+`#85552e` on the 12% accent wash over the `#f5f5fa` sidebar measures
+4.91:1 (the previous `#8f5d33` measured 4.37:1 there). Status: ok `#166534`,
 bad `#b91c1c`, warn `#92400e`, info `#1d4ed8`.
 
 Rules:
@@ -82,12 +91,18 @@ Rules:
   18px in nav (`--ui-icon-nav`), 16px inline (`--ui-icon`).
   Icon-only controls need an accessible label.
 - Type scale (`ui/ui.css`, the only permitted sizes):
-  `--fs-1` 11px · `--fs-2` 12px · `--fs-3` 12.5px · `--fs-4` 13.5px ·
+  `--fs-1` 12px · `--fs-2` 12px · `--fs-3` 12.5px · `--fs-4` 13.5px ·
   `--fs-5` 15px · `--fs-6` 18px · `--fs-7` 22px.
-  Body text 14px/1.5. Page title 18px (`--fs-6`), weight 650,
-  letter-spacing -0.01em. KPI number ~21px, weight 600.
-- Group/eyebrow labels: 10–10.5px, weight 600, uppercase,
-  letter-spacing 0.08–0.1em, muted.
+  (`--fs-1` and `--fs-2` are both 12px as shipped; `--fs-1` is the
+  chip/badge/crumb size, not a smaller step.) Body text 14px/1.5.
+  Page title 18px (`--fs-6`), weight 650, letter-spacing -0.01em.
+  KPI number 22px (`--fs-7`, `.ui-kpi-value`; the legacy `.card .n`
+  is 21px), weight 650.
+- Group/eyebrow labels (canonical `ui-` dialect): 12px, weight
+  600–650, uppercase, letter-spacing 0.08–0.1em, muted
+  (`.ui-eyebrow`, `.ui-kpi-label`, stat-section heads, sidebar group
+  heads). Legacy `app.css` heads (`h2`, `.sv-group`) still ship at
+  11px; that is legacy, not a second label size to copy.
 - Hierarchy by weight and muting first, size second. Dense pages stay
   readable because most text is 12–13.5px with clear muted/main split.
 
@@ -102,30 +117,43 @@ layout only. One dialect, no per-page reinvention.
   (`--r-2` / `--radius`), modals 18px (`--r-3`), pills 999px.
   (Shipped values; an older plan said 6/10/14 — do not silently
   change either side.)
-- Buttons: height 30px (`--ui-btn-h`), 12–13px text.
+- Buttons: height 32px (`--ui-btn-h`), 12.5px text (`--fs-3`).
+  `.ui-btn.sm` is smaller text/padding (12px), not a shorter target:
+  it keeps the same 32px height.
   Primary = filled copper, dark ink; hover/active per tokens.
   Secondary/ghost = `--color-bg-alt` fill, hairline border.
   Danger uses `--bad` semantics, never copper.
-- Inputs/selects: bg `--color-bg`, hairline border, 9px radius,
-  13px text, padding 8px 11px. Focus: copper border plus 3px accent
-  wash halo. Every field has a visible label; help text muted 12px;
-  errors in words next to the field, not colour alone.
-- Cards: `--color-card`, hairline border, 14px radius,
-  padding 14px 16px, head/body/foot slots. Uniform heights in grids;
+- Inputs/selects (global form redesign in `ui/ui.css`, which also
+  covers legacy bare fields): bg `--color-bg-alt`, strengthened
+  border, 8px radius, 12.5px text (`--fs-3`), padding 0 10px,
+  min-height 34px; `.ui-search` is 32px (`--ui-control-h`).
+  Focus: copper border plus 3px accent wash halo. Every field has a
+  visible label; help text muted 12px; errors in words next to the
+  field, not colour alone.
+- Cards: `.ui-card` is `--color-surface`, hairline border, 14px
+  radius, head padding 12px 16px, body 16px, foot 8px 16px.
+  (Legacy `.card` in `app.css` is `--color-card` with 14px 16px
+  padding; new work uses `.ui-card`.) Uniform heights in grids;
   a card's status dot, chip, and text must agree.
-- Tables: header bg `rgba(22,27,34,0.95)`, zebra
-  `rgba(255,255,255,0.02)`, hover `0.04`, cell borders `0.04`,
-  cells 9px 12px at 13px, row height 40px (dense 36px).
-  Sortable headers expose `aria-sort`. Numbers right-aligned, tabular.
-- Chips/badges: pill, 11px, padding 2px 8px, status variants
-  ok/warn/err/accent with 0.12-alpha status washes.
+- Tables (`.ui-tbl`): header bg `rgba(22,27,34,0.95)` (sticky,
+  functional blur), zebra `rgba(255,255,255,0.02)`, hover `0.04`,
+  cell borders `0.04`, header cells 6px 12px at 12px, body cells
+  0 12px at 12.5px (`--fs-3`), row height 40px (`--ui-row-h`;
+  dense 36px, `--ui-row-h-dense`). Sortable headers expose
+  `aria-sort`. Numbers right-aligned, tabular.
+- Chips/badges: pill, 12px (`--fs-1`), min-height 24px, padding
+  0 7px, status variants ok/warn/err/accent with 0.12-alpha status
+  washes. A chip/badge that is a button gets a 32px min-height.
 - Sidebar: 220px (`--fd-sidebar-width`), `--color-sidebar`, hairline
   right border, sticky full-height; only the nav scrolls, footer
-  controls (Restart/Shutdown) always reachable. Nav rows 13px,
+  controls (Restart/Stop) always reachable. Nav rows 13px,
   padding 7px 14px, 9px radius; active = copper wash + copper text.
   Setup-first ordering; no hiding/merging sections without a call.
-- Toolbar: 44px (`--ui-toolbar-h`), search + segmented + actions on
-  one line where width allows; wraps, never overflows.
+- Toolbar: min-height 44px (`--ui-toolbar-h`), search + segmented +
+  actions on one line where width allows. The default `.ui-toolbar`
+  is one row (nowrap); wrapping is opt-in (`.wrap`/`.standalone`
+  variants) and forced at ≤720px, where it wraps instead of
+  clipping its last controls.
 - Dialogs/drawers: modal radius 18px, shadow
   `0 18px 40px rgba(0,0,0,0.35)`; drawer `-18px 0 40px …`.
   Toasts state the outcome in words.
@@ -136,8 +164,13 @@ layout only. One dialect, no per-page reinvention.
 ## 5. Layout Principles
 
 - Spacing scale, the only permitted steps: 4 / 8 / 12 / 16 / 24 / 32px
-  (`--sp-1` … `--sp-6`). Page padding 24px, bottom 64px; content max
-  1680px (`--ui-content-max`), full-bleed tables within it.
+  (`--sp-1` … `--sp-6`). `.ui-page` padding 24px, bottom 64px
+  (12px sides/bottom 48px at ≤480px); content max 1680px
+  (`--ui-content-max`), full-bleed tables within it. The legacy
+  shell `main#page` still pads 22px 26px 40px with no max width —
+  pages render inside it, so a `.ui-page`'s own padding is in
+  addition to the shell's; do not quote either as "the" page padding
+  without naming which.
 - Shell: fixed sidebar + scrolling main. Page = header (title,
   subtitle, actions right), then stacked sections with 16px gaps.
 - Density is a feature: an operator should see providers, quota, and
@@ -165,7 +198,7 @@ layout only. One dialect, no per-page reinvention.
   2px copper outline, 2px offset (inside segmented controls).
   Skip-link appears on focus. Nothing interactive is keyboard-invisible.
 - Motion: minimal, functional (state change, drawer/modal entry),
-  ~0.12s ease where present. `prefers-reduced-motion` collapses all
+  ~0.12–0.25s ease where present. `prefers-reduced-motion` collapses all
   animation/transition to ~0. No decorative motion, ever.
 
 ## 7. Do's and Don'ts
@@ -183,7 +216,8 @@ Do:
 
 Don't:
 - No new hex values, font sizes, or spacing steps outside the tokens.
-- No gradients/glass/glow/illustration; no marketing hero patterns.
+- No decorative gradients/glass/glow/illustration (functional
+  exceptions are listed in §1); no marketing hero patterns.
 - No colour-only meaning (status, links in text, chart series).
 - No duplicate settings, no settings growth beyond what was agreed.
 - No invented figures, quota, or "healthy" labels without a source.
@@ -201,10 +235,18 @@ Don't:
 - Narrow (~390px): single column, sidebar collapses, page padding
   shrinks, actions stay reachable and tappable; primary action never
   pushed off-screen. Verify at 1440×1000 and 390×844.
-- Touch targets: aim ≥40px rows (`--ui-row-h`) for tappable list
-  rows; small 30px buttons are desktop-dense controls, so on narrow
-  screens give primary actions full-width/wrapped room (see the
-  560px rule making action buttons flex and centre).
+- Touch targets: fine pointers get a 32px floor for row actions,
+  segmented/chip buttons, search, custom-select items and checkbox
+  label rows, and nothing interactive under 24px. Coarse pointers
+  (`@media (pointer: coarse)` in `ui/ui.css`) raise buttons,
+  icon buttons, tabs, chips, switches, checkbox/radio label rows
+  and search to ≥40px min-height (40px min-width where square),
+  enlarge switch tracks/checkboxes, keep row actions visible
+  without hover, and set field text to 16px so iOS does not
+  focus-zoom; desktop density is unchanged. Tappable list rows
+  aim ≥40px (`--ui-row-h`). On narrow screens give primary actions
+  full-width/wrapped room (see the 560px rule making action
+  buttons flex and centre).
 - Text truncates, layout doesn't: `min-width: 0` on flex children,
   ellipsis on names/ids, mono ids wrap by character only where safe.
 - The GUI (Tauri) and web dashboard share this contract; a layout

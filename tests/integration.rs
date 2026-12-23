@@ -4369,11 +4369,16 @@ async fn dashboard_shell_served() {
 
     // shell chrome parity: sidebar search + service actions, topbar page header + quick nav
     for id in [
-        "nav-search", "svc-restart", "svc-stop", "page-icon", "page-title", "page-sub",
+        "svc-restart", "svc-stop", "page-icon", "page-title", "page-sub",
         "quick-nav", "theme-toggle", "power-btn",
     ] {
         assert!(html.contains(&format!("id=\"{id}\"")), "dashboard chrome id {id}");
     }
+    // Sidebar search is created only when the app is shown, so the login
+    // DOM carries no hidden search/password inputs.
+    assert!(!html.contains("id=\"nav-search\""));
+    assert!(js.contains("function ensureNavSearch()"));
+    assert!(js.contains("inp.id = 'nav-search'"));
 
     let r = client.get(format!("{gw}/dashboard/app.css")).send().await.unwrap();
     assert!(r.status().is_success());

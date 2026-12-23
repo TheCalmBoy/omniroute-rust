@@ -215,7 +215,17 @@
 .pv2-tiletitle{display:block;max-width:100%;background:none;border:0;padding:0;margin:0;color:inherit;font:inherit;text-align:left;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pv2-tiletitle:hover{color:var(--color-primary)} .pv2-tiletitle:focus-visible{outline:2px solid var(--color-primary);outline-offset:2px}
 .pv2-masked{-webkit-text-security:disc}
+.pv2-freelane{border:1px solid var(--color-border);border-left:3px solid var(--color-primary);border-radius:var(--r-2);padding:var(--sp-3) var(--sp-4);margin-top:var(--sp-3);display:grid;gap:6px;background:var(--color-surface)}
+.pv2-split{display:inline-flex;align-items:stretch}.pv2-split .ui-btn:first-child{border-top-right-radius:0;border-bottom-right-radius:0}
+.pv2-split .pv2-split-caret{border-top-left-radius:0;border-bottom-left-radius:0;padding:0 4px;min-width:24px}
+.pv2-internal{border:1px solid var(--ui-warn,#d9a441);border-radius:var(--r-2);padding:var(--sp-3);display:grid;gap:6px}
+.pv2-dir{opacity:.92}.pv2-dir .pv2-logo{filter:grayscale(.6)}
 @media(max-width:700px){.pv2-facts{grid-template-columns:minmax(84px,110px) minmax(0,1fr)}.pv2-row{grid-template-columns:auto minmax(0,1fr)}.pv2-acts{grid-column:2;justify-content:flex-start}.pv2-metrics>div{padding:0 7px}.pv2-metrics dd{font-size:14px}.pv2-xrow{grid-template-columns:1fr}}
+/* C3 phone (<=760px): configured providers first (already the DOM order);
+   catalog/directory collapse behind a toggle, search auto-expands them.
+   Desktop is untouched: toggle/hint hidden, body always shown. */
+.pv2-phone-toggle,.pv2-phone-hint{display:none}
+@media(max-width:760px){.pv2-phone-toggle{display:inline-flex}.pv2-phone-hint{display:inline}.pv2-phone-collapsed .pv2-phone-body{display:none}.pv2-sec{margin-top:var(--sp-4)}.pv2-legend{margin:var(--sp-2) 0}}
 `;
   if (typeof window.uiStyle === 'function') { try { window.uiStyle('providers', CSS); } catch (e) {} }
   else { const el = document.createElement('style'); el.id = 'ui-style-providers'; el.textContent = CSS; document.head.appendChild(el); }
@@ -302,6 +312,34 @@
       : k.slice(0, 4) + '••••' + k.slice(-4); };
   const cModels = (c) => arr(c.models && c.models.length ? c.models : c.model_list);
   const cSynced = (c) => num(c.syncedAtMs || c.synced_at_ms);
+  // Loopback/private/LAN host in a typed base URL (F-07/M5): the
+  // allow-internal control must be visible upfront, before save fails.
+  const isInternalUrl = (raw) => { try { const h = new URL(String(raw || '').trim()).hostname.toLowerCase();
+      if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.lan')
+        || h.endsWith('.internal') || h.endsWith('.home') || !h.includes('.')) return true;
+      if (h === '::1' || (h.includes(':') && (h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')))) return true;
+      const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/); if (!m) return false;
+      const [a, b] = [Number(m[1]), Number(m[2])];
+      return a === 127 || a === 10 || a === 0 || (a === 172 && b >= 16 && b <= 31)
+        || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127);
+    } catch (e) { return false; } };
+  // Plain-language operator errors: internal field names and the
+  // admin-key 403 on internal connections are not form bugs (seam A).
+  const friendlyErr = (e) => { const m = String((e && e.message) || e || 'Failed');
+    if (/allow_internal|allowInternal|internal\/loopback|internal address/i.test(m))
+      return 'That base URL is on your own machine/network. Tick “Allow internal address” below if that is deliberate, then save again. Nothing was saved.';
+    if (/\b403\b/.test(m) && /operator|master|admin/i.test(m))
+      return 'This account points at an internal address, so only the operator (dashboard login / master key) may edit or delete it — an admin API key cannot. Sign in to the dashboard as the operator to change it. Nothing was saved.';
+    return m.replace(/\bbaseUrl\b/g, 'Base URL').replace(/\bbase_url\b/g, 'Base URL')
+      .replace(/\ballow_internal\b/g, '“Allow internal address”'); };
+  // Same service, regional/PaaS variants: keep them visibly one family
+  // so siliconflow vs siliconflow-global (and glm-paas) do not read as
+  // unrelated providers with unrelated quotas.
+  const familyOf = (id) => ({ 'siliconflow':'SiliconFlow family · China endpoint',
+    'siliconflow-global':'SiliconFlow family · global endpoint',
+    'glm-paas':'GLM family · PaaS endpoint', 'glm':'GLM family' }[String(id || '')] || '');
+  const familyKey = (id) => String(id || '').startsWith('siliconflow') ? 'siliconflow'
+    : String(id || '').startsWith('glm') ? 'glm' : String(id || '');
   function rowStatus(c, p, ignoreStale) {
     if (!c.enabled) return { k:'off', label:'Disabled', tone:'' };
     // Standing upstream verdicts (cleared by a success or credential edit).
@@ -356,7 +394,7 @@
     const ModelEditDrawerS = pvStable('ModelEditDrawer');
     const ImportDrawerS = pvStable('ImportDrawer');
     const BatchAddS = pvStable('BatchAdd'); const DistributeS = pvStable('Distribute');
-    const AdvancedS = pvStable('Advanced');
+    const AdvancedS = pvStable('Advanced'); const OAuthDrawerS = pvStable('OAuthDrawer');
     const ProvIconS = pvStable('ProvIcon');
     const patchConn = (id, body) => api('/v1/provider-connections/' + encodeURIComponent(id),
       { method:'PATCH', headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
@@ -401,7 +439,7 @@
 
     function App() {
       const [data, setData] = useState({ loading:true, error:null, catalog:[], compat:[], conns:[], prefixes:{},
-        quotas:{}, acct:{}, usage:{}, live:new Map(), modelCount:0, models:[], stats:null });
+        quotas:{}, acct:{}, usage:{}, live:new Map(), modelCount:0, models:[], stats:null, freeLane:null });
       const [q, setQ] = useState(''); const [mode, setMode] = useState('all');
       const [filt, setFilt] = useState({ cat:'', media:'', model:'', free:false });
       const [pop, setPop] = useState(false); const [detail, setDetail] = useState(null);
@@ -414,6 +452,9 @@
         setDrawerRaw(drawerRef.current); };
       const [testRun, setTestRun] = useState(null); // {byId, summary, running, mode, finishedAt, results}
       const [addShow, setAddShow] = useState(48); const [addTag, setAddTag] = useState('');
+      // C3 phone: catalog/directory start collapsed on narrow screens
+      // (CSS-only below 760px); a search term auto-expands them.
+      const [phoneOpen, setPhoneOpen] = useState({ catalog:false, directory:false });
       // Free-provider catalog (#159 backend): browsable with no search term,
       // facet chips carry counts, grid pages with limit/offset. State lives
       // in App (not a child component) so typing in the page search cannot
@@ -447,6 +488,8 @@
         if (ck === 'cc') return 'Claude Code-compatible';
         if (ck === 'anthropic') return 'Claude (Anthropic Messages)';
         if (ck === 'openai') return 'OpenAI-compatible';
+        if (ck === 'responses' || ck === 'openai-responses') return 'OpenAI Responses';
+        if (ck === 'gemini') return 'Gemini';
         if (String(id).indexOf('anthropic-compatible-cc-') === 0) return 'Claude Code-compatible';
         if (String(id).indexOf('anthropic-compatible') === 0) return 'Claude (Anthropic Messages)';
         if (String(id).indexOf('openai-compatible') === 0) return 'OpenAI-compatible';
@@ -576,8 +619,9 @@
           api('/v1/provider-quotas', { cache:false }).then(checked).catch(soft('provider quotas', { accounts:[] })),
           api('/v1/models', { cache:false }).then(checked).catch(soft('model list', { data:[] })),
           api('/v1/account-quotas', { cache:false }).then(checked).catch(soft('account quotas', null)),
-          api('/v1/quota/usage').then(checked).catch(soft('local quota windows', null)) ])
-          .then(([quota, models, acct, usage]) => {
+          api('/v1/quota/usage').then(checked).catch(soft('local quota windows', null)),
+          api('/v1/opencode-free', { cache:false }).then(checked).catch(soft('built-in free lane', null)) ])
+          .then(([quota, models, acct, usage, freeLane]) => {
           if (gen !== loadGen.current) return;
           // Cutoff is per account: aggregate eligible accounts (hits and
           // capacity both sum) instead of last-account-wins, which compared
@@ -608,7 +652,8 @@
           setData((d) => ({ ...d, quotas, acct:acctQ, usage:usageQ,
             enrichFailed: d.enrichFailed || enrich2FailedParts.length > 0,
             enrichFailedParts: [...(d.enrichFailedParts || []), ...enrich2FailedParts],
-            modelCount: arr(models && models.data).length, models: arr(models && models.data) }));
+            modelCount: arr(models && models.data).length, models: arr(models && models.data),
+            freeLane: freeLane || d.freeLane }));
         }).catch(() => {});
       }
       useEffect(() => { try {
@@ -669,8 +714,10 @@
         // one-click add must never fire. Open the detail modal, which
         // explains the executor state instead.
         if (executorOnly(p)) { catalogDetailClick(p); return; }
-        if (p.authType === 'oauth' || p.authType === 'cookie') { openDetail(p.id); return; }
-        if (p.keyRequired === false && p.resolvedBaseUrl) {
+        if (p.authType === 'oauth' || p.authType === 'cookie') {
+          setDrawer({ kind:'oauth', provider:p.id, name:p.name || p.id,
+            authKind:p.authType === 'cookie' ? 'cookie' : 'oauth' }); return; }
+        if (p.keyRequired === false && p.resolvedBaseUrl && !isInternalUrl(p.resolvedBaseUrl)) {
           act('cat-add-' + p.id, async () => {
             const flags = [p.cardRequired === true ? 'card required' : '',
               (p.category === 'trial' || p.category === 'credits') ? catLabel(p.category) : '',
@@ -684,11 +731,11 @@
             say((p.name || p.id) + ' added — ' + arr(r && r.connection && r.connection.models).length
               + ' models' + (counts.verified ? ', ' + counts.verified + ' verified' : '')); });
           return; }
-        setOnboard({ p, mode:'add', detail:null, detailLoading:false, key:'',
+        setOnboard({ p, mode:'add', detail:null, detailLoading:false, key:'', allowInternal:false,
           base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null,
           showRetired:false }); };
       const catalogDetailClick = async (p) => {
-        setOnboard({ p, mode:'detail', detail:null, detailLoading:true, key:'',
+        setOnboard({ p, mode:'detail', detail:null, detailLoading:true, key:'', allowInternal:false,
           base:p.resolvedBaseUrl || '', probe:true, busy:false, error:'', result:null,
           showRetired:false });
         try {
@@ -753,7 +800,9 @@
       const have = new Set(groups.map((g) => g.id));
       const catShown = new Set(cat.providers.map((p) => p.id));
       const availAll = mode === 'all' ? data.catalog.filter((p) => !have.has(p.id) && !catShown.has(p.id) && matchP(p, []))
-        .sort((a, b) => (!!a.deprecated - !!b.deprecated) || String(a.name).localeCompare(String(b.name))) : [];
+        .sort((a, b) => (!!a.deprecated - !!b.deprecated)
+          || familyKey(a.id).localeCompare(familyKey(b.id))
+          || String(a.name).localeCompare(String(b.name))) : [];
       // Quick tags for the Add grid, derived only from fields the
       // catalogue actually sends (freeTier / auth / category /
       // capabilityTags) — never an invented trial/region/quota tag.
@@ -789,7 +838,7 @@
               return;
             }
             sideBusyRef.current = label;
-            try { await fn(); } catch (e) { say((e && e.message) || 'Failed', false); }
+            try { await fn(); } catch (e) { say(friendlyErr(e), false); }
             sideBusyRef.current = '';
             return;
           }
@@ -797,27 +846,99 @@
           return;
         }
         busyRef.current = label; setBusy(label);
-        try { await fn(); } catch (e) { say((e && e.message) || 'Failed', false); }
+        try { await fn(); } catch (e) { say(friendlyErr(e), false); }
         busyRef.current = ''; setBusy(''); }
-      // mode 'key' checks auth/quota/model listing only — no inference,
-      // so it can never fail on a retired probe model. mode 'message'
-      // sends one real message; the backend picks the probe model
-      // (pinning catalogue models[0] here tested retired models).
-      const testConn = (c, mode) => act('test' + c.id, async () => {
-        const m = mode === 'message' ? 'message' : 'key';
-        const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
-          { method:'POST', headers:{ 'content-type':'application/json' },
-            body: JSON.stringify({ mode:m }) });
-        const checked = m === 'key' ? 'key checked (auth/quota/models, no message sent)'
-          : 'message test' + (v && v.model ? ' via ' + v.model : '');
+      // Pedro split: normal "Test key" sends NO message (improved
+      // auth/quota/models checks); the dropdown's "Test with message"
+      // is the only path that may send a minimal 1-token probe, to a
+      // model the user picked. Contract: POST .../test
+      // {mode:'key'|'message', model?} (1-token cap is backend-side). Response verdict
+      // proven|key_bad|valid_quota|inconclusive + model probed when
+      // the backend sends them; without a verdict we report only what
+      // ok/detail prove — never invent "proven".
+      const verdictText = (v, mode) => { const vd = v && v.verdict;
+        const probed = (v && (v.model || v.probedModel || v.modelProbed)) || '';
+        const via = probed ? ' via ' + probed : '';
+        if (vd === 'proven') return { ok:true, text:'proven — key works' + via };
+        if (vd === 'key_bad') return { ok:false, text:'key rejected (401/403) — this key is bad' + via };
+        if (vd === 'valid_quota') return { ok:true,
+          text:'key valid, quota/rate limit hit (429) — not a bad key' + via };
+        if (vd === 'inconclusive') return { ok:false,
+          text:'inconclusive — no candidate model proved the key either way (a 404/stale model never convicts a key)' + via };
+        if (v && v.ok && v.failureClass === 'rate_limited') return { ok:true,
+          text:'key valid, rate limited (429)' + via };
+        if (v && v.ok) return { ok:true, text:(mode === 'message'
+          ? 'message answered' + via : 'key check ok (no message sent)')
+          + ' · ' + (v.latency_ms || 0) + 'ms' + (v.detail ? ' · ' + v.detail : '') };
         const failWhy = [v && v.failureClass, v && v.httpStatus ? 'HTTP ' + v.httpStatus : '']
           .filter(Boolean).join(', ');
-        say((c.name || c.id) + ' ' + checked + ': ' + (v && v.ok
-            ? 'ok · ' + (v.latency_ms || 0) + 'ms'
-              + (v.detail ? ' · ' + v.detail : '')
-            : 'failed' + (failWhy ? ' (' + failWhy + ')' : '')
-              + ' — ' + ((v && v.detail) || 'no reason given')), !!(v && v.ok));
+        return { ok:false, text:'failed' + (failWhy ? ' (' + failWhy + ')' : '')
+          + ' — ' + ((v && v.detail) || 'no reason given') + via }; };
+      const testConn = (c, mode, model) => act('test' + c.id, async () => {
+        const m = mode === 'message' ? 'message' : 'key';
+        const body = { mode:m };
+        if (m === 'message' && model) body.model = model;
+        const v = await api('/v1/provider-connections/' + encodeURIComponent(c.id) + '/test',
+          { method:'POST', headers:{ 'content-type':'application/json' },
+            body: JSON.stringify(body) });
+        const r = verdictText(v, m);
+        say((c.name || c.id) + ' ' + (m === 'key' ? 'Test key: ' : 'Test with message: ')
+          + r.text, r.ok);
         load(); });
+      // Candidate models for the message picker come from the backend
+      // seam on GET /{id}/models (messageCandidates/defaultMessageModel,
+      // cheapest/free first) — the connection list never carries them.
+      // Fallback if that fetch fails: only models on this account
+      // (manual + synced), never directory-only models it may not serve.
+      const mapCandidates = (list) => arr(list)
+        .map((x) => ({ model:String((x && x.model) || x || '').trim(),
+          free:!!(x && x.free), own:true, source:(x && x.source) || '' }))
+        .filter((x) => x.model);
+      const ownCandidates = (c) => {
+        const freeIds = new Set(arr(data.models)
+          .filter((x) => x && x.provider === c.provider && (x.free || x.freeLane))
+          .map((x) => x.name || String(x.id || '').split('/').slice(1).join('/')));
+        const seen = new Set(); const out = [];
+        const push = (m) => { const v = String(m || '').trim();
+          if (v && !seen.has(v)) { seen.add(v);
+            out.push({ model:v, free:freeIds.has(v) || /(:free|-free)$/.test(v), own:true }); } };
+        cModels(c).forEach(push);
+        arr(c.syncedModels || c.synced_models).forEach(push);
+        return out.sort((a, b) => (b.free - a.free) || a.model.localeCompare(b.model)); };
+      const [testPick, setTestPick] = useState(null); // {conn, model, cand, loading, note}
+      const openTestPick = async (c) => {
+        setTestPick({ conn:c, model:'', cand:[], loading:true, note:'' });
+        let cand = []; let def = ''; let note = '';
+        try {
+          const v = checked(await api('/v1/provider-connections/'
+            + encodeURIComponent(c.id) + '/models', { cache:false }));
+          cand = mapCandidates(v && v.messageCandidates);
+          def = String((v && v.defaultMessageModel) || '');
+        } catch (e) { note = 'Could not load the gateway candidate list — showing only models on this account.'; }
+        if (!cand.length) cand = ownCandidates(c);
+        const model = (cand.some((x) => x.model === def) && def)
+          || (cand[0] && cand[0].model) || '';
+        setTestPick((x) => (x && x.conn.id === c.id
+          ? { conn:c, model, cand, loading:false, note } : x)); };
+      // Split button: main = Test key (no message); caret = dropdown
+      // with the one message-sending option, labelled as such.
+      const TestSplit = ({ c }) => { const [open, setOpen] = useState(false);
+        const dis = busy === 'test' + c.id;
+        return html`<span class="pv2-split pv2-popwrap">
+          <${Button} variant="ghost" sm disabled=${dis}
+            title="Checks auth/quota/models only — sends no message"
+            onClick=${() => testConn(c, 'key')}>Test key<//>
+          <button type="button" class="ui-btn ghost sm pv2-split-caret" disabled=${dis}
+            aria-haspopup="menu" aria-expanded=${open ? 'true' : 'false'}
+            aria-label=${'More tests for ' + (c.name || c.id)}
+            title="More tests" onClick=${() => setOpen(!open)}>
+            <${Icon} name="arrow_drop_down" /></button>
+          ${open && html`<span class="pv2-pop" role="menu" style="width:260px;top:auto;bottom:calc(100% + 6px);left:0">
+            <${Button} variant="ghost" sm onClick=${() => { setOpen(false); openTestPick(c); }}>
+              Test with message…<//>
+            <span class="ui-small ui-muted">Sends one minimal 1-token message to a model you choose — may count against quota. Test key above sends nothing.</span>
+          </span>`}
+        </span>`; };
       const testCancel = useRef(false);
       // No warning modal (Pedro 2026-12-20): tests start immediately,
       // live queued/testing/pass/fail shows on the account cards, and
@@ -850,8 +971,9 @@
               { method:'POST', headers:{ 'content-type':'application/json' },
                 body: JSON.stringify({ mode:'key' }) });
             results[i] = { connectionId:c.id, connectionName:c.name || c.id, provider:c.provider,
-              valid:!!(v && v.ok), latencyMs:(v && v.latency_ms) || 0,
+              valid:!!(v && (v.ok || v.verdict === 'valid_quota' || v.verdict === 'proven')), latencyMs:(v && v.latency_ms) || 0,
               failureClass:(v && v.failureClass) || null,
+              verdict:(v && v.verdict) || null, model:(v && v.model) || null,
               httpStatus:(v && v.httpStatus) || null,
               error:(v && !v.ok && v.detail) || '' };
           } catch (e) {
@@ -956,12 +1078,70 @@
         const total = s.total != null ? num(s.total)
           : (s.dead || 0) + (s.stale || 0) + (s.untested || 0) + (s.invalid || 0);
         return total ? total + ' skipped (' + parts.join(' \u00b7 ') + ')' : ''; };
+      // Built-in free lane (F-04): not a provider the user configured.
+      // Opt-in seam: GET /v1/opencode-free optIn{enabled,source,
+      // setting,envVar}; PATCH /v1/settings {free_lane:{enabled}}.
+      // Older backend without optIn: label built-in, no toggle invented.
+      const setFreeLane = (enabled) => act('freelane', async () => {
+        await api('/v1/settings', { method:'PATCH',
+          headers:{ 'content-type':'application/json' },
+          body: JSON.stringify({ free_lane:{ enabled } }) });
+        say(enabled ? 'Built-in free lane turned on — it may now contact OpenCode Zen'
+          : 'Built-in free lane turned off — no free-lane traffic will be sent');
+        load(); });
+      const FreeLaneCard = () => { const fl = data.freeLane; if (!fl) return null;
+        const oi = (fl.optIn && typeof fl.optIn === 'object') ? fl.optIn : null;
+        const label = fl.label || 'OpenCode Zen (built-in free lane)';
+        const budget = (fl.budget && typeof fl.budget === 'object') ? fl.budget : {};
+        // Only these two fields name the ceiling; anything else is
+        // unknown (null) and no cap line is shown — never invent one.
+        const ceiling = budget.dailyLimitPerAccount ?? budget.dailyLimitPublic ?? null;
+        const status = String(fl.status || '');
+        return html`<section class="pv2-freelane" aria-label="Built-in free lane">
+          <div class="pv2-foot"><span><b>${label}</b>
+            <${Badge} title="Ships with the gateway; you did not add this provider">built-in · not your provider<//>
+            ${oi ? html`<${Badge} tone=${oi.enabled ? 'ok' : ''} dot>${oi.enabled ? 'on' : 'off'}<//>`
+              : status ? html`<${Badge}>${status}<//>` : null}</span>
+            ${oi && oi.source !== 'env' && oi.source !== 'grandfathered'
+              ? html`<label class="ui-switch"><span>${oi.enabled ? 'On' : 'Off'}</span>
+                  <input type="checkbox" role="switch" checked=${!!oi.enabled}
+                    disabled=${busy === 'freelane'}
+                    aria-label="Built-in OpenCode Zen free lane"
+                    onChange=${(e) => setFreeLane(e.currentTarget.checked)} /></label>` : null}
+          </div>
+          ${!oi ? html`<span class="ui-small ui-muted">A third-party free lane that ships
+              with the gateway — not an account you configured. Its on/off choice is not
+              reported by this gateway version yet.</span>`
+            : oi.source === 'env' ? html`<span class="ui-small ui-muted">Pinned
+                ${oi.enabled ? 'on' : 'off'} by the environment variable
+                <span class="ui-mono">${oi.envVar || 'OMNIROUTE_FREE_LANE'}</span> — the
+                toggle is disabled here; change the environment to change it.</span>`
+            : oi.source === 'grandfathered' ? html`<span class="ui-small">This lane is
+                <b>on because it was used before</b> — you never chose it. Keep it, or turn
+                it off? Nothing is sent to OpenCode Zen while it is off.
+                <span style="display:inline-flex;gap:6px;margin-left:8px">
+                  <${Button} variant="ghost" sm disabled=${busy === 'freelane'}
+                    onClick=${() => setFreeLane(true)}>Keep it on<//>
+                  <${Button} variant="ghost" sm disabled=${busy === 'freelane'}
+                    onClick=${() => setFreeLane(false)}>Turn it off<//></span></span>`
+            : oi.source === 'default_off' && !oi.enabled ? html`<span class="ui-small">
+                <b>Off — nothing has been sent to OpenCode Zen.</b> Turn it on only if you
+                want prompts routed to this third-party free lane when you pick its models.</span>`
+            : html`<span class="ui-small ui-muted">${oi.enabled
+                ? 'On by your choice. Prompts you route to its models go to OpenCode Zen under its free terms.'
+                : 'Off by your choice. No free-lane traffic is sent.'}</span>`}
+          ${ceiling != null ? html`<span class="ui-small ui-muted">Daily cap ${ceiling}/day${budget.dailyLimitPerAccount != null ? ' per account' : ''} is${' '}
+              <b>our local ceiling</b> to stay inside the free terms — not an upstream
+              quota reading, so no upstream percentage is shown.</span>` : null}
+          ${status === 'stale' ? html`<span class="ui-small ui-muted">Model list is stale
+              (last known list still serving) — not an error.</span>` : null}
+        </section>`; };
       pvLatest.Detail = Detail; pvLatest.List = List;
       pvLatest.ProviderDrawer = ProviderDrawer; pvLatest.ConnDrawer = ConnDrawer;
       pvLatest.ModelsDrawer = ModelsDrawer; pvLatest.ModelEditDrawer = ModelEditDrawer;
       pvLatest.ImportDrawer = ImportDrawer; pvLatest.BatchAdd = BatchAdd;
       pvLatest.Distribute = Distribute; pvLatest.Advanced = Advanced;
-      pvLatest.ProvIcon = ProvIcon;
+      pvLatest.ProvIcon = ProvIcon; pvLatest.OAuthDrawer = OAuthDrawer;
       return html`<div class="ui-page pv2-page">
         ${!dg && html`<${PageHeader} title="Providers" sub=${sub} actions=${html`
           <${Button} variant="ghost" icon="play_arrow" disabled=${busy === 'testall'}
@@ -1038,20 +1218,9 @@
         ${drawer && drawer.kind === 'model-edit' && html`<${ModelEditDrawerS}
             key=${drawer.provider + '/' + drawer.model} drawer=${drawer} />`}
         ${drawer && drawer.kind === 'import' && html`<${ImportDrawerS} />`}
-        ${drawer && drawer.kind === 'oauth-notice' && html`<${Drawer} open
-          title=${'Add account — ' + (drawer.name || drawer.provider)}
-          onClose=${() => setDrawer(null)}
-          footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
-            <${Button} variant="ghost" onClick=${() => setDrawer({ kind:'import' })}>Import an account<//>
-            <${Button} variant="primary" onClick=${() => setDrawer({ kind:'conn', provider:drawer.provider })}>Add with an API key<//>`}>
-          <div class="pv2-stack">
-            <p class="ui-small" style="margin:0">This provider signs in with
-              ${drawer.authKind === 'cookie' ? ' a web session cookie' : ' OAuth'}, and the
-              dashboard has no sign-in flow for it yet — a key form cannot create that account.</p>
-            <p class="ui-small ui-muted" style="margin:0">If you already have a signed-in
-              account exported as JSON, import it. Only use the API-key form if this
-              provider also accepts keys.</p>
-          </div><//>`}
+        ${drawer && drawer.kind === 'oauth' && html`<${OAuthDrawerS}
+            key=${drawer.provider + ':' + (drawer.conn ? drawer.conn.id : 'new')}
+            drawer=${drawer} />`}
         ${drawer && drawer.kind === 'test' && (() => {
           const done = drawer.results.filter((r) => !r.pending && !r.running);
           const fails = done.filter((r) => !r.valid);
@@ -1062,7 +1231,9 @@
           const trow = (r) => html`<div class="pv2-trow" key=${r.connectionId || r.connectionName}>
             <span class="who" title=${r.connectionName || ''}>${r.connectionName || '—'}
               <span class="prov"> ${r.provider || ''}</span></span>
-            <span><${Badge} tone=${r.valid ? 'ok' : 'err'} dot>${r.valid ? 'ok' + (r.latencyMs ? ' · ' + r.latencyMs + 'ms' : '') : 'failed'}<//></span>
+            <span><${Badge} tone=${r.valid ? 'ok' : 'err'} dot>${({ proven:'proven', key_bad:'key rejected',
+              valid_quota:'valid · quota hit', inconclusive:'inconclusive' }[r.verdict])
+              || (r.valid ? 'ok' : 'failed')}${r.model ? ' via ' + r.model : ''}${r.latencyMs ? ' · ' + r.latencyMs + 'ms' : ''}<//></span>
             ${!r.valid && (r.error || r.failureClass) && html`<span class="err">${[r.failureClass, r.httpStatus ? 'HTTP ' + r.httpStatus : ''].filter(Boolean).join(' · ')}${r.error ? ' — ' + r.error : ''}</span>`}
           </div>`;
           return html`<${Drawer} open title="Key test results"
@@ -1080,6 +1251,37 @@
               ${fails.map(trow)}${passes.map(trow)}
             </div>` : html`<${Empty} icon="info" text="No account was tested." />`}
           </div><//>`; })()}
+        ${testPick && (() => { const c = testPick.conn; const cand = testPick.cand || [];
+          const chosen = cand.find((x) => x.model === testPick.model);
+          return html`<${Drawer} open title=${'Test with message — ' + (c.name || c.id)}
+            onClose=${() => setTestPick(null)}
+            footer=${html`<${Button} variant="ghost" onClick=${() => setTestPick(null)}>Cancel<//>
+              <${Button} variant="primary" disabled=${testPick.loading || !testPick.model.trim() || busy === 'test' + c.id}
+                onClick=${() => { const m = testPick.model.trim(); setTestPick(null);
+                  testConn(c, 'message', m); }}>Send 1-token test<//>`}>
+            <div class="pv2-stack">
+              <p class="ui-small" style="margin:0">This sends <b>one minimal message (1 token)</b>
+                through this account to the model below. It may count against that
+                model's quota. The plain <b>Test key</b> button sends no message at all.</p>
+              ${testPick.loading ? html`<p class="ui-small ui-muted" role="status" style="margin:0">Loading candidate models for this account…</p>`
+              : cand.length ? html`<${Field} id="pv2-test-model" label="Model to probe"
+                  help=${chosen && chosen.free
+                    ? 'Default is the cheapest free model we know for this account.'
+                    : 'No free model is known for this account, so the default is its first listed model — pick another if you prefer.'}>
+                  <select class="ui-select" id="pv2-test-model" value=${testPick.model}
+                    onChange=${(e) => setTestPick({ ...testPick, model:e.currentTarget.value })}>
+                    ${cand.map((x) => html`<option value=${x.model}>${x.model}${x.free ? ' · free' : ''}${x.own ? ' · on this account' : ' · directory only, may not be on this account'}</option>`)}
+                  </select><//>`
+                : html`<${Field} id="pv2-test-model" label="Model to probe"
+                    help="No candidate models are known for this account yet — type one it can serve, or sync its models first. A model it cannot serve proves nothing about the key.">
+                    <input class="ui-input" id="pv2-test-model" value=${testPick.model}
+                      placeholder="model id" spellcheck="false"
+                      onInput=${(e) => setTestPick({ ...testPick, model:e.currentTarget.value })} /><//>`}
+              ${testPick.note && html`<p class="ui-small ui-muted" role="status" style="margin:0">${testPick.note}</p>`}
+              <p class="ui-small ui-muted" style="margin:0">Reading the result: <b>proven</b> = a
+                model answered; <b>key rejected</b> = 401/403; <b>valid, quota hit</b> = 429;
+                <b>inconclusive</b> = no candidate proved it either way.</p>
+            </div><//>`; })()}
         ${onboard && OnboardModal()}
       </div>`;
 
@@ -1120,7 +1322,9 @@
             <div class="pv2-quota" title=${quotaLine(p) + ' · ' + resetLine(p)}>
               ${quotaParts(p).length ? quotaLine(p) : html`<span>${quotaLine(p)}</span>`}</div>
             <div class="pv2-chips">
-              ${p.connected && html`<${Badge} dot title="An account is configured for this provider; that alone does not prove it answers">configured<//>`}
+              ${p.connected ? html`<${Badge} dot title="An account is configured for this provider; that alone does not prove it answers">configured<//>`
+                : html`<${Badge} title="Catalog entry only — not added, so none of its models can route yet">directory · not added<//>`}
+              ${familyOf(p.id) ? html`<${Badge}>${familyOf(p.id)}<//>` : null}
               ${caps.maxContext ? html`<${Badge} title="Largest known context window">ctx ${fmtCompactN(caps.maxContext)}<//>` : null}
               ${caps.vision === true && html`<${Badge}>vision<//>`}
               ${caps.thinking === true && html`<${Badge}>thinking<//>`}
@@ -1138,9 +1342,14 @@
                       onClick=${() => catalogAddClick(p)}>${adding ? 'Adding…' : 'Add'}<//>`}
             </div>
           </article>`; };
-        return html`<section class="pv2-sec" aria-label="Free provider catalog">
+        const catOpen = phoneOpen.catalog || !!(q.trim() || catF.q.trim());
+        return html`<section class=${'pv2-sec' + (catOpen ? '' : ' pv2-phone-collapsed')} aria-label="Free provider catalog">
           <div class="pv2-sechead"><h2>Free provider catalog</h2>
-            <span class="ui-muted">${cat.total} in free catalog</span></div>
+            <span class="ui-muted">${cat.total} in free catalog · directory entries, not routable until added</span>
+            ${!(q.trim() || catF.q.trim()) && html`<button type="button" class="ui-btn ghost sm pv2-phone-toggle" aria-expanded=${phoneOpen.catalog ? 'true' : 'false'}
+              onClick=${() => setPhoneOpen((s) => ({ ...s, catalog:!s.catalog }))}>${phoneOpen.catalog ? 'Hide catalog' : 'Show catalog'}</button>`}
+            ${!catOpen && html`<span class="ui-small ui-muted pv2-phone-hint">Collapsed on this screen size — search above, or tap Show catalog.</span>`}</div>
+          <div class="pv2-phone-body">
           <div class="pv2-cat-tools">
             <div class="pv2-search"><${Search} label="Search the free catalog"
               placeholder="Search catalog providers, models…" value=${catF.q}
@@ -1208,6 +1417,7 @@
                         ${cat.moreBusy ? 'Loading…' : 'Show more'}<//>`}
                     </div>
                   </div>`}
+          </div>
         </section>`;
       }
 
@@ -1238,16 +1448,20 @@
           if (!needsBase && p.resolvedBaseUrl && !o.base.trim()) {
             setO({ error:'Clearing the catalog base URL is not supported — restore it or paste another API root. Nothing was sent.' });
             return; }
+          if (isInternalUrl(o.base) && !o.allowInternal) {
+            setO({ error:'That base URL is on your own machine/network. Tick “Allow internal address” below if that is deliberate, then add again. Nothing was sent.' });
+            return; }
           setO({ busy:true, error:'' });
           try {
             const body = { probe:o.probe };
             if (o.key.trim()) body.apiKey = o.key.trim();
             if (o.base.trim() && o.base.trim() !== (p.resolvedBaseUrl || '')) body.baseUrl = o.base.trim();
             else if (needsBase) body.baseUrl = o.base.trim();
+            if (o.allowInternal) body.allowInternal = true;
             const r = await onboardAdd(o.p, body);
             setO({ busy:false, result:r, key:'' });
             say((p.name || p.id) + ' added');
-          } catch (e) { setO({ busy:false, error:(e && e.message) || 'Onboarding failed' }); } };
+          } catch (e) { setO({ busy:false, error:friendlyErr(e) || 'Onboarding failed' }); } };
         const facts = html`<dl class="pv2-facts">
           <dt>Free terms</dt><dd>${catLabel(p.category)}${arr(p.categories).length > 1
             ? ' (also: ' + arr(p.categories).filter((c) => c !== p.category).map(catLabel).join(', ') + ')' : ''}</dd>
@@ -1337,6 +1551,10 @@
             ${o.mode === 'add' && !result && executor
               && html`<div class="pv2-verdict" role="status"><span>${executorLine}</span></div>`}
             ${o.mode === 'add' && !result && !executor && html`<div class="pv2-stack">
+              <p class="ui-small ui-muted" style="margin:0">A <b>provider</b> is the service (where requests
+                go); an <b>account</b> is your login/key for it. This adds the provider
+                ${(needsKey || keyOptional) ? 'and one account holding the API key below' : 'and one keyless account'}
+                — you can add more accounts later in its detail page.</p>
               ${(needsKey || keyOptional) && html`<${Field} id="pv2-ob-key"
                   label=${keyOptional ? 'API key (optional — requirement unknown)' : 'API key'}
                   help="Stored with the account; shown masked after saving.">
@@ -1356,6 +1574,17 @@
                         <input class="ui-input" id="pv2-ob-base2" spellcheck="false" value=${o.base}
                           onInput=${(e) => setO({ base:e.currentTarget.value })} /><//>
                     </div></details>`}
+              ${isInternalUrl(o.base) && html`<div class="pv2-internal" role="note">
+                  <b>This is a local/private address</b>
+                  <span class="ui-small">The gateway refuses to dial loopback/LAN addresses
+                    unless you allow it deliberately. Tick this only for a gateway you
+                    run yourself (Ollama, LM Studio, …).</span>
+                  <label class="pv2-check"><input type="checkbox" checked=${!!o.allowInternal}
+                    onChange=${(e) => setO({ allowInternal:e.currentTarget.checked })} />
+                    Allow internal address for this provider</label>
+                  ${!o.allowInternal && html`<span class="ui-small" style="color:var(--ui-warn)">
+                    Without this, adding will be refused.</span>`}
+                </div>`}
               <label class="pv2-check"><input type="checkbox" checked=${o.probe}
                 onChange=${(e) => setO({ probe:e.currentTarget.checked })} />
                 Probe models before routing (max 20)</label>
@@ -1508,6 +1737,8 @@
                   + (names.length > 2 ? ' +' + (names.length - 2) : '') : ''}</span>
               <span style="display:flex;gap:8px;align-items:center;flex:0 0 auto">
                 ${tagsOf(p).length ? html`<span class="pv2-caps">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ')}</span>` : null}
+                ${familyOf(g.id) ? html`<${Badge} title="Regional/PaaS variant of the same service — quotas are per endpoint, not shared by the family label">${familyOf(g.id)}<//>` : null}
+                ${(p.builtIn || g.id === 'opencode' || g.id === 'opencode-zen') ? html`<${Badge} title="Ships with the gateway — not a provider you configured; see the built-in free lane card above">built-in free lane<//>` : null}
                 ${(p.freeTier || modelList.some((m) => /(:free|-free)$/.test(m))) ? html`<${Badge} tone="ok" title="This provider has a free tier \u2014 paid models are still paid">Free tier<//>` : null}
                 ${p.deprecated ? html`<${Badge} tone="warn">deprecated<//>` : null}
                 <${Button} variant="ghost" sm disabled=${busy === 'testall'}
@@ -1518,10 +1749,11 @@
             <span class="ui-muted">${count}</span></div>
             <div class="pv2-grid">${tiles}</div></section>` : null;
         return html`<div>
+          ${FreeLaneCard()}
           <div class="pv2-legend" aria-label="Provider summary">
-            <span class="pv2-leg"><b>${gs.length} / ${total}</b>Configured shown / all known</span>
+            <span class="pv2-leg"><b>${gs.length} / ${total}</b>Added by you shown / in directory</span>
             <span class="pv2-leg"><b>${data.conns.length}</b>Accounts (all providers)</span>
-            <span class="pv2-leg"><b>${models.size}</b>Models listed on shown providers</span>
+            <span class="pv2-leg"><b>${models.size}</b>Models on shown added providers</span>
             <span class=${'pv2-leg' + (bad ? ' bad' : '')}><b>${bad}</b>Accounts with errors</span>
             ${data.stats && data.stats.allDisabled ? html`<span class="pv2-leg"><b>${data.stats.allDisabled}</b>All disabled</span>` : null}
           </div>
@@ -1532,8 +1764,12 @@
               : 'No provider configured yet — add one from the catalog below.'}
             action=${data.conns.length ? html`<${Button} variant="ghost" onClick=${clearF}>Clear filters<//>` : null} />`}
           ${mode === 'all' && CatalogSection()}
-          ${av.length || availAll.length ? html`<section class="pv2-sec"><div class="pv2-sechead"><h2>Other known services</h2>
-            <span class="ui-muted">${av.length} available${addTag ? ' with this tag' : ''}</span></div>
+          ${av.length || availAll.length ? html`<section class=${'pv2-sec' + ((phoneOpen.directory || q.trim()) ? '' : ' pv2-phone-collapsed')}><div class="pv2-sechead"><h2>Directory — known services not added yet</h2>
+            <span class="ui-muted">${av.length} in directory${addTag ? ' with this tag' : ''} · not routable until added</span>
+            ${!q.trim() && html`<button type="button" class="ui-btn ghost sm pv2-phone-toggle" aria-expanded=${phoneOpen.directory ? 'true' : 'false'}
+              onClick=${() => setPhoneOpen((s) => ({ ...s, directory:!s.directory }))}>${phoneOpen.directory ? 'Hide directory' : 'Show directory'}</button>`}
+            ${!(phoneOpen.directory || q.trim()) && html`<span class="ui-small ui-muted pv2-phone-hint">Collapsed on this screen size — search above, or tap Show directory.</span>`}</div>
+            <div class="pv2-phone-body">
             <div class="pv2-tagrow" role="group" aria-label="Filter available providers by tag">
               ${[['','All'],['free','Free tier'],['nokey','No key needed'],['oauth','OAuth'],['cookie','Cookie'],['aggregator','Aggregator'],['search','Search'],['vision','Vision input'],['local','Local']]
                 .map(([id, label]) => { const n = id ? availAll.filter((p) => tagOf(p).includes(id)).length : availAll.length;
@@ -1545,7 +1781,7 @@
               const direct = p.auth === 'apikey';
               const open = () => direct ? setDrawer({ kind:'conn', provider:p.id }) : openDetail(p.id);
               const authLabel = { apikey:'API key', oauth:'OAuth', cookie:'Cookie', none:'No key needed' }[p.auth] || '';
-              return html`<article class="pv2-tile pv2-add-tile" key=${p.id}
+              return html`<article class="pv2-tile pv2-add-tile pv2-dir" key=${p.id}
               onClick=${(e) => { if (!e.target.closest('button, a')) open(); }}>
               <div class="pv2-tile-top"><span class="pv2-logo"><${ProvIconS} p=${p} /></span>
                 <div class="pv2-grow"><h3 title=${p.id}><button type="button" class="pv2-tiletitle"
@@ -1554,7 +1790,9 @@
                 <span class="ui-small ui-muted">${tagsOf(p).slice(0, 3).map((k) => KIND[k] || k).join(' · ')}</span></div>
                 <${Icon} name="add" /></div>
               <p class="pv2-add-desc" title=${p.freeNote || ''}>${p.freeNote || 'No free-tier note in the catalog.'}</p>
-              <div class="pv2-chips pv2-add-chips">${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
+              <div class="pv2-chips pv2-add-chips"><${Badge} title="In the directory only — not added, so none of its models can route yet">directory · not added<//>
+                ${familyOf(p.id) ? html`<${Badge}>${familyOf(p.id)}<//>` : null}
+                ${p.freeTier && html`<${Badge} tone="ok">free tier<//>`}
                 ${p.deprecated && html`<${Badge} tone="warn">deprecated<//>`}
                 ${authLabel && html`<${Badge}>${authLabel}<//>`}
                 ${p.category && p.category !== 'apikey' && html`<${Badge}>${p.category}<//>`}</div>
@@ -1565,6 +1803,7 @@
               onClick=${() => setAddShow(addShow + 48)}>Show more<//>
               <span class="ui-small ui-muted">Showing ${Math.min(addShow, av.length)} of ${av.length}</span></div>`}`
             : html`<${Empty} icon="dns" text="No available provider carries this tag." />`}
+            </div>
           </section>` : null}
         </div>`;
       }
@@ -1594,7 +1833,7 @@
         useEffect(() => () => { mtestCancel.current = true; }, []);
         const addAccount = () => {
           if (isOauthProv(p) || isCookieProv(p)) {
-            od({ kind:'oauth-notice', provider:g.id, name:p.name || g.id,
+            od({ kind:'oauth', provider:g.id, name:p.name || g.id,
               authKind:isCookieProv(p) ? 'cookie' : 'oauth' }); return; }
           od({ kind:'conn', provider:g.id }); };
         const loadSelection = () => {
@@ -2338,10 +2577,11 @@
               ${cBase(c) && html`<div class="pv2-row-sub"><span class="ui-mono">${cBase(c)}</span></div>`}
             </div>
             <div class="pv2-acts">
-              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id}
-                title="Sends one real message; the backend picks the probe model" onClick=${() => tc(c, 'message')}>Test message<//>
-              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id}
-                title="Checks auth/quota/models only — sends no message" onClick=${() => tc(c, 'key')}>Test key<//>
+              <${TestSplit} c=${c} />
+              ${isOauthProv(p) && html`<${Button} variant="ghost" sm
+                title="Sign in again with OAuth for this account"
+                onClick=${() => od({ kind:'oauth', provider:g.id, name:p.name || g.id,
+                  authKind:'oauth', conn:c })}>Reconnect<//>`}
               <label class="pv2-check"><input type="checkbox" role="switch" checked=${!!c.enabled}
                 aria-label=${(c.enabled ? 'Disable ' : 'Enable ') + (c.name || c.id)}
                 onChange=${(e) => { const enabled = e.currentTarget.checked;
@@ -2373,6 +2613,10 @@
           const dotCls = statusTone;
           const badges = [testBadge(c), pinBadge(c),
             (c.freeLaneAccount || c.free_lane_account) ? html`<${Badge}>free-lane account<//>` : null,
+            !c.enabled && isInternalUrl(cBase(c)) && !(c.allowInternal || c.allow_internal)
+              ? html`<${Badge} tone="warn" title="Edit this account and tick Allow internal address, then enable it">disabled · internal address not allowed yet<//>`
+              : !c.enabled && (c.allowInternal || c.allow_internal)
+              ? html`<${Badge} title="Internal address allowed; only the operator can edit/delete this account">disabled · internal allowed (operator-only edits)<//>` : null,
             c.last_error && st.k === 'ok' && !hasVerdict(c)
               ? html`<${Badge} tone="err" title=${c.last_error}>last error<//>` : null];
           const sub = [maskKey(c) || (oauthOf(c) ? 'OAuth' : 'no key'),
@@ -2405,8 +2649,12 @@
             ${badges.some(Boolean) && html`<div class="pv2-chips">${badges}</div>`}
             ${quotaSection(c, true)}
             <div class="pv2-acts">
-              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} title="Sends one real message; the backend picks the probe model" onClick=${() => tc(c, 'message')}>Test message<//>
-              <${Button} variant="ghost" sm disabled=${b === 'test' + c.id} title="Checks auth/quota/models only — sends no message" onClick=${() => tc(c, 'key')}>Test key<//>
+              <${TestSplit} c=${c} />
+              ${isOauthProv(p) && html`<${Button} variant="ghost" sm
+                title=${oauthOf(c) && (oauthOf(c).hasAccessToken || oauthOf(c).hasRefreshToken)
+                  ? 'Sign in again with OAuth for this account' : 'Sign in with OAuth for this account'}
+                onClick=${() => od({ kind:'oauth', provider:g.id, name:p.name || g.id,
+                  authKind:'oauth', conn:c })}>${oauthOf(c) && (oauthOf(c).hasAccessToken || oauthOf(c).hasRefreshToken) ? 'Reconnect' : 'Sign in'}<//>`}
               <${IconButton} icon="edit" title="Edit account" onClick=${() => od({ kind:'conn', conn:c })} />
               <${IconButton} icon="lan" title="Set a random proxy from the pool (any not known dead; the result says if it is untested)" disabled=${b === 'proxy' + c.id} onClick=${() => randomProxy(c)} />
               <${IconButton} icon="delete" title="Delete account" disabled=${!!b} onClick=${(e) => {
@@ -3082,6 +3330,190 @@
         </div>`;
       }
 
+      // OAuth sign-in (seam: POST /v1/oauth/start {connectionId} ->
+      // {authorizeUrl,redirectUri,expiresAt}; GET /v1/oauth/status?
+      // connectionId= poll; POST /v1/oauth/complete paste fallback).
+      // Client fields go through the existing PATCH oauth metadata.
+      // Cookie providers have no such flow — say so, never fake one.
+      function OAuthDrawer({ drawer: dr }) {
+        const grp = groups.find((g) => g.id === dr.provider);
+        const existing = dr.conn || (grp && (grp.conns.find((c) => !hasCredential(c)) || grp.conns[0])) || null;
+        const [connId, setConnId] = useState(existing ? existing.id : '');
+        const [f, setF] = useState({ clientId:(existing && oauthOf(existing) && oauthOf(existing).clientId) || '',
+          clientSecret:'', authorizeUrl:'',
+          tokenUrl:(existing && oauthOf(existing) && oauthOf(existing).tokenUrl) || '',
+          scope:'', paste:'' });
+        const expectedState = useRef('');
+        const [st, setSt] = useState({ phase:'idle', msg:'', url:'', redirectUri:'' });
+        const pollRef = useRef(null); const createdDraft = useRef(false);
+        useEffect(() => () => { if (pollRef.current) clearInterval(pollRef.current); }, []);
+        const set = (k, v) => setF((x) => ({ ...x, [k]:v }));
+        const signedIn = existing && oauthOf(existing)
+          && (oauthOf(existing).hasAccessToken || oauthOf(existing).hasRefreshToken);
+        // Status shape (pinned backend-side): {pending, hasAccessToken,
+        // hasRefreshToken, …} — presence only, never token values.
+        const statusDone = (d) => { const v = String((d && (d.status || d.state)) || '').toLowerCase();
+          return !!(d && ((d.pending === false && (d.hasAccessToken || d.hasRefreshToken))
+            || d.connected || d.signedIn || d.signed_in || d.ok === true
+            || ['connected','signed_in','signed-in','complete','completed','done','ok'].includes(v))); };
+        const poll = (id) => { if (pollRef.current) clearInterval(pollRef.current);
+          let tries = 0;
+          pollRef.current = setInterval(async () => { tries++;
+            try { const d = checked(await api('/v1/oauth/status?connectionId='
+                + encodeURIComponent(id), { cache:false }));
+              if (statusDone(d)) { clearInterval(pollRef.current);
+                if (createdDraft.current) { try { await patchConn(id, { enabled:true }); } catch (e) {} }
+                setSt({ phase:'done', msg:'Signed in — this account now has OAuth credentials.', url:'', redirectUri:'' });
+                say('OAuth sign-in complete for ' + (dr.name || dr.provider)); load(); return; }
+              const v = String((d && (d.status || d.state)) || '');
+              if (/error|fail|expired|denied/i.test(v) || (d && d.error)) {
+                clearInterval(pollRef.current);
+                setSt((x) => ({ ...x, phase:'error',
+                  msg:'Sign-in did not complete: ' + ((d && (d.error || d.detail)) || v)
+                    + '. Try again, or paste the callback below.' })); return; }
+              setSt((x) => ({ ...x, phase:'waiting',
+                msg:'Waiting for sign-in in the other tab… (' + (v || 'pending') + ')' }));
+            } catch (e) { /* transient poll failure: keep waiting */ }
+            if (tries > 150) { clearInterval(pollRef.current);
+              setSt((x) => ({ ...x, phase:'error',
+                msg:'Still no sign-in after 5 minutes. The link may have expired — start again, or paste the callback below.' })); }
+          }, 2000); };
+        const start = async () => {
+          setSt({ phase:'starting', msg:'Preparing sign-in…', url:'', redirectUri:'' });
+          try {
+            let id = connId;
+            if (!id) { id = 'conn-' + Math.random().toString(36).slice(2, 10);
+              await api('/v1/provider-connections', { method:'POST',
+                headers:{ 'content-type':'application/json' },
+                body: JSON.stringify({ id, provider:dr.provider,
+                  name:(dr.name || dr.provider) + ' account', enabled:false }) });
+              setConnId(id); createdDraft.current = true; }
+            const meta2 = {};
+            if (f.clientId.trim()) meta2.clientId = f.clientId.trim();
+            if (f.clientSecret.trim()) meta2.clientSecret = f.clientSecret.trim();
+            if (f.authorizeUrl.trim()) meta2.authorizeUrl = f.authorizeUrl.trim();
+            if (f.tokenUrl.trim()) meta2.tokenUrl = f.tokenUrl.trim();
+            if (f.scope.trim()) meta2.scope = f.scope.trim();
+            if (Object.keys(meta2).length)
+              await patchConn(id, { oauth:{ providerSpecificData:meta2 } });
+            const r = checked(await api('/v1/oauth/start', { method:'POST',
+              headers:{ 'content-type':'application/json' },
+              body: JSON.stringify({ connectionId:id }) }));
+            const url = r && (r.authorizeUrl || r.authorize_url || r.url);
+            if (!url) throw new Error('the gateway returned no sign-in link');
+            try { expectedState.current = new URL(url).searchParams.get('state') || ''; }
+            catch (e) { expectedState.current = ''; }
+            setSt({ phase:'waiting', url, redirectUri:(r && r.redirectUri) || '',
+              msg:'Sign-in opened in a new tab. Finish there, then come back — this page checks automatically.'
+                + (r && r.expiresAt ? ' Link expires ' + abs(typeof r.expiresAt === 'number' ? r.expiresAt : Date.parse(r.expiresAt)) + '.' : '') });
+            window.open(url, '_blank', 'noopener');
+            poll(id); load();
+          } catch (e) { setSt({ phase:'error', url:'', redirectUri:'',
+            msg:friendlyErr(e) }); } };
+        // Parse a pasted callback URL client-side: the backend reads
+        // only `code` and consumes the pending flow before exchanging,
+        // so a malformed paste must fail here, never burn the flow.
+        const parsePaste = (paste) => {
+          const looksUrl = /^https?:\/\//i.test(paste) || paste.startsWith('?')
+            || /(^|[?&#])code=/.test(paste) || /(^|[?&#])error=/.test(paste);
+          if (!looksUrl) return { code:paste };
+          let params;
+          try { params = new URL(paste.startsWith('?') ? 'http://localhost/' + paste
+              : /^https?:\/\//i.test(paste) ? paste : 'http://localhost/?' + paste.replace(/^#/, ''))
+            .searchParams; } catch (e) {
+            return { error:'That paste is not a readable callback URL or code — nothing was sent, the sign-in is still waiting. Paste the full URL from the address bar, or just the code.' }; }
+          if (params.get('error')) return { error:'The provider returned an error ('
+            + params.get('error') + ') instead of a code — nothing was sent. Start sign-in again.' };
+          const code = (params.get('code') || '').trim();
+          if (!code) return { error:'No code=… found in that URL — nothing was sent, the sign-in is still waiting. Paste the full callback URL, or just the code.' };
+          const st8 = params.get('state') || '';
+          if (st8 && expectedState.current && st8 !== expectedState.current)
+            return { error:'That callback belongs to a different sign-in attempt (state mismatch) — nothing was sent. Use the URL from the tab this page opened, or start again.' };
+          return { code }; };
+        const complete = async () => { if (!connId || !f.paste.trim()) return;
+          const parsed = parsePaste(f.paste.trim());
+          if (parsed.error) { setSt((x) => ({ ...x, phase:'error', msg:parsed.error })); return; }
+          setSt((x) => ({ ...x, phase:'starting', msg:'Completing sign-in…' }));
+          try {
+            const body = { connectionId:connId, code:parsed.code };
+            const r = checked(await api('/v1/oauth/complete', { method:'POST',
+              headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) }));
+            if (pollRef.current) clearInterval(pollRef.current);
+            if (createdDraft.current) { try { await patchConn(connId, { enabled:true }); } catch (e) {} }
+            setSt({ phase:'done', url:'', redirectUri:'',
+              msg:'Signed in — this account now has OAuth credentials.' });
+            say('OAuth sign-in complete for ' + (dr.name || dr.provider)); load();
+          } catch (e) { setSt((x) => ({ ...x, phase:'error', msg:friendlyErr(e) })); } };
+        if (dr.authKind === 'cookie') return html`<${Drawer} open
+          title=${'Add account — ' + (dr.name || dr.provider)}
+          onClose=${() => setDrawer(null)}
+          footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>Cancel<//>
+            <${Button} variant="ghost" onClick=${() => setDrawer({ kind:'import' })}>Import an account<//>
+            <${Button} variant="primary" onClick=${() => setDrawer({ kind:'conn', provider:dr.provider })}>Add with an API key<//>`}>
+          <div class="pv2-stack"><p class="ui-small" style="margin:0">This provider signs in
+            with a web session cookie, and there is no cookie sign-in flow here — a key form
+            cannot create that account. Import a signed-in account export, or use an API key
+            only if this provider also accepts keys.</p></div><//>`;
+        return html`<${Drawer} open
+          title=${(signedIn ? 'Reconnect — ' : 'Sign in — ') + (dr.name || dr.provider)}
+          onClose=${() => setDrawer(null)}
+          footer=${html`<${Button} variant="ghost" onClick=${() => setDrawer(null)}>
+              ${st.phase === 'done' ? 'Done' : 'Cancel'}<//>
+            <${Button} variant="ghost" onClick=${() => setDrawer({ kind:'import' })}>Import instead<//>
+            <${Button} variant="primary" disabled=${st.phase === 'starting' || st.phase === 'done'}
+              onClick=${start}>${st.phase === 'starting' ? 'Starting…'
+                : signedIn ? 'Reconnect with OAuth' : 'Sign in with OAuth'}<//>`}>
+          <div class="pv2-stack">
+            <p class="ui-small" style="margin:0">${signedIn
+              ? 'This account already has OAuth credentials. Reconnecting replaces them after you sign in again.'
+              : 'Sign in on the provider’s own page; no password is typed here. '
+                + (existing ? 'Credentials land on the existing account.'
+                  : 'A disabled draft account is created first and only becomes usable once sign-in completes.')}</p>
+            ${st.msg && html`<div class=${st.phase === 'error' ? 'ui-error' : 'pv2-verdict'}
+              role=${st.phase === 'error' ? 'alert' : 'status'}><span>${st.msg}</span>
+              ${st.url && html`<span>Didn’t open? <a href=${st.url} target="_blank" rel="noreferrer">Open the sign-in page</a></span>`}
+              ${st.redirectUri && html`<span class="ui-small ui-muted">Redirect URI: <span class="ui-mono">${st.redirectUri}</span></span>`}
+            </div>`}
+            <details class="pv2-adv"><summary>Your own OAuth client (only if this provider needs one)</summary>
+              <div class="pv2-stack" style="margin-top:var(--sp-3)">
+                <p class="ui-small ui-muted" style="margin:0">Catalog OAuth providers need an
+                  authorize URL, token URL and client ID here (built-in sign-in covers only a
+                  few providers). Leave a field blank to keep what is already stored; values
+                  are stored on this account and the secret is never shown back.</p>
+                <${Field} id="pv2-oa-cid" label="Client ID"><input class="ui-input" id="pv2-oa-cid"
+                  value=${f.clientId} spellcheck="false" autocomplete="off"
+                  onInput=${(e) => set('clientId', e.currentTarget.value)} /><//>
+                <${Field} id="pv2-oa-secret" label="Client secret"><input class="ui-input" id="pv2-oa-secret"
+                  type="password" value=${f.clientSecret} spellcheck="false" autocomplete="off"
+                  onInput=${(e) => set('clientSecret', e.currentTarget.value)} /><//>
+                <${Field} id="pv2-oa-authorize" label="Authorize URL"><input class="ui-input" id="pv2-oa-authorize"
+                  value=${f.authorizeUrl} spellcheck="false" placeholder="https://…/oauth/authorize"
+                  onInput=${(e) => set('authorizeUrl', e.currentTarget.value)} /><//>
+                <${Field} id="pv2-oa-token" label="Token URL"><input class="ui-input" id="pv2-oa-token"
+                  value=${f.tokenUrl} spellcheck="false" placeholder="https://…/oauth/token"
+                  onInput=${(e) => set('tokenUrl', e.currentTarget.value)} /><//>
+                <${Field} id="pv2-oa-scope" label="Scope (optional)"><input class="ui-input" id="pv2-oa-scope"
+                  value=${f.scope} spellcheck="false"
+                  onInput=${(e) => set('scope', e.currentTarget.value)} /><//>
+              </div></details>
+            <fieldset class="pv2-adv"><legend>Sign-in didn’t come back?</legend>
+              <div class="pv2-stack">
+                <${Field} id="pv2-oa-paste" label="Paste the callback URL or code"
+                  help="If the provider shows a code, or your browser lands on a dead localhost page, paste that full URL (or just the code) here.">
+                  <input class="ui-input" id="pv2-oa-paste" value=${f.paste} spellcheck="false"
+                    autocomplete="off" placeholder="http://localhost…?code=… or the code alone"
+                    onInput=${(e) => set('paste', e.currentTarget.value)} /><//>
+                <div><${Button} variant="ghost" sm disabled=${!connId || !f.paste.trim()}
+                  title=${connId ? '' : 'Start sign-in first so there is an account to complete'}
+                  onClick=${complete}>Complete sign-in from paste<//>
+                  ${!connId && html`<span class="ui-small ui-muted"> Start sign-in first.</span>`}</div>
+              </div></fieldset>
+            <p class="ui-small ui-muted" style="margin:0">Only use an API key instead if this
+              provider also accepts keys: <button type="button" class="pv2-qsee"
+                onClick=${() => setDrawer({ kind:'conn', provider:dr.provider })}>add with an API key</button>.</p>
+          </div><//>`;
+      }
+
       function BatchAdd({ provider, reload }) {
         const [keys, setKeys] = useState(''); const [prefix, setPrefix] = useState('acct');
         const [bulkBase, setBulkBase] = useState('');
@@ -3373,6 +3805,8 @@
         const [prefixInput, setPrefixInput] = useState(null);
         const [saving, setSaving] = useState(false);
         const [formErr, setFormErr] = useState('');
+        const [allowInternal, setAllowInternal] = useState(
+          !!(seedConn && (seedConn.allowInternal || seedConn.allow_internal)));
         // Short slug id only — protocol travels as custom_kind, no
         // openai-compatible- family prefix in the id or model prefix.
         const customId = slugify(name) || 'my-gateway';
@@ -3437,6 +3871,8 @@
               for (const c of targets) {
                 const patch = {};
                 if (base.trim() !== origBase && cBase(c) === origBase) patch.baseUrl = base.trim();
+                if (allowInternal !== !!(c.allowInternal || c.allow_internal))
+                  patch.allowInternal = allowInternal;
                 if (modelList.join('\n') !== origModels
                     && cModels(c).join('\n') === origModels) patch.models = modelList;
                 if (Object.keys(patch).length) { await patchConn(c.id, patch); updated++; }
@@ -3456,15 +3892,16 @@
               body: JSON.stringify({ id:'conn-' + Math.random().toString(36).slice(2, 10),
                 provider:customId, custom_kind:protocol,
                 name:(name.trim() || slugify(name)) + ' (provider setup)',
-                models:modelList, enabled:false, base_url:base.trim() }) });
+                models:modelList, enabled:false, base_url:base.trim(),
+                ...(allowInternal ? { allowInternal:true } : {}) }) });
             let prefixNote = '';
             try { if (await savePrefix()) prefixNote = ' Prefix saved.'; }
             catch (e) { prefixNote = ' The model prefix was NOT saved: '
               + ((e && e.message) || 'failed') + ' — set it from Edit provider.'; }
-            say('Custom provider created — add an account with a key to use it.' + prefixNote,
+            say('Custom provider created as a disabled setup record — it cannot route until you add an account with a key and enable it.' + prefixNote,
               !prefixNote.includes('NOT'));
             setDrawer(null); await load(); openDetail(customId);
-          } catch (e) { setFormErr((e && e.message) || 'Save failed'); }
+          } catch (e) { setFormErr(friendlyErr(e)); }
           setSaving(false);
         };
         const knownEdit = isEdit && source === 'known';
@@ -3480,6 +3917,11 @@
               Catalogue providers have no provider-level base URL or models to edit here —
               only the model prefix. Per-account settings live on each account.</p>`}
             ${formErr && html`<div class="ui-error" role="alert">${formErr}</div>`}
+            ${!isEdit && html`<p class="ui-small ui-muted" style="margin:0">A <b>provider</b> is the
+              service/endpoint — where requests go. It is <b>not an account and holds no API key
+              by itself</b>: after creating or opening it, add an account (with your API key, if
+              that service needs one) in its detail page. Nothing routes until an enabled
+              account exists.</p>`}
             ${!isEdit && html`<${Segmented} label="Provider source" value=${source} onChange=${setSource}
               options=${[{ value:'known', label:'Known service' }, { value:'custom', label:'Custom provider' }]} />`}
             ${source === 'known' ? html`<div class="pv2-stack">
@@ -3503,14 +3945,36 @@
               <${Field} id="pv2-p-protocol" label="Protocol">
                 <select class="ui-select" id="pv2-p-protocol" disabled=${isEdit} value=${protocol}
                   onChange=${(e) => setProtocol(e.currentTarget.value)}>
-                  <option value="openai">OpenAI-compatible</option>
+                  <option value="openai">OpenAI-compatible (Chat Completions)</option>
+                  <option value="responses">OpenAI Responses</option>
                   <option value="anthropic">Claude (Anthropic Messages)</option>
                   <option value="cc">Claude Code-compatible</option>
-                  <option value="gemini" disabled>Gemini — not supported for custom providers yet</option>
+                  <option value="gemini">Gemini</option>
                 </select><//>
-              <${Field} id="pv2-p-base" label="Base URL" help="Accounts can override it.">
-                <input class="ui-input" id="pv2-p-base" value=${base} placeholder="https://api.example.com/v1"
-                  spellcheck="false" onInput=${(e) => setBase(e.currentTarget.value)} /><//>
+              <${Field} id="pv2-p-base" label="Base URL"
+                help="Accounts can override it. A provider is not an account: after creating it, add an account with a key in its detail page.">
+                <input class="ui-input" id="pv2-p-base" value=${base} placeholder="https://api.example.com/v1 or http://127.0.0.1:11434/v1"
+                  spellcheck="false" aria-describedby=${isInternalUrl(base) ? 'pv2-p-internal' : undefined}
+                  onInput=${(e) => setBase(e.currentTarget.value)} /><//>
+              ${isInternalUrl(base) ? html`<div class="pv2-internal" id="pv2-p-internal" role="note">
+                  <b>This is a local/private address</b>
+                  <span class="ui-small">The gateway refuses to dial loopback/LAN addresses
+                    unless you allow it deliberately — that guard stops a stray config from
+                    reaching services on your own network. Tick this only for a gateway you
+                    run yourself (Ollama, LM Studio, …).</span>
+                  <label class="pv2-check"><input type="checkbox" checked=${allowInternal}
+                    onChange=${(e) => setAllowInternal(e.currentTarget.checked)} />
+                    Allow internal address for this provider</label>
+                  ${!allowInternal && html`<span class="ui-small" style="color:var(--ui-warn)">
+                    Without this, saving will be refused — or the provider saved disabled and unable to route.</span>`}
+                </div>`
+                : html`<label class="pv2-check"><input type="checkbox" checked=${allowInternal}
+                    onChange=${(e) => setAllowInternal(e.currentTarget.checked)} />
+                    Allow internal address — only if this provider runs on your own machine/network. Leave off for public providers.</label>`}
+              ${isEdit && seedConn && (seedConn.allowInternal || seedConn.allow_internal)
+                && html`<p class="ui-small ui-muted" style="margin:0">Internal address is allowed
+                  on this provider, so only the operator (dashboard login / master key) can edit
+                  or delete it — an admin API key gets a 403. That is the guard working, not a form error.</p>`}
               <${Field} id="pv2-p-models" label="Models" help="Optional.">
                 <textarea class="ui-textarea" id="pv2-p-models" rows="3" value=${models}
                   placeholder="comma or newline separated — optional"
@@ -3591,14 +4055,17 @@
               const grp0 = groups.find((g) => g.id === provider);
               const donor0 = grp0 && (grp0.conns.find(isSetupConn) || grp0.conns.find((x) => cBase(x)));
               if (!donor0) throw new Error('This local gateway needs its base URL first — e.g. http://127.0.0.1:<port>/v1. Nothing was saved.'); }
-            if (!f.key.trim() && !keyOptionalOf(provMeta) && !isOauthProv(provMeta) && !isCookieProv(provMeta)
-                && provMeta.auth !== 'none' && provMeta.category !== 'noauth'
-                && window.uiConfirmDialog
-                && !await window.uiConfirmDialog('Add account without a key?',
-                  'This account will show "No key" and cannot serve requests until a key is added. Add it anyway?',
-                  'Add without key')) return;
+            const noKeyDraft = !f.key.trim() && !keyOptionalOf(provMeta)
+              && !isOauthProv(provMeta) && !isCookieProv(provMeta)
+              && provMeta.auth !== 'none' && provMeta.category !== 'noauth';
+            if (noKeyDraft && window.uiConfirmDialog
+                && !await window.uiConfirmDialog('Save as a disabled draft?',
+                  'Without a key this account cannot serve requests, so it will be saved '
+                  + 'disabled (a draft), not enabled. Add a key later, then enable it.',
+                  'Save disabled draft')) return;
             const body = { id:'conn-' + Math.random().toString(36).slice(2, 10), provider,
-              name: f.name.trim() || ((meta(provider).name || provider) + ' account'), models, enabled:true };
+              name: f.name.trim() || ((meta(provider).name || provider) + ' account'), models,
+              enabled:!noKeyDraft };
             if (f.key.trim()) body.api_key = f.key.trim();
             if (f.base.trim()) body.base_url = f.base.trim();
             else if (isCompat(provider) || meta(provider).customKind || needsBaseOf(provMeta)) {
@@ -3609,6 +4076,7 @@
               const donor = grp && (grp.conns.find(isSetupConn)
                 || grp.conns.find((x) => cBase(x)));
               if (donor) { body.base_url = cBase(donor);
+                if (donor.allowInternal || donor.allow_internal) body.allowInternal = true;
                 if (!models.length && cModels(donor).length) body.models = cModels(donor); }
             }
             if (meta(provider).customKind) body.custom_kind = meta(provider).customKind;
@@ -3618,7 +4086,7 @@
             if (f.freeLaneAccount) body.freeLaneAccount = true;
             await api('/v1/provider-connections', { method:'POST',
               headers:{ 'content-type':'application/json' }, body: JSON.stringify(body) });
-            say('Account saved');
+            say(noKeyDraft ? 'Saved as a disabled draft — add a key, then enable it' : 'Account saved');
           }
           setDrawer(null); load(); });
         return html`<${Drawer} open title=${isEdit ? 'Edit account' : 'Add account'}
@@ -3668,9 +4136,18 @@
                 <input class="ui-input" id="pv2-key" type="password" autocomplete="off" spellcheck="false"
                   placeholder=${isEdit ? 'unchanged — leave blank to keep' : 'sk-…'} value=${f.key}
                   onInput=${(e) => set('key', e.currentTarget.value)} /><//>
-              <label class="pv2-check"><input type="checkbox" checked=${f.allowInternal}
-                onChange=${(e) => set('allowInternal', e.currentTarget.checked)} />
-                Allow internal address — this account's base URL is on your own network (e.g. a local gateway). Leave off for public providers.</label>
+              ${isInternalUrl(f.base || meta(f.provider).baseUrl || '')
+                ? html`<div class="pv2-internal" role="note"><b>This account points at a
+                    local/private address.</b>
+                    <span class="ui-small">The gateway will not dial it unless you allow it
+                      deliberately. Only the operator can later edit/delete an
+                      internal-address account (admin keys get a 403).</span>
+                    <label class="pv2-check"><input type="checkbox" checked=${f.allowInternal}
+                      onChange=${(e) => set('allowInternal', e.currentTarget.checked)} />
+                      Allow internal address for this account</label></div>`
+                : html`<label class="pv2-check"><input type="checkbox" checked=${f.allowInternal}
+                    onChange=${(e) => set('allowInternal', e.currentTarget.checked)} />
+                    Allow internal address — only if this account's base URL is on your own network (e.g. a local gateway). Leave off for public providers.</label>`}
               <label class="pv2-check"><input type="checkbox" checked=${f.freeLaneAccount}
                 onChange=${(e) => set('freeLaneAccount', e.currentTarget.checked)} />
                 Free-lane account — only tick this for a free account. Free-lane client behaviour then applies to this account; leave it off for paid keys.</label>
