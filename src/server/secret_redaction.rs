@@ -1123,7 +1123,17 @@ const PATTERNS: &[Pattern] = &[
     Pattern {
         category: "provider_keys",
         kind: "private-key",
-        regex: r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        regex: r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
+        group: 0,
+    },
+    Pattern {
+        // Unterminated PEM (truncated paste): the BEGIN line plus
+        // its armor header / base64 / checksum lines. A following
+        // prose line (spaces, lowercase words) ends the block and
+        // survives.
+        category: "provider_keys",
+        kind: "private-key",
+        regex: r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:[ \t]+[A-Za-z0-9+/=]{8,})?(?:\r?\n(?:[A-Za-z][A-Za-z0-9-]*:[^\r\n]*|[A-Za-z0-9+/=]{4,}(?=\r?\n|\z)|=[A-Za-z0-9+/]{2,}(?=\r?\n|\z)|[ \t]*(?=\r?\n|\z)))*",
         group: 0,
     },
     Pattern {
@@ -1188,6 +1198,12 @@ const PATTERNS: &[Pattern] = &[
     },
     Pattern {
         category: "provider_keys",
+        kind: "webhook",
+        regex: r"\bwhsec_[A-Za-z0-9_-]{16,}",
+        group: 0,
+    },
+    Pattern {
+        category: "provider_keys",
         kind: "npm",
         regex: r"\bnpm_[A-Za-z0-9]{36}\b",
         group: 0,
@@ -1220,15 +1236,32 @@ const PATTERNS: &[Pattern] = &[
         group: 0,
     },
     Pattern {
+        // `Authorization: Token/ApiKey/Bearer/Basic <credential>`:
+        // in header context any following token is the credential,
+        // short ones included.
+        category: "generic",
+        kind: "authorization",
+        regex: r"(?i)\bauthorization\s*[:=]\s*(?:bearer|basic|token|apikey|api[-_ ]?key)\s+([A-Za-z0-9_\-.~+/=:]{4,})",
+        group: 1,
+    },
+    Pattern {
         category: "generic",
         kind: "bearer",
-        regex: r"(?i)\bbearer\s+([A-Za-z0-9_\-.~+/=]{12,})",
+        regex: r"(?i)\bbearer(?:\s+|\s*[:=]\s*)([A-Za-z0-9_\-.~+/=]{6,})",
         group: 1,
     },
     Pattern {
         category: "generic",
         kind: "basic",
-        regex: r"(?i)\bbasic\s+([A-Za-z0-9+/=]{12,})",
+        regex: r"(?i)\bbasic(?:\s+|\s*[:=]\s*)([A-Za-z0-9+/=_-]{6,}(?::[A-Za-z0-9_\-.~+/=]{4,})?)",
+        group: 1,
+    },
+    Pattern {
+        // Bare scheme word (`Token <credential>`, `ApiKey …`):
+        // post-filtered in `detect` so prose stays readable.
+        category: "generic",
+        kind: "token",
+        regex: r"(?i)\b(?:token|apikey|api[-_ ]?key)\s+([A-Za-z0-9_\-.~+/=]{6,})",
         group: 1,
     },
     // Credential assignments (`api_key = …`, `"master_key": "…"`)
@@ -1402,11 +1435,33 @@ fn detect(text: &str, cats: &Categories) -> Vec<Detection> {
                 continue;
             }
             // `Bearer authentication required` is prose, not a token.
-            if matches!(pattern.kind, "bearer" | "basic")
+            if matches!(pattern.kind, "bearer" | "basic" | "authorization" | "token")
                 && matches!(
                     secret.to_ascii_lowercase().as_str(),
                     "authentication" | "authorization" | "authentification"
+                        | "required" | "expired" | "invalid" | "missing"
                 )
+            {
+                continue;
+            }
+            // Short scheme tokens need a digit or symbol, or
+            // prose (`Bearer required`, `token rotation`) masks.
+            // Bare `Token …` needs more: length, or digit+symbol.
+            if matches!(pattern.kind, "bearer" | "basic")
+                && secret.len() < 12
+                && !secret.bytes().any(|b| {
+                    b.is_ascii_digit()
+                        || matches!(b, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=' | b':')
+                })
+            {
+                continue;
+            }
+            if pattern.kind == "token"
+                && secret.len() < 12
+                && !(secret.bytes().any(|b| b.is_ascii_digit())
+                    && secret.bytes().any(|b| {
+                        matches!(b, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=')
+                    }))
             {
                 continue;
             }
@@ -1804,7 +1859,6 @@ fn mask_secret_value(
             if trimmed.len() >= 4
                 && !looks_like_placeholder(trimmed)
                 && !trimmed.starts_with("[SECRET:")
-                && !trimmed.starts_with("data:")
             {
                 let label = vault.label_for(trimmed, kind, &cfg.label_style, taken);
                 vault.kinds.push(kind.to_string());
@@ -1852,7 +1906,7 @@ fn mask_secret_value(
             // redaction masks it too); numeric neighbours
             // (`session_window: 3600`, `status_code: 200`) are
             // configuration.
-            if crate::credential_numeric_is_secret(name) {
+            if !crate::credential_numeric_is_neighbour(name) {
                 let text = number.to_string();
                 if text.len() >= 4 {
                     let label = vault.label_for(&text, kind, &cfg.label_style, taken);
@@ -1929,9 +1983,10 @@ fn mask_value(value: &mut Value, cfg: &SecretRedactionConfig, vault: &mut Vault,
 fn exact_mask_value(value: &mut Value, vault: &mut Vault) {
     match value {
         Value::String(s) => {
-            if !s.starts_with("data:") {
-                *s = vault.exact_mask_text(s);
-            }
+            // Exact known secrets mask even inside a `data:` URI;
+            // only shape detection skips those (base64 payloads
+            // would false-positive the catalogue).
+            *s = vault.exact_mask_text(s);
         }
         Value::Array(rows) => {
             for row in rows {
@@ -2245,7 +2300,7 @@ pub(crate) fn mask_embedded_credential_shapes(text: &str) -> String {
         "sk_live_",
         "sk_test_",
         "rk_live_",
-        "rk_test_", "github_pat_", "ghp_", "gho_", "ghu_",
+        "rk_test_", "whsec_", "github_pat_", "ghp_", "gho_", "ghu_",
         "ghs_", "ghr_", "glpat-", "cfat_",
         "hf_",
         "npm_",
@@ -2265,11 +2320,13 @@ pub(crate) fn mask_embedded_credential_shapes(text: &str) -> String {
             // prose (`Bearer authentication` stays readable).
             if lower[i..].starts_with("bearer ")
                 || lower[i..].starts_with("bearer\t")
+                || lower[i..].starts_with("bearer:")
+                || lower[i..].starts_with("bearer=")
             {
                 let start = i + "bearer".len();
                 let mut token_start = start;
                 while token_start < text.len()
-                    && matches!(bytes[token_start], b' ' | b'\t')
+                    && matches!(bytes[token_start], b' ' | b'\t' | b':' | b'=')
                 {
                     token_start += 1;
                 }
@@ -2285,7 +2342,7 @@ pub(crate) fn mask_embedded_credential_shapes(text: &str) -> String {
                     token.to_ascii_lowercase().as_str(),
                     "authentication" | "authorization" | "authentification"
                 ) && (token.len() >= 12
-                    || ( token.len() >= 8
+                    || ( token.len() >= 6
                     && (token.bytes().any(|b| b.is_ascii_digit())
                         || token.bytes().any(|b| { matches!(b, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'=')
                             }))))
@@ -2392,6 +2449,20 @@ fn url_secret_material(url: &str, out: &mut Vec<String>) {
             if !userinfo.is_empty() {
                 found = true;
                 out.push(userinfo.to_string());
+                let decoded_userinfo = crate::percent_decode(userinfo, false);
+                if decoded_userinfo != userinfo {
+                    out.push(decoded_userinfo);
+                }
+                // The username alone is credential material too
+                // (proxy usernames are often the token itself).
+                let username = userinfo.split(':').next().unwrap_or("");
+                if !username.is_empty() {
+                    out.push(username.to_string());
+                    let decoded = crate::percent_decode(username, false);
+                    if decoded != username {
+                        out.push(decoded);
+                    }
+                }
                 if let Some((_, password)) = userinfo.split_once(':') {
                     if !password.is_empty() {
                         out.push(password.to_string());
@@ -2420,6 +2491,34 @@ fn url_secret_material(url: &str, out: &mut Vec<String>) {
                 found = true;
                 out.push(segment.to_string());
                 if decoded != segment {
+                    out.push(decoded.clone());
+                }
+                // Bot-token shape glued to a word prefix
+                // (`bot123456789:AAE...`): seed the bare
+                // colon token too.
+                if let Some(colon) = decoded.find(':') {
+                    let head = &decoded[..colon];
+                    let digit_start = head
+                        .rfind(|c: char| !c.is_ascii_digit())
+                        .map(|at| at + 1)
+                        .unwrap_or(0);
+                    if digit_start > 0 && colon - digit_start >= 5 {
+                        out.push(decoded[digit_start..].to_string());
+                    }
+                }
+            }
+        }
+        // A base64 token containing `/` fragments across path
+        // segments; seed token-like path suffixes whole so an
+        // exact echo of the full token masks, not just fragments.
+        let mut suffix = path;
+        while let Some((_, rest)) = suffix.split_once('/') {
+            suffix = rest;
+            let decoded = crate::percent_decode(suffix, false);
+            if crate::token_like_url_segment(&decoded) {
+                found = true;
+                out.push(suffix.to_string());
+                if decoded != suffix {
                     out.push(decoded);
                 }
             }
@@ -2483,7 +2582,10 @@ fn header_secret_material(name: &str, value: &str, out: &mut Vec<String>) {
                     base64::engine::general_purpose::STANDARD.decode(credential)
                 {
                     if let Ok(decoded) = String::from_utf8(bytes) {
-                        if let Some((_, password)) = decoded.split_once(':') {
+                        if let Some((username, password)) = decoded.split_once(':') {
+                            if !username.is_empty() {
+                                out.push(username.to_string());
+                            }
                             if !password.is_empty() {
                                 out.push(password.to_string());
                             }
@@ -2542,6 +2644,17 @@ fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
                     if !metadata && (in_context || shaped) {
                         if let Some(text) = leaf.as_str() {
                             header_secret_material(key, text, out);
+                        } else if let Some(number) = leaf.as_number() {
+                            // Numeric credential leaf
+                            // (`password: {value: 123456}`) seeds
+                            // like its string form; neighbours
+                            // (`window`, `count`) do not.
+                            let text = number.to_string();
+                            if text.len() >= 4
+                                && !crate::credential_numeric_is_neighbour(key)
+                            {
+                                out.push(text);
+                            }
                         }
                     }
                     walk(leaf, in_context || shaped, out);
@@ -2552,6 +2665,11 @@ fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
                     if in_context {
                         if let Some(text) = row.as_str() {
                             header_secret_material("", text, out);
+                        } else if let Some(number) = row.as_number() {
+                            let text = number.to_string();
+                            if text.len() >= 4 {
+                                out.push(text);
+                            }
                         }
                     }
                     walk(row, in_context, out);
@@ -5517,7 +5635,242 @@ mod tests {
             !mask_embedded_credential_shapes("note_key-ses_keycanary123").contains("ses_keycanary"),
             "session id after dash"
         );
-        assert!(!credential_shaped_name("oauth"), "oauth container");
+        assert!(credential_shaped_name("oauth"), "oauth value/container");
+        let mut out = Vec::new();
+        url_secret_material(
+            "https://api.example.com/v1/chat/completions?model=some-model-1",
+            &mut out,
+        );
+        assert!(out.is_empty(), "ordinary URL seeded: {out:?}");
+    }
+
+    #[test]
+    fn block5_secret_family_crossing_corpus() {
+        // Eli BLOCK5 group2: plurals + ambiguous majors crossed
+        // with structured / embedded / YAML / XML / scheme /
+        // indexed-path spellings; one predicate + one grammar.
+        let canary = "Canary9f8e7d6c5b4a3210";
+        let names = [
+            "logins", "usernames", "salts", "hmacs", "x-logins",
+            "db_usernames", "creds", "db_creds", "sid", "session_sid",
+            "x-sid", "oauth", "oauth2", "seed", "passkey", "passkeys",
+        ];
+        for name in names {
+            assert!(credential_shaped_name(name), "predicate: {name}");
+            for value in [json!(canary), json!([canary]), json!({"value": canary})] {
+                let mut body = json!({ "metadata": { name: value } });
+                mask(&mut body, &cfg());
+                assert!(!body.to_string().contains(canary), "structured {name}: {body}");
+            }
+            for spelling in [
+                format!("{name}={canary}"),
+                format!("{name}: {canary}"),
+                format!("\"{name}\": \"{canary}\""),
+                format!("<{name}>{canary}</{name}>"),
+                format!("{name}: &anchor {canary}"),
+                format!("{name}: !!str {canary}"),
+                format!("{name} = \"\"\"{canary}\"\"\""),
+                format!("{name}[0].value = {canary}"),
+            ] {
+                let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+                mask(&mut body, &cfg());
+                let text = body["messages"][0]["content"].as_str().unwrap();
+                assert!(!text.contains(canary), "embedded {name}: {spelling:?} -> {text}");
+            }
+        }
+        for name in ["author", "credits", "consider", "shipping", "monkey", "model"] {
+            assert!(!credential_shaped_name(name), "negative predicate: {name}");
+        }
+        // YAML anchor/tag grammar, incl. anchored mapping + block.
+        for spelling in [
+            format!("api_key: &a {canary}"),
+            format!("api_key: !!str {canary}"),
+            format!("api_key: !secret {canary}"),
+            format!("api_key: &a \"{canary}\""),
+            format!("api_key: !!str '{canary}'"),
+            format!("tokens:\n  - &a {canary}\n  - othercanary123"),
+            format!("auth: &a\n  value: {canary}\nother: 1"),
+            format!("api_key: !!str |\n  {canary}\n  secondline123"),
+            format!("api_key: &a |\n  {canary}"),
+            format!("x: &a {canary}\napi_key: *a"),
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                !text.contains(canary) && !text.contains("othercanary123")
+                    && !text.contains("secondline123"),
+                "yaml {spelling:?} -> {text}"
+            );
+        }
+        // Authorization schemes: Token/ApiKey join Bearer/Basic,
+        // short digit-bearing tokens included; prose stays.
+        for spelling in [
+            format!("Authorization: Token {canary}"),
+            format!("Authorization: ApiKey {canary}"),
+            format!("Authorization: APIKey {canary}"),
+            format!("authorization: token abc123"),
+            format!("Authorization: Bearer abc123"),
+            format!("Authorization: Basic dXNlcjpwYXNz"),
+            format!("Bearer: {canary}"),
+            format!("Basic: dXNlcjpwYXNz"),
+            format!("Token {canary}"),
+            format!("ApiKey {canary}"),
+            format!("X-Api-Key: ApiKey {canary}"),
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            for gone in [canary, "abc123", "dXNlcjpwYXNz"] {
+                assert!(!text.contains(gone), "scheme {spelling:?} -> {text}");
+            }
+        }
+        for prose in [
+            "Bearer authentication required",
+            "basic authentication is enabled",
+            "Bearer required for this route",
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":prose}]});
+            let vault = mask(&mut body, &cfg());
+            assert!(vault.is_empty(), "prose masked {prose:?}: {body}");
+        }
+        // XML element content + CDATA + namespaced/attributed.
+        for spelling in [
+            format!("<api_key>{canary}</api_key>"),
+            format!("<password>{canary}</password>"),
+            format!("<x:api_key>{canary}</x:api_key>"),
+            format!("<api_key type=\"x\">{canary}</api_key>"),
+            format!("<api_key><![CDATA[{canary}]]></api_key>"),
+            format!("<credentials><password>{canary}</password></credentials>"),
+            format!("<config><logins>{canary}</logins></config>"),
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert!(!text.contains(canary), "xml {spelling:?} -> {text}");
+        }
+        let mut body = json!({"messages":[{"role":"user","content":
+            "<author>someone123</author> <model>gpt-4</model>"}]});
+        let vault = mask(&mut body, &cfg());
+        assert!(vault.is_empty(), "xml prose masked: {body}");
+        // Triple-quoted values, multiline included.
+        for spelling in [
+            format!("api_key = \"\"\"{canary}\"\"\""),
+            format!("api_key = '''{canary}\nsecondline123'''"),
+            format!("password=\"\"\"{canary}\"\"\""),
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert!(
+                !text.contains(canary) && !text.contains("secondline123"),
+                "triple {spelling:?} -> {text}"
+            );
+        }
+        // Structured percent-encoded keys decode at the predicate
+        // choke (single + double encoding, numeric included).
+        for key in ["api%5Fkey", "api%5fkey", "%61pi_key", "api%255Fkey", "%70assword"] {
+            assert!(credential_shaped_name(key), "encoded predicate: {key}");
+            let mut body = json!({ "metadata": { key: canary } });
+            mask(&mut body, &cfg());
+            assert!(!body.to_string().contains(canary), "encoded {key}: {body}");
+        }
+        let mut body = json!({"metadata": {"api%5Fkey": 123456789}});
+        mask(&mut body, &cfg());
+        assert!(!body.to_string().contains("123456789"), "encoded numeric: {body}");
+        // Indexed-path embedded assignments propagate context.
+        for spelling in [
+            format!("tokens[0].access = {canary}"),
+            format!("auth[0].value: {canary}"),
+            format!("tokens[\"primary\"].access = {canary}"),
+            format!("credentials[0].value = {canary}"),
+            format!("tokens[0][1].access: {canary}"),
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert!(!text.contains(canary), "indexed {spelling:?} -> {text}");
+        }
+        // Numeric nested leaves under a credential context.
+        let mut body = json!({"metadata": {
+            "password": {"value": 123456},
+            "api_key": {"value": 234567891},
+            "tokens": [{"access": 987654321}],
+            "auth": [{"value": 555444333}],
+            "seed": 777888999,
+            "session_window": 3600,
+            "password_length": 12,
+        }});
+        mask(&mut body, &cfg());
+        let text = body.to_string();
+        for gone in ["123456", "987654321", "555444333"] {
+            assert!(!text.contains(gone), "numeric nested {gone}: {text}");
+        }
+        for kept in ["777888999", "3600"] {
+            assert!(text.contains(kept), "numeric kept {kept}: {text}");
+        }
+        // Exact known secret inside a data: URI, and a data:
+        // value under a secret-named key.
+        let mut vault = Vault::default();
+        seed_known_secret(&mut vault, canary, "gateway", &HashSet::new());
+        let mut body = json!({"image": format!("data:text/plain,{canary}")});
+        exact_mask_value(&mut body, &mut vault);
+        assert!(!body.to_string().contains(canary), "exact data: {body}");
+        let mut body = json!({"metadata": {"api_key": format!("data:text/plain,{canary}")}});
+        mask(&mut body, &cfg());
+        assert!(!body.to_string().contains(canary), "structured data: {body}");
+        // whsec_ shape, bare and embedded.
+        for spelling in [
+            format!("note whsec_{canary} end"),
+            "whsec_canary9f8e7d6c5b4a3210".to_string(),
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert!(!text.contains("canary9f8e") && !text.contains(canary),
+                "whsec {spelling:?} -> {text}");
+            assert!(!mask_embedded_credential_shapes(&spelling).contains("canary9f8e"),
+                "whsec embedded {spelling:?}");
+        }
+        // PEM: PGP block, unterminated at EOF, unterminated
+        // followed by prose (prose survives).
+        for spelling in [
+            format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n{canary}\n-----END PGP PRIVATE KEY BLOCK-----"),
+            format!("-----BEGIN PRIVATE KEY-----\n{canary}\nsecondline123"),
+            format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\nVersion: 1\n\n{canary}\n=abcd"),
+        ] {
+            let mut body = json!({"messages":[{"role":"user","content":spelling}]});
+            mask(&mut body, &cfg());
+            let text = body["messages"][0]["content"].as_str().unwrap();
+            assert!(!text.contains(canary) && !text.contains("secondline123"),
+                "pem {spelling:?} -> {text}");
+        }
+        let mut body = json!({"messages":[{"role":"user","content":
+            format!("-----BEGIN PRIVATE KEY-----\n{canary}\nplease help me rotate this")}]});
+        mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains(canary), "unterminated pem: {text}");
+        assert!(text.contains("please help"), "pem prose eaten: {text}");
+        // URL seeding: userinfo username, colon / base64 / short
+        // path tokens.
+        let mut out = Vec::new();
+        url_secret_material(
+            "https://usercanary123:passcanary456@proxy.example:8080/path",
+            &mut out,
+        );
+        assert!(out.iter().any(|v| v == "usercanary123"), "username not seeded: {out:?}");
+        for (url, token) in [
+            ("https://hooks.example/bot123456789:AAEcanary9f8e7d6c5b4a3210/send",
+             "123456789:AAEcanary9f8e7d6c5b4a3210"),
+            ("https://hooks.example/hook/Q2FuYXJ5OWY4ZTY3YzViNGEzMjEw==",
+             "Q2FuYXJ5OWY4ZTY3YzViNGEzMjEw=="),
+            ("https://hooks.example/hook/a1b2c3d4e5", "a1b2c3d4e5"),
+            ("https://hooks.example/hook/Ab3dEf7h9j", "Ab3dEf7h9j"),
+        ] {
+            let mut out = Vec::new();
+            url_secret_material(url, &mut out);
+            assert!(out.iter().any(|v| v == token), "{token} not seeded: {out:?}");
+        }
         let mut out = Vec::new();
         url_secret_material(
             "https://api.example.com/v1/chat/completions?model=some-model-1",

@@ -1233,6 +1233,45 @@ pub struct QuotaOverride {
     pub updated_at_ms: u128,
 }
 
+impl QuotaOverride {
+    /// Owner rules for one stored row, shared by the write path
+    /// (`try_upsert`) and backup restore validation: a row the
+    /// owner would reject on save, or salvage-drop at boot (empty
+    /// provider), must not enter through a restore either.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.provider.trim().is_empty() {
+            return Err("provider must not be empty".to_string());
+        }
+        for (field, value, max) in [
+            ("label", &self.label, 200usize),
+            ("tier", &self.tier, 64),
+            ("auth_kind", &self.auth_kind, 64),
+            ("currency", &self.currency, 16),
+            ("note", &self.note, 500),
+        ] {
+            if let Some(value) = value {
+                crate::validate_stored_name(field, value, max)?;
+            }
+        }
+        if self
+            .cutoff
+            .is_some_and(|c| !c.is_finite() || c < 0.0 || c > 100_000.0)
+        {
+            return Err("cutoff must be between 0 and 100000".to_string());
+        }
+        if self.rpm.is_some_and(|v| v > 100_000) {
+            return Err("rpm must be at most 100000".to_string());
+        }
+        if self.concurrent.is_some_and(|v| v > 10_000) {
+            return Err("concurrent must be at most 10000".to_string());
+        }
+        if self.balance.is_some_and(|b| !b.is_finite()) {
+            return Err("balance must be a finite number".to_string());
+        }
+        Ok(())
+    }
+}
+
 pub struct QuotaStore {
     overrides: RwLock<Vec<QuotaOverride>>,
     path: PathBuf,
@@ -1260,6 +1299,17 @@ impl QuotaStore {
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
                 if let Ok(value) = serde_json::from_str::<Vec<QuotaOverride>>(&text) {
+                    // Same salvage predicate as boot: empty-provider
+                    // and duplicate-provider rows are dropped, never
+                    // installed raw by a restore reload.
+                    let mut seen = std::collections::HashSet::new();
+                    let value: Vec<QuotaOverride> = value
+                        .into_iter()
+                        .filter(|row| {
+                            !row.provider.trim().is_empty()
+                                && seen.insert(row.provider.clone())
+                        })
+                        .collect();
                     *self.overrides.write().unwrap_or_else(|e| e.into_inner()) = value;
                 }
             }
@@ -1312,31 +1362,7 @@ impl QuotaStore {
     }
 
     pub fn try_upsert(&self, mut o: QuotaOverride) -> Result<QuotaOverride, String> {
-        for (field, value, max) in [
-            ("label", &o.label, 200usize),
-            ("tier", &o.tier, 64),
-            ("auth_kind", &o.auth_kind, 64),
-            ("currency", &o.currency, 16),
-            ("note", &o.note, 500),
-        ] {
-            if let Some(value) = value {
-                crate::validate_stored_name(field, value, max)?;
-            }
-        }
-        if o.cutoff
-            .is_some_and(|c| !c.is_finite() || c < 0.0 || c > 100_000.0)
-        {
-            return Err("cutoff must be between 0 and 100000".to_string());
-        }
-        if o.rpm.is_some_and(|v| v > 100_000) {
-            return Err("rpm must be at most 100000".to_string());
-        }
-        if o.concurrent.is_some_and(|v| v > 10_000) {
-            return Err("concurrent must be at most 10000".to_string());
-        }
-        if o.balance.is_some_and(|b| !b.is_finite()) {
-            return Err("balance must be a finite number".to_string());
-        }
+        o.validate()?;
         o.updated_at_ms = crate::server::security::now_ms();
         // Mutate under the write lock and persist before success; a write
         // error rolls back instead of confirming a save restart would undo.
@@ -1397,6 +1423,38 @@ mod validation_tests {
             created_at_ms: 0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn block5_quota_reload_drops_empty_and_duplicate_providers() {
+        // Reload installs the boot salvage predicate, never raw
+        // rows: empty/duplicate providers are dropped.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("quotas.json"),
+            r#"[{"provider":"acme","cutoff":5},{"provider":""},{"provider":"acme","cutoff":9},{"provider":"beta"}]"#,
+        )
+        .unwrap();
+        let store = QuotaStore::new(dir.path());
+        store.reload();
+        let providers: Vec<String> =
+            store.list().into_iter().map(|row| row.provider).collect();
+        assert_eq!(providers, vec!["acme".to_string(), "beta".to_string()]);
+        // Owner validation shared with backup restore.
+        assert!(QuotaOverride {
+            provider: "acme".into(),
+            cutoff: Some(-1.0),
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+        assert!(QuotaOverride {
+            provider: "acme".into(),
+            cutoff: Some(5.0),
+            ..Default::default()
+        }
+        .validate()
+        .is_ok());
     }
 
     #[test]

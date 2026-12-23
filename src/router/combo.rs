@@ -1553,15 +1553,24 @@ impl CandidateTruth {
 
     /// Earliest quota-exhaustion component on ANY lane, as
     /// `(wait_ms, reason, limit)`. The earliest lane's binding
-    /// component alone masked quota behind a saturated sibling
-    /// (wait 0) or a longer circuit component, so the reserve
+    /// component alone masked quota (incl. subscription quota)
+    /// behind a saturated sibling (wait 0) or a longer circuit
+    /// component, so the reserve
     /// never unlocked and the terminal verdict lost its 429.
     pub fn quota_verdict(&self) -> Option<(i64, &'static str, Option<&'static str>)> {
         self.lanes
             .iter()
             .flat_map(|lane| lane.components.iter())
-            .filter(|c| matches!(c.reason, "quota-exhausted" | "free-lane-budget"))
-            .min_by_key(|c| c.wait_ms)
+            .filter(|c| {
+                matches!(
+                    c.reason,
+                    "quota-exhausted" | "free-lane-budget" | "subscription-quota"
+                )
+            })
+            // Unknown reset (wait 0) still unlocks the reserve,
+            // but a known reset on a sibling is the promiseable
+            // verdict: unknown must not mask it.
+            .min_by_key(|c| (c.wait_ms <= 0, c.wait_ms))
             .map(|c| (c.wait_ms, c.reason, c.limit))
     }
 
@@ -1770,7 +1779,7 @@ impl CandidateTruth {
             .or_else(|| self.earliest_lane())
             .expect("lanes non-empty");
         let wait = earliest.wait_ms();
-        Some(match earliest.reason() {
+        let base = match earliest.reason() {
             Some("model-banned") => format!("model banned, retry in {wait}ms"),
             Some("subscription-quota") if wait > 0 => {
                 format!("subscription quota exhausted, resets in {wait}ms")
@@ -1811,7 +1820,32 @@ impl CandidateTruth {
             Some("rate-queue") => {
                 format!("provider rate queue full, retry in {wait}ms")
             }
+            Some("circuit-cooldown") => {
+                format!("circuit cooling on every eligible account, retry in {wait}ms")
+            }
             _ => format!("provider unavailable, retry in {wait}ms"),
+        };
+        // A quota component on any lane is part of the verdict
+        // even when a circuit/saturated sibling binds the earliest
+        // lane: naming only the sibling masked subscription quota
+        // (the reserve unlock already reads quota_verdict()).
+        Some(match self.quota_verdict() {
+            Some((quota_wait, reason, _))
+                if !base.contains("quota") && !base.contains("budget exhausted") =>
+            {
+                let quota = match reason {
+                    "subscription-quota" if quota_wait > 0 => {
+                        format!("subscription quota exhausted, resets in {quota_wait}ms")
+                    }
+                    "subscription-quota" => "subscription quota exhausted".to_string(),
+                    "free-lane-budget" => {
+                        format!("free-lane budget exhausted, retry in {quota_wait}ms")
+                    }
+                    _ => format!("quota exhausted, retry in {quota_wait}ms"),
+                };
+                format!("{base}; {quota}")
+            }
+            _ => base,
         })
     }
 }
@@ -2530,16 +2564,24 @@ fn order_groups_with_affinity(
     combo_name: &str,
     affinity: Option<&OrderAffinity>,
 ) -> Vec<StepGroup> {
-    if groups.len() <= 1 {
-        return groups;
-    }
     let slots: Vec<usize> = groups
         .iter()
         .enumerate()
         .filter(|(_, g)| !g.order_locked)
         .map(|(i, _)| i)
         .collect();
-    if slots.len() <= 1 {
+    // A single unlocked nested block is still pinnable: its
+    // candidates are the chain, and the affinity pin must be
+    // able to head it even with no sibling group to outrank.
+    let single_pinnable = slots.len() == 1
+        && groups[slots[0]].candidates.len() > 1
+        && affinity.is_some()
+        && !preview_only()
+        && normalize_strategy(strategy) == "smart";
+    if groups.len() <= 1 && !single_pinnable {
+        return groups;
+    }
+    if slots.len() <= 1 && !single_pinnable {
         partition_groups_by_truth(state, &mut groups);
         return groups;
     }
@@ -2801,14 +2843,14 @@ fn order_groups_with_affinity(
                 // Every candidate in every group (nested members are
                 // not just the group's head), judged spendable on its
                 // allowed accounts only.
-                let mut flat: Vec<(usize, crate::router::selection::ComboAffinityCandidate)> =
+                let mut flat: Vec<((usize, usize), crate::router::selection::ComboAffinityCandidate)> =
                     Vec::new();
                 for (group_index, group) in sub.iter().enumerate() {
-                    for candidate in &group.candidates {
+                    for (candidate_index, candidate) in group.candidates.iter().enumerate() {
                         let (_, _, _, spendable, account_keys) =
                             candidate_quota(state, candidate, now);
                         flat.push((
-                            group_index,
+                            (group_index, candidate_index),
                             crate::router::selection::ComboAffinityCandidate {
                                 candidate_id: candidate.identity(),
                                 provider: candidate.provider.clone(),
@@ -2834,7 +2876,15 @@ fn order_groups_with_affinity(
                     &affinity_candidates,
                     now,
                 ) {
-                    let index = flat[flat_index].0;
+                    let (index, candidate_index) = flat[flat_index].0;
+                    // The pin names a candidate, not its enclosing
+                    // block: moving only the nested group to the
+                    // front left a sibling at the head dispatching
+                    // first, so the pin never served.
+                    if candidate_index != 0 {
+                        let candidate = sub[index].candidates.remove(candidate_index);
+                        sub[index].candidates.insert(0, candidate);
+                    }
                     if index != 0 {
                         let group = sub.remove(index);
                         sub.insert(0, group);
@@ -4639,7 +4689,7 @@ mod tests {
     }
 
     #[test]
-    fn quota_verdict_scans_every_lane_component_not_earliest_binding() {
+    fn block5_quota_verdict_scans_every_lane_component_not_earliest_binding() {
         // Generated lane pairs: a saturated/rate-queue lane freeing
         // in 0 beside a quota lane, or a circuit component binding
         // over a quota component, must still surface the quota
@@ -4656,7 +4706,7 @@ mod tests {
         };
         let comp = |wait, reason, class| LaneComponent::new(wait, reason, "account", class, 1);
         for mask_reason in ["saturated", "free-lane-saturated", "rate-queue", "circuit-cooldown"] {
-            for quota_reason in ["quota-exhausted", "free-lane-budget"] {
+            for quota_reason in ["quota-exhausted", "free-lane-budget", "subscription-quota"] {
                 let truth = CandidateTruth {
                     id: "x".into(), provider: "p".into(), model: "m".into(),
                     quota_only: false, no_lane_reason: None, warm_probe_possible: false,
@@ -4671,7 +4721,32 @@ mod tests {
                 let verdict = truth.quota_verdict().expect("quota verdict surfaces");
                 assert_eq!(verdict.1, quota_reason, "{mask_reason}/{quota_reason}");
                 assert_eq!(verdict.0, 30_000);
+                let skip = truth.skip_reason().expect("skip reason");
+                assert!(
+                    skip.contains("quota") || skip.contains("budget exhausted"),
+                    "{mask_reason}/{quota_reason}: {skip}"
+                );
             }
+        }
+        // Unknown-reset subscription quota unlocks alone, but a
+        // known sibling reset is the promiseable verdict.
+        for (components, expected) in [
+            (vec![comp(0, "subscription-quota", LaneBlockClass::Hard)], (0, "subscription-quota")),
+            (
+                vec![
+                    comp(0, "subscription-quota", LaneBlockClass::Hard),
+                    comp(30_000, "quota-exhausted", LaneBlockClass::Hard),
+                ],
+                (30_000, "quota-exhausted"),
+            ),
+        ] {
+            let truth = CandidateTruth {
+                id: "x".into(), provider: "p".into(), model: "m".into(),
+                quota_only: false, no_lane_reason: None, warm_probe_possible: false,
+                lanes: vec![lane(components)],
+            };
+            let verdict = truth.quota_verdict().expect("quota verdict surfaces");
+            assert_eq!((verdict.0, verdict.1), expected);
         }
         // No quota component anywhere: no verdict invented.
         let truth = CandidateTruth {
@@ -4722,6 +4797,52 @@ mod tests {
             crate::router::quota::now_ms(),
         );
         assert_eq!(snap["comboSelections"], 1, "{snap}");
+    }
+
+    #[test]
+    fn block5_nested_smart_affinity_pin_heads_the_pinned_candidate() {
+        // Matrix: pin inside a nested block beside a sibling, and
+        // pin inside the only (nested) block. Moving only the
+        // group left the block's head dispatching first.
+        for outer_providers in [vec!["inner-smart", "anthropic/m"], vec!["inner-smart"]] {
+            let mut state = AppState::for_tests(Vec::new(), None);
+            for provider in ["openai", "groq", "anthropic"] {
+                state.config.credentials.insert(
+                    provider.into(),
+                    crate::config::ProviderCredentials {
+                        api_key: Some("k".into()),
+                        model_list: vec!["m".into()],
+                        ..Default::default()
+                    },
+                );
+            }
+            for (name, providers) in [
+                ("inner-smart", vec!["openai/m", "groq/m"]),
+                ("outer-smart", outer_providers.clone()),
+            ] {
+                state.config.combos.push(ComboConfig {
+                    name: name.into(),
+                    strategy: Some("smart".into()),
+                    providers: providers.into_iter().map(str::to_string).collect(),
+                    ..Default::default()
+                });
+            }
+            let key = crate::router::selection::AffinityKey("conv".into());
+            state.selection.record_served(
+                &crate::router::selection::SelectionConfig::default(),
+                "groq", "m", &key, "groq", 100_000, 0,
+                crate::router::quota::now_ms(),
+            );
+            let affinity = OrderAffinity { key, est_prefix_tokens: 100_000 };
+            let cands = resolve_candidates_with_affinity(
+                &state, "outer-smart", None, None, Some(&affinity),
+            );
+            assert_eq!(
+                cands.first().map(|c| c.provider.as_str()),
+                Some("groq"),
+                "outer {outer_providers:?}: {cands:?}"
+            );
+        }
     }
 
     #[test]

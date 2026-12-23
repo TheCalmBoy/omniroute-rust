@@ -160,7 +160,11 @@ fn admit_passthrough(
     provider: &str,
     quota_key: &str,
     est_tokens: u64,
-) -> Result<std::sync::Arc<crate::router::quota::Permit>, (u64, &'static str)> {
+) -> Result<std::sync::Arc<crate::router::quota::Permit>, (u64, &'static str, bool)> {
+    // Third field: true quota exhaustion (reserve unlock). Busy
+    // (in-flight cap) is saturation, not exhaustion — search
+    // unlocking its quota-only reserve on Busy diverged from
+    // dispatch, where Busy never sets quota_seen.
     use crate::router::quota::Verdict;
     match state.quota.try_acquire_with_token_reserve(
         provider,
@@ -170,18 +174,29 @@ fn admit_passthrough(
         crate::router::quota::TokenReserve::declared(est_tokens, 0),
     ) {
         Ok(permit) => Ok(permit),
-        Err(Verdict::Exhausted { retry_after_ms, limit }) => Err((retry_after_ms, limit)),
-        Err(Verdict::Busy { retry_after_ms }) => Err((retry_after_ms, "in-flight")),
-        Err(Verdict::Allowed) => Err((0, "quota")),
+        Err(Verdict::Exhausted { retry_after_ms, limit }) => {
+            Err((retry_after_ms, limit, true))
+        }
+        Err(Verdict::Busy { retry_after_ms }) => Err((retry_after_ms, "in-flight", false)),
+        Err(Verdict::Allowed) => Err((0, "quota", false)),
     }
 }
 
 fn quota_denied_response(retry_after_ms: u64, limit: &str) -> axum::response::Response {
-    let mut err = ApiError::new(
-        429,
-        format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)"),
-    );
-    err.code = "quota_exhausted".to_string();
+    // In-flight saturation is not quota exhaustion; name it so.
+    let (message, code) = if limit == "in-flight" {
+        (
+            format!("provider busy (in-flight cap, retry in {retry_after_ms}ms)"),
+            "provider_busy",
+        )
+    } else {
+        (
+            format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)"),
+            "quota_exhausted",
+        )
+    };
+    let mut err = ApiError::new(429, message);
+    err.code = code.to_string();
     err.etype = "rate_limit_error".to_string();
     let mut resp: axum::response::Response = err.into();
     if retry_after_ms > 0 {
@@ -1916,6 +1931,71 @@ fn search_ctx(
     )
 }
 
+/// Terminal search verdict: a 429 always carries Retry-After —
+/// the earliest quota signal seen (local denial or upstream
+/// header), never a later candidate's longer wait and never
+/// headerless. Non-429 verdicts keep their own shape.
+fn search_terminal_error(
+    last_error: Option<ApiError>,
+    held_quota_only: bool,
+    quota_retry_after_ms: Option<u64>,
+) -> ApiError {
+    let mut error = last_error.unwrap_or_else(|| {
+        if held_quota_only {
+            ApiError::new(
+                503,
+                "quota-only search fallback held until an earlier candidate exhausts quota",
+            )
+        } else {
+            ApiError::new(502, "all search providers failed")
+        }
+    });
+    if error.status == 429 {
+        let existing = error
+            .rate_limit
+            .as_ref()
+            .and_then(|signal| signal.retry_after_ms)
+            .filter(|ms| *ms > 0);
+        let signal_ms = match (existing, quota_retry_after_ms.filter(|ms| *ms > 0)) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 1_000,
+        };
+        let signal = error.rate_limit.get_or_insert_with(Default::default);
+        signal.retry_after_ms = Some(signal_ms);
+        if signal.source.is_empty() {
+            signal.source = "retry-after".to_string();
+        }
+    }
+    error
+}
+
+/// Fold one search admission denial into the terminal slots.
+/// A true quota denial outranks a Busy (in-flight) sibling in
+/// the naming slot however soon the sibling frees, and only
+/// true quota feeds the terminal Retry-After signal: Busy
+/// masking quota here diverged from dispatch.
+fn note_search_denial(
+    quota_denial: &mut Option<(u64, &'static str, bool)>,
+    quota_retry_after_ms: &mut Option<u64>,
+    denial: (u64, &'static str, bool),
+) {
+    let replace = match *quota_denial {
+        None => true,
+        Some((known, _, known_quota)) => {
+            (denial.2 && !known_quota) || (denial.2 == known_quota && denial.0 < known)
+        }
+    };
+    if replace {
+        *quota_denial = Some(denial);
+    }
+    if denial.2 && denial.0 > 0 {
+        *quota_retry_after_ms =
+            Some(quota_retry_after_ms.map_or(denial.0, |known| known.min(denial.0)));
+    }
+}
+
 async fn execute_search(
     state: Arc<AppState>,
     candidates: Vec<SearchCandidate>,
@@ -1973,7 +2053,11 @@ async fn execute_search(
     let mut last_error: Option<ApiError> = None;
     let mut last_provider: Option<String> = None;
     let mut last_account: Option<String> = None;
-    let mut quota_denial: Option<(u64, &'static str)> = None;
+    let mut quota_denial: Option<(u64, &'static str, bool)> = None;
+    // Earliest quota reset signal (local denial or upstream 429
+    // Retry-After): alternatives free at the earliest reset, so
+    // the terminal 429 promises that, not the last candidate's.
+    let mut quota_retry_after_ms: Option<u64> = None;
     let mut dispatched_any = false;
     // Quota-only combo steps are a reserve: tried only after an earlier
     // candidate actually exhausts quota (admission denial or upstream
@@ -2022,11 +2106,8 @@ async fn execute_search(
             {
                 Ok(permit) => permit,
                 Err(denial) => {
-                    quota_seen = true;
-                    quota_denial = Some(match quota_denial {
-                        Some((known, limit)) if known <= denial.0 => (known, limit),
-                        _ => denial,
-                    });
+                    quota_seen |= denial.2;
+                    note_search_denial(&mut quota_denial, &mut quota_retry_after_ms, denial);
                     break;
                 }
             };
@@ -2094,6 +2175,20 @@ async fn execute_search(
             }
             if !(200..300).contains(&status) {
                 permit.release(0, 0);
+                // The upstream's Retry-After (delta-seconds or
+                // HTTP-date) is the client's wait and the circuit's
+                // cooldown; dropping it left search 429s headerless.
+                let retry_after_ms = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| {
+                        crate::router::ratelimit::parse_retry_after(
+                            v,
+                            crate::router::quota::now_ms(),
+                        )
+                    })
+                    .filter(|ms| *ms > 0);
                 // Never relay the upstream body: it can echo the key.
                 let kind = match status {
                     401 | 403 => Some(FailureKind::Auth),
@@ -2103,23 +2198,39 @@ async fn execute_search(
                     _ => None,
                 };
                 if let Some(kind) = kind {
-                    state.circuits.record_failure(
+                    state.circuits.record_failure_with_retry_after(
                         &cand.circuit_key(),
                         kind,
                         false,
                         crate::registry::AuthType::ApiKey,
+                        retry_after_ms.map(std::time::Duration::from_millis),
                     );
                 }
-                if status == 429 {
-                    quota_seen = true;
-                }
-                last_error = Some(ApiError::new(
+                let mut error = ApiError::new(
                     status,
                     format!(
                         "search provider '{}' returned {status}",
                         cand.provider
                     ),
-                ));
+                );
+                if status == 429 {
+                    quota_seen = true;
+                    // No header: the circuit cooldown just recorded
+                    // is the honest wait, never a bare 429.
+                    let signal_ms = retry_after_ms.unwrap_or_else(|| {
+                        (state.circuits.cooldown_remaining_ms(&cand.circuit_key()).max(1))
+                            as u64
+                    });
+                    quota_retry_after_ms = Some(
+                        quota_retry_after_ms.map_or(signal_ms, |known| known.min(signal_ms)),
+                    );
+                    error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                        retry_after_ms: Some(signal_ms),
+                        source: "retry-after".to_string(),
+                        ..Default::default()
+                    });
+                }
+                last_error = Some(error);
                 break;
             }
             let text = match response.text_capped(4 * 1024 * 1024).await {
@@ -2188,21 +2299,12 @@ async fn execute_search(
         }
     }
     if !dispatched_any {
-        if let Some((retry_after_ms, limit)) = quota_denial {
+        if let Some((retry_after_ms, limit, _quota)) = quota_denial {
             ctx.log(&state, None, None, 429, Default::default());
             return quota_denied_response(retry_after_ms, limit);
         }
     }
-    let error = last_error.unwrap_or_else(|| {
-        if held_quota_only {
-            ApiError::new(
-                503,
-                "quota-only search fallback held until an earlier candidate exhausts quota",
-            )
-        } else {
-            ApiError::new(502, "all search providers failed")
-        }
-    });
+    let error = search_terminal_error(last_error, held_quota_only, quota_retry_after_ms);
     ctx.log(
         &state,
         last_provider.as_deref(),
@@ -3736,7 +3838,7 @@ async fn forward_passthrough_attempt(
     };
     let permit = match admit_passthrough(&state, &provider, &quota_key, ctx.est_tokens) {
         Ok(permit) => permit,
-        Err((retry_after_ms, limit)) => {
+        Err((retry_after_ms, limit, _quota_exhausted)) => {
             ctx.log(&state, Some(&provider), account_label, 429, Default::default());
             return quota_denied_response(retry_after_ms, limit);
         }
@@ -4055,6 +4157,77 @@ async fn forward_passthrough_attempt(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn block5_search_terminal_429_always_carries_earliest_retry_after() {
+        // Matrix: upstream signal, local denial sooner, neither,
+        // and a non-429 verdict that must stay untouched.
+        let with_signal = |ms: u64| {
+            let mut error = super::ApiError::new(429, "search 429");
+            error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+                retry_after_ms: Some(ms),
+                source: "retry-after".to_string(),
+                ..Default::default()
+            });
+            error
+        };
+        for (last, quota_ms, expected) in [
+            (Some(with_signal(120_000)), None, Some(120_000)),
+            (Some(with_signal(120_000)), Some(5_000), Some(5_000)),
+            (Some(super::ApiError::new(429, "bare")), Some(7_000), Some(7_000)),
+            (Some(super::ApiError::new(429, "bare")), None, Some(1_000)),
+            (Some(super::ApiError::new(500, "boom")), Some(5_000), None),
+        ] {
+            let error = super::search_terminal_error(last, false, quota_ms);
+            assert_eq!(
+                error.rate_limit.as_ref().and_then(|signal| signal.retry_after_ms),
+                expected,
+                "status {}",
+                error.status
+            );
+            if error.status == 429 {
+                let resp: axum::response::Response = error.into();
+                assert_eq!(
+                    resp.headers()
+                        .get(axum::http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    expected.map(|ms| (ms.div_ceil(1000)).to_string()).as_deref(),
+                );
+            }
+        }
+        let held = super::search_terminal_error(None, true, None);
+        assert_eq!(held.status, 503);
+        // Denial folding matrix: true quota outranks Busy in
+        // either order and alone feeds Retry-After; Busy alone
+        // still names itself.
+        for (denials, expected) in [
+            (vec![(5_000, "in-flight", false), (60_000, "rpm", true)], (60_000, "rpm", true)),
+            (vec![(60_000, "rpm", true), (5_000, "in-flight", false)], (60_000, "rpm", true)),
+            (vec![(5_000, "in-flight", false)], (5_000, "in-flight", false)),
+            (vec![(60_000, "rpm", true), (30_000, "tpd", true)], (30_000, "tpd", true)),
+        ] {
+            let mut slot = None;
+            let mut signal = None;
+            for denial in denials {
+                super::note_search_denial(&mut slot, &mut signal, denial);
+            }
+            assert_eq!(slot, Some(expected));
+            assert_eq!(signal, expected.2.then_some(expected.0));
+        }
+        // Busy (in-flight) denial: still 429 + Retry-After, but
+        // it is saturation, not quota exhaustion (admit kind
+        // false, so the reserve stays locked).
+        for limit in ["in-flight", "rpm"] {
+            let resp = super::quota_denied_response(5_000, limit);
+            assert_eq!(resp.status(), 429);
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok()),
+                Some("5")
+            );
+        }
+    }
+
     #[test]
     fn valid_resource_id_never_panics_on_multibyte_after_percent() {
         assert!(super::valid_resource_id("%a\u{e9}").is_some());

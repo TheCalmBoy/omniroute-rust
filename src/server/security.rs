@@ -964,6 +964,130 @@ impl AuthStore {
         self.current_record().is_default()
     }
 
+    /// Reload the password record after a backup restore / sqlite
+    /// import, mirroring boot semantics for every on-disk state:
+    ///
+    /// - present + valid: adopted (sessions minted under a
+    ///   different record evicted by `current_record`); the stamp
+    ///   cache is cleared first so a restored file that happens
+    ///   to share mtime+len with its predecessor is still read.
+    /// - absent (a complete restore deleted the document): the
+    ///   old password and its sessions must not stay live until
+    ///   restart — login falls back to the loopback-only
+    ///   CHANGEME default exactly as a fresh boot would, or
+    ///   stays locked when a quarantined corrupt record sits
+    ///   beside the missing file (boot's fail-closed rule). The
+    ///   fallback record is persisted, as boot persists it.
+    /// - present + invalid / unreadable: locked with a load
+    ///   error, never the stale cached record.
+    pub fn reload_after_restore(&self) {
+        let Some(dir) = &self.record_data_dir else {
+            return;
+        };
+        let path = dir.join("dashboard-auth.json");
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                match serde_json::from_str::<DashboardAuth>(&text)
+                    .map_err(|e| e.to_string())
+                    .and_then(|rec| rec.validate().map(|()| rec))
+                {
+                    Ok(rec) => {
+                        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) =
+                            None;
+                        let _ = self.current_record();
+                        if !rec.is_redacted_placeholder() {
+                            self.clear_load_error();
+                        }
+                    }
+                    Err(e) => {
+                        // Quarantine the corrupt bytes first, as
+                        // boot does; only a freed path may receive
+                        // the locked replacement record.
+                        let persist = !self.read_only
+                            && crate::quarantine_corrupt_file(&path).is_ok();
+                        self.adopt_locked_record(
+                            format!(
+                                "dashboard-auth.json is corrupt ({e}); dashboard login is locked until `omniroute reset-password`"
+                            ),
+                            persist,
+                        );
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let quarantined = std::fs::read_dir(dir)
+                    .map(|entries| {
+                        entries.flatten().any(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with("dashboard-auth.json.corrupt-")
+                        })
+                    })
+                    .unwrap_or(false);
+                if quarantined {
+                    // Boot leaves this state unpersisted (the
+                    // quarantine marker is the lock); mirror it.
+                    self.adopt_locked_record(
+                        "dashboard-auth.json is missing beside a quarantined corrupt record; dashboard login is locked until `omniroute reset-password`"
+                            .to_string(),
+                        false,
+                    );
+                } else {
+                    self.adopt_restored_record(hashed(CHANGEME), None, true);
+                }
+            }
+            Err(e) => self.adopt_locked_record(
+                format!(
+                    "dashboard-auth.json cannot be read ({e}); dashboard login is locked until `omniroute reset-password` (or OMNIROUTE_ADMIN_PASSWORD is set)"
+                ),
+                false,
+            ),
+        }
+    }
+
+    /// Locked fallback: unguessable record + load error, sessions
+    /// evicted. Persisted like boot's corrupt-record replacement
+    /// so a restart does not fall through to CHANGEME.
+    fn adopt_locked_record(&self, load_error: String, persist: bool) {
+        self.adopt_restored_record(hashed(&random_hex(64)), Some(load_error), persist);
+    }
+
+    fn adopt_restored_record(
+        &self,
+        record: DashboardAuth,
+        load_error: Option<String>,
+        persist: bool,
+    ) {
+        let Some(dir) = &self.record_data_dir else {
+            return;
+        };
+        if persist && !self.read_only && !self.write_blocked {
+            if let Err(e) = crate::write_secret_file(
+                &dir.join("dashboard-auth.json"),
+                &serde_json::to_string_pretty(&record).unwrap_or_default(),
+            ) {
+                tracing::warn!(error = %e,
+                    "failed to persist dashboard auth record after restore reload");
+            }
+        }
+        {
+            let mut cache = self.record.write().unwrap_or_else(|e| e.into_inner());
+            *cache = record;
+            self.record_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        *self.record_stamp.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = load_error;
+        // Every session was minted under the pre-restore record.
+        let generation = self.record_generation();
+        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        self.sessions.retain(|_, (_, gen)| *gen == generation);
+        if let Err(error) = self.persist_sessions_locked() {
+            tracing::warn!(%error, "failed to persist dashboard sessions after restore reload");
+        }
+    }
+
     pub fn is_redacted_placeholder_password(&self) -> bool {
         self.current_record().is_redacted_placeholder()
     }
@@ -2984,6 +3108,88 @@ mod auth_tests {
         assert!(auth
             .login_retry_after_exempt("127.0.0.1".parse().unwrap(), now, true)
             .is_none());
+    }
+
+    #[test]
+    fn block5_reload_after_restore_auth_state_matrix() {
+        // Absent document (complete restore deleted it): old
+        // password + sessions die immediately, CHANGEME fallback
+        // is live and persisted, exactly as a fresh boot.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("old-password".into()));
+        let session = auth.login("old-password").expect("login");
+        assert!(auth.session_valid(&session));
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session), "session evicted");
+        assert!(!auth.verify("old-password"), "old password dead");
+        assert!(auth.is_default_password());
+        assert!(auth.verify(CHANGEME));
+        assert!(auth.load_error().is_none());
+        assert!(
+            dir.path().join("dashboard-auth.json").exists(),
+            "fallback record persisted like boot"
+        );
+
+        // Present + changed record: adopted, old sessions evicted.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("first-password".into()));
+        let session = auth.login("first-password").expect("login");
+        let other = tempdir().unwrap();
+        let _ = AuthStore::new(other.path(), Some("second-password".into()));
+        std::fs::copy(
+            other.path().join("dashboard-auth.json"),
+            dir.path().join("dashboard-auth.json"),
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session), "session evicted on adoption");
+        assert!(!auth.verify("first-password"));
+        assert!(auth.verify("second-password"));
+
+        // Present + unchanged record: no eviction (sqlite import /
+        // filtered restore reload must not log the operator out).
+        let session = auth.login("second-password").expect("login");
+        auth.reload_after_restore();
+        assert!(auth.session_valid(&session), "unchanged record keeps session");
+
+        // Absent beside a quarantined corrupt record: locked,
+        // never CHANGEME, sessions evicted.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("old-password".into()));
+        let session = auth.login("old-password").expect("login");
+        std::fs::remove_file(dir.path().join("dashboard-auth.json")).unwrap();
+        std::fs::write(
+            dir.path().join("dashboard-auth.json.corrupt-1-2-0"),
+            "{corrupt",
+        )
+        .unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session));
+        assert!(!auth.verify("old-password"));
+        assert!(!auth.verify(CHANGEME), "no CHANGEME resurrection");
+        assert!(auth.load_error().is_some());
+
+        // Present + corrupt: locked, corrupt bytes quarantined,
+        // stale cached password dead.
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("old-password".into()));
+        let session = auth.login("old-password").expect("login");
+        std::fs::write(dir.path().join("dashboard-auth.json"), "{corrupt").unwrap();
+        auth.reload_after_restore();
+        assert!(!auth.session_valid(&session));
+        assert!(!auth.verify("old-password"));
+        assert!(!auth.verify(CHANGEME));
+        assert!(auth.load_error().is_some());
+        let quarantined = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("dashboard-auth.json.corrupt-")
+            });
+        assert!(quarantined, "corrupt bytes quarantined, not overwritten");
     }
 
     #[test]

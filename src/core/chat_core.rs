@@ -359,6 +359,24 @@ fn routing_info_chunk(model: &str, provider: &str, is_fallback: bool) -> Value {
     })
 }
 
+/// Hold a half-open probe claim through a live stream's body.
+/// Returning at stream headers dropped the claim while the pump
+/// had proven nothing (headers-then-silence), so a second probe
+/// dispatched concurrently and single-flight was fiction. The
+/// claim now lives in the body stream and releases when the
+/// body completes or is dropped (claim expiry is the backstop).
+fn hold_probe_claim_through_stream(
+    resp: axum::response::Response,
+    claim: crate::router::circuit::ProbeClaim,
+) -> axum::response::Response {
+    let (parts, body) = resp.into_parts();
+    let stream = body.into_data_stream().map(move |chunk| {
+        let _held = &claim;
+        chunk
+    });
+    axum::response::Response::from_parts(parts, Body::from_stream(stream))
+}
+
 /// `x-omniroute-serving-provider` / `x-omniroute-is-fallback` on every
 /// served response, stream or not, whatever the inbound shape: the
 /// carrier that cannot break a strict wire parser.
@@ -2943,14 +2961,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // reason masked quota behind saturation /
                         // circuit siblings.
                         if let Some((wait, reason, limit)) = truth.quota_verdict() {
-                            quota_gate.note_exhausted(
-                                wait.max(1) as u64,
-                                if reason == "free-lane-budget" {
-                                    "free-lane-budget"
-                                } else {
-                                    limit.unwrap_or("quota")
-                                },
-                            );
+                            // Unknown-reset subscription quota (wait 0)
+                            // still unlocks the reserve; it must not
+                            // invent a 1ms Retry-After promise.
+                            if wait > 0 {
+                                quota_gate.note_exhausted(
+                                    wait as u64,
+                                    match reason {
+                                        "free-lane-budget" => "free-lane-budget",
+                                        "subscription-quota" => "subscription-quota",
+                                        _ => limit.unwrap_or("quota"),
+                                    },
+                                );
+                            }
                             quota_seen = true;
                         } else if let Some(earliest) = truth.earliest_lane() {
                             let wait = earliest.wait_ms().max(1) as u64;
@@ -2960,6 +2983,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                                 }
                                 Some("rate-queue") => {
                                     quota_gate.note_exhausted(wait, "rpm");
+                                    quota_seen = true;
                                 }
                                 Some("quota-cooldown") | Some("pacing") => {
                                     quota_gate.note_exhausted(wait, "learned-rate-limit");
@@ -2999,6 +3023,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         state.rate.queue_wait_ms(&cand.provider).max(1),
                         "rpm",
                     );
+                    quota_seen = true;
                     skipped.push(format!(
                         "{}/{} (rate queue wait exceeded)",
                         cand.provider, cand.model
@@ -3026,6 +3051,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             state.rate.queue_wait_ms(&cand.provider).max(1),
                             "rpm",
                         );
+                        quota_seen = true;
                         skipped.push(format!(
                             "{}/{} (rate queue wait exceeded)",
                             cand.provider, cand.model
@@ -3463,6 +3489,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         cand.model,
                         denial.reason()
                     ));
+                    // Admission denial is quota exhaustion too: a
+                    // quota-only reserve unlocks on it exactly as on
+                    // a lane-truth skip or an upstream 429. Circuit /
+                    // learned cooldowns alone do not unlock it.
+                    if denial.quota_exhausted_seen() {
+                        quota_seen = true;
+                    }
                     quota_gate.merge(&denial);
                     // A sibling retry may already have run upstream before the
                     // remaining accounts turned out to be gated. Report that
@@ -3637,6 +3670,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             request_id: String::new(),
                         });
                     }
+                    // Live stream (usage None): the probe claim
+                    // rides the body, not the headers.
+                    let resp = if usage.is_none() {
+                        match _probe_claim.take() {
+                            Some(claim) => hold_probe_claim_through_stream(resp, claim),
+                            None => resp,
+                        }
+                    } else {
+                        resp
+                    };
                     return attach_routing_headers(
                         attach_truncation_header(
                             attach_compression_header(
@@ -3662,7 +3705,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         provider = %cand.provider, model = %cand.model, status = err.status,
                         "free-lane quota exhausted after trying every credential; not cooling the model"
                     );
-                    quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
+                    // The FreeQuota variant is quota truth by
+                    // construction; text-sniffing it could leave
+                    // the reserve locked on a wording change.
+                    quota_seen = true;
                     let status = err.status;
                     if let Some(signal) = error_retry_after(&err)
                         .map(|d| d.as_millis() as i64)
@@ -3735,7 +3781,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             provider = %cand.provider, model = %cand.model,
                             "free-lane quota or egress failure; not cooling the model"
                         );
-                        quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
+                        quota_seen |= err.code
+                            == crate::opencode_free_budget::QUOTA_ERROR_CODE
+                            || terminal_quota_lane_verdict(&cand.provider, &err);
                         let status = err.status;
                         if let Some(signal) = error_retry_after(&err) {
                         lane_signals.push((cand.identity(), dispatched_lane_id.clone(), signal.as_millis() as i64));
@@ -4830,10 +4878,21 @@ struct QuotaDenial {
     max_exhausted_ms: u64,
     /// Soonest a busy account is expected to free an in-flight slot.
     busy_ms: Option<u64>,
+    /// Earliest true quota budget exhausted in this denial, even
+    /// when an earlier circuit/learned component owns the
+    /// earliest-reset slot above (that masking hid the reserve
+    /// unlock and misnamed the terminal verdict). Circuit/
+    /// learned cooldowns alone never set it.
+    quota: Option<(u64, &'static str)>,
 }
 
 impl QuotaDenial {
     fn note_exhausted(&mut self, retry_after_ms: u64, limit: &'static str) {
+        if !matches!(limit, "circuit-cooldown" | "learned-rate-limit")
+            && self.quota.is_none_or(|(known, _)| retry_after_ms < known)
+        {
+            self.quota = Some((retry_after_ms, limit));
+        }
         // The earliest reset wins: that is the soonest this provider can serve
         // again, so it is what the caller is told to wait for.
         if self
@@ -4858,9 +4917,18 @@ impl QuotaDenial {
             self.note_exhausted(retry_after_ms, limit);
         }
         self.max_exhausted_ms = self.max_exhausted_ms.max(other.max_exhausted_ms);
+        if let Some((retry_after_ms, limit)) = other.quota {
+            if self.quota.is_none_or(|(known, _)| retry_after_ms < known) {
+                self.quota = Some((retry_after_ms, limit));
+            }
+        }
         if let Some(retry_after_ms) = other.busy_ms {
             self.note_busy(retry_after_ms);
         }
+    }
+
+    fn quota_exhausted_seen(&self) -> bool {
+        self.quota.is_some()
     }
 
     fn any(&self) -> bool {
@@ -4879,7 +4947,9 @@ impl QuotaDenial {
     /// names (`rpm`, `tpm`, …), so a skip row and a `quota-limits.json` entry
     /// are the same word (`quotaSkipDiagnostics.ts:44-48@v3.8.55`).
     fn reason(&self) -> String {
-        match self.exhausted {
+        // A true quota budget outranks an earlier circuit/learned
+        // component and a busy sibling in the terminal naming.
+        match self.quota.or(self.exhausted) {
             Some((retry_after_ms, limit)) => {
                 format!("quota exhausted ({limit} limit, earliest reset in {retry_after_ms}ms)")
             }
@@ -5178,6 +5248,11 @@ async fn admit_account(
                     return Admit::Denied(denial);
                 }
                 Err(Verdict::Busy { retry_after_ms }) => {
+                    // Busy never dispatched: release the smart probe
+                    // claim or this loop's next claim (and every
+                    // sibling request) reads its own claim as a
+                    // learned cooldown until expiry.
+                    state.ratelimit.release_probe(provider, model_name, &key);
                     denial.note_busy(retry_after_ms);
                     // Sleep first, then acquire: no permit is held while
                     // waiting, so the slot it is waiting for stays free.
@@ -5189,7 +5264,10 @@ async fn admit_account(
                 }
                 // `try_acquire` never refuses with `Allowed`; refusing here is
                 // the conservative answer if the enum ever grows one.
-                Err(Verdict::Allowed) => return Admit::Denied(denial),
+                Err(Verdict::Allowed) => {
+                    state.ratelimit.release_probe(provider, model_name, &key);
+                    return Admit::Denied(denial);
+                }
             }
         }
     }
@@ -5405,12 +5483,20 @@ async fn admit_account(
                     exhausted.push(key);
                 }
                 Err(Verdict::Busy { retry_after_ms }) => {
+                    state
+                        .ratelimit
+                        .release_probe(provider, model_name, &quota_key);
                     denial.note_busy(retry_after_ms);
                     saw_busy = true;
                     busy_here.push(key);
                 }
                 // Unreachable in the `Err` position; see the single-account arm.
-                Err(Verdict::Allowed) => exhausted.push(key),
+                Err(Verdict::Allowed) => {
+                    state
+                        .ratelimit
+                        .release_probe(provider, model_name, &quota_key);
+                    exhausted.push(key);
+                }
             }
         }
         if !saw_busy {
@@ -5448,6 +5534,18 @@ async fn admit_account(
 fn is_opencode_free_lane(provider: &str, model: &str) -> bool {
     crate::opencode_free::is_free_lane_provider(provider)
         && crate::opencode_free::free_lane_eligible(model, provider)
+}
+
+/// Terminal verdict when the free lane's slot wait expires on a
+/// saturated sibling: a credential already tried in this request
+/// that answered a quota 429 is the truth (reserve unlock +
+/// Retry-After); the saturated sibling's retry-shortly verdict
+/// must not discard it. With no tried 429, saturation stands.
+fn free_lane_busy_terminal(last_free_quota: Option<(ApiError, u128)>) -> TryResult {
+    match last_free_quota {
+        Some((error, retry_after_ms)) => TryResult::FreeQuota(error, retry_after_ms),
+        None => TryResult::Next(crate::opencode_free_budget::concurrency_error()),
+    }
 }
 
 /// Try one free-lane candidate across the provider's credential pool.
@@ -5781,11 +5879,21 @@ async fn try_free_lane_candidate(
                         wait_ms = budget::SLOT_WAIT_MS,
                         "opencode free lane: every credential is at its in-flight cap; skipping without an upstream request"
                     );
-                    return (last_account, TryResult::Next(budget::concurrency_error()), last_bucket);
+                    return (
+                        last_account,
+                        free_lane_busy_terminal(last_free_quota.take()),
+                        last_bucket,
+                    );
                 }
                 tokio::time::sleep(Duration::from_millis(budget::SLOT_POLL_MS)).await;
             }
             Begin::Exhausted(exhaustion) => {
+                // A credential already tried that answered a quota
+                // 429 is the terminal truth (reserve + Retry-After);
+                // an egress sibling must not discard it.
+                if let Some((error, retry_after_ms)) = last_free_quota.take() {
+                    return (last_account, TryResult::FreeQuota(error, retry_after_ms), last_bucket);
+                }
                 // A pool that failed at the transport level is a more useful
                 // verdict than "every credential is spent": no upstream request
                 // was ever refused for quota.
@@ -10273,6 +10381,81 @@ mod tests {
         assert!(super::request_error_failover(&missing));
     }
     use super::*;
+
+    #[test]
+    fn block5_quota_denial_quota_seen_survives_earlier_circuit_masking() {
+        // Matrix over denial compositions: only a true quota
+        // budget unlocks the reserve, in either note order, and
+        // through merge; circuit/learned/busy alone never do.
+        for (limits, expected) in [
+            (vec!["circuit-cooldown"], false),
+            (vec!["learned-rate-limit"], false),
+            (vec!["circuit-cooldown", "learned-rate-limit"], false),
+            (vec!["rpm"], true),
+            (vec!["circuit-cooldown", "rpm"], true),
+            (vec!["rpm", "circuit-cooldown"], true),
+            (vec!["learned-rate-limit", "tpd"], true),
+        ] {
+            let mut denial = QuotaDenial::default();
+            for (index, limit) in limits.iter().enumerate() {
+                denial.note_exhausted(1_000 + index as u64 * 60_000, limit);
+            }
+            assert_eq!(denial.quota_exhausted_seen(), expected, "{limits:?}");
+            let mut merged = QuotaDenial::default();
+            merged.merge(&denial);
+            assert_eq!(merged.quota_exhausted_seen(), expected, "merge {limits:?}");
+        }
+        let mut busy = QuotaDenial::default();
+        busy.note_busy(500);
+        assert!(!busy.quota_exhausted_seen(), "busy is not exhaustion");
+        // Terminal naming: quota survives an earlier circuit
+        // component and a sooner-freeing busy sibling.
+        let mut masked = QuotaDenial::default();
+        masked.note_exhausted(1_000, "circuit-cooldown");
+        masked.note_busy(500);
+        masked.note_exhausted(60_000, "rpm");
+        assert!(masked.reason().contains("rpm limit"), "{}", masked.reason());
+    }
+
+    #[test]
+    fn block5_free_lane_busy_terminal_keeps_tried_quota_429() {
+        let quota = ApiError::new(429, "free quota");
+        match free_lane_busy_terminal(Some((quota, 120_000))) {
+            TryResult::FreeQuota(error, retry_after_ms) => {
+                assert_eq!(error.status, 429);
+                assert_eq!(retry_after_ms, 120_000);
+            }
+            _ => panic!("tried 429 must survive saturated sibling"),
+        }
+        match free_lane_busy_terminal(None) {
+            TryResult::Next(error) => {
+                assert_eq!(error.code, crate::opencode_free_budget::SATURATED_ERROR_CODE);
+            }
+            _ => panic!("pure saturation stays saturation"),
+        }
+    }
+
+    #[test]
+    fn block5_probe_claim_is_held_through_stream_body_not_headers() {
+        let store = crate::router::circuit::CircuitStore::new();
+        let claim = store.try_claim_probe_guard("cand").expect("first claim");
+        let resp = axum::response::Response::builder()
+            .status(200)
+            .body(Body::from_stream(futures::stream::pending::<
+                Result<Bytes, std::io::Error>,
+            >()))
+            .unwrap();
+        let resp = hold_probe_claim_through_stream(resp, claim);
+        assert!(
+            store.try_claim_probe_guard("cand").is_none(),
+            "headers returned but stream unproven: claim still held"
+        );
+        drop(resp);
+        assert!(
+            store.try_claim_probe_guard("cand").is_some(),
+            "body dropped: claim released"
+        );
+    }
 
     #[test]
     fn anthropic_body_under_openai_wire_label_keeps_content_and_usage() {

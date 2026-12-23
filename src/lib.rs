@@ -459,11 +459,34 @@ pub fn sanitize_log_field(s: &str) -> String {
         .collect()
 }
 
+/// Decode encoded name spellings (percent, `\u`, `\x`, HTML
+/// entity) until stable, bounded: a structured key arriving as
+/// `api%5Fkey` or double-encoded `api%255Fkey` must judge exactly
+/// like `api_key` at every surface, so decoding lives in the
+/// predicate choke (`normalized_field_name` /
+/// `field_name_segments`), not in each caller.
+fn decoded_field_name(name: &str) -> String {
+    let mut current = name.to_string();
+    for _ in 0..3 {
+        if !(current.contains('%') || current.contains('\\') || current.contains("&#")) {
+            break;
+        }
+        let next = decode_credential_name(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
 /// Normalized field/header name for credential-shape checks:
 /// alphanumeric, lowercase, so `api_key`, `apiKey` and `API-KEY`
-/// judge alike.
+/// judge alike. Encoded spellings decode first (see
+/// `decoded_field_name`).
 pub(crate) fn normalized_field_name(name: &str) -> String {
-    name.chars()
+    decoded_field_name(name)
+        .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .flat_map(|c| c.to_lowercase())
         .collect()
@@ -474,7 +497,8 @@ pub(crate) fn normalized_field_name(name: &str) -> String {
 /// `encryptionKey` and `ENCRYPTION-KEY` segment alike while `monkey`
 /// stays one segment.
 fn field_name_segments(name: &str) -> Vec<String> {
-    let chars: Vec<char> = name.chars().collect();
+    let decoded = decoded_field_name(name);
+    let chars: Vec<char> = decoded.chars().collect();
     let mut segments = Vec::new();
     let mut current = String::new();
     for (i, c) in chars.iter().enumerate() {
@@ -509,13 +533,18 @@ fn field_name_segments(name: &str) -> Vec<String> {
 /// `tokens` / `signature` / `key` / `private` / `webhook` /
 /// `connection_string` and the whole `*_key` family), and each gap
 /// was a leak in one surface or the other. Long needles match as
-/// substrings; short family words (`auth`, `salt`, `hmac`, `login`,
-/// `pass`, `code(s)`, `pin(s)`, `pwd`, `otp`, `dsn`, `sig`,
-/// `csrf`, `mnemonic`, `key(s)`, `user(name)`) match as a name
-/// segment, so `x-auth` / `my_auth` / `x-login` / `x-salt`
-/// `x-hmac` / `backup_codes` / `db_pass` count without `author` /
-/// `shipping` / `monkey` / `compass` doing so. Distinctive
-/// concatenated suffixes (`xauth`, `oauth`, `userlogin`) count too.
+/// substrings; short family words (`auth`, `salt(s)`, `hmac(s)`,
+/// `login(s)`, `pass`, `code(s)`, `pin(s)`, `pwd`, `otp`, `dsn`,
+/// `sig`, `csrf`, `mnemonic`, `key(s)`, `user(name)(s)`, `creds`,
+/// `sid`, `seed`) match as a name segment, so `x-auth` /
+/// `my_auth` / `x-login` / `x-salt` / `x-hmac` / `backup_codes` /
+/// `db_pass` count without `author` / `shipping` / `monkey` /
+/// `compass` / `credits` / `consider` doing so. Distinctive
+/// concatenated suffixes (`xauth`, `userlogin`, `dbcreds`) count
+/// too, as do the ambiguous majors `oauth` / `passkey` (a string
+/// value or object leaf under either is credential material;
+/// numeric `seed` is exempted in the numeric rule, where it is
+/// the sampling parameter).
 /// `auth*` counts (`auth_code`, `auth.value`) but `author*` does
 /// not. The `*_key`/`*_keys` family (`encryption_key`,
 /// `masterKey`, `hmac-key`, concatenated `encryptionkey`) counts
@@ -546,6 +575,8 @@ pub(crate) fn credential_shaped_name(name: &str) -> bool {
         "licensekey", "activationkey", "productkey", "sshkey", "gpgkey",
         "pgpkey", "symmetrickey", "vaultkey", "backupkey", "recoverykey",
         "mnemonic",
+        "oauth",
+        "passkey",
         "seedphrase",
         "recoveryphrase",
         "csrf",
@@ -563,10 +594,20 @@ pub(crate) fn credential_shaped_name(name: &str) -> bool {
         |segment| { matches!(
             segment.as_str(),
             "auth"
+                | "auths"
                 | "salt"
+                | "salts"
                 | "hmac"
+                | "hmacs"
                 | "login"
+                | "logins"
                 | "username"
+                | "usernames"
+                | "creds"
+                | "sid"
+                | "sids"
+                | "seed"
+                | "seeds"
                 | "user" | "key" | "keys" | "pass" | "code" | "codes" | "pin"
                 | "pins"
                 | "pwd"
@@ -586,17 +627,21 @@ pub(crate) fn credential_shaped_name(name: &str) -> bool {
             .iter()
             .any(|prefix| normalized.starts_with(prefix))
         || normalized.ends_with("hmac") && normalized.len() > 4
-        || ["auth", "salt", "login"].iter().any(|suffix| {
+        || [
+            "auth", "salt", "salts", "login", "logins", "creds", "sid", "seed",
+        ]
+        .iter()
+        .any(|suffix| {
             // Concatenated family suffix (`xauth`, `userlogin`)
-            // counts, but a container word that merely ends in the
-            // letters (`oauth`, `catalogin`, `seasalt`) does not:
+            // counts, but a word that merely ends in the letters
+            // (`catalogin`, `seasalt`) does not:
             // the prefix must itself be a credential-context word.
             normalized.len() > suffix.len()
                 && normalized.ends_with(suffix)
                 && [
                     "x", "my", "user", "proxy", "api", "admin", "client", "account", "db", "app",
                     "service", "basic", "bearer", "token", "session", "cookie", "header", "web",
-                    "password",
+                    "password", "wallet", "totp", "secret", "private", "mnemonic",
                 ]
                 .iter()
                 .any(|prefix| normalized[..normalized.len() - suffix.len()].ends_with(prefix))
@@ -644,6 +689,52 @@ pub(crate) fn credential_kind(name: &str) -> &'static str {
     }
 }
 
+/// Is this name a numeric *neighbour* of a credential word
+/// (`session_window`, `token_count`, `status_code`, schema
+/// `maxLength`) rather than the credential leaf itself? Shared
+/// by the numeric-secret rule and by nested-object masking,
+/// where every numeric leaf under a credential context masks
+/// (`password: {value: 123456}`) except these neighbours.
+pub(crate) fn credential_numeric_is_neighbour(name: &str) -> bool {
+    let segments = field_name_segments(name);
+    if segments.last().is_some_and(|last| {
+        matches!(
+            last.as_str(),
+            "window" | "count" | "limit" | "ttl" | "timeout" | "seconds"
+                | "second" | "ms" | "millis" | "days" | "day" | "hours"
+                | "hour" | "minutes" | "minute" | "size" | "length" | "max"
+                | "min" | "version" | "port" | "interval" | "rate" | "expiry"
+                | "expires" | "created" | "updated" | "at" | "id" | "ids"
+                | "index" | "total" | "used" | "remaining" | "quota" | "budget"
+        )
+    }) {
+        return true;
+    }
+    // A bare numeric `seed` is the sampling parameter, not a
+    // secret (`{"seed": 777888999}` must reach the upstream as
+    // an integer); a string seed and `seed_phrase` still mask.
+    if segments
+        .last()
+        .is_some_and(|last| matches!(last.as_str(), "seed" | "seeds"))
+        && !segments.iter().any(|segment| {
+            matches!(
+                segment.as_str(),
+                "password" | "passphrase" | "mnemonic" | "phrase"
+            )
+        })
+    {
+        return true;
+    }
+    segments.last().is_some_and(|last| last == "code")
+        && segments.iter().any(|segment| {
+            matches!(
+                segment.as_str(),
+                "status" | "http" | "error" | "country" | "zip" | "postal"
+                    | "area" | "language" | "currency" | "exit" | "response"
+            )
+        })
+}
+
 /// Is a *numeric* value under this name the secret itself
 /// (`{"api_key": 123456789}`, `{"backup_codes": [123456]}`), as
 /// opposed to configuration that merely sits near a credential
@@ -651,101 +742,25 @@ pub(crate) fn credential_kind(name: &str) -> &'static str {
 /// rule for structured masking, embedded assignments and backup
 /// redaction.
 pub(crate) fn credential_numeric_is_secret(name: &str) -> bool {
-    if !credential_shaped_name(name) {
+    if !credential_shaped_name(name) || credential_numeric_is_neighbour(name) {
         return false;
     }
     let segments = field_name_segments(name);
-    if segments.last().is_some_and(|last| {
-        matches!(
-            last.as_str(),
-            "window"
-                | "count"
-                | "limit"
-                | "ttl"
-                | "timeout"
-                | "seconds"
-                | "second"
-                | "ms"
-                | "millis"
-                | "days"
-                | "day"
-                | "hours"
-                | "hour"
-                | "minutes"
-                | "minute"
-                | "size"
-                | "length"
-                | "max"
-                | "min"
-                | "version"
-                | "port"
-                | "interval"
-                | "rate"
-                | "expiry"
-                | "expires"
-                | "created"
-                | "updated"
-                | "at"
-                | "id"
-                | "ids"
-                | "index"
-                | "total"
-                | "used"
-                | "remaining"
-                | "quota"
-                | "budget"
-        )
-    }) {
-        return false;
-    }
-    if segments.last().is_some_and(|last| last == "code")
-        && segments.iter().any(|segment| {
-            matches!(
-                segment.as_str(),
-                "status"
-                    | "http"
-                    | "error"
-                    | "country"
-                    | "zip"
-                    | "postal"
-                    | "area"
-                    | "language"
-                    | "currency"
-                    | "exit"
-                    | "response"
-            )
-        })
-    {
-        return false;
-    }
     if credential_kind(name) == "password" {
         return true;
     }
     let normalized = normalized_field_name(name);
     [
-        "apikey",
-        "token",
-        "secret",
-        "credential",
-        "auth",
-        "private",
-        "key",
-        "cookie",
-        "session",
-        "jwt",
-        "bearer",
-        "signature",
-        "webhook",
-        "salt",
-        "hmac",
-        "login",
-        "username",
-        "csrf",
-        "mnemonic",
-        "seedphrase",
+        "apikey", "token", "secret", "credential", "auth", "private",
+        "key", "cookie", "session", "jwt", "bearer", "signature",
+        "webhook", "salt", "hmac", "login", "username", "csrf",
+        "mnemonic", "seedphrase", "creds", "oauth", "passkey",
     ]
     .iter()
     .any(|needle| normalized.contains(needle))
+        || segments
+            .iter()
+            .any(|segment| matches!(segment.as_str(), "sid" | "sids"))
 }
 
 /// Placeholder-ish values that are not secrets (`your-api-key-here`,
@@ -827,34 +842,72 @@ pub(crate) fn value_looks_like_placeholder(value: &str) -> bool {
 /// `?x=<token>`, `#<token>`), without swallowing ordinary routing
 /// words (`v1`, `chat`, `completions`, `some-model-1`)? Long,
 /// digit-bearing or known-prefix segments count; plain words and
-/// short model-ish names do not.
+/// short model-ish names do not. Colon tokens (bot-token shape
+/// `123456789:AAE…`), base64/base64url segments (`+`/`/`/`=`
+/// padding, `-`/`_`) and short digit-heavy segments
+/// (`a1b2c3d4e5`) count too: webhook paths carry all three.
 pub(crate) fn token_like_url_segment(segment: &str) -> bool {
     let segment = segment.trim();
     let lower = segment.to_ascii_lowercase();
     if [
-        "sk-",
-        "sk_",
-        "rk_",
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "cfat_",
-        "hf_",
-        "npm_",
-        "xoxb-",
-        "xoxp-",
-        "sess_",
-        "ses_",
-        "akia",
-        "aiza",
+        "sk-", "sk_", "rk_", "whsec_", "ghp_", "gho_", "ghu_", "ghs_",
+        "ghr_", "github_pat_", "glpat-", "cfat_", "hf_", "npm_",
+        "xoxb-", "xoxp-", "sess_", "ses_", "akia", "aiza",
     ]
     .iter()
     .any(|prefix| lower.starts_with(prefix))
         && segment.len() >= 12
+    {
+        return true;
+    }
+    let digits = segment.chars().filter(|c| c.is_ascii_digit()).count();
+    let alpha = segment.chars().any(|c| c.is_ascii_alphabetic());
+    let mixed_case = segment.chars().any(|c| c.is_ascii_lowercase())
+        && segment.chars().any(|c| c.is_ascii_uppercase());
+    // Colon token: numeric id, colon, credential tail (or two
+    // long digit-bearing halves). Times (`12:30`) and locale
+    // pairs (`en:US`) stay routing.
+    if let Some((head, tail)) = segment.split_once(':') {
+        let tail_ok = tail.len() >= 8
+            && tail
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && tail.chars().any(|c| c.is_ascii_alphabetic());
+        if tail_ok
+            && ((head.len() >= 5 && head.chars().all(|c| c.is_ascii_digit()))
+                || (head.len() >= 8
+                    && head
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                    && digits >= 2))
+        {
+            return true;
+        }
+    }
+    // Base64 / base64url: padding or `+`/`/`/`-`/`_` inside a
+    // long mixed segment. A plain long snake_case routing word
+    // (no digit, no mixed case) stays routing.
+    let core = segment.trim_end_matches('=');
+    if core.len() >= 16
+        && segment.len() - core.len() <= 2
+        && core.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '-' | '_')
+        })
+        && alpha
+        && (mixed_case || digits >= 2)
+        && (segment.len() != core.len()
+            || core.contains(['+', '/', '-', '_'])
+            || digits >= 2
+            || mixed_case)
+    {
+        return true;
+    }
+    // Short digit-heavy segment: webhook short tokens. Hyphenated
+    // model-ish names and digit-light words stay routing.
+    if (8..=11).contains(&segment.len())
+        && segment.chars().all(|c| c.is_ascii_alphanumeric())
+        && alpha
+        && (digits >= 3 || (mixed_case && digits >= 2))
     {
         return true;
     }
@@ -865,10 +918,6 @@ pub(crate) fn token_like_url_segment(segment: &str) -> bool {
     {
         return false;
     }
-    let digits = segment.chars().filter(|c| c.is_ascii_digit()).count();
-    let alpha = segment.chars().any(|c| c.is_ascii_alphabetic());
-    let mixed_case = segment.chars().any(|c| c.is_ascii_lowercase())
-        && segment.chars().any(|c| c.is_ascii_uppercase());
     alpha
         && ((segment.len() >= 12 && digits >= 3)
             || (segment.len() >= 16 && digits >= 1)
@@ -888,6 +937,10 @@ pub(crate) struct CredentialAssignment {
     /// `=`/`:=`/`=>` rather than a bare `:` — an explicit
     /// assignment, not prose (`token: expired`).
     pub explicit_eq: bool,
+    /// The span is a YAML anchor definition referenced by an
+    /// alias value (`api_key: *a` where `x: &a <secret>`): the
+    /// span may sit before the assignment itself.
+    pub alias_definition: bool,
 }
 
 /// Decode the spellings a credential name can arrive in:
@@ -995,6 +1048,14 @@ fn spaced_name_word(word: &str) -> bool {
             | "mnemonic"
             | "csrf"
             | "salt"
+            | "salts"
+            | "logins"
+            | "usernames"
+            | "hmacs"
+            | "creds"
+            | "sid"
+            | "oauth"
+            | "passkey"
             | "my"
             | "x"
     )
@@ -1031,7 +1092,92 @@ pub(crate) fn credential_assignment_at(
         }
     }
     let mut i = start;
-    // Bracket notation: `["api_key"] = …`.
+    // XML element content: `<api_key>...</api_key>`,
+    // `<x:api_key type="x">...</x:api_key>`, CDATA included. The
+    // credential context is the element name; a non-credential
+    // element returns None so a credential attribute or nested
+    // credential element is still found by the scanner.
+    if bytes.get(i) == Some(&b'<')
+        && bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        let mut j = i + 1;
+        while bytes.get(j).is_some_and(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+        }) {
+            j += 1;
+        }
+        let element = &text[i + 1..j];
+        if !credential_shaped_name(element) {
+            return None;
+        }
+        let mut quote: Option<u8> = None;
+        let mut k = j;
+        loop {
+            match (quote, bytes.get(k)) {
+                (_, None) => return None,
+                (Some(q), Some(b)) if *b == q => quote = None,
+                (Some(_), Some(_)) => {}
+                (None, Some(b'"' | b'\'')) => quote = Some(bytes[k]),
+                (None, Some(b'>')) => break,
+                (None, Some(b'/')) if bytes.get(k + 1) == Some(&b'>') => return None,
+                (None, Some(_)) => {}
+            }
+            k += 1;
+            if k - i > 512 {
+                return None;
+            }
+        }
+        let content_start = k + 1;
+        if text[content_start..].starts_with("<![CDATA[") {
+            let value_start = content_start + "<![CDATA[".len();
+            let Some(close) = text[value_start..].find("]]>") else {
+                return None;
+            };
+            let value_end = value_start + close;
+            if !assignment_value_is_secret(&text[value_start..value_end])
+                || !text[value_end + 3..]
+                    .trim_start()
+                    .starts_with(&format!("</{element}>"))
+            {
+                return None;
+            }
+            return Some(CredentialAssignment {
+                name: element.to_string(),
+                value_start,
+                value_end,
+                quoted: true,
+                explicit_eq: true,
+                alias_definition: false,
+            });
+        }
+        let mut value_end = content_start;
+        while value_end < text.len() && bytes[value_end] != b'<' {
+            value_end += 1;
+        }
+        // A matching closing tag must follow: an angle
+        // placeholder (`<your-password>`, `<api_key>`) is not an
+        // element and its following prose is not a value.
+        if !text[value_end..].starts_with(&format!("</{element}>")) {
+            return None;
+        }
+        let raw = &text[content_start..value_end];
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !assignment_value_is_secret(trimmed) {
+            return None;
+        }
+        let value_start = content_start + (raw.len() - raw.trim_start().len());
+        return Some(CredentialAssignment {
+            name: element.to_string(),
+            value_start,
+            value_end: value_start + trimmed.len(),
+            quoted: true,
+            explicit_eq: true,
+            alias_definition: false,
+        });
+    }
+    // Bracket notation: `["api_key"] = ...`.
     let mut bracket_name = false;
     if bytes.get(i) == Some(&b'[') && matches!(bytes.get(i + 1), Some (b'"' | b'\'')) {
         bracket_name = true;
@@ -1080,10 +1226,9 @@ pub(crate) fn credential_assignment_at(
             i += 1;
         }
     } else {
-    if !bytes
-        .get(i)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'\\')
-    {
+    if !bytes.get(i).is_some_and(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\\' | b'%')
+    }) {
         return None;
     }
     while bytes
@@ -1144,15 +1289,37 @@ pub(crate) fn credential_assignment_at(
         name_end = end;
     }
     let raw_name =text[name_start..name_end].trim();
-    let name = decode_credential_name(raw_name);
+    let mut name = decode_credential_name(raw_name);
     if name.is_empty() || !credential_shaped_name(&name) {
         return None;
     }
-        // Indexed name: `api_keys[0]`, `tokens["primary"]`, repeated.
+        // Indexed / dotted path: `api_keys[0]`,
+        // `tokens["primary"].access`, `auth[0].value`, repeated.
+        // Credential context propagates through the path, so the
+        // generic leaf (`access`/`value`) masks with its root.
+    let mut path_suffix = false;
     loop {
         let mut j = i;
         while matches!( bytes.get(j), Some(b' ' |b'\t')) {
             j += 1;
+        }
+        if bytes.get(j) == Some(&b'.')
+            && bytes
+                .get(j + 1)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            && path_suffix
+        {
+            let mut k = j + 1;
+            while bytes
+                .get(k)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                k += 1;
+            }
+            name.push('.');
+            name.push_str(&text[j + 1..k]);
+            i = k;
+            continue;
         }
         if bytes.get(j) != Some(&b'[') {
             break;
@@ -1174,6 +1341,7 @@ pub(crate) fn credential_assignment_at(
         {
             break;
         }
+        path_suffix = true;
         i = k + 1;
     }
     let skip_inline_ws = |mut j: usize| {
@@ -1183,7 +1351,7 @@ pub(crate) fn credential_assignment_at(
         j
     };
     i = skip_inline_ws(i);
-    let mut explicit_eq= false;
+    let mut explicit_eq = path_suffix;
     match bytes.get(i) {
         Some(b'=') => {
             explicit_eq = true;
@@ -1202,13 +1370,81 @@ pub(crate) fn credential_assignment_at(
         _ => return None,
     }
     i = skip_inline_ws(i);
+    // YAML anchor/tag before the value: `api_key: &a ...`,
+    // `api_key: !!str ...`, an anchored mapping, a tagged block
+    // scalar. The node is explicit, so a short scalar masks
+    // like a quoted one.
+    loop {
+        let anchor = bytes.get(i) == Some(&b'&')
+            && bytes
+                .get(i + 1)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        let tag = bytes.get(i) == Some(&b'!')
+            && bytes.get(i + 1).is_some_and(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'!' | b'_' | b'-' | b'<')
+            });
+        if !anchor && !tag {
+            break;
+        }
+        let mut j = i + 1;
+        if tag && bytes.get(j) == Some(&b'<') {
+            while j < text.len() && bytes[j] != b'>' && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if bytes.get(j) != Some(&b'>') {
+                break;
+            }
+            j += 1;
+        } else {
+            while bytes
+                .get(j)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'!'))
+            {
+                j += 1;
+            }
+        }
+        if !matches!(bytes.get(j), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            break;
+        }
+        explicit_eq = true;
+        i = skip_inline_ws(j);
+    }
     let assignment = |value_start: usize, value_end: usize, quoted: bool| CredentialAssignment {
         name: name.clone(),
         value_start,
         value_end,
         quoted,
         explicit_eq,
+        alias_definition: false,
     };
+    // YAML alias value: `api_key: *a` where the secret sits at
+    // the anchor definition. Mask the definition span; the
+    // alias itself carries no secret text.
+    if bytes.get(i) == Some(&b'*')
+        && bytes
+            .get(i + 1)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        let mut j = i + 1;
+        while bytes
+            .get(j)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            j += 1;
+        }
+        let alias = &text[i + 1..j];
+        if let Some((value_start, value_end)) = yaml_anchor_definition(text, alias) {
+            return Some(CredentialAssignment {
+                name: name.clone(),
+                value_start,
+                value_end,
+                quoted: true,
+                explicit_eq: true,
+                alias_definition: true,
+            });
+        }
+        return Some(assignment(i, j, true));
+    }
     // YAML block scalar: `api_key: |`, `>`, `|-`, `|+`, with an
     // optional comment. The value is the following indented block.
     if matches!(bytes.get(i), Some(b'|' | b'>')) {
@@ -1307,6 +1543,35 @@ pub(crate) fn credential_assignment_at(
             }
             return None;
         }
+    }
+    // String prefix before a quoted value (f-string, raw, bytes).
+    if matches!(bytes.get(i), Some(b'f' | b'F' | b'r' | b'R' | b'b' | b'B'))
+        && matches!(bytes.get(i + 1), Some(b'"' | b'\''))
+    {
+        i += 1;
+    }
+    // Triple-quoted value, multiline included: the whole
+    // interior is the secret.
+    if matches!(bytes.get(i), Some(b'"' | b'\''))
+        && bytes.get(i + 1) == bytes.get(i)
+        && bytes.get(i + 2) == bytes.get(i)
+    {
+        let quote = bytes[i];
+        let value_start = i + 3;
+        let mut j = value_start;
+        let mut close = None;
+        while j + 2 < text.len() {
+            if bytes[j] == quote && bytes[j + 1] == quote && bytes[j + 2] == quote {
+                close = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        let value_end = close.unwrap_or(text.len());
+        if !assignment_value_is_secret(&text[value_start..value_end]) {
+            return None;
+        }
+        return Some(assignment(value_start, value_end, true));
     }
     let mut value_escaped = false;
     if bytes.get(i) == Some(&b'\\')
@@ -1454,6 +1719,113 @@ pub(crate) fn credential_assignment_at(
         value_end, false))
 }
 
+/// The value span at a YAML anchor definition (`&a <value>`,
+/// quoted, block-scalar, flow or indented forms), for resolving
+/// an alias used as a credential value. First definition whose
+/// value is secret-shaped wins.
+fn yaml_anchor_definition(text: &str, alias: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let needle = format!("&{alias}");
+    let mut from = 0;
+    while let Some(found) = text[from..].find(&needle) {
+        let at = from + found;
+        let after = at + needle.len();
+        from = after;
+        if bytes
+            .get(after)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            continue;
+        }
+        if at > 0
+            && !(bytes[at - 1].is_ascii_whitespace()
+                || matches!(bytes[at - 1], b':' | b'[' | b'{' | b'-' | b','))
+        {
+            continue;
+        }
+        let mut i = after;
+        while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r')) {
+            i += 1;
+        }
+        // A tag may sit between anchor and value.
+        if bytes.get(i) == Some(&b'!') {
+            let mut j = i + 1;
+            while bytes
+                .get(j)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'!'))
+            {
+                j += 1;
+            }
+            if matches!(bytes.get(j), Some(b' ' | b'\t' | b'\n')) {
+                i = j;
+                while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r')) {
+                    i += 1;
+                }
+            }
+        }
+        if bytes.get(i) == Some(&b'\n') {
+            if let Some(span) = indented_block(text, i + 1) {
+                return Some(span);
+            }
+            continue;
+        }
+        if matches!(bytes.get(i), Some(b'|' | b'>')) {
+            let mut j = i + 1;
+            while matches!(bytes.get(j), Some(b'-' | b'+' | b'0'..=b'9' | b' ' | b'\t')) {
+                j += 1;
+            }
+            if bytes.get(j) == Some(&b'\n') {
+                if let Some(span) = indented_block(text, j + 1) {
+                    return Some(span);
+                }
+            }
+            continue;
+        }
+        if matches!(bytes.get(i), Some(b'"' | b'\'')) {
+            let quote = bytes[i];
+            let value_start = i + 1;
+            let mut j = value_start;
+            while j < text.len() && bytes[j] != quote && bytes[j] != b'\n' {
+                j += 1;
+            }
+            if assignment_value_is_secret(&text[value_start..j]) {
+                return Some((value_start, j));
+            }
+            continue;
+        }
+        if matches!(bytes.get(i), Some(b'{' | b'[')) {
+            let mut depth = 0usize;
+            let mut j = i;
+            while j < text.len() {
+                match bytes[j] {
+                    b'{' | b'[' => depth += 1,
+                    b'}' | b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some((i, j + 1));
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            continue;
+        }
+        let value_start = i;
+        let mut j = i;
+        while j < text.len()
+            && !bytes[j].is_ascii_whitespace()
+            && !matches!(bytes[j], b',' | b']' | b'}' | b'#')
+        {
+            j += 1;
+        }
+        if j > value_start && assignment_value_is_secret(&text[value_start..j]) {
+            return Some((value_start, j));
+        }
+    }
+    None
+}
+
 /// The indented block starting at or after `line_start`: lines
 /// indented past column 0 (blank lines inside included), stopping
 /// at the first dedented non-blank line. Returns the span from the
@@ -1513,7 +1885,8 @@ fn assignment_value_is_secret(value: &str) -> bool {
         && !matches!(
             trimmed.to_ascii_lowercase().as_str(),
             "true" | "false" | "null" | "none" | "nil" | "undefined"
-                | "bearer" | "basic"
+                | "bearer" | "basic" | "token" | "apikey" | "api-key"
+                | "api_key" | "digest"
         )
         && !value_looks_like_placeholder(trimmed)
 }

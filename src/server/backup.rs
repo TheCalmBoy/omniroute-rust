@@ -1285,8 +1285,11 @@ fn mask_credential_value_named(slot: &mut serde_json::Value, name: &str) {
                 mask_credential_value_named(leaf, key);
             }
         }
+        // Numeric leaf under a credential context masks
+        // whatever its leaf name (`password: {value: 123456}`),
+        // except numeric neighbours (`window`, `count`, ...).
         serde_json::Value::Number(number)
-            if crate::credential_numeric_is_secret(name)
+            if !crate::credential_numeric_is_neighbour(name)
                 && number.to_string().len() >= 4 =>
         {
             *slot = serde_json::json!(mask(&number.to_string()));
@@ -1461,6 +1464,34 @@ fn mask_embedded_secrets(text: &str) -> String {
     // and its masks (`sk****`) are inert to the scan below, which
     // adds session ids, Basic, assignments and known ids.
     let shaped = crate::server::secret_redaction::mask_embedded_credential_shapes(text);
+    // YAML alias definitions (`x: &a <secret>` referenced by
+    // `api_key: *a`) may sit before the assignment that proves
+    // them secret; mask those spans before the left-to-right
+    // scan emits them.
+    let shaped = {
+        let mut spans: Vec<(usize, usize)> = crate::credential_assignments(&shaped)
+            .into_iter()
+            .filter(|found| found.alias_definition)
+            .map(|found| (found.value_start, found.value_end))
+            .collect();
+        if spans.is_empty() {
+            shaped
+        } else {
+            spans.sort_unstable();
+            let mut masked = String::with_capacity(shaped.len());
+            let mut cursor = 0;
+            for (start, end) in spans {
+                if start < cursor {
+                    continue;
+                }
+                masked.push_str(&shaped[cursor..start]);
+                masked.push_str(&mask(&shaped[start..end]));
+                cursor = end;
+            }
+            masked.push_str(&shaped[cursor..]);
+            masked
+        }
+    };
     let text = shaped.as_str();
     // Exact known session ids next: their shape is not guaranteed.
     let mut owned: Option<String> = None;
@@ -1486,7 +1517,7 @@ fn mask_embedded_secrets(text: &str) -> String {
             i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
         if boundary {
             if let Some(found) = crate::credential_assignment_at(text, i) {
-                if found.value_end - found.value_start >= 4 {
+                if found.value_start >= i && found.value_end - found.value_start >= 4 {
                     out.push_str(&text[i..found.value_start]);
                     out.push_str(&mask(&text[found.value_start..found.value_end]));
                     i = found.value_end;
@@ -2218,6 +2249,15 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                                     "refreshToken", "id_token", "idToken",
                                 ],
                             );
+                            // `oauth` is credential-shaped, so a
+                            // redacted export masks every leaf;
+                            // no placeholder leaf goes live.
+                            for slot in oauth.values_mut() {
+                                if slot.as_str().is_some_and(is_placeholder) {
+                                    *slot = serde_json::Value::Null;
+                                    hit = true;
+                                }
+                            }
                         }
                         if hit {
                             object.insert("enabled".into(), serde_json::json!(false));
@@ -2640,6 +2680,15 @@ fn validated_documents(
         } else {
             deleted_absent.push(name.to_string());
         }
+    }
+    if deleted_absent.iter().any(|n| n == "dashboard-auth.json") {
+        warnings.push(
+            "dashboard-auth.json: recorded absent in this complete backup; the live \
+             dashboard password record will be deleted, existing sessions evicted, \
+             and login will fall back to the loopback-only CHANGEME default until \
+             a new password is set"
+                .to_string(),
+        );
     }
     let mut raw_plan: Vec<(&'static str, String)> = Vec::new();
     for (name, text) in present {
@@ -3168,9 +3217,28 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
             Ok(())
         }
         "quotas.json" => {
-            serde_json::from_str::<Vec<crate::server::combos_admin::QuotaOverride>>(text)
-                .map(|_| ())
-                .map_err(|e| format!("invalid quotas document: {e}"))
+            // Owner validation, not parse-only: rows the quota
+            // store would reject on save or salvage-drop at boot
+            // (empty/duplicate provider, out-of-range cutoff/rpm/
+            // concurrent, non-finite balance, oversized/control
+            // names) fail inspect/dry-run here instead of
+            // restoring and then degrading on reload.
+            let rows = serde_json::from_str::<
+                Vec<crate::server::combos_admin::QuotaOverride>,
+            >(text)
+            .map_err(|e| format!("invalid quotas document: {e}"))?;
+            let mut seen = std::collections::HashSet::new();
+            for row in &rows {
+                row.validate()
+                    .map_err(|e| format!("invalid quotas document: {e}"))?;
+                if !seen.insert(row.provider.as_str()) {
+                    return Err(format!(
+                        "invalid quotas document: duplicate provider '{}'",
+                        row.provider
+                    ));
+                }
+            }
+            Ok(())
         }
         "provider-connections.json" => {
             let rows = serde_json::from_str::<
@@ -3568,14 +3636,31 @@ impl Backup {
         // live memory: a non-`ses_` warm id from another host,
         // embedded in another document of the same snapshot, is
         // unknown to this process.
-        let seeded = match self.file(SESSION_DOCUMENT) {
-            Some(entry) if entry.present => { extract_session_ids(
-                entry.json.as_deref().unwrap_or_default()
+        // Memo state decides seeding, fail-closed: present seeds
+        // from the snapshot's own memo, absent records that no
+        // memo existed (nothing to seed), and missing means this
+        // backup never carried the memo — its session ids are
+        // unknown here, so an embedded non-`ses_` id in another
+        // document could ride out unmasked. Refuse instead of
+        // seeding empty (the full copy stays downloadable).
+        let seeded = match self.document_state(SESSION_DOCUMENT) {
+            DocumentState::Present => extract_session_ids(
+                self.file(SESSION_DOCUMENT)
+                    .and_then(|entry| entry.json.as_deref())
+                    .unwrap_or_default(),
             )
-            .map_err(|e|
-                format!("refusing redacted copy: cannot seed session ids: {e}"))?
+            .map_err(|e| {
+                format!("refusing redacted copy: cannot seed session ids: {e}")
+            })?,
+            DocumentState::Absent => Vec::new(),
+            DocumentState::Missing => {
+                return Err(format!(
+                    "refusing redacted copy: this backup does not carry \
+                     {SESSION_DOCUMENT}, so session ids embedded in other \
+                     documents cannot be seeded for masking; download the \
+                     full snapshot or a redacted export instead"
+                ));
             }
-            _ => Vec::new(),
         };
         let _known_sessions = KnownSessionIdsGuard::install_with(seeded);
         let mut files = Vec::with_capacity(self.files.len());
@@ -4304,7 +4389,10 @@ mod backup_tests {
         }
         assert!(blob.contains("****@proxy.internal:8080") && !blob.contains("user:"));
         assert!(blob.contains("\"expires_at\": 123"));
-        assert!(blob.contains("\"project_id\": \"proj\""));
+        // `oauth` is credential-shaped (BLOCK5): every string leaf
+        // masks in a redacted export, `project_id` included; the
+        // restore placeholder pass nulls it and disables the row.
+        assert!(!blob.contains("\"project_id\": \"proj\""));
         // Full export remains verbatim.
         let full = export(dir.path(), false).unwrap();
         assert_eq!(full.file("settings.json").unwrap().json.as_deref(), Some(settings));
@@ -5599,6 +5687,77 @@ mod backup_tests {
     }
 
     #[test]
+    fn block5_backup_crossing_corpus() {
+        // Eli BLOCK5 group2, backup side: same names/spellings
+        // as the secret-redaction corpus, one predicate/grammar.
+        let canary = "Canary9f8e7d6c5b4a3210";
+        for name in [
+            "logins", "usernames", "salts", "hmacs", "creds", "sid",
+            "oauth", "seed", "passkey",
+        ] {
+            let mut doc = serde_json::json!({ name: canary });
+            redact_credential_shaped(&mut doc);
+            assert!(!doc.to_string().contains(canary), "structured {name}: {doc}");
+            for spelling in [
+                format!("{name}={canary}"),
+                format!("<{name}>{canary}</{name}>"),
+                format!("{name}: &a {canary}"),
+                format!("{name}: !!str {canary}"),
+                format!("{name} = \"\"\"{canary}\"\"\""),
+                format!("{name}[0].value = {canary}"),
+            ] {
+                let masked = mask_embedded_secrets(&spelling);
+                assert!(!masked.contains(canary), "embedded {name}: {spelling:?} -> {masked}");
+            }
+        }
+        for name in ["api%5Fkey", "api%255Fkey", "%70assword"] {
+            let mut doc = serde_json::json!({ name: canary });
+            redact_credential_shaped(&mut doc);
+            assert!(!doc.to_string().contains(canary), "encoded structured {name}: {doc}");
+            let masked = mask_embedded_secrets(&format!("{name}={canary}"));
+            assert!(!masked.contains(canary), "encoded embedded {name}: {masked}");
+        }
+        for spelling in [
+            format!("Authorization: Token {canary}"),
+            format!("Authorization: ApiKey {canary}"),
+            format!("Authorization: Bearer abc123"),
+            format!("Authorization: Basic dXNlcjpwYXNz"),
+            format!("x: &a {canary}\napi_key: *a"),
+            format!("note whsec_{canary} end"),
+            format!("-----BEGIN PGP PRIVATE KEY BLOCK-----\n{canary}\n-----END PGP PRIVATE KEY BLOCK-----"),
+            format!("-----BEGIN PRIVATE KEY-----\n{canary}\nplease help"),
+            format!("tokens[0].access = {canary}"),
+            format!("auth[0].value: {canary}"),
+        ] {
+            let masked = mask_embedded_secrets(&spelling);
+            for gone in [canary, "abc123", "dXNlcjpwYXNz"] {
+                assert!(!masked.contains(gone), "backup {spelling:?} -> {masked}");
+            }
+        }
+        let mut doc = serde_json::json!({
+            "password": {"value": 123456},
+            "api_key": {"value": 234567891},
+            "tokens": [{"access": 987654321}],
+            "seed": 777888999,
+            "session_window": 3600,
+            "base_url": "https://usercanary123:passcanary456@hooks.example/hook/a1b2c3d4e5",
+            "webhook_url": "https://hooks.example/bot123456789:AAEcanary9f8e7d6c5b4a3210/send",
+            "note": "Bearer authentication required",
+        });
+        redact_credential_shaped(&mut doc);
+        let text = doc.to_string();
+        for gone in [
+            "123456", "987654321", "usercanary123", "passcanary456",
+            "a1b2c3d4e5", "AAEcanary",
+        ] {
+            assert!(!text.contains(gone), "backup numeric/url {gone}: {text}");
+        }
+        for kept in ["777888999", "3600", "authentication required"] {
+            assert!(text.contains(kept), "kept {kept}: {text}");
+        }
+    }
+
+    #[test]
     fn mode_flipped_extras_and_egress_masks_are_treated_as_redacted() {
         // Extras mask under `value`, settings egress masks inside
         // the URL: neither key is credential-shaped, so the old
@@ -5817,6 +5976,15 @@ mod backup_tests {
                             {
                                 files.push(f);
                             }
+                            // Memo recorded absent: redacted_copy
+                            // refuses a memo-missing backup (cannot
+                            // seed session ids), so the matrix
+                            // carries the absent state explicitly.
+                            files.push(BackupFile {
+                                name: SESSION_DOCUMENT.into(),
+                                json: None,
+                                present: false,
+                            });
                             if flipped {
                                 files.push(BackupFile {
                                     name: "combos.json".into(),
@@ -6359,6 +6527,119 @@ mod backup_tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(!blob.contains("warmcanary12345"), "{blob}");
+    }
+
+    #[test]
+    fn block5_quotas_document_owner_validation_matrix() {
+        // Parse-only validation let owner-rejected rows restore
+        // and then degrade on reload/boot salvage. Every owner
+        // rule (try_upsert + boot salvage) is a preview refusal.
+        let long_label = "x".repeat(201);
+        let cases: Vec<(String, bool)> = vec![
+            (r#"[]"#.into(), true),
+            (r#"[{"provider":"acme","cutoff":10,"rpm":60,"concurrent":2,"balance":1.5,"label":"main","tier":"paid","currency":"USD"}]"#.into(), true),
+            // Boundary values the owner accepts.
+            (r#"[{"provider":"acme","cutoff":0},{"provider":"beta","cutoff":100000,"rpm":100000,"concurrent":10000}]"#.into(), true),
+            (r#"[{"provider":""}]"#.into(), false),
+            (r#"[{"provider":"  "}]"#.into(), false),
+            (r#"[{"provider":"acme"},{"provider":"acme"}]"#.into(), false),
+            (r#"[{"provider":"acme","cutoff":-1}]"#.into(), false),
+            (r#"[{"provider":"acme","cutoff":100001}]"#.into(), false),
+            (r#"[{"provider":"acme","cutoff":1e999}]"#.into(), false),
+            (r#"[{"provider":"acme","rpm":100001}]"#.into(), false),
+            (r#"[{"provider":"acme","concurrent":10001}]"#.into(), false),
+            (r#"[{"provider":"acme","balance":1e999}]"#.into(), false),
+            (format!(r#"[{{"provider":"acme","label":"{long_label}"}}]"#), false),
+            (r#"[{"provider":"acme","note":"bad\u0001note"}]"#.into(), false),
+            (r#"[{"provider":"acme","currency":"12345678901234567"}]"#.into(), false),
+            (r#"[{"provider":"acme","tier":"12345678901234567890123456789012345678901234567890123456789012345"}]"#.into(), false),
+        ];
+        for (text, valid) in &cases {
+            let backup = backup_with(vec![BackupFile {
+                name: "quotas.json".into(),
+                json: Some(text.clone()),
+                present: true,
+            }]);
+            assert_eq!(
+                preview_backup(&backup, false, false).is_ok(),
+                *valid,
+                "quotas {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn block5_redacted_copy_memo_state_matrix() {
+        // Memo missing = session ids unknown here: refuse rather
+        // than seed empty and let an embedded non-`ses_` id ride
+        // out. Memo absent = recorded none: copy proceeds. Memo
+        // present: seeds and masks the embedded id.
+        let combos = BackupFile {
+            name: "combos.json".into(),
+            json: Some(
+                r#"[{"id":"c1","name":"lane warmcanary12345 was warm","providers":["p/m"]}]"#
+                    .into(),
+            ),
+            present: true,
+        };
+        let missing = backup_with(vec![combos.clone()]);
+        let err = missing.redacted_copy().unwrap_err();
+        assert!(err.contains(SESSION_DOCUMENT), "{err}");
+
+        let absent = backup_with(vec![
+            combos.clone(),
+            BackupFile {
+                name: SESSION_DOCUMENT.into(),
+                json: None,
+                present: false,
+            },
+        ]);
+        let copy = absent.redacted_copy().unwrap();
+        assert_eq!(
+            copy.document_state(SESSION_DOCUMENT),
+            DocumentState::Absent
+        );
+
+        let present = backup_with(vec![
+            combos,
+            BackupFile {
+                name: SESSION_DOCUMENT.into(),
+                json: Some(
+                    r#"{"memo":{},"warm":{"opencode-zen":["warmcanary12345"]}}"#.into(),
+                ),
+                present: true,
+            },
+        ]);
+        let copy = present.redacted_copy().unwrap();
+        let blob = copy
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!blob.contains("warmcanary12345"), "{blob}");
+    }
+
+    #[test]
+    fn block5_auth_absent_complete_restore_warns_changeme_fallback() {
+        let mut backup = backup_with(vec![BackupFile {
+            name: "dashboard-auth.json".into(),
+            json: None,
+            present: false,
+        }]);
+        backup.complete = true;
+        let preview = preview_backup(&backup, false, false).unwrap();
+        assert!(
+            preview.would_delete.contains(&"dashboard-auth.json".to_string()),
+            "{preview:?}"
+        );
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|w| w.contains("dashboard-auth.json") && w.contains("CHANGEME")),
+            "{preview:?}"
+        );
     }
 
     #[test]

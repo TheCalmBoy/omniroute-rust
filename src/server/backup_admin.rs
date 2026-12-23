@@ -467,7 +467,14 @@ fn load_snapshot(data_dir: &Path, id: &str) -> Result<Backup, ApiError> {
             ApiError::new(500, format!("read backup '{id}': {e}"))
         }
     })?;
-    backup::parse_upload(text.as_bytes()).map_err(bad_request)
+    let backup = backup::parse_upload(text.as_bytes()).map_err(bad_request)?;
+    // Same provenance gate as list/restore, at the shared load:
+    // a provenance-invalid snapshot (unknown mode, future
+    // format, unknown/duplicate/inconsistent documents) must
+    // not be downloadable verbatim just because the download
+    // path never narrowed or redacted it.
+    backup.check_provenance().map_err(bad_request)?;
+    Ok(backup)
 }
 
 /// A snapshot id is a file name; accept only the shape we produce so a path
@@ -945,6 +952,23 @@ fn storage_secrets(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
     Ok(secrets)
 }
 
+/// Did a sqlite import land writes that in-memory stores must
+/// reload? Success always; failure only for the two post-write
+/// stages (config documents already written, then compression
+/// or usage history failed). Reloading after a no-write failure
+/// would discard dirty in-memory counters for nothing.
+fn sqlite_import_landed_writes<T>(
+    result: &Result<T, crate::server::sqlite_import::ImportError>,
+) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(err) => matches!(
+            err.code.as_deref(),
+            Some("compression_import_failed" | "usage_import_failed")
+        ),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 async fn sqlite_restore(
     state: &Arc<AppState>,
@@ -970,17 +994,32 @@ async fn sqlite_restore(
         ),
     };
     let secrets = storage_secrets(headers)?;
-    let pre_restore_snapshot_id = if dry_run {
-        None
-    } else {
-        Some(pre_restore_snapshot(state)?)
-    };
     let data_dir = state.config.data_dir.clone();
-    // Guard + temp file move into the blocking task: if the client
-    // disconnects, the handler future is cancelled but the import keeps
-    // running — it must keep holding the guard and its temp file.
-    let result = tokio::task::spawn_blocking(move || {
+    let task_state = Arc::clone(state);
+    // Apply guard + temp file move into the blocking task: if the
+    // client disconnects, the handler future is cancelled but the
+    // import keeps running — it must keep holding the guard and
+    // its temp file. The writer gate is acquired inside the task
+    // (MutexGuard is not Send) before the pre-restore snapshot
+    // and held across import + reload, the same gated section as
+    // the JSON restore paths, merge and replace alike: without
+    // it a debounced saver resurrects pre-import counters over
+    // imported documents, and stale in-memory stores overwrite
+    // the import on next mutation (imported keys/connections/
+    // combos never go live). Reload also runs inside the task
+    // so cancellation cannot skip it after writes landed.
+    let (pre_restore_snapshot_id, result) = tokio::task::spawn_blocking(move || {
         let _guard = guard;
+        let _writer_gate = if dry_run {
+            None
+        } else {
+            Some(backup::restore_writer_gate())
+        };
+        let pre_restore_snapshot_id = if dry_run {
+            None
+        } else {
+            Some(pre_restore_snapshot(&task_state)?)
+        };
         let path = upload.path.clone();
         let result = crate::server::sqlite_import::import_sqlite_path_selected(
             &data_dir,
@@ -992,10 +1031,13 @@ async fn sqlite_restore(
             categories.as_ref(),
         );
         drop(upload);
-        result
+        if !dry_run && sqlite_import_landed_writes(&result) {
+            reload_after_restore(&task_state);
+        }
+        Ok::<_, ApiError>((pre_restore_snapshot_id, result))
     })
     .await
-    .map_err(|e| internal(format_args!("sqlite restore task failed: {e}")))?;
+    .map_err(|e| internal(format_args!("sqlite restore task failed: {e}")))??;
     match result {
         Ok(report) => {
             if !dry_run {
@@ -1170,7 +1212,10 @@ fn reload_after_restore(state: &Arc<AppState>) {
     let settings =
         crate::server::settings_store::SettingsStore::new(&state.config.data_dir).load();
     state.refresh_settings(&settings);
-    let _ = state.auth.is_default_password();
+    // Auth record too, including the absent-document case: a
+    // complete restore that deleted dashboard-auth.json must
+    // evict the old password + sessions now, not at restart.
+    state.auth.reload_after_restore();
 }
 
 
@@ -1290,14 +1335,15 @@ pub async fn restore_upload(
             }),
         ))));
     }
-    // Validate first so a refused restore does not litter snapshots,
-    // then snapshot live state before overwriting it.
+    // Validate first so a refused restore does not litter snapshots.
     backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
-    let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
-    // Hold the stale-writer gate across restore + reload so a
-    // debounced aggregates/anchors saver cannot resurrect
-    // pre-restore counters over the restored documents.
+    // Hold the stale-writer gate from before the pre-restore
+    // snapshot through restore + reload: a debounced saver
+    // landing between snapshot and restore would make the undo
+    // snapshot miss live state, and one landing after restore
+    // would resurrect pre-restore counters over restored docs.
     let _writer_gate = backup::restore_writer_gate();
+    let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
     let report = backup::restore_with_session_file(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file))
         .map_err(bad_request)?;
     reload_after_restore(&state);
@@ -1370,8 +1416,11 @@ pub async fn restore_saved(
     }
     let _guard = ApplyGuard::acquire(&state.backup_apply)?;
     backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
-    let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
+    // Writer gate before the pre-restore snapshot, as in
+    // restore_upload: snapshot, restore and reload are one
+    // gated section.
     let _writer_gate = backup::restore_writer_gate();
+    let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
     let report = backup::restore_with_session_file(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file))
         .map_err(bad_request)?;
     reload_after_restore(&state);
@@ -1676,6 +1725,78 @@ mod block4_snapshot_provenance_tests {
             .secret_documents
             .iter()
             .any(|n| n == "provider-credentials.json"));
+    }
+
+    #[test]
+    fn block5_load_snapshot_refuses_provenance_invalid_downloads() {
+        // Download/restore share load_snapshot: provenance-invalid
+        // snapshots are refused there, not served verbatim when
+        // no narrowing/redaction happens to run.
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let future = serde_json::json!({
+            "format_version": FORMAT_VERSION + 1,
+            "mode": "full",
+            "created_at_ms": 1_700_000_000_000u64,
+            "app_version": "test",
+            "complete": false,
+            "files": [],
+        })
+        .to_string();
+        let cases = [
+            ("unknown-mode", snapshot_json("banana", false, serde_json::json!([])), false),
+            ("future-format", future, false),
+            ("duplicate", snapshot_json("full", false, serde_json::json!([
+                {"name": "combos.json", "present": true, "json": "[]"},
+                {"name": "combos.json", "present": true, "json": "[]"}
+            ])), false),
+            ("unknown-doc", snapshot_json("full", false, serde_json::json!([
+                {"name": "mystery.json", "present": true, "json": "{}"}
+            ])), false),
+            ("absent-with-content", snapshot_json("full", true, serde_json::json!([
+                {"name": "combos.json", "present": false, "json": "[]"}
+            ])), false),
+            ("present-no-content", snapshot_json("full", false, serde_json::json!([
+                {"name": "combos.json", "present": true, "json": null}
+            ])), false),
+            ("valid-full", snapshot_json("full", false, serde_json::json!([
+                {"name": "combos.json", "present": true, "json": "[]"}
+            ])), true),
+            ("valid-redacted", snapshot_json("redacted", true, serde_json::json!([
+                {"name": "combos.json", "present": false, "json": null}
+            ])), true),
+        ];
+        for (name, text, valid) in &cases {
+            let id = format!("omniroute-backup-{name}.json");
+            std::fs::write(backups.join(&id), text).unwrap();
+            assert_eq!(load_snapshot(dir.path(), &id).is_ok(), *valid, "{name}");
+        }
+    }
+
+    #[test]
+    fn block5_sqlite_import_landed_writes_matrix() {
+        // Reload iff writes landed: success, or a post-write
+        // stage failure. No-write failures must not reload
+        // (dirty counters would be discarded).
+        let ok: Result<(), crate::server::sqlite_import::ImportError> = Ok(());
+        assert!(sqlite_import_landed_writes(&ok));
+        for (code, landed) in [
+            (Some("compression_import_failed"), true),
+            (Some("usage_import_failed"), true),
+            (Some("too_large"), false),
+            (Some("corrupt_or_unsupported"), false),
+            (None, false),
+        ] {
+            let err: Result<(), crate::server::sqlite_import::ImportError> =
+                Err(crate::server::sqlite_import::ImportError {
+                    status: 500,
+                    message: "x".into(),
+                    code: code.map(str::to_string),
+                    report: None,
+                });
+            assert_eq!(sqlite_import_landed_writes(&err), landed, "{code:?}");
+        }
     }
 
     #[test]
