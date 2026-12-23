@@ -359,18 +359,66 @@ pub fn mask_headers(headers: &[ConnectionHeader]) -> Vec<(String, String)> {
 
 /// Per-account knobs that are not part of the connection row: the arbitrary
 /// upstream headers and the request-timeout override.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ConnectionExtras {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<ConnectionHeader>,
     /// `None` = inherit the global `request_timeout_ms`.
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "timeoutMs")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
     /// Last model a key/message probe proved this account can serve.
     /// Test-key tries it first: a public models listing is not account
     /// access, and a past success is the strongest candidate signal.
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "probeModel")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub probe_model: Option<String>,
+}
+
+/// Hand-written like `ModelMetadata`: both spellings of a field in one
+/// document (`timeout_ms: null, timeoutMs: 5000`) must not fail the
+/// whole extras document as a duplicate field. First non-null wins.
+impl<'de> Deserialize<'de> for ConnectionExtras {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ConnectionExtras;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a connection extras object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ConnectionExtras, A::Error> {
+                let mut headers: Option<Vec<ConnectionHeader>> = None;
+                let mut timeout_ms: Option<u64> = None;
+                let mut probe_model: Option<String> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    macro_rules! take {
+                        ($slot:expr) => {
+                            if $slot.is_none() {
+                                $slot = map.next_value()?;
+                            } else {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        };
+                    }
+                    match key.as_str() {
+                        "headers" => take!(headers),
+                        "timeout_ms" | "timeoutMs" => take!(timeout_ms),
+                        "probe_model" | "probeModel" => take!(probe_model),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(ConnectionExtras {
+                    headers: headers.unwrap_or_default(),
+                    timeout_ms,
+                    probe_model,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 impl ConnectionExtras {
@@ -3066,5 +3114,32 @@ mod batch_visibility_tests {
             .unwrap();
         assert_eq!(outcomes.len(), 3);
         assert!(outcomes.iter().all(|o| o.hidden_models.contains(&"m9".to_string())));
+    }
+}
+
+#[cfg(test)]
+mod extras_duplicate_alias_tests {
+    use super::ConnectionExtras;
+
+    #[test]
+    fn duplicate_alias_spellings_first_non_null_wins() {
+        let extras: ConnectionExtras = serde_json::from_str(
+            r#"{"timeout_ms":null,"timeoutMs":5000,"probeModel":null,"probe_model":"m1",
+                "headers":null,"headers":[{"name":"x-a","value":"v"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(extras.timeout_ms, Some(5000));
+        assert_eq!(extras.probe_model.as_deref(), Some("m1"));
+        assert_eq!(extras.headers.len(), 1);
+        let extras: ConnectionExtras =
+            serde_json::from_str(r#"{"timeoutMs":7000,"timeout_ms":9000}"#).unwrap();
+        assert_eq!(extras.timeout_ms, Some(7000), "first non-null wins");
+        assert!(serde_json::from_str::<ConnectionExtras>(r#"{"timeoutMs":"soon"}"#).is_err());
+        // The map shape backup restore validates whole-document:
+        let map: std::collections::HashMap<String, ConnectionExtras> = serde_json::from_str(
+            r#"{"c1":{"timeout_ms":null,"timeoutMs":5000}}"#,
+        )
+        .unwrap();
+        assert_eq!(map["c1"].timeout_ms, Some(5000));
     }
 }

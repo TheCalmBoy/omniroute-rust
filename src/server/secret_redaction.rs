@@ -1188,13 +1188,19 @@ const PATTERNS: &[Pattern] = &[
     Pattern {
         category: "generic",
         kind: "unknown",
-        regex: r#"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|secret[_-]?key)\s*[:=]\s*["']?([A-Za-z0-9_\-.]{16,})["']?"#,
+        regex: r#"(?i)\b(?:api[_-]?key|subscription[_-]?key|access[_-]?key|access[_-]?token|auth[_-]?token|auth[_-]?code|client[_-]?secret|secret[_-]?key|signing[_-]?key|private[_-]?key)\s*[:=]\s*["']?([A-Za-z0-9_\-.]{16,})["']?"#,
         group: 1,
     },
     Pattern {
         category: "passwords",
         kind: "password",
         regex: r#"(?i)\b(?:password|passwd|pwd)\s*[:=]\s*["']?([^\s"']{8,})["']?"#,
+        group: 1,
+    },
+    Pattern {
+        category: "passwords",
+        kind: "password",
+        regex: r#"(?i)\b(?:otp|pin|dsn)\s*[:=]\s*["']?([^\s"']{4,})["']?"#,
         group: 1,
     },
     Pattern {
@@ -1660,6 +1666,22 @@ fn secret_key_kind(key: &str) -> Option<&'static str> {
     }
     if k.contains("api_key")
         || k.contains("apikey")
+        || k.contains("subscription_key")
+        || k.contains("subscriptionkey")
+        || k == "otp"
+        || k.starts_with("otp_")
+        || k.ends_with("_otp")
+        || k == "dsn"
+        || k.starts_with("dsn_")
+        || k.ends_with("_dsn")
+        || k.contains("auth_code")
+        || k.contains("signing")
+        || k == "cookie"
+        || k.ends_with("_cookie")
+        || k == "jwt"
+        || k == "bearer"
+        || k == "session"
+        || k.contains("session_id")
         || k.contains("client_secret")
         || k.contains("secret_key")
         || k.contains("access_token")
@@ -1970,92 +1992,352 @@ pub fn output_mask_outcome(
     mask_request(state, headers, &mut empty, false)
 }
 
+#[cfg(test)]
 fn seed_known_secret(
     vault: &mut Vault,
     secret: &str,
     kind: &str,
     taken: &HashSet<String>,
 ) {
-    let secret = secret.trim();
-    if secret.len() < 8 || vault.entries.iter().any(|(_, s)| s == secret) {
-        return;
-    }
+    // Short known secrets seed too: a 5-char operator password or
+    // provider key is still a live credential when echoed. The
+    // floor matches exact re-masking (`exact_spans`, 4).
+    // Production seeding is batched (`seed_known_secrets`); this
+    // single-secret form is test-only.
+    seed_known_secrets(
+        vault,
+        vec![(secret.to_string(), kind.to_string(), 4)],
+        taken,
+    );
+}
+
+/// Batch seeding: one pass over the vault to build the known
+/// secret/label sets, then O(1) per secret. The per-secret scan
+/// made seeding O(n^2) in the number of held credentials.
+fn seed_known_secrets(
+    vault: &mut Vault,
+    secrets: Vec<(String, String, usize)>,
+    taken: &HashSet<String>,
+) {
+    let mut known: HashSet<String> =
+        vault.entries.iter().map(|(_, secret)| secret.clone()).collect();
+    let mut labels: HashSet<String> =
+        vault.entries.iter().map(|(label, _)| label.clone()).collect();
     let mut n = vault
         .entries
         .iter()
         .filter(|(label, _)| vault.never_restore.contains(label))
         .count()
         + 1;
-    let label = loop {
-        let candidate = format!("[SECRET:{kind}:{n}]");
-        if !taken.contains(&candidate)
-            && !vault.entries.iter().any(|(l, _)| l == &candidate)
-        {
-            break candidate;
+    for (secret, kind, min_len) in secrets {
+        let secret = secret.trim();
+        if secret.len() < min_len || known.contains(secret) {
+            continue;
         }
-        n += 1;
-    };
-    vault.never_restore.insert(label.clone());
-    vault.entries.push((label, secret.to_string()));
+        let label = loop {
+            let candidate = format!("[SECRET:{kind}:{n}]");
+            n += 1;
+            if !taken.contains(&candidate) && !labels.contains(&candidate) {
+                break candidate;
+            }
+        };
+        known.insert(secret.to_string());
+        labels.insert(label.clone());
+        vault.never_restore.insert(label.clone());
+        vault.entries.push((label, secret.to_string()));
+    }
 }
 
-/// Credential material inside a URL: the password, the whole
-/// userinfo, and the full URL (a model echoing the proxy URL
-/// verbatim must mask even when it never splits the userinfo out).
-fn url_secret_material(url: &str, out: &mut Vec<String>) {
-    let Some((_, rest)) = url.split_once("://") else {
-        return;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let Some((userinfo, _)) = authority.rsplit_once('@') else {
-        return;
-    };
-    if userinfo.is_empty() {
-        return;
+/// Is this key/parameter name a credential context? The family
+/// list is shared with backup redaction (`crate::credential_shaped_name`)
+/// so seeding and export cannot diverge again.
+fn credential_shaped_name(name: &str) -> bool {
+    crate::credential_shaped_name(name)
+}
+
+/// Backup mask shape for one credential token: a short secret
+/// reveals nothing at all, a longer one only its first two chars.
+fn credential_mask_shape(token: &str) -> String {
+    if token.chars().count() <= 8 {
+        "****".to_string()
+    } else {
+        format!("{}****", token.chars().take(2).collect::<String>())
     }
-    out.push(url.to_string());
-    out.push(userinfo.to_string());
-    if let Some((_, password)) = userinfo.split_once(':') {
-        if !password.is_empty() {
-            out.push(password.to_string());
-            // Percent-decoded spelling too: the same password
-            // echoed decoded is the same secret.
-            let decoded = crate::percent_decode(password, false);
-            if decoded != password {
+}
+
+/// Mask credential shapes embedded mid-string (`note: key sk-… ok`,
+/// `Authorization: Bearer …` inside a larger value) — whole-string
+/// prefix checks leaked these from redacted backups. Surrounding
+/// text survives; only the token is masked. A prefix glued to a
+/// word (`xsk-…`) is not a credential and is left alone.
+pub(crate) fn mask_embedded_credential_shapes(text: &str) -> String {
+    const PREFIXES: &[&str] = &[
+        "sk-or-", "sk-ant-", "sk-", "github_pat_", "ghp_", "gho_", "ghu_",
+        "ghs_", "ghr_", "glpat-", "cfat_", "xoxb-", "xoxp-", "xoxa-",
+        "xoxr-", "xoxs-", "akia", "aiza",
+    ];
+    let bytes = text.as_bytes();
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+        if boundary {
+            // Bearer <token>: the token must look like a token, not
+            // prose (`Bearer authentication` stays readable).
+            if lower[i..].starts_with("bearer ")
+                || lower[i..].starts_with("bearer\t")
+            {
+                let start = i + "bearer".len();
+                let mut token_start = start;
+                while token_start < text.len()
+                    && matches!(bytes[token_start], b' ' | b'\t')
+                {
+                    token_start += 1;
+                }
+                let mut end = token_start;
+                while end < text.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+                {
+                    end += 1;
+                }
+                let token = &text[token_start..end];
+                if token.len() >= 8
+                    && (token.bytes().any(|b| b.is_ascii_digit())
+                        || token.bytes().any(|b| matches!(b, b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+                        || token.len() >= 20)
+                {
+                    out.push_str(&text[i..token_start]);
+                    out.push_str(&credential_mask_shape(token));
+                    i = end;
+                    continue;
+                }
+            }
+            if let Some(prefix) = PREFIXES
+                .iter()
+                .find(|prefix| lower[i..].starts_with(**prefix))
+            {
+                let mut end = i + prefix.len();
+                while end < text.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'_' | b'-' | b'.'))
+                {
+                    end += 1;
+                }
+                // Trailing sentence punctuation is not part of it.
+                while end > i + prefix.len() && bytes[end - 1] == b'.' {
+                    end -= 1;
+                }
+                if end >= i + prefix.len() + 4 {
+                    out.push_str(&credential_mask_shape(&text[i..end]));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch_len = text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Does this document carry masked-placeholder secrets, whatever
+/// its declared backup mode? A mode-flipped redacted backup must
+/// still be recognised: extras header `value`s (the credential
+/// context is the sibling `name`, and every extras value is masked
+/// on export), settings egress URLs (`http://****@host`), and any
+/// credential-shaped field judged by the one family list.
+pub(crate) fn document_carries_masked_secret(text: &str) -> bool {
+    fn placeholder(value: &str) -> bool {
+        value.contains("****")
+            || value.contains("\u{2022}\u{2022}")
+            || value.trim() == "[redacted]"
+    }
+    fn walk(value: &Value) -> bool {
+        match value {
+            Value::Object(object) => {
+                // Header pair shape (`{name, value}`): export masks
+                // every extras header value, credential-named or not.
+                if object.get("name").and_then(Value::as_str).is_some()
+                    && object
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .is_some_and(placeholder)
+                {
+                    return true;
+                }
+                object.iter().any(|(key, slot)| {
+                    let normalized: String = key
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .flat_map(|c| c.to_lowercase())
+                        .collect();
+                    let context = credential_shaped_name(key)
+                        || normalized.contains("proxyurl")
+                        || normalized.ends_with("url");
+                    (context && slot.as_str().is_some_and(placeholder)) || walk(slot)
+                })
+            }
+            Value::Array(rows) => rows.iter().any(walk),
+            Value::String(value) => {
+                value.trim() == "[redacted]" || value.contains("****@")
+            }
+            _ => false,
+        }
+    }
+    match serde_json::from_str::<Value>(text) {
+        Ok(value) => walk(&value),
+        Err(_) => text.trim() == "[redacted]",
+    }
+}
+
+/// Credential material inside a URL: userinfo password, whole
+/// userinfo, credential-shaped query/fragment parameter values
+/// (`?api_key=…`, `#access_token=…`, `?sig=…`), percent-decoded
+/// spellings, and the full URL when any of those are present (a
+/// model echoing the URL verbatim must mask even when it never
+/// splits the credential out).
+fn url_secret_material(url: &str, out: &mut Vec<String>) {
+    let mut found = false;
+    if let Some((_, rest)) = url.split_once("://") {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            if !userinfo.is_empty() {
+                found = true;
+                out.push(userinfo.to_string());
+                if let Some((_, password)) = userinfo.split_once(':') {
+                    if !password.is_empty() {
+                        out.push(password.to_string());
+                        let decoded = crate::percent_decode(password, false);
+                        if decoded != password {
+                            out.push(decoded);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for part in url.split(['?', '#']).skip(1) {
+        let part = part.split('#').next().unwrap_or(part);
+        for pair in part.split(['&', ';']) {
+            let Some((name, value)) = pair.split_once('=') else {
+                continue;
+            };
+            let name = crate::percent_decode(name.trim(), true);
+            let value = value.trim();
+            if value.is_empty() || !credential_shaped_name(&name) {
+                continue;
+            }
+            found = true;
+            out.push(value.to_string());
+            let decoded = crate::percent_decode(value, true);
+            if decoded != value {
                 out.push(decoded);
             }
         }
+    }
+    if found {
+        out.push(url.to_string());
+    }
+}
+
+/// Credential material inside one header value: the whole value,
+/// the bare credential behind a scheme (`Bearer <token>`,
+/// `Basic <base64>` plus its decoded password), cookie pair
+/// values, and URL material when the value is a URL. Seeding only
+/// the whole `Bearer …` string left the bare token echoable.
+fn header_secret_material(name: &str, value: &str, out: &mut Vec<String>) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    out.push(value.to_string());
+    if let Some((scheme, credential)) = value.split_once(' ') {
+        let credential = credential.trim();
+        if !credential.is_empty()
+            && scheme.chars().all(|c| c.is_ascii_alphabetic() || c == '-')
+        {
+            out.push(credential.to_string());
+            if scheme.eq_ignore_ascii_case("basic") {
+                use base64::Engine;
+                if let Ok(bytes) =
+                    base64::engine::general_purpose::STANDARD.decode(credential)
+                {
+                    if let Ok(decoded) = String::from_utf8(bytes) {
+                        if let Some((_, password)) = decoded.split_once(':') {
+                            if !password.is_empty() {
+                                out.push(password.to_string());
+                            }
+                        }
+                        out.push(decoded);
+                    }
+                }
+            }
+        }
+    }
+    if name.to_ascii_lowercase().contains("cookie") || value.contains(';') {
+        for part in value.split(';') {
+            if let Some((_, cookie_value)) = part.trim().split_once('=') {
+                let cookie_value = cookie_value.trim();
+                if !cookie_value.is_empty() {
+                    out.push(cookie_value.to_string());
+                }
+            }
+        }
+    }
+    if value.contains("://") {
+        url_secret_material(value, out);
     }
 }
 
 /// Secret-shaped string leaves of a free-form object (OAuth
 /// provider_specific_data: clientSecret, workspace tokens, …).
+/// Credential context propagates: every string leaf under a
+/// credential-shaped key is seeded whatever its own field name
+/// (`auth: {value: …}`, `tokens: […]`, `session: {id: …}`), except
+/// pure shape metadata (`type`/`kind`/`scheme`) directly under it.
 fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::Object(map) => {
-            for (key, leaf) in map {
-                let lowered = key.to_ascii_lowercase();
-                let secret_shaped = [
-                    "secret", "token", "password", "passwd", "api_key", "apikey",
-                    "access_key", "private", "credential", "auth",
-                ]
-                .iter()
-                .any(|needle| lowered.contains(needle));
-                if secret_shaped {
-                    if let Some(text) = leaf.as_str() {
-                        out.push(text.to_string());
+    fn walk(value: &Value, in_context: bool, out: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, leaf) in map {
+                    let shaped = credential_shaped_name(key);
+                    let normalized: String = key
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric())
+                        .flat_map(|c| c.to_lowercase())
+                        .collect();
+                    let metadata = in_context
+                        && !shaped
+                        && matches!(
+                            normalized.as_str(),
+                            "type" | "kind" | "scheme" | "method"
+                        );
+                    if !metadata && (in_context || shaped) {
+                        if let Some(text) = leaf.as_str() {
+                            header_secret_material(key, text, out);
+                        }
                     }
+                    walk(leaf, in_context || shaped, out);
                 }
-                collect_secret_leaves(leaf, out);
             }
-        }
-        Value::Array(rows) => {
-            for row in rows {
-                collect_secret_leaves(row, out);
+            Value::Array(rows) => {
+                for row in rows {
+                    if in_context {
+                        if let Some(text) = row.as_str() {
+                            header_secret_material("", text, out);
+                        }
+                    }
+                    walk(row, in_context, out);
+                }
             }
+            _ => {}
         }
-        _ => {}
     }
+    walk(value, false, out);
 }
 
 fn seed_gateway_and_provider_secrets(
@@ -2088,41 +2370,27 @@ fn seed_gateway_and_provider_secrets(
     for entry in state.api_keys.list() {
         gateway.push(entry.key);
     }
-    // Inbound credential headers beyond bearer/x-api-key.
-    for name in [
-        "authorization",
-        "x-api-key",
-        "api-key",
-        "x-goog-api-key",
-        "anthropic-api-key",
-        "cookie",
-    ] {
-        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
-            let value = value.trim();
-            gateway.push(value.to_string());
-            if let Some((_, credential)) = value.split_once(' ') {
-                gateway.push(credential.trim().to_string());
-            }
-            if name == "cookie" {
-                for part in value.split(';') {
-                    if let Some((_, cookie_value)) = part.trim().split_once('=') {
-                        gateway.push(cookie_value.trim().to_string());
-                    }
-                }
+    // Every inbound credential-shaped header (authorization,
+    // x-api-key, cookie, x-session-token, …), not a fixed list.
+    for (name, value) in headers.iter() {
+        if credential_shaped_name(name.as_str()) {
+            if let Ok(value) = value.to_str() {
+                header_secret_material(name.as_str(), value, &mut gateway);
             }
         }
     }
     gateway.sort();
     gateway.dedup();
-    for secret in &gateway {
-        seed_known_secret(vault, secret, "gateway", taken);
-    }
+    let mut seeded: Vec<(String, String, usize)> = gateway
+        .into_iter()
+        .map(|secret| (secret, "gateway".to_string(), 4))
+        .collect();
 
     let mut provider: Vec<String> = Vec::new();
     for credentials in state.config.credentials.values() {
         if let Some(key) = credentials.api_key.as_deref() {
             if crate::config::is_usable_api_key(key) {
-                provider.push(key.to_string());
+                header_secret_material("", key, &mut provider);
             }
         }
         if let Some(base) = credentials.base_url.as_deref() {
@@ -2133,7 +2401,7 @@ fn seed_gateway_and_provider_secrets(
         for connection in connections {
             if let Some(key) = connection.api_key.as_deref() {
                 if crate::config::is_usable_api_key(key) {
-                    provider.push(key.to_string());
+                    header_secret_material("", key, &mut provider);
                 }
             }
             for token in [
@@ -2144,7 +2412,7 @@ fn seed_gateway_and_provider_secrets(
             .into_iter()
             .flatten()
             {
-                provider.push(token.to_string());
+                header_secret_material("", token, &mut provider);
             }
             if let Some(data) = &connection.oauth.provider_specific_data {
                 collect_secret_leaves(data, &mut provider);
@@ -2161,14 +2429,26 @@ fn seed_gateway_and_provider_secrets(
     // routinely carry upstream API keys.
     for extras in state.provider_connections.all_extras() {
         for header in extras.headers {
-            provider.push(header.value);
+            header_secret_material(&header.name, &header.value, &mut provider);
         }
     }
     provider.sort();
     provider.dedup();
-    for secret in &provider {
-        seed_known_secret(vault, secret, "provider", taken);
-    }
+    seeded.extend(
+        provider
+            .into_iter()
+            .map(|secret| (secret, "provider".to_string(), 4)),
+    );
+    // Free-lane session ids the gateway itself holds (warm set,
+    // conversation memo, warm-refusal keys), whatever their shape:
+    // the shape detector only knows the official `ses_` form, so a
+    // non-official warm id echoed by a model leaked. Exact known
+    // ids seed short.
+    seeded.extend(
+        crate::opencode_free::all_session_ids()
+            .into_iter()
+            .map(|session| (session, "provider".to_string(), 5)),
+    );
 
     // Proxy/egress credentials: stored proxies (password, relay
     // token, URL userinfo), the settings egress URL, the free-lane
@@ -2193,9 +2473,12 @@ fn seed_gateway_and_provider_secrets(
     }
     proxy.sort();
     proxy.dedup();
-    for secret in &proxy {
-        seed_known_secret(vault, secret, "proxy", taken);
-    }
+    seeded.extend(
+        proxy
+            .into_iter()
+            .map(|secret| (secret, "proxy".to_string(), 4)),
+    );
+    seed_known_secrets(vault, seeded, taken);
 }
 
 /// Mask one inbound JSON body in place. `Err` is the block-mode refusal
@@ -2396,7 +2679,7 @@ impl BodyDecoder {
 fn exact_mask_bytes(bytes: &[u8], vault: &Vault) -> Vec<u8> {
     let mut out = bytes.to_vec();
     for (label, secret) in &vault.entries {
-        if secret.len() < 8 {
+        if secret.len() < 4 {
             continue;
         }
         let needle = secret.as_bytes();
@@ -2577,7 +2860,7 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                                         // never leak unmasked next pass.
                                         let mut emit = st.byte_pending.len() - hold;
                                         for (_, secret) in &st.out_vault.entries {
-                                            if secret.len() < 8 {
+                                            if secret.len() < 4 {
                                                 continue;
                                             }
                                             let needle = secret.as_bytes();
@@ -4565,6 +4848,65 @@ mod tests {
     }
 
     #[test]
+    fn credential_family_one_list_embedded_and_mask_detection() {
+        // Families the seeding/backup lists used to miss.
+        for name in [
+            "subscription-key", "Ocp-Apim-Subscription-Key", "otp",
+            "otp_code", "dsn", "database_dsn", "access_key", "signing",
+            "auth_code", "pin", "pwd", "x-api-key",
+        ] {
+            assert!(credential_shaped_name(name), "{name}");
+            assert!(secret_key_kind(name).is_some(), "{name}");
+        }
+        assert!(credential_shaped_name("username"));
+        for name in ["author", "footprint", "shipping", "model", "temperature"] {
+            assert!(!credential_shaped_name(name), "{name}");
+        }
+        // Structured values under the new families mask.
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}],
+            "metadata": {"subscription_key": "subcanary123456",
+                         "otp": "918273", "dsn": "postgres://u:dsncanary@h/db"}});
+        mask(&mut body, &cfg());
+        let text = body.to_string();
+        for canary in ["subcanary123456", "918273", "dsncanary"] {
+            assert!(!text.contains(canary), "{text}");
+        }
+        // Embedded shapes mid-string mask; prose and glued words do not.
+        let masked = mask_embedded_credential_shapes(
+            "note key sk-livecanary123456 and Bearer bearercanary123 end",
+        );
+        assert!(!masked.contains("livecanary"), "{masked}");
+        assert!(!masked.contains("bearercanary"), "{masked}");
+        assert!(masked.starts_with("note key "), "{masked}");
+        assert_eq!(
+            mask_embedded_credential_shapes("Bearer authentication required"),
+            "Bearer authentication required"
+        );
+        assert_eq!(
+            mask_embedded_credential_shapes("xsk-livecanary123456"),
+            "xsk-livecanary123456"
+        );
+        // Mode-flip detection: extras value + settings egress.
+        assert!(document_carries_masked_secret(
+            r#"{"c1":{"headers":[{"name":"X-Custom","value":"sk****"}]}}"#
+        ));
+        assert!(document_carries_masked_secret(
+            r#"{"proxy_defaults":{"egress_proxy_url":"http://****@proxy.internal:8080"}}"#
+        ));
+        assert!(document_carries_masked_secret(
+            r#"{"subscription_key":"su****"}"#
+        ));
+        assert!(!document_carries_masked_secret(
+            r#"{"proxy_defaults":{"egress_proxy_url":"http://proxy.internal:8080"}}"#
+        ));
+        // Short known secrets seed (floor 4, not 8).
+        let mut vault = Vault::default();
+        seed_known_secret(&mut vault, "hunter2", "gateway", &HashSet::new());
+        assert_eq!(vault.entries.len(), 1);
+        assert!(!vault.exact_mask_text("pw hunter2 ok").contains("hunter2"));
+    }
+
+    #[test]
     fn roxy1_structured_secret_keys_and_tool_arg_json_masked() {
         let mut body = json!({
             "messages": [{"role": "user", "content": "hi"}],
@@ -4662,6 +5004,104 @@ mod output_redaction_tests {
         let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
         assert!(!text.contains("modelleaked"), "{text}");
         assert!(text.contains("[SECRET:openai:"), "{text}");
+    }
+
+    #[test]
+    fn secret_seeding_family_shapes_all_collected() {
+        // Eli BLOCK #344 round 2 major: seeding missed whole shapes.
+        let data = json!({
+            "auth": {"type": "bearer", "value": "authvalue-canary-1"},
+            "tokens": ["tokens-canary-2", {"value": "tokens-obj-canary-3"}],
+            "session": {"id": "session-canary-4"},
+            "cookie": "cookie-canary-5",
+            "jwt": "jwt-canary-6",
+            "bearer": "bearer-canary-7",
+            "signature": "signature-canary-8",
+            "nested": {"refreshToken": "refresh-canary-9"},
+            "plain": "not-a-secret-value"
+        });
+        let mut out = Vec::new();
+        collect_secret_leaves(&data, &mut out);
+        for canary in [
+            "authvalue-canary-1", "tokens-canary-2", "tokens-obj-canary-3",
+            "session-canary-4", "cookie-canary-5", "jwt-canary-6",
+            "bearer-canary-7", "signature-canary-8", "refresh-canary-9",
+        ] {
+            assert!(out.iter().any(|v| v == canary), "{canary} not seeded: {out:?}");
+        }
+        assert!(!out.iter().any(|v| v == "not-a-secret-value"), "{out:?}");
+
+        // URL query/fragment credentials, decoded spellings included.
+        let mut out = Vec::new();
+        url_secret_material(
+            "https://api.example.com/v1?api_key=query%2Dcanary-1&x=1#access_token=frag-canary-2",
+            &mut out,
+        );
+        for canary in ["query%2Dcanary-1", "query-canary-1", "frag-canary-2"] {
+            assert!(out.iter().any(|v| v == canary), "{canary} not seeded: {out:?}");
+        }
+        let mut out = Vec::new();
+        url_secret_material("https://api.example.com/v1?model=some-model-1", &mut out);
+        assert!(out.is_empty(), "non-credential query seeded: {out:?}");
+
+        // Header material: bare token behind the scheme, cookie
+        // pair values, Basic decoded password.
+        let mut out = Vec::new();
+        header_secret_material("Authorization", "Bearer bare-canary-1", &mut out);
+        assert!(out.iter().any(|v| v == "bare-canary-1"), "{out:?}");
+        let mut out = Vec::new();
+        header_secret_material("Cookie", "sid=cookiepair-canary-2; theme=dark", &mut out);
+        assert!(out.iter().any(|v| v == "cookiepair-canary-2"), "{out:?}");
+        let mut out = Vec::new();
+        // base64("user:basicpass-canary-3")
+        header_secret_material(
+            "Authorization",
+            "Basic dXNlcjpiYXNpY3Bhc3MtY2FuYXJ5LTM=",
+            &mut out,
+        );
+        assert!(out.iter().any(|v| v == "basicpass-canary-3"), "{out:?}");
+    }
+
+    #[test]
+    fn extras_bearer_bare_token_and_warm_session_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state.secret_redaction.replace(cfg()).unwrap();
+        state
+            .provider_connections
+            .set_extras(
+                "conn-sec-test",
+                crate::server::providers_admin::ConnectionExtras {
+                    headers: vec![crate::server::providers_admin::ConnectionHeader {
+                        name: "Authorization".into(),
+                        value: "Bearer extras-canary-0123456789".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        // Non-official warm shape: no shape detector knows it.
+        // The session store is process-global and sibling tests
+        // reset it, so re-note and retry rather than flake.
+        let warm = "ses_warmcanary0123456789";
+        let mut masked = false;
+        for _ in 0..50 {
+            crate::opencode_free::note_session_success("opencode-zen", warm);
+            let mut body = json!({"messages": [
+                {"role": "user", "content":
+                    format!("bare extras-canary-0123456789 and {warm} end")}
+            ]});
+            mask_request(&state, &HeaderMap::new(), &mut body, false)
+                .unwrap()
+                .unwrap();
+            let text = body.to_string();
+            assert!(!text.contains("extras-canary"), "{text}");
+            if !text.contains(warm) {
+                masked = true;
+                break;
+            }
+        }
+        assert!(masked, "warm session id never masked");
     }
 
     #[test]

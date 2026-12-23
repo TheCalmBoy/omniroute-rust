@@ -24,7 +24,12 @@ depends=('webkit2gtk-4.1' 'gtk3' 'glib2' 'cairo'
          'gdk-pixbuf2' 'libayatana-appindicator' 'dbus' 'libsoup3'
          'gcc-libs' 'glibc' 'hicolor-icon-theme' "omniroute=$pkgver-$pkgrel")
 install=omniroute-rust-gui.install
-makedepends=('rust' 'cargo')
+# Pinned compiler, same version as rust-toolchain.toml/CI
+# (tools/check_toolchain_pins.py fails on drift). Arch's floating
+# rust/cargo packages are NOT used: build() goes through rustup
+# with this exact toolchain, installing it via rustup if absent.
+_rust_toolchain=1.100.1
+makedepends=('rustup')
 options=('!lto')
 
 _repo_root() {
@@ -39,6 +44,13 @@ _repo_root() {
 
 build() {
   cd "$(_repo_root)/src-tauri"
+  # Exact toolchain or fail: RUSTUP_TOOLCHAIN also overrides the
+  # repo rust-toolchain.toml, so the compiler that builds the
+  # shipped shell is the pinned one, never Arch's floating rust.
+  # CI pre-installs it and sets RUSTUP_AUTO_INSTALL=0; a local
+  # makepkg lets rustup fetch the pinned toolchain on first use.
+  export RUSTUP_TOOLCHAIN="$_rust_toolchain"
+  rustc --version | grep -q "^rustc $_rust_toolchain "
   # --locked with the committed src-tauri/Cargo.lock: no silent
   # fallback to floating dependency resolution.
   cargo build --release --locked
@@ -61,6 +73,7 @@ package() {
   # makepkg (CI does this; locally run from the repo root:
   #   python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock
   #     --name omniroute-gui --version <pkgver>
+  #     --pkgbuild packaging/arch/gui/PKGBUILD
   #     --output dist/sbom/omniroute-gui-<pkgver>.cdx.json
   # ). Missing SBOM fails the build instead of shipping without one.
   if [[ ! -s "$root/dist/sbom/omniroute-gui-$pkgver.cdx.json" ]]; then

@@ -838,6 +838,37 @@ fn scope_allows(
     state.api_keys.admits_provider(&entry, provider)
 }
 
+/// Search-surface scope verdict for one named provider: every
+/// sibling route that can reach search (header-named, body-named,
+/// legacy passthrough) judges `admits_search_candidate`, never the
+/// generic model verdict — a bare `search` (or bare native-model)
+/// allow entry remainder-matched `{provider}/search` there and
+/// admitted every search provider. Deny-whole over the matched
+/// candidates' identity spellings, exactly like
+/// `admit_search_candidates`; with no configured candidate the
+/// named provider itself is judged (keyless dispatch).
+fn search_provider_scope_allows(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: &str,
+) -> bool {
+    let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
+        return true;
+    };
+    let matched: Vec<SearchCandidate> = search_candidates(state)
+        .into_iter()
+        .filter(|c| search_candidate_matches_provider(c, provider))
+        .collect();
+    if matched.is_empty() {
+        return state.api_keys.admits_search_candidate(&entry, provider);
+    }
+    matched.iter().all(|c| {
+        search_candidate_identity_ids(c)
+            .iter()
+            .any(|id| state.api_keys.admits_search_candidate(&entry, id))
+    })
+}
+
 /// Default provider for stock model-less shapes (moderations
 /// without a model, files, batches): the configured `openai`
 /// provider when usable, else the sole eligible provider, else
@@ -1212,7 +1243,14 @@ async fn passthrough(
         {
             return e.into();
         }
-        if !scope_allows(&state, &headers, &provider, body_model.as_deref()) {
+        // The search passthrough is a search surface whatever the
+        // body model spelling; other subs keep the generic verdict.
+        let scope_ok = if sub == "search" {
+            search_provider_scope_allows(&state, &headers, &provider)
+        } else {
+            scope_allows(&state, &headers, &provider, body_model.as_deref())
+        };
+        if !scope_ok {
             return scope_denied_error(
                 &state,
                 &headers,
@@ -1378,15 +1416,41 @@ async fn passthrough(
         Err(e) => return e.into(),
     };
     let parsed = parse_model_with_registry(&state, &model);
-    let Some(provider) = parsed.provider else {
-        return ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header").into();
+    // Search-provider spelling (`TAVILY/search`, `tavily-search/…`)
+    // resolves even when the registry token is case-mismatched.
+    let (provider, parsed_model) = match parsed.provider {
+        Some(provider) => (provider, parsed.model.clone()),
+        None if sub == "search" => match model.split_once('/') {
+            Some((head, rest))
+                if !rest.is_empty()
+                    && crate::search::SearchKind::for_provider(head).is_some() =>
+            {
+                (head.to_ascii_lowercase(), rest.to_string())
+            }
+            _ => {
+                return ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header").into();
+            }
+        },
+        None => {
+            return ApiError::new(400, "passthrough endpoints require a 'provider/model' model string or an x-omniroute-provider header").into();
+        }
+    };
+    let parsed = crate::model::ParsedModel {
+        provider: Some(provider.clone()),
+        model: parsed_model,
+        extended_context: parsed.extended_context,
+        is_alias: parsed.is_alias,
     };
     if let Some(e) = free_lane_passthrough_refusal(&state, &provider, Some(&parsed.model)) {
         return e.into();
     }
-    // Same allow-list verdict as the chat funnel, judged on the full
-    // `provider/model` id the dispatch will use.
-    if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
+    if sub == "search" {
+        if !search_provider_scope_allows(&state, &headers, &provider) {
+            return scope_denied_error(&state, &headers, &provider, &model).into();
+        }
+    } else if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
+        // Same allow-list verdict as the chat funnel, judged on the
+        // full `provider/model` id the dispatch will use.
         if !state
             .api_keys
             .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
@@ -1799,7 +1863,11 @@ fn search_candidate_identity_ids(c: &SearchCandidate) -> Vec<&str> {
 }
 
 fn search_candidate_matches_provider(c: &SearchCandidate, provider: &str) -> bool {
-    search_candidate_identity_ids(c).contains(&provider)
+    // Provider spelling is case-insensitive on the search surface
+    // (`TAVILY`, `Tavily-Search`), like the admission verdicts.
+    search_candidate_identity_ids(c)
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(provider))
 }
 
 /// Whether `provider` can serve normalized search (known search
@@ -2137,11 +2205,7 @@ fn admit_search_candidates(
         // a differently-named connection.
         !search_candidate_identity_ids(c).iter().any(|id| {
             entry.provider_access_allows(id)
-                && (unscoped
-                    || state
-                        .api_keys
-                        .admits_model(&entry, &format!("{id}/search"), false)
-                    || state.api_keys.admits_provider(&entry, id))
+                && (unscoped || state.api_keys.admits_search_candidate(&entry, id))
         })
     });
     if outside {
@@ -2237,11 +2301,7 @@ fn admit_search_configured(
         id.is_empty()
             || !ids.clone().any(|id| {
                 entry.provider_access_allows(id)
-                    && (unscoped
-                        || state
-                            .api_keys
-                            .admits_model(&entry, &format!("{id}/search"), false)
-                        || state.api_keys.admits_provider(&entry, id))
+                    && (unscoped || state.api_keys.admits_search_candidate(&entry, id))
             })
     });
     if outside {
@@ -2331,7 +2391,7 @@ async fn passthrough_search_inner(
         .map(str::trim)
         .filter(|p| !p.is_empty())
     {
-        if p == "search" || p == "search/auto" {
+        if p.eq_ignore_ascii_case("search") || p.eq_ignore_ascii_case("search/auto") {
             let body = match parse_body(&bytes) {
                 Ok(b) => b,
                 Err(e) => return e.into(),
@@ -2344,7 +2404,7 @@ async fn passthrough_search_inner(
             }
             let unscoped = crate::server::auth::model_access_entry(&state, &headers)
                 .is_some_and(|entry| {
-                    state.api_keys.admits_model(&entry, "search/auto", false)
+                    state.api_keys.admits_search_route(&entry)
                 });
             let candidates = match admit_search_candidates(
                 &state,
@@ -2369,7 +2429,7 @@ async fn passthrough_search_inner(
                     if let Some(r) = search_validation_error(&body) {
                         return r;
                     }
-                    if !scope_allows(&state, &headers, &provider, Some("search")) {
+                    if !search_provider_scope_allows(&state, &headers, &provider) {
                         return scope_denied_error(
                             &state,
                             &headers,
@@ -2408,13 +2468,13 @@ async fn passthrough_search_inner(
         return passthrough(state, headers, bytes, "search").await;
     };
 
-    if model == "search" || model == "search/auto" {
+    if model.eq_ignore_ascii_case("search") || model.eq_ignore_ascii_case("search/auto") {
         if let Some(r) = search_validation_error(&body) {
             return r;
         }
         let unscoped = crate::server::auth::model_access_entry(&state, &headers)
             .is_some_and(|entry| {
-                state.api_keys.admits_model(&entry, "search/auto", false)
+                state.api_keys.admits_search_route(&entry)
             });
         let candidates = match admit_search_candidates(
             &state,
@@ -2470,8 +2530,19 @@ async fn passthrough_search_inner(
     }
 
     let parsed = parse_model_with_registry(&state, &model);
-    let Some(provider) = parsed.provider.clone() else {
-        return passthrough(state, headers, bytes, "search").await;
+    let provider = match parsed.provider.clone() {
+        Some(provider) => provider,
+        // `TAVILY/search`: the registry token is case-sensitive, the
+        // search surface is not.
+        None => match model.split_once('/') {
+            Some((head, rest))
+                if !rest.is_empty()
+                    && crate::search::SearchKind::for_provider(head).is_some() =>
+            {
+                head.to_ascii_lowercase()
+            }
+            _ => return passthrough(state, headers, bytes, "search").await,
+        },
     };
     if !provider_is_search_capable(&state, &provider) {
         // Legacy passthrough: provider-native fields go verbatim,
@@ -2481,14 +2552,11 @@ async fn passthrough_search_inner(
     if let Some(r) = search_validation_error(&body) {
         return r;
     }
-    // Same allow-list verdict as the chat funnel / old passthrough.
-    if let Some(entry) = crate::server::auth::model_access_entry(&state, &headers) {
-        if !state
-            .api_keys
-            .admits_model(&entry, &format!("{provider}/{}", parsed.model), false)
-        {
-            return scope_denied_error(&state, &headers, &provider, &model).into();
-        }
+    // Search verdict, not the generic model verdict: the body
+    // remainder (`search`, a native model name, …) must not let a
+    // bare allow entry admit this provider's search surface.
+    if !search_provider_scope_allows(&state, &headers, &provider) {
+        return scope_denied_error(&state, &headers, &provider, &model).into();
     }
     let mut candidates: Vec<SearchCandidate> = search_candidates(&state)
         .into_iter()
@@ -4155,6 +4223,60 @@ mod tests {
         headers.insert(axum::http::header::AUTHORIZATION, format!("Bearer {}", key.key).parse().unwrap());
         assert!(!super::scope_allows(&state, &headers, "openai", Some("gpt-x")));
         assert!(super::scope_allows(&state, &headers, "anthropic", Some("gpt-x")));
+    }
+
+    #[test]
+    fn bare_search_entry_admits_no_search_sibling_route() {
+        // Header-named, body-named and passthrough search all judge
+        // `search_provider_scope_allows`: a bare `search` entry (or a
+        // bare native-model entry) admits none of them; the
+        // qualified grant admits exactly its provider, any spelling.
+        let dir = tempfile::tempdir().unwrap();
+        let state = std::sync::Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let headers_for = |models: Vec<&str>| {
+            let key = state
+                .api_keys
+                .try_create_scoped(
+                    "scoped",
+                    "user",
+                    Some("restricted"),
+                    models.into_iter().map(str::to_string).collect(),
+                    vec![],
+                    vec![],
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {}", key.key).parse().unwrap(),
+            );
+            headers
+        };
+        for models in [vec!["search"], vec!["advanced"], vec!["auto"]] {
+            let headers = headers_for(models);
+            assert!(
+                !super::search_provider_scope_allows(&state, &headers, "tavily"),
+                "bare entry must not admit tavily search"
+            );
+        }
+        let headers = headers_for(vec!["tavily/search"]);
+        assert!(super::search_provider_scope_allows(&state, &headers, "tavily"));
+        assert!(super::search_provider_scope_allows(&state, &headers, "TAVILY"));
+        assert!(!super::search_provider_scope_allows(&state, &headers, "exa"));
+        assert!(search_candidate_matches_provider(
+            &search_candidate("tavily-search"),
+            "Tavily"
+        ));
     }
 
     #[test]

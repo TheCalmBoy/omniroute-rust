@@ -3967,9 +3967,29 @@ pub fn stage_pending_restore(data_dir: &Path, bytes: &[u8]) -> std::io::Result<(
     crate::write_atomic_private(&data_dir.join(PENDING_RESTORE_FILE), bytes)
 }
 
+/// Stage deletion of the live database for the next boot: a
+/// complete full backup with no snapshot means the source had no
+/// history database, so restoring it must not keep this host's.
+/// An empty pending file is the tombstone (staging is an atomic
+/// rename, so an empty pending file is never a torn snapshot).
+pub fn stage_pending_deletion(data_dir: &Path) -> std::io::Result<()> {
+    crate::write_atomic_private(&data_dir.join(PENDING_RESTORE_FILE), &[])
+}
+
 fn apply_pending_restore(dir: &Path) {
     let pending = dir.join(PENDING_RESTORE_FILE);
     if !pending.exists() {
+        return;
+    }
+    if std::fs::metadata(&pending).is_ok_and(|m| m.len() == 0) {
+        // Staged deletion (complete full backup whose source had
+        // no database): remove the live database and its sidecars
+        // pre-open, then the tombstone itself.
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.join(format!("{DB_FILE}{suffix}")));
+        }
+        let _ = std::fs::remove_file(&pending);
+        tracing::info!("staged history.db deletion applied");
         return;
     }
     let valid = std::fs::read(&pending)
@@ -5384,5 +5404,18 @@ mod tests {
         assert_eq!(w.stats().backend, "disabled");
         assert!(w.recent(2).is_empty());
         assert!(w.audit_page(&[], None, None, 0, 10).is_none());
+    }
+    #[test]
+    fn staged_deletion_removes_the_live_database_on_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        w.record(&entry(now_ms(), 200, 7, 8));
+        w.flush();
+        drop(w);
+        assert!(dir.path().join(DB_FILE).exists());
+        stage_pending_deletion(dir.path()).unwrap();
+        let w2 = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert!(w2.recent(2).is_empty(), "staged deletion must apply pre-open");
+        assert!(!dir.path().join(PENDING_RESTORE_FILE).exists());
     }
 }

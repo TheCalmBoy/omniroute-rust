@@ -1185,6 +1185,14 @@ impl QuotaTracker {
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             }
         };
+        // A restore + reload owns quota-usage.json: skip this save
+        // (dirty stays set) instead of landing a pre-restore
+        // snapshot over it. Held across snapshot + write, so a
+        // saver that started first finishes before the restore
+        // handler can acquire the gate and overwrite.
+        let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+            return;
+        };
         let path = {
             let mut persist = self.inner.persist.lock().unwrap_or_else(|e| e.into_inner());
             if !persist.dirty || persist.path.is_none() {
@@ -1380,19 +1388,19 @@ impl QuotaTracker {
         if sets.is_empty() {
             return Verdict::Allowed;
         }
-        let mut state = self.lock_state();
+        // Read-only: lane-truth surfaces (ordering, skip reasons,
+        // health) call check constantly, including for candidates
+        // that will be denied — a check must not create entries,
+        // bump generations on shape change, or persist usage.
+        // Admission (try_acquire) owns every mutation.
+        let state = self.lock_state();
         let mut verdict = Verdict::Allowed;
         for (key, limiters) in &sets {
-            let entry = state.entry(key.clone()).or_default();
-            entry.active = true;
-            entry.prune_to(limiters);
-            for limiter in limiters {
-                entry.ensure(limiter);
-            }
-            verdict = combine_verdicts(verdict, verdict_for(entry, limiters, now_ms));
+            verdict = combine_verdicts(
+                verdict,
+                verdict_for_readonly(state.get(key), limiters, now_ms),
+            );
         }
-        drop(state);
-        self.maybe_save_usage(now_ms, false);
         verdict
     }
 
@@ -1827,6 +1835,53 @@ fn combine_verdicts(a: Verdict, b: Verdict) -> Verdict {
 /// violated limit (the in-flight cap included), naming the limit that
 /// resets last. Exhaustion outranks busy — queueing for a slot cannot help
 /// while a budget is spent — but the wait still covers the busy slot.
+/// [`verdict_for`] without touching the entry: a missing entry or
+/// counter reads as fresh (admission would create/reset it), and a
+/// shape-changed counter reads as the reset admission would apply.
+fn verdict_for_readonly(
+    entry: Option<&AccountState>,
+    limiters: &[Limiter],
+    now_ms: u64,
+) -> Verdict {
+    let mut worst: Option<(u64, &'static str)> = None;
+    for limiter in limiters {
+        let counter = entry.and_then(|entry| {
+            entry
+                .counters
+                .iter()
+                .find(|(name, counter)| {
+                    *name == limiter.name && counter.shape == Shape::of(limiter)
+                })
+                .map(|(_, counter)| counter)
+        });
+        let used = counter.map(|counter| counter.used_readonly(now_ms)).unwrap_or(0);
+        if used >= limiter.limit {
+            let retry_after_ms = counter
+                .map(|counter| counter.retry_after_readonly(limiter, now_ms))
+                .unwrap_or_else(|| next_second_boundary(now_ms));
+            if worst.is_none_or(|(known, _)| retry_after_ms > known) {
+                worst = Some((retry_after_ms, limiter.name));
+            }
+        }
+    }
+    let busy = is_capped(limiters)
+        && entry.is_some_and(|entry| entry.in_flight >= IN_FLIGHT_CAP);
+    match (worst, busy) {
+        (Some((retry_after_ms, limit)), true) => Verdict::Exhausted {
+            retry_after_ms: retry_after_ms.max(next_second_boundary(now_ms)),
+            limit,
+        },
+        (Some((retry_after_ms, limit)), false) => Verdict::Exhausted {
+            retry_after_ms,
+            limit,
+        },
+        (None, true) => Verdict::Busy {
+            retry_after_ms: next_second_boundary(now_ms),
+        },
+        (None, false) => Verdict::Allowed,
+    }
+}
+
 fn verdict_for(entry: &mut AccountState, limiters: &[Limiter], now_ms: u64) -> Verdict {
     let mut worst: Option<(u64, &'static str)> = None;
     for limiter in limiters {
@@ -2311,6 +2366,56 @@ impl Counter {
         self.total
     }
 
+    /// [`Counter::used`] from the ring alone, mutating nothing.
+    fn used_readonly(&self, now_ms: u64) -> u64 {
+        let key = self.key(now_ms);
+        let span = self.shape.span as i64;
+        self.ring
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.key > key - span && bucket.key <= key)
+            .map(|bucket| bucket.used)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// [`Counter::retry_after`] mutating nothing.
+    fn retry_after_readonly(&self, limiter: &Limiter, now_ms: u64) -> u64 {
+        if self.shape.window == Window::Month {
+            return month_retry_after(self.shape.month_anchor_day, now_ms);
+        }
+        let key = self.key(now_ms);
+        if limiter.fixed {
+            return bucket_end(key, self.shape.basis_ms, self.shape.anchor_ms)
+                .saturating_sub(now_ms)
+                .max(1)
+                .min(limiter.window.width_ms());
+        }
+        let mut remaining = self.used_readonly(now_ms);
+        for offset in (0..self.shape.span as i64).rev() {
+            remaining = remaining.saturating_sub(self.ring.get(key - offset));
+            if remaining < limiter.limit {
+                return rolling_exit_ms(
+                    key - offset,
+                    self.shape.span,
+                    self.shape.basis_ms,
+                    self.shape.anchor_ms,
+                )
+                .saturating_sub(now_ms)
+                .max(1)
+                .min(limiter.window.width_ms());
+            }
+        }
+        rolling_exit_ms(
+            key,
+            self.shape.span,
+            self.shape.basis_ms,
+            self.shape.anchor_ms,
+        )
+        .saturating_sub(now_ms)
+        .max(1)
+        .min(limiter.window.width_ms())
+    }
+
     /// Roll the running total forward to the window ending at `key`.
     fn advance_total(&mut self, key: i64) {
         let span = self.shape.span as i64;
@@ -2640,8 +2745,10 @@ mod tests {
         let mut account = LimitSet::default();
         account.rpm = Some(100);
         limits.provider_defaults.insert(P.to_string(), account);
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
+        let set = LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        };
         limits
             .pools
             .push(pool("shared", &["conn-a", "conn-b"], set));
@@ -2711,6 +2818,27 @@ mod tests {
     }
 
     #[test]
+    fn check_is_read_only_and_creates_no_entry() {
+        let set = LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        };
+        let tracker = tracker_for(set);
+        let now = ts(2026, 6, 15, 12, 0, 0);
+        assert_eq!(tracker.check(P, "acct", now), Verdict::Allowed);
+        assert!(
+            tracker.lock_state().is_empty(),
+            "a denied/read check must not create counters"
+        );
+        let permit = tracker.try_acquire(P, "acct", now).unwrap();
+        permit.release_at(now, 0, 0);
+        assert!(matches!(
+            tracker.check(P, "acct", now),
+            Verdict::Exhausted { limit: "rpm", .. }
+        ));
+    }
+
+    #[test]
     fn requests_unit_makes_token_side_budgets_count_requests() {
         let mut set = LimitSet::default();
         set.tpd = Some(2);
@@ -2734,10 +2862,12 @@ mod tests {
     fn pools_and_units_persist_and_disabled_pools_do_not_enforce() {
         let dir = tempfile::tempdir().unwrap();
         let mut limits = QuotaLimits::default();
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
-        set.unit = QuotaUnit::Neurons;
-        set.units_per_1k_tokens = Some(1.5);
+        let set = LimitSet {
+            rpm: Some(1),
+            unit: QuotaUnit::Neurons,
+            units_per_1k_tokens: Some(1.5),
+            ..Default::default()
+        };
         let mut shared = pool("shared", &["conn-a"], set);
         limits.pools.push(shared.clone());
         limits.save(dir.path()).unwrap();
@@ -3003,8 +3133,10 @@ mod tests {
 
     #[test]
     fn reset_clears_counters_without_touching_the_limits() {
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
+        let set = LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 0);
         tracker.acquire(P, "acct-a", now);
@@ -3518,8 +3650,10 @@ mod tests {
     /// second early.
     #[test]
     fn rolling_window_does_not_forget_entries_early() {
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
+        let set = LimitSet {
+            rpm: Some(1),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let burst = ts(2026, 6, 15, 12, 0, 30) + 999;
         drop(tracker.acquire(P, "acct", burst));
@@ -3543,9 +3677,11 @@ mod tests {
     /// limiter happens to be evaluated first.
     #[test]
     fn retry_after_is_the_max_across_violated_limits() {
-        let mut set = LimitSet::default();
-        set.rpm = Some(1);
-        set.rpd = Some(1);
+        let set = LimitSet {
+            rpm: Some(1),
+            rpd: Some(1),
+            ..Default::default()
+        };
         let tracker = tracker_for(set);
         let now = ts(2026, 6, 15, 12, 0, 0);
         drop(tracker.acquire(P, "acct", now));
@@ -3849,5 +3985,23 @@ mod tests {
         assert!(tracker
             .try_acquire_with_token_reserve(P, "acct", now, TokenReserve::assumed(100, 4_096))
             .is_ok());
+    }
+    #[test]
+    fn usage_save_skips_while_a_restore_holds_the_writer_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = QuotaTracker::load(dir.path());
+        {
+            let _gate = crate::server::backup::restore_writer_gate();
+            tracker.flush_usage();
+            assert!(
+                !dir.path().join(USAGE_FILE_NAME).exists(),
+                "quota usage saver must not write during restore + reload"
+            );
+        }
+        tracker.flush_usage();
+        assert!(
+            dir.path().join(USAGE_FILE_NAME).exists(),
+            "dirty state survives the skipped save and lands after"
+        );
     }
 }

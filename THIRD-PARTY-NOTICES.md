@@ -60,6 +60,12 @@ SOFTWARE.
 The icon font is bundled to allow the dashboard to run fully offline. A copy
 of the Apache License 2.0 is available at
 <https://www.apache.org/licenses/LICENSE-2.0>.
+- Integrity: the subset's SHA-256 is pinned in
+  `tools/generate_sbom.py` (`FONT_SHA256`) and carried into the
+  gateway SBOM as a component; the upstream font version is not
+  recorded, so the SBOM invents none. Regenerating the subset
+  (`tools/subset-material-symbols.py`) means updating that pin
+  in the same commit.
 
 ## 3. Preact + htm (vendored dashboard JS)
 

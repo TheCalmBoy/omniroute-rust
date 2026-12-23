@@ -32,10 +32,12 @@ use crate::state::AppState;
 /// `backup.rs`'s failures are rejections of the caller's input (unsupported
 /// format version, invalid document, redacted refusal, corrupt file), not
 /// server faults.
+#[allow(clippy::result_large_err)]
 fn bad_request(e: impl Into<String>) -> ApiError {
     ApiError::new(400, e)
 }
 
+#[allow(clippy::result_large_err)]
 fn export_error(e: String) -> ApiError {
     let lower = e.to_ascii_lowercase();
     if lower.contains("no space") || lower.contains("disk full") {
@@ -80,6 +82,7 @@ fn upload_stream_limit_for(available: Option<u64>, preview_only: bool) -> u64 {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(500, e.to_string())
 }
@@ -133,10 +136,12 @@ pub struct SnapshotList {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct FullQuery {
+    // Option, not String: `?full=` (present, empty) is a caller
+    // error, not the same as no flag at all.
     #[serde(default)]
-    pub full: String,
+    pub full: Option<String>,
     #[serde(default)]
-    pub redacted: String,
+    pub redacted: Option<String>,
     /// Server-side document filter: `documents=settings.json,combos.json`.
     /// Only the named documents are read, so an unselected secret-bearing
     /// document is never transferred to the browser to be dropped there.
@@ -149,26 +154,37 @@ pub struct FullQuery {
 }
 
 impl FullQuery {
-    pub fn full(&self) -> Result<bool, ApiError> {
-        bool_flag(&self.full)
-    }
-
-    pub fn redacted(&self) -> Result<bool, ApiError> {
-        bool_flag(&self.redacted)
-    }
-
-    pub fn full_redacted(&self) -> Result<bool, ApiError> {
-        let full = self.full()?;
-        if full && self.redacted()? {
-            return Err(ApiError::new(
+    /// The requested mode, presence-aware: `Some(true)` = full,
+    /// `Some(false)` = redacted, `None` = caller default. An explicit
+    /// `redacted=0` is a request for a full export, never silently
+    /// ignored into a redacted one (Eli major); `full=0` alone keeps
+    /// the redacted default. Contradictions are a 400.
+    #[allow(clippy::result_large_err)]
+    pub fn requested_full(&self) -> Result<Option<bool>, ApiError> {
+        match (bool_flag_opt(&self.full)?, bool_flag_opt(&self.redacted)?) {
+            (Some(true), Some(true)) => Err(ApiError::new(
                 400,
                 "full=1 and redacted=1 conflict; pass only one",
-            ));
+            )),
+            (Some(false), Some(false)) => Err(ApiError::new(
+                400,
+                "full=0 and redacted=0 conflict; pass full=1 for a full export or redacted=1 for a redacted one",
+            )),
+            (Some(full), _) => Ok(Some(full)),
+            (None, Some(redacted)) => Ok(Some(!redacted)),
+            (None, None) => Ok(None),
         }
-        Ok(full)
+    }
+
+    /// Create/export mode: full only when explicitly requested,
+    /// redacted by default.
+    #[allow(clippy::result_large_err)]
+    pub fn full_redacted(&self) -> Result<bool, ApiError> {
+        Ok(self.requested_full()?.unwrap_or(false))
     }
 
     /// The selected document names, or `None` for "every tracked document".
+    #[allow(clippy::result_large_err)]
     pub fn documents(&self) -> Result<Option<Vec<String>>, ApiError> {
         parse_documents(&self.documents, &self.docs)
     }
@@ -177,6 +193,7 @@ impl FullQuery {
 /// Shared `documents=`/`docs=` selection parsing for export, snapshot
 /// download, and selective restore: absent = every document, present
 /// must name at least one, and the two spellings must agree.
+#[allow(clippy::result_large_err)]
 fn parse_documents(
     documents: &Option<String>,
     docs: &Option<String>,
@@ -211,17 +228,20 @@ fn parse_documents(
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct RestoreQuery {
+    // Option throughout: a present-but-empty flag (`?mode=`,
+    // `?allow_redacted=`) is a 400, never silently the default.
     #[serde(default)]
-    pub allow_redacted: String,
+    pub allow_redacted: Option<String>,
     #[serde(default)]
-    pub dry_run: String,
-    /// Sqlite restore only: merge|replace (ignored for JSON backups).
+    pub dry_run: Option<String>,
+    /// Sqlite restore only: merge|replace. Rejected by name on a
+    /// JSON backup instead of silently ignored.
     #[serde(default)]
-    pub mode: String,
+    pub mode: Option<String>,
     #[serde(default)]
-    pub allow_without_credentials: String,
+    pub allow_without_credentials: Option<String>,
     #[serde(default)]
-    pub categories: String,
+    pub categories: Option<String>,
     #[serde(default)]
     pub documents: Option<String>,
     #[serde(default)]
@@ -229,22 +249,82 @@ pub struct RestoreQuery {
 }
 
 impl RestoreQuery {
+    #[allow(clippy::result_large_err)]
     pub fn allow_redacted(&self) -> Result<bool, ApiError> {
         bool_flag(&self.allow_redacted)
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn dry_run(&self) -> Result<bool, ApiError> {
         bool_flag(&self.dry_run)
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn documents(&self) -> Result<Option<Vec<String>>, ApiError> {
         parse_documents(&self.documents, &self.docs)
     }
+
+    /// Flags that only a sqlite import honours. On a JSON backup
+    /// they must fail closed by name, never ride along ignored
+    /// while the operator believes a merge/category selection
+    /// applied (Eli major). `allow_without_credentials=0` is the
+    /// default and stays accepted; `=1` is a real request JSON
+    /// cannot honour.
+    #[allow(clippy::result_large_err)]
+    pub fn reject_sqlite_only_flags(&self) -> Result<(), ApiError> {
+        reject_empty_flag("mode", &self.mode)?;
+        reject_empty_flag("categories", &self.categories)?;
+        if self.mode.is_some() {
+            return Err(ApiError::new(
+                400,
+                "mode applies to sqlite imports only; this is a JSON backup",
+            ));
+        }
+        if self.categories.is_some() {
+            return Err(ApiError::new(
+                400,
+                "categories applies to sqlite imports only; use documents= to select JSON backup documents",
+            ));
+        }
+        if bool_flag(&self.allow_without_credentials)? {
+            return Err(ApiError::new(
+                400,
+                "allow_without_credentials applies to sqlite imports only; this is a JSON backup",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Flags that only a JSON backup honours, rejected by name on a
+    /// sqlite import (`documents=` selection is `categories=` there).
+    #[allow(clippy::result_large_err)]
+    pub fn reject_json_only_flags(&self) -> Result<(), ApiError> {
+        if self.allow_redacted()? {
+            return Err(ApiError::new(
+                400,
+                "allow_redacted applies to JSON backups only; this is a sqlite import",
+            ));
+        }
+        if self.documents.is_some() || self.docs.is_some() {
+            return Err(ApiError::new(
+                400,
+                "documents applies to JSON backups only; use categories= to select sqlite import categories",
+            ));
+        }
+        Ok(())
+    }
 }
+
+/// Endpoints that take no query options at all: unknown params are
+/// a 400, not silently ignored.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EmptyQuery {}
 
 /// Narrow a JSON backup to the operator's document selection, if any.
 /// Selection errors (unknown/empty) are 400s before anything is read
 /// or written, matching the export filter.
+#[allow(clippy::result_large_err)]
 fn select_documents(backup: Backup, q: &RestoreQuery) -> Result<Backup, ApiError> {
     match q.documents()? {
         Some(documents) => backup.filtered(&documents).map_err(bad_request),
@@ -252,14 +332,43 @@ fn select_documents(backup: Backup, q: &RestoreQuery) -> Result<Backup, ApiError
     }
 }
 
+/// A present-but-empty flag is a caller error: `?full=` used to
+/// read as "no opinion" and `?allow_redacted=` as false, silently
+/// turning a truncated URL into a different operation.
+#[allow(clippy::result_large_err)]
+fn reject_empty_flag(name: &str, raw: &Option<String>) -> Result<(), ApiError> {
+    if raw.as_deref().is_some_and(|v| v.trim().is_empty()) {
+        return Err(ApiError::new(
+            400,
+            format!("empty flag: {name}= (pass a value or omit it)"),
+        ));
+    }
+    Ok(())
+}
+
 /// Accept `1`/`true`/`yes`/`on` and their falsey counterparts. Anything else
 /// is a caller error: silently treating `allow_redacted=maybe` as false would
 /// turn a plausible typo into a confusing refusal instead of a clear 400.
-fn bool_flag(raw: &str) -> Result<bool, ApiError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "0" | "false" | "no" | "off" => Ok(false),
-        "1" | "true" | "yes" | "on" => Ok(true),
-        other => Err(ApiError::new(400, format!("invalid boolean flag: {other}"))),
+/// Absent is false; present-but-empty is an error.
+#[allow(clippy::result_large_err)]
+fn bool_flag(raw: &Option<String>) -> Result<bool, ApiError> {
+    match raw.as_deref().map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("0" | "false" | "no" | "off") => Ok(false),
+        Some("1" | "true" | "yes" | "on") => Ok(true),
+        Some("") => Err(ApiError::new(400, "empty boolean flag")),
+        Some(other) => Err(ApiError::new(400, format!("invalid boolean flag: {other}"))),
+    }
+}
+
+/// Presence-aware form: absent is `None`, an explicit falsey
+/// spelling is `Some(false)` — the difference between "no opinion"
+/// and "`redacted=0`, I mean it". Present-but-empty is an error.
+#[allow(clippy::result_large_err)]
+fn bool_flag_opt(raw: &Option<String>) -> Result<Option<bool>, ApiError> {
+    if raw.is_none() {
+        Ok(None)
+    } else {
+        bool_flag(raw).map(Some)
     }
 }
 
@@ -307,6 +416,7 @@ fn new_snapshot_id(created_at_ms: u128) -> String {
     format!("omniroute-backup-{stamp}-{short}.json")
 }
 
+#[allow(clippy::result_large_err)]
 fn load_snapshot(data_dir: &Path, id: &str) -> Result<Backup, ApiError> {
     let id = sanitize_id(id)?;
     let path = snapshot_path(data_dir, &id);
@@ -322,6 +432,7 @@ fn load_snapshot(data_dir: &Path, id: &str) -> Result<Backup, ApiError> {
 
 /// A snapshot id is a file name; accept only the shape we produce so a path
 /// traversal (`../../etc/passwd`) cannot reach outside the backups dir.
+#[allow(clippy::result_large_err)]
 fn sanitize_id(id: &str) -> Result<String, ApiError> {
     if id.is_empty()
         || id.len() > 160
@@ -375,6 +486,7 @@ fn prune_snapshots(data_dir: &Path, keep: usize) -> Vec<String> {
     removed
 }
 
+#[allow(clippy::result_large_err)]
 fn write_snapshot(data_dir: &Path, backup: &Backup) -> Result<Snapshot, ApiError> {
     let dir = snapshot_dir(data_dir);
     std::fs::create_dir_all(&dir).map_err(|e| ApiError::new(500, format!("create backups dir: {e}")))?;
@@ -477,6 +589,7 @@ fn list_snapshots_detailed(data_dir: &Path) -> (Vec<Snapshot>, Vec<InvalidSnapsh
 /// Operator gate: session token only (see `auth::require_operator`).
 /// Backup reads/replaces every provider credential, so admin API keys
 /// and the master key are deliberately excluded.
+#[allow(clippy::result_large_err)]
 fn require_operator(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -497,6 +610,7 @@ fn require_operator(
 struct ApplyGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
 impl ApplyGuard {
+    #[allow(clippy::result_large_err)]
     fn acquire(
         gate: &std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Self, ApiError> {
@@ -531,9 +645,11 @@ fn no_store(mut resp: Response) -> Response {
 // ── handlers ──────────────────────────────────────────────────────────────
 
 /// `GET /v1/backup` — list stored snapshots.
+#[allow(clippy::result_large_err)]
 pub async fn list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(_q): Query<EmptyQuery>,
 ) -> Result<Json<SnapshotList>, ApiError> {
     require_operator(&state, &headers)?;
     let (snapshots, invalid_snapshots) = list_snapshots_detailed(&state.config.data_dir);
@@ -549,6 +665,7 @@ pub async fn list(
 }
 
 /// `PUT /v1/backup?full=1` — create a snapshot now.
+#[allow(clippy::result_large_err)]
 pub async fn create(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -580,6 +697,7 @@ pub async fn create(
 /// A backup download response. Always `Cache-Control: no-store`: a full
 /// export (or a full snapshot) carries every credential the gateway holds,
 /// and no cache between here and the operator's disk may keep a copy.
+#[allow(clippy::result_large_err)]
 fn download_response(backup: &Backup) -> Result<Response, ApiError> {
     let text = serde_json::to_string_pretty(backup)
         .map_err(|e| ApiError::new(500, format!("serialize backup: {e}")))?;
@@ -605,6 +723,7 @@ fn download_response(backup: &Backup) -> Result<Response, ApiError> {
 
 /// `GET /v1/backup/export?full=1&documents=settings.json,combos.json` —
 /// download the current state as JSON, optionally only the named documents.
+#[allow(clippy::result_large_err)]
 pub async fn export_current(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -659,6 +778,7 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
+#[allow(clippy::result_large_err)]
 async fn stream_upload_for(
     data_dir: &Path,
     headers: &HeaderMap,
@@ -736,6 +856,7 @@ async fn stream_upload_for(
     Ok(upload)
 }
 
+#[allow(clippy::result_large_err)]
 fn storage_secrets(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
     let mut secrets: Vec<String> = Vec::new();
     if let Some(key) = headers
@@ -772,6 +893,7 @@ fn storage_secrets(headers: &HeaderMap) -> Result<Vec<String>, ApiError> {
     Ok(secrets)
 }
 
+#[allow(clippy::result_large_err)]
 async fn sqlite_restore(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -780,15 +902,20 @@ async fn sqlite_restore(
     dry_run: bool,
     guard: Option<ApplyGuard>,
 ) -> Result<Response, ApiError> {
+    q.reject_json_only_flags()?;
     let allow_without = bool_flag(&q.allow_without_credentials)?;
-    let mode = crate::server::sqlite_import::ImportMode::parse(&q.mode).map_err(bad_request)?;
-    let categories = if q.categories.trim().is_empty() {
-        None
-    } else {
-        Some(
-            crate::server::sqlite_import::ImportCategory::parse(&q.categories)
+    reject_empty_flag("mode", &q.mode)?;
+    reject_empty_flag("categories", &q.categories)?;
+    let mode = crate::server::sqlite_import::ImportMode::parse(
+        q.mode.as_deref().unwrap_or_default(),
+    )
+    .map_err(bad_request)?;
+    let categories = match &q.categories {
+        None => None,
+        Some(raw) => Some(
+            crate::server::sqlite_import::ImportCategory::parse(raw)
                 .map_err(bad_request)?,
-        )
+        ),
     };
     let secrets = storage_secrets(headers)?;
     let pre_restore_snapshot_id = if dry_run {
@@ -864,6 +991,7 @@ async fn sqlite_restore(
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn json_upload_bytes(upload: &UploadTemp) -> Result<Vec<u8>, ApiError> {
     const MAX_JSON_BYTES: u64 = backup::MAX_UPLOAD_BYTES as u64;
     if upload.bytes > MAX_JSON_BYTES {
@@ -880,6 +1008,7 @@ fn json_upload_bytes(upload: &UploadTemp) -> Result<Vec<u8>, ApiError> {
 /// `POST /v1/backup/inspect` — validate an upload and summarise it;
 /// writes nothing. Format is detected by magic: a SQLite database gets a
 /// dry-run import report, anything else is parsed as a JSON backup.
+#[allow(clippy::result_large_err)]
 pub async fn inspect(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -887,16 +1016,30 @@ pub async fn inspect(
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
+    // Inspect never writes: an explicit dry_run=0 asks for an apply
+    // this endpoint cannot do, so it is refused by name.
+    if bool_flag_opt(&q.dry_run)? == Some(false) {
+        return Err(ApiError::new(
+            400,
+            "inspect is preview-only; dry_run=0 cannot apply here, use POST /v1/backup/restore",
+        ));
+    }
     let upload = stream_upload_for(&state.config.data_dir, &headers, body, true).await?;
     if upload.is_sqlite() {
         return sqlite_restore(&state, &headers, &q, upload, true, None).await;
     }
+    q.reject_sqlite_only_flags()?;
     let bytes = json_upload_bytes(&upload)?;
-    let parsed = backup::parse_upload(&bytes).map_err(bad_request)?;
-    backup::validate_backup(&parsed, q.allow_redacted()?).map_err(bad_request)?;
+    // documents= narrows the inspected backup exactly like a
+    // selective restore would, instead of being ignored (Eli major).
+    let parsed = select_documents(backup::parse_upload(&bytes).map_err(bad_request)?, &q)?;
+    let preview = backup::preview_backup(&parsed, q.allow_redacted()?).map_err(bad_request)?;
     let mut value = serde_json::to_value(parsed.summary())
         .map_err(|e| internal(format_args!("serialize summary: {e}")))?;
     value["format"] = serde_json::json!("json");
+    value["would_write"] = serde_json::json!(preview.would_write);
+    value["would_delete"] = serde_json::json!(preview.would_delete);
+    value["warnings"] = serde_json::json!(preview.warnings);
     Ok(no_store(axum::response::IntoResponse::into_response(Json(value))))
 }
 
@@ -1005,6 +1148,7 @@ fn report_json(r: &RestoreReport) -> serde_json::Value {
 /// One endpoint, format detected by magic: JSON backup documents, or a
 /// TypeScript `storage.sqlite` (streamed to disk, config tables only,
 /// `mode=merge|replace`, credentials via storage-key headers).
+#[allow(clippy::result_large_err)]
 pub async fn restore_upload(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1038,6 +1182,7 @@ pub async fn restore_upload(
         return sqlite_restore(&state, &headers, &q, upload, dry_run, guard).await;
     }
     let _guard = guard;
+    q.reject_sqlite_only_flags()?;
     let bytes = json_upload_bytes(&upload)?;
     let backup = select_documents(
         backup::parse_upload(&bytes).map_err(bad_request)?,
@@ -1045,8 +1190,8 @@ pub async fn restore_upload(
     )?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
-        let would_restore =
-            backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
+        let preview =
+            backup::preview_backup(&backup, allow_redacted).map_err(bad_request)?;
         return Ok(no_store(axum::response::IntoResponse::into_response(Json(
             serde_json::json!({
                 "format": "json",
@@ -1054,9 +1199,11 @@ pub async fn restore_upload(
                 "would_restore": backup.mode,
                 "format_version": backup.format_version,
                 "created_at_ms": backup.created_at_ms,
-                "documents": would_restore.len(),
-                "would_write": would_restore,
-                "history_db_pending_restart": backup.history_db.is_some(),
+                "documents": preview.would_write.len(),
+                "would_write": preview.would_write,
+                "would_delete": preview.would_delete,
+                "warnings": preview.warnings,
+                "history_db_pending_restart": backup.history_change_pending_restart(),
                 "omissions": backup.omissions(),
             }),
         ))));
@@ -1065,9 +1212,14 @@ pub async fn restore_upload(
     // then snapshot live state before overwriting it.
     backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
     let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
+    // Hold the stale-writer gate across restore + reload so a
+    // debounced aggregates/anchors saver cannot resurrect
+    // pre-restore counters over the restored documents.
+    let _writer_gate = backup::restore_writer_gate();
     let report = backup::restore_with_session_file(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file))
         .map_err(bad_request)?;
     reload_after_restore(&state);
+    drop(_writer_gate);
     state.audit(
         "backup.restore",
         format!("format=json mode={}", backup.mode),
@@ -1085,6 +1237,7 @@ pub async fn restore_upload(
 }
 
 /// `POST /v1/backup/{id}/restore` — restore a stored snapshot.
+#[allow(clippy::result_large_err)]
 pub async fn restore_saved(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1092,29 +1245,34 @@ pub async fn restore_saved(
     Query(q): Query<RestoreQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     require_operator(&state, &headers)?;
+    q.reject_sqlite_only_flags()?;
     let backup = select_documents(load_snapshot(&state.config.data_dir, &id)?, &q)?;
     let dry_run = q.dry_run()?;
     let allow_redacted = q.allow_redacted()?;
     if dry_run {
-        let would_write =
-            backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
+        let preview =
+            backup::preview_backup(&backup, allow_redacted).map_err(bad_request)?;
         return Ok(Json(serde_json::json!({
             "dry_run": true,
             "id": id,
             "mode": backup.mode,
             "created_at_ms": backup.created_at_ms,
-            "documents": would_write.len(),
-            "would_write": would_write,
-            "history_db_pending_restart": backup.history_db.is_some(),
+            "documents": preview.would_write.len(),
+            "would_write": preview.would_write,
+            "would_delete": preview.would_delete,
+            "warnings": preview.warnings,
+            "history_db_pending_restart": backup.history_change_pending_restart(),
             "omissions": backup.omissions(),
         })));
     }
     let _guard = ApplyGuard::acquire(&state.backup_apply)?;
     backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
     let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
+    let _writer_gate = backup::restore_writer_gate();
     let report = backup::restore_with_session_file(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file))
         .map_err(bad_request)?;
     reload_after_restore(&state);
+    drop(_writer_gate);
     state.audit(
         "backup.restore",
         format!("format=snapshot id={id} mode={}", backup.mode),
@@ -1134,6 +1292,7 @@ pub async fn restore_saved(
 ///
 /// `/v1/backup/{id}/restore` is registered separately above and is not caught
 /// here, so the extra segment keeps the two verbs unambiguous.
+#[allow(clippy::result_large_err)]
 pub async fn get_snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1148,24 +1307,32 @@ pub async fn get_snapshot(
     // `full=` is meaningless for a stored snapshot (its mode was fixed at
     // creation); a mismatched request fails closed instead of implying
     // redaction or elevation that did not happen.
-    let full = q.full_redacted()?;
-    if full && backup.is_redacted() {
-        return Err(ApiError::new(
-            400,
-            "this snapshot was stored redacted; full=1 cannot unmask it",
-        ));
-    }
-    // A full snapshot is every credential in one click: require the
-    // explicit full=1 confirmation, or serve the redacted rendering.
-    let backup = if q.redacted()? {
-        backup.redacted_copy().map_err(bad_request)?
-    } else if !backup.is_redacted() && !full {
-        return Err(ApiError::new(
-            400,
-            "this snapshot contains full secrets; pass full=1 to confirm, or redacted=1 for a masked copy",
-        ));
-    } else {
-        backup
+    // Presence-aware: redacted=0 / full=1 asks for the stored full
+    // snapshot (refused when it was stored redacted — it cannot be
+    // unmasked); redacted=1 / full=0 asks for a masked copy; no flag
+    // serves a redacted snapshot as-is and refuses a full one, since
+    // a full snapshot is every credential in one click.
+    let backup = match q.requested_full()? {
+        Some(true) => {
+            if backup.is_redacted() {
+                return Err(ApiError::new(
+                    400,
+                    "this snapshot was stored redacted; full=1/redacted=0 cannot unmask it",
+                ));
+            }
+            backup
+        }
+        Some(false) => backup.redacted_copy().map_err(bad_request)?,
+        None => {
+            if backup.is_redacted() {
+                backup
+            } else {
+                return Err(ApiError::new(
+                    400,
+                    "this snapshot contains full secrets; pass full=1 to confirm, or redacted=1 for a masked copy",
+                ));
+            }
+        }
     };
     let backup = match q.documents()? {
         Some(documents) => backup.filtered(&documents).map_err(bad_request)?,
@@ -1176,6 +1343,7 @@ pub async fn get_snapshot(
 }
 
 /// `DELETE /v1/backup/{id}?force=1` — delete a snapshot.
+#[allow(clippy::result_large_err)]
 pub async fn delete_snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1205,6 +1373,7 @@ pub async fn delete_snapshot(
 
 /// Legacy alias for the unified restore endpoint; format detection makes
 /// the dedicated route unnecessary, but old clients keep working.
+#[allow(clippy::result_large_err)]
 pub async fn import_sqlite(
     state: State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1222,9 +1391,11 @@ pub async fn import_sqlite(
 /// exercise the whole path without touching the live data directory.
 /// `GET /v1/backup/import-progress` — live phase/rows for the import
 /// the dashboard is waiting on (polled while apply is in flight).
+#[allow(clippy::result_large_err)]
 pub async fn import_progress(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    Query(_q): Query<EmptyQuery>,
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
     let progress = crate::server::sqlite_import::import_progress();
@@ -1353,5 +1524,117 @@ mod backups_dir_mode_tests {
         write_snapshot(dir.path(), &backup).unwrap();
         let mode = std::fs::metadata(&backups).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o770, "backups dir must be owner+group only");
+    }
+}
+
+#[cfg(test)]
+mod flag_inventory_tests {
+    use super::{FullQuery, RestoreQuery};
+
+    fn full_query(full: &str, redacted: &str) -> FullQuery {
+        // "" in this helper means the flag is absent.
+        let present = |v: &str| (!v.is_empty()).then(|| v.to_string());
+        FullQuery {
+            full: present(full),
+            redacted: present(redacted),
+            documents: None,
+            docs: None,
+        }
+    }
+
+    #[test]
+    fn redacted_zero_is_a_full_request_not_an_ignored_flag() {
+        assert_eq!(full_query("", "").requested_full().unwrap(), None);
+        assert!(
+            !full_query("", "").full_redacted().unwrap(),
+            "default redacted"
+        );
+        assert!(full_query("1", "").full_redacted().unwrap());
+        assert!(!full_query("0", "").full_redacted().unwrap());
+        assert!(!full_query("", "1").full_redacted().unwrap());
+        assert!(
+            full_query("", "0").full_redacted().unwrap(),
+            "redacted=0 means full"
+        );
+        assert!(full_query("1", "0").full_redacted().unwrap());
+        assert!(!full_query("0", "1").full_redacted().unwrap());
+        assert!(full_query("1", "1").requested_full().is_err());
+        assert!(full_query("0", "0").requested_full().is_err());
+        assert!(full_query("maybe", "").requested_full().is_err());
+    }
+
+    #[test]
+    fn sqlite_and_json_flags_reject_on_the_wrong_format() {
+        let json_with_mode = RestoreQuery {
+            mode: Some("replace".into()),
+            ..Default::default()
+        };
+        assert!(json_with_mode.reject_sqlite_only_flags().is_err());
+        let json_with_categories = RestoreQuery {
+            categories: Some("combos".into()),
+            ..Default::default()
+        };
+        assert!(json_with_categories.reject_sqlite_only_flags().is_err());
+        let json_with_allow_without = RestoreQuery {
+            allow_without_credentials: Some("1".into()),
+            ..Default::default()
+        };
+        assert!(json_with_allow_without.reject_sqlite_only_flags().is_err());
+        // Default-equivalent spellings stay accepted.
+        let json_plain = RestoreQuery {
+            allow_without_credentials: Some("0".into()),
+            ..Default::default()
+        };
+        assert!(json_plain.reject_sqlite_only_flags().is_ok());
+        let sqlite_with_documents = RestoreQuery {
+            documents: Some("combos.json".into()),
+            ..Default::default()
+        };
+        assert!(sqlite_with_documents.reject_json_only_flags().is_err());
+        let sqlite_with_allow_redacted = RestoreQuery {
+            allow_redacted: Some("1".into()),
+            ..Default::default()
+        };
+        assert!(sqlite_with_allow_redacted.reject_json_only_flags().is_err());
+        assert!(RestoreQuery::default().reject_json_only_flags().is_ok());
+    }
+    #[test]
+    fn present_but_empty_flags_are_rejected_not_defaulted() {
+        // `?full=` / `?allow_redacted=` / `?mode=` used to read as
+        // absent/false; each is a 400 now.
+        let empty_full = FullQuery {
+            full: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(empty_full.requested_full().is_err());
+        let empty_redacted = FullQuery {
+            redacted: Some(" ".into()),
+            ..Default::default()
+        };
+        assert!(empty_redacted.requested_full().is_err());
+        let empty_allow = RestoreQuery {
+            allow_redacted: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(empty_allow.allow_redacted().is_err());
+        assert!(empty_allow.reject_json_only_flags().is_err());
+        let empty_mode = RestoreQuery {
+            mode: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(empty_mode.reject_sqlite_only_flags().is_err());
+        let empty_categories = RestoreQuery {
+            categories: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(empty_categories.reject_sqlite_only_flags().is_err());
+        let empty_dry = RestoreQuery {
+            dry_run: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(empty_dry.dry_run().is_err());
+        // Absent still defaults.
+        assert!(!RestoreQuery::default().allow_redacted().unwrap());
+        assert_eq!(FullQuery::default().requested_full().unwrap(), None);
     }
 }

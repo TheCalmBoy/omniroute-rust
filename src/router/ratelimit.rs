@@ -1053,10 +1053,18 @@ impl SmartRateLimiter {
 
     pub fn reload(&self, data_dir: &std::path::Path) {
         let fresh = Self::new(Some(data_dir));
-        let written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
         let mut inner = self.lock();
         let mut fresh_inner = fresh.lock();
-        fresh_inner.save_seq = *written;
+        // Invalidate every snapshot taken before the reload: an
+        // in-flight finish_save holding a pre-restore snapshot must
+        // find its seq already written and drop it, not land it
+        // over the restored file. (Resetting save_seq to the old
+        // written value let the next save reuse the in-flight seq,
+        // so whichever landed second won.)
+        let invalidated = (*written).max(inner.save_seq);
+        *written = invalidated;
+        fresh_inner.save_seq = invalidated;
         fresh_inner.dirty = false;
         *inner = std::mem::take(&mut fresh_inner);
         drop(inner);
@@ -1134,6 +1142,15 @@ impl SmartRateLimiter {
         if seq <= *written {
             return;
         }
+        // A restore + reload owns the file: skip (staying dirty so
+        // the next save snapshots the reloaded state; if the reload
+        // already replaced the state, its seq invalidation drops
+        // this snapshot anyway).
+        let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+            drop(written);
+            self.lock().dirty = true;
+            return;
+        };
         // write_secret_file: unique tmp + fsync + rename + dir fsync.
         if crate::write_secret_file(&path, &text).is_ok() {
             *written = seq;
@@ -3605,5 +3622,25 @@ mod roxy3_tests {
         assert_eq!(parse_duration_ms("1w"), Some(604_800_000));
         assert!(parse_iso8601_ms("2026-01-01T00:00:00z").is_some());
         assert!(parse_iso8601_ms("2026-13-01T00:00:00Z").is_none());
+    }
+    #[test]
+    fn reload_invalidates_an_in_flight_pre_restore_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SmartRateLimiter::new(Some(dir.path()));
+        let pending = {
+            let mut inner = store.lock();
+            inner.dirty = true;
+            store.maybe_save(&mut inner, 1_000, true)
+        };
+        assert!(pending.is_some());
+        let restored = r#"{"estimates":{},"cooldowns":{},"usage":{}}"#;
+        std::fs::write(dir.path().join(FILE_NAME), restored).unwrap();
+        store.reload(dir.path());
+        store.finish_save(pending);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap(),
+            restored,
+            "stale snapshot must not land over the restored file"
+        );
     }
 }

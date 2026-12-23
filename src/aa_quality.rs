@@ -615,6 +615,11 @@ fn save_budget(data_dir: &Path, budget: &Budget) -> std::io::Result<()> {
 /// Reserve one upstream request against today's cap. Errors when the cap
 /// is spent; the caller must not issue the request then.
 fn reserve_request(data_dir: &Path) -> Result<(), String> {
+    // Gate across the load-modify-save: a budget loaded before a
+    // restore must not be written back over the restored file.
+    let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+        return Err("backup restore in progress; keeping the cached snapshot".to_string());
+    };
     let now = now_ms();
     let today = utc_day(now);
     let mut budget = load_budget(data_dir);
@@ -634,6 +639,9 @@ fn reserve_request(data_dir: &Path) -> Result<(), String> {
 }
 
 fn record_outcome(data_dir: &Path, error: Option<String>) {
+    let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+        return;
+    };
     let mut budget = load_budget(data_dir);
     budget.last_error = error;
     if let Err(error) = save_budget(data_dir, &budget) {

@@ -731,6 +731,34 @@ pub fn lane_credentials(
     now: u128,
     session_seed: &str,
 ) -> Vec<LaneCredential> {
+    lane_credentials_inner(state, provider, model, mode, now, session_seed, false)
+}
+
+/// The lane plan lane-truth surfaces judge: exactly the credentials
+/// dispatch may use (opt-in is the caller's gate; mode, designated
+/// accounts and consent suspension apply here), including designated
+/// accounts the circuit store currently cools — dispatch filters
+/// those at draw time, but a skip/health verdict must name the
+/// cooldown, not pretend the lane does not exist.
+pub fn lane_plan_credentials(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    mode: CredentialMode,
+    now: u128,
+) -> Vec<LaneCredential> {
+    lane_credentials_inner(state, provider, model, mode, now, "", true)
+}
+
+fn lane_credentials_inner(
+    state: &AppState,
+    provider: &str,
+    model: &str,
+    mode: CredentialMode,
+    now: u128,
+    session_seed: &str,
+    include_cooling: bool,
+) -> Vec<LaneCredential> {
     let mut out: Vec<LaneCredential> = Vec::new();
     // A workspace that refused the keyed free endpoint (the "Allow free
     // endpoints" opt-in) is served anonymously until that observation expires:
@@ -754,13 +782,14 @@ pub fn lane_credentials(
                 continue;
             };
             let circuit_key = account.circuit_key(provider);
-            if state.circuits.cooldown_remaining_ms(&circuit_key) > 0 {
+            if !include_cooling && state.circuits.cooldown_remaining_ms(&circuit_key) > 0 {
                 continue;
             }
-            if state
-                .circuits
-                .account_model_cooldown_remaining_ms(provider, model, &circuit_key)
-                > 0
+            if !include_cooling
+                && state
+                    .circuits
+                    .account_model_cooldown_remaining_ms(provider, model, &circuit_key)
+                    > 0
             {
                 continue;
             }
@@ -806,9 +835,21 @@ pub fn lane_credentials(
             }
         }
     }
-    // The anonymous credential is always the last resort — also in `Key` and
-    // `Auto`: the lane accepts it with the same request shape, and it may have
-    // its own budget while the account pool is exhausted.
+    // The anonymous credential is the last resort in `Auto`/`Public`:
+    // the lane accepts it with the same request shape, and it may have
+    // its own budget while the account pool is exhausted. `Key` mode
+    // never falls back to it while a designated free account exists
+    // (its documented contract); the one exception is a consent
+    // suspension, where the keyed path is refused upstream and
+    // anonymous is the only lane left.
+    let anonymous_allowed = mode != CredentialMode::Key
+        || free_lane_accounts(state).is_empty()
+        || crate::opencode_free::consent_gate_active(now);
+    if !anonymous_allowed {
+        out.extend(accounts_proxied);
+        out.extend(accounts_direct);
+        return out;
+    }
     //
     // Its egress comes from the anonymous proxy pool: one candidate per exit,
     // ordered by the conversation's stable start index and capped so a single
@@ -850,6 +891,99 @@ pub fn lane_credentials(
     out.extend(accounts_direct);
     out.extend(anonymous_direct);
     out
+}
+
+/// Read-only budget verdict for one bucket, mirroring [`begin`]:
+/// `None` = dispatchable now (including a due half-open probe),
+/// `Some((wait_ms, reason))` = blocked, wait 0 only for saturation
+/// (a slot frees when a request finishes; no reset instant exists).
+/// Lane-truth surfaces (skip reason, health, Retry-After, ordering)
+/// judge this instead of assuming every planned credential serves.
+/// Never mutates: no bucket is created and no window rolled over —
+/// a stale window reads as the fresh window dispatch would open.
+pub fn bucket_wait(bucket: &str, limits: &BudgetLimits, now: u128) -> Option<(u128, &'static str)> {
+    let guard = shared().read().unwrap_or_else(|e| e.into_inner());
+    let state = &*guard;
+    let fresh_window = state.file.window != window_day(now);
+    let egress = bucket_egress(bucket);
+    let (exit_scope, exit_cooldown, last_probe) = if fresh_window {
+        (BucketScope::Unknown, 0, 0)
+    } else {
+        match egress {
+            None => (state.file.scope, 0, state.file.last_probe_ms),
+            Some(label) => state
+                .file
+                .exits
+                .get(label)
+                .map(|exit| (exit.scope, exit.cooldown_until_ms, exit.last_probe_ms))
+                .unwrap_or((BucketScope::Unknown, 0, 0)),
+        }
+    };
+    if exit_scope == BucketScope::Egress
+        && last_probe > 0
+        && now.saturating_sub(last_probe) < EGRESS_RECHECK_INTERVAL_MS
+    {
+        // Earliest freeing is the half-open probe, not the window.
+        let probe_wait = last_probe
+            .saturating_add(EGRESS_RECHECK_INTERVAL_MS)
+            .saturating_sub(now);
+        return Some((
+            probe_wait.min(window_reset_at(now).saturating_sub(now)),
+            "free-lane-budget",
+        ));
+    }
+    if exit_cooldown > now {
+        return Some((exit_cooldown - now, "free-lane-egress-cooldown"));
+    }
+    // A due half-open probe is dispatchable: begin lifts the bucket
+    // cooldown for exactly one credential, so lane truth must not
+    // report the parked window while that probe may run.
+    let egress_probe_due = exit_scope == BucketScope::Egress
+        && (last_probe == 0
+            || now.saturating_sub(last_probe) >= EGRESS_RECHECK_INTERVAL_MS);
+    if egress_probe_due {
+        let in_flight = state.in_flight.get(bucket).copied().unwrap_or(0);
+        if limits.max_in_flight > 0 && in_flight >= limits.max_in_flight as u64 {
+            return Some((0, "free-lane-saturated"));
+        }
+        return None;
+    }
+    if let Some(row) = state.file.buckets.get(bucket) {
+        if row.cooldown_until_ms > now {
+            let probe_due = last_probe > 0
+                && now.saturating_sub(last_probe) >= EGRESS_RECHECK_INTERVAL_MS;
+            if !probe_due {
+                let mut wait = row.cooldown_until_ms - now;
+                if last_probe > 0 {
+                    wait = wait.min(
+                        last_probe
+                            .saturating_add(EGRESS_RECHECK_INTERVAL_MS)
+                            .saturating_sub(now),
+                    );
+                }
+                return Some((wait, "free-lane-budget"));
+            }
+        } else if !fresh_window {
+            // Learned ceiling as dispatch would refresh it: a stale
+            // lesson raised past the configured ceiling no longer binds.
+            let configured = limits.limit_for(bucket);
+            let mut probe_row = row.clone();
+            refresh_learned(&mut probe_row, configured, now, limits.learned_limit_ttl_ms);
+            if probe_row.exhausted(configured) {
+                let reset = if row.reset_at_ms > now {
+                    row.reset_at_ms
+                } else {
+                    window_reset_at(now)
+                };
+                return Some((reset.saturating_sub(now), "free-lane-budget"));
+            }
+        }
+    }
+    let in_flight = state.in_flight.get(bucket).copied().unwrap_or(0);
+    if limits.max_in_flight > 0 && in_flight >= limits.max_in_flight as u64 {
+        return Some((0, "free-lane-saturated"));
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -1945,6 +2079,9 @@ pub fn snapshot(now: u128, limits: &BudgetLimits) -> BudgetSnapshot {
 pub fn bootstrap(data_dir: &Path) -> usize {
     let path = data_dir.join(BUDGET_FILE);
     let Ok(text) = std::fs::read_to_string(&path) else {
+        // Missing after a restore deleted it: clear live counters
+        // too, or the saver rewrites the pre-restore budget.
+        reset();
         return 0;
     };
     let Ok(file) = serde_json::from_str::<BudgetFile>(&text) else {
@@ -1960,6 +2097,7 @@ pub fn bootstrap(data_dir: &Path) -> usize {
             quarantined = quarantined.as_ref().map(|q| q.display().to_string()),
             "opencode free lane: budget file is corrupt; quarantined, starting a fresh window"
         );
+        reset();
         return 0;
     };
     let count = file.buckets.len();
@@ -1981,6 +2119,15 @@ pub fn save_disk(data_dir: &Path) -> std::io::Result<()> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // A restore + reload owns the budget file: skip rather than
+    // land pre-restore counters over it. Dirty stays set; the
+    // next saver tick snapshots the reloaded state.
+    let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "budget save skipped: backup restore in progress",
+        ));
+    };
     let file = with_state(|state| {
         state.dirty = false;
         state.file.clone()
@@ -2864,12 +3011,76 @@ mod tests {
             );
             assert!(creds.iter().any(|c| c.secret == "sk-free"));
         }
+        // Key mode never falls back to anonymous while a designated
+        // account exists; Auto keeps it as the last resort.
+        let keyed = lane_credentials(
+            &state,
+            "opencode-zen",
+            "m-free",
+            CredentialMode::Key,
+            1_000,
+            "seed",
+        );
+        assert!(
+            keyed.iter().all(|c| !c.anonymous),
+            "key mode leaked the anonymous credential"
+        );
+        let auto = lane_credentials(
+            &state,
+            "opencode-zen",
+            "m-free",
+            CredentialMode::Auto,
+            1_000,
+            "seed",
+        );
+        assert!(auto.iter().any(|c| c.anonymous));
+        let public = lane_credentials(
+            &state,
+            "opencode-zen",
+            "m-free",
+            CredentialMode::Public,
+            1_000,
+            "seed",
+        );
+        assert!(
+            public.iter().all(|c| c.anonymous),
+            "public mode must ignore the account pool"
+        );
     }
 
     /// A saturated pool clears in seconds; a spent budget clears at the UTC-day
     /// rollover. Sharing one code let callers that give up on a spent budget
     /// also park a lane that is merely busy, so the producer must keep them
     /// apart.
+    #[test]
+    fn bucket_wait_mirrors_begin_without_mutating() {
+        let _guard = serial();
+        let now = midday();
+        let mut lim = limits();
+        lim.per_account = 1;
+        lim.max_in_flight = 1;
+        let credential = LaneCredential {
+            bucket: "conn:bucket-wait-test".to_string(),
+            secret: "sk-test".to_string(),
+            account: None,
+            anonymous: false,
+            egress: Egress::Direct,
+        };
+        assert_eq!(bucket_wait(&credential.bucket, &lim, now), None);
+        // A read creates no bucket.
+        assert!(snapshot(now, &lim).buckets.is_empty());
+        let Begin::Ready(_, guard) = begin(std::slice::from_ref(&credential), &lim, &[], now)
+        else {
+            panic!("first dispatch must reserve");
+        };
+        // In flight at cap and budget spent: exhausted names the
+        // reset (the longer truth), not saturation.
+        let wait = bucket_wait(&credential.bucket, &lim, now).expect("spent bucket waits");
+        assert_eq!(wait.1, "free-lane-budget");
+        assert!(wait.0 > 0);
+        drop(guard);
+    }
+
     #[test]
     fn saturation_and_exhaustion_are_distinguishable() {
         let spent = quota_error(&Exhaustion {
@@ -3212,5 +3423,25 @@ mod tests {
         assert_eq!(snapshot.egresses.len(), 1, "{:?}", snapshot.egresses);
         assert_eq!(snapshot.egresses[0].label, "direct");
         assert_eq!(snapshot.egresses[0].mode, "direct");
+    }
+    #[test]
+    fn bootstrap_clears_live_counters_when_the_file_is_gone() {
+        let _guard = serial();
+        let dir = tempfile::tempdir().unwrap();
+        // Seed a bucket on disk, load it, then delete the file
+        // (restore deleted it) and bootstrap again.
+        std::fs::write(
+            dir.path().join(BUDGET_FILE),
+            serde_json::json!({"buckets": {"public": {"used": 7}}}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(bootstrap(dir.path()), 1);
+        std::fs::remove_file(dir.path().join(BUDGET_FILE)).unwrap();
+        assert_eq!(bootstrap(dir.path()), 0);
+        assert_eq!(
+            with_state(|state| state.file.buckets.len()),
+            0,
+            "pre-restore budget counters retained"
+        );
     }
 }

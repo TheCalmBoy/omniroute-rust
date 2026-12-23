@@ -124,6 +124,8 @@ class GenerateSbomTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             lock = pathlib.Path(tmp) / "Cargo.lock"
             lock.write_text(FIXTURE)
+            recipe = pathlib.Path(tmp) / "PKGBUILD"
+            recipe.write_text("depends=('glibc' 'gcc-libs')\n")
             out = pathlib.Path(tmp) / "sbom.cdx.json"
             ok = subprocess.run(
                 [
@@ -135,6 +137,8 @@ class GenerateSbomTest(unittest.TestCase):
                     "app",
                     "--version",
                     "0.1.0",
+                    "--pkgbuild",
+                    str(recipe),
                     "--output",
                     str(out),
                 ],
@@ -154,18 +158,104 @@ class GenerateSbomTest(unittest.TestCase):
                     "app",
                     "--version",
                     "0.1.0",
+                    "--pkgbuild",
+                    str(recipe),
                 ],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(bad.returncode, 2)
+            # Gateway SBOM without font/vendored contract fails closed.
+            gateway = subprocess.run(
+                [
+                    sys.executable,
+                    str(HERE / "generate_sbom.py"),
+                    "--lock",
+                    str(lock),
+                    "--name",
+                    "omniroute-rust",
+                    "--version",
+                    "0.1.0",
+                    "--pkgbuild",
+                    str(recipe),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(gateway.returncode, 2)
+            self.assertIn("--font-file", gateway.stderr)
 
     def test_scope_discloses_system_libs_and_root_purl(self):
-        doc = self.build()
+        doc = sbom.build_sbom(
+            sbom.parse_lock(FIXTURE),
+            "app",
+            "0.1.0",
+            system_libs=["glibc", "gcc-libs"],
+        )
         props = {p["name"]: p["value"] for p in doc["metadata"]["properties"]}
-        self.assertIn("not-components", props["omniroute:system-libraries"])
+        self.assertIn(
+            "pkgbuild-depends=glibc,gcc-libs",
+            props["omniroute:system-libraries"],
+        )
         self.assertIn("not-published-on-crates-io", props["omniroute:root-purl"])
         self.assertIn("not-included", props["omniroute:vendored-js"])
+        self.assertIn("not-included", props["omniroute:embedded-font"])
+
+    def test_pkgbuild_depends_are_the_system_lib_source(self):
+        gui_recipe = """
+pkgname=omniroute-rust-gui
+depends=('webkit2gtk-4.1' 'gtk3' 'glib2' 'cairo'
+         'gdk-pixbuf2' 'libayatana-appindicator' 'dbus' 'libsoup3'
+         'gcc-libs' 'glibc' 'hicolor-icon-theme' "omniroute=$pkgver-$pkgrel")
+makedepends=('rustup')
+"""
+        self.assertEqual(
+            sbom.system_libraries(gui_recipe),
+            [
+                "webkit2gtk-4.1",
+                "gtk3",
+                "glib2",
+                "cairo",
+                "gdk-pixbuf2",
+                "libayatana-appindicator",
+                "dbus",
+                "libsoup3",
+                "gcc-libs",
+                "glibc",
+                "hicolor-icon-theme",
+            ],
+        )
+        with self.assertRaises(sbom.SbomError):
+            sbom.system_libraries("pkgname=x\nmakedepends=('rust')\n")
+
+    def test_font_component_hash_pinned_no_invented_version(self):
+        repo_font = (
+            HERE.parent
+            / "src/server/dashboard_assets/fonts/material-symbols-outlined.woff2"
+        )
+        component = sbom.font_component(repo_font)
+        self.assertEqual(component["name"], "material-symbols-outlined")
+        self.assertEqual(
+            component["hashes"],
+            [{"alg": "SHA-256", "content": sbom.FONT_SHA256}],
+        )
+        self.assertNotIn("version", component)
+        doc = sbom.build_sbom(
+            sbom.parse_lock(FIXTURE),
+            "app",
+            "0.1.0",
+            font=component,
+            system_libs=["glibc"],
+        )
+        root = [d for d in doc["dependencies"] if d["ref"].endswith("app@0.1.0")][0]
+        self.assertIn(component["bom-ref"], root["dependsOn"])
+        props = {p["name"]: p["value"] for p in doc["metadata"]["properties"]}
+        self.assertIn("hash-pinned", props["omniroute:embedded-font"])
+        with tempfile.TemporaryDirectory() as tmp:
+            drifted = pathlib.Path(tmp) / "material-symbols-outlined.woff2"
+            drifted.write_bytes(b"not the pinned subset")
+            with self.assertRaises(sbom.SbomError):
+                sbom.font_component(drifted)
 
     def test_vendored_components_hash_verified(self):
         import hashlib
@@ -184,6 +274,13 @@ class GenerateSbomTest(unittest.TestCase):
             self.assertEqual(by_name["preact"]["version"], "11.3.0")
             self.assertEqual(by_name["htm"]["version"], "3.1.1")
             self.assertNotIn("version", by_name["preact-htm-binding"])
+            self.assertEqual(
+                by_name["preact"]["licenses"], [{"license": {"id": "MIT"}}]
+            )
+            self.assertEqual(
+                by_name["htm"]["licenses"],
+                [{"license": {"id": "Apache-2.0"}}],
+            )
             doc = sbom.build_sbom(
                 sbom.parse_lock(FIXTURE), "app", "0.1.0", vendored=components
             )
@@ -193,6 +290,59 @@ class GenerateSbomTest(unittest.TestCase):
             (base / "preact.mjs").write_bytes(b"tampered")
             with self.assertRaises(sbom.SbomError):
                 sbom.vendored_components(base)
+
+
+    def test_serial_hashes_full_content_not_just_refs(self):
+        base = self.build()
+        # Same refs, different checksum: serial must move.
+        tampered = self.build(FIXTURE.replace(CHECKSUM_A, CHECKSUM_B))
+        self.assertEqual(
+            [c["bom-ref"] for c in base["components"]],
+            [c["bom-ref"] for c in tampered["components"]],
+        )
+        self.assertNotEqual(base["serialNumber"], tampered["serialNumber"])
+        # Same refs/checksums, different scope property: serial moves.
+        scoped = sbom.build_sbom(
+            sbom.parse_lock(FIXTURE), "app", "0.1.0", system_libs=["glibc"]
+        )
+        self.assertNotEqual(base["serialNumber"], scoped["serialNumber"])
+        # Identical inputs: identical serial (deterministic).
+        self.assertEqual(base["serialNumber"], self.build()["serialNumber"])
+
+    def test_depends_parser_bash_semantics(self):
+        # Later assignment replaces, += appends (bash order).
+        self.assertEqual(
+            sbom.parse_pkgbuild_depends(
+                "depends=('glibc')\ndepends=('gcc-libs')\n"
+                "depends+=('dbus')\n"
+            ),
+            ["gcc-libs", "dbus"],
+        )
+        # ')' inside quotes and comments do not end the array.
+        self.assertEqual(
+            sbom.parse_pkgbuild_depends(
+                "depends=('glibc' # comment with ) paren\n"
+                "         \"omniroute=$pkgver-$pkgrel\")\n"
+            ),
+            ["glibc", "omniroute=$pkgver-$pkgrel"],
+        )
+        for bad in (
+            # Indented/function-local assignment makepkg would honor.
+            "depends=('glibc')\npackage() {\n  depends=('dbus')\n}\n",
+            # Command substitution / unquoted expansion.
+            "depends=('glibc' $(evil))\n",
+            'depends=("glibc" "$HOME")\n',
+            "depends=(glibc; rm -rf /)\n",
+            # Trailing shell syntax after the array.
+            "depends=('glibc') && evil\n",
+            # Duplicates and malformed tokens.
+            "depends=('glibc' 'glibc')\n",
+            "depends=('glibc' '-rf')\n",
+            "depends=()\n",
+            "depends=('glibc'\n",
+        ):
+            with self.assertRaises(sbom.SbomError, msg=bad):
+                sbom.parse_pkgbuild_depends(bad)
 
 
 if __name__ == "__main__":

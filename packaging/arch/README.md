@@ -79,25 +79,46 @@ the prebuilt package with `sudo pacman -U omniroute-rust-bin-*.pkg.tar.zst`.
 For a package build without publishing a release, run the workflow
 manually from the branch. GitHub Actions provides the
 `.pkg.tar.zst`, binary archive, and checksums as a 30-day workflow
-artifact. A versioned `PKGBUILD`/`.SRCINFO` is attached only to
-matching version-tag releases, where its download URL exists.
+artifact (including the `PKGBUILD` assets, so their attestation
+path is exercised before a tag). A versioned `PKGBUILD`/`.SRCINFO`
+is attached only to matching version-tag releases, where its
+download URL exists.
 
 Both packages install a CycloneDX SBOM generated from their
 `Cargo.lock` (`/usr/share/doc/<package>/omniroute-rust-<version>.cdx.json`
-and `omniroute-gui-<version>.cdx.json`); the packaging scripts
-assert it appears in the built package's file list (`pacman -Ql`)
-before anything is collected as a release asset. The same SBOMs are
-attached to the GitHub release, and CI attests build provenance for
-the packages, tarball, and SBOMs — verify with
-`gh attestation verify <asset> --repo TheCalmBoy/omniroute-rust`.
+and `omniroute-gui-<version>.cdx.json`). The gateway SBOM also
+carries the vendored dashboard JS and the embedded Material
+Symbols subset font as hash-pinned components, and each SBOM's
+scope names the full system-library list from its recipe's
+`depends=()`. The packaging scripts assert the SBOM is in the
+built package and content-verify it
+(`tools/verify_sbom_content.py`) before anything is collected
+as a release asset. The same SBOMs are attached to the GitHub
+release, and CI attests build provenance for the packages,
+tarball, SBOMs, `.sha256` files and `PKGBUILD` assets, plus an
+SBOM attestation per package — verify naming the signer
+workflow and tag, not just the repo:
+
+```bash
+gh attestation verify <asset> --repo TheCalmBoy/omniroute-rust \
+  --signer-workflow TheCalmBoy/omniroute-rust/.github/workflows/ci.yml \
+  --source-ref refs/tags/v<version> --deny-self-hosted-runners
+```
+
 The binary repo's pacman signing key (above) is separate from
 these attestations; there is no keyring package yet. Packages
 rebuilt in the binary repo are not attested by this repo's
 workflow — attestations cover only the CI-built GitHub-release
-assets, and the publish job verifies them (plus both SBOMs and
-the exact-pin pair via `tools/verify_package_pair.py`) before a
-release is created. That is the publish gate; the merge gate is
-the test/supply-chain CI on the PR.
+assets. Before a release is created, the publish gate installs
+the pair in an Arch container (`pacman -U` both packages, no
+`-dd`, with mismatched/single-move/removal negatives and a pair
+downgrade; `tools/prove_package_pair_install.sh`), verifies both
+SBOM contents, every checksum, and every asset's provenance
+plus each package's CycloneDX SBOM predicate content
+(hash-equal to the release SBOM) against this workflow, tag
+and commit. The uploaded asset list is exactly the verified
+list; any extra file fails the publish gate. That is the publish gate; the merge
+gate is the test/supply-chain CI on the PR.
 
 The gateway package installs `/usr/bin/omniroute`, a user service unit
 at `/usr/lib/systemd/user/omniroute-rust.service`, a

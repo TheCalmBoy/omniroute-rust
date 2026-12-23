@@ -1085,70 +1085,30 @@ fn request_error_failover(err: &ApiError) -> bool {
     .any(|known| message.contains(known))
 }
 
-fn client_retry_after_ms(lane_signal_ms: i64, internal_cooldown_ms: i64) -> i64 {
-    lane_signal_ms.max(internal_cooldown_ms)
-}
-
-/// Earliest instant any candidate becomes usable: within one
-/// account every gate must clear (max), across accounts/candidates
-/// the client waits for the first (min). The old max-across-all
-/// told clients to wait for the *slowest* lane.
-fn earliest_candidate_wait_ms(
-    state: &AppState,
-    candidates: &[crate::router::combo::Candidate],
+/// Pair each candidate's upstream Retry-After signal with that same
+/// candidate's internal gate wait (max within a candidate), then take
+/// the earliest candidate to free (min across candidates). Mixing
+/// the smallest signal of one lane with the smallest gate of another
+/// told clients to retry at an instant no lane could serve.
+/// `extras` are request-level waits with no candidate pairing left
+/// (quota-gate earliest reset, rate-queue floor): each is its own
+/// lane freeing, so they join the min, never max against a sibling.
+fn paired_retry_after_ms(
+    per_candidate: &[(Option<i64>, Option<i64>)],
+    extras: &[i64],
 ) -> i64 {
-    let gates = state
-        .ratelimit
-        .gates_snapshot(crate::router::quota::now_ms());
-    let mut earliest: Option<i64> = None;
-    for candidate in candidates {
-        let accounts = state.accounts_for(&candidate.provider);
-        let lanes: Vec<(String, String)> = if accounts.is_empty() {
-            if candidate.account_restricted() {
-                continue;
-            }
-            vec![(candidate.provider.clone(), candidate.provider.clone())]
-        } else {
-            accounts
-                .iter()
-                .filter(|account| candidate.account_allowed(&account.connection_id))
-                .map(|account| {
-                    (
-                        account.quota_key(&candidate.provider),
-                        account.circuit_key(&candidate.provider),
-                    )
-                })
-                .collect()
-        };
-        for (quota_key, circuit_key) in lanes {
-            let gate = gates
-                .iter()
-                .filter(|row| {
-                    row.provider == candidate.provider
-                        && row.account == quota_key
-                        && row.model == candidate.model
-                })
-                .map(|row| row.wait_ms as i64)
-                .max()
-                .unwrap_or(0);
-            let wait = state
-                .circuits
-                .blocked_remaining_ms(&circuit_key)
-                .max(state.circuits.account_model_cooldown_remaining_ms(
-                    &candidate.provider,
-                    &candidate.model,
-                    &circuit_key,
-                ))
-                .max(
-                    state
-                        .circuits
-                        .model_ban_remaining_ms(&candidate.provider, &candidate.model),
-                )
-                .max(gate);
-            earliest = Some(earliest.map_or(wait, |known: i64| known.min(wait)));
-        }
-    }
-    earliest.unwrap_or(0).max(0)
+    per_candidate
+        .iter()
+        .filter_map(|(signal, internal)| match (signal, internal) {
+            (Some(signal), Some(internal)) => Some((*signal).max(*internal)),
+            (Some(signal), None) => Some(*signal),
+            (None, Some(internal)) => Some(*internal),
+            (None, None) => None,
+        })
+        .chain(extras.iter().copied())
+        .filter(|ms| *ms > 0)
+        .min()
+        .unwrap_or(0)
 }
 
 /// Handle a chat-family request end-to-end and produce the downstream reply.
@@ -1530,7 +1490,15 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
             Ok(())
         }
     };
-    int_range("n", 1, 128)?;
+    // Pedro: no cap on `n` — any positive integer passes and the
+    // provider judges it. Zero/negative/non-integer stays a 400.
+    if let Some(v) = obj.get("n") {
+        let positive = v.as_u64().is_some_and(|n| n >= 1)
+            || v.as_i64().is_some_and(|n| n >= 1);
+        if !v.is_null() && !positive {
+            return Err(bad("n", "n must be a positive integer".into()));
+        }
+    }
     int_range("top_k", 0, 1000)?;
     int_range("top_logprobs", 0, 20)?;
     for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
@@ -1640,51 +1608,6 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                 "tool_choice",
                 "tool_choice requires a non-empty tools array".into(),
             ));
-        }
-        if has_tools {
-            let tool_names: Vec<&str> = obj
-                .get("tools")
-                .and_then(Value::as_array)
-                .map(|tools| {
-                    tools
-                        .iter()
-                        .filter_map(|t| {
-                            t.pointer("/function/name")
-                                .or_else(|| t.get("name"))
-                                .and_then(Value::as_str)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            let named: Vec<&str> = match tc.get("type").and_then(Value::as_str) {
-                Some("function" | "tool") => tc
-                    .pointer("/function/name")
-                    .or_else(|| tc.get("name"))
-                    .and_then(Value::as_str)
-                    .into_iter()
-                    .collect(),
-                Some("allowed_tools") => tc
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .map(|tools| {
-                        tools
-                            .iter()
-                            .filter_map(|t| {
-                                t.pointer("/function/name")
-                                    .or_else(|| t.get("name"))
-                                    .and_then(Value::as_str)
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                _ => Vec::new(),
-            };
-            if let Some(ghost) = named.iter().find(|name| !tool_names.contains(name)) {
-                return Err(bad(
-                    "tool_choice",
-                    format!("tool_choice names tool '{ghost}' which is not in tools"),
-                ));
-            }
         }
     }
     if let Some(format_v) = obj.get("response_format") {
@@ -2797,6 +2720,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Failures tagged with the lane (provider) they came from, so the
     // terminal error can tell a shared quota problem from one lane's own.
     let mut lanes: Vec<(String, ApiError)> = Vec::new();
+    // Upstream Retry-After signal per candidate index, paired with
+    // that candidate's internal gate at terminal time.
+    let mut lane_signals: Vec<(usize, i64)> = Vec::new();
     let mut last_account_label: Option<String> = None;
     // Human-readable reasons for candidates that were never dispatched.
     let mut skipped: Vec<String> = Vec::new();
@@ -2820,6 +2746,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     } else {
         combo::combo_runtime_config(&state, &combo_name)
     };
+    let combo_eligible = combo::affinity_combo_eligible(&state, &candidates);
     // Same-candidate retries already spent, per candidate index.
     let mut retries_done = vec![0u32; candidates.len()];
 
@@ -2932,11 +2859,34 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 }
                 probed_providers.push(format!("{}|{}", cand.provider, cand.model));
             } else {
-                if !is_retry
-                    && !state.circuits.is_provider_available(&cand.provider)
-                    && !state.circuits.provider_only_saturated(&cand.provider)
-                {
-                    let wait = state.circuits.provider_blocked_remaining_ms(&cand.provider);
+                let mut circuit_gate = if is_retry {
+                    combo::CandidateCircuitGate::Serviceable
+                } else {
+                    combo::candidate_circuit_gate(&state, cand)
+                };
+                // Saturation queues for a slot (bounded by the same
+                // queue window quota-busy uses), never hard-skips into
+                // the prober and never dispatches over the cap.
+                if circuit_gate == combo::CandidateCircuitGate::Saturated {
+                    let mut waited_ms = 0u64;
+                    while circuit_gate == combo::CandidateCircuitGate::Saturated {
+                        let Some(slice) = quota_slice_after(waited_ms, queue_wait_ms) else {
+                            break;
+                        };
+                        tokio::time::sleep(Duration::from_millis(slice)).await;
+                        waited_ms = waited_ms.saturating_add(slice);
+                        circuit_gate = combo::candidate_circuit_gate(&state, cand);
+                    }
+                    if circuit_gate == combo::CandidateCircuitGate::Saturated {
+                        quota_gate.note_busy(1_000);
+                        skipped.push(format!(
+                            "{}/{} (every eligible account at its concurrency cap)",
+                            cand.provider, cand.model
+                        ));
+                        continue;
+                    }
+                }
+                if let combo::CandidateCircuitGate::Blocked(wait) = circuit_gate {
                     tracing::debug!(provider = %crate::sanitize_log_field(&cand.provider), wait_ms = wait, "candidate skipped: circuit open / cooldown / concurrency");
                     skipped.push(format!(
                         "{}/{} (unavailable, retry in {}ms)",
@@ -2950,104 +2900,52 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     skipped.push(format!("{}/{} (model banned)", cand.provider, cand.model));
                     continue;
                 }
-                // A model-level cooldown (a recent model-scoped verdict) skips
-                // this id only — its siblings on the same provider keep
-                // serving, which is the whole point of a model-scoped
-                // cooldown. It expires on its own; it is not a ban.
                 // A model-level cooldown is per *account*: a 429 answers one API
                 // key, and a sibling account usually still has quota for the
-                // same id. Skip only when every account of this provider is
-                // cooling — otherwise this candidate is still serviceable and
-                // the rotation below will pick a live account.
-                if !is_retry && state.circuits.is_model_cooling(&cand.provider, &cand.model) {
-                    let accounts = state.accounts_for(&cand.provider);
-                    let any_live = (accounts.is_empty()
-                        && !cand.account_restricted()
-                        && state.circuits.account_model_cooldown_remaining_ms(
-                            &cand.provider,
-                            &cand.model,
-                            &cand.provider,
-                        ) <= 0)
-                        || accounts.iter().any(|a| {
-                            // A pinned/subset step lives or dies by its own
-                            // accounts' cooldowns, never a sibling's.
-                            if !cand.account_allowed(&a.connection_id) {
-                                return false;
-                            }
-                            // An account with no cooldown of its own is live even
-                            // if the provider-wide verdict is set.
-                            state.circuits.account_model_cooldown_remaining_ms(
-                                &cand.provider,
-                                &cand.model,
-                                &a.circuit_key(&cand.provider),
-                            ) <= 0
-                        });
-                    if !any_live {
-                        let wait = state
-                            .circuits
-                            .model_cooldown_remaining_ms(&cand.provider, &cand.model);
-                        tracing::debug!(
-                            provider = %cand.provider, model = %cand.model, wait_ms = wait,
-                            "candidate skipped: every account is cooling this model"
-                        );
-                        skipped.push(format!(
-                            "{}/{} (model cooling on every account, retry in {}ms)",
-                            cand.provider, cand.model, wait
-                        ));
-                        soft_skipped.push((cand.provider.clone(), cand.model.clone()));
-                        continue;
-                    }
+                // same id. Skip only when every account this candidate may
+                // use is cooling this model — a fresh pinned account serves
+                // while siblings cool, and the wait is the earliest allowed
+                // lane's reset, never the provider-wide verdict's.
+                let model_cool_wait = if is_retry {
+                    0
+                } else {
+                    combo::candidate_model_cooldown_ms(&state, cand)
+                };
+                if model_cool_wait > 0 {
+                    tracing::debug!(
+                        provider = %cand.provider, model = %cand.model, wait_ms = model_cool_wait,
+                        "candidate skipped: every eligible account is cooling this model"
+                    );
+                    skipped.push(format!(
+                        "{}/{} (model cooling on every eligible account, retry in {}ms)",
+                        cand.provider, cand.model, model_cool_wait
+                    ));
+                    soft_skipped.push((cand.provider.clone(), cand.model.clone()));
+                    continue;
                 }
                 // Subscription quota discovered from the provider's usage
                 // endpoint: an exhausted window sends the combo to the next
                 // candidate instead of burning a request on a guaranteed 429.
-                // A stale reading never gates.
-                //
-                // Only the *paid* ids draw against the subscription: the Go
-                // tier also re-exports zero-cost models, which keep serving
-                // while the paid window is spent (`subscription_gated`).
-                //
-                // A window that published its reset time provably cannot serve
-                // before then, so the candidate is dropped hard — the half-open
-                // probe would only spend one 429 per request until it. A gate
-                // with no known reset stays soft-skipped so the probe can
-                // still escape it.
-                //
-                // The reading is keyed by credential, and for these lanes the
-                // provider id *is* the subscription unit, so it is read by
-                // provider first and by account key second.
-                if subscription_gated(&state, &cand.provider, &cand.model) {
-                    let now = crate::usage_probe::now_ms();
-                    let reading = crate::usage_probe::snapshot_for(&cand.provider).or_else(|| {
-                        state.accounts_for(&cand.provider).iter().find_map(|a| {
-                            let key = a.api_key.as_deref().filter(|k| !k.trim().is_empty())?;
-                            crate::usage_probe::snapshot_for(&crate::usage_probe::credential_id(
-                                key,
-                            ))
-                        })
-                    });
-                    let exhausted = reading
-                        .as_deref()
-                        .filter(|usage| usage.fresh(now))
-                        .and_then(|usage| usage.exhausted_window());
-                    if let Some(window) = exhausted {
-                        let resets_ms = window
-                            .resets_at_ms
-                            .map(|at| at.saturating_sub(now))
-                            .unwrap_or(0);
-                        tracing::debug!(
-                            provider = %cand.provider, model = %cand.model, resets_ms,
-                            "candidate skipped: subscription quota exhausted"
-                        );
-                        skipped.push(format!(
-                            "{}/{} (subscription quota exhausted, resets in {}ms)",
-                            cand.provider, cand.model, resets_ms
-                        ));
-                        if window.resets_at_ms.is_none() {
-                            soft_skipped.push((cand.provider.clone(), cand.model.clone()));
-                        }
-                        continue;
+                // A stale reading never gates; only paid ids draw against
+                // the subscription. A window that published its reset time
+                // provably cannot serve before then, so the candidate is
+                // dropped hard; no known reset stays soft-skipped so the
+                // half-open probe can still escape it. Judged on allowed
+                // accounts only (combo::subscription_exhausted_wait_ms).
+                if let Some(reset_wait) = combo::subscription_exhausted_wait_ms(&state, cand) {
+                    let resets_ms = reset_wait.unwrap_or(0);
+                    tracing::debug!(
+                        provider = %cand.provider, model = %cand.model, resets_ms,
+                        "candidate skipped: subscription quota exhausted"
+                    );
+                    skipped.push(format!(
+                        "{}/{} (subscription quota exhausted, resets in {}ms)",
+                        cand.provider, cand.model, resets_ms
+                    ));
+                    if reset_wait.is_none() {
+                        soft_skipped.push((cand.provider.clone(), cand.model.clone()));
                     }
+                    continue;
                 }
                 // rate gate: the original queues up to maxWaitMs before failing the
                 // dispatch; local providers bypass the interval limiter entirely.
@@ -3137,6 +3035,14 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // credential rotation OR their own verdict in below.
             let candidate_is_fallback =
                 probe || is_retry || !skipped.is_empty() || !lanes.is_empty();
+            let pool_eligible = combo::affinity_pool_eligible(&state, cand);
+            let affinity_serve = AffinityServeContext {
+                key: affinity_key.clone(),
+                est_prefix_tokens,
+                config: selection_config.clone(),
+                pool_eligible,
+                combo_eligible,
+            };
             let outcome = if is_opencode_free_lane(&cand.provider, &cand.model)
                 && cand.account_restricted()
                 && !state
@@ -3159,6 +3065,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     compressed_flag,
                     &attempt_budget,
                     candidate_is_fallback,
+                    &affinity_serve,
                 )
                 .await;
                 let restriction = if cand.pinned_connection_id.is_some() {
@@ -3286,6 +3193,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             cand,
                             &entry,
                             &AttemptContext {
+                                affinity: affinity_serve.clone(),
                                 started,
                                 tokens_saved,
                                 compressed: compressed_flag,
@@ -3597,21 +3505,32 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         );
                     }
                     // Cache affinity: pin this conversation to the account
-                    // that served it (re-pin + cold-ingest accounting on
-                    // failover lives in record_served).
-                    state.selection.record_served(
-                        &selection_config,
-                        &cand.provider,
-                        &cand.model,
-                        &affinity_key,
-                        &account
-                            .as_ref()
-                            .map(|a| a.quota_key(&cand.provider))
-                            .unwrap_or_else(|| cand.provider.clone()),
-                        est_prefix_tokens,
-                        usage.map(|u| u.cache_read).unwrap_or(0),
-                        crate::router::quota::now_ms(),
-                    );
+                    // that served it — only once the serve is proven.
+                    // A live stream (usage == None) has merely sent
+                    // headers; re-pinning there credited an account
+                    // that may still go silent, error or be cancelled.
+                    // The pump records the serve at stream end instead.
+                    // A complete response (usage Some, even a
+                    // synthesized zero-usage estimate over proven
+                    // output) is a serve, fallback included.
+                    if let Some(u) = usage {
+                        state.selection.record_served_for_combo(
+                            &affinity_serve.config,
+                            (!combo_name.is_empty()).then_some(combo_name.as_str()),
+                            affinity_serve.pool_eligible,
+                            affinity_serve.combo_eligible,
+                            &cand.provider,
+                            &cand.model,
+                            &affinity_serve.key,
+                            &account
+                                .as_ref()
+                                .map(|a| a.quota_key(&cand.provider))
+                                .unwrap_or_else(|| cand.provider.clone()),
+                            affinity_serve.est_prefix_tokens,
+                            u.cache_read,
+                            crate::router::quota::now_ms(),
+                        );
+                    }
                     // A live SSE stream reports its usage only at the end, so the pump
                     // writes that entry itself (usage == None).
                     if let Some(u) = usage {
@@ -3670,7 +3589,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         post.is_fallback,
                     );
                 }
-                TryResult::FreeQuota(err, _retry_after_ms) => {
+                TryResult::FreeQuota(err, free_retry_after_ms) => {
                     // The inner free-lane loop already learned from these
                     // 429s (per-account cooldown, or the egress scope). The
                     // model is not at fault — a sibling free model, or the
@@ -3682,6 +3601,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     );
                     quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
                     let status = err.status;
+                    if let Some(signal) = error_retry_after(&err)
+                        .map(|d| d.as_millis() as i64)
+                        .into_iter()
+                        .chain([free_retry_after_ms as i64])
+                        .filter(|ms| *ms > 0)
+                        .max()
+                    {
+                        lane_signals.push((cand_idx, signal));
+                    }
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
                     if !probe
@@ -3746,7 +3674,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         );
                         quota_seen |= terminal_quota_lane_verdict(&cand.provider, &err);
                         let status = err.status;
-                        lanes.push((cand.provider.clone(), err.clone()));
+                        if let Some(signal) = error_retry_after(&err) {
+                        lane_signals.push((cand_idx, signal.as_millis() as i64));
+                    }
+                    lanes.push((cand.provider.clone(), err.clone()));
                         last_err = Some(err);
                         if !probe
                             && combo_runtime.should_retry(status, retries_done[cand_idx])
@@ -3802,7 +3733,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         );
                         let failover = is_model_scoped_failure_bypass(&cand.provider, &entry, &err)
                             || request_error_failover(&err);
-                        lanes.push((cand.provider.clone(), err.clone()));
+                        if let Some(signal) = error_retry_after(&err) {
+                        lane_signals.push((cand_idx, signal.as_millis() as i64));
+                    }
+                    lanes.push((cand.provider.clone(), err.clone()));
                         last_err = Some(err);
                         if failover {
                             continue;
@@ -3894,6 +3828,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     let protected = cand.quota_only;
                     let status = err.status;
                     let no_redial = no_redial_after_dispatch(&err);
+                    if let Some(signal) = error_retry_after(&err) {
+                        lane_signals.push((cand_idx, signal.as_millis() as i64));
+                    }
                     lanes.push((cand.provider.clone(), err.clone()));
                     last_err = Some(err);
                     if no_redial {
@@ -4023,45 +3960,35 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     } else {
         format!("model '{}' is temporarily unavailable", req.model_str)
     };
-    let retry_after_ms = if dispatched_any {
-        // Terminal 429 (or any failure carrying Retry-After) must forward
-        // it: dropping it made clients retry blindly into the cooldown.
-        // The forwarded value must also cover the cooldown recorded
-        // internally (backoff can exceed the capped upstream signal:
-        // client told 60s, gateway enforced 120s, honouring clients
-        // retried into a 503).
-        // Earliest lane signal, but never shorter than the earliest
-        // internal gate for a usable lane.
-        let lane_ms = lanes
+    let retry_after_ms = {
+        // Per-candidate pairing: a lane's upstream signal maxes only
+        // against its own internal gate; the client waits for the
+        // earliest candidate to free. Quota-gate and rate-queue waits
+        // are their own lanes freeing and join the same min.
+        let per_candidate: Vec<(Option<i64>, Option<i64>)> = candidates
             .iter()
-            .filter_map(|(_, e)| error_retry_after(e))
-            .map(|d| d.as_millis() as i64)
-            .filter(|ms| *ms > 0)
-            .min()
-            .unwrap_or(0);
-        let internal_ms = earliest_candidate_wait_ms(&state, &candidates);
-        if internal_ms > 0 {
-            client_retry_after_ms(lane_ms, internal_ms)
-        } else {
-            lane_ms
-        }
-    } else if quota_gated {
-        // Earliest reset across the budgets that refused this request; the
-        // response rounds it up to whole seconds below. The gate reports u64,
-        // the other two arms carry the circuit store's i64.
-        quota_gate.earliest_retry_after_ms() as i64
-    } else {
-        let earliest = earliest_candidate_wait_ms(&state, &candidates);
+            .enumerate()
+            .map(|(index, candidate)| {
+                let signal = lane_signals
+                    .iter()
+                    .filter(|(lane_index, _)| *lane_index == index)
+                    .map(|(_, ms)| *ms)
+                    .filter(|ms| *ms > 0)
+                    .min();
+                let internal =
+                    crate::router::combo::candidate_known_wait_ms(&state, candidate);
+                (signal, internal)
+            })
+            .collect();
         let rate_floor = if skipped.iter().any(|s| s.contains("rate queue")) {
             state.effective_runtime_limits().rate_min_interval_ms as i64
         } else {
             0
         };
-        if earliest > 0 {
-            earliest.max(rate_floor)
-        } else {
-            rate_floor
-        }
+        paired_retry_after_ms(
+            &per_candidate,
+            &[quota_gate.earliest_retry_after_ms() as i64, rate_floor],
+        )
     };
     // One request-level line so an operator reading the journal can see the
     // outcome directly. Without it the failure is only visible as a trail of
@@ -4802,14 +4729,6 @@ fn quota_refusal(result: &TryResult) -> Option<&ApiError> {
     }
 }
 
-/// Does the Go subscription-quota gate cover this model?
-///
-/// The paid ids draw against the subscription; the tier also re-exports
-/// zero-cost models, which keep serving while the paid window is spent.
-fn subscription_gated(state: &AppState, provider: &str, model: &str) -> bool {
-    provider == "opencode-go" && !crate::router::combo::is_free_model(state, provider, model)
-}
-
 // ---------------------------------------------------------------------------
 // Pre-dispatch quota gate
 // ---------------------------------------------------------------------------
@@ -4948,7 +4867,7 @@ fn quota_slice_after(waited_ms: u64, queue_wait_ms: u64) -> Option<u64> {
     if waited_ms >= queue_wait_ms {
         return None;
     }
-    Some((queue_wait_ms - waited_ms).min(QUOTA_QUEUE_SLICE_MS).max(1))
+    Some((queue_wait_ms - waited_ms).clamp(1, QUOTA_QUEUE_SLICE_MS))
 }
 
 /// Operator-configured cap for one dimension, if any. Estimates never
@@ -5032,32 +4951,6 @@ fn record_rate_limited(
 /// admission (non-streamed requests) and reconciled on settlement.
 #[allow(clippy::too_many_arguments)]
 
-/// Is there a config/env credential (or a deliberate keyless endpoint)
-/// for a provider with no managed accounts? Without one, dispatch
-/// would dial the registry default with no credential at all.
-fn config_credential_available(state: &AppState, provider: &str) -> bool {
-    if state.api_key_for(provider).is_some() {
-        return true;
-    }
-    let deliberate_base = state.config.credentials.get(provider).is_some_and(|c| {
-        c.enabled != Some(false)
-            && c.base_url
-                .as_deref()
-                .is_some_and(crate::config::is_usable_base_url)
-    }) || state.config.tuning.get(provider).is_some_and(|t| {
-        t.enabled != Some(false)
-            && t.base_url
-                .as_deref()
-                .is_some_and(crate::config::is_usable_base_url)
-    });
-    deliberate_base
-        || state
-            .config
-            .providers_with_keys()
-            .iter()
-            .any(|p| p == provider)
-}
-
 async fn admit_account(
     state: &AppState,
     provider: &str,
@@ -5104,7 +4997,7 @@ async fn admit_account(
     // unauthenticated. A deliberate keyless endpoint (credentials/
     // tuning base URL, or an opted-in local lane) still serves.
     if state.accounts_for(provider).is_empty() {
-        if !config_credential_available(state, provider) {
+        if !state.config_credential_available(provider) {
             return Admit::NoCredential;
         }
         let key = provider.to_string();
@@ -5127,6 +5020,18 @@ async fn admit_account(
                 .ratelimit
                 .cooldown_remaining_ms(provider, model_name, &key, now);
             if cooling > 0 {
+                // Pacing/cooldown inside the queue window queues like
+                // busy instead of refusing a request that would serve
+                // moments later; beyond it, denial names the wait.
+                if cooling <= queue_wait_ms.saturating_sub(waited_ms) {
+                    let slice = quota_slice_after(waited_ms, queue_wait_ms)
+                        .unwrap_or(0)
+                        .min(cooling)
+                        .max(1);
+                    tokio::time::sleep(Duration::from_millis(slice)).await;
+                    waited_ms = waited_ms.saturating_add(slice);
+                    continue;
+                }
                 denial.note_exhausted(cooling, "learned-rate-limit");
                 return Admit::Denied(denial);
             }
@@ -5139,6 +5044,15 @@ async fn admit_account(
                 |dim| user_limit_of(&limits, dim),
                 now,
             ) {
+                if wait <= queue_wait_ms.saturating_sub(waited_ms) {
+                    let slice = quota_slice_after(waited_ms, queue_wait_ms)
+                        .unwrap_or(0)
+                        .min(wait)
+                        .max(1);
+                    tokio::time::sleep(Duration::from_millis(slice)).await;
+                    waited_ms = waited_ms.saturating_add(slice);
+                    continue;
+                }
                 denial.note_exhausted(wait, "learned-rate-limit");
                 return Admit::Denied(denial);
             }
@@ -5146,6 +5060,14 @@ async fn admit_account(
                 .ratelimit
                 .try_claim_probe(provider, model_name, &key, now)
             {
+                if 1_000 <= queue_wait_ms.saturating_sub(waited_ms) {
+                    let slice = quota_slice_after(waited_ms, queue_wait_ms)
+                        .unwrap_or(0)
+                        .clamp(1, 1_000);
+                    tokio::time::sleep(Duration::from_millis(slice)).await;
+                    waited_ms = waited_ms.saturating_add(slice);
+                    continue;
+                }
                 denial.note_exhausted(1_000, "learned-rate-limit");
                 return Admit::Denied(denial);
             }
@@ -5187,6 +5109,7 @@ async fn admit_account(
     let mut exhausted: Vec<String> = Vec::new();
     loop {
         let mut saw_busy = false;
+        let mut pacing_wait: Option<u64> = None;
         let mut busy_here: Vec<String> = Vec::new();
         loop {
             let now = crate::router::quota::now_ms();
@@ -5208,6 +5131,7 @@ async fn admit_account(
             };
             let mut eligible: Vec<crate::router::selection::AccountSignals> = Vec::new();
             let mut soonest_block: Option<u64> = None;
+            let mut soonest_circuit: Option<u64> = None;
             for (index, account) in accounts.iter().enumerate() {
                 if let Some(pin) = pinned_connection_id {
                     if account.connection_id != pin {
@@ -5225,17 +5149,26 @@ async fn admit_account(
                 if tried.contains(&key) || exhausted.contains(&key) || busy_here.contains(&key) {
                     continue;
                 }
-                if !bypass_cooldown && state.circuits.blocked_remaining_ms(&key) > 0 {
-                    continue;
+                if !bypass_cooldown {
+                    let blocked = state.circuits.blocked_remaining_ms(&key);
+                    if blocked > 0 {
+                        let wait = blocked as u64;
+                        soonest_circuit =
+                            Some(soonest_circuit.map_or(wait, |k: u64| k.min(wait)));
+                        continue;
+                    }
                 }
                 if let Some(m) = model {
-                    if !bypass_cooldown
-                        && state
+                    if !bypass_cooldown {
+                        let cooling = state
                             .circuits
-                            .account_model_cooldown_remaining_ms(provider, m, &key)
-                            > 0
-                    {
-                        continue;
+                            .account_model_cooldown_remaining_ms(provider, m, &key);
+                        if cooling > 0 {
+                            let wait = cooling as u64;
+                            soonest_circuit =
+                                Some(soonest_circuit.map_or(wait, |k: u64| k.min(wait)));
+                            continue;
+                        }
                     }
                 }
                 let quota_key = account.quota_key(provider);
@@ -5291,8 +5224,20 @@ async fn admit_account(
                 });
             }
             if eligible.is_empty() {
+                // Pacing/learned-cooldown inside the queue window
+                // queues like busy (below), not an instant denial.
+                if soonest_circuit.is_none_or(|circuit| {
+                    soonest_block.is_some_and(|block| block <= circuit)
+                }) {
+                    pacing_wait = soonest_block;
+                }
+                // Circuit/model-cooldown denial speaks the same
+                // quota-gated verdict the config lane gives, not a
+                // bare no-account: the accounts exist, they cool.
                 if let Some(wait) = soonest_block {
                     denial.note_exhausted(wait, "learned-rate-limit");
+                } else if let Some(wait) = soonest_circuit {
+                    denial.note_exhausted(wait, "circuit-cooldown");
                 }
                 break;
             }
@@ -5354,7 +5299,23 @@ async fn admit_account(
             }
         }
         if !saw_busy {
-            break;
+            match pacing_wait {
+                Some(wait) if wait <= queue_wait_ms.saturating_sub(waited_ms) && wait > 0 => {
+                    let slice = quota_slice_after(waited_ms, queue_wait_ms)
+                        .unwrap_or(0)
+                        .min(wait)
+                        .max(1);
+                    tokio::time::sleep(Duration::from_millis(slice)).await;
+                    waited_ms = waited_ms.saturating_add(slice);
+                    // Denial recorded for the queued wait is stale once
+                    // we queue past it; a later refusal re-records.
+                    if matches!(denial.exhausted, Some((_, "learned-rate-limit"))) {
+                        denial.exhausted = None;
+                    }
+                    continue;
+                }
+                _ => break,
+            }
         }
         let Some(slice) = quota_slice_after(waited_ms, queue_wait_ms) else {
             break;
@@ -5398,6 +5359,7 @@ async fn try_free_lane_candidate(
     // The dispatcher's fallback verdict for this candidate; credential
     // rotation inside the lane ORs its own verdict in.
     base_is_fallback: bool,
+    affinity: &AffinityServeContext,
 ) -> (Option<crate::state::AccountCredential>, TryResult) {
     use crate::opencode_free_budget::{self as budget, Begin};
 
@@ -5466,6 +5428,7 @@ async fn try_free_lane_candidate(
                     cand,
                     entry,
                     &AttemptContext {
+                        affinity: affinity.clone(),
                         started,
                         tokens_saved,
                         compressed,
@@ -5549,6 +5512,7 @@ async fn try_free_lane_candidate(
                                     tokens_saved,
                                     compressed,
                                     attempt_budget,
+                                    affinity,
                                 )
                                 .await
                                 {
@@ -5758,6 +5722,7 @@ async fn try_free_lane_candidate(
                             tokens_saved,
                             compressed,
                             attempt_budget,
+                            affinity,
                         )
                         .await;
                         match result {
@@ -5834,6 +5799,7 @@ async fn free_warm_retry(
     tokens_saved: i64,
     compressed: bool,
     attempt_budget: &AttemptBudget,
+    affinity: &AffinityServeContext,
 ) -> Option<(Option<crate::state::AccountCredential>, TryResult)> {
     let circuit_key = credential
         .account
@@ -5851,6 +5817,7 @@ async fn free_warm_retry(
         cand,
         entry,
         &AttemptContext {
+            affinity: affinity.clone(),
             started,
             tokens_saved,
             compressed,
@@ -5887,8 +5854,22 @@ fn attempt_budget_error() -> ApiError {
     error
 }
 
+/// Affinity serve credit carried to wherever the serve is proven:
+/// the dispatcher for a complete response, the stream pump for a
+/// live stream. Ordering/selection never credit; this context is
+/// how the eventual server knows what to credit.
+#[derive(Clone)]
+struct AffinityServeContext {
+    key: crate::router::selection::AffinityKey,
+    est_prefix_tokens: u64,
+    config: crate::router::selection::SelectionConfig,
+    pool_eligible: bool,
+    combo_eligible: bool,
+}
+
 /// Execute one candidate end-to-end: translate → upstream → translate back.
 struct AttemptContext {
+    affinity: AffinityServeContext,
     started: std::time::Instant,
     tokens_saved: i64,
     compressed: bool,
@@ -7825,6 +7806,7 @@ async fn try_candidate(
                         .and_then(Value::as_bool)
                         == Some(true),
                     ctx.is_fallback,
+                    ctx.affinity.clone(),
                 ),
                 None,
                 post_tx.clone(),
@@ -9114,6 +9096,10 @@ fn stream_response_pump(
     // Whether this stream's attempt is a fallback: named in the
     // terminal routing chunk (OpenAI/Completions) and the log row.
     is_fallback: bool,
+    // Affinity serve credit, recorded by the pump only when the
+    // stream actually completes with output (never at headers,
+    // never on error/timeout/empty/client-cancel).
+    affinity: AffinityServeContext,
 ) -> axum::response::Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, io::Error>>(32);
     let timeouts = state.effective_timeouts();
@@ -9710,6 +9696,22 @@ fn stream_response_pump(
             record_stream_outcome(upstream_status == 200 && saw_output, false);
         }
         if upstream_status == 200 && saw_output {
+            // The serve is proven only here: output arrived and the
+            // stream completed (499 cancel, error, timeout and empty
+            // tails above never reach this). Pin + cap credit now.
+            state_for_log.selection.record_served_for_combo(
+                &affinity.config,
+                combo.as_deref(),
+                affinity.pool_eligible,
+                affinity.combo_eligible,
+                &provider,
+                &model,
+                &affinity.key,
+                &account_key,
+                affinity.est_prefix_tokens,
+                usage.cache_read,
+                crate::router::quota::now_ms(),
+            );
             let now = crate::router::quota::now_ms();
             state_for_log.ratelimit.record_success_since(
                 &provider,
@@ -14037,8 +14039,8 @@ mod quota_dispatch_tests {
         let (base, lanes) = spawn_lanes().await;
         let state = state_for(quota_cfg(dir.path(), &base, vec![], false)).await;
         park_free_lane_mirrors(&state);
-        assert!(!config_credential_available(&state, "openai"));
-        assert!(config_credential_available(&state, ALPHA));
+        assert!(!state.config_credential_available("openai"));
+        assert!(state.config_credential_available(ALPHA));
         let resp = handle_chat(state.clone(), req("openai/mock-1")).await;
         assert_eq!(resp.status(), 503);
         let body = body_text(resp).await;
@@ -14272,10 +14274,28 @@ mod quota_dispatch_tests {
         assert_eq!(e.status, 504);
         assert!(no_redial_after_dispatch(&e));
         assert!(!no_redial_after_dispatch(&ApiError::new(504, "x")));
-        // Retry-After agreement oracle: signal 60s, internal 120s -> 120s.
-        assert_eq!(client_retry_after_ms(60_000, 120_000), 120_000);
-        assert_eq!(client_retry_after_ms(120_000, 60_000), 120_000);
-        assert_eq!(client_retry_after_ms(0, 0), 0);
+        // Retry-After pairing oracle: a lane's signal maxes only
+        // against its own gate; the client waits for the earliest
+        // candidate to free. A: signal 10s/gate 3600s, B: signal
+        // 3600s/gate 10s -> 3600s, never the mixed 10s.
+        assert_eq!(
+            paired_retry_after_ms(
+                &[(Some(10_000), Some(3_600_000)), (Some(3_600_000), Some(10_000))],
+                &[]
+            ),
+            3_600_000
+        );
+        assert_eq!(
+            paired_retry_after_ms(&[(Some(60_000), Some(120_000))], &[]),
+            120_000
+        );
+        // Extras (quota gate / rate floor) join the min as their own
+        // lane freeing, never max against a sibling's long reset.
+        assert_eq!(
+            paired_retry_after_ms(&[(None, Some(3_600_000))], &[1_000]),
+            1_000
+        );
+        assert_eq!(paired_retry_after_ms(&[(None, None)], &[0]), 0);
         // Legacy logprobs top-k int maps to chat bool + top_logprobs.
         let projected = completions_request_to_chat(&json!({
             "model": "m", "prompt": "hi", "logprobs": 5
@@ -14997,7 +15017,7 @@ mod reasoning_only_output {
     }
 
     #[test]
-    fn tool_choice_naming_absent_tool_is_400() {
+    fn tool_choice_naming_unoffered_tool_passes() {
         for tc in [
             json!({"type": "function", "function": {"name": "ghost"}}),
             json!({"type": "tool", "name": "ghost"}),
@@ -15008,15 +15028,30 @@ mod reasoning_only_output {
                 "messages": [{"role": "user", "content": "hi"}],
                 "tools": [{"type": "function", "function": {"name": "f"}}],
                 "tool_choice": tc});
-            let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
-            assert_eq!(e.status, 400, "{body}");
-            assert_eq!(e.param.as_deref(), Some("tool_choice"), "{body}");
+            // Pedro: an unoffered named tool passes validation; the
+            // provider (or a later lane) judges it, not a local 400.
+            assert!(
+                validate_chat_request(Format::OpenAI, &body).is_ok(),
+                "{body}"
+            );
         }
         let body = json!({"model": "m",
             "messages": [{"role": "user", "content": "hi"}],
             "tools": [{"type": "function", "function": {"name": "f"}}],
             "tool_choice": {"type": "function", "function": {"name": "f"}}});
         assert!(validate_chat_request(Format::OpenAI, &body).is_ok());
+        // `n` has no local cap either; only non-positive is a 400.
+        for n in [1, 129, 100_000] {
+            let body = json!({"model": "m", "n": n,
+                "messages": [{"role": "user", "content": "hi"}]});
+            assert!(validate_chat_request(Format::OpenAI, &body).is_ok(), "{body}");
+        }
+        for n in [0, -1] {
+            let body = json!({"model": "m", "n": n,
+                "messages": [{"role": "user", "content": "hi"}]});
+            let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
+            assert_eq!(e.param.as_deref(), Some("n"), "{body}");
+        }
     }
 
     #[test]

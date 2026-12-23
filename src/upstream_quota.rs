@@ -990,6 +990,13 @@ fn save_anchors(force: bool) {
             return;
         }
     }
+    // Same stale-writer gate as aggregates: while a restore +
+    // reload owns the file, skip rather than resurrect pre-restore
+    // anchors over it. LAST_SAVE_MS is untouched, so the next
+    // record/forced save retries against the reloaded state.
+    let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+        return;
+    };
     let Some(path) = persist_path().read().unwrap_or_else(|e| e.into_inner()).clone() else {
         return;
     };

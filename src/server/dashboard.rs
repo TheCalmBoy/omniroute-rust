@@ -21,114 +21,234 @@ pub fn combo_usage_json(
     provider: &str,
     connection_id: Option<&str>,
 ) -> serde_json::Value {
-    // Recursive walk with inherited pin/subset intersection: a nested
-    // combo's leaves count for the outer combo, a pin on another
-    // provider's step never credits this account, and an unrestricted
-    // step counts even when a sibling step is restricted. Disabled
+    // Dispatch semantics, exactly: the innermost pin wins, the
+    // innermost subset wins independently, and a candidate carrying
+    // both must satisfy pin AND subset. The leaf provider is the
+    // canonical id dispatch resolves (`cf/model` counts for its
+    // canonical provider, never the raw token). Disabled
     // combos/steps still count: deleting the account would break
     // re-enabling them, which is what this warning exists for.
-    fn restriction(
-        inherited: &Option<std::collections::HashSet<String>>,
-        pin: Option<&str>,
-        allowed: &[String],
-    ) -> Option<std::collections::HashSet<String>> {
-        let own: Option<std::collections::HashSet<String>> = if let Some(pin) = pin {
-            Some([pin.to_string()].into_iter().collect())
-        } else if !allowed.is_empty() {
-            Some(allowed.iter().cloned().collect())
-        } else {
-            None
-        };
-        match (inherited, own) {
-            (None, own) => own,
-            (Some(inherited), None) => Some(inherited.clone()),
-            (Some(inherited), Some(own)) => Some(inherited.intersection(&own).cloned().collect()),
-        }
-    }
-    fn walk(
-        state: &AppState,
-        name: &str,
-        inherited: &Option<std::collections::HashSet<String>>,
-        chain: &mut Vec<String>,
-        provider: &str,
-        connection_id: Option<&str>,
-        depth: usize,
-    ) -> bool {
-        if depth > crate::router::combo::MAX_COMBO_DEPTH || chain.iter().any(|seen| seen == name) {
-            return false;
-        }
-        // (target, pin, allowed) steps from managed, else config.
-        let steps: Vec<(String, Option<String>, Vec<String>)> =
-            if let Some(combo) = state.combos.list().into_iter().find(|c| c.name == name) {
-                if !combo.targets.is_empty() {
-                    combo
-                        .targets
-                        .iter()
-                        .map(|t| {
-                            (
-                                t.target.clone(),
-                                t.connection_id.clone(),
-                                t.allowed_connection_ids.clone(),
-                            )
-                        })
-                        .collect()
-                } else {
-                    combo
-                        .providers
-                        .iter()
-                        .map(|spec| (spec.clone(), None, Vec::new()))
-                        .collect()
-                }
-            } else if let Some(combo) = state.config.combos.iter().find(|c| c.name == name) {
+    // Access note: an innermost pin naming another account of the
+    // same provider/model does not widen a restricted key — the
+    // deny-whole gate judges configured provider/model members
+    // regardless of pin/subset, so the member was already in scope.
+    let provider = state.resolve_provider_token(provider);
+    // One definition step: (target, pin, subset).
+    type ComboStep = (String, Option<String>, Vec<String>);
+    // Definitions of one combo name, in dispatch precedence.
+    // Root: resolution tries every enabled managed mirror, then
+    // every config mirror, serving the first that fields a
+    // candidate — usage must count them all, or deleting an
+    // account only the second mirror uses reads as safe. A
+    // disabled managed definition counts only when nothing
+    // enabled/config stands in its place (delete warning trail).
+    // Nested: combo_reference takes the first enabled managed,
+    // else the first config — later mirrors never dispatch nested.
+    fn definitions_of(state: &AppState, name: &str, root: bool) -> Vec<Vec<ComboStep>> {
+        let managed_steps = |combo: &crate::server::combos_admin::ManagedCombo| {
+            if !combo.targets.is_empty() {
+                combo
+                    .targets
+                    .iter()
+                    .map(|t| {
+                        (
+                            t.target.clone(),
+                            t.connection_id.clone(),
+                            t.allowed_connection_ids.clone(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            } else {
                 combo
                     .providers
                     .iter()
                     .map(|spec| (spec.clone(), None, Vec::new()))
                     .collect()
-            } else {
+            }
+        };
+        let config_steps = |combo: &crate::config::ComboConfig| {
+            combo
+                .providers
+                .iter()
+                .map(|spec| (spec.clone(), None, Vec::new()))
+                .collect::<Vec<_>>()
+        };
+        let managed: Vec<_> = state
+            .combos
+            .list()
+            .into_iter()
+            .filter(|c| c.name == name)
+            .collect();
+        let config: Vec<_> = state
+            .config
+            .combos
+            .iter()
+            .filter(|c| c.name == name)
+            .collect();
+        if root {
+            let mut definitions: Vec<_> = managed
+                .iter()
+                .filter(|c| c.enabled)
+                .map(managed_steps)
+                .filter(|steps| !steps.is_empty())
+                .collect();
+            definitions.extend(
+                config
+                    .iter()
+                    .map(|c| config_steps(c))
+                    .filter(|steps| !steps.is_empty()),
+            );
+            if definitions.is_empty() {
+                if let Some(disabled) = managed.first() {
+                    definitions.push(managed_steps(disabled));
+                }
+            }
+            definitions
+        } else if let Some(enabled) = managed.iter().find(|c| c.enabled) {
+            vec![managed_steps(enabled)]
+        } else if let Some(first_config) = config.first() {
+            vec![config_steps(first_config)]
+        } else if let Some(disabled) = managed.first() {
+            vec![managed_steps(disabled)]
+        } else {
+            Vec::new()
+        }
+    }
+    // Can this restriction ever serve `provider` (provider-level
+    // query)? A known pin/subset account of another provider, or a
+    // pin outside the subset, never dispatches here. Unknown ids
+    // (deleted since the combo was written) still count: the combo
+    // names this provider and the operator needs the trail.
+    fn restriction_can_serve(
+        state: &AppState,
+        provider: &str,
+        pin: Option<&str>,
+        subset: &[String],
+    ) -> bool {
+        if let Some(pin) = pin {
+            if !subset.is_empty() && !subset.iter().any(|id| id == pin) {
                 return false;
+            }
+            return match state.provider_connections.get(pin) {
+                Some(connection) => state.resolve_provider_token(&connection.provider) == provider,
+                None => true,
             };
+        }
+        if subset.is_empty() {
+            return true;
+        }
+        subset
+            .iter()
+            .any(|id| match state.provider_connections.get(id) {
+                Some(connection) => state.resolve_provider_token(&connection.provider) == provider,
+                None => true,
+            })
+    }
+    fn account_hit(
+        state: &AppState,
+        provider: &str,
+        connection_id: Option<&str>,
+        pin: Option<&str>,
+        subset: &[String],
+    ) -> bool {
+        match connection_id {
+            Some(id) => {
+                pin.is_none_or(|pin| pin == id)
+                    && (subset.is_empty() || subset.iter().any(|allowed| allowed == id))
+            }
+            None => restriction_can_serve(state, provider, pin, subset),
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        state: &AppState,
+        name: &str,
+        inherited_pin: Option<&str>,
+        inherited_subset: &[String],
+        chain: &mut Vec<String>,
+        provider: &str,
+        connection_id: Option<&str>,
+        depth: usize,
+        root: bool,
+    ) -> bool {
+        if depth > crate::router::combo::MAX_COMBO_DEPTH || chain.iter().any(|seen| seen == name) {
+            return false;
+        }
+        let definitions = definitions_of(state, name, root);
+        if definitions.is_empty() {
+            return false;
+        }
         chain.push(name.to_string());
         let mut hit = false;
-        for (target, pin, allowed) in &steps {
-            let restriction = restriction(inherited, pin.as_deref(), allowed);
-            if restriction.as_ref().is_some_and(|set| set.is_empty()) {
-                continue;
-            }
-            let (head, _, _) = crate::router::combo::parse_provider_spec(target);
-            let spec_name = target
-                .rsplit_once('=')
-                .map(|(head, _)| head)
-                .filter(|head| !head.is_empty())
-                .unwrap_or(target);
-            let nested = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
-            if !state.registry.contains(&head)
-                && (state.combos.list().iter().any(|c| c.name == nested)
-                    || state.config.combos.iter().any(|c| c.name == nested))
-            {
-                if walk(
-                    state,
-                    nested,
-                    &restriction,
-                    chain,
-                    provider,
-                    connection_id,
-                    depth + 1,
-                ) {
+        for steps in &definitions {
+            for (target, step_pin, step_subset) in steps {
+                // Innermost wins, independently per kind: this step's
+                // pin/subset override the enclosing step's only when set,
+                // exactly as expansion fills unset fields outward-in.
+                let pin = step_pin.as_deref().or(inherited_pin);
+                let subset: &[String] = if step_subset.is_empty() {
+                    inherited_subset
+                } else {
+                    step_subset
+                };
+                let (head, _, _) = crate::router::combo::parse_provider_spec(target);
+                let spec_name = target
+                    .rsplit_once('=')
+                    .map(|(head, _)| head)
+                    .filter(|head| !head.is_empty())
+                    .unwrap_or(target);
+                let is_provider = state.registry.contains(&head);
+                if !is_provider && crate::router::combo::canonical_auto_name(spec_name).is_some() {
+                    // A restricted auto step can only serve through its
+                    // pin/subset accounts; an unrestricted roster is
+                    // dynamic and counts for no single provider here.
+                    if pin.is_some() || !subset.is_empty() {
+                        let restricted_ids: Vec<&str> = match pin {
+                            Some(pin) => vec![pin],
+                            None => subset.iter().map(String::as_str).collect(),
+                        };
+                        let pin_in_subset = pin.is_none_or(|pin| {
+                            subset.is_empty() || subset.iter().any(|id| id == pin)
+                        });
+                        if pin_in_subset
+                            && restricted_ids.iter().any(|id| {
+                                connection_id.is_none_or(|wanted| wanted == *id)
+                                    && state.provider_connections.get(id).is_some_and(|c| {
+                                        state.resolve_provider_token(&c.provider) == provider
+                                    })
+                            })
+                        {
+                            hit = true;
+                        }
+                    }
+                    continue;
+                }
+                let nested = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
+                if !is_provider
+                    && (state.combos.list().iter().any(|c| c.name == nested)
+                        || state.config.combos.iter().any(|c| c.name == nested))
+                {
+                    if walk(
+                        state,
+                        nested,
+                        pin,
+                        subset,
+                        chain,
+                        provider,
+                        connection_id,
+                        depth + 1,
+                        false,
+                    ) {
+                        hit = true;
+                    }
+                    continue;
+                }
+                if state.resolve_provider_token(&head) != provider {
+                    continue;
+                }
+                if account_hit(state, provider, connection_id, pin, subset) {
                     hit = true;
                 }
-                continue;
-            }
-            if head != provider {
-                continue;
-            }
-            let account_hit = connection_id.is_none_or(|connection_id| {
-                restriction
-                    .as_ref()
-                    .is_none_or(|set| set.contains(connection_id))
-            });
-            if account_hit {
-                hit = true;
             }
         }
         chain.pop();
@@ -149,11 +269,13 @@ pub fn combo_usage_json(
             walk(
                 state,
                 name,
-                &None,
+                None,
+                &[],
                 &mut Vec::new(),
-                provider,
+                &provider,
                 connection_id,
                 0,
+                true,
             )
         })
         .collect();
@@ -2059,12 +2181,7 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                 if combo_name != &c.name {
                     continue;
                 }
-                by_model.push((
-                    model.clone(),
-                    agg.requests,
-                    agg.errors,
-                    agg.latency_total,
-                ));
+                by_model.push((model.clone(), agg.requests, agg.errors, agg.latency_total));
             }
 
             // Legacy rows: written before entries carried `combo`, so the
@@ -2073,19 +2190,20 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                 .iter()
                 .filter(|e| !e.combo_known && combo_hit(e, &c.name, &c.providers, &c.models))
             {
-                let Some(rm) = e.routed_model.as_deref() else { continue };
+                let Some(rm) = e.routed_model.as_deref() else {
+                    continue;
+                };
                 match by_model.iter_mut().find(|(m, _, _, _)| m == rm) {
                     Some((_, n, err, t)) => {
                         *n += 1;
-                        if e.status >= 400 { *err += 1; }
+                        if e.status >= 400 {
+                            *err += 1;
+                        }
                         *t += e.latency_ms;
                     }
-                    None => by_model.push((
-                        rm.to_string(),
-                        1,
-                        u64::from(e.status >= 400),
-                        e.latency_ms,
-                    )),
+                    None => {
+                        by_model.push((rm.to_string(), 1, u64::from(e.status >= 400), e.latency_ms))
+                    }
                 }
             }
 
@@ -2096,12 +2214,14 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
 
             let by_model: Vec<serde_json::Value> = by_model
                 .into_iter()
-                .map(|(model, n, err, t)| serde_json::json!({
-                    "model": model,
-                    "requests": n,
-                    "errors": err,
-                    "avg_latency_ms": if n == 0 { 0 } else { t / n },
-                }))
+                .map(|(model, n, err, t)| {
+                    serde_json::json!({
+                        "model": model,
+                        "requests": n,
+                        "errors": err,
+                        "avg_latency_ms": t.checked_div(n).unwrap_or(0),
+                    })
+                })
                 .collect();
 
             // Live state of every candidate this combo can land on. A combo is
@@ -2115,9 +2235,7 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
             // cursor twice per poll. The guard keeps the read pure.
             let _preview = crate::router::combo::PreviewGuard::enter();
             let resolved_candidates = crate::router::combo::resolve_candidates(&state, &c.name);
-            let gates = state
-                .ratelimit
-                .gates_snapshot(crate::router::quota::now_ms());
+            let now_ms = crate::router::quota::now_ms();
             let model_status: Vec<serde_json::Value> = resolved_candidates
                 .iter()
                 .map(|cand| {
@@ -2130,114 +2248,113 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                             "provider_available": false,
                             "pinnedConnectionId": cand.pinned_connection_id,
                             "allowedConnectionIds": cand.allowed_connection_ids,
+                            "cooldownReason": "unknown-provider",
+                            "cooldownScope": "provider",
                             "accounts": [],
                         });
                     }
-                    // Per allowed account only: a pinned disabled/cooling
-                    // account reads unavailable even if a sibling is
-                    // healthy, and one cooling account does not cool a
-                    // candidate a healthy sibling can serve.
-                    let all_accounts = state.accounts_for(&cand.provider);
+                    // One lane truth with dispatch/skip reasons: only
+                    // accounts the pin/subset allows, each judged on
+                    // circuit + model cooldown/ban + learned gate +
+                    // quota tracker + subscription window. A banned
+                    // model names the ban on every surface, including
+                    // the config lane and the no-lane row.
                     let banned = state.circuits.is_model_banned(&cand.provider, &cand.model);
-                    let ban_wait = state
-                        .circuits
-                        .model_ban_remaining_ms(&cand.provider, &cand.model)
-                        .max(0);
+                    let lanes = crate::router::combo::candidate_lanes(state, cand);
                     let mut account_rows: Vec<serde_json::Value> = Vec::new();
                     let mut reachable = false;
-                    let mut earliest_wait: Option<i64> = None;
-                    let mut earliest_reason: Option<String> = None;
-                    let mut earliest_scope: Option<String> = None;
-                    if all_accounts.is_empty() {
-                        let wait = state
-                            .circuits
-                            .blocked_remaining_ms(&cand.provider)
-                            .max(state.circuits.account_model_cooldown_remaining_ms(
-                                &cand.provider,
-                                &cand.model,
-                                &cand.provider,
-                            ))
-                            .max(ban_wait)
-                            .max(0);
-                        reachable = wait == 0 && !cand.account_restricted();
-                        if !reachable && wait > 0 {
-                            earliest_wait = Some(wait);
-                            earliest_reason = Some("circuit-cooldown".into());
-                            earliest_scope = Some("account".into());
-                        }
-                        account_rows.push(serde_json::json!({
-                            "connectionId": serde_json::Value::Null,
-                            "state": if reachable { "available" } else if cand.account_restricted() { "unavailable" } else { "cooldown" },
-                            "reachable": reachable,
-                            "remaining_ms": wait,
-                            "cooldownReason": earliest_reason,
-                            "cooldownScope": earliest_scope,
-                        }));
-                    } else {
-                        for account in all_accounts
-                            .iter()
-                            .filter(|account| cand.account_allowed(&account.connection_id))
-                        {
-                            let circuit_wait = state
-                                .circuits
-                                .blocked_remaining_ms(&account.circuit_key(&cand.provider))
-                                .max(state.circuits.account_model_cooldown_remaining_ms(
-                                    &cand.provider,
-                                    &cand.model,
-                                    &account.circuit_key(&cand.provider),
-                                ))
-                                .max(0);
-                            let gate = gates.iter().find(|row| {
-                                row.provider == cand.provider
-                                    && row.account == account.quota_key(&cand.provider)
-                                    && row.model == cand.model
-                            });
-                            let gate_wait = gate.map(|row| row.wait_ms as i64).unwrap_or(0);
-                            let wait = circuit_wait.max(gate_wait).max(ban_wait);
-                            let account_reachable = wait == 0;
-                            reachable |= account_reachable;
-                            let (reason, scope) = if banned && ban_wait >= wait {
-                                (Some("model-banned".to_string()), Some("model".to_string()))
-                            } else if gate_wait > circuit_wait && gate_wait > 0 {
-                                (
-                                    gate.map(|row| row.reason.to_string()),
-                                    gate.map(|row| row.scope.to_string()),
-                                )
-                            } else if circuit_wait > 0 {
-                                (
-                                    Some("circuit-cooldown".to_string()),
-                                    Some("account".to_string()),
-                                )
-                            } else {
-                                (None, None)
-                            };
-                            if wait > 0
-                                && earliest_wait.is_none_or(|known| wait < known)
-                            {
-                                earliest_wait = Some(wait);
-                                earliest_reason = reason.clone();
-                                earliest_scope = scope.clone();
-                            }
-                            account_rows.push(serde_json::json!({
-                                "connectionId": account.connection_id,
-                                "state": if account_reachable { "available" } else { "cooldown" },
-                                "reachable": account_reachable,
-                                "remaining_ms": wait,
-                                "cooldownReason": reason,
-                                "cooldownScope": scope,
-                            }));
+                    let mut earliest: Option<crate::router::combo::CandidateLaneWait> = None;
+                    // One row per account identity: free-lane egress
+                    // lanes of one credential aggregate to its best
+                    // verdict, not one row per exit.
+                    let mut identities: Vec<Option<String>> = Vec::new();
+                    for lane in &lanes {
+                        if !identities.contains(&lane.connection_id) {
+                            identities.push(lane.connection_id.clone());
                         }
                     }
-                    let restricted_no_account = cand.account_restricted()
-                        && account_rows.is_empty();
-                    let (state_name, wait) = if reachable {
-                        ("available", 0)
-                    } else if restricted_no_account {
-                        ("unavailable", 0)
+                    for identity in &identities {
+                        let verdicts: Vec<_> = lanes
+                            .iter()
+                            .filter(|lane| &lane.connection_id == identity)
+                            .map(|lane| {
+                                crate::router::combo::candidate_lane_wait(state, cand, lane, now_ms)
+                            })
+                            .collect();
+                        let key = |w: &crate::router::combo::CandidateLaneWait| match w.reason {
+                            None => -1,
+                            Some("saturated") | Some("free-lane-saturated") => 0,
+                            _ if w.wait_ms > 0 => w.wait_ms,
+                            _ => i64::MAX,
+                        };
+                        let verdict = verdicts
+                            .into_iter()
+                            .min_by_key(|w| key(w))
+                            .expect("identity has a lane");
+                        let lane_reachable = verdict.reason.is_none();
+                        reachable |= lane_reachable && !cand.quota_only;
+                        if verdict.reason.is_some()
+                            && earliest
+                                .as_ref()
+                                .is_none_or(|known| key(&verdict) < key(known))
+                        {
+                            earliest = Some(verdict.clone());
+                        }
+                        account_rows.push(serde_json::json!({
+                            "connectionId": identity,
+                            "state": if lane_reachable { "available" } else { "cooldown" },
+                            "reachable": lane_reachable,
+                            "remaining_ms": verdict.wait_ms,
+                            "cooldownReason": verdict.reason,
+                            "cooldownScope": verdict.scope,
+                        }));
+                    }
+                    let no_lane = lanes.is_empty();
+                    let (state_name, wait, reason, scope) = if reachable {
+                        ("available", 0, None, None)
+                    } else if cand.quota_only {
+                        (
+                            "unavailable",
+                            0,
+                            Some("quota-only-held".to_string()),
+                            Some("candidate".to_string()),
+                        )
+                    } else if no_lane {
+                        (
+                            "unavailable",
+                            0,
+                            Some(crate::router::combo::candidate_no_lane_reason(state, cand)),
+                            Some("account".to_string()),
+                        )
                     } else if banned {
-                        ("banned", earliest_wait.unwrap_or(ban_wait))
+                        let verdict =
+                            earliest
+                                .clone()
+                                .unwrap_or(crate::router::combo::CandidateLaneWait {
+                                    wait_ms: state
+                                        .circuits
+                                        .model_ban_remaining_ms(&cand.provider, &cand.model)
+                                        .max(0),
+                                    reason: Some("model-banned"),
+                                    scope: Some("model"),
+                                });
+                        // Reason names the longest gate behind the
+                        // wait shown (the ban itself unless a longer
+                        // circuit/quota gate outlasts it).
+                        (
+                            "banned",
+                            verdict.wait_ms,
+                            verdict.reason.map(str::to_string),
+                            verdict.scope.map(str::to_string),
+                        )
                     } else {
-                        ("cooldown", earliest_wait.unwrap_or(0))
+                        let verdict = earliest.expect("blocked candidate has a lane verdict");
+                        (
+                            "cooldown",
+                            verdict.wait_ms,
+                            verdict.reason.map(str::to_string),
+                            verdict.scope.map(str::to_string),
+                        )
                     };
                     serde_json::json!({
                         "model": format!("{}/{}", cand.provider, cand.model),
@@ -2247,8 +2364,8 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                         "provider_available": reachable,
                         "pinnedConnectionId": cand.pinned_connection_id,
                         "allowedConnectionIds": cand.allowed_connection_ids,
-                        "cooldownReason": if reachable { None } else { earliest_reason },
-                        "cooldownScope": if reachable { None } else { earliest_scope },
+                        "cooldownReason": reason,
+                        "cooldownScope": scope,
                         "accounts": account_rows,
                     })
                 })
@@ -4710,20 +4827,64 @@ pub async fn provider_quotas(
             &connection.id,
             crate::router::quota::now_ms(),
         );
-        let circuit_cooldown = circuit
-            .map(|(_, _, cooldown)| *cooldown)
-            .unwrap_or(0)
-            .max(0);
-        let known_models = state.models_for_provider(&connection.provider).len();
-        let all_models_gated = known_models > 0 && gate_rows.len() >= known_models;
-        let (cooldown, cooldown_reason, cooldown_scope, cooldown_model) = if circuit_cooldown > 0 {
+        // Blocked = cooldown OR breaker: the snapshot's cooldown
+        // column alone read a breaker-open account as available.
+        let circuit_cooldown = state.circuits.blocked_remaining_ms(&circuit_key).max(0);
+        let known_models: std::collections::HashSet<String> = state
+            .models_for_provider(&connection.provider)
+            .into_iter()
+            .collect();
+        // Stale gate rows for delisted ids must not inflate the
+        // count: only known models, distinct.
+        let gated_known: std::collections::HashSet<&str> = gate_rows
+            .iter()
+            .map(|row| row.model.as_str())
+            .filter(|model| known_models.contains(*model))
+            .collect();
+        let all_models_gated = !known_models.is_empty() && gated_known.len() >= known_models.len();
+        let account_cooling = circuit_cooldown > 0 || all_models_gated;
+        let quota_wait = match state.quota.check(
+            &connection.provider,
+            &connection.id,
+            crate::router::quota::now_ms(),
+        ) {
+            crate::router::quota::Verdict::Exhausted { retry_after_ms, .. } => {
+                retry_after_ms as i64
+            }
+            _ => 0,
+        };
+        // The account cooldown triple speaks only when the account
+        // itself is blocked, and names the longest blocking
+        // component behind the wait shown. A single gated model is
+        // carried by coolingModels; dressing it as account cooldown
+        // made an available account read as cooling everywhere
+        // cooldownMs is the badge.
+        let gate_wait = if all_models_gated {
+            gate_rows
+                .iter()
+                .filter(|row| known_models.contains(&row.model))
+                .min_by_key(|row| row.wait_ms)
+        } else {
+            None
+        };
+        let (cooldown, cooldown_reason, cooldown_scope, cooldown_model) = if circuit_cooldown > 0
+            && circuit_cooldown >= quota_wait
+            && gate_wait.is_none_or(|gate| circuit_cooldown >= gate.wait_ms as i64)
+        {
             (
                 circuit_cooldown,
                 Some("circuit-cooldown".to_string()),
                 Some("account".to_string()),
                 None,
             )
-        } else if let Some(gate) = gate_rows.first() {
+        } else if quota_wait > 0 && gate_wait.is_none_or(|gate| quota_wait >= gate.wait_ms as i64) {
+            (
+                quota_wait,
+                Some("quota-exhausted".to_string()),
+                Some("account".to_string()),
+                None,
+            )
+        } else if let Some(gate) = gate_wait {
             (
                 gate.wait_ms as i64,
                 Some(gate.reason.to_string()),
@@ -4733,7 +4894,6 @@ pub async fn provider_quotas(
         } else {
             (0, None, None, None)
         };
-        let account_cooling = circuit_cooldown > 0 || all_models_gated;
         let concurrent = circuit.map(|(_, concurrent, _)| *concurrent).unwrap_or(0);
         let oauth = crate::oauth::is_subscription_provider(&connection.provider);
         let has_credential = connection
@@ -5188,11 +5348,16 @@ pub async fn combo_studio(
                 .iter()
                 .map(|c| {
                     let rt = live.iter().find(|p| p.id == c.provider);
+                    // Candidate truth, not provider truth: a fresh
+                    // pinned account is available while a sibling
+                    // cools, and a cooling pin is down while the
+                    // provider serves. Same verdict as dispatch.
+                    let skip_reason = crate::router::combo::candidate_skip_reason(&state, c);
                     serde_json::json!({
                         "provider": c.provider, "model": c.model, "position": c.position,
-                        "available": state.circuits.is_available(&c.provider),
-                        "cooldownMs": rt.map(|p| p.cooldown_ms).unwrap_or(0),
-                        "cooldownReason": rt.and_then(|p| p.cooldown_reason.clone()),
+                        "available": skip_reason.is_none(),
+                        "cooldownMs": crate::router::combo::candidate_wait_ms(&state, c),
+                        "cooldownReason": skip_reason,
                         "coolingAccounts": rt.map(|p| p.cooling_accounts).unwrap_or(0),
                         "accountCount": rt.map(|p| p.account_count).unwrap_or(0),
                         "inFlight": rt.map(|p| p.in_flight).unwrap_or(0),
@@ -5200,7 +5365,7 @@ pub async fn combo_studio(
                         "modelBanned": state.circuits.is_model_banned(&c.provider, &c.model),
                         // A model-level cooldown skips this id only; without it
                         // the candidate looks simply absent from the roster.
-                        "modelCooldownMs": state.circuits.model_cooldown_remaining_ms(&c.provider, &c.model),
+                        "modelCooldownMs": crate::router::combo::candidate_model_cooldown_ms(&state, c),
                         "supportsVision": state.capabilities_for_model(&c.provider, &c.model).supports_vision,
                     })
                 })
@@ -5362,7 +5527,7 @@ pub async fn quota_share(
                 "sharedRpm": rpm,
                 "windowHits": hits,
                 "keysInPool": enabled_keys,
-                "perKeyRpm": if enabled_keys > 0 { rpm / enabled_keys as u64 } else { rpm },
+                "perKeyRpm": rpm.checked_div(enabled_keys as u64).unwrap_or(rpm),
                 "concurrent": o.concurrent.unwrap_or(6),
                 "inFlight": rt.map(|p| p.in_flight).unwrap_or(0),
                 "cooldownMs": rt.map(|p| p.cooldown_ms).unwrap_or(0),
@@ -7037,6 +7202,200 @@ mod free_tier_models_tests {
                 "deepseek/deepseek-r1:free".to_string(),
                 "some-model-free".to_string(),
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod combo_usage_tests {
+    use super::combo_usage_json;
+    use crate::server::combos_admin::{ComboTarget, ManagedCombo};
+    use crate::state::AppState;
+
+    fn target(spec: &str, pin: Option<&str>, subset: &[&str]) -> ComboTarget {
+        ComboTarget {
+            target: spec.to_string(),
+            enabled: true,
+            connection_id: pin.map(str::to_string),
+            allowed_connection_ids: subset.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn store(state: &AppState, name: &str, targets: Vec<ComboTarget>) {
+        state.combos.upsert(ManagedCombo {
+            id: format!("combo_test_{name}"),
+            name: name.to_string(),
+            strategy: Some("priority".into()),
+            providers: vec![],
+            models: vec![],
+            targets,
+            enabled: true,
+            default_model: None,
+            tags: vec![],
+            created_at_ms: 0,
+            ..Default::default()
+        });
+    }
+
+    fn store_id(state: &AppState, id: &str, name: &str, enabled: bool, targets: Vec<ComboTarget>) {
+        // Mirrors are legacy stored state: write-time validation now
+        // rejects a second combo under one name, so seed unchecked
+        // (dispatch/usage must still handle mirrors already on disk).
+        state.combos.seed_unchecked_for_tests(ManagedCombo {
+            id: id.to_string(),
+            name: name.to_string(),
+            strategy: Some("priority".into()),
+            providers: vec![],
+            models: vec![],
+            targets,
+            enabled,
+            default_model: None,
+            tags: vec![],
+            created_at_ms: 0,
+            ..Default::default()
+        });
+    }
+
+    fn combos_for(state: &AppState, provider: &str, connection: Option<&str>) -> Vec<String> {
+        combo_usage_json(state, provider, connection)["combos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn combo_usage_matches_dispatch_innermost_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Inner pin B under outer pin A: dispatch serves B only.
+        store(
+            &state,
+            "inner-pin",
+            vec![target("openai/gpt-4o", Some("conn-b"), &[])],
+        );
+        store(
+            &state,
+            "outer-pin",
+            vec![target("inner-pin", Some("conn-a"), &[])],
+        );
+        assert!(combos_for(&state, "openai", Some("conn-b")).contains(&"outer-pin".into()));
+        assert!(!combos_for(&state, "openai", Some("conn-a")).contains(&"outer-pin".into()));
+        // Inner subset under outer pin: pin AND subset both apply.
+        store(
+            &state,
+            "inner-subset",
+            vec![target("openai/gpt-4o-mini", None, &["conn-b", "conn-c"])],
+        );
+        store(
+            &state,
+            "outer-pin-subset",
+            vec![target("inner-subset", Some("conn-b"), &[])],
+        );
+        assert!(combos_for(&state, "openai", Some("conn-b")).contains(&"outer-pin-subset".into()));
+        assert!(
+            !combos_for(&state, "openai", Some("conn-c")).contains(&"outer-pin-subset".into()),
+            "subset sibling must not count when the pin narrows to conn-b"
+        );
+        // Pin outside the subset can never dispatch: counts for
+        // neither the account nor the provider.
+        // (Pin and subset arrive from different steps.)
+        store(
+            &state,
+            "inner-subset-groq",
+            vec![target("groq/llama", None, &["conn-b"])],
+        );
+        store(
+            &state,
+            "outer-pin-outside",
+            vec![target("inner-subset-groq", Some("conn-a"), &[])],
+        );
+        assert!(!combos_for(&state, "groq", Some("conn-a")).contains(&"outer-pin-outside".into()));
+        assert!(!combos_for(&state, "groq", None).contains(&"outer-pin-outside".into()));
+        // Canonical provider token: `cf/model` counts for the
+        // canonical provider dispatch resolves, not the raw token.
+        store(
+            &state,
+            "canonical",
+            vec![target("cf/@cf/meta/llama", Some("conn-cf"), &[])],
+        );
+        assert!(combos_for(&state, "cloudflare-ai", Some("conn-cf")).contains(&"canonical".into()));
+        assert!(combos_for(&state, "cloudflare-ai", None).contains(&"canonical".into()));
+        assert!(
+            !combos_for(&state, "cloudflare-ai", Some("conn-other")).contains(&"canonical".into())
+        );
+    }
+
+    #[test]
+    fn combo_usage_counts_every_root_mirror_dispatch_may_serve() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        // Two enabled managed mirrors of one name: dispatch serves
+        // the first that fields a candidate, so both count.
+        store_id(
+            &state,
+            "mirror-1",
+            "mirrored",
+            true,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        store_id(
+            &state,
+            "mirror-2",
+            "mirrored",
+            true,
+            vec![target("groq/llama", None, &[])],
+        );
+        assert!(combos_for(&state, "openai", None).contains(&"mirrored".into()));
+        assert!(
+            combos_for(&state, "groq", None).contains(&"mirrored".into()),
+            "second mirror must count: dispatch may serve it"
+        );
+        // Disabled managed + config mirror: config dispatches, the
+        // disabled definition must not shadow it.
+        store_id(
+            &state,
+            "shadow-1",
+            "shadowed",
+            false,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        state.config.combos.push(crate::config::ComboConfig {
+            name: "shadowed".into(),
+            providers: vec!["groq/llama".into()],
+            ..Default::default()
+        });
+        assert!(combos_for(&state, "groq", None).contains(&"shadowed".into()));
+        assert!(
+            !combos_for(&state, "openai", None).contains(&"shadowed".into()),
+            "disabled managed must not count beside a config mirror"
+        );
+        // Nested: only the first enabled mirror dispatches.
+        store_id(
+            &state,
+            "nested-1",
+            "nested-mirror",
+            true,
+            vec![target("openai/gpt-4o", None, &[])],
+        );
+        store_id(
+            &state,
+            "nested-2",
+            "nested-mirror",
+            true,
+            vec![target("groq/llama", None, &[])],
+        );
+        store(
+            &state,
+            "outer-mirror",
+            vec![target("nested-mirror", None, &[])],
+        );
+        assert!(combos_for(&state, "openai", None).contains(&"outer-mirror".into()));
+        assert!(
+            !combos_for(&state, "groq", None).contains(&"outer-mirror".into()),
+            "nested second mirror never dispatches"
         );
     }
 }

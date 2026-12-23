@@ -614,10 +614,18 @@ impl SelectionStore {
 
     pub fn reload(&self, data_dir: &std::path::Path) {
         let fresh = Self::new(Some(data_dir));
-        let written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
         let mut inner = self.lock();
         let mut fresh_inner = fresh.lock();
-        fresh_inner.save_seq = *written;
+        // Invalidate every snapshot taken before the reload: an
+        // in-flight finish_save holding a pre-restore snapshot must
+        // find its seq already written and drop it, not land it
+        // over the restored file. (Resetting save_seq to the old
+        // written value let the next save reuse the in-flight seq,
+        // so whichever landed second won.)
+        let invalidated = (*written).max(inner.save_seq);
+        *written = invalidated;
+        fresh_inner.save_seq = invalidated;
         fresh_inner.dirty = false;
         *inner = std::mem::take(&mut fresh_inner);
         drop(inner);
@@ -678,6 +686,15 @@ impl SelectionStore {
         if seq <= *written {
             return;
         }
+        // A restore + reload owns the file: skip (staying dirty so
+        // the next save snapshots the reloaded state; if the reload
+        // already replaced the state, its seq invalidation drops
+        // this snapshot anyway).
+        let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+            drop(written);
+            self.lock().dirty = true;
+            return;
+        };
         if crate::write_secret_file(&path, &text).is_ok() {
             *written = seq;
         } else {
@@ -741,6 +758,72 @@ impl SelectionStore {
         reported_cache_read_tokens: u64,
         now_ms: u64,
     ) {
+        self.record_served_inner(
+            config,
+            None,
+            true,
+            false,
+            provider,
+            model,
+            key,
+            account_key,
+            est_prefix_tokens,
+            reported_cache_read_tokens,
+            now_ms,
+        );
+    }
+
+    /// Serve credit from dispatch: pin move plus the cap windows
+    /// ordering/selection only read. `pool_eligible` = at least two
+    /// accounts could have served (a single-account pool must not
+    /// bank cap share against a sibling added later);
+    /// `combo_eligible` = at least two combo candidates were in
+    /// play, for the same reason.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_served_for_combo(
+        &self,
+        config: &SelectionConfig,
+        combo_name: Option<&str>,
+        pool_eligible: bool,
+        combo_eligible: bool,
+        provider: &str,
+        model: &str,
+        key: &AffinityKey,
+        account_key: &str,
+        est_prefix_tokens: u64,
+        reported_cache_read_tokens: u64,
+        now_ms: u64,
+    ) {
+        self.record_served_inner(
+            config,
+            combo_name,
+            pool_eligible,
+            combo_eligible,
+            provider,
+            model,
+            key,
+            account_key,
+            est_prefix_tokens,
+            reported_cache_read_tokens,
+            now_ms,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_served_inner(
+        &self,
+        config: &SelectionConfig,
+        combo_name: Option<&str>,
+        pool_eligible: bool,
+        combo_eligible: bool,
+        provider: &str,
+        model: &str,
+        key: &AffinityKey,
+        account_key: &str,
+        est_prefix_tokens: u64,
+        reported_cache_read_tokens: u64,
+        now_ms: u64,
+    ) {
         if config.affinity_ttl_seconds == 0 {
             return;
         }
@@ -767,6 +850,10 @@ impl SelectionStore {
             .pins
             .get(&pin_key)
             .map(|pin| pin.account_key == account_key || pin.group == group);
+        let existing_same_account = inner
+            .pins
+            .get(&pin_key)
+            .is_some_and(|pin| pin.account_key == account_key);
         match existing_warm {
             Some(warm) => {
                 if !warm {
@@ -821,6 +908,50 @@ impl SelectionStore {
                         last_seen_ms: now_ms,
                         hits: 0,
                     },
+                );
+            }
+        }
+        // Cap-window credit lands here, on serve — the only place
+        // that knows the account actually answered. Ordering and
+        // selection read these windows and never write them.
+        fn credit_window(inner: &mut Inner, window_key: String, win_key: String) {
+            if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
+                && !inner.affinity_window.contains_key(&window_key)
+            {
+                inner.affinity_window.clear();
+            }
+            let entry = inner.affinity_window.entry(window_key).or_default();
+            if entry.0 >= 100 {
+                entry.0 /= 2;
+                for wins in entry.1.values_mut() {
+                    *wins /= 2;
+                }
+            }
+            entry.0 += 1;
+            *entry.1.entry(win_key).or_default() += 1;
+        }
+        if pool_eligible {
+            match existing_warm {
+                Some(true) if existing_same_account => inner.stats.affinity_hits += 1,
+                Some(true) => inner.stats.affinity_group_hits += 1,
+                Some(false) => inner.stats.affinity_broken += 1,
+                None => inner.stats.new_conversations += 1,
+            }
+            credit_window(
+                &mut inner,
+                format!("{provider}\u{1f}{model}\u{1f}{}", key.0),
+                account_key.to_string(),
+            );
+        }
+        if combo_eligible {
+            if let Some(combo_name) = combo_name.filter(|name| !name.is_empty()) {
+                if existing_warm == Some(true) {
+                    inner.stats.combo_affinity_hits += 1;
+                }
+                credit_window(
+                    &mut inner,
+                    format!("combo\u{1f}{combo_name}\u{1f}{}", key.0),
+                    format!("{provider}\u{1f}{model}\u{1f}{account_key}"),
                 );
             }
         }
@@ -1015,14 +1146,14 @@ impl SelectionStore {
             .reason_counts
             .entry(reason.as_str().to_string())
             .or_default() += 1;
-        match reason {
-            SelectionReason::AffinityHit => inner.stats.affinity_hits += 1,
-            SelectionReason::AffinityGroup => inner.stats.affinity_group_hits += 1,
-            SelectionReason::NewConversation => inner.stats.new_conversations += 1,
-            SelectionReason::AffinityBroken => inner.stats.affinity_broken += 1,
-            SelectionReason::Spread => inner.stats.spreads += 1,
-            SelectionReason::AffinityCapped => inner.stats.affinity_capped += 1,
-            _ => {}
+        // Hit/group/broken/new are serve verdicts, credited in
+        // record_served_inner; selection only counts the decision
+        // (and cap firings, which are decisions by construction).
+        if reason == SelectionReason::AffinityCapped {
+            inner.stats.affinity_capped += 1;
+        }
+        if reason == SelectionReason::Spread {
+            inner.stats.spreads += 1;
         }
         inner.dirty = true;
         let pending = self.maybe_save(&mut inner, now_ms, false);
@@ -1148,27 +1279,11 @@ impl SelectionStore {
         // account instead. Below the cap the cache win is preserved.
         let cap_share = affinity_cap_share(accounts.len());
         let mut capped = false;
-        // Denominator = every affinity-eligible selection for this
-        // conversation, not only greedy-warm wins (share was ~100%
-        // by construction when only wins counted).
-        let affinity_eligible = bonus > 0.0 && accounts.len() >= 2;
-        if affinity_eligible {
-            let window_key = format!("{provider}\u{1f}{model}\u{1f}{}", key.0);
-            let mut inner = self.lock();
-            if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
-                && !inner.affinity_window.contains_key(&window_key)
-            {
-                inner.affinity_window.clear();
-            }
-            let entry = inner.affinity_window.entry(window_key).or_default();
-            if entry.0 >= 100 {
-                entry.0 /= 2;
-                for wins in entry.1.values_mut() {
-                    *wins /= 2;
-                }
-            }
-            entry.0 += 1;
-        }
+        // Cap window is credited on serve (record_served), never at
+        // selection: a selected account that then fails upstream
+        // must not spend cap share or count as an affinity win.
+        // Denominator = affinity-eligible serves for this
+        // conversation, not only greedy-warm wins.
         let greedy_warm = pin.is_some() && bonus > 0.0 && warmth(&accounts[greedy]) != Warmth::Cold;
         let index = if greedy_warm {
             // Cap window is per conversation identity, not per
@@ -1179,31 +1294,23 @@ impl SelectionStore {
             // turns.
             let window_key = format!("{provider}\u{1f}{model}\u{1f}{}", key.0);
             let (over_cap, window_wins) = {
-                let mut inner = self.lock();
-                if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
-                    && !inner.affinity_window.contains_key(&window_key)
-                {
-                    inner.affinity_window.clear();
-                }
-                let entry = inner.affinity_window.entry(window_key).or_default();
-                let wins = entry
-                    .1
+                let inner = self.lock();
+                let (total, wins_map) = inner
+                    .affinity_window
+                    .get(&window_key)
+                    .map(|entry| (entry.0, entry.1.clone()))
+                    .unwrap_or_default();
+                let wins = wins_map
                     .get(&accounts[greedy].account_key)
                     .copied()
                     .unwrap_or(0);
                 // Minimum sample before the cap can move a pin: 10
-                // selections total. 10-per-account delayed the cap
+                // serves total. 10-per-account delayed the cap
                 // past 30 identical requests (share 0.967 vs cap
                 // 0.667, capped once in 60); a lone session still
                 // keeps its first 10 turns warm.
-                let over = entry.0 >= 10 && (wins as f64) >= cap_share * entry.0 as f64;
-                if !over {
-                    *entry
-                        .1
-                        .entry(accounts[greedy].account_key.clone())
-                        .or_default() += 1;
-                }
-                (over, entry.1.clone())
+                let over = total >= 10 && (wins as f64) >= cap_share * total as f64;
+                (over, wins_map)
             };
             if over_cap {
                 // Rotate capped selections across ALL cold accounts
@@ -1235,17 +1342,9 @@ impl SelectionStore {
                 match cold {
                     Some(cold) => {
                         capped = true;
-                        // Credit the moved-to account in the window so
-                        // rotation spreads instead of bouncing back.
-                        let mut inner = self.lock();
-                        let entry = inner
-                            .affinity_window
-                            .entry(format!("{provider}\u{1f}{model}\u{1f}{}", key.0))
-                            .or_default();
-                        *entry
-                            .1
-                            .entry(accounts[cold].account_key.clone())
-                            .or_default() += 1;
+                        // The moved-to account is credited when it
+                        // actually serves, so rotation spreads on
+                        // served share, not on ordering intent.
                         cold
                     }
                     None => greedy,
@@ -1279,17 +1378,6 @@ impl SelectionStore {
         } else {
             greedy
         };
-        if affinity_eligible && !greedy_warm {
-            let mut inner = self.lock();
-            let entry = inner
-                .affinity_window
-                .entry(format!("{provider}\u{1f}{model}\u{1f}{}", key.0))
-                .or_default();
-            *entry
-                .1
-                .entry(accounts[index].account_key.clone())
-                .or_default() += 1;
-        }
         let reason = if capped {
             SelectionReason::AffinityCapped
         } else {
@@ -1373,25 +1461,17 @@ impl SelectionStore {
         }
         // Cap window is per combo + conversation: two combos sharing a
         // provider/model must not spend each other's cap, and the
-        // denominator is every eligible selection of this combo, not
-        // only pinned wins (which made the share ~100% by construction).
+        // denominator is every eligible serve of this combo, not
+        // only pinned wins (which made the share ~100% by
+        // construction). Ordering only reads the window; the serve
+        // credits it (record_served_for_combo), so a pinned
+        // candidate that fails upstream spends no cap share.
         let window_key = format!("combo\u{1f}{combo_name}\u{1f}{}", key.0);
-        let total = {
-            if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
-                && !inner.affinity_window.contains_key(&window_key)
-            {
-                inner.affinity_window.clear();
-            }
-            let entry = inner.affinity_window.entry(window_key.clone()).or_default();
-            if entry.0 >= 100 {
-                entry.0 /= 2;
-                for wins in entry.1.values_mut() {
-                    *wins /= 2;
-                }
-            }
-            entry.0 += 1;
-            entry.0
-        };
+        let total = inner
+            .affinity_window
+            .get(&window_key)
+            .map(|entry| entry.0)
+            .unwrap_or(0);
         let Some((index, pin)) = pinned else {
             if dead_pin {
                 inner.stats.combo_affinity_broken += 1;
@@ -1422,10 +1502,7 @@ impl SelectionStore {
             self.finish_save(pending);
             return None;
         }
-        if let Some(entry) = inner.affinity_window.get_mut(&window_key) {
-            *entry.1.entry(win_key).or_default() += 1;
-        }
-        inner.stats.combo_affinity_hits += 1;
+        // No hit/win credit here: ordering is intent, not serve.
         inner.dirty = true;
         let pending = self.maybe_save(&mut inner, now_ms, false);
         drop(inner);
@@ -1468,7 +1545,7 @@ impl SelectionStore {
             "comboAffinityHits": stats.combo_affinity_hits,
             "comboAffinityCapped": stats.combo_affinity_capped,
             "comboAffinityBroken": stats.combo_affinity_broken,
-            "comboAffinityScope": "combo+conversation, spendable candidates only",
+            "comboAffinityScope": "combo+conversation, spendable candidates only, credited on serve",
             // Contract for Eli's quota/selection UI: why balancing
             // looks uneven, in plain words, plus the numbers behind it.
             "affinityShare": if stats.selections > 0 {
@@ -1539,21 +1616,62 @@ mod tests {
             store.combo_pin_index(&config, "combo-b", &key, 4096, &candidates, now),
             Some(1)
         );
+        // Ordering alone credits nothing: repeated ordering neither
+        // counts hits nor spends cap share, so it never caps.
+        for _ in 0..40 {
+            assert_eq!(
+                store.combo_pin_index(&config, "combo-a", &key, 4096, &candidates, now),
+                Some(1)
+            );
+        }
+        let snap = store.snapshot_json(&config, now);
+        assert_eq!(snap["comboAffinityHits"].as_u64().unwrap(), 0);
+        assert_eq!(snap["comboAffinityCapped"].as_u64().unwrap(), 0);
+        // Serves credit the window; the cap then sheds herding.
         let mut capped = false;
         for _ in 0..40 {
-            if store
-                .combo_pin_index(&config, "combo-a", &key, 4096, &candidates, now)
-                .is_none()
-            {
-                capped = true;
-                break;
+            match store.combo_pin_index(&config, "combo-a", &key, 4096, &candidates, now) {
+                Some(_) => store.record_served_for_combo(
+                    &config,
+                    Some("combo-a"),
+                    true,
+                    true,
+                    "pb",
+                    "m",
+                    &key,
+                    "pb",
+                    4096,
+                    0,
+                    now,
+                ),
+                None => {
+                    capped = true;
+                    break;
+                }
             }
         }
-        assert!(capped, "soft cap must shed herding");
+        assert!(capped, "soft cap must shed herding on served share");
         let snap = store.snapshot_json(&config, now);
         assert!(snap["comboAffinityHits"].as_u64().unwrap() > 0);
         assert!(snap["comboAffinityCapped"].as_u64().unwrap() > 0);
         assert_eq!(snap["comboAffinityBroken"].as_u64().unwrap(), 1);
+    }
+
+    #[test]
+    fn selection_alone_never_credits_the_affinity_cap() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        let pool = accounts(3, 0.9);
+        let k = key("ordering-only");
+        store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 0, 1_000);
+        // Repeated selection without a serve: the pin keeps winning
+        // and the cap never fires on intent alone.
+        for i in 0..40 {
+            let (index, reason) =
+                store.select(&config, "p", "m", &k, 50_000, &pool, i, 2_000 + i as u64);
+            assert_eq!(index, 0);
+            assert_eq!(reason, SelectionReason::AffinityHit);
+        }
     }
 
     fn accounts(n: usize, headroom: f64) -> Vec<AccountSignals> {
@@ -2211,5 +2329,26 @@ mod tests {
                 "slow={slow}: greedy winner lost its majority ({sibling}/30)"
             );
         }
+    }
+    #[test]
+    fn reload_invalidates_an_in_flight_pre_restore_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SelectionStore::new(Some(dir.path()));
+        let pending = {
+            let mut inner = store.lock();
+            inner.dirty = true;
+            store.maybe_save(&mut inner, 1_000, true)
+        };
+        assert!(pending.is_some());
+        // Restore writes its own document, then reloads.
+        let restored = serde_json::to_string(&Persisted::default()).unwrap();
+        std::fs::write(dir.path().join(FILE_NAME), &restored).unwrap();
+        store.reload(dir.path());
+        store.finish_save(pending);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(FILE_NAME)).unwrap(),
+            restored,
+            "stale snapshot must not land over the restored file"
+        );
     }
 }

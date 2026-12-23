@@ -30,6 +30,11 @@
 //! and client IPs, which redaction cannot mask row-wise. Restore stages
 //! the snapshot as `history.db.restore-pending`; it replaces the live
 //! database pre-open on the next boot, never under the running writer.
+//! A complete full backup with no snapshot means the source had no
+//! database, so restore stages its deletion instead of retaining this
+//! host's; a complete redacted restore clears any prior staged
+//! snapshot (live history is preserved), and a filtered restore
+//! leaves a prior staged snapshot in place but reports it.
 //!
 //! Deliberately **not** included: `omniroute.toml` (a hand-authored config
 //! file, not state the dashboard owns), logs, and anything the process
@@ -277,6 +282,31 @@ impl Backup {
         self.mode == "redacted"
     }
 
+    /// Documents carry masked placeholders, whatever `mode` claims.
+    /// A redacted backup with `mode` flipped to `"full"` is still
+    /// redacted in every way that matters.
+    pub fn carries_masked_secrets(&self) -> bool {
+        self.files.iter().any(|f| {
+            f.present
+                && f.json
+                    .as_deref()
+                    .is_some_and(document_carries_masked_secret)
+        })
+    }
+
+    /// Redacted by declaration or by content.
+    pub fn effectively_redacted(&self) -> bool {
+        self.is_redacted() || self.carries_masked_secrets()
+    }
+
+    /// A restore will stage a history change for the next boot: a
+    /// carried snapshot, or (complete full backup with no snapshot:
+    /// the source had no database) a staged deletion.
+    pub fn history_change_pending_restart(&self) -> bool {
+        self.history_db.is_some()
+            || (self.complete && !self.effectively_redacted())
+    }
+
     /// What this backup does not carry, for inspect/preview surfaces.
     /// `complete: true` only means every tracked document was
     /// considered; a redacted complete backup still omits the
@@ -284,26 +314,131 @@ impl Backup {
     /// so next to the flag keeps it from reading as full fidelity.
     pub fn omissions(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.is_redacted() {
+        let redacted = self.effectively_redacted();
+        if redacted && !self.is_redacted() {
+            out.push(
+                "mode says \"full\" but documents carry masked credential placeholders; treated as a redacted backup (live credentials preserved, placeholders never installed)"
+                    .to_string(),
+            );
+        }
+        if redacted {
             out.push(
                 "credentials are masked (redacted mode); restored secrets must be re-entered"
                     .to_string(),
             );
-            out.push(
-                "history.db omitted: request history and audit are never carried by a redacted backup"
-                    .to_string(),
-            );
+            if self.history_db.is_some() {
+                out.push(
+                    "history.db snapshot carried by a redacted/masked backup: restore will REFUSE it"
+                        .to_string(),
+                );
+            } else {
+                out.push(
+                    "history.db omitted: request history and audit are never carried by a redacted backup; live history is preserved"
+                        .to_string(),
+                );
+            }
         } else if self.history_db.is_none() {
-            out.push(
-                "history.db not included: request history and audit will not be restored"
-                    .to_string(),
-            );
+            if self.complete {
+                out.push(
+                    "history.db absent in a complete full backup (the source had no database): live request history and audit will be DELETED on the next restart"
+                        .to_string(),
+                );
+            } else {
+                out.push(
+                    "history.db not included: request history and audit will not be restored"
+                        .to_string(),
+                );
+            }
         }
         if !self.complete {
             out.push(
                 "filtered export: documents not listed are left untouched on restore"
                     .to_string(),
             );
+        }
+        // present:false is not an omission, it is an instruction: a
+        // complete restore deletes those live documents. Name them
+        // here so inspect/dry-run can never hide a deletion (Eli B8).
+        let absent: Vec<&str> = self
+            .files
+            .iter()
+            .filter(|f| !f.present)
+            .map(|f| f.name.as_str())
+            .collect();
+        if !absent.is_empty() {
+            if self.complete {
+                let (credentials, deletable): (Vec<&str>, Vec<&str>) = absent
+                    .iter()
+                    .partition(|name| CREDENTIAL_DOCUMENTS.contains(name));
+                if redacted {
+                    if !deletable.is_empty() {
+                        out.push(format!(
+                            "documents recorded absent at export (present:false) will be DELETED on restore: {}",
+                            deletable.join(", ")
+                        ));
+                    }
+                    if !credentials.is_empty() {
+                        out.push(format!(
+                            "credential documents recorded absent (present:false) are preserved, never deleted, by a redacted restore: {}",
+                            credentials.join(", ")
+                        ));
+                    }
+                } else {
+                    out.push(format!(
+                        "documents recorded absent at export (present:false) will be DELETED on restore: {}",
+                        absent.join(", ")
+                    ));
+                }
+            } else {
+                out.push(format!(
+                    "documents recorded absent at export (present:false) are left untouched by this filtered restore: {}",
+                    absent.join(", ")
+                ));
+            }
+        }
+        if redacted {
+            let carried: Vec<&str> = self
+                .files
+                .iter()
+                .filter(|f| f.present && CREDENTIAL_DOCUMENTS.contains(&f.name.as_str()))
+                .map(|f| f.name.as_str())
+                .collect();
+            if !carried.is_empty() {
+                out.push(format!(
+                    "credential documents in a redacted backup are preserved, never overwritten, on restore (placeholders are not installed): {}",
+                    carried.join(", ")
+                ));
+            }
+        }
+        // Lossy load-time migrations a restore will apply, disclosed
+        // before the operator confirms (Eli B6).
+        if let Some(settings) = self
+            .file("settings.json")
+            .and_then(|f| f.json.as_deref())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        {
+            if let Some(locale) = settings
+                .pointer("/ui/locale")
+                .and_then(|v| v.as_str())
+            {
+                if locale != "en" {
+                    out.push(format!(
+                        "settings.json ui.locale \"{locale}\" will be migrated to \"en\" on restore (English-only dashboard)"
+                    ));
+                }
+            }
+            if let Some(strategy) = settings
+                .pointer("/proxy_defaults/default_strategy")
+                .and_then(|v| v.as_str())
+            {
+                if let Some(canonical) =
+                    crate::router::combo::legacy_strategy_migration(strategy)
+                {
+                    out.push(format!(
+                        "settings.json default_strategy \"{strategy}\" will be migrated to \"{canonical}\" on restore"
+                    ));
+                }
+            }
         }
         let missing: Vec<&str> = TRACKED
             .iter()
@@ -414,27 +549,182 @@ pub fn export(data_dir: &Path, redacted: bool) -> Result<Backup, String> {
 /// with a different custom name still lands in that host's file.
 pub const SESSION_DOCUMENT: &str = "opencode-free-sessions.json";
 
-/// Resolve the session memo path for export/restore. A custom name
+/// Documents that carry live credentials. A redacted restore never
+/// writes or deletes these: placeholders must not overwrite live
+/// credentials, and `present: false` in a redacted (shareable) backup
+/// must not delete them either. They restore only from a full backup.
+/// Other secret-flagged documents (settings, prompt, usage state)
+/// still restore from redacted backups with placeholders neutralised.
+const CREDENTIAL_DOCUMENTS: &[&str] = &[
+    "provider-connections.json",
+    "provider-connection-extras.json",
+    "api-keys.json",
+    "dashboard-auth.json",
+    "proxies.json",
+    "provider-credentials.json",
+    SESSION_DOCUMENT,
+];
+
+/// Gate between a restore (plus its in-memory reload) and the
+/// debounced stale writers (model aggregates, quota anchors): a saver
+/// that snapshotted pre-restore state must not land its write after
+/// the restore + reload and resurrect stale counters. The restore
+/// handler holds the gate across restore + reload; savers try-lock
+/// and skip (marking dirty) while it is held, then snapshot the
+/// reloaded state on their next save.
+pub(crate) fn restore_writer_gate() -> std::sync::MutexGuard<'static, ()> {
+    restore_gate().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Non-blocking form for debounced savers on request paths.
+pub(crate) fn try_restore_writer_gate() -> Option<std::sync::MutexGuard<'static, ()>> {
+    restore_gate().try_lock().ok()
+}
+
+fn restore_gate() -> &'static std::sync::Mutex<()> {
+    static GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    &GATE
+}
+
+/// Files a backup never carries and the session memo must never
+/// alias: live sessions, sealed secrets, the history database and
+/// its staged restore, operator config/secrets, the pidfile, and
+/// re-fetchable cache snapshots. The hardlink-identity check below
+/// covers this whole list — it used to cover only three of them,
+/// so a memo hardlinked to `history.db.restore-pending` or
+/// `omniroute.toml` passed.
+const NEVER_EXPORTED: &[&str] = &[
+    "dashboard-sessions.json",
+    "secret-redaction-vault.json",
+    "history.db",
+    "history.db.restore-pending",
+    "omniroute.toml",
+    ".env",
+    "omniroute.pid",
+    "model-catalog.json",
+    "aa-quality.json",
+];
+
+/// Resolve the session memo path for export/restore and for the
+/// memo writer itself. A custom name
 /// that collides with another tracked document (or a never-export
 /// file) would let the session writer clobber that document, so it
 /// is refused here rather than backed up/restored over it.
-fn session_document_path(data_dir: &Path, session_file: Option<&str>) -> Result<std::path::PathBuf, String> {
+pub(crate) fn session_document_path(data_dir: &Path, session_file: Option<&str>) -> Result<std::path::PathBuf, String> {
     let Some(name) = session_file.map(str::trim).filter(|n| !n.is_empty()) else {
         return Ok(data_dir.join(SESSION_DOCUMENT));
     };
-    let path = data_dir.join(name);
-    if name != SESSION_DOCUMENT {
-        if let Some(base) = path.file_name().and_then(|n| n.to_str()) {
-            let collides = TRACKED.iter().any(|t| t.name == base)
-                || matches!(base, "dashboard-sessions.json" | "secret-redaction-vault.json" | "history.db" | "omniroute.toml" | ".env");
-            if collides {
-                return Err(format!(
-                    "custom session_memo_file '{name}' collides with tracked document '{base}'; refusing backup/restore over it"
-                ));
+    if name == SESSION_DOCUMENT {
+        return Ok(data_dir.join(SESSION_DOCUMENT));
+    }
+    // Name-only collision checks miss the forms that actually reach a
+    // tracked document: `sub/../settings.json`, a symlink (file or
+    // parent component) pointing at one, a hardlink to one, and
+    // case/trailing-dot spellings on case-insensitive filesystems.
+    // Resolve the shape, then the filesystem, and refuse any of them.
+    let refuse = |why: &str| {
+        format!(
+            "custom session_memo_file '{name}' {why}; refusing backup/restore over it"
+        )
+    };
+    if name.contains('\\') || name.chars().any(|c| c.is_control()) {
+        return Err(refuse("contains a path separator or control character this check cannot resolve"));
+    }
+    let rel = Path::new(name);
+    if rel.is_absolute() {
+        return Err(refuse("is an absolute path outside the data directory"));
+    }
+    let mut components: Vec<String> = Vec::new();
+    for component in rel.components() {
+        use std::path::Component;
+        match component {
+            Component::Normal(part) => components.push(part.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(refuse("escapes the data directory with '..'"));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(refuse("is an absolute path outside the data directory"));
             }
         }
     }
+    let Some(base) = components.last() else {
+        return Err(refuse("does not name a file"));
+    };
+    if base.ends_with('.') || base.ends_with(' ') {
+        return Err(refuse("ends with a dot or space (a tracked-document spelling on some filesystems)"));
+    }
+    if components.len() > 1
+        && components[..components.len() - 1].iter().any(|part| {
+            matches!(
+                part.to_ascii_lowercase().as_str(),
+                "backups" | "history" | "audit" | "lrc-dumps" | "history-jsonl-backup"
+                    | "audit-jsonl-backup"
+            )
+        })
+    {
+        return Err(refuse("lives inside a backup/history directory"));
+    }
+    let base_lower = base.to_ascii_lowercase();
+    let collides = TRACKED.iter().any(|t| t.name == base_lower)
+        || NEVER_EXPORTED.contains(&base_lower.as_str())
+        || base_lower.starts_with("history.db.")
+        || base_lower.contains(".corrupt-");
+    if collides {
+        return Err(format!(
+            "custom session_memo_file '{name}' collides with tracked document '{base}'; refusing backup/restore over it"
+        ));
+    }
+    let mut path = data_dir.to_path_buf();
+    for component in &components {
+        path.push(component);
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(refuse("resolves through a symlink"));
+        }
+    }
+    // Hardlink / bind-mount alias of a tracked or never-export file.
+    // Canonical paths do NOT catch a hardlink: two names for one
+    // inode canonicalize to their own spellings, so comparing path
+    // strings waves the alias through and the session writer would
+    // clobber the tracked document through its second name. Compare
+    // file identity (device + inode) instead. A candidate that does
+    // not exist yet aliases nothing; creating it is a new file.
+    let protected = TRACKED
+        .iter()
+        .map(|t| t.name)
+        .chain(NEVER_EXPORTED.iter().copied());
+    for protected_name in protected {
+        if same_file_identity(&path, &data_dir.join(protected_name)) {
+            return Err(format!(
+                "custom session_memo_file '{name}' is the same file as tracked document '{protected_name}'; refusing backup/restore over it"
+            ));
+        }
+    }
     Ok(path)
+}
+
+/// True when both paths name the same file, however they are spelled:
+/// a hardlink alias has a different name but the same device + inode.
+/// Either path missing (or unreadable metadata) means no alias.
+#[cfg(unix)]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+/// Non-Unix fallback: `std` exposes no portable inode, so canonical
+/// equality is what remains (bind-mount/junction aliases; symlinks
+/// are already refused component-wise above). A hardlink alias is
+/// not detected here — the tracked-name and symlink checks still are.
+#[cfg(not(unix))]
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
 }
 
 pub fn export_with_session_file(
@@ -474,6 +764,7 @@ pub fn export_filtered_with_session_file(
     session_file: Option<&str>,
 ) -> Result<Backup, String> {
     let _io_guard = backup_io_lock();
+    let _known_sessions = redacted.then(KnownSessionIdsGuard::install);
     let want_history_db = match documents {
         None => true,
         Some(names) => names.iter().any(|n| n == HISTORY_DB_DOCUMENT),
@@ -788,6 +1079,167 @@ fn session_shaped(text: &str) -> bool {
         || (text.starts_with("ses_") && text.len() >= 12)
 }
 
+thread_local! {
+    /// Live session ids (warm + memo + warm_refusals, any shape)
+    /// snapshotted for one redacted export, so a non-`ses_` warm id
+    /// embedded in another document's string is masked too. Set by
+    /// the export entry points; empty outside them.
+    static KNOWN_SESSION_IDS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Install the known-session-id snapshot for a redacted export;
+/// clears it on drop, including early returns.
+struct KnownSessionIdsGuard;
+
+impl KnownSessionIdsGuard {
+    fn install() -> Self {
+        // Only non-`ses_`/`sess_` ids need exact matching; the
+        // prefix scan in mask_embedded_secrets covers the rest,
+        // and scanning a thousand memo ids per string is waste.
+        let mut ids: Vec<String> = crate::opencode_free::all_session_ids()
+            .into_iter()
+            .filter(|id| {
+                id.len() >= 5 && !id.starts_with("ses_") && !id.starts_with("sess_")
+            })
+            .collect();
+        ids.sort_by_key(|id| std::cmp::Reverse(id.len()));
+        KNOWN_SESSION_IDS.with(|slot| *slot.borrow_mut() = ids);
+        Self
+    }
+}
+
+impl Drop for KnownSessionIdsGuard {
+    fn drop(&mut self) {
+        KNOWN_SESSION_IDS.with(|slot| slot.borrow_mut().clear());
+    }
+}
+
+/// Mask secrets embedded inside a larger string — a note
+/// (`"lane ses_… was warm"`, `"key sk-… rejected"`,
+/// `"Authorization: Bearer …"`, `"api_key=…"`), a map key, a URL
+/// path segment. Whole-string prefix checks missed these and a
+/// redacted export carried the live secret verbatim. The
+/// surrounding text survives; only the token is masked. A prefix
+/// glued to a word (`houses_…`) is not a session id and is left
+/// alone.
+fn mask_embedded_secrets(text: &str) -> String {
+    // Redaction's shape pass first: it knows shapes this scan does
+    // not (`cfat_…`, lowercase `akia…`/`aiza…`, dotted token tails),
+    // and its masks (`sk****`) are inert to the scan below, which
+    // adds session ids, Basic, assignments and known ids.
+    let shaped = crate::server::secret_redaction::mask_embedded_credential_shapes(text);
+    let text = shaped.as_str();
+    // Exact known session ids next: their shape is not guaranteed.
+    let mut owned: Option<String> = None;
+    KNOWN_SESSION_IDS.with(|slot| {
+        for id in slot.borrow().iter() {
+            let current = owned.as_deref().unwrap_or(text);
+            if current.contains(id.as_str()) {
+                owned = Some(current.replace(id.as_str(), &mask(id)));
+            }
+        }
+    });
+    let text: &str = owned.as_deref().unwrap_or(text);
+    const PREFIXES: &[&str] = &[
+        "sess_", "ses_", "sk-or-", "sk-", "github_pat_", "ghp_", "gho_",
+        "ghu_", "ghs_", "ghr_", "glpat-", "hf_", "xoxb-", "xoxp-",
+        "xoxa-", "xoxr-", "xoxs-", "AIza", "AKIA",
+    ];
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        let boundary =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+        if boundary {
+            // `Bearer <token>` / `Basic <base64>` mid-string.
+            let scheme_len = ["bearer", "basic"].iter().find_map(|scheme| {
+                rest.get(..scheme.len())
+                    .filter(|head| head.eq_ignore_ascii_case(scheme))
+                    .map(|_| scheme.len())
+            });
+            if let Some(scheme_len) = scheme_len {
+                let after = &rest[scheme_len..];
+                let spaces = after.len() - after.trim_start_matches(' ').len();
+                if spaces > 0 {
+                    let token_start = i + scheme_len + spaces;
+                    let mut end = token_start;
+                    while end < text.len()
+                        && (bytes[end].is_ascii_alphanumeric()
+                            || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+                    {
+                        end += 1;
+                    }
+                    if end - token_start >= 3 {
+                        out.push_str(&text[i..token_start]);
+                        out.push_str(&mask(&text[token_start..end]));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            // Prefixed token shapes.
+            if let Some(prefix) = PREFIXES.iter().find(|p| rest.starts_with(**p)) {
+                let mut end = i + prefix.len();
+                while end < text.len()
+                    && (bytes[end].is_ascii_alphanumeric()
+                        || matches!(bytes[end], b'_' | b'-'))
+                {
+                    end += 1;
+                }
+                if end > i + prefix.len() {
+                    out.push_str(&mask(&text[i..end]));
+                    i = end;
+                    continue;
+                }
+            }
+            // `credential_name=value` / `credential_name: value`.
+            let word_len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if word_len > 0 && crate::credential_shaped_name(&rest[..word_len]) {
+                let after_word = &rest[word_len..];
+                let trimmed = after_word.trim_start_matches(' ');
+                if let Some(after_sep) = trimmed
+                    .strip_prefix('=')
+                    .or_else(|| trimmed.strip_prefix(':'))
+                {
+                    let value = after_sep.trim_start_matches(' ');
+                    // A URL after `dsn:`/`webhook:` is sanitized by
+                    // the URL branch, not token-masked here.
+                    if !value.starts_with("//") {
+                        let value_start = text.len() - value.len();
+                        let mut end = value_start;
+                        while end < text.len()
+                            && (bytes[end].is_ascii_alphanumeric()
+                                || matches!(bytes[end], b'_' | b'-' | b'.' | b'~' | b'+' | b'/' | b'='))
+                        {
+                            end += 1;
+                        }
+                        if end - value_start >= 4 {
+                            out.push_str(&text[i..value_start]);
+                            out.push_str(&mask(&text[value_start..end]));
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        let ch_len = rest.chars().next().map(char::len_utf8).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+fn contains_embedded_secret(text: &str) -> bool {
+    mask_embedded_secrets(text) != text
+}
+
 /// Defence in depth for unknown/future fields in a secret document: mask any
 /// value whose key is credential-shaped, wherever it nests. Masking a
 /// same-named non-secret in a *redacted* export is acceptable; leaking one
@@ -799,71 +1251,56 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
             // {lane: {"ses_…": count}}) leak exactly like values.
             let renames: Vec<String> = object
                 .keys()
-                .filter(|key| session_shaped(key))
+                .filter(|key| session_shaped(key) || contains_embedded_secret(key))
                 .cloned()
                 .collect();
             for key in renames {
                 if let Some(slot) = object.remove(&key) {
-                    object.insert(mask(&key), slot);
+                    let masked = if session_shaped(&key) {
+                        mask(&key)
+                    } else {
+                        mask_embedded_secrets(&key)
+                    };
+                    object.insert(masked, slot);
                 }
             }
-            let header_name = object
+            // One credential-family list, shared with redaction
+            // seeding (`credential_shaped_name`).
+            let header_is_credential = object
                 .get("name")
                 .and_then(|v| v.as_str())
-                .map(|n| {
-                    n.chars()
-                        .filter(|c| c.is_ascii_alphanumeric())
-                        .flat_map(|c| c.to_lowercase())
-                        .collect::<String>()
-                })
-                .filter(|n| {
-                    [
-                        "apikey", "token", "authorization", "cookie", "secret", "auth",
-                        "session",
-                    ]
-                        .iter()
-                        .any(|needle| n.contains(needle))
-                });
-            if header_name.is_some() {
-                if let Some(slot) = object.get_mut("value") {
-                    mask_credential_value(slot);
-                }
+                .is_some_and(crate::credential_shaped_name);
+            if let Some(slot) = object.get_mut("value").filter(|_| header_is_credential) {
+                mask_credential_value(slot);
             }
             for (key, slot) in object.iter_mut() {
-                let normalized: String = key
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .flat_map(|c| c.to_lowercase())
-                    .collect();
-                // "session" covers the opencode-free-sessions shapes
-                // (`memo: {hash: {session: "ses_…"}}`, warm lists);
-                // numeric neighbours (sticky_session_window_seconds)
-                // survive because mask_credential_value leaves
-                // numbers/bools alone.
-                let credential_shaped = [
-                    "apikey", "accesstoken", "refreshtoken", "idtoken", "sessiontoken",
-                    "session", "authtoken", "password", "passwd", "passphrase", "secret",
-                    "privatekey", "authorization", "cookie", "credential", "webhook",
-                    "bearer", "clientsecret", "signature", "jwt",
-                ]
-                .iter()
-                .any(|needle| normalized.contains(needle))
-                    || matches!(
-                        normalized.as_str(),
-                        "token" | "key" | "salt" | "username" | "user" | "login"
-                            | "relaytoken" | "auth" | "private" | "session"
-                            | "sessionid"
-                    );
+                let normalized = crate::normalized_field_name(key);
+                // The shared family covers the opencode-free-sessions
+                // shapes (`memo: {hash: {session: "ses_…"}}`, warm
+                // lists); numeric neighbours
+                // (sticky_session_window_seconds) survive because
+                // mask_credential_value leaves numbers/bools alone —
+                // except a numeric PIN/OTP, which is the secret.
+                let credential_shaped = crate::credential_shaped_name(key);
                 if credential_shaped {
                     if matches!(normalized.as_str(), "username" | "user" | "login")
                         && slot.is_string()
                     {
                         *slot = serde_json::json!("");
+                    } else if (normalized.starts_with("pin")
+                        || normalized.ends_with("pin")
+                        || normalized.starts_with("otp")
+                        || normalized.ends_with("otp"))
+                        && slot.is_number()
+                    {
+                        *slot = serde_json::json!(mask(&slot.to_string()));
                     } else {
                         mask_credential_value(slot);
                     }
                 } else if normalized.contains("proxyurl") || normalized == "url" || normalized.ends_with("url") {
                     if let Some(raw) = slot.as_str() {
+                        // sanitize_url_for_redaction already runs
+                        // mask_embedded_secrets (incl. the shape pass).
                         *slot = serde_json::json!(sanitize_url_for_redaction(raw));
                     } else {
                         redact_credential_shaped(slot);
@@ -883,16 +1320,8 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
         serde_json::Value::String(raw) => {
             if raw.contains("://") {
                 *raw = sanitize_url_for_redaction(raw);
-            } else if raw.starts_with("ses_")
-                || raw.starts_with("sk-")
-                || raw.starts_with("sk-or-")
-                || raw.starts_with("ghp_")
-                || raw.starts_with("github_pat_")
-                || raw.to_ascii_lowercase().starts_with("bearer ")
-                || session_shaped(raw)
-                || raw.contains("sess_")
-            {
-                *raw = mask(raw);
+            } else {
+                *raw = mask_embedded_secrets(raw);
             }
         }
         _ => {}
@@ -903,7 +1332,9 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
 /// webhook / proxy URL must not leak credentials in a redacted export.
 fn sanitize_url_for_redaction(raw: &str) -> String {
     let Ok(mut url) = reqwest::Url::parse(raw.trim()) else {
-        return crate::server::settings_store::mask_proxy_url(Some(raw)).unwrap_or_default();
+        return mask_embedded_secrets(
+            &crate::server::settings_store::mask_proxy_url(Some(raw)).unwrap_or_default(),
+        );
     };
     let had_userinfo = !url.username().is_empty() || url.password().is_some();
     let _ = url.set_username("");
@@ -913,10 +1344,14 @@ fn sanitize_url_for_redaction(raw: &str) -> String {
     if had_userinfo {
         if let Some(host) = url.host_str().map(str::to_string) {
             let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-            return format!("{}://****@{host}{port}{}", url.scheme(), url.path());
+            return mask_embedded_secrets(&format!(
+                "{}://****@{host}{port}{}",
+                url.scheme(),
+                url.path()
+            ));
         }
     }
-    url.to_string()
+    mask_embedded_secrets(url.as_str())
 }
 
 fn redact_settings(text: &str) -> Result<String, String> {
@@ -950,26 +1385,23 @@ fn redact_connections(text: &str) -> Result<String, String> {
         for field in ["proxy_url", "proxyUrl"] {
             mask_proxy_field(object, field)?;
         }
-        if let Some(oauth) = object.get_mut("oauth") {
-            if !oauth.is_null() {
-                let oauth = oauth.as_object_mut().ok_or_else(|| {
-                    "provider connection oauth is not an object; cannot redact safely"
-                        .to_string()
-                })?;
-                for field in [
-                    "access_token",
-                    "accessToken",
-                    "refresh_token",
-                    "refreshToken",
-                    "id_token",
-                    "idToken",
-                ] {
-                    mask_string_field(oauth, field)?;
-                }
-                for field in ["provider_specific_data", "providerSpecificData"] {
-                    if oauth.contains_key(field) {
-                        oauth.insert(field.to_string(), serde_json::Value::Null);
-                    }
+        if let Some(oauth) = object.get_mut("oauth").filter(|oauth| !oauth.is_null()) {
+            let oauth = oauth.as_object_mut().ok_or_else(|| {
+                "provider connection oauth is not an object; cannot redact safely".to_string()
+            })?;
+            for field in [
+                "access_token",
+                "accessToken",
+                "refresh_token",
+                "refreshToken",
+                "id_token",
+                "idToken",
+            ] {
+                mask_string_field(oauth, field)?;
+            }
+            for field in ["provider_specific_data", "providerSpecificData"] {
+                if oauth.contains_key(field) {
+                    oauth.insert(field.to_string(), serde_json::Value::Null);
                 }
             }
         }
@@ -1080,12 +1512,12 @@ fn redact_dashboard_auth(text: &str) -> Result<String, String> {
     // this pass must not run afterwards and re-mask them.
     redact_credential_shaped(&mut value);
     let object = value.as_object_mut().expect("checked object above");
-    // The placeholders must satisfy the strict auth validator, or an
-    // allow_redacted restore of our own redacted snapshot is refused:
-    // a "ab****" mask is not a sha256 hex digest and a masked kdf name
-    // is an unknown kdf. An all-zero hash is a valid digest shape with
-    // no known password, so the restored record fails closed (login
-    // impossible until reset-password) instead of weakening validation.
+    // The placeholders must satisfy the strict auth validator: a
+    // "ab****" mask is not a sha256 hex digest and a masked kdf name
+    // is an unknown kdf. An all-zero hash is a valid digest shape
+    // with no known password. (A redacted restore preserves live
+    // credentials and never installs this placeholder; the shape
+    // keeps the export itself valid and recognisable as redacted.)
     object.insert(
         "password_sha256".to_string(),
         serde_json::json!("0".repeat(64)),
@@ -1110,8 +1542,33 @@ fn redact_dashboard_auth(text: &str) -> Result<String, String> {
     finish_redaction(&value)
 }
 
-/// Mask one credential the same way the API masks it.
+/// Mask one credential the same way the API masks it, with a
+/// short-secret floor: revealing two characters of a five-to-eight
+/// character secret (a PIN, an OTP, a short password) gives away a
+/// large fraction of it, so short secrets mask whole.
 fn mask(raw: &str) -> String {
+    // Idempotent: the per-document mask runs before the generic
+    // credential-shaped walk, which masks the same field again.
+    // Without this, "sk****" (6 chars) fell under the short-secret
+    // floor on the second pass and degraded to a bare "****",
+    // losing which key shape the field held. A value already in
+    // mask form (at most two revealed chars + "****") reveals
+    // nothing the mask itself would not.
+    let trimmed = raw.trim();
+    if trimmed == "****"
+        || trimmed
+            .strip_suffix("****")
+            .is_some_and(|prefix| prefix.chars().count() <= 2)
+    {
+        return trimmed.to_string();
+    }
+    if raw.trim().chars().count() <= 8 {
+        return if raw.trim().is_empty() {
+            String::new()
+        } else {
+            "****".to_string()
+        };
+    }
     crate::server::settings_store::mask_secret(Some(raw)).unwrap_or_default()
 }
 
@@ -1143,27 +1600,116 @@ pub struct RestoreReport {
 /// never promise a restore that the real thing would refuse. Returns the
 /// names of the documents that would be restored.
 pub fn validate_backup(backup: &Backup, allow_redacted: bool) -> Result<Vec<String>, String> {
-    let (plan, _skipped, _deleted, history_db, _warnings) =
+    Ok(preview_backup(backup, allow_redacted)?.would_write)
+}
+
+/// What a restore would do, for inspect/dry-run: writes AND deletions
+/// AND the warnings (migrations, preserved credentials) the real
+/// restore will report. A preview that lists only writes hides the
+/// destructive half of a complete restore (Eli B8).
+#[derive(Debug, Clone, Serialize)]
+pub struct BackupPreview {
+    pub would_write: Vec<String>,
+    pub would_delete: Vec<String>,
+    pub skipped_absent: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub fn preview_backup(backup: &Backup, allow_redacted: bool) -> Result<BackupPreview, String> {
+    let (plan, skipped_absent, mut deleted_absent, history_db, mut warnings) =
         validated_documents(backup, allow_redacted)?;
-    let mut names: Vec<String> =
+    let mut would_write: Vec<String> =
         plan.into_iter().map(|(name, _)| name.to_string()).collect();
     if history_db.is_some() {
-        names.push(HISTORY_DB_DOCUMENT.to_string());
+        would_write.push(HISTORY_DB_DOCUMENT.to_string());
+    } else if backup.complete && !backup.effectively_redacted() {
+        deleted_absent.push(HISTORY_DB_DOCUMENT.to_string());
+        warnings.push(
+            "history.db absent in this complete full backup: live request history and audit will be deleted on the next restart"
+                .to_string(),
+        );
     }
-    Ok(names)
+    Ok(BackupPreview {
+        would_write,
+        would_delete: deleted_absent,
+        skipped_absent,
+        warnings,
+    })
+}
+
+/// Migrate-then-validate for a restored settings document: apply the
+/// same lossy migrations `SettingsStore::load` applies (locale,
+/// legacy strategy names) before validation, or a backup of a live
+/// document the gateway itself loads fine fails its own restore
+/// (Eli B6). Unknown fields survive: only the two migrated paths in
+/// the JSON value are touched, and only when they change.
+fn migrate_settings_document(text: &str) -> (String, Vec<String>) {
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (text.to_string(), Vec::new());
+    };
+    let mut warnings = Vec::new();
+    if let Some(locale) = doc
+        .pointer("/ui/locale")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        // Every stored locale migrates, matching SettingsStore::load
+        // (zh/en-* silently, anything else with the same en fallback):
+        // a narrower list refused backups of documents the gateway
+        // itself loads fine.
+        if locale != "en" {
+            if let Some(ui) = doc.get_mut("ui").and_then(|v| v.as_object_mut()) {
+                ui.insert("locale".to_string(), serde_json::json!("en"));
+                warnings.push(format!(
+                    "settings.json: ui.locale \"{locale}\" migrated to \"en\" (English-only dashboard)"
+                ));
+            }
+        }
+    }
+    if let Some(strategy) = doc
+        .pointer("/proxy_defaults/default_strategy")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+    {
+        if let Some(canonical) = crate::router::combo::legacy_strategy_migration(&strategy) {
+            if let Some(proxy) = doc
+                .get_mut("proxy_defaults")
+                .and_then(|v| v.as_object_mut())
+            {
+                proxy.insert(
+                    "default_strategy".to_string(),
+                    serde_json::json!(canonical),
+                );
+                warnings.push(format!(
+                    "settings.json: default_strategy \"{strategy}\" migrated to \"{canonical}\""
+                ));
+            }
+        }
+    }
+    if warnings.is_empty() {
+        (text.to_string(), warnings)
+    } else {
+        match serde_json::to_string_pretty(&doc) {
+            Ok(migrated) => (migrated, warnings),
+            Err(_) => (text.to_string(), Vec::new()),
+        }
+    }
 }
 
 /// Decode and validate the history snapshot, if the backup carries one.
 /// A redacted backup carrying history is refused outright: redacted
 /// exports never produce one, so its presence means the file was assembled
 /// by hand and its provenance is unknown.
-fn validated_history_db(backup: &Backup) -> Result<Option<Vec<u8>>, String> {
+fn validated_history_db(
+    backup: &Backup,
+    redacted_restore: bool,
+) -> Result<Option<Vec<u8>>, String> {
     let Some(snapshot) = &backup.history_db else {
         return Ok(None);
     };
-    if backup.is_redacted() {
+    if redacted_restore {
         return Err(
-            "backup is marked redacted but carries a history.db snapshot;              refusing to restore history from a redacted backup"
+            "backup is redacted (or carries masked placeholders) but carries a history.db snapshot; refusing to restore history from a redacted backup"
                 .to_string(),
         );
     }
@@ -1226,19 +1772,7 @@ fn clear_placeholder_recursive(value: &mut serde_json::Value) -> bool {
         serde_json::Value::Object(object) => {
             let mut hit = false;
             for (key, slot) in object.iter_mut() {
-                let normalized: String = key
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .flat_map(|c| c.to_lowercase())
-                    .collect();
-                let credential_shaped = [
-                    "apikey", "token", "password", "passwd", "passphrase", "secret",
-                    "authorization", "cookie", "credential", "username", "user", "login",
-                    "session",
-                ]
-                .iter()
-                .any(|needle| normalized.contains(needle));
-                if credential_shaped
+                if crate::credential_shaped_name(key)
                     && slot.as_str().is_some_and(is_placeholder)
                 {
                     *slot = serde_json::Value::Null;
@@ -1372,13 +1906,15 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                             object,
                             &["username", "password", "relay_token", "relayToken"],
                         );
-                        if let Some(url) = object.get("url").and_then(|v| v.as_str()) {
-                            if is_placeholder(url) {
-                                let stripped = sanitize_url_for_redaction(url)
-                                    .replacen("****@", "", 1);
-                                object.insert("url".into(), serde_json::json!(stripped));
-                                hit = true;
-                            }
+                        if let Some(url) = object
+                            .get("url")
+                            .and_then(|v| v.as_str())
+                            .filter(|url| is_placeholder(url))
+                        {
+                            let stripped =
+                                sanitize_url_for_redaction(url).replacen("****@", "", 1);
+                            object.insert("url".into(), serde_json::json!(stripped));
+                            hit = true;
                         }
                         if hit {
                             object.insert("enabled".into(), serde_json::json!(false));
@@ -1467,11 +2003,11 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                 (value.as_object_mut(), defaults.as_object())
             {
                 for (key, slot) in object.iter_mut() {
-                    if slot.is_null() {
-                        if let Some(default) = default_object.get(key) {
-                            *slot = default.clone();
-                            repaired += 1;
-                        }
+                    if let Some(default) =
+                        default_object.get(key).filter(|_| slot.is_null())
+                    {
+                        *slot = default.clone();
+                        repaired += 1;
                     }
                 }
                 if let (Some(categories), Some(default_categories)) = (
@@ -1479,11 +2015,11 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                     default_object.get("categories").and_then(|v| v.as_object()),
                 ) {
                     for (key, slot) in categories.iter_mut() {
-                        if slot.is_null() {
-                            if let Some(default) = default_categories.get(key) {
-                                *slot = default.clone();
-                                repaired += 1;
-                            }
+                        if let Some(default) =
+                            default_categories.get(key).filter(|_| slot.is_null())
+                        {
+                            *slot = default.clone();
+                            repaired += 1;
                         }
                     }
                 }
@@ -1565,6 +2101,17 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
             }
         }
     }
+    // Unknown/future credential fields in a document that does
+    // restore (settings above all): a masked placeholder must not
+    // go live just because its field name is new. Credential
+    // documents are preserved whole by a redacted restore, and
+    // secret-redaction/sessions have their own shape handling.
+    if !CREDENTIAL_DOCUMENTS.contains(&name)
+        && name != "secret-redaction.json"
+        && clear_placeholder_recursive(&mut value)
+    {
+        warnings.push(format!("{name}: placeholder credential field(s) cleared"));
+    }
     if warnings.is_empty() {
         Ok((text.to_string(), warnings))
     } else {
@@ -1586,31 +2133,34 @@ fn validated_documents(
         return Err(format!("unknown backup mode \"{}\"", backup.mode));
     }
     reject_unknown_entries(backup)?;
-    let mut raw_plan: Vec<(&'static str, String)> = Vec::new();
+    let mut present: Vec<(&'static str, String)> = Vec::new();
+    let mut absent: Vec<&'static str> = Vec::new();
     let mut skipped_absent = Vec::new();
-    let mut deleted_absent = Vec::new();
     for tracked in TRACKED {
         let Some(entry) = backup.file(tracked.name) else {
             skipped_absent.push(tracked.name.to_string());
             continue;
         };
         if !entry.present {
-            if backup.complete {
-                deleted_absent.push(tracked.name.to_string());
-            } else {
-                skipped_absent.push(tracked.name.to_string());
-            }
+            absent.push(tracked.name);
             continue;
         }
         let text = entry.json.as_deref().unwrap_or_default();
-        raw_plan.push((tracked.name, text.to_string()));
+        present.push((tracked.name, text.to_string()));
     }
-    let carries_masks = raw_plan.iter().any(|(name, text)| {
-        TRACKED.iter().any(|t| t.name == *name && t.secret)
-            && document_carries_masked_secret(text)
-    });
-    if (backup.is_redacted() || carries_masks) && !allow_redacted {
-        let secret_docs: Vec<&str> = raw_plan
+    // Any document, not only secret-flagged ones: a redacted
+    // export masks unknown credential fields in non-secret
+    // documents too, and extras header values / settings egress
+    // URLs carry their masks under non-credential key names
+    // (`value`, `egress_proxy_url`) the old key-shaped check
+    // missed — a mode-flipped backup installed those placeholders
+    // as live credentials.
+    let carries_masks = present
+        .iter()
+        .any(|(_, text)| document_carries_masked_secret(text));
+    let redacted_restore = backup.is_redacted() || carries_masks;
+    if redacted_restore && !allow_redacted {
+        let secret_docs: Vec<&str> = present
             .iter()
             .map(|(name, _)| *name)
             .filter(|name| TRACKED.iter().any(|t| t.name == *name && t.secret))
@@ -1618,15 +2168,51 @@ fn validated_documents(
         if !secret_docs.is_empty() {
             return Err(format!(
                 "this backup was exported with secrets redacted; restoring {} would replace live \
-                 credentials with masked placeholders. Pass allow_redacted=true only if you intend \
-                 to type the real values back in afterwards, or restore only the non-secret documents.",
+                 credentials with masked placeholders. Pass allow_redacted=true to restore the \
+                 non-credential documents (live credentials are preserved), or restore only the \
+                 non-secret documents.",
                 secret_docs.join(", ")
             ));
         }
     }
-    let mut plan = Vec::new();
     let mut warnings = Vec::new();
+    // A redacted restore never deletes or overwrites credential
+    // documents, even with allow_redacted: placeholders are not
+    // installed over live credentials, and present:false in a
+    // shareable redacted backup is not an instruction to delete
+    // them. They are skipped and named in the warnings.
+    let mut deleted_absent = Vec::new();
+    for name in absent {
+        if !backup.complete {
+            skipped_absent.push(name.to_string());
+        } else if redacted_restore && CREDENTIAL_DOCUMENTS.contains(&name) {
+            skipped_absent.push(name.to_string());
+            warnings.push(format!(
+                "{name}: recorded absent in a redacted backup; live credentials preserved, not deleted"
+            ));
+        } else {
+            deleted_absent.push(name.to_string());
+        }
+    }
+    let mut raw_plan: Vec<(&'static str, String)> = Vec::new();
+    for (name, text) in present {
+        if redacted_restore && CREDENTIAL_DOCUMENTS.contains(&name) {
+            skipped_absent.push(name.to_string());
+            warnings.push(format!(
+                "{name}: credential document in a redacted backup; live credentials preserved, placeholders not installed"
+            ));
+            continue;
+        }
+        raw_plan.push((name, text));
+    }
+    let mut plan = Vec::new();
     for (name, text) in raw_plan {
+        let (text, mut migration_warnings) = if name == "settings.json" {
+            migrate_settings_document(&text)
+        } else {
+            (text, Vec::new())
+        };
+        warnings.append(&mut migration_warnings);
         let (text, mut doc_warnings) = if allow_redacted || carries_masks {
             sanitize_placeholders(name, &text)
                 .map_err(|e| format!("refusing to restore {name}: {e}"))?
@@ -1638,35 +2224,46 @@ fn validated_documents(
             .map_err(|e| format!("refusing to restore {name}: {e}"))?;
         plan.push((name, text));
     }
-    let history_db = validated_history_db(backup)?;
+    let history_db = validated_history_db(backup, redacted_restore)?;
     Ok((plan, skipped_absent, deleted_absent, history_db, warnings))
 }
 
+/// Does this document carry masked-placeholder secrets, whatever
+/// key they hide under? Any mask marker in any string or key
+/// counts: extras headers mask under `value`, the settings egress
+/// URL masks as `http://****@host`, warm session ids mask as bare
+/// array strings and map keys — a credential-key-shaped check
+/// missed all three, so flipping `mode` to `"full"` installed the
+/// placeholders. A legit value containing `****` in a backup is
+/// treated as redacted (fail closed: allow_redacted + credential
+/// preservation), never installed blind.
 fn document_carries_masked_secret(text: &str) -> bool {
+    // Redaction's context-aware check too (trimmed `[redacted]`
+    // under a credential/url/header context); the any-marker walk
+    // below is the wider net, this keeps the two from diverging.
+    if crate::server::secret_redaction::document_carries_masked_secret(text) {
+        return true;
+    }
+    fn marked(value: &str) -> bool {
+        value.contains("****")
+            || value.contains("\u{2022}\u{2022}")
+            || value == "[redacted]"
+    }
     fn walk(value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Object(object) => object.iter().any(|(key, slot)| {
-                let normalized: String = key
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .flat_map(|c| c.to_lowercase())
-                    .collect();
-                let credential = [
-                    "apikey", "token", "password", "secret", "key", "salt",
-                    "authorization", "credential", "session",
-                ]
-                .iter()
-                .any(|n| normalized.contains(n));
-                (credential
-                    && slot
-                        .as_str()
-                        .is_some_and(|v| v.contains("****") || v.contains("\u{2022}\u{2022}")))
+                marked(key)
+                    || (key == "redacted_placeholder"
+                        && slot.as_bool().unwrap_or(false))
                     || walk(slot)
             }),
             serde_json::Value::Array(rows) => rows.iter().any(walk),
-            serde_json::Value::String(v) => v == "[redacted]",
+            serde_json::Value::String(v) => marked(v),
             _ => false,
         }
+    }
+    if text.trim() == "[redacted]" {
+        return true;
     }
     serde_json::from_str::<serde_json::Value>(text)
         .map(|v| walk(&v))
@@ -1767,7 +2364,7 @@ fn restore_with_writer(
     // against onboarding load-modify-save so neither side is lost.
     let _provenance_guard =
         crate::server::free_catalog_admin::onboarding_provenance_lock();
-    let (plan, skipped_absent, deleted_absent, history_db, warnings) =
+    let (plan, skipped_absent, deleted_absent, history_db, mut warnings) =
         validated_documents(backup, allow_redacted)?;
 
     // ── snapshot current state before writing anything ───────────────────
@@ -1872,47 +2469,115 @@ fn restore_with_writer(
         written.push(write);
     }
 
-    // Stage the history snapshot last: if staging fails, the documents
-    // roll back too, so a restore never half-applies. The staged file
-    // replaces the live database pre-open on the next boot.
-    let mut history_db_pending_restart = false;
-    if let Some(bytes) = &history_db {
-        let pending = data_dir.join(crate::history::PENDING_RESTORE_FILE);
-        let prior_pending = std::fs::read(&pending).ok();
-        if let Err(e) = crate::history::stage_pending_restore(data_dir, bytes) {
-            let mut rollback_errors = Vec::new();
-            for done in written.iter().rev() {
-                let done_path = doc_path(&done.name);
-                let rolled = match &done.original {
-                    Some(original) => write_file(&done_path, original),
-                    None => std::fs::remove_file(&done_path),
-                };
-                if let Err(re) = rolled {
-                    rollback_errors.push(format!("{}: {re}", done.name));
-                }
-            }
-            // Restore any previously staged snapshot the failed write may
-            // have clobbered.
-            match &prior_pending {
-                Some(prior) => {
-                    let _ = crate::history::stage_pending_restore(data_dir, prior);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&pending);
-                }
-            }
-            let mut message = format!("staging history.db restore failed: {e}");
-            if !written.is_empty() && rollback_errors.is_empty() {
-                message.push_str("; already-written documents were rolled back");
-            } else if !rollback_errors.is_empty() {
-                message.push_str(&format!(
-                    "; rollback also failed for {}",
-                    rollback_errors.join(", ")
-                ));
-            }
-            return Err(message);
+    // History last: if staging fails, the documents roll back too,
+    // so a restore never half-applies. What happens to a pending
+    // staged restore depends on what this backup is:
+    // - carries a snapshot: stage it (replaces any prior pending);
+    // - complete full, no snapshot: the source had no database, so
+    //   stage its deletion — retaining the live database (or a
+    //   prior pending snapshot) would mix two backups;
+    // - complete redacted: live history is preserved by design, so
+    //   a prior pending snapshot is cleared rather than applied
+    //   over this restore on the next boot;
+    // - filtered: history was not selected, so a prior pending
+    //   snapshot stays — but say so, never silently.
+    #[derive(Clone, Copy)]
+    enum HistoryAction<'a> {
+        Stage(&'a [u8]),
+        StageDeletion,
+        ClearPending,
+        RetainPending,
+    }
+    let action = match &history_db {
+        Some(bytes) => HistoryAction::Stage(bytes),
+        None if backup.complete && !backup.effectively_redacted() => {
+            HistoryAction::StageDeletion
         }
-        history_db_pending_restart = true;
+        None if backup.complete => HistoryAction::ClearPending,
+        None => HistoryAction::RetainPending,
+    };
+    let pending = data_dir.join(crate::history::PENDING_RESTORE_FILE);
+    let prior_pending = std::fs::read(&pending).ok();
+    let mut history_db_pending_restart = false;
+    match action {
+        HistoryAction::RetainPending => {
+            if prior_pending.is_some() {
+                warnings.push(
+                    "a previously staged history.db restore is still pending and will replace the live database on the next restart (this filtered restore did not select history.db)"
+                        .to_string(),
+                );
+            }
+        }
+        action => {
+            let staged = match action {
+                HistoryAction::Stage(bytes) => {
+                    crate::history::stage_pending_restore(data_dir, bytes)
+                }
+                HistoryAction::StageDeletion => {
+                    crate::history::stage_pending_deletion(data_dir)
+                }
+                HistoryAction::ClearPending => {
+                    match std::fs::remove_file(&pending) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                }
+                HistoryAction::RetainPending => unreachable!(),
+            };
+            if let Err(e) = staged {
+                let mut rollback_errors = Vec::new();
+                for done in written.iter().rev() {
+                    let done_path = doc_path(&done.name);
+                    let rolled = match &done.original {
+                        Some(original) => write_file(&done_path, original),
+                        None => std::fs::remove_file(&done_path),
+                    };
+                    if let Err(re) = rolled {
+                        rollback_errors.push(format!("{}: {re}", done.name));
+                    }
+                }
+                // Restore any previously staged snapshot the failed
+                // write may have clobbered (empty bytes = tombstone).
+                match &prior_pending {
+                    Some(prior) => {
+                        let _ = crate::history::stage_pending_restore(data_dir, prior);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&pending);
+                    }
+                }
+                let mut message = format!("staging history.db restore failed: {e}");
+                if !written.is_empty() && rollback_errors.is_empty() {
+                    message.push_str("; already-written documents were rolled back");
+                } else if !rollback_errors.is_empty() {
+                    message.push_str(&format!(
+                        "; rollback also failed for {}",
+                        rollback_errors.join(", ")
+                    ));
+                }
+                return Err(message);
+            }
+            match action {
+                HistoryAction::Stage(_) => history_db_pending_restart = true,
+                HistoryAction::StageDeletion => {
+                    history_db_pending_restart = true;
+                    warnings.push(
+                        "history.db absent in this complete full backup: live request history and audit will be deleted on the next restart"
+                            .to_string(),
+                    );
+                }
+                HistoryAction::ClearPending => {
+                    if prior_pending.is_some() {
+                        warnings.push(
+                            "a previously staged history.db restore was cleared: a complete redacted restore preserves live history"
+                                .to_string(),
+                        );
+                    }
+                }
+                HistoryAction::RetainPending => unreachable!(),
+            }
+        }
     }
 
     Ok(RestoreReport {
@@ -2085,12 +2750,14 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                     crate::server::providers_admin::validate_base_url(token_url, policy)
                         .map_err(|e| format!("invalid provider connections document: {e}"))?;
                 }
-                if let Some(path) = row.chat_path.as_deref() {
-                    if path.contains("..") || path.contains('\\') || path.chars().any(|c| c.is_control()) {
-                        return Err(
-                            "invalid provider connections document: chat_path traversal".into(),
-                        );
-                    }
+                if row.chat_path.as_deref().is_some_and(|path| {
+                    path.contains("..")
+                        || path.contains('\\')
+                        || path.chars().any(|c| c.is_control())
+                }) {
+                    return Err(
+                        "invalid provider connections document: chat_path traversal".into(),
+                    );
                 }
             }
             Ok(())
@@ -2406,6 +3073,7 @@ impl Backup {
     /// A redacted rendering of this backup (for snapshot download with
     /// ?redacted=1): secret documents masked, history dropped.
     pub fn redacted_copy(&self) -> Result<Backup, String> {
+        let _known_sessions = KnownSessionIdsGuard::install();
         let mut files = Vec::new();
         for tracked in TRACKED {
             let entry = self.file(tracked.name);
@@ -2575,32 +3243,67 @@ mod backup_tests {
 
 
     #[test]
-    fn redacted_restore_disables_placeholder_keys_and_clears_secrets() {
+    fn redacted_restore_preserves_live_credentials() {
         let source = data_dir_with(&[
             ("provider-connections.json", CONNECTIONS_JSON),
             ("provider-connection-extras.json", EXTRAS_JSON),
-            ("api-keys.json", r#"[{"id":"k1","name":"admin","key":"sk-adminsecretvalue","role":"admin","enabled":true}]"#),
+            ("api-keys.json", API_KEYS_JSON),
             ("dashboard-auth.json", AUTH_JSON),
             ("custom-system-prompt.txt", "be terse"),
             ("proxies.json", r#"{"proxies":[{"id":"p1","kind":"http","url":"http://proxyuser:proxypass@proxy.internal:8080","username":"proxyuser","password":"proxypass","enabled":true}]}"#),
         ]);
         let backup = export(source.path(), true).unwrap();
-        let target = tempfile::tempdir().unwrap();
+        // Live target with its own credentials: a redacted restore
+        // must neither overwrite them with placeholders nor delete
+        // credential documents recorded absent (complete export of a
+        // source without provider-credentials.json).
+        let live_keys = r#"[{"id":"live","name":"live","key":"or-livekeyvalue","enabled":true}]"#;
+        let live_creds = r#"{"openai":{"api_key":"sk-live-credential"}}"#;
+        let target = data_dir_with(&[
+            ("api-keys.json", live_keys),
+            ("provider-credentials.json", live_creds),
+            ("quotas.json", "[]"),
+        ]);
+        let preview = preview_backup(&backup, true).unwrap();
+        assert!(
+            preview.would_delete.contains(&"quotas.json".to_string()),
+            "complete present:false deletion disclosed: {preview:?}"
+        );
+        assert!(
+            !preview.would_delete.contains(&"provider-credentials.json".to_string()),
+            "credential deletion must not be planned: {preview:?}"
+        );
+        assert!(
+            !preview.would_write.contains(&"api-keys.json".to_string()),
+            "credential overwrite must not be planned: {preview:?}"
+        );
         let report = restore(target.path(), &backup, true).unwrap();
-        assert!(!report.warnings.is_empty(), "{report:?}");
-        let keys = std::fs::read_to_string(target.path().join("api-keys.json")).unwrap();
-        assert!(keys.contains("\"enabled\": false"), "{keys}");
-        let conns = std::fs::read_to_string(target.path().join("provider-connections.json")).unwrap();
-        assert!(conns.contains("\"enabled\": false"), "{conns}");
-        assert!(!conns.contains("****@"), "{conns}");
-        let extras = std::fs::read_to_string(target.path().join("provider-connection-extras.json")).unwrap();
-        assert!(!extras.contains("header-secret"), "{extras}");
+        assert!(
+            report.warnings.iter().any(|w| w.contains("live credentials preserved")),
+            "{report:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.path().join("api-keys.json")).unwrap(),
+            live_keys,
+            "live keys untouched by redacted restore"
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.path().join("provider-credentials.json")).unwrap(),
+            live_creds,
+            "absent credential document not deleted by redacted restore"
+        );
+        assert!(!target.path().join("quotas.json").exists(), "non-credential absent doc deleted");
+        assert!(!target.path().join("provider-connections.json").exists(), "placeholders not installed");
+        assert!(!target.path().join("dashboard-auth.json").exists(), "placeholder password not installed");
+        // Non-credential secret-flagged documents still restore,
+        // placeholders neutralised.
         let prompt = std::fs::read_to_string(target.path().join("custom-system-prompt.txt")).unwrap();
         assert_eq!(prompt, "");
-        let auth = std::fs::read_to_string(target.path().join("dashboard-auth.json")).unwrap();
-        assert!(auth.contains("redacted_placeholder"), "{auth}");
-        let proxies = std::fs::read_to_string(target.path().join("proxies.json")).unwrap();
-        assert!(!proxies.contains("proxyuser"), "{proxies}");
+        // Omissions disclose both halves before confirmation.
+        let omissions = backup.omissions().join(" ");
+        assert!(omissions.contains("will be DELETED"), "{omissions}");
+        assert!(omissions.contains("never deleted"), "{omissions}");
+        assert!(omissions.contains("never overwritten"), "{omissions}");
     }
 
     #[test]
@@ -2637,15 +3340,19 @@ mod backup_tests {
         // placeholders instead of arming them upstream.
         assert!(redacted.complete);
         validate_backup(&redacted, true).unwrap();
-        let target = tempfile::tempdir().unwrap();
+        // Sessions are credentials: a redacted restore preserves the
+        // live memo and installs no placeholder ids.
+        let live_sessions = r#"{"memo":{},"warm":{"opencode-zen":["ses_livecanary"]}}"#;
+        let target = data_dir_with(&[("opencode-free-sessions.json", live_sessions)]);
         let report = restore(target.path(), &redacted, true).unwrap();
         assert!(
-            report.warnings.iter().any(|w| w.contains("placeholder session")),
+            report.warnings.iter().any(|w| w.contains("opencode-free-sessions.json")),
             "{report:?}"
         );
-        let restored =
-            std::fs::read_to_string(target.path().join("opencode-free-sessions.json")).unwrap();
-        assert!(!restored.contains("****"), "{restored}");
+        assert_eq!(
+            std::fs::read_to_string(target.path().join("opencode-free-sessions.json")).unwrap(),
+            live_sessions
+        );
         // Full export carries sessions verbatim (complete = everything).
         let full = export(source.path(), false).unwrap();
         assert_eq!(
@@ -2940,11 +3647,15 @@ mod backup_tests {
     #[test]
     fn redacted_export_strips_username_query_and_unknown_secrets() {
         let source = data_dir_with(&[
-            ("provider-connections.json", r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary&x=1","enabled":true,"custom":{"username":"usercanary","webhook_secret":"hookcanary","note":"Bearer bearercanary"}}]"#),
+            ("provider-connections.json", r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/v1?api_key=querycanary&x=1","enabled":true,"custom":{"username":"usercanary","webhook_secret":"hookcanary","note":"Bearer bearercanary","tokens":["tokenscanary"],"auth":{"value":"authvaluecanary"},"session_id":"sessioncanary","cookie":"cookiecanary","jwt":"jwtcanary","bearer":"bearervaluecanary","signature":"signaturecanary"}}]"#),
         ]);
         let backup = export(source.path(), true).unwrap();
         let blob = backup.files.iter().filter_map(|f| f.json.as_deref()).collect::<Vec<_>>().join("\n");
-        for canary in ["querycanary", "usercanary", "hookcanary", "bearercanary"] {
+        for canary in [
+            "querycanary", "usercanary", "hookcanary", "bearercanary", "tokenscanary",
+            "authvaluecanary", "sessioncanary", "cookiecanary", "jwtcanary",
+            "bearervaluecanary", "signaturecanary",
+        ] {
             assert!(!blob.contains(canary), "{canary} leaked: {blob}");
         }
     }
@@ -3197,18 +3908,16 @@ mod backup_tests {
         let err = restore(dir.path(), &backup, false).unwrap_err();
         assert!(err.contains("redacted"), "unexpected error: {err}");
 
-        // With the flag the same backup applies, but placeholder
-        // secrets are neutralised (cleared + connection disabled)
-        // rather than installed as live credentials.
+        // With the flag the same backup applies its non-credential
+        // documents; the credential document is preserved live,
+        // never overwritten with placeholders.
         let report = restore(dir.path(), &backup, true).unwrap();
-        assert!(report
+        assert!(!report
             .written
             .contains(&"provider-connections.json".to_string()));
         let restored =
             std::fs::read_to_string(dir.path().join("provider-connections.json")).unwrap();
-        assert!(!restored.contains("sk****"), "{restored}");
-        assert!(restored.contains("\"enabled\": false"), "{restored}");
-        assert!(!restored.contains("sk-live-abcdefghijklmnop"));
+        assert_eq!(restored, CONNECTIONS_JSON, "live credentials preserved");
     }
 
     #[test]
@@ -3494,12 +4203,56 @@ mod backup_tests {
     }
 
     #[test]
+    fn mode_flip_extras_and_settings_egress_still_read_redacted() {
+        // Extras header values and the settings egress URL carry
+        // masks the old carries-masks walk could not see (the
+        // context is the sibling header name / a proxy URL), so a
+        // mode-flipped redacted backup restored placeholders over
+        // live credentials.
+        for (name, json) in [
+            (
+                "provider-connection-extras.json",
+                r#"{"conn_1":{"headers":[{"name":"X-Custom","value":"sk••••1234"}]}}"#,
+            ),
+            (
+                "settings.json",
+                r#"{"proxy_defaults":{"egress_proxy_url":"http://****@proxy.internal:8080"}}"#,
+            ),
+        ] {
+            let flipped = backup_with(vec![BackupFile {
+                name: name.into(),
+                json: Some(json.into()),
+                present: true,
+            }]);
+            assert_eq!(flipped.mode, "full");
+            let err = validate_backup(&flipped, false).unwrap_err();
+            assert!(err.contains("redacted"), "{name}: {err}");
+        }
+        // Embedded shapes and the widened family mask in place;
+        // short secrets reveal no prefix.
+        let mut value = serde_json::json!({
+            "note": "key sk-livecanary123456 Bearer bearercanary123 ok",
+            "subscription_key": "subcanary123456",
+            "otp": "918273",
+            "dsn": "postgres://u:dsncanary@h/db",
+            "short": {"password": "hunter2"},
+        });
+        redact_credential_shaped(&mut value);
+        let text = value.to_string();
+        for canary in ["livecanary", "bearercanary", "subcanary", "918273", "dsncanary", "hunter2"] {
+            assert!(!text.contains(canary), "{text}");
+        }
+        assert_eq!(mask("hunter2"), "****");
+    }
+
+    #[test]
     fn redacted_dashboard_auth_restores_only_with_the_flag() {
         // A PBKDF2 record: masking the hash ("ab****") or the kdf name
-        // would produce a document the strict auth validator refuses,
-        // so an allow_redacted restore of our own redacted snapshot
-        // could never succeed. The redactor must emit shape-valid
-        // placeholders instead of weakening that validator.
+        // would produce a document the strict auth validator refuses.
+        // The redactor must emit shape-valid placeholders in the
+        // export instead of weakening that validator — but a redacted
+        // restore never installs them: credential documents are
+        // preserved, not overwritten, even with allow_redacted.
         let auth = r#"{
             "password_sha256": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
             "salt": "cafebabecafebabe", "created_at_ms": 1,
@@ -3526,15 +4279,44 @@ mod backup_tests {
         flipped.mode = "full".into();
         assert!(validate_backup(&flipped, false).is_err());
 
-        // With the flag it restores the placeholder record.
+        // With the flag the restore succeeds, but the placeholder
+        // record is NOT installed: a redacted restore never deletes
+        // or overwrites credential documents, even allow_redacted.
+        // On a fresh target that means no dashboard-auth.json is
+        // created (and its absence is not an error) — first login
+        // stays the fresh-install flow, not a placeholder password.
         let target = tempfile::tempdir().unwrap();
-        restore(target.path(), &redacted, true).unwrap();
-        let restored = std::fs::read_to_string(target.path().join("dashboard-auth.json"))
-            .unwrap();
-        let rec: crate::server::security::DashboardAuth =
-            serde_json::from_str(&restored).unwrap();
-        rec.validate().unwrap();
-        assert_eq!(rec.password_sha256, "0".repeat(64));
+        let report = restore(target.path(), &redacted, true).unwrap();
+        assert!(
+            !target.path().join("dashboard-auth.json").exists(),
+            "placeholder auth must not be installed on a fresh target"
+        );
+        assert!(
+            !report.written.contains(&"dashboard-auth.json".to_string()),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("dashboard-auth.json") && w.contains("preserved")),
+            "{report:?}"
+        );
+
+        // An existing live auth record survives the same restore
+        // byte-identically.
+        let live_auth = r#"{
+            "password_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+            "salt": "2222222222222222", "created_at_ms": 2,
+            "kdf": "pbkdf2-hmac-sha256", "kdf_iterations": 600000
+        }"#;
+        let live_target = data_dir_with(&[("dashboard-auth.json", live_auth)]);
+        restore(live_target.path(), &redacted, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(live_target.path().join("dashboard-auth.json")).unwrap(),
+            live_auth,
+            "live auth must be preserved, not overwritten with the placeholder"
+        );
     }
 
     #[test]
@@ -3906,5 +4688,356 @@ mod backup_tests {
         let mut backup = export(dir.path(), false).unwrap();
         backup.history_db.as_mut().unwrap().base64 = "!!!not-base64!!!".into();
         assert!(validate_backup(&backup, false).is_err());
+    }
+
+    #[test]
+    fn settings_locale_and_legacy_strategy_migrate_then_validate_on_restore() {
+        // A live settings.json the load path migrates in memory
+        // (zh-CN locale, legacy strategy) exports verbatim; its own
+        // backup must restore, migrating with disclosure (Eli B6).
+        for locale in ["zh", "zh-CN", "en-US", "en-GB", "", "fr", "zho", " en"] {
+            let settings = format!(
+                r#"{{"ui":{{"locale":"{locale}"}},"proxy_defaults":{{"default_strategy":"priority"}},"future_field":{{"x":1}}}}"#
+            );
+            let source = data_dir_with(&[("settings.json", &settings)]);
+            let backup = export(source.path(), false).unwrap();
+            let preview = preview_backup(&backup, false).unwrap();
+            assert!(
+                preview.warnings.iter().any(|w| w.contains("locale")),
+                "{locale}: migration disclosed in preview: {preview:?}"
+            );
+            assert!(
+                backup.omissions().iter().any(|o| o.contains("locale")),
+                "{locale}: migration disclosed in omissions"
+            );
+            let target = tempfile::tempdir().unwrap();
+            let report = restore(target.path(), &backup, false).unwrap();
+            assert!(report.warnings.iter().any(|w| w.contains("locale")), "{report:?}");
+            let restored: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(target.path().join("settings.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(restored["ui"]["locale"], "en", "{locale}");
+            assert_eq!(restored["future_field"]["x"], 1, "unknown fields survive migration");
+        }
+        // Legacy strategy name migrates to its canonical spelling.
+        let legacy = crate::router::combo::LEGACY_STRATEGY_ALIASES[0].0;
+        let settings = format!(
+            r#"{{"ui":{{"locale":"en"}},"proxy_defaults":{{"default_strategy":"{legacy}"}}}}"#
+        );
+        let source = data_dir_with(&[("settings.json", &settings)]);
+        let backup = export(source.path(), false).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let report = restore(target.path(), &backup, false).unwrap();
+        assert!(report.warnings.iter().any(|w| w.contains("default_strategy")), "{report:?}");
+        let restored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(target.path().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(restored["proxy_defaults"]["default_strategy"], legacy);
+        // A never-shipped locale migrates too: SettingsStore::load
+        // falls back to en for every stored value, so restore must
+        // not refuse a document the gateway itself loads (the fr
+        // case is in the loop above).
+    }
+
+    #[test]
+    fn redacted_export_masks_embedded_session_ids() {
+        // ses_ embedded in a note, a map key, and a URL path — not
+        // just whole-string values (Eli major canaries).
+        let source = data_dir_with(&[
+            ("combos.json", r#"[{"id":"c1","name":"lane ses_notecanary123 was warm","providers":["p/m"],"note_key-ses_keycanary123":"x"}]"#),
+            ("provider-connections.json", r#"[{"id":"c1","provider":"openai","api_key":"sk-livevalue","base_url":"https://api.example.com/ses_urlcanary123/v1","enabled":true,"note":"see sess_dashboardcanary1234567890 end"}]"#),
+        ]);
+        let redacted = export(source.path(), true).unwrap();
+        let blob = redacted
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for canary in ["ses_notecanary123", "ses_keycanary123", "ses_urlcanary123", "sess_dashboardcanary1234567890"] {
+            assert!(!blob.contains(canary), "{canary} leaked: {blob}");
+        }
+        assert!(blob.contains("was warm"), "surrounding note survives: {blob}");
+        assert!(blob.contains("api.example.com"), "URL host survives: {blob}");
+        // A word merely containing the letters is not masked.
+        assert_eq!(mask_embedded_secrets("houses_of_stone"), "houses_of_stone");
+    }
+
+    #[test]
+    fn custom_session_memo_symlink_and_subpath_collisions_refused() {
+        let source = data_dir_with(&[("settings.json", "{}")]);
+        for name in [
+            "sub/../settings.json",
+            "../settings.json",
+            "/tmp/settings.json",
+            "SETTINGS.JSON",
+            "settings.json.",
+            "backups/warm.json",
+            "sub\\settings.json",
+        ] {
+            assert!(
+                export_with_session_file(source.path(), false, Some(name)).is_err(),
+                "{name} must be refused"
+            );
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                source.path().join("settings.json"),
+                source.path().join("warm-link.json"),
+            )
+            .unwrap();
+            assert!(
+                export_with_session_file(source.path(), false, Some("warm-link.json")).is_err(),
+                "symlink to a tracked document must be refused"
+            );
+            std::fs::create_dir_all(source.path().join("real")).unwrap();
+            std::os::unix::fs::symlink(
+                source.path().join("real"),
+                source.path().join("linkdir"),
+            )
+            .unwrap();
+            assert!(
+                export_with_session_file(source.path(), false, Some("linkdir/warm.json")).is_err(),
+                "symlinked parent component must be refused"
+            );
+            // Hardlink alias of a tracked document.
+            std::fs::hard_link(
+                source.path().join("settings.json"),
+                source.path().join("warm-hard.json"),
+            )
+            .unwrap();
+            assert!(
+                export_with_session_file(source.path(), false, Some("warm-hard.json")).is_err(),
+                "hardlink to a tracked document must be refused"
+            );
+        }
+        // A plain subpath that collides with nothing still works.
+        std::fs::create_dir_all(source.path().join("sub")).unwrap();
+        std::fs::write(
+            source.path().join("sub/warm.json"),
+            r#"{"memo":{},"warm":{}}"#,
+        )
+        .unwrap();
+        let backup =
+            export_with_session_file(source.path(), false, Some("sub/warm.json")).unwrap();
+        assert!(backup.file("opencode-free-sessions.json").is_some_and(|f| f.present));
+    }
+
+    #[test]
+    fn preview_discloses_would_delete_for_complete_restore() {
+        let source = data_dir_with(&[("combos.json", "[]")]);
+        let complete = export(source.path(), false).unwrap();
+        let preview = preview_backup(&complete, false).unwrap();
+        assert!(preview.would_write.contains(&"combos.json".to_string()));
+        assert!(preview.would_delete.contains(&"quotas.json".to_string()), "{preview:?}");
+        assert!(complete.omissions().join(" ").contains("will be DELETED"));
+        // Filtered: nothing deleted, absent left untouched.
+        let filtered =
+            export_filtered(source.path(), false, Some(&["combos.json".to_string()])).unwrap();
+        let preview = preview_backup(&filtered, false).unwrap();
+        assert!(preview.would_delete.is_empty(), "{preview:?}");
+    }
+    #[test]
+    fn redacted_export_masks_the_full_credential_family_and_embedded_secrets() {
+        // Family members the old backup list missed (access_key,
+        // signing, auth_code, pin, pwd) plus subscription-key /
+        // otp / dsn, a numeric PIN, and secrets embedded mid-string
+        // (Bearer, sk-, key=value) — in a non-secret document.
+        let combos = r#"[{
+            "id": "c1", "name": "x", "providers": ["p/m"],
+            "access_key": "accesscanary123", "signing_key": "signingcanary123",
+            "auth_code": "authcodecanary", "user_pin": 987654,
+            "pwd": "pwdcanary123", "otp": "otp-canary-123",
+            "dsn": "postgres://u:dsncanary@db.internal/app",
+            "headers": [{"name": "Ocp-Apim-Subscription-Key", "value": "subcanary123"}],
+            "note": "upstream said Bearer bearercanary123 and key sk-embeddedcanary123 api_key=assigncanary123"
+        }]"#;
+        let source = data_dir_with(&[("combos.json", combos)]);
+        let redacted = export(source.path(), true).unwrap();
+        let blob = redacted
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for canary in [
+            "accesscanary", "signingcanary", "authcodecanary", "987654",
+            "pwdcanary", "otp-canary", "dsncanary", "subcanary",
+            "bearercanary", "embeddedcanary", "assigncanary",
+        ] {
+            assert!(!blob.contains(canary), "{canary} leaked: {blob}");
+        }
+    }
+
+    #[test]
+    fn mode_flipped_extras_and_egress_masks_are_treated_as_redacted() {
+        // Extras mask under `value`, settings egress masks inside
+        // the URL: neither key is credential-shaped, so the old
+        // carries-masks check waved a mode-flipped backup through
+        // and installed the placeholders as live credentials.
+        let extras = backup_with(vec![BackupFile {
+            name: "provider-connection-extras.json".into(),
+            json: Some(
+                r#"{"conn_1":{"headers":[{"name":"x-api-key","value":"acme••••oken"}]}}"#
+                    .into(),
+            ),
+            present: true,
+        }]);
+        assert!(extras.carries_masked_secrets());
+        assert!(validate_backup(&extras, false).is_err());
+        assert!(
+            extras.omissions().join(" ").contains("mode says \"full\""),
+            "{:?}",
+            extras.omissions()
+        );
+        let live_extras =
+            r#"{"conn_1":{"headers":[{"name":"x-api-key","value":"live-value"}]}}"#;
+        let target = data_dir_with(&[("provider-connection-extras.json", live_extras)]);
+        restore(target.path(), &extras, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(
+                target.path().join("provider-connection-extras.json")
+            )
+            .unwrap(),
+            live_extras,
+            "masked header placeholder must not be installed"
+        );
+
+        let settings = backup_with(vec![BackupFile {
+            name: "settings.json".into(),
+            json: Some(
+                r#"{"proxy_defaults":{"egress_proxy_url":"http://****@proxy.internal:8080"}}"#
+                    .into(),
+            ),
+            present: true,
+        }]);
+        assert!(validate_backup(&settings, false).is_err());
+        let target = tempfile::tempdir().unwrap();
+        restore(target.path(), &settings, true).unwrap();
+        let restored =
+            std::fs::read_to_string(target.path().join("settings.json")).unwrap();
+        assert!(
+            !restored.contains("****@"),
+            "placeholder egress installed: {restored}"
+        );
+    }
+
+    #[test]
+    fn history_pending_follows_the_backup_kind() {
+        // Complete full, no snapshot: staged deletion, disclosed.
+        let source = data_dir_with(&[("combos.json", "[]")]);
+        let complete = export(source.path(), false).unwrap();
+        assert!(complete.history_change_pending_restart());
+        let preview = preview_backup(&complete, false).unwrap();
+        assert!(
+            preview.would_delete.contains(&"history.db".to_string()),
+            "{preview:?}"
+        );
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(
+            target.path().join(crate::history::PENDING_RESTORE_FILE),
+            b"prior-pending",
+        )
+        .unwrap();
+        let report = restore(target.path(), &complete, false).unwrap();
+        assert!(report.history_db_pending_restart);
+        assert_eq!(
+            std::fs::metadata(
+                target.path().join(crate::history::PENDING_RESTORE_FILE)
+            )
+            .unwrap()
+            .len(),
+            0,
+            "complete full restore stages history deletion, replacing prior pending"
+        );
+
+        // Complete redacted: prior pending cleared, live history kept.
+        let redacted = export(source.path(), true).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(
+            target.path().join(crate::history::PENDING_RESTORE_FILE),
+            b"prior-pending",
+        )
+        .unwrap();
+        let report = restore(target.path(), &redacted, true).unwrap();
+        assert!(!report.history_db_pending_restart);
+        assert!(
+            !target
+                .path()
+                .join(crate::history::PENDING_RESTORE_FILE)
+                .exists(),
+            "redacted restore clears a prior staged history restore"
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("cleared")),
+            "{report:?}"
+        );
+
+        // Filtered: pending retained, but disclosed in the report.
+        let filtered = export_filtered(
+            source.path(),
+            false,
+            Some(&["combos.json".to_string()]),
+        )
+        .unwrap();
+        let target = tempfile::tempdir().unwrap();
+        std::fs::write(
+            target.path().join(crate::history::PENDING_RESTORE_FILE),
+            b"prior-pending",
+        )
+        .unwrap();
+        let report = restore(target.path(), &filtered, false).unwrap();
+        assert_eq!(
+            std::fs::read(
+                target.path().join(crate::history::PENDING_RESTORE_FILE)
+            )
+            .unwrap(),
+            b"prior-pending",
+            "filtered restore leaves pending history alone"
+        );
+        assert!(
+            report.warnings.iter().any(|w| w.contains("still pending")),
+            "{report:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_memo_hardlink_to_never_exported_file_is_refused() {
+        // The identity check used to cover only three never-export
+        // files; a memo hardlinked to the staged history restore
+        // or the operator config passed.
+        let source = data_dir_with(&[
+            ("history.db.restore-pending", "staged"),
+            ("omniroute.toml", "[x]\n"),
+        ]);
+        for protected in ["history.db.restore-pending", "omniroute.toml"] {
+            let alias = format!("warm-{protected}.json");
+            std::fs::hard_link(
+                source.path().join(protected),
+                source.path().join(&alias),
+            )
+            .unwrap();
+            assert!(
+                session_document_path(source.path(), Some(&alias)).is_err(),
+                "hardlink to {protected} must be refused"
+            );
+            assert!(
+                crate::opencode_free::save_sessions_disk(source.path(), &alias)
+                    .is_err(),
+                "memo writer must refuse hardlink to {protected}"
+            );
+        }
+        assert!(
+            crate::opencode_free::save_sessions_disk(
+                source.path(),
+                "../settings.json"
+            )
+            .is_err(),
+            "memo writer must refuse escaping the data dir"
+        );
     }
 }

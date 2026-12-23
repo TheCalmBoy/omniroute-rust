@@ -130,7 +130,16 @@ impl CapabilityOverride {
                 );
             }
         }
-        let any = caps.context_window.is_some()
+        for (name, value) in [("format", &caps.format), ("kind", &caps.kind)] {
+            if let Some(v) = value {
+                if v.trim().is_empty() || v.chars().count() > 64 {
+                    return Err(format!("{name} must be 1-64 characters"));
+                }
+            }
+        }
+        let any = caps.format.is_some()
+            || caps.kind.is_some()
+            || caps.context_window.is_some()
             || caps.max_output_tokens.is_some()
             || caps.input.is_some()
             || caps.supports_vision.is_some()
@@ -277,22 +286,33 @@ impl CapabilityOverrideStore {
             Some(existing) => (existing.clone(), false),
             None => (probe, true),
         };
+        // First non-null spelling wins, in the order listed
+        // (canonical snake_case first): `{contextWindow: null,
+        // contextLength: N}` and `{contextLength: null,
+        // contextWindow: N}` both land N, matching ModelMetadata
+        // deserialization. All spellings null clears; none present
+        // keeps. (Last-wins let a trailing null alias clear a real
+        // value, and made precedence depend on list order alone.)
         fn apply<T: serde::de::DeserializeOwned>(
             object: &serde_json::Map<String, serde_json::Value>,
             names: &[&str],
             slot: &mut Option<T>,
         ) -> Result<(), String> {
+            let mut present = false;
             for name in names {
                 if let Some(value) = object.get(*name) {
-                    *slot = if value.is_null() {
-                        None
-                    } else {
-                        Some(
+                    present = true;
+                    if !value.is_null() {
+                        *slot = Some(
                             serde_json::from_value(value.clone())
                                 .map_err(|e| format!("{name}: {e}"))?,
-                        )
-                    };
+                        );
+                        return Ok(());
+                    }
                 }
+            }
+            if present {
+                *slot = None;
             }
             Ok(())
         }
@@ -300,7 +320,7 @@ impl CapabilityOverrideStore {
         apply(object, &["format", "api", "wireFormat"], &mut caps.format)?;
         apply(
             object,
-            &["context_window", "context_length", "contextWindow"],
+            &["context_window", "context_length", "contextLength", "contextWindow"],
             &mut caps.context_window,
         )?;
         apply(
@@ -332,6 +352,9 @@ impl CapabilityOverrideStore {
             &["supports_structured_output", "structured_output", "structuredOutput", "supportsStructuredOutput"],
             &mut caps.supports_structured_output,
         )?;
+        // `kind` (aliases type/category, as in ModelMetadata
+        // deserialization) was silently dropped by merge-patch.
+        apply(object, &["kind", "type", "category"], &mut caps.kind)?;
         entry.validate()?;
         entry.updated_at_ms = crate::server::security::now_ms();
         match list
@@ -661,5 +684,66 @@ mod tests {
                 "provider": "alpha", "model": "m", "contextWindow": "big"
             }))
             .is_err());
+    }
+
+    #[test]
+    fn duplicate_alias_spellings_do_not_fail_the_document() {
+        // Flattened ModelMetadata: null contextLength beside a real
+        // contextWindow (own /v1/models shape) parses, first
+        // non-null wins (Eli B7).
+        let row: CapabilityOverride = serde_json::from_str(
+            r#"{"provider":"alpha","model":"m","contextLength":null,"contextWindow":128000}"#,
+        )
+        .unwrap();
+        assert_eq!(row.capabilities.context_window, Some(128000));
+        // Merge-patch path agrees on the same shape.
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityOverrideStore::new(dir.path());
+        let (saved, _) = store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m",
+                "contextLength": null, "contextWindow": 64000
+            }))
+            .unwrap();
+        assert_eq!(saved.capabilities.context_window, Some(64000));
+        let (saved, _) = store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m2", "contextLength": 32000
+            }))
+            .unwrap();
+        assert_eq!(saved.capabilities.context_window, Some(32000));
+    }
+    #[test]
+    fn merge_patch_first_non_null_alias_wins_and_kind_applies() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CapabilityOverrideStore::new(dir.path());
+        // Null canonical spelling beside a real alias, either way.
+        let (saved, _) = store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m",
+                "contextWindow": null, "contextLength": 32000,
+                "kind": "chat"
+            }))
+            .unwrap();
+        assert_eq!(saved.capabilities.context_window, Some(32000));
+        assert_eq!(saved.capabilities.kind.as_deref(), Some("chat"));
+        // Conflicting spellings: canonical snake_case wins.
+        let (saved, _) = store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "m",
+                "context_window": 111, "contextWindow": 222,
+                "type": "embedding"
+            }))
+            .unwrap();
+        assert_eq!(saved.capabilities.context_window, Some(111));
+        assert_eq!(saved.capabilities.kind.as_deref(), Some("embedding"));
+        // Kind-only override is a real override; clearing it with
+        // every other field is refused like any last capability.
+        let (saved, _) = store
+            .merge_patch(&serde_json::json!({
+                "provider": "alpha", "model": "kind-only", "category": "image"
+            }))
+            .unwrap();
+        assert_eq!(saved.capabilities.kind.as_deref(), Some("image"));
     }
 }

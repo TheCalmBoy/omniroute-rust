@@ -1136,22 +1136,16 @@ fn resolve_cli_port_from(
 
 /// `status` — pidfile + health probe.
 pub async fn status(base: Option<String>, port: Option<u16>) -> anyhow::Result<bool> {
-    let port = if base.is_some() {
-        match port {
-            Some(0) => anyhow::bail!("port 0 is not a usable gateway port; pass --port 1..=65535"),
-            other => other.unwrap_or(crate::config::DEFAULT_PORT),
-        }
-    } else {
-        resolve_cli_port(port)?
-    };
+    let has_base = base.is_some();
+    let (resolved_base, port) = resolve_base_url(base, port)?;
     let pid = read_pid();
     let alive = pid.map(pid_alive).unwrap_or(false);
-    let (healthy, gateway_build) = match &base {
-        Some(base) => {
-            probe_health_url(&format!("{}/healthz", normalize_base_url(base)), false).await
-        }
-        None => probe_health(port).await,
+    let (healthy, gateway_build) = if has_base {
+        probe_health_url(&format!("{resolved_base}/healthz"), false).await
+    } else {
+        probe_health(port).await
     };
+    let base = has_base.then_some(resolved_base);
     if crate::is_json_output() {
         println!(
             "{}",
@@ -1173,7 +1167,7 @@ pub async fn status(base: Option<String>, port: Option<u16>) -> anyhow::Result<b
             gateway_build.as_deref().unwrap_or("unknown")
         );
     }
-    Ok(healthy && (base.is_some() || alive))
+    Ok(healthy && (has_base || alive))
 }
 
 async fn probe_health(port: u16) -> (bool, Option<String>) {
@@ -1312,10 +1306,39 @@ fn normalize_base_url(base: &str) -> String {
     base.trim().trim_end_matches('/').to_string()
 }
 
-fn base_url(base: Option<String>, port: u16) -> String {
-    match base {
-        Some(base) => normalize_base_url(&base),
-        None => format!("http://127.0.0.1:{port}"),
+/// Resolve `--base-url` + `--port` together: an explicit port is
+/// applied to the base URL (replacing any port it carries), never
+/// silently ignored while the probe goes to the base URL's port
+/// (Eli major). Without a base URL the port resolves as before
+/// (explicit > pidfile > PORT > default). Returns the base URL to
+/// dial and the port it actually names, for reporting.
+fn resolve_base_url(base: Option<String>, port: Option<u16>) -> anyhow::Result<(String, u16)> {
+    if port == Some(0) {
+        anyhow::bail!("port 0 is not a usable gateway port; pass --port 1..=65535");
+    }
+    let Some(base) = base else {
+        let port = resolve_cli_port(port)?;
+        return Ok((format!("http://127.0.0.1:{port}"), port));
+    };
+    let normalized = normalize_base_url(&base);
+    match reqwest::Url::parse(&normalized) {
+        Ok(mut url) => {
+            if let Some(port) = port {
+                url.set_port(Some(port)).map_err(|_| {
+                    anyhow!("--port cannot be applied to --base-url {normalized:?}; put the port in the URL or drop --port")
+                })?;
+            }
+            let effective_port = url
+                .port_or_known_default()
+                .unwrap_or(crate::config::DEFAULT_PORT);
+            Ok((normalize_base_url(url.as_str()), effective_port))
+        }
+        Err(_) if port.is_some() => Err(anyhow!(
+            "--base-url {normalized:?} is not a valid URL, so --port cannot be applied to it"
+        )),
+        // No port to apply: keep the legacy verbatim probe, which
+        // reports unhealthy for a malformed base instead of erroring.
+        Err(_) => Ok((normalized, crate::config::DEFAULT_PORT)),
     }
 }
 
@@ -1340,12 +1363,8 @@ fn warn_plaintext_key_target(url: &str, has_key: bool) {
 
 /// `models` — GET /v1/models from a running gateway.
 pub async fn models(base: Option<String>, port: Option<u16>, api_key: Option<String>) -> anyhow::Result<()> {
-    let port = if base.is_some() && port != Some(0) {
-        port.unwrap_or(crate::config::DEFAULT_PORT)
-    } else {
-        resolve_cli_port(port)?
-    };
-    let url = format!("{}/v1/models", base_url(base, port));
+    let (base, _port) = resolve_base_url(base, port)?;
+    let url = format!("{base}/v1/models");
     warn_plaintext_key_target(
         &url,
         api_key.is_some() || std::env::var("OMNIROUTE_API_KEY").is_ok(),
@@ -1391,12 +1410,8 @@ pub async fn models(base: Option<String>, port: Option<u16>, api_key: Option<Str
 
 /// `providers` — GET /v1/providers from a running gateway.
 pub async fn providers(base: Option<String>, port: Option<u16>, api_key: Option<String>) -> anyhow::Result<()> {
-    let port = if base.is_some() && port != Some(0) {
-        port.unwrap_or(crate::config::DEFAULT_PORT)
-    } else {
-        resolve_cli_port(port)?
-    };
-    let url = format!("{}/v1/providers", base_url(base, port));
+    let (base, _port) = resolve_base_url(base, port)?;
+    let url = format!("{base}/v1/providers");
     warn_plaintext_key_target(
         &url,
         api_key.is_some() || std::env::var("OMNIROUTE_API_KEY").is_ok(),
@@ -2493,9 +2508,30 @@ mod r30f_tests {
             "http://127.0.0.1:20129"
         );
         assert_eq!(
-            super::base_url(Some("https://gw.example/".into()), 20129),
-            "https://gw.example"
+            super::resolve_base_url(Some("https://gw.example/".into()), None).unwrap(),
+            ("https://gw.example".to_string(), 443)
         );
+    }
+
+    #[test]
+    fn explicit_port_is_applied_to_base_url_not_ignored() {
+        // --base-url + --port: the port wins over any port (or the
+        // scheme default) in the URL, path prefix preserved.
+        assert_eq!(
+            super::resolve_base_url(Some("http://gw.example".into()), Some(20130)).unwrap(),
+            ("http://gw.example:20130".to_string(), 20130)
+        );
+        assert_eq!(
+            super::resolve_base_url(Some("http://gw.example:9999/prefix/".into()), Some(20130))
+                .unwrap(),
+            ("http://gw.example:20130/prefix".to_string(), 20130)
+        );
+        assert_eq!(
+            super::resolve_base_url(Some("http://gw.example:9999".into()), None).unwrap(),
+            ("http://gw.example:9999".to_string(), 9999)
+        );
+        assert!(super::resolve_base_url(Some("http://gw.example".into()), Some(0)).is_err());
+        assert!(super::resolve_base_url(Some("not a url".into()), Some(20130)).is_err());
     }
 
     #[test]

@@ -606,23 +606,41 @@ packages for other platforms, so the SBOM is a superset of what is
 linked into the binary; and a lockfile carries no license data, so
 the SBOM invents none — see `THIRD-PARTY-NOTICES.md` for licenses.
 The gateway SBOM also carries the vendored dashboard JS
-(preact/hooks/htm, hash-verified from the vendor `SHA256SUMS`).
-System libraries (glibc/gcc-libs; webkit2gtk/gtk3 for the GUI) and
-native code inside crates (SQLite, ring, mimalloc) are disclosed in
-the SBOM's scope properties, not listed as components with invented
-versions. The root `pkg:cargo/...` purl is an identity only: the
+(preact/hooks/htm, hash-verified from the vendor `SHA256SUMS`) and
+the embedded Material Symbols subset font as a hash-pinned
+component (its upstream version is not recorded, so none is
+invented). System libraries — the full `depends=()` list from
+each Arch recipe, derived from the recipe at generation time —
+and native code inside crates (SQLite, ring, mimalloc) are
+disclosed in the SBOM's scope properties, not listed as
+components with invented versions. CI checks SBOM *content*
+(root, vendored JS, font, system-lib scope), not mere existence,
+on every PR and again at publish. The root `pkg:cargo/...` purl is an identity only: the
 root package is not published on crates.io. `cargo-deny`/`cargo-vet`
 are deliberately not part of this yet (SBOM + SHA-pinned actions
 first).
 
 CI also creates GitHub artifact attestations for the built Arch
-packages, the Linux tarball, and the SBOMs (build provenance, plus
-an SBOM attestation binding each package to its SBOM). Verify a
-downloaded asset with the GitHub CLI:
+packages, the Linux tarball, the SBOMs, the `.sha256` checksum
+files, and the `PKGBUILD`/`.SRCINFO`/`.install` assets (build
+provenance, plus an SBOM attestation binding each package to its
+SBOM). Verify a downloaded asset with the GitHub CLI, naming the
+signer workflow and source ref — repo-only verification accepts
+any workflow in the repo at any ref:
 
 ```bash
 gh attestation verify omniroute-rust-bin-<version>-<pkgrel>-x86_64.pkg.tar.zst \
-  --repo TheCalmBoy/omniroute-rust
+  --repo TheCalmBoy/omniroute-rust \
+  --signer-workflow TheCalmBoy/omniroute-rust/.github/workflows/ci.yml \
+  --source-ref refs/tags/v<version> \
+  --deny-self-hosted-runners
+# SBOM predicate for the same package (default is SLSA provenance):
+gh attestation verify omniroute-rust-bin-<version>-<pkgrel>-x86_64.pkg.tar.zst \
+  --repo TheCalmBoy/omniroute-rust \
+  --signer-workflow TheCalmBoy/omniroute-rust/.github/workflows/ci.yml \
+  --source-ref refs/tags/v<version> \
+  --predicate-type https://cyclonedx.org/bom \
+  --deny-self-hosted-runners
 ```
 
 Attestations prove the asset was built by this repository's
@@ -632,11 +650,16 @@ separate mechanism (see `packaging/arch/README.md`).
 
 Plainly: packages rebuilt in the separate Arch binary repo are
 **not** attested by this workflow — attestations cover only the
-CI-built assets attached to the GitHub release. The publish job
-verifies every asset's attestation, both SBOMs, and the exact-pin
-gateway+GUI pair (`tools/verify_package_pair.py`) before uploading;
-that publish gate is separate from the merge gate (tests/supply
-chain on every PR).
+CI-built assets attached to the GitHub release. Before uploading,
+the publish gate proves the exact-pin pair actually installs
+(`tools/prove_package_pair_install.sh`: `pacman -U` of both
+packages in an Arch container with no `-dd`, plus mismatched,
+single-move and removal negatives and a pair downgrade), verifies
+both SBOM contents and every checksum, and verifies every
+asset's provenance and each package's SBOM predicate against
+this workflow, tag and commit. That publish gate is separate
+from the merge gate (tests/supply chain on every PR, including
+fixture tests for the pair/SBOM gates).
 
 ## License
 

@@ -222,7 +222,7 @@ pub async fn combos_test(
                 "quotaOnly": c.quota_only,
                 "pinnedConnectionId": c.pinned_connection_id,
                 "allowedConnectionIds": c.allowed_connection_ids,
-                "available": state.circuits.is_available(&c.provider),
+                "available": combo::candidate_skip_reason(&state, c).is_none(),
                 "modelBanned": state.circuits.is_model_banned(&c.provider, &c.model),
                 "skipReason": combo::candidate_skip_reason(&state, c),
             })

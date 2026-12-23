@@ -979,3 +979,95 @@ async fn selective_restore_only_writes_ticked_documents() {
         assert_eq!(s, 400, "{path} must be refused: {b}");
     }
 }
+
+/// Eli B8 + ignored-flags majors at the HTTP surface: `redacted=0`
+/// exports full, inspect honours `documents=` and discloses
+/// `would_delete`, sqlite-only flags on a JSON restore and
+/// `dry_run=0` on inspect are refused by name.
+#[tokio::test]
+async fn backup_flags_are_honoured_or_rejected_never_ignored() {
+    let gw = spawn().await;
+    let token = gw.login().await;
+
+    let (s, _, b) = gw
+        .call(reqwest::Method::GET, "/v1/backup/export?redacted=0", Some(&token), None)
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["mode"], "full", "redacted=0 must not export redacted: {v}");
+
+    let (s, _, b) = gw
+        .call(reqwest::Method::GET, "/v1/backup/export?full=0&redacted=0", Some(&token), None)
+        .await;
+    assert_eq!(s, 400, "contradictory flags refused: {b}");
+
+    // Complete backup: combos present, quotas absent (would delete).
+    let payload = serde_json::json!({
+        "format_version": 2,
+        "mode": "full",
+        "created_at_ms": 1,
+        "app_version": "test",
+        "complete": true,
+        "files": [
+            {"name": "combos.json", "present": true, "json": "[]"},
+            {"name": "quotas.json", "present": false, "json": null}
+        ]
+    })
+    .to_string();
+    let (s, _, b) = gw
+        .call(reqwest::Method::POST, "/v1/backup/inspect", Some(&token), Some(payload.clone()))
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert!(
+        v["would_delete"].as_array().unwrap().iter().any(|x| x == "quotas.json"),
+        "inspect discloses deletion: {v}"
+    );
+    assert!(
+        v["omissions"].to_string().contains("will be DELETED"),
+        "omissions disclose deletion: {v}"
+    );
+    // documents= narrows inspect: quotas no longer in the preview.
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/inspect?documents=combos.json",
+            Some(&token),
+            Some(payload.clone()),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert_eq!(v["would_write"], serde_json::json!(["combos.json"]), "{v}");
+    assert_eq!(v["would_delete"], serde_json::json!([]), "{v}");
+
+    // Dry-run restore discloses the same deletion.
+    let (s, _, b) = gw
+        .call(
+            reqwest::Method::POST,
+            "/v1/backup/restore?dry_run=1",
+            Some(&token),
+            Some(payload.clone()),
+        )
+        .await;
+    assert_eq!(s, 200, "{b}");
+    let v: Value = serde_json::from_str(&b).unwrap();
+    assert!(
+        v["would_delete"].as_array().unwrap().iter().any(|x| x == "quotas.json"),
+        "dry-run discloses deletion: {v}"
+    );
+
+    // Sqlite-only flags on a JSON restore: refused by name.
+    for path in [
+        "/v1/backup/restore?mode=replace",
+        "/v1/backup/restore?categories=combos",
+        "/v1/backup/restore?allow_without_credentials=1",
+        "/v1/backup/inspect?mode=merge",
+        "/v1/backup/inspect?dry_run=0",
+    ] {
+        let (s, _, b) = gw
+            .call(reqwest::Method::POST, path, Some(&token), Some(payload.clone()))
+            .await;
+        assert_eq!(s, 400, "{path} must be refused, not ignored: {b}");
+    }
+}

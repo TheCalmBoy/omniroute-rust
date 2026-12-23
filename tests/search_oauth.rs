@@ -357,6 +357,73 @@ async fn search_translation_failover_allowlist_and_back_compat() {
         .unwrap();
     assert_eq!(r.status(), 403, "explicit unadmitted provider refused");
 
+    // Bare `auto` names a chat model, never the search route: it
+    // must not waive deny-whole for the roster (body or header).
+    let bare_auto = state.api_keys.create(
+        "bare-auto",
+        "default",
+        Some("restricted"),
+        vec!["auto".to_string()],
+        Vec::new(),
+        false,
+        false,
+        false,
+        None,
+        None,
+        false,
+        None,
+    );
+    for model in ["search/auto", "search"] {
+        let r = client
+            .post(format!("{gw}/v1/search"))
+            .bearer_auth(&bare_auto.key)
+            .json(&json!({"model": model, "query": "scoped"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "bare auto must not admit {model}");
+    }
+    let r = client
+        .post(format!("{gw}/v1/search"))
+        .bearer_auth(&bare_auto.key)
+        .header("x-omniroute-provider", "search")
+        .json(&json!({"query": "scoped"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        403,
+        "bare auto must not admit header search route"
+    );
+    // An exact route grant still intersects the provider list.
+    let route_scoped = state
+        .api_keys
+        .try_create_scoped(
+            "route-scoped",
+            "default",
+            Some("restricted"),
+            vec!["search/*".to_string()],
+            Vec::new(),
+            vec!["exa".to_string()],
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+    let r = client
+        .post(format!("{gw}/v1/search"))
+        .bearer_auth(&route_scoped.key)
+        .json(&json!({"model": "search/auto", "query": "scoped"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "search/* still provider-intersected");
+
     // Unauthenticated search is refused.
     let r = client
         .post(format!("{gw}/v1/search"))

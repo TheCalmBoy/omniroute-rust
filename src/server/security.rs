@@ -1932,6 +1932,17 @@ impl ApiKeyStore {
     /// active immediately and a later mutation cannot overwrite the
     /// restore with stale in-memory state.
     pub fn reload(&self) {
+        // Invalidate snapshots taken before the reload: an
+        // in-flight flush holding pre-restore keys must find its
+        // generation already persisted and drop it.
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        self.persist_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .persisted_generation = generation;
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
                 if let Ok(mut keys) = serde_json::from_str::<Vec<ApiKeyEntry>>(&text) {
@@ -1965,12 +1976,30 @@ impl ApiKeyStore {
                                 }
                             }
                         }
+                    } else {
+                        // Empty restored key list: ever-configured
+                        // follows the restored marker file, not the
+                        // pre-restore live flag.
+                        let marker = self
+                            .path
+                            .parent()
+                            .map(|dir| dir.join("api-keys.ever-configured").exists())
+                            .unwrap_or(false);
+                        self.ever_configured
+                            .store(marker, std::sync::atomic::Ordering::SeqCst);
                     }
                     *self.keys.write().unwrap_or_else(|e| e.into_inner()) = keys;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.keys.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+                let marker = self
+                    .path
+                    .parent()
+                    .map(|dir| dir.join("api-keys.ever-configured").exists())
+                    .unwrap_or(false);
+                self.ever_configured
+                    .store(marker, std::sync::atomic::Ordering::SeqCst);
             }
             Err(_) => {}
         }
@@ -2707,13 +2736,16 @@ impl ApiKeyStore {
         // (`all` and `restricted` are the only values create/update produce,
         // but hand-edited or older files can carry anything.) Admins bypass
         // every list; a restricted default key falls through to the lists.
+        // Admin bypasses the lists whatever the mode spelling (the
+        // provider-prefix gate above still binds); every other
+        // admission verdict already judged admin before the mode,
+        // and an unknown mode on an admin key denied here alone.
+        if entry.role == "admin" {
+            return true;
+        }
         match entry.model_access_mode.as_str() {
             "all" => return true,
-            "restricted" => {
-                if entry.role == "admin" {
-                    return true;
-                }
-            }
+            "restricted" => {}
             _ => return false,
         }
         if is_combo {
@@ -2755,6 +2787,16 @@ impl ApiKeyStore {
             if allowed.contains('/') {
                 return allowed == requested;
             }
+            // `search` is the reserved search pseudo-model: a bare
+            // `search` entry must not remainder-match every
+            // provider's `{provider}/search` on any sibling surface
+            // (chat, messages, models, passthrough) — that grant is
+            // `admits_search_candidate`, qualified entries only.
+            if req_model == "search"
+                && req_provider.is_some_and(|provider| provider != "search")
+            {
+                return false;
+            }
             !allowed.is_empty() && !req_model.contains('/') && req_model == allowed
         })
     }
@@ -2785,9 +2827,10 @@ impl ApiKeyStore {
         // fall back to this wildcard verdict only when none is named.
         entry.allowed_models.iter().any(|allowed| {
             let allowed = allowed.trim().to_ascii_lowercase();
-            allowed == format!("{provider}/*")
-                || allowed == format!("{provider}/")
-                || allowed == "*"
+            // `provider/` (empty model) is not a wildcard grant:
+            // admits_model matches it only against an empty model,
+            // so provider-wide access must not read it as `/*`.
+            allowed == format!("{provider}/*") || allowed == "*"
         })
     }
 
@@ -2807,6 +2850,57 @@ impl ApiKeyStore {
         // id's namespace as a provider (`deepseek/deepseek-v4` on
         // openrouter admitted by a bare `deepseek-v4` entry).
         self.admits_model(entry, &format!("{provider}/{model}"), false)
+    }
+
+    /// Whole-roster search route grant (`search/auto`): exact route
+    /// entries only. A bare `auto` entry names a model some provider
+    /// may carry; judged through `admits_model("search/auto")` its
+    /// remainder match waived deny-whole for the entire search
+    /// roster. `search/auto`, `search/*` and `*` are the only
+    /// restricted grants, and the provider list still intersects
+    /// (the route itself plus every roster candidate downstream).
+    pub fn admits_search_route(&self, entry: &ApiKeyEntry) -> bool {
+        if !entry.provider_access_allows("search") {
+            return false;
+        }
+        if entry.role == "admin" || entry.model_access_mode == "all" {
+            return true;
+        }
+        if entry.model_access_mode != "restricted" {
+            return false;
+        }
+        entry.allowed_models.iter().any(|allowed| {
+            matches!(
+                allowed.trim().to_ascii_lowercase().as_str(),
+                "search/auto" | "search/*" | "*"
+            )
+        })
+    }
+
+    /// One search roster candidate (`{provider}/search`): exact
+    /// qualified entries only. A bare `search` entry judged through
+    /// `admits_model` matched every provider's pseudo-model and so
+    /// admitted the whole roster member by member; the qualified
+    /// `{provider}/search`, `{provider}/*` and `*` grants remain,
+    /// still intersected with the provider list.
+    pub fn admits_search_candidate(&self, entry: &ApiKeyEntry, provider: &str) -> bool {
+        if !entry.provider_access_allows(provider) {
+            return false;
+        }
+        if entry.role == "admin" || entry.model_access_mode == "all" {
+            return true;
+        }
+        if entry.model_access_mode != "restricted" {
+            return false;
+        }
+        let provider = provider.trim().to_ascii_lowercase();
+        entry.allowed_models.iter().any(|allowed| {
+            let allowed = allowed.trim().to_ascii_lowercase();
+            allowed == "*"
+                || allowed == format!("{provider}/search")
+                || allowed == format!("{provider}/*")
+                || allowed == format!("{provider}/")
+        })
     }
 
     pub fn by_key(&self, key: &str) -> Option<ApiKeyEntry> {
@@ -2974,6 +3068,69 @@ mod auth_tests {
         assert!(store.admits_candidate(&entry, "alpha", "beta/fast-1"));
         assert!(!store.admits_candidate(&entry, "beta", "alpha/fast-1"));
         assert!(!store.admits_model(&entry, "alpha/", false));
+    }
+
+    #[test]
+    fn search_route_grant_is_exact_never_bare_auto_or_search() {
+        // Eli BLOCK #344 round 2 blocker 1: bare `auto` remainder-
+        // matched `search/auto` and waived deny-whole roster-wide.
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let mut entry = store
+            .try_create(
+                "k", "user", None, vec![], vec![], false, false, false, None, None, false,
+                None,
+            )
+            .unwrap();
+        entry.model_access_mode = "restricted".to_string();
+        entry.allowed_models = vec!["auto".to_string()];
+        assert!(!store.admits_search_route(&entry));
+        // Bare `auto` still names a real chat model on any provider,
+        // and still does not grant the auto/* combos.
+        assert!(store.admits_candidate(&entry, "alpha", "auto"));
+        assert!(!store.admits_model(&entry, "auto/best", true));
+        assert!(!store.admits_model(&entry, "auto/free", true));
+        // Bare `search` admits no roster candidate either, on any
+        // sibling surface judging the generic model verdict.
+        entry.allowed_models = vec!["search".to_string()];
+        assert!(!store.admits_search_route(&entry));
+        assert!(!store.admits_search_candidate(&entry, "tavily"));
+        assert!(!store.admits_model(&entry, "tavily/search", false));
+        assert!(!store.admits_candidate(&entry, "tavily", "search"));
+        entry.allowed_models = vec!["tavily/search".to_string()];
+        assert!(store.admits_model(&entry, "tavily/search", false));
+        assert!(store.admits_candidate(&entry, "tavily", "search"));
+        assert!(!store.admits_candidate(&entry, "exa", "search"));
+        // Exact route grants, each still provider-intersected.
+        for grant in ["search/auto", "search/*", "*"] {
+            entry.allowed_models = vec![grant.to_string()];
+            entry.allowed_providers = Vec::new();
+            assert!(store.admits_search_route(&entry), "{grant}");
+            entry.allowed_providers = vec!["exa".to_string()];
+            assert!(!store.admits_search_route(&entry), "{grant} provider gate");
+        }
+        // Qualified candidate grants stay provider-exact.
+        entry.allowed_providers = Vec::new();
+        entry.allowed_models = vec!["exa/search".to_string()];
+        assert!(store.admits_search_candidate(&entry, "exa"));
+        assert!(!store.admits_search_candidate(&entry, "tavily"));
+        entry.allowed_models = vec!["exa/*".to_string()];
+        assert!(store.admits_search_candidate(&entry, "exa"));
+        entry.allowed_providers = vec!["tavily".to_string()];
+        assert!(!store.admits_search_candidate(&entry, "exa"));
+        // Admin + unknown mode: same bypass as every other verdict,
+        // provider list still binds.
+        entry.role = "admin".to_string();
+        entry.model_access_mode = "bogus".to_string();
+        entry.allowed_providers = Vec::new();
+        assert!(store.admits_model(&entry, "exa/search", false));
+        assert!(store.admits_search_candidate(&entry, "exa"));
+        entry.allowed_providers = vec!["tavily".to_string()];
+        assert!(!store.admits_model(&entry, "exa/search", false));
+        // Non-admin unknown mode stays fail-closed.
+        entry.role = "user".to_string();
+        entry.allowed_providers = Vec::new();
+        assert!(!store.admits_model(&entry, "exa/search", false));
     }
 
     #[test]

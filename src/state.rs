@@ -1710,6 +1710,17 @@ impl AppState {
             save.0 = false;
             save.1 = now;
         }
+        // A restore + reload in flight owns the file: skip this
+        // save (staying dirty) instead of landing a pre-restore
+        // snapshot over the restored document. The next save
+        // snapshots the reloaded map.
+        let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+            self.aggregates_save
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0 = true;
+            return;
+        };
         let rows: Vec<PersistedAggregate> = self
             .model_aggregates
             .lock()
@@ -1872,7 +1883,8 @@ impl AppState {
                 // A learned gate cools one model on one account; it
                 // never counts the account (or provider) as cooling
                 // unless every known model is gated on it.
-                let known_models = self.models_for_provider(&id).len();
+                let known_models: std::collections::HashSet<String> =
+                    self.models_for_provider(&id).into_iter().collect();
                 type AccountWait = (u64, Option<String>, Option<String>, Option<String>, bool);
                 let mut waits: Vec<AccountWait> = Vec::new();
                 for (circuit_key, quota_key) in &keys {
@@ -1885,23 +1897,76 @@ impl AppState {
                         .iter()
                         .filter(|row| row.provider == id && row.account == *quota_key)
                         .collect();
-                    let earliest_gate = account_gates.iter().min_by_key(|row| row.wait_ms);
-                    let all_models_gated = known_models > 0 && account_gates.len() >= known_models;
-                    if circuit_wait > 0 {
-                        waits.push((
-                            circuit_wait,
-                            Some("circuit-cooldown".to_string()),
-                            Some("account".to_string()),
-                            None,
-                            true,
-                        ));
+                    // Stale rows for delisted ids name neither the
+                    // wait nor the model: the earliest *known* gate
+                    // is the one dispatch would actually meet.
+                    let earliest_gate = account_gates
+                        .iter()
+                        .filter(|row| known_models.contains(&row.model))
+                        .min_by_key(|row| row.wait_ms);
+                    // Stale gate rows for delisted model ids must not
+                    // inflate the count: only known models, distinct.
+                    let gated_known: std::collections::HashSet<&str> = account_gates
+                        .iter()
+                        .map(|row| row.model.as_str())
+                        .filter(|model| known_models.contains(*model))
+                        .collect();
+                    let all_models_gated =
+                        !known_models.is_empty() && gated_known.len() >= known_models.len();
+                    // Quota-tracker exhaustion blocks the account
+                    // exactly as admission judges it; busy does not
+                    // (a slot frees, the account is not cooling).
+                    let quota_wait =
+                        match self
+                            .quota
+                            .check(&id, quota_key, crate::router::quota::now_ms())
+                        {
+                            crate::router::quota::Verdict::Exhausted { retry_after_ms, .. } => {
+                                retry_after_ms
+                            }
+                            _ => 0,
+                        };
+                    let gate_wait = if all_models_gated {
+                        earliest_gate.map(|gate| gate.wait_ms).unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let blocked = circuit_wait > 0 || quota_wait > 0 || all_models_gated;
+                    if blocked {
+                        // Wait is the longest blocking component;
+                        // the reason names that same component.
+                        let (wait, reason, scope, model) =
+                            if circuit_wait >= quota_wait && circuit_wait >= gate_wait {
+                                (
+                                    circuit_wait,
+                                    Some("circuit-cooldown".to_string()),
+                                    Some("account".to_string()),
+                                    None,
+                                )
+                            } else if quota_wait >= gate_wait {
+                                (
+                                    quota_wait,
+                                    Some("quota-exhausted".to_string()),
+                                    Some("account".to_string()),
+                                    None,
+                                )
+                            } else {
+                                let gate = earliest_gate.expect("all models gated");
+                                (
+                                    gate.wait_ms,
+                                    Some(gate.reason.to_string()),
+                                    Some(gate.scope.to_string()),
+                                    Some(gate.model.clone()),
+                                )
+                            };
+                        waits.push((wait, reason, scope, model, true));
                     } else if let Some(gate) = earliest_gate {
                         waits.push((
                             gate.wait_ms,
                             Some(gate.reason.to_string()),
                             Some(gate.scope.to_string()),
                             Some(gate.model.clone()),
-                            all_models_gated,
+                            false,
                         ));
                     } else {
                         waits.push((0, None, None, None, false));
@@ -1917,13 +1982,11 @@ impl AppState {
                         .map(|wait| (wait.0, wait.1.clone(), wait.2.clone(), wait.3.clone()))
                         .unwrap_or((0, None, None, None))
                 } else {
-                    let first = waits.iter().find(|wait| wait.0 > 0);
-                    (
-                        0,
-                        first.and_then(|wait| wait.1.clone()),
-                        first.and_then(|wait| wait.2.clone()),
-                        first.and_then(|wait| wait.3.clone()),
-                    )
+                    // Provider is not cooling: the triple must say so
+                    // together. A lone account/model gate is carried
+                    // by the per-account rows, not dressed as a
+                    // provider cooldown with a zero wait.
+                    (0, None, None, None)
                 };
                 Some(ProviderRuntime {
                     has_key: self.api_key_for(&id).is_some(),
@@ -1960,6 +2023,33 @@ impl AppState {
             }
         }
         self.config.api_key_for(provider)
+    }
+
+    /// Is the config/env credential lane for `provider` dispatchable?
+    /// One truth for admission, skip reasons and health: a usable key,
+    /// a deliberate keyless base URL, or a config-listed keyed provider.
+    /// Registration alone never counts.
+    pub fn config_credential_available(&self, provider: &str) -> bool {
+        if self.api_key_for(provider).is_some() {
+            return true;
+        }
+        let deliberate_base = self.config.credentials.get(provider).is_some_and(|c| {
+            c.enabled != Some(false)
+                && c.base_url
+                    .as_deref()
+                    .is_some_and(crate::config::is_usable_base_url)
+        }) || self.config.tuning.get(provider).is_some_and(|t| {
+            t.enabled != Some(false)
+                && t.base_url
+                    .as_deref()
+                    .is_some_and(crate::config::is_usable_base_url)
+        });
+        deliberate_base
+            || self
+                .config
+                .providers_with_keys()
+                .iter()
+                .any(|p| p == provider)
     }
 
     /// Replace the account pool of one provider from the managed connections.
@@ -3172,6 +3262,57 @@ mod tests {
             {"id": "conn-b", "provider": "opencode-go", "name": "backup",
              "api_key": "key-b", "enabled": true}
         ]))
+    }
+
+    #[test]
+    fn provider_cooldown_triple_and_stale_gates_stay_consistent() {
+        let (_dir, state) = two_accounts();
+        let runtime = |state: &AppState| {
+            state
+                .provider_runtime_snapshot()
+                .into_iter()
+                .find(|row| row.id == "opencode-go")
+                .expect("opencode-go runtime row")
+        };
+        // One account cooling, sibling fresh: provider is not
+        // cooling, and ms/reason/scope/model must say so together.
+        state.circuits.record_failure(
+            "opencode-go#conn-a",
+            crate::errors::FailureKind::RateLimit,
+            false,
+            crate::registry::AuthType::ApiKey,
+        );
+        let row = runtime(&state);
+        assert_eq!(row.cooling_accounts, 1);
+        assert_eq!(row.cooldown_ms, 0);
+        assert_eq!(row.cooldown_reason, None);
+        assert_eq!(row.cooldown_scope, None);
+        assert_eq!(row.cooldown_model, None);
+        // Stale learned gates for delisted model ids, more of them
+        // than known models, must not mark every account blocked.
+        let (_dir2, state) = two_accounts();
+        let known = state.models_for_provider("opencode-go").len();
+        let signal = crate::router::ratelimit::RateLimitSignal {
+            retry_after_ms: Some(60_000),
+            ..Default::default()
+        };
+        let now = crate::router::quota::now_ms();
+        for account in ["conn-a", "conn-b"] {
+            for i in 0..=known {
+                state.ratelimit.record_rate_limited(
+                    "opencode-go",
+                    &format!("delisted-{i}"),
+                    account,
+                    10,
+                    &signal,
+                    now,
+                );
+            }
+        }
+        let row = runtime(&state);
+        assert_eq!(row.cooling_accounts, 0, "stale gates blocked accounts");
+        assert_eq!(row.cooldown_ms, 0);
+        assert_eq!(row.cooldown_reason, None);
     }
 
     /// Both accounts must be reachable: round-robin hands consecutive requests

@@ -533,55 +533,114 @@ pub fn known_model_kind(provider: &str, model: &str) -> Option<String> {
 
 /// Capability values returned by a provider's model discovery endpoint. All
 /// fields are optional because OpenAI-compatible listings vary by provider.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// Deserialization is hand-written: listings (including this gateway's own
+/// `/v1/models`) emit several spellings of one field side by side, e.g.
+/// `contextLength: null, contextWindow: 128000`. Derived serde treats the
+/// second spelling as a duplicate field and fails the whole document.
+/// Here the first non-null spelling of each field wins; later spellings
+/// (and exact duplicate keys) are consumed and ignored. A wrong-typed
+/// first non-null value is still an error, never silently skipped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelMetadata {
-    #[serde(default, alias = "api", alias = "wireFormat", alias = "format")]
     pub format: Option<String>,
-    #[serde(
-        default,
-        alias = "contextWindow",
-        alias = "contextLength",
-        alias = "context_length",
-        alias = "context_window"
-    )]
     pub context_window: Option<i64>,
-    #[serde(
-        default,
-        alias = "maxOutputTokens",
-        alias = "max_tokens",
-        alias = "maxTokens"
-    )]
     pub max_output_tokens: Option<i64>,
-    #[serde(default)]
     pub input: Option<Vec<String>>,
-    #[serde(default, alias = "supportsVision")]
     pub supports_vision: Option<bool>,
-    #[serde(default, alias = "supportsPdf")]
     pub supports_pdf: Option<bool>,
-    #[serde(default, alias = "supportsReasoning")]
     pub supports_reasoning: Option<bool>,
-    #[serde(default, alias = "reasoningEfforts", alias = "thinkingLevels")]
     pub reasoning_efforts: Option<Vec<String>>,
     /// Output modalities (`text|image|audio|video|pdf|music|embedding|
     /// rerank|search`); absent/`null` = unknown.
-    #[serde(default, alias = "outputModalities", alias = "output_modalities")]
     pub output: Option<Vec<String>>,
-    #[serde(
-        default,
-        alias = "supportsTools",
-        alias = "tool_call",
-        alias = "toolCall"
-    )]
     pub supports_tools: Option<bool>,
-    #[serde(
-        default,
-        alias = "supportsStructuredOutput",
-        alias = "structured_output",
-        alias = "structuredOutput"
-    )]
     pub supports_structured_output: Option<bool>,
-    #[serde(default, alias = "type", alias = "category")]
     pub kind: Option<String>,
+}
+
+impl serde::Serialize for ModelMetadata {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut out = serializer.serialize_struct("ModelMetadata", 12)?;
+        out.serialize_field("format", &self.format)?;
+        out.serialize_field("context_window", &self.context_window)?;
+        out.serialize_field("max_output_tokens", &self.max_output_tokens)?;
+        out.serialize_field("input", &self.input)?;
+        out.serialize_field("supports_vision", &self.supports_vision)?;
+        out.serialize_field("supports_pdf", &self.supports_pdf)?;
+        out.serialize_field("supports_reasoning", &self.supports_reasoning)?;
+        out.serialize_field("reasoning_efforts", &self.reasoning_efforts)?;
+        out.serialize_field("output", &self.output)?;
+        out.serialize_field("supports_tools", &self.supports_tools)?;
+        out.serialize_field("supports_structured_output", &self.supports_structured_output)?;
+        out.serialize_field("kind", &self.kind)?;
+        out.end()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ModelMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ModelMetadata;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a model metadata object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<ModelMetadata, A::Error> {
+                let mut out = ModelMetadata::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    // First non-null spelling wins per field; a later
+                    // spelling is consumed without type-checking it
+                    // against a value that is already settled.
+                    macro_rules! take {
+                        ($slot:expr) => {
+                            if $slot.is_none() {
+                                $slot = map.next_value()?;
+                            } else {
+                                let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                            }
+                        };
+                    }
+                    match key.as_str() {
+                        "format" | "api" | "wireFormat" => take!(out.format),
+                        "context_window" | "contextWindow" | "contextLength"
+                        | "context_length" => take!(out.context_window),
+                        "max_output_tokens" | "maxOutputTokens" | "max_tokens"
+                        | "maxTokens" => take!(out.max_output_tokens),
+                        "input" => take!(out.input),
+                        "supports_vision" | "supportsVision" => take!(out.supports_vision),
+                        "supports_pdf" | "supportsPdf" => take!(out.supports_pdf),
+                        "supports_reasoning" | "supportsReasoning" => {
+                            take!(out.supports_reasoning)
+                        }
+                        "reasoning_efforts" | "reasoningEfforts" | "thinkingLevels" => {
+                            take!(out.reasoning_efforts)
+                        }
+                        "output" | "outputModalities" | "output_modalities" => {
+                            take!(out.output)
+                        }
+                        "supports_tools" | "supportsTools" | "tool_call" | "toolCall" => {
+                            take!(out.supports_tools)
+                        }
+                        "supports_structured_output" | "supportsStructuredOutput"
+                        | "structured_output" | "structuredOutput" => {
+                            take!(out.supports_structured_output)
+                        }
+                        "kind" | "type" | "category" => take!(out.kind),
+                        _ => {
+                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 impl ModelCapabilities {
@@ -4242,5 +4301,63 @@ mod tests {
             .expect("agy row");
         assert_eq!(agy["category"], "oauth");
         assert_eq!(agy["auth"], "oauth");
+    }
+
+    #[test]
+    fn model_metadata_duplicate_alias_spellings_first_non_null_wins() {
+        // Own /v1/models shape: null contextLength beside a real
+        // contextWindow used to fail the whole document as a
+        // duplicate field (Eli B7).
+        let meta: ModelMetadata = serde_json::from_str(
+            r#"{"contextLength":null,"contextWindow":128000}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.context_window, Some(128000));
+        // Reverse order: the real value first, null after.
+        let meta: ModelMetadata = serde_json::from_str(
+            r#"{"contextWindow":64000,"contextLength":null,"context_length":32000}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.context_window, Some(64000), "first non-null wins");
+        // Exact duplicate keys, same rule.
+        let meta: ModelMetadata =
+            serde_json::from_str(r#"{"contextWindow":null,"contextWindow":99000}"#).unwrap();
+        assert_eq!(meta.context_window, Some(99000));
+        // The whole alias family, not just context.
+        let meta: ModelMetadata = serde_json::from_str(
+            r#"{"api":null,"wireFormat":"responses","maxTokens":null,"max_tokens":4096,
+                "supportsVision":null,"supports_vision":true,"tool_call":null,
+                "supportsTools":false,"type":null,"category":"chat",
+                "thinkingLevels":null,"reasoningEfforts":["low"],
+                "outputModalities":null,"output":["text"],
+                "structured_output":null,"supportsStructuredOutput":true}"#,
+        )
+        .unwrap();
+        assert_eq!(meta.format.as_deref(), Some("responses"));
+        assert_eq!(meta.max_output_tokens, Some(4096));
+        assert_eq!(meta.supports_vision, Some(true));
+        assert_eq!(meta.supports_tools, Some(false));
+        assert_eq!(meta.kind.as_deref(), Some("chat"));
+        assert_eq!(meta.reasoning_efforts.as_deref(), Some(&["low".to_string()][..]));
+        assert_eq!(meta.output.as_deref(), Some(&["text".to_string()][..]));
+        assert_eq!(meta.supports_structured_output, Some(true));
+        // Wrong-typed first non-null still errors; unknown keys pass.
+        assert!(serde_json::from_str::<ModelMetadata>(r#"{"contextWindow":"big"}"#).is_err());
+        let meta: ModelMetadata =
+            serde_json::from_str(r#"{"futureField":{"x":1},"contextWindow":1000}"#).unwrap();
+        assert_eq!(meta.context_window, Some(1000));
+        // Serialize shape unchanged (snake_case, nulls present) and
+        // round-trips through the custom deserialize.
+        let text = serde_json::to_string(&meta).unwrap();
+        assert!(text.contains(r#""context_window":1000"#), "{text}");
+        assert!(text.contains(r#""format":null"#), "{text}");
+        let back: ModelMetadata = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, meta);
+        // The extras map shape that failed whole-document:
+        let map: std::collections::HashMap<String, ModelMetadata> = serde_json::from_str(
+            r#"{"m1":{"contextLength":null,"contextWindow":200000}}"#,
+        )
+        .unwrap();
+        assert_eq!(map["m1"].context_window, Some(200000));
     }
 }

@@ -459,6 +459,50 @@ pub fn sanitize_log_field(s: &str) -> String {
         .collect()
 }
 
+/// Normalized field/header name for credential-shape checks:
+/// alphanumeric, lowercase, so `api_key`, `apiKey` and `API-KEY`
+/// judge alike.
+pub(crate) fn normalized_field_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// The one credential-name family, shared by backup redaction,
+/// placeholder detection/clearing and secret-redaction seeding.
+/// The copies it replaces diverged: seeding knew `access_key` /
+/// `signing` / `auth_code` / `pin` / `pwd`, backup did not, and
+/// neither knew `subscription-key` / `otp` / `dsn` — each gap was
+/// a leak in one surface or the other. Long needles match as
+/// substrings; short ones (`pin`, `pwd`, `otp`, `dsn`, `sig`,
+/// `code`) match exactly or as a suffix, so `user_pin` / `db_dsn`
+/// count without `shipping` / `hotpatch` doing so, and
+/// `pin`/`pwd`/`otp`/`dsn` also as a prefix (`pin_value`,
+/// `dsn_url`). `auth*` counts (`auth_code`) but `author*` does not.
+pub(crate) fn credential_shaped_name(name: &str) -> bool {
+    let normalized = normalized_field_name(name);
+    [
+        "secret", "token", "password", "passwd", "passphrase", "apikey",
+        "accesskey", "private", "credential", "session", "cookie", "jwt",
+        "bearer", "signature", "signing", "webhook", "authorization",
+        "authenticate", "subscriptionkey", "authcode", "connectionstring",
+    ]
+    .iter()
+    .any(|needle| normalized.contains(needle))
+        || matches!(
+            normalized.as_str(),
+            "auth" | "key" | "salt" | "username" | "user" | "login"
+        )
+        || ["pin", "pwd", "otp", "dsn", "sig", "code"]
+            .iter()
+            .any(|suffix| normalized == *suffix || normalized.ends_with(suffix))
+        || ["pin", "pwd", "otp", "dsn"]
+            .iter()
+            .any(|prefix| normalized.starts_with(prefix))
+        || (normalized.starts_with("auth") && !normalized.starts_with("author"))
+}
+
 /// A configured URL safe to log: userinfo, query and fragment stripped
 /// (a base URL can carry `?api_key=...` or `user:pass@`), then the
 /// usual control-char/bound treatment. Host and path stay, which is

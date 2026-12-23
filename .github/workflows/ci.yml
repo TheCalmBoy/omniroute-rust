@@ -16,13 +16,16 @@ on:
         default: "1"
         type: string
   # Weekly: a CVE disclosed while the repo is quiet must still
-  # surface. Only supply_chain runs on schedule (see job ifs).
+  # surface. Only cargo_audit runs on schedule (see job ifs).
   schedule:
     - cron: "17 6 * * 1"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Never cancel a release/tag or dispatch package build mid-run:
+  # a cancelled publish can leave a half-uploaded release. Only
+  # branch/PR runs supersede each other.
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
 
 permissions:
   contents: read
@@ -42,7 +45,7 @@ jobs:
   test:
     name: Test suite
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -71,7 +74,7 @@ jobs:
   lint:
     name: Lint (fmt/clippy ratchet)
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -103,6 +106,7 @@ jobs:
             # No diff available: empty diff, errors still gate.
             base="$(git rev-parse HEAD)"
           fi
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "diff base: $base"
       - name: Lint gate self-test
@@ -113,7 +117,9 @@ jobs:
           cargo clippy --locked --all-targets --message-format=json > clippy.json || true
           test -s clippy.json
       - name: Fmt/clippy ratchet on changed lines
-        run: python3 tools/lint_changed.py --base "${{ steps.base.outputs.base }}" --clippy-json clippy.json
+        env:
+          DIFF_BASE: ${{ steps.base.outputs.base }}
+        run: python3 tools/lint_changed.py --base "$DIFF_BASE" --clippy-json clippy.json
 
   # Compile-check only: no Windows/macOS artifacts are shipped
   # (multi-platform release prep was explicitly rejected), but the
@@ -145,7 +151,7 @@ jobs:
   perf_gate:
     name: Heavy-load perf gate
     if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -180,7 +186,7 @@ jobs:
   arch_bin:
     name: Build Arch Linux binary package
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [test, supply_chain, perf_gate]
+    needs: [test, supply_chain, cargo_audit, perf_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # id-token + attestations: build-provenance and SBOM
@@ -226,6 +232,10 @@ jobs:
           else
             pkgver="$manifest_version"
           fi
+          # pkgver flows into filenames, sed and PKGBUILDs on the
+          # dispatch path too: semver or fail, never raw manifest
+          # text.
+          [[ "$pkgver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
       - name: Build release binary archive
         id: archive
@@ -240,11 +250,13 @@ jobs:
           # generator, deterministic). It rides in the tarball so
           # the Arch package installs it, and is copied to the
           # release assets below.
-          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$PKGVER" --vendored-dir src/server/dashboard_assets/vendor --output "dist/root/omniroute-rust-${PKGVER}.cdx.json"
+          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$PKGVER" --vendored-dir src/server/dashboard_assets/vendor --font-file src/server/dashboard_assets/fonts/material-symbols-outlined.woff2 --pkgbuild packaging/arch/PKGBUILD.in --output "dist/root/omniroute-rust-${PKGVER}.cdx.json"
           install -m 644 LICENSE THIRD-PARTY-NOTICES.md README.md packaging/arch/omniroute-rust.service packaging/arch/omniroute-rust.tmpfiles packaging/arch/omniroute-rust.install dist/root/
           archive="omniroute-${PKGVER}-x86_64-linux-gnu.tar.gz"
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C dist/root -cf - . | gzip -n > "dist/$archive"
-          sha256sum "dist/$archive" > "dist/$archive.sha256"
+          # Bare filename inside the .sha256 so `sha256sum -c`
+          # works wherever the release assets are downloaded.
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
           echo "sha256=$(cut -d ' ' -f1 "dist/$archive.sha256")" >> "$GITHUB_OUTPUT"
       - name: Build and verify the Arch package
@@ -262,23 +274,48 @@ jobs:
           # re-verify the tarball against the pre-docker hash before
           # anything from dist/ is collected into the release.
           (cd dist && sha256sum -c "$ARCHIVE.sha256")
+          # Exactly one package may be collected; a second .pkg
+          # (stale or planted by the container) fails here instead
+          # of riding the upload glob.
+          mapfile -t pkgs < <(find dist/arch -maxdepth 1 -type f -name '*.pkg.tar.zst' -printf '%f\n' | sort)
+          [[ "${#pkgs[@]}" == "1" ]]
+          [[ "${pkgs[0]}" == "omniroute-rust-bin-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           cp "dist/$ARCHIVE" "dist/$ARCHIVE.sha256" dist/release/
-          cp dist/arch/*.pkg.tar.zst dist/release/
+          cp "dist/arch/${pkgs[0]}" dist/release/
           cp "dist/root/omniroute-rust-${PKGVER}.cdx.json" dist/release/
-          # Metadata contract: no SBOM, no publishable artifact.
-          test -s "dist/release/omniroute-rust-${PKGVER}.cdx.json"
-          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['bomFormat']=='CycloneDX' and d['components']" "dist/release/omniroute-rust-${PKGVER}.cdx.json"
-          (cd dist/release && sha256sum *.pkg.tar.zst > omniroute-rust-bin-${PKGVER}-x86_64.pkg.tar.zst.sha256)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            cp dist/arch/PKGBUILD dist/arch/.SRCINFO dist/arch/omniroute-rust.install dist/release/
-          fi
-      - name: Attest build provenance (package, tarball, SBOM)
+          # SBOM must regenerate exactly from Cargo.lock (every
+          # component/version/checksum, vendored hashes/licenses,
+          # font) or there is no publishable artifact.
+          python3 tools/verify_sbom_content.py "dist/release/omniroute-rust-${PKGVER}.cdx.json" --name omniroute-rust --version "$PKGVER" --lock Cargo.lock --vendored-dir src/server/dashboard_assets/vendor --font-file src/server/dashboard_assets/fonts/material-symbols-outlined.woff2 --pkgbuild packaging/arch/PKGBUILD.in
+          (cd dist/release && sha256sum "${pkgs[0]}" > "omniroute-rust-bin-${PKGVER}-x86_64.pkg.tar.zst.sha256")
+          cp dist/arch/PKGBUILD dist/arch/.SRCINFO dist/arch/omniroute-rust.install dist/release/
+          # Exact release set: anything extra in dist/release
+          # (the container had dist/ rw) fails instead of being
+          # attested/uploaded unverified.
+          expected=(
+            ".SRCINFO" "PKGBUILD" "$ARCHIVE" "$ARCHIVE.sha256"
+            "omniroute-rust-${PKGVER}.cdx.json"
+            "omniroute-rust-bin-${PKGVER}-x86_64.pkg.tar.zst.sha256"
+            "omniroute-rust.install" "${pkgs[0]}"
+          )
+          mapfile -t actual < <(find dist/release -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          [[ "$(printf '%s\n' "${expected[@]}" | sort)" == "$(printf '%s\n' "${actual[@]}")" ]]
+          [[ -z "$(find dist/release -mindepth 1 ! -type f -print -quit)" ]]
+      - name: Attest build provenance (package, tarball, SBOM, checksums)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/release/*.pkg.tar.zst
             dist/release/*.tar.gz
             dist/release/*.cdx.json
+            dist/release/*.sha256
+      - name: Attest build provenance (gateway PKGBUILD assets)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release/PKGBUILD
+            dist/release/.SRCINFO
+            dist/release/omniroute-rust.install
       - name: Attest SBOM for the gateway package
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
@@ -288,7 +325,17 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: omniroute-rust-bin-${{ steps.version.outputs.pkgver }}-x86_64
-          path: dist/release/
+          # Exactly the verified set asserted in Collect; the
+          # package glob can only match the one asserted package.
+          path: |
+            dist/release/.SRCINFO
+            dist/release/PKGBUILD
+            dist/release/omniroute-*-x86_64-linux-gnu.tar.gz
+            dist/release/omniroute-*-x86_64-linux-gnu.tar.gz.sha256
+            dist/release/omniroute-rust-*.cdx.json
+            dist/release/omniroute-rust-bin-*.pkg.tar.zst
+            dist/release/omniroute-rust-bin-*-x86_64.pkg.tar.zst.sha256
+            dist/release/omniroute-rust.install
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
@@ -296,7 +343,7 @@ jobs:
   arch_gui:
     name: Build Arch Linux GUI package
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [test, supply_chain, perf_gate]
+    needs: [test, supply_chain, cargo_audit, perf_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # id-token + attestations: build-provenance and SBOM
@@ -336,6 +383,10 @@ jobs:
           else
             pkgver="$manifest_version"
           fi
+          # pkgver flows into filenames, sed and PKGBUILDs on the
+          # dispatch path too: semver or fail, never raw manifest
+          # text.
+          [[ "$pkgver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "pkgver=$pkgver" >> "$GITHUB_OUTPUT"
       - name: Verify GUI version sync (gateway == shell == conf == PKGBUILD)
         shell: bash
@@ -351,8 +402,14 @@ jobs:
           PKGVER: ${{ steps.version.outputs.pkgver }}
         run: |
           mkdir -p dist/sbom
-          python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock --name omniroute-gui --version "$PKGVER" --output "dist/sbom/omniroute-gui-${PKGVER}.cdx.json"
-          test -s "dist/sbom/omniroute-gui-${PKGVER}.cdx.json"
+          python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock --name omniroute-gui --version "$PKGVER" --pkgbuild packaging/arch/gui/PKGBUILD --output "dist/sbom/omniroute-gui-${PKGVER}.cdx.json"
+          python3 tools/verify_sbom_content.py "dist/sbom/omniroute-gui-${PKGVER}.cdx.json" --name omniroute-gui --version "$PKGVER" --lock src-tauri/Cargo.lock --pkgbuild packaging/arch/gui/PKGBUILD
+          # The GUI container mounts the workspace rw (makepkg
+          # builds in-tree), so pin the SBOM, lockfile, recipe and
+          # the verifier itself by hash before it runs; Collect
+          # re-checks them, so a container rewrite of the gate
+          # fails instead of blessing its own output.
+          sha256sum "dist/sbom/omniroute-gui-${PKGVER}.cdx.json" src-tauri/Cargo.lock packaging/arch/gui/PKGBUILD tools/verify_sbom_content.py tools/generate_sbom.py > "$RUNNER_TEMP/gui-gate.sha256"
       - name: Build and verify the Arch GUI package
         env:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}
@@ -363,23 +420,43 @@ jobs:
           PKGVER: ${{ steps.version.outputs.pkgver }}
         run: |
           sudo chown -R "$(id -u)" dist
+          # Gate inputs unchanged by the rw container, exactly
+          # one package, exact release set (see gateway Collect).
+          sha256sum -c "$RUNNER_TEMP/gui-gate.sha256"
+          mapfile -t pkgs < <(find dist/arch-gui -maxdepth 1 -type f -name '*.pkg.tar.zst' -printf '%f\n' | sort)
+          [[ "${#pkgs[@]}" == "1" ]]
+          [[ "${pkgs[0]}" == "omniroute-rust-gui-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst" ]]
           mkdir -p dist/release-gui
-          cp dist/arch-gui/*.pkg.tar.zst dist/release-gui/
+          cp "dist/arch-gui/${pkgs[0]}" dist/release-gui/
           cp "dist/sbom/omniroute-gui-${PKGVER}.cdx.json" dist/release-gui/
-          test -s "dist/release-gui/omniroute-gui-${PKGVER}.cdx.json"
-          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['bomFormat']=='CycloneDX' and d['components']" "dist/release-gui/omniroute-gui-${PKGVER}.cdx.json"
-          (cd dist/release-gui && sha256sum *.pkg.tar.zst > omniroute-rust-gui-${PKGVER}-x86_64.pkg.tar.zst.sha256)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            cp dist/arch-gui/PKGBUILD dist/release-gui/PKGBUILD.gui
-            cp dist/arch-gui/.SRCINFO dist/release-gui/.SRCINFO.gui
-            cp dist/arch-gui/omniroute-rust-gui.install dist/release-gui/
-          fi
-      - name: Attest build provenance (GUI package, SBOM)
+          python3 tools/verify_sbom_content.py "dist/release-gui/omniroute-gui-${PKGVER}.cdx.json" --name omniroute-gui --version "$PKGVER" --lock src-tauri/Cargo.lock --pkgbuild packaging/arch/gui/PKGBUILD
+          (cd dist/release-gui && sha256sum "${pkgs[0]}" > "omniroute-rust-gui-${PKGVER}-x86_64.pkg.tar.zst.sha256")
+          cp dist/arch-gui/PKGBUILD dist/release-gui/PKGBUILD.gui
+          cp dist/arch-gui/.SRCINFO dist/release-gui/.SRCINFO.gui
+          cp dist/arch-gui/omniroute-rust-gui.install dist/release-gui/
+          expected=(
+            ".SRCINFO.gui" "PKGBUILD.gui"
+            "omniroute-gui-${PKGVER}.cdx.json"
+            "omniroute-rust-gui-${PKGVER}-x86_64.pkg.tar.zst.sha256"
+            "omniroute-rust-gui.install" "${pkgs[0]}"
+          )
+          mapfile -t actual < <(find dist/release-gui -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          [[ "$(printf '%s\n' "${expected[@]}" | sort)" == "$(printf '%s\n' "${actual[@]}")" ]]
+          [[ -z "$(find dist/release-gui -mindepth 1 ! -type f -print -quit)" ]]
+      - name: Attest build provenance (GUI package, SBOM, checksums)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             dist/release-gui/*.pkg.tar.zst
             dist/release-gui/*.cdx.json
+            dist/release-gui/*.sha256
+      - name: Attest build provenance (GUI PKGBUILD assets)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release-gui/PKGBUILD.gui
+            dist/release-gui/.SRCINFO.gui
+            dist/release-gui/omniroute-rust-gui.install
       - name: Attest SBOM for the GUI package
         uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
         with:
@@ -389,23 +466,32 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: omniroute-rust-gui-${{ steps.version.outputs.pkgver }}-x86_64
-          path: dist/release-gui/
+          # Exactly the verified set asserted in Collect.
+          path: |
+            dist/release-gui/.SRCINFO.gui
+            dist/release-gui/PKGBUILD.gui
+            dist/release-gui/omniroute-gui-*.cdx.json
+            dist/release-gui/omniroute-rust-gui-*.pkg.tar.zst
+            dist/release-gui/omniroute-rust-gui-*-x86_64.pkg.tar.zst.sha256
+            dist/release-gui/omniroute-rust-gui.install
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
 
-  publish-arch-release:
-    name: Attach Arch package to GitHub release
-    # Publish gate (separate from the merge gate): a release is a
-    # matched gateway+GUI pair or it does not publish. Both jobs
-    # must succeed, both SBOMs must be present, the exact-pin pair
-    # proof must pass on the built packages, and every attested
-    # asset must verify against this repo's workflow before upload.
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.arch_bin.result == 'success' && needs.arch_gui.result == 'success' }}
+  pair_install_proof:
+    name: Exact-pin pair install proof (Arch container)
+    # Publish gate, executed where the packages exist: tag and
+    # workflow_dispatch builds. PRs get the fixture tests for the
+    # same gates in supply_chain; they cannot install a pair that
+    # has not been built. Owner of the actual proof is this job;
+    # publish-arch-release requires it on tags.
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     needs: [arch_bin, arch_gui]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Least privilege: checkout + same-run artifact download only.
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -418,30 +504,152 @@ jobs:
         with:
           name: omniroute-rust-gui-${{ needs.arch_gui.outputs.pkgver }}-x86_64
           path: dist/release
-      - name: Verify pair, SBOMs and provenance before publishing
+      - name: Install the pair with pacman (no -dd) plus mismatched negatives
+        run: |
+          mapfile -t gateway_pkgs < <(find dist/release -maxdepth 1 -type f -name 'omniroute-rust-bin-*.pkg.tar.zst' -printf '%f\n')
+          mapfile -t gui_pkgs < <(find dist/release -maxdepth 1 -type f -name 'omniroute-rust-gui-*.pkg.tar.zst' -printf '%f\n')
+          [[ "${#gateway_pkgs[@]}" == "1" && "${#gui_pkgs[@]}" == "1" ]]
+          gateway_pkg="${gateway_pkgs[0]}"
+          gui_pkg="${gui_pkgs[0]}"
+          docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -w /work archlinux:base-devel \
+            bash tools/prove_package_pair_install.sh \
+              "/work/dist/release/$gateway_pkg" \
+              "/work/dist/release/$gui_pkg" \
+              /work/dist/release
+
+  publish-arch-release:
+    name: Attach Arch package to GitHub release
+    # Publish gate (separate from the merge gate): a release is a
+    # matched gateway+GUI pair or it does not publish. Both build
+    # jobs and the pair install proof must succeed, both SBOMs
+    # must have the right content, checksums must verify, and
+    # every attested asset must verify against this exact
+    # workflow, source ref and commit before upload.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.arch_bin.result == 'success' && needs.arch_gui.result == 'success' && needs.pair_install_proof.result == 'success' }}
+    needs: [arch_bin, arch_gui, pair_install_proof]
+    runs-on: ubuntu-24.04
+    # Least privilege: contents:write only to create the release
+    # and upload assets; attestations:read only to verify them.
+    # Nothing else in this job may write.
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: omniroute-rust-bin-${{ needs.arch_bin.outputs.pkgver }}-x86_64
+          path: dist/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: omniroute-rust-gui-${{ needs.arch_gui.outputs.pkgver }}-x86_64
+          path: dist/release
+      - name: Verify pair, SBOMs, checksums, provenance, predicates
         env:
           GH_TOKEN: ${{ github.token }}
           PKGVER: ${{ needs.arch_bin.outputs.pkgver }}
+          GUI_PKGVER: ${{ needs.arch_gui.outputs.pkgver }}
         run: |
-          # Both SBOMs are required: a GUI package without its SBOM
-          # must fail here, not publish quietly without one.
-          test -s "dist/release/omniroute-rust-${PKGVER}.cdx.json"
-          test -s "dist/release/omniroute-gui-${PKGVER}.cdx.json"
-          gateway_pkg="$(ls dist/release/omniroute-rust-bin-*.pkg.tar.zst)"
-          gui_pkg="$(ls dist/release/omniroute-rust-gui-*.pkg.tar.zst)"
-          python3 tools/verify_package_pair.py "$gateway_pkg" "$gui_pkg" dist/release
-          # Provenance drill: the published verify command, executed
-          # against the exact assets about to be uploaded, asserting
-          # this repository's workflow as signer.
-          for asset in "$gateway_pkg" "$gui_pkg" dist/release/*.tar.gz dist/release/*.cdx.json; do
-            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY"
+          [[ "$PKGVER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$PKGVER" == "$GUI_PKGVER" ]]
+          # The exact verified set. Upload reads the manifest
+          # written here and nothing else; any extra/missing file
+          # in dist/release fails before anything is verified or
+          # uploaded (upload glob must equal verified set).
+          mapfile -t gateway_pkgs < <(find dist/release -maxdepth 1 -type f -name 'omniroute-rust-bin-*.pkg.tar.zst' -printf '%f\n')
+          mapfile -t gui_pkgs < <(find dist/release -maxdepth 1 -type f -name 'omniroute-rust-gui-*.pkg.tar.zst' -printf '%f\n')
+          [[ "${#gateway_pkgs[@]}" == "1" && "${#gui_pkgs[@]}" == "1" ]]
+          archive="omniroute-${PKGVER}-x86_64-linux-gnu.tar.gz"
+          assets=(
+            "${gateway_pkgs[0]}" "${gui_pkgs[0]}" "$archive"
+            "omniroute-rust-${PKGVER}.cdx.json"
+            "omniroute-gui-${PKGVER}.cdx.json"
+            "$archive.sha256"
+            "omniroute-rust-bin-${PKGVER}-x86_64.pkg.tar.zst.sha256"
+            "omniroute-rust-gui-${PKGVER}-x86_64.pkg.tar.zst.sha256"
+            "PKGBUILD" "PKGBUILD.gui" ".SRCINFO" ".SRCINFO.gui"
+            "omniroute-rust.install" "omniroute-rust-gui.install"
+          )
+          mapfile -t actual < <(find dist/release -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          [[ "$(printf '%s\n' "${assets[@]}" | sort)" == "$(printf '%s\n' "${actual[@]}")" ]]
+          [[ -z "$(find dist/release -mindepth 1 ! -type f -print -quit)" ]]
+          printf '%s\n' "${assets[@]}" > "$RUNNER_TEMP/verified-assets.txt"
+          gateway_pkg="dist/release/${gateway_pkgs[0]}"
+          gui_pkg="dist/release/${gui_pkgs[0]}"
+          # Pair metadata + both SBOMs regenerated from both
+          # lockfiles (components/versions/checksums/vendored
+          # hashes/licenses), recipes and pinned system libs.
+          python3 tools/verify_package_pair.py "$gateway_pkg" "$gui_pkg" dist/release \
+            --gateway-pkgbuild packaging/arch/PKGBUILD.in \
+            --gui-pkgbuild packaging/arch/gui/PKGBUILD \
+            --gateway-lock Cargo.lock \
+            --gui-lock src-tauri/Cargo.lock \
+            --vendored-dir src/server/dashboard_assets/vendor \
+            --font-file src/server/dashboard_assets/fonts/material-symbols-outlined.woff2
+          # Exactly the three named checksum files, verifying.
+          (cd dist/release && sha256sum -c "$archive.sha256" \
+            "omniroute-rust-bin-${PKGVER}-x86_64.pkg.tar.zst.sha256" \
+            "omniroute-rust-gui-${PKGVER}-x86_64.pkg.tar.zst.sha256")
+          # Provenance drill on every asset about to be uploaded,
+          # including the .sha256 and PKGBUILD assets: signer is
+          # this workflow, source is this tag at this commit, on
+          # a GitHub-hosted runner. Repo-only verification would
+          # accept any workflow in the repo at any ref.
+          for asset in "${assets[@]}"; do
+            test -s "dist/release/$asset"
+            gh attestation verify "dist/release/$asset" \
+              --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+              --source-ref "$GITHUB_REF" \
+              --source-digest "$GITHUB_SHA" \
+              --signer-digest "$GITHUB_SHA" \
+              --deny-self-hosted-runners
           done
-      - name: Create release and attach packages
+          # SBOM predicate content, not existence: the verified
+          # CycloneDX statement for each package must subject-match
+          # the package hash and its predicate must hash-equal the
+          # release SBOM file being uploaded.
+          gh attestation verify "$gateway_pkg" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --source-ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA" \
+            --signer-digest "$GITHUB_SHA" \
+            --predicate-type https://cyclonedx.org/bom \
+            --deny-self-hosted-runners \
+            --format json > "$RUNNER_TEMP/gateway-predicate.json"
+          python3 tools/verify_sbom_predicate.py \
+            "$RUNNER_TEMP/gateway-predicate.json" "$gateway_pkg" \
+            "dist/release/omniroute-rust-${PKGVER}.cdx.json"
+          gh attestation verify "$gui_pkg" \
+            --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --source-ref "$GITHUB_REF" \
+            --source-digest "$GITHUB_SHA" \
+            --signer-digest "$GITHUB_SHA" \
+            --predicate-type https://cyclonedx.org/bom \
+            --deny-self-hosted-runners \
+            --format json > "$RUNNER_TEMP/gui-predicate.json"
+          python3 tools/verify_sbom_predicate.py \
+            "$RUNNER_TEMP/gui-predicate.json" "$gui_pkg" \
+            "dist/release/omniroute-gui-${PKGVER}.cdx.json"
+      - name: Create release and attach exactly the verified assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          assets=(dist/release/* dist/release/.SRCINFO)
-          [[ -f dist/release/.SRCINFO.gui ]] && assets+=(dist/release/.SRCINFO.gui)
+          # Upload list is the verified manifest, re-checked
+          # against the directory: an extra file appearing after
+          # verification fails instead of uploading unverified.
+          mapfile -t names < "$RUNNER_TEMP/verified-assets.txt"
+          [[ "${#names[@]}" == "14" ]]
+          mapfile -t actual < <(find dist/release -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)
+          [[ "$(printf '%s\n' "${names[@]}" | sort)" == "$(printf '%s\n' "${actual[@]}")" ]]
+          assets=()
+          for name in "${names[@]}"; do
+            [[ "$name" != */* && -f "dist/release/$name" ]]
+            assets+=("dist/release/$name")
+          done
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # No --clobber: published release assets are immutable. A
             # re-run that would replace them fails loudly instead of
@@ -452,42 +660,104 @@ jobs:
           fi
 
   supply_chain:
-    name: Supply chain (cargo audit + vendored JS hashes)
+    name: Supply chain (SBOM contents + vendored hashes)
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Toolchain pins agree (rust-toolchain/CI/Containerfile)
-        run: python3 tools/check_toolchain_pins.py
-      - name: SBOM generator fixture tests
-        run: python3 tools/test_generate_sbom.py
-      - name: Generate SBOMs from both lockfiles
+      - name: Toolchain pins agree (every occurrence, five files)
+        run: |
+          python3 tools/check_toolchain_pins.py
+          python3 tools/test_check_toolchain_pins.py
+      - name: SBOM, package-pair and predicate gate fixture tests
+        run: |
+          python3 tools/test_generate_sbom.py
+          python3 tools/test_verify_package_pair.py
+          python3 tools/test_verify_sbom_predicate.py
+      - name: Generate and lockfile-verify SBOMs from both lockfiles
         run: |
           version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           mkdir -p dist/sbom
-          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$version" --vendored-dir src/server/dashboard_assets/vendor --output "dist/sbom/omniroute-rust-${version}.cdx.json"
-          python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock --name omniroute-gui --version "$version" --output "dist/sbom/omniroute-gui-${version}.cdx.json"
-          ls -l dist/sbom/
+          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$version" --vendored-dir src/server/dashboard_assets/vendor --font-file src/server/dashboard_assets/fonts/material-symbols-outlined.woff2 --pkgbuild packaging/arch/PKGBUILD.in --output "dist/sbom/omniroute-rust-${version}.cdx.json"
+          python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock --name omniroute-gui --version "$version" --pkgbuild packaging/arch/gui/PKGBUILD --output "dist/sbom/omniroute-gui-${version}.cdx.json"
+          python3 tools/verify_sbom_content.py "dist/sbom/omniroute-rust-${version}.cdx.json" --name omniroute-rust --version "$version" --lock Cargo.lock --vendored-dir src/server/dashboard_assets/vendor --font-file src/server/dashboard_assets/fonts/material-symbols-outlined.woff2 --pkgbuild packaging/arch/PKGBUILD.in
+          python3 tools/verify_sbom_content.py "dist/sbom/omniroute-gui-${version}.cdx.json" --name omniroute-gui --version "$version" --lock src-tauri/Cargo.lock --pkgbuild packaging/arch/gui/PKGBUILD
       - name: Upload SBOM artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sbom
-          path: dist/sbom/
+          path: |
+            dist/sbom/omniroute-rust-*.cdx.json
+            dist/sbom/omniroute-gui-*.cdx.json
           if-no-files-found: error
           retention-days: 30
       - name: Verify vendored dashboard JS against pinned hashes
         run: cd src/server/dashboard_assets/vendor && sha256sum -c SHA256SUMS
-      - name: Audit gateway dependencies
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+
+  # Direct cargo-audit, no audit-check action. The auditor is
+  # built BEFORE checkout from the pinned upstream source tarball
+  # (SHA-256 below, as recorded by Arch's cargo-audit PKGBUILD),
+  # hashed, and invoked by absolute path outside the workspace:
+  # PR code is never executed in this job, cannot replace the
+  # binary or poison PATH, and no token is handed to it. Both
+  # lockfiles are audited even if the first fails.
+  cargo_audit:
+    name: Cargo audit (both lockfiles, pinned binary)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      CARGO_AUDIT_VERSION: "0.23.0"
+      CARGO_AUDIT_SOURCE_SHA256: "9d3950c98058e14c3ee82d73632581dc12d2e0f655c270169ce95ab3bc9d0cc7"
+    steps:
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Audit Tauri shell dependencies
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Build pinned cargo-audit before checkout
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/cargo-audit-build"
+          mkdir -p "$work/bin"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "$work/cargo-audit.tar.gz" \
+            "https://github.com/RustSec/rustsec/archive/cargo-audit/v${CARGO_AUDIT_VERSION}/cargo-audit-${CARGO_AUDIT_VERSION}.tar.gz"
+          echo "$CARGO_AUDIT_SOURCE_SHA256  $work/cargo-audit.tar.gz" | sha256sum -c -
+          tar -xzf "$work/cargo-audit.tar.gz" -C "$work"
+          src="$work/rustsec-cargo-audit-v${CARGO_AUDIT_VERSION}"
+          test -f "$src/Cargo.lock"
+          # --locked against the tarball's own lockfile: dependency
+          # checksums come from upstream's committed lock, and no
+          # cache is restored into this job.
+          CARGO_TARGET_DIR="$work/target" cargo build --release --locked \
+            --manifest-path "$src/Cargo.toml" -p cargo-audit
+          install -m 755 "$work/target/release/cargo-audit" "$work/bin/cargo-audit"
+          [[ "$("$work/bin/cargo-audit" --version)" == "cargo-audit $CARGO_AUDIT_VERSION" ]]
+          sha256sum "$work/bin/cargo-audit" > "$work/bin/cargo-audit.sha256"
+          cat "$work/bin/cargo-audit.sha256"
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: src-tauri
+          persist-credentials: false
+      - name: Audit gateway lockfile
+        working-directory: ${{ runner.temp }}
+        run: |
+          bin="$RUNNER_TEMP/cargo-audit-build/bin/cargo-audit"
+          sha256sum -c "$RUNNER_TEMP/cargo-audit-build/bin/cargo-audit.sha256"
+          test -s "$GITHUB_WORKSPACE/Cargo.lock"
+          PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            "$bin" audit --file "$GITHUB_WORKSPACE/Cargo.lock"
+      - name: Audit Tauri shell lockfile
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: |
+          bin="$RUNNER_TEMP/cargo-audit-build/bin/cargo-audit"
+          sha256sum -c "$RUNNER_TEMP/cargo-audit-build/bin/cargo-audit.sha256"
+          test -s "$GITHUB_WORKSPACE/src-tauri/Cargo.lock"
+          PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            "$bin" audit --file "$GITHUB_WORKSPACE/src-tauri/Cargo.lock"

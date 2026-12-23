@@ -895,6 +895,36 @@ pub fn warm_sessions_for(provider: &str) -> Vec<String> {
     with_session_store(|store| store.file.warm.get(&lane).cloned().unwrap_or_default())
 }
 
+/// Every session id the store holds (warm sets of all lanes,
+/// conversation-memo ids, and warm-refusal keys — a refused id is
+/// still replayable lane identity until evicted), whatever their
+/// shape. Secret redaction seeds these as known secrets: a
+/// non-official-shape warm id is
+/// still replayable lane identity.
+pub fn all_session_ids() -> Vec<String> {
+    with_session_store(|store| {
+        let mut ids: Vec<String> = store
+            .file
+            .warm
+            .values()
+            .flat_map(|sessions| sessions.iter().cloned())
+            .chain(store.file.memo.values().map(|entry| entry.session.clone()))
+            // Refused warm ids are still replayable lane identity;
+            // omitting them left them unseeded/unmasked.
+            .chain(
+                store
+                    .file
+                    .warm_refusals
+                    .values()
+                    .flat_map(|lane| lane.keys().cloned()),
+            )
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    })
+}
+
 /// Is `session` one the upstream already accepted on this lane?
 pub fn is_warm_session(provider: &str, session: &str) -> bool {
     let lane = warm_lane(provider);
@@ -1103,7 +1133,21 @@ pub fn session_runtime() -> SessionRuntime {
 /// upstream already accepts instead of minting a fresh (refused) one per
 /// conversation.
 pub fn bootstrap_sessions(data_dir: &std::path::Path, file_name: &str) -> usize {
-    let path = data_dir.join(file_name);
+    // The memo path is validated exactly as backup/restore
+    // validates it: a custom name colliding with (or hardlinked
+    // to) a tracked/never-export document must not be read as the
+    // memo, and the writer below must not write over it.
+    let path = match crate::server::backup::session_document_path(
+        data_dir,
+        Some(file_name),
+    ) {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::warn!(%error, "opencode free lane: session memo file refused; starting empty");
+            reset_sessions();
+            return 0;
+        }
+    };
     let Ok(text) = std::fs::read_to_string(&path) else {
         // Missing file after a restore deleted it: clear the live
         // store too, or the saver rewrites the pre-restore sessions.
@@ -1113,6 +1157,8 @@ pub fn bootstrap_sessions(data_dir: &std::path::Path, file_name: &str) -> usize 
     let Ok(file) = serde_json::from_str::<SessionFile>(&text) else {
         // Quarantine: starting empty is right, but the next save
         // would overwrite the corrupt bytes with no copy left.
+        // Clear the live store too: retaining pre-restore sessions
+        // would resurrect them on the next save.
         let quarantined = if crate::read_only_mode() {
             None
         } else {
@@ -1123,6 +1169,7 @@ pub fn bootstrap_sessions(data_dir: &std::path::Path, file_name: &str) -> usize 
             quarantined = quarantined.as_ref().map(|q| q.display().to_string()),
             "opencode free lane: session memo file is corrupt; quarantined, starting empty"
         );
+        reset_sessions();
         return 0;
     };
     let count = file.memo.len();
@@ -1140,13 +1187,45 @@ pub fn save_sessions_disk(data_dir: &std::path::Path, file_name: &str) -> std::i
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // A restore + reload owns the memo file: skip rather than
+    // land a pre-restore snapshot over it. Dirty stays set; the
+    // next saver tick snapshots the reloaded store.
+    let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "session memo save skipped: backup restore in progress",
+        ));
+    };
+    // Validate the custom memo path here, not only in
+    // backup/restore: this writer used to join the raw configured
+    // name onto the data dir, so `../settings.json` (or a hardlink
+    // to a tracked document) was written over every saver tick.
+    let path = crate::server::backup::session_document_path(data_dir, Some(file_name))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let file = with_session_store(|store| {
         store.dirty = false;
         store.file.clone()
     });
     let result: std::io::Result<()> = (|| {
         std::fs::create_dir_all(data_dir)?;
-        let path = data_dir.join(file_name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Re-validate immediately before the write: the name check
+        // above and the rename are not atomic, and a symlink or
+        // hardlink swapped in between must not redirect the memo
+        // onto a tracked document. (The rename itself replaces a
+        // symlink/hardlink entry rather than following it; the
+        // parent components are the remaining surface.)
+        let rechecked =
+            crate::server::backup::session_document_path(data_dir, Some(file_name))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        if rechecked != path {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "session memo path changed during save; refusing",
+            ));
+        }
         let bytes = serde_json::to_vec(&file).map_err(std::io::Error::other)?;
         crate::write_atomic_private(&path, &bytes)
     })();
@@ -2047,8 +2126,26 @@ pub async fn refresh(client: &reqwest::Client, base: &str) -> Result<usize, Stri
 /// Load the on-disk roster so a cold boot answers instantly; the network
 /// refresh then replaces it (stale-while-revalidate).
 pub fn bootstrap(data_dir: &std::path::Path) -> usize {
+    // Missing/corrupt after a restore deleted or replaced the
+    // roster: clear the persisted fields from live state too, or
+    // the next save_disk rewrites the pre-restore roster. Runtime
+    // counters and the consent gate are not persisted and stay.
+    fn clear_persisted() {
+        write_state(|state| {
+            state.live.clear();
+            state.live_at_ms = 0;
+            state.live_error.clear();
+            state.denials.clear();
+            state.verified.clear();
+            state.first_seen.clear();
+            state.lane_gate_until_ms = 0;
+        });
+    }
     let path = data_dir.join(CACHE_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else { return 0 };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        clear_persisted();
+        return 0;
+    };
     let Ok(cache) = serde_json::from_str::<CacheFile>(&text) else {
         if !crate::read_only_mode() {
             match crate::quarantine_corrupt_file(&path) {
@@ -2062,14 +2159,15 @@ pub fn bootstrap(data_dir: &std::path::Path) -> usize {
                 ),
             }
         }
+        clear_persisted();
         return 0;
     };
     let count = cache.live.len();
     write_state(|state| {
-        if !cache.live.is_empty() {
-            state.live = cache.live.into_iter().collect();
-            state.live_at_ms = cache.live_at_ms;
-        }
+        // Unconditional: an empty restored roster is empty, not
+        // "keep whatever was live before the restore".
+        state.live = cache.live.into_iter().collect();
+        state.live_at_ms = cache.live_at_ms;
         state.denials = cache.denials;
         state.verified = cache.verified;
         state.first_seen = cache.first_seen;
@@ -2081,6 +2179,14 @@ pub fn bootstrap(data_dir: &std::path::Path) -> usize {
 
 /// Persist the roster (temp file + rename, so a crash never truncates it).
 pub fn save_disk(data_dir: &std::path::Path) -> std::io::Result<()> {
+    // A restore + reload owns opencode-free.json: skip rather
+    // than land a pre-restore roster over it.
+    let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "roster save skipped: backup restore in progress",
+        ));
+    };
     let state = snapshot();
     let cache = CacheFile {
         live_at_ms: state.live_at_ms,
@@ -3629,6 +3735,12 @@ mod tests {
         // One refusal is not enough to discard a session that may still work.
         note_warm_session_refused("opencode-zen", &dead);
         assert!(is_warm_session("opencode-zen", &dead), "one refusal keeps it");
+        // Refusal keys seed redaction too, even for an id that is
+        // in no warm set and no memo.
+        let orphan = valid_session(9);
+        note_warm_session_refused("opencode-zen", &orphan);
+        assert!(all_session_ids().contains(&orphan));
+        assert!(all_session_ids().contains(&dead));
         assert_eq!(
             warm_session_candidates("opencode-zen").first().map(String::as_str),
             Some(dead.as_str()),
@@ -3780,4 +3892,31 @@ mod tests {
         assert_eq!(runtime.new_session_refusals, 1);
     }
 
+    #[test]
+    fn bootstrap_clears_live_state_when_the_file_is_gone_or_corrupt() {
+        let _guard = serial();
+        // Roster: missing file (restore deleted it) clears live.
+        install_live(vec!["big-pickle".to_string()]);
+        assert!(!snapshot().live.is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(bootstrap(dir.path()), 0);
+        assert!(snapshot().live.is_empty(), "pre-restore roster retained");
+        // Memo: corrupt file clears live sessions.
+        note_session_success("opencode", "ses_livecanary123");
+        assert!(is_warm_session("opencode", "ses_livecanary123"));
+        std::fs::write(dir.path().join(SESSION_FILE), "{not json").unwrap();
+        assert_eq!(bootstrap_sessions(dir.path(), SESSION_FILE), 0);
+        assert!(
+            !is_warm_session("opencode", "ses_livecanary123"),
+            "pre-restore warm session retained after corrupt memo"
+        );
+        // all_session_ids includes warm_refusals keys.
+        note_session_success("opencode", "ses_refusedcanary");
+        note_warm_session_refused("opencode", "ses_refusedcanary");
+        assert!(
+            all_session_ids().contains(&"ses_refusedcanary".to_string()),
+            "warm_refusals id must be seeded/masked as a known secret"
+        );
+        reset_sessions();
+    }
 }
