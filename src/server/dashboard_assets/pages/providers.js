@@ -1120,7 +1120,7 @@
             : html`<span class="ui-small ui-muted">${oi.enabled
                 ? 'On by your choice. Prompts you route to its models go to OpenCode Zen under its free terms.'
                 : 'Off by your choice. No free-lane traffic is sent.'}</span>`}
-          ${ceiling != null ? html`<span class="ui-small ui-muted">Daily cap ${ceiling}/day${budget.dailyLimitPerAccount != null ? ' per account' : ''} is
+          ${ceiling != null ? html`<span class="ui-small ui-muted">Daily cap ${ceiling}/day${budget.dailyLimitPerAccount != null ? ' per account' : ''} is${' '}
               <b>our local ceiling</b> to stay inside the free terms — not an upstream
               quota reading, so no upstream percentage is shown.</span>` : null}
           ${status === 'stale' ? html`<span class="ui-small ui-muted">Model list is stale
