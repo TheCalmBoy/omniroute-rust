@@ -1890,14 +1890,14 @@ pub async fn provider_connection_extras_put(
     // same as any other mutation of that connection.
     let internal_conn = crate::server::admin::connection_dial_is_internal(&state, &conn);
     let current_extras = state.provider_connections.extras(&id);
-    if internal_conn
+    if (internal_conn || conn.free_lane_account)
         && (extras.headers != current_extras.headers
             || extras.timeout_ms != current_extras.timeout_ms)
     {
         if let Err(e) = crate::server::auth::require_not_admin_key(
             &state,
             &headers,
-            "changing headers or timeout on an internal provider endpoint",
+            "changing headers or timeout on an internal or free-lane provider endpoint",
         ) {
             return e.into();
         }

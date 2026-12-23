@@ -764,6 +764,70 @@ fn pool_id(pool_key: &str, connection_id: &str) -> String {
     format!("free-{}-{conn}", pool.trim_matches('-'))
 }
 
+/// What one onboarding quota write installed in one pool, captured
+/// at write time so rollback undoes exactly that — never a
+/// pre-existing membership, never a pre-existing (even empty) pool.
+#[derive(Clone, Debug)]
+struct PoolInstall {
+    id: String,
+    pool_existed: bool,
+    prior_member: Option<PoolMember>,
+    installed_member: PoolMember,
+    overwritten_limits: Option<(LimitSet, LimitSet)>,
+    /// Snapshot of a pool this add created, so rollback drops it
+    /// only while it still stands as installed.
+    installed_pool: Option<QuotaPool>,
+}
+
+/// Undo one onboarding quota install from a document that has since
+/// been concurrently edited: remove only the account limits and
+/// pool membership/limits this add installed, only while they still
+/// stand as installed. A pool this add created is dropped only if
+/// it is now empty; a pre-existing pool (empty or not) stays.
+fn undo_quota_install(
+    mut doc: QuotaLimits,
+    planned_id: &str,
+    installed_account: Option<&LimitSet>,
+    prior_account: &Option<LimitSet>,
+    installs: &[PoolInstall],
+) -> QuotaLimits {
+    if installed_account.is_some_and(|installed| doc.accounts.get(planned_id) == Some(installed)) {
+        match prior_account {
+            Some(prior) => {
+                doc.accounts.insert(planned_id.to_string(), prior.clone());
+            }
+            None => {
+                doc.accounts.remove(planned_id);
+            }
+        }
+    }
+    for install in installs {
+        if let Some(pool) = doc.pools.iter_mut().find(|p| p.id == install.id) {
+            if install.prior_member.is_none() {
+                pool.members.retain(|m| m != &install.installed_member);
+            }
+            if let Some((prior_limits, installed_limits)) = &install.overwritten_limits {
+                if pool.limits == *installed_limits {
+                    pool.limits = prior_limits.clone();
+                }
+            }
+        }
+    }
+    doc.pools.retain(|pool| {
+        !pool.members.is_empty()
+            || !installs.iter().any(|i| {
+                i.id == pool.id
+                    && !i.pool_existed
+                    && i.installed_pool.as_ref().is_some_and(|installed| {
+                        let mut expected = installed.clone();
+                        expected.members.clear();
+                        *pool == expected
+                    })
+            })
+    });
+    doc
+}
+
 fn limit_json(set: &LimitSet) -> Value {
     let mut value = serde_json::to_value(set).unwrap_or_else(|_| json!({}));
     if let Some(obj) = value.as_object_mut() {
@@ -1714,19 +1778,18 @@ async fn run(
     // never be resurrected or clobbered by a failed add. Every
     // restore below is conditional on current == installed.
     // (base doc, installed doc, prior account limits,
-    //  overwritten pools: id, prior limits, installed limits)
+    //  installed account limits if actually written, pool installs)
     type WrittenQuota = (
         QuotaLimits,
         QuotaLimits,
         Option<LimitSet>,
-        Vec<(String, LimitSet, LimitSet)>,
+        Option<LimitSet>,
+        Vec<PoolInstall>,
     );
-    let written_quota: std::cell::RefCell<Option<WrittenQuota>> =
-        std::cell::RefCell::new(None);
+    let written_quota: std::cell::RefCell<Option<WrittenQuota>> = std::cell::RefCell::new(None);
     let installed_conn: std::cell::RefCell<Option<ProviderConnection>> =
         std::cell::RefCell::new(None);
-    let installed_combo: std::cell::RefCell<Option<ManagedCombo>> =
-        std::cell::RefCell::new(None);
+    let installed_combo: std::cell::RefCell<Option<ManagedCombo>> = std::cell::RefCell::new(None);
     // (prior entry at write-time reload, installed entry)
     let installed_provenance: std::cell::RefCell<
         Option<(Option<ProvenanceEntry>, ProvenanceEntry)>,
@@ -1750,7 +1813,7 @@ async fn run(
                 tracing::warn!(error = %e, "onboarding rollback could not restore the prior combo");
             }
         }
-        if let Some((base, written, prior_account, overwritten)) =
+        if let Some((base, written, prior_account, installed_account, overwritten)) =
             written_quota.borrow().as_ref()
         {
             let _update = state.quota.lock_limits_update();
@@ -1759,35 +1822,14 @@ async fn run(
                 base.clone()
             } else {
                 // A concurrent edit landed after ours: remove only
-                // what this add contributed, keep the rest, and
-                // restore overwritten limits only where ours stand.
-                let mut doc = current;
-                if doc.accounts.get(&planned_id) == Some(&plan.account) {
-                    match prior_account {
-                        Some(prior) => {
-                            doc.accounts.insert(planned_id.clone(), prior.clone());
-                        }
-                        None => {
-                            doc.accounts.remove(&planned_id);
-                        }
-                    }
-                }
-                for (pool_key, _) in &plan.pools {
-                    let id = pool_id(pool_key, &planned_id);
-                    if let Some(pool) = doc.pools.iter_mut().find(|p| p.id == id) {
-                        pool.members.retain(|m| m.connection_id != planned_id);
-                        if let Some((_, prior_limits, installed_limits)) =
-                            overwritten.iter().find(|(pid, _, _)| pid == &id)
-                        {
-                            if pool.limits == *installed_limits {
-                                pool.limits = prior_limits.clone();
-                            }
-                        }
-                    }
-                }
-                doc.pools.retain(|p| !p.members.is_empty()
-                    || !plan.pools.iter().any(|(k, _)| pool_id(k, &planned_id) == p.id));
-                doc
+                // what this add contributed, keep the rest.
+                undo_quota_install(
+                    current,
+                    &planned_id,
+                    installed_account.as_ref(),
+                    prior_account,
+                    overwritten,
+                )
             };
             if restored.save(&state.config.data_dir).is_ok() {
                 state.quota.set_limits(restored);
@@ -2058,63 +2100,82 @@ async fn run(
         let base_quota: QuotaLimits = state.quota.limits();
         let mut doc: QuotaLimits = base_quota.clone();
         let prior_account = doc.accounts.get(&planned_id).cloned();
-        let mut overwritten_pools: Vec<(String, LimitSet, LimitSet)> = Vec::new();
-        if !plan.account.is_empty()
+        let mut overwritten_pools: Vec<PoolInstall> = Vec::new();
+        let installed_account = if !plan.account.is_empty()
             && (req.quota_overwrite || !doc.accounts.contains_key(&planned_id))
         {
-            doc.accounts.insert(planned_id.clone(), plan.account.clone());
-        }
+            doc.accounts
+                .insert(planned_id.clone(), plan.account.clone());
+            Some(plan.account.clone())
+        } else {
+            None
+        };
         for (pool_key, set) in &plan.pools {
             let id = pool_id(pool_key, &planned_id);
+            let installed_member = PoolMember {
+                provider: Some(connection_provider.clone()),
+                connection_id: planned_id.clone(),
+            };
             match doc.pools.iter_mut().find(|p| p.id == id) {
                 Some(existing) => {
-                    if req.quota_overwrite {
-                        overwritten_pools.push((
-                            id.clone(),
-                            existing.limits.clone(),
-                            set.clone(),
-                        ));
-                        existing.limits = set.clone();
-                    }
-                    if !existing
+                    let prior_member = existing
                         .members
                         .iter()
-                        .any(|m| m.connection_id == planned_id)
-                    {
-                        existing.members.push(PoolMember {
-                            provider: Some(connection_provider.clone()),
-                            connection_id: planned_id.clone(),
-                        });
+                        .find(|m| m.connection_id == planned_id)
+                        .cloned();
+                    let overwritten_limits = if req.quota_overwrite {
+                        let prior = existing.limits.clone();
+                        existing.limits = set.clone();
+                        Some((prior, set.clone()))
+                    } else {
+                        None
+                    };
+                    overwritten_pools.push(PoolInstall {
+                        id: id.clone(),
+                        pool_existed: true,
+                        prior_member: prior_member.clone(),
+                        installed_member: installed_member.clone(),
+                        overwritten_limits,
+                        installed_pool: None,
+                    });
+                    if prior_member.is_none() {
+                        existing.members.push(installed_member);
                     }
                 }
-                None => doc.pools.push(QuotaPool {
-                    id,
-                    name: format!("{} free pool ({pool_key})", provider.name)
-                        .chars()
-                        .take(120)
-                        .collect(),
-                    members: vec![PoolMember {
-                        provider: Some(connection_provider.clone()),
-                        connection_id: planned_id.clone(),
-                    }],
-                    limits: set.clone(),
-                    enabled: true,
-                }),
+                None => {
+                    let pool = QuotaPool {
+                        id: id.clone(),
+                        name: format!("{} free pool ({pool_key})", provider.name)
+                            .chars()
+                            .take(120)
+                            .collect(),
+                        members: vec![installed_member.clone()],
+                        limits: set.clone(),
+                        enabled: true,
+                    };
+                    overwritten_pools.push(PoolInstall {
+                        id,
+                        pool_existed: false,
+                        prior_member: None,
+                        installed_member,
+                        overwritten_limits: None,
+                        installed_pool: Some(pool.clone()),
+                    });
+                    doc.pools.push(pool);
+                }
             }
         }
-        let quota_result = doc
-            .validate()
-            .map_err(|e| (400, e))
-            .and_then(|()| {
-                doc.save(&state.config.data_dir)
-                    .map_err(|e| (500, format!("could not write quota limits: {e}")))
-            });
+        let quota_result = doc.validate().map_err(|e| (400, e)).and_then(|()| {
+            doc.save(&state.config.data_dir)
+                .map_err(|e| (500, format!("could not write quota limits: {e}")))
+        });
         match quota_result {
             Ok(()) => {
                 *written_quota.borrow_mut() = Some((
                     base_quota.clone(),
                     doc.clone(),
                     prior_account,
+                    installed_account,
                     overwritten_pools,
                 ));
                 state.quota.set_limits(doc);
@@ -2347,10 +2408,90 @@ mod tests {
                 provider: Some("openrouter".into()),
                 connection_id: "conn-abc123".into(),
             }],
-            limits: LimitSet { rpm: Some(20), ..Default::default() },
+            limits: LimitSet {
+                rpm: Some(20),
+                ..Default::default()
+            },
             enabled: true,
         };
         assert!(pool.validate().is_ok());
+    }
+
+    #[test]
+    fn quota_rollback_preserves_prior_pool_membership_and_empty_pool() {
+        let member = PoolMember {
+            provider: Some("prov".into()),
+            connection_id: "conn-1".into(),
+        };
+        let other = PoolMember {
+            provider: Some("prov".into()),
+            connection_id: "conn-2".into(),
+        };
+        let install = |id: &str, existed: bool, prior: Option<PoolMember>| PoolInstall {
+            id: id.into(),
+            pool_existed: existed,
+            prior_member: prior,
+            installed_member: member.clone(),
+            overwritten_limits: None,
+            installed_pool: (!existed).then(|| QuotaPool {
+                id: id.into(),
+                name: String::new(),
+                members: vec![member.clone()],
+                limits: LimitSet::default(),
+                enabled: true,
+            }),
+        };
+        // Concurrent doc: pre-existing membership pool, pre-existing
+        // empty pool we filled, pool we created, pool we created
+        // that a concurrent edit also joined.
+        let doc = QuotaLimits {
+            pools: vec![
+                QuotaPool {
+                    id: "prior-member".into(),
+                    name: String::new(),
+                    members: vec![member.clone()],
+                    limits: LimitSet::default(),
+                    enabled: true,
+                },
+                QuotaPool {
+                    id: "prior-empty".into(),
+                    name: String::new(),
+                    members: vec![member.clone()],
+                    limits: LimitSet::default(),
+                    enabled: true,
+                },
+                QuotaPool {
+                    id: "created".into(),
+                    name: String::new(),
+                    members: vec![member.clone()],
+                    limits: LimitSet::default(),
+                    enabled: true,
+                },
+                QuotaPool {
+                    id: "created-joined".into(),
+                    name: String::new(),
+                    members: vec![member.clone(), other.clone()],
+                    limits: LimitSet::default(),
+                    enabled: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let installs = vec![
+            install("prior-member", true, Some(member.clone())),
+            install("prior-empty", true, None),
+            install("created", false, None),
+            install("created-joined", false, None),
+        ];
+        let restored = undo_quota_install(doc, "conn-1", None, &None, &installs);
+        let ids: Vec<&str> = restored.pools.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["prior-member", "prior-empty", "created-joined"]);
+        assert_eq!(restored.pools[0].members, vec![member]);
+        assert!(
+            restored.pools[1].members.is_empty(),
+            "prior empty pool kept"
+        );
+        assert_eq!(restored.pools[2].members, vec![other]);
     }
 
     #[test]
@@ -2358,7 +2499,10 @@ mod tests {
         assert_eq!(classify_probe(Some(200), false), ProbeStatus::Verified);
         assert_eq!(classify_probe(Some(200), true), ProbeStatus::Failed);
         assert_eq!(classify_probe(Some(429), false), ProbeStatus::QuotaBlocked);
-        assert_eq!(classify_probe(Some(402), false), ProbeStatus::PaymentRequired);
+        assert_eq!(
+            classify_probe(Some(402), false),
+            ProbeStatus::PaymentRequired
+        );
         assert_eq!(classify_probe(Some(401), false), ProbeStatus::AuthFailed);
         assert_eq!(classify_probe(Some(404), false), ProbeStatus::Failed);
         assert_eq!(classify_probe(None, false), ProbeStatus::Failed);

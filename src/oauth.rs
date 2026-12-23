@@ -316,6 +316,11 @@ struct PendingFlow {
     scope: Option<String>,
     audience: Option<String>,
     expires_at_ms: u64,
+    /// Connection was designated/internal when the flow was minted
+    /// (so only an operator/master could have started it). If it
+    /// becomes so mid-flow, an admin-started flow must not complete
+    /// against the new boundary.
+    operator_tier_at_start: bool,
 }
 
 /// What `start_sign_in` hands the dashboard: open `authorize_url` in
@@ -420,6 +425,8 @@ impl OAuthRuntime {
                 scope: resolved.scope,
                 audience: resolved.audience,
                 expires_at_ms,
+                operator_tier_at_start: conn.free_lane_account
+                    || crate::server::admin::connection_dial_is_internal(state, &conn),
             },
         );
         Ok(SignInStart {
@@ -630,6 +637,15 @@ impl OAuthRuntime {
             .provider_connections
             .get(&flow.connection_id)
             .ok_or_else(|| ApiError::new(404, "OAuth connection no longer exists"))?;
+        if !flow.operator_tier_at_start
+            && (conn.free_lane_account
+                || crate::server::admin::connection_dial_is_internal(state, &conn))
+        {
+            return Err(ApiError::new(
+                403,
+                "connection became operator-tier during sign-in; start sign-in again as operator",
+            ));
+        }
         crate::server::providers_admin::validate_base_url(
             &flow.token_url,
             conn.token_ssrf_policy(),
@@ -727,7 +743,26 @@ impl OAuthRuntime {
             oauth.id_token = Some(id_token.to_string());
         }
         oauth.expires_at = Some(token_expiry_ms(&tokens, now_ms()));
-        match state.provider_connections.update_oauth(&flow.connection_id, oauth) {
+        // Recheck under the gate lock, serialized against the
+        // designation/retarget writes: a transition during the
+        // token dispatch must not land the replacement.
+        let _gate = crate::server::admin::gate_apply_lock();
+        if !flow.operator_tier_at_start {
+            if let Some(now_conn) = state.provider_connections.get(&flow.connection_id) {
+                if now_conn.free_lane_account
+                    || crate::server::admin::connection_dial_is_internal(state, &now_conn)
+                {
+                    return Err(ApiError::new(
+                        403,
+                        "connection became operator-tier during sign-in; start sign-in again as operator",
+                    ));
+                }
+            }
+        }
+        match state
+            .provider_connections
+            .update_oauth(&flow.connection_id, oauth)
+        {
             Ok(true) => Ok(SignInComplete {
                 connection_id: flow.connection_id,
                 provider: conn.provider,

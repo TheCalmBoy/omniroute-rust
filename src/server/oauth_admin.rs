@@ -29,7 +29,9 @@ fn connection_id_of(body: &Value) -> Result<String, ApiError> {
 /// OAuth start/complete dial the token endpoint and replace stored
 /// tokens: on an internal-effective connection that is operator/
 /// master tier, same as any other internal mutation. An admin key
-/// must not drive sign-in against a loopback token endpoint.
+/// must not drive sign-in against a loopback token endpoint. The
+/// same holds for a designated free-lane account, public or not:
+/// replacing its tokens is the identity swap PATCH refuses.
 #[allow(clippy::result_large_err)]
 fn internal_oauth_gate(
     state: &Arc<AppState>,
@@ -38,6 +40,13 @@ fn internal_oauth_gate(
 ) -> Result<(), ApiError> {
     if let Some(conn) = state.provider_connections.get(connection_id) {
         crate::server::admin::internal_connection_mutation_gate(state, headers, &conn)?;
+        if conn.free_lane_account {
+            crate::server::auth::require_not_admin_key(
+                state,
+                headers,
+                "replacing the tokens of a free-lane account",
+            )?;
+        }
     }
     Ok(())
 }
@@ -61,6 +70,10 @@ pub async fn oauth_start(
         Ok(id) => id,
         Err(e) => return e.into(),
     };
+    // Gate + mint atomically: a designation landing between the
+    // check and the pending-flow snapshot would otherwise let an
+    // admin-started flow complete against a designated row.
+    let _gate = crate::server::admin::gate_apply_lock();
     if let Err(e) = internal_oauth_gate(&state, &headers, &connection_id) {
         return e.into();
     }

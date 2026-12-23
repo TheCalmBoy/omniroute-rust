@@ -2142,8 +2142,10 @@ pub(crate) fn free_lane_designation_gate(
     let enables_designated = after.free_lane_account
         && after.enabled
         && !before.is_some_and(|b| b.free_lane_account && b.enabled);
+    // Identity judged even when the same write undesignates:
+    // undesignate-alone is tightening, undesignate+retarget is a
+    // delete-equivalent swap of the operator's lane account.
     let identity_mutated = was_designated
-        && after.free_lane_account
         && before.is_some_and(|b| {
             b.provider != after.provider
                 || b.api_key != after.api_key
@@ -2153,14 +2155,45 @@ pub(crate) fn free_lane_designation_gate(
                 || b.custom_kind != after.custom_kind
                 || b.api_type != after.api_type
                 || b.chat_path != after.chat_path
-                || serde_json::to_value(&b.oauth).ok()
-                    != serde_json::to_value(&after.oauth).ok()
+                || b.search_provider != after.search_provider
+                || b.force_responses_upstream != after.force_responses_upstream
+                || b.allow_internal != after.allow_internal
+                || b.allow_internal_token_url != after.allow_internal_token_url
+                || b.requires_plain_string_content != after.requires_plain_string_content
+                || serde_json::to_value(&b.oauth).ok() != serde_json::to_value(&after.oauth).ok()
         });
     if designates || enables_designated || identity_mutated {
         crate::server::auth::require_not_admin_key(
             state,
             headers,
             "designating, enabling or retargeting a free-lane account",
+        )?;
+    }
+    Ok(())
+}
+
+/// Rerouting egress for a designated free-lane account is the same
+/// identity move as PATCHing its `proxyUrl` (operator-tier above),
+/// whichever surface does it: distribute, account pin, provider
+/// assignment, global chain, pool-record edit, master switch, or
+/// settings egress. `provider` scopes to that provider's designated
+/// rows; `None` is any designated row.
+#[allow(clippy::result_large_err)]
+pub(crate) fn designated_reroute_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    provider: Option<&str>,
+) -> Result<(), crate::errors::ApiError> {
+    let affected = state
+        .provider_connections
+        .all_unmasked()
+        .iter()
+        .any(|conn| conn.free_lane_account && provider.is_none_or(|p| conn.provider == p));
+    if affected {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "rerouting egress for a free-lane account",
         )?;
     }
     Ok(())

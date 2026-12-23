@@ -1474,6 +1474,9 @@ pub async fn patch_settings(
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
         }
+        if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
     }
 
     if let Some(response) = free_lane_consent_gate(&state, &headers, &stored, &next) {
@@ -1645,6 +1648,9 @@ pub async fn replace_settings(
     }
     if egress_changed {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+        if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
             return e.into();
         }
     }

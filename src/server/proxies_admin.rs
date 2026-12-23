@@ -1951,6 +1951,9 @@ pub async fn proxies_enabled_put(
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
             return e.into();
         }
+        if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
         // The master switch arms/disarms every enabled pool record,
         // including an internal one serving only public connections
         // (no internal connection for the reroute gate to see).
@@ -2056,6 +2059,11 @@ pub async fn proxies_create(
     }
     if (changed || enabled_changed) && proxy_affects_internal(&state, &candidate.id) {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
+    if (changed || enabled_changed) && proxy_affects_designated(&state, &candidate.id) {
+        if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
             return e.into();
         }
     }
@@ -2304,12 +2312,53 @@ fn proxy_affects_internal(state: &Arc<crate::server::AppState>, proxy_id: &str) 
     {
         return true;
     }
-    state.proxies.account_assignments().iter().any(|(conn_id, id)| {
-        id == proxy_id
-            && conns
-                .iter()
-                .any(|conn| conn.id == *conn_id && internal(conn))
-    })
+    state
+        .proxies
+        .account_assignments()
+        .iter()
+        .any(|(conn_id, id)| {
+            id == proxy_id
+                && conns
+                    .iter()
+                    .any(|conn| conn.id == *conn_id && internal(conn))
+        })
+}
+
+/// Whether editing/deleting this pool proxy reroutes a designated
+/// free-lane account (account pin, provider assignment, or global
+/// chain) — same identity move as PATCHing its `proxyUrl`.
+fn proxy_affects_designated(state: &Arc<crate::server::AppState>, proxy_id: &str) -> bool {
+    let conns = state.provider_connections.all_unmasked();
+    let designated =
+        |conn: &crate::server::providers_admin::ProviderConnection| conn.free_lane_account;
+    let chain = state.proxies.upstream();
+    if chain.enabled && chain.proxy_id.as_deref() == Some(proxy_id) && conns.iter().any(designated)
+    {
+        return true;
+    }
+    if state
+        .proxies
+        .provider_assignments()
+        .iter()
+        .any(|(provider, id)| {
+            id == proxy_id
+                && conns
+                    .iter()
+                    .any(|conn| conn.provider == *provider && designated(conn))
+        })
+    {
+        return true;
+    }
+    state
+        .proxies
+        .account_assignments()
+        .iter()
+        .any(|(conn_id, id)| {
+            id == proxy_id
+                && conns
+                    .iter()
+                    .any(|conn| conn.id == *conn_id && designated(conn))
+        })
 }
 
 #[allow(clippy::result_large_err)]
@@ -2503,16 +2552,37 @@ pub async fn proxies_distribute(
         .collect();
     let plan = plan_distribute(&targets, &proxies, rotate);
     for assignment in &plan {
-        let current = connections
+        let target = connections
             .iter()
-            .find(|c| c.id == assignment.connection_id)
-            .and_then(|c| c.proxy_url.as_deref());
+            .find(|c| c.id == assignment.connection_id);
+        let current = target.and_then(|c| c.proxy_url.as_deref());
         if current != Some(assignment.dial_url.as_str()) {
+            if target.is_some_and(|c| c.free_lane_account) {
+                if let Err(e) = crate::server::auth::require_not_admin_key(
+                    &state,
+                    &headers,
+                    "rerouting egress for a free-lane account",
+                ) {
+                    state.audit(
+                        "proxy.distribute",
+                        "free-lane connection refused for admin key",
+                        false,
+                    );
+                    return e.into();
+                }
+            }
             if let Err(e) = crate::server::admin::internal_dial_gate(
-                &state, &headers, true, Some(&assignment.dial_url),
+                &state,
+                &headers,
+                true,
+                Some(&assignment.dial_url),
                 "assigning an internal pool proxy",
             ) {
-                state.audit("proxy.distribute", "internal proxy refused for admin key", false);
+                state.audit(
+                    "proxy.distribute",
+                    "internal proxy refused for admin key",
+                    false,
+                );
                 return e.into();
             }
         }
@@ -2656,10 +2726,13 @@ pub async fn proxies_patch(
             return e.into();
         }
     }
-    if (changed || candidate.enabled != before.enabled)
-        && proxy_affects_internal(&state, &id)
-    {
+    if (changed || candidate.enabled != before.enabled) && proxy_affects_internal(&state, &id) {
         if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
+    if (changed || candidate.enabled != before.enabled) && proxy_affects_designated(&state, &id) {
+        if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
             return e.into();
         }
     }
@@ -2695,9 +2768,19 @@ pub async fn proxies_delete(
             return e.into();
         }
     }
+    if proxy_affects_designated(&state, &id) {
+        if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
+            return e.into();
+        }
+    }
     // Deleting the internal record itself is operator-tier even when
     // it only ever served public connections.
-    if state.proxies.get(&id).as_ref().is_some_and(proxy_dial_is_internal) {
+    if state
+        .proxies
+        .get(&id)
+        .as_ref()
+        .is_some_and(proxy_dial_is_internal)
+    {
         if let Err(e) = crate::server::auth::require_not_admin_key(
             &state,
             &headers,
@@ -2853,6 +2936,9 @@ pub async fn upstream_put(
             if let Err(e) = crate::server::admin::internal_reroute_gate(&state, &headers, None) {
                 return e.into();
             }
+            if let Err(e) = crate::server::admin::designated_reroute_gate(&state, &headers, None) {
+                return e.into();
+            }
             if cur
                 .and_then(|id| state.proxies.get(id))
                 .as_ref()
@@ -2922,6 +3008,9 @@ pub async fn provider_proxy_put(
     Path(provider): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
+    // The store trims before writing: judge the trimmed identity,
+    // or a padded path slips the gates and writes the real row.
+    let provider = provider.trim().to_string();
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
@@ -2946,6 +3035,11 @@ pub async fn provider_proxy_put(
     if proxy_id.as_deref() != state.proxies.provider_proxy(&provider).as_deref() {
         if let Err(e) =
             crate::server::admin::internal_reroute_gate(&state, &headers, Some(&provider))
+        {
+            return e.into();
+        }
+        if let Err(e) =
+            crate::server::admin::designated_reroute_gate(&state, &headers, Some(&provider))
         {
             return e.into();
         }
@@ -3027,6 +3121,7 @@ pub async fn account_proxy_put(
     Path(connection_id): Path<String>,
     body: axum::body::Bytes,
 ) -> Response {
+    let connection_id = connection_id.trim().to_string();
     if let Some(response) = require_management_or_reply(&state, &headers) {
         return response;
     }
@@ -3048,6 +3143,17 @@ pub async fn account_proxy_put(
                 crate::server::admin::internal_connection_mutation_gate(&state, &headers, &conn)
             {
                 return e.into();
+            }
+            if conn.free_lane_account
+                && proxy_id.as_deref() != state.proxies.account_proxy(&connection_id).as_deref()
+            {
+                if let Err(e) = crate::server::auth::require_not_admin_key(
+                    &state,
+                    &headers,
+                    "rerouting egress for a free-lane account",
+                ) {
+                    return e.into();
+                }
             }
         }
         // Assigning a pin to a connection that does not exist yet

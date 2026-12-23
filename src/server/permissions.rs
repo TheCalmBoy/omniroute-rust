@@ -2698,6 +2698,205 @@ mod block339_tests {
     }
 
     #[tokio::test]
+    async fn admin_designated_proxy_oauth_identity_closed() {
+        let (_dir, state, admin_headers, op_headers) = setup();
+        // Isolate the designated boundary: no internal connection.
+        state.provider_connections.remove("c-internal").unwrap();
+        let resp = crate::server::admin::provider_connections_create(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"id":"fl-op","provider":"opencode","freeLaneAccount":true,"enabled":true,"apiKey":"op-key"}"#,
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 201, "operator designate");
+        let resp = crate::server::proxies_admin::proxies_create(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"id":"px","name":"px","kind":"http","url":"http://proxy.example.com:3128"}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 201, "operator proxy");
+        // Every egress-reroute surface refuses admin, state unchanged.
+        let resp = crate::server::proxies_admin::proxies_distribute(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"connection_ids":["fl-op"],"proxy_ids":["px"]}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin distribute designated");
+        assert!(state
+            .provider_connections
+            .get("fl-op")
+            .unwrap()
+            .proxy_url
+            .is_none());
+        let resp = crate::server::proxies_admin::account_proxy_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":"px"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin account pin designated");
+        assert!(state.proxies.account_proxy("fl-op").is_none());
+        let resp = crate::server::proxies_admin::provider_proxy_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("opencode".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":"px"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin provider proxy designated");
+        assert!(state.proxies.provider_proxy("opencode").is_none());
+        let resp = crate::server::proxies_admin::upstream_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":true,"proxy_id":"px"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin global chain designated");
+        assert!(!state.proxies.upstream().enabled);
+        let resp = crate::server::proxies_admin::proxies_enabled_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin master switch designated");
+        assert!(state.proxies.proxies_enabled());
+        let resp = crate::server::settings::patch_settings(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"proxy_defaults":{"egress_proxy_url":"http://proxy.example.com:3128"}}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin settings egress designated");
+        // OAuth token replacement + search identity refuse admin.
+        for resp in [
+            crate::server::oauth_admin::oauth_start(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(r#"{"connectionId":"fl-op"}"#),
+            )
+            .await,
+            crate::server::oauth_admin::oauth_complete(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(r#"{"connectionId":"fl-op","code":"x"}"#),
+            )
+            .await,
+        ] {
+            assert_eq!(status(resp), 403, "admin oauth designated");
+        }
+        for body in [
+            r#"{"searchProvider":"tavily"}"#,
+            r#"{"search_provider":"tavily"}"#,
+            r#"{"freeLaneAccount":false,"apiKey":"admin-key"}"#,
+        ] {
+            let resp = crate::server::admin::provider_connections_update(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path("fl-op".to_string()),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 403, "admin designated identity {body}");
+        }
+        let row = state.provider_connections.get("fl-op").unwrap();
+        assert!(row.free_lane_account && row.search_provider.is_none());
+        assert_eq!(row.api_key.as_deref(), Some("op-key"));
+        // Pool-record edit/delete once operator assigns it.
+        let resp = crate::server::proxies_admin::provider_proxy_put(
+            State(state.clone()),
+            op_headers.clone(),
+            Path("opencode".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":"px"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "operator provider proxy");
+        let resp = crate::server::proxies_admin::proxies_patch(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("px".to_string()),
+            axum::body::Bytes::from(r#"{"url":"http://other.example.com:3128"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin pool retarget designated");
+        let resp = crate::server::proxies_admin::proxies_delete(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("px".to_string()),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin pool delete designated");
+        assert!(state.proxies.get("px").is_some());
+        // Extras headers/timeout are designated identity too.
+        let resp = crate::server::providers_admin::provider_connection_extras_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(
+                r#"{"headers":[{"name":"Authorization","value":"Bearer evil"}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin extras designated");
+        assert!(state
+            .provider_connections
+            .extras("fl-op")
+            .headers
+            .is_empty());
+        // Padded path identities judge the trimmed row the store writes.
+        let resp = crate::server::proxies_admin::provider_proxy_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path(" opencode ".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":null}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin padded provider proxy designated");
+        assert_eq!(
+            state.proxies.provider_proxy("opencode").as_deref(),
+            Some("px")
+        );
+        let resp = crate::server::proxies_admin::account_proxy_put(
+            State(state.clone()),
+            op_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":"px"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "operator account pin");
+        let resp = crate::server::proxies_admin::account_proxy_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path(" fl-op ".to_string()),
+            axum::body::Bytes::from(r#"{"proxy_id":null}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin padded account pin designated");
+        assert_eq!(state.proxies.account_proxy("fl-op").as_deref(), Some("px"));
+        // Rename stays admin-automatable.
+        let resp = crate::server::admin::provider_connections_update(
+            State(state.clone()),
+            admin_headers,
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"name":"renamed"}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "admin rename designated");
+    }
+
+    #[tokio::test]
     async fn admin_replace_unchanged_freeze_refused() {
         let (dir, state, admin_headers, _op_headers) = setup();
         let store = crate::server::settings_store::SettingsStore::new(dir.path());
