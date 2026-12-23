@@ -3082,6 +3082,180 @@ mod block339_tests {
     }
 
     #[tokio::test]
+    async fn admin_import_rename_designated_or_noop_internal_spawns_no_sync() {
+        // Counting mock upstream: a spawned immediate sync dials
+        // /models with the row's credentials and rewrites its roster,
+        // the same surface manual sync-models gates operator-tier.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = hits2.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("").to_string();
+                    hits.lock().unwrap().push(path);
+                    let body = r#"{"data":[]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf())).config;
+        cfg.provider_sync_auto_update = true;
+        let state = Arc::new(AppState::build(cfg));
+        let admin = state
+            .api_keys
+            .try_create(
+                "automation",
+                "admin",
+                None,
+                vec![],
+                vec![],
+                false,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .unwrap();
+        let mut admin_headers = HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        let token = state.auth.login("CHANGEME").unwrap();
+        let mut op_headers = HeaderMap::new();
+        op_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        let base = format!("http://127.0.0.1:{port}");
+        for body in [
+            r#"{"id":"fl-sync","provider":"opencode","name":"fl","freeLaneAccount":true,"enabled":true,"apiKey":"fl-key"}"#.to_string(),
+            format!(r#"{{"id":"int-sync","provider":"ollama","name":"int","enabled":true,"apiKey":"int-key","baseUrl":"{base}/int/v1","allowInternal":true}}"#),
+        ] {
+            let resp = crate::server::admin::provider_connections_create(
+                State(state.clone()),
+                op_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 201, "operator create");
+        }
+        // Operator create spawns the immediate sync for both rows.
+        for _ in 0..100 {
+            if !hits.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            !hits.lock().unwrap().is_empty(),
+            "operator sync dialed: {:?}",
+            hits.lock().unwrap()
+        );
+        hits.lock().unwrap().clear();
+        // Admin import: rename the designated row, no-op the internal
+        // row. Both writes are admin-allowed; neither may dial.
+        let mut fl_row =
+            serde_json::to_value(state.provider_connections.get("fl-sync").unwrap()).unwrap();
+        fl_row["name"] = serde_json::json!("fl-renamed");
+        let int_row =
+            serde_json::to_value(state.provider_connections.get("int-sync").unwrap()).unwrap();
+        let payload = serde_json::json!({"connections":[fl_row, int_row]}).to_string();
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(payload.clone()),
+        )
+        .await;
+        let resp_status = status(resp);
+        assert_eq!(resp_status, 200, "admin import rename/no-op");
+        assert_eq!(
+            state.provider_connections.get("fl-sync").unwrap().name,
+            "fl-renamed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(
+            hits.lock().unwrap().is_empty(),
+            "admin import spawned sync dial: {:?}",
+            hits.lock().unwrap()
+        );
+        // Operator import of the same payload still syncs.
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(payload),
+        )
+        .await;
+        assert_eq!(status(resp), 200, "operator import");
+        for _ in 0..100 {
+            if !hits.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            !hits.lock().unwrap().is_empty(),
+            "operator import sync dialed: {:?}",
+            hits.lock().unwrap()
+        );
+        // Arm isolation via the spawn decision itself (a public
+        // counting endpoint is unavailable; the mock above is
+        // loopback, hence also internal): designated-public and
+        // internal rows refuse admin, public rows still spawn.
+        let mk = |id: &str, base: &str, designated: bool| {
+            crate::server::providers_admin::ProviderConnection {
+                id: id.into(),
+                provider: "opencode".into(),
+                name: id.into(),
+                base_url: Some(base.into()),
+                api_key: Some("k".into()),
+                enabled: true,
+                free_lane_account: designated,
+                ..Default::default()
+            }
+        };
+        assert!(!crate::server::admin::spawn_connection_sync(
+            &state,
+            &admin_headers,
+            mk("d-pub", "https://opencode.ai/zen/v1", true)
+        ));
+        assert!(crate::server::admin::spawn_connection_sync(
+            &state,
+            &op_headers,
+            mk("d-pub", "https://opencode.ai/zen/v1", true)
+        ));
+        assert!(crate::server::admin::spawn_connection_sync(
+            &state,
+            &admin_headers,
+            mk("p-pub", "https://opencode.ai/zen/v1", false)
+        ));
+        assert!(!crate::server::admin::spawn_connection_sync(
+            &state,
+            &admin_headers,
+            mk("i-pub", "http://127.0.0.1:9/v1", false)
+        ));
+    }
+
+
+    #[tokio::test]
     async fn admin_replace_unchanged_freeze_refused() {
         let (dir, state, admin_headers, _op_headers) = setup();
         let store = crate::server::settings_store::SettingsStore::new(dir.path());

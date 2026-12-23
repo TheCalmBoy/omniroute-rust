@@ -56,7 +56,7 @@ async fn sync_all(state: &Arc<crate::state::AppState>) -> Result<usize, String> 
 
     let mut synced = 0;
     for conn in connections {
-        match sync_one(state, conn.clone()).await {
+        match sync_one(state, conn.clone(), false).await {
             Ok(cnt) => {
                 info!(
                     "provider sync: {} ({}) synced {} models",
@@ -80,15 +80,36 @@ async fn sync_all(state: &Arc<crate::state::AppState>) -> Result<usize, String> 
 pub async fn sync_connection_once(
     state: &Arc<crate::state::AppState>,
     conn: crate::server::providers_admin::ProviderConnection,
+    admin_triggered: bool,
 ) -> Result<usize, String> {
-    sync_one(state, conn).await
+    sync_one(state, conn, admin_triggered).await
 }
 
 /// Sync a single provider connection's models from upstream.
 async fn sync_one(
     state: &Arc<crate::state::AppState>,
     conn: crate::server::providers_admin::ProviderConnection,
+    admin_triggered: bool,
 ) -> Result<usize, String> {
+    // Execution-time re-gate: an admin-triggered immediate sync is
+    // queued fire-and-forget, so designation/internal retarget can
+    // land between the spawn decision and this dial. Re-read the
+    // current row and dial that, never the stale clone, and refuse
+    // a now-protected row for an admin trigger. The background
+    // cadence (admin_triggered=false) is system work, ungated.
+    let conn = if admin_triggered {
+        let Some(fresh) = state.provider_connections.get(&conn.id) else {
+            return Ok(0);
+        };
+        if fresh.free_lane_account
+            || crate::server::admin::connection_dial_is_internal(state, &fresh)
+        {
+            return Ok(0);
+        }
+        fresh
+    } else {
+        conn
+    };
     if !conn.enabled {
         return Err("connection disabled".to_string());
     }
@@ -134,9 +155,19 @@ async fn sync_one(
     // predate an operator edit (a distributed proxy_url, a rotated key),
     // and upserting it whole would silently revert that edit. A row
     // deleted mid-sync stays deleted.
+    // Persist under the gate-apply lock with a fresh re-gate: a
+    // designation landing during the fetch must not receive the
+    // roster rewrite from an admin-triggered sync.
+    let _gate = crate::server::admin::gate_apply_lock();
     let Some(snapshot) = state.provider_connections.get(&conn.id) else {
         return Ok(models.len());
     };
+    if admin_triggered
+        && (snapshot.free_lane_account
+            || crate::server::admin::connection_dial_is_internal(state, &snapshot))
+    {
+        return Ok(models.len());
+    }
     let mut updated_conn = snapshot.clone();
     updated_conn.synced_models = models.clone();
     updated_conn.model_metadata = metadata;

@@ -1688,7 +1688,7 @@ pub async fn provider_connection_probe(
         .and_then(|c| c.as_bool())
         .unwrap_or(pinned_model.is_some());
 
-    let verdict = test_connection(&state, &conn, pinned_model, want_chat).await;
+    let verdict = test_connection(&state, &conn, pinned_model, want_chat, crate::server::auth::is_admin_key_credential(&state, &headers)).await;
     (axum::http::StatusCode::OK, Json(verdict)).into_response()
 }
 
@@ -1699,6 +1699,7 @@ pub async fn test_connection(
     conn: &ProviderConnection,
     pinned_model: Option<String>,
     want_chat: bool,
+    admin_triggered: bool,
 ) -> ConnectionTestVerdict {
     let extras = state.provider_connections.extras(&conn.id);
     let timeout = effective_timeout_ms(&extras, state.config.request_timeout_ms);
@@ -1718,6 +1719,26 @@ pub async fn test_connection(
     if let Err(e) = validate_base_url_resolved(&base, conn.ssrf_policy()).await {
         return ConnectionTestVerdict::unreachable(0, format!("base URL rejected: {e}"));
     }
+    // Post-await re-gate on the fresh row: designation/internal
+    // retarget during DNS validation must not be probed for admin.
+    let fresh;
+    let conn = if admin_triggered {
+        let Some(row) = state.provider_connections.get(&conn.id) else {
+            return ConnectionTestVerdict::unreachable(0, "connection deleted");
+        };
+        if row.free_lane_account
+            || crate::server::admin::connection_dial_is_internal(state, &row)
+        {
+            return ConnectionTestVerdict::unreachable(
+                0,
+                "internal or free-lane provider connection not probed for an admin API key",
+            );
+        }
+        fresh = row;
+        &fresh
+    } else {
+        conn
+    };
 
     // Search providers have no models listing: the key/search probe
     // is the verdict, not an unreachable listing.

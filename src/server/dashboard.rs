@@ -2447,7 +2447,13 @@ pub async fn providers_test_batch(
             .into_response();
     }
     let mut results = Vec::new();
-    for conn in targets.iter().take(200) {
+    for stale in targets.iter().take(200) {
+        // Re-read per item: designation during a prior sibling's
+        // probe must not leave this gate reading a stale clone.
+        let Some(conn) = state.provider_connections.get(&stale.id) else {
+            continue;
+        };
+        let conn = &conn;
         if crate::server::admin::internal_connection_probe_gate(&state, &headers, conn).is_err() {
             results.push(serde_json::json!({
                 "provider": conn.provider,
@@ -2676,7 +2682,10 @@ pub async fn provider_connections_test_all(
         return e.into();
     }
     let mut results = Vec::new();
-    for conn in state.provider_connections.all_unmasked() {
+    for stale in state.provider_connections.all_unmasked() {
+        let Some(conn) = state.provider_connections.get(&stale.id) else {
+            continue;
+        };
         if !conn.enabled {
             continue;
         }
@@ -2848,7 +2857,7 @@ pub async fn provider_connections_import(
                 // Bulk-add/import accounts start with no synced models,
                 // exactly like a single create: kick the same immediate
                 // sync or they sit model-less until the background cadence.
-                crate::server::admin::spawn_connection_sync(&state, conn);
+                crate::server::admin::spawn_connection_sync(&state, &headers, conn);
                 imported += 1;
             }
             Err(e) => errors.push(serde_json::json!({"index": i, "error": e.to_string()})),

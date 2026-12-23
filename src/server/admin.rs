@@ -1536,18 +1536,31 @@ pub async fn provider_connections_list(
 /// Refresh a just-created or just-edited connection without waiting for the
 /// background cadence. A dashboard connection starts with an empty model list,
 /// so the operator would otherwise see no models until the next TTL round.
-pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnection) {
+pub(crate) fn spawn_connection_sync(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    conn: ProviderConnection,
+) -> bool {
+    // The immediate sync dials the connection's credentials and
+    // rewrites its synced roster: the same operator-tier surface as
+    // manual sync-models. Gate here, at the one spawn point, so a
+    // write that is itself admin-allowed (import rename/no-op of a
+    // designated or internal row) cannot convert into an admin dial.
+    if internal_connection_probe_gate(state, headers, &conn).is_err() {
+        return false;
+    }
+    let admin_triggered = crate::server::auth::is_admin_key_credential(state, headers);
     // OMNIROUTE_PROVIDER_SYNC_AUTOUPDATE=false means no dialing without
     // being asked: the immediate create/edit sync honours it too, not
     // just the periodic background round. Manual sync-models remains.
     if !conn.enabled || !state.config.provider_sync_auto_update {
-        return;
+        return false;
     }
     let state = state.clone();
     tokio::spawn(async move {
         let provider = conn.provider.clone();
         let id = conn.id.clone();
-        match crate::provider_sync::sync_connection_once(&state, conn).await {
+        match crate::provider_sync::sync_connection_once(&state, conn, admin_triggered).await {
             Ok(count) => tracing::info!(
                 "provider sync: immediate sync for {provider} ({id}) synced {count} models"
             ),
@@ -1556,8 +1569,8 @@ pub(crate) fn spawn_connection_sync(state: &Arc<AppState>, conn: ProviderConnect
             }
         }
     });
+    true
 }
-
 
 /// Effective base: the connection's own, else config/registry default
 /// (ollama/lmstudio defaults are loopback). The opt-in flag does not
@@ -2658,7 +2671,7 @@ pub async fn provider_connections_create(
                 .clear_account_verdict(&format!("{}#{}", old_provider, conn.id));
         }
     }
-    spawn_connection_sync(&state, conn.clone());
+    spawn_connection_sync(&state, &headers, conn.clone());
     (
         axum::http::StatusCode::CREATED,
         axum::Json(json!({ "connection": conn_json(&conn) })),
@@ -2969,7 +2982,7 @@ pub async fn provider_connections_update(
     }
     refresh_account_pool(&state, &conn.provider);
     if sync_relevant_change {
-        spawn_connection_sync(&state, conn.clone());
+        spawn_connection_sync(&state, &headers, conn.clone());
     }
     (
         axum::http::StatusCode::OK,

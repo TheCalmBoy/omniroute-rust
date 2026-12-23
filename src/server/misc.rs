@@ -328,7 +328,11 @@ pub async fn combos_test(
             let mut attempts: Vec<Value> = Vec::with_capacity(siblings.len());
             let mut winner: Option<(String, u64, String)> = None;
             let mut probed = 0usize;
-            for connection in &siblings {
+            for stale in &siblings {
+                // Re-read stored rows per sibling (synthetic unmanaged
+                // probes have no stored row and gate as constructed).
+                let fresh = state.provider_connections.get(&stale.id);
+                let connection = fresh.as_ref().unwrap_or(stale);
                 if crate::server::admin::internal_connection_probe_gate(
                     &state,
                     &_headers,

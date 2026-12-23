@@ -1437,6 +1437,19 @@ async fn run(
         }
     }
 
+    // Pre-probe re-read: the target snapshot predates awaits (DNS
+    // validation), so designation/internal retarget may have landed
+    // since. An admin must not probe a now-protected row's key.
+    if !dry_run {
+        if let Some(fresh) = state.provider_connections.get(&planned_id) {
+            if let Err(e) =
+                crate::server::admin::internal_connection_probe_gate(&state, &headers, &fresh)
+            {
+                return e.into();
+            }
+        }
+    }
+
     // Discovery + probes. A preview (dry run) never touches the network:
     // no discovery, no probes, the key is never sent. On an add, both
     // are skipped (not failed) when the wizard has not supplied a base
