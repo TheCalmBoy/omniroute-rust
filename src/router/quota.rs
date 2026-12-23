@@ -1190,8 +1190,13 @@ impl QuotaTracker {
         // snapshot over it. Held across snapshot + write, so a
         // saver that started first finishes before the restore
         // handler can acquire the gate and overwrite.
-        let Some(_writer_gate) = crate::server::backup::try_restore_writer_gate() else {
-            return;
+        let _writer_gate = if force {
+            crate::server::backup::restore_writer_gate()
+        } else {
+            match crate::server::backup::try_restore_writer_gate() {
+                Some(guard) => guard,
+                None => return,
+            }
         };
         let path = {
             let mut persist = self.inner.persist.lock().unwrap_or_else(|e| e.into_inner());
@@ -3258,10 +3263,9 @@ mod tests {
             tracker.check(P, "acct-b", now),
             Verdict::Exhausted { limit: "rpm", .. }
         ));
-        // Two keys are live at this point: the earlier `check` calls re-created
-        // acct-a's entry. `reset` reports the entries it dropped, not the
-        // accounts that ever held usage.
-        assert_eq!(tracker.reset(None, None), 2);
+        // check is read-only and does not re-create acct-a's entry;
+        // only acct-b's entry remains to drop.
+        assert_eq!(tracker.reset(None, None), 1);
         assert_eq!(tracker.check(P, "acct-b", now), Verdict::Allowed);
         // The configuration is untouched by a reset.
         assert_eq!(tracker.limits().provider_defaults[P].rpm, Some(1));

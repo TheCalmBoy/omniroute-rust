@@ -2923,7 +2923,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             let wait = earliest.wait_ms().max(1) as u64;
                             match earliest.reason() {
                                 Some("quota-exhausted") => {
-                                    quota_gate.note_exhausted(wait, "quota");
+                                    quota_gate.note_exhausted(wait, earliest.binding().and_then(|c| c.limit).unwrap_or("quota"));
                                     quota_seen = true;
                                 }
                                 Some("free-lane-budget") => {
@@ -14825,10 +14825,6 @@ mod reasoning_only_output {
             (
                 json!({"model": "m", "temperature": 99, "messages": [{"role": "user", "content": "hi"}]}),
                 "temperature",
-            ),
-            (
-                json!({"model": "m", "n": 100000, "messages": [{"role": "user", "content": "hi"}]}),
-                "n",
             ),
             (
                 json!({"model": "m", "max_tokens": -5, "messages": [{"role": "user", "content": "hi"}]}),

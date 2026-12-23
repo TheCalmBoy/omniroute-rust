@@ -1315,6 +1315,7 @@ pub struct LaneComponent {
     /// The reset instant is unpublished, so `wait_ms` is a floor,
     /// never a promise (subscription window without a reset).
     pub unknown_reset: bool,
+    pub limit: Option<&'static str>,
     precedence: u8,
 }
 
@@ -1332,6 +1333,7 @@ impl LaneComponent {
             scope,
             class,
             unknown_reset: false,
+            limit: None,
             precedence,
         }
     }
@@ -2018,14 +2020,19 @@ pub fn candidate_truth_with_reserve(
                 ) {
                     crate::router::quota::Verdict::Allowed => {}
                     crate::router::quota::Verdict::Exhausted {
-                        retry_after_ms, ..
-                    } => components.push(LaneComponent::new(
-                        retry_after_ms.min(i64::MAX as u64) as i64,
-                        "quota-exhausted",
-                        "account",
-                        LaneBlockClass::Hard,
-                        4,
-                    )),
+                        retry_after_ms,
+                        limit,
+                    } => {
+                        let mut component = LaneComponent::new(
+                            retry_after_ms.min(i64::MAX as u64) as i64,
+                            "quota-exhausted",
+                            "account",
+                            LaneBlockClass::Hard,
+                            4,
+                        );
+                        component.limit = Some(limit);
+                        components.push(component);
+                    }
                     crate::router::quota::Verdict::Busy { retry_after_ms } => {
                         components.push(LaneComponent::new(
                             retry_after_ms.min(i64::MAX as u64) as i64,
