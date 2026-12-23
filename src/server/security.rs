@@ -449,6 +449,18 @@ enum PersistOutcome {
     DeletedFallback,
 }
 
+/// Why a password change did not happen.
+#[derive(Debug)]
+pub enum ChangePasswordError {
+    /// The session/current-password proof was captured under an
+    /// older record generation (or the keeper session is gone):
+    /// a rotation/reset/revocation landed after the proof, so the
+    /// proof no longer authorizes anything.
+    Stale,
+    /// Persistence failed; the old password is still live.
+    Persist(String),
+}
+
 pub struct AuthStore {
     pub record: RwLock<DashboardAuth>,
     /// SHA-256(session token) → (expiry ms, record generation minted under)
@@ -711,6 +723,74 @@ impl AuthStore {
             .clone()
     }
 
+    /// Current password-record generation. Capture BEFORE checking
+    /// a session or verifying a password proof, then recheck at
+    /// apply time: any rotation/reset in between moves it.
+    pub fn record_generation(&self) -> u64 {
+        self.record_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Does the on-disk record still match `cache`? An external
+    /// reset that no request has adopted yet does not move the
+    /// generation, so proof rechecks must look at disk too, or a
+    /// stale proof overwrites/rides past operator recovery.
+    /// Missing disk record is only legitimate read-only or
+    /// write-blocked (boot could not persist); anything else
+    /// unreadable/unparseable/mismatched is a changed record.
+    fn disk_record_matches(&self, cache: &DashboardAuth) -> bool {
+        let Some(dir) = &self.record_data_dir else {
+            return true;
+        };
+        match std::fs::read_to_string(dir.join("dashboard-auth.json")) {
+            Ok(t) => serde_json::from_str::<DashboardAuth>(&t)
+                .ok()
+                .filter(|rec| rec.validate().is_ok())
+                .map(|rec| rec.normalized())
+                .is_some_and(|fresh| {
+                    cache.salt == fresh.salt
+                        && cache.password_sha256 == fresh.password_sha256
+                        && cache.kdf == fresh.kdf
+                        && cache.kdf_iterations == fresh.kdf_iterations
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.read_only || self.write_blocked
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Run `apply` only if a session+password proof captured at
+    /// `generation` is still current, holding the locks that make
+    /// the check and the apply atomic against rotation (record
+    /// write lock), external-reset adoption (same), and session
+    /// revocation (sessions_io). `None` means the proof went
+    /// stale and `apply` never ran.
+    pub fn apply_with_current_proof<T>(
+        &self,
+        session: &str,
+        generation: u64,
+        apply: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let _io = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        let record = self.record.read().unwrap_or_else(|e| e.into_inner());
+        if self.record_generation() != generation || !self.disk_record_matches(&record) {
+            return None;
+        }
+        let now = now_ms();
+        let current = match self.sessions.get(&session_key(session)) {
+            Some(entry) => entry.0 > now && entry.1 == generation,
+            None => false,
+        };
+        // DashMap ref dropped above; `apply` must not call back
+        // into auth/session surfaces (sessions_io is held).
+        if current {
+            Some(apply())
+        } else {
+            None
+        }
+    }
+
     fn clear_load_error(&self) {
         *self.load_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -891,6 +971,11 @@ impl AuthStore {
             if cache.password_sha256 != rec.password_sha256 || cache.salt != rec.salt {
                 return true; // another verify already upgraded/changed it
             }
+            if !self.disk_record_matches(&cache) {
+                // Unadopted external reset on disk: never overwrite
+                // operator recovery with an upgrade of the old record.
+                return true;
+            }
             if let Some(dir) = &self.record_data_dir {
                 if let Err(e) = crate::write_secret_file(
                     &dir.join("dashboard-auth.json"),
@@ -920,41 +1005,87 @@ impl AuthStore {
     /// Every existing session except `keep_session` (the one performing the
     /// change) is revoked: rotating the password is the recovery move for a
     /// leaked session, so the leaked token must die with the old password
-    /// instead of living out its 7-day TTL.
-    pub fn change_password(&self, new_password: &str, keep_session: Option<&str>) -> Result<bool, String> {
+    /// instead of living out its 7-day TTL. The keeper is promoted to the
+    /// new generation so the persist filter keeps it: without the
+    /// promotion it survived in memory but was silently omitted from
+    /// the sessions file and died on restart with degraded=false.
+    ///
+    /// `expected_generation` is the record generation captured
+    /// before the caller checked the session / verified the
+    /// current password. It is rechecked here under the record
+    /// write lock, with `sessions_io` held across the whole
+    /// publish+bump+retain+persist, so a proof captured before an
+    /// operator-recovery rotation (or a keeper logout/expiry)
+    /// cannot re-rotate the password afterwards.
+    pub fn change_password(
+        &self,
+        new_password: &str,
+        keep_session: Option<&str>,
+        expected_generation: u64,
+    ) -> Result<bool, ChangePasswordError> {
         let rec = hashed(new_password);
+        // sessions_io first, then the record lock: the established
+        // order (persist_sessions_locked takes record read under
+        // sessions_io), and it makes keeper check + publish +
+        // retain atomic against logout and mint.
+        let _io = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         // Same lock discipline as the KDF upgrade: disk and cache move
         // together so current_record() cannot mistake this for an
         // external reset and clear the keeper session too.
         let mut cache = self.record.write().unwrap_or_else(|e| e.into_inner());
+        if self.record_generation() != expected_generation
+            || !self.disk_record_matches(&cache)
+        {
+            return Err(ChangePasswordError::Stale);
+        }
+        if let Some(keeper) = keep_session {
+            let now = now_ms();
+            match self.sessions.get(&session_key(keeper)) {
+                Some(entry) if entry.0 > now && entry.1 == expected_generation => {}
+                _ => return Err(ChangePasswordError::Stale),
+            }
+        }
         // Persist first, publish second: a failed write must be a
         // failed change (old password still works), never a false
         // success that a restart silently reverts.
         if self.write_blocked || self.read_only {
-            return Err("auth store is write-blocked/read-only; password not changed".into());
+            return Err(ChangePasswordError::Persist(
+                "auth store is write-blocked/read-only; password not changed".into(),
+            ));
         }
         if let Some(dir) = &self.record_data_dir {
             crate::write_secret_file(
                 &dir.join("dashboard-auth.json"),
                 &serde_json::to_string_pretty(&rec).unwrap_or_default(),
             )
-            .map_err(|e| format!("failed to persist changed dashboard password: {e}"))?;
+            .map_err(|e| {
+                ChangePasswordError::Persist(format!(
+                    "failed to persist changed dashboard password: {e}"
+                ))
+            })?;
         }
         *cache = rec;
         // Invalidate any login still verifying against the old
         // record before releasing the record lock: its mint
         // rechecks the generation under sessions_io and refuses.
-        self.record_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        drop(cache);
-        self.clear_load_error();
-        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
         let generation = self
             .record_generation
-            .load(std::sync::atomic::Ordering::SeqCst);
-        self.sessions.retain(|token, (_, gen)| {
-            *gen == generation || keep_session.is_some_and(|k| session_key(k) == *token)
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        // Retain/promote before dropping the record write lock,
+        // so adoption cannot bump between publish and promotion;
+        // drop it before persist (which takes the record read lock).
+        let keeper_key = keep_session.map(session_key);
+        self.sessions.retain(|token, entry| {
+            if keeper_key.as_deref() == Some(token.as_str()) {
+                entry.1 = generation;
+                true
+            } else {
+                entry.1 == generation
+            }
         });
+        drop(cache);
+        self.clear_load_error();
         let degraded = if let Err(e) = self.persist_sessions_locked() {
             // The password is changed and the stale sessions file is
             // bound to the old record, so a restart evicts it rather
@@ -1250,42 +1381,69 @@ impl AuthStore {
     /// session could not be persisted and was removed again.
     fn mint_session(&self, generation: Option<u64>) -> Result<Option<String>, String> {
         let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(generation) = generation {
-            if self
-                .record_generation
-                .load(std::sync::atomic::Ordering::SeqCst)
-                != generation
-            {
+        // Unconditional mints capture the generation at check time
+        // and retry bounded if it moves mid-mint, so they never
+        // hand out an old-tag token the persist filter excluded.
+        for _ in 0..3 {
+            let tag = generation.unwrap_or_else(|| self.record_generation());
+            if self.record_generation() != tag {
                 return Ok(None);
             }
+            let now = now_ms();
+            // Bounded: a login loop must not grow sessions without limit.
+            // Expired entries purge only under cap pressure, so minting is
+            // not a full-map scan in the common case.
+            const MAX_SESSIONS: usize = 64;
+            if self.sessions.len() >= MAX_SESSIONS {
+                self.sessions.retain(|_, (exp, _)| *exp > now);
+            }
+            while self.sessions.len() >= MAX_SESSIONS {
+                let Some(oldest) = self
+                    .sessions
+                    .iter()
+                    .min_by_key(|e| e.value().0)
+                    .map(|e| e.key().clone())
+                else {
+                    break;
+                };
+                self.sessions.remove(&oldest);
+            }
+            let token = format!("sess_{}", random_hex(32));
+            let expiry = now + 7 * 24 * 3600 * 1000;
+            // Tag the CHECKED generation, never a reload: a rotation
+            // bump landing between the check above and this insert
+            // must not retag an old-password token as new-generation,
+            // or the rotation's retain and the persist filter would
+            // both keep it.
+            self.sessions.insert(session_key(&token), (expiry, tag));
+            let persisted = self.persist_sessions_locked();
+            match self.finish_mint(token, tag, persisted) {
+                Ok(Some(token)) => return Ok(Some(token)),
+                Ok(None) if generation.is_some() => return Ok(None),
+                Ok(None) => continue,
+                Err(e) => return Err(e),
+            }
         }
-        let now = now_ms();
-        // Bounded: a login loop must not grow sessions without limit.
-        // Expired entries purge only under cap pressure, so minting is
-        // not a full-map scan in the common case.
-        const MAX_SESSIONS: usize = 64;
-        if self.sessions.len() >= MAX_SESSIONS {
-            self.sessions.retain(|_, (exp, _)| *exp > now);
+        Err("password record kept changing during session mint; try again".into())
+    }
+
+    /// Post-persist mint verdict, caller holds `sessions_io`.
+    /// `Ok(None)` means the generation moved during the mint: the
+    /// token was verified against the old password, so it is
+    /// removed (and dropped from the file) whatever the persist
+    /// outcome was, and login re-verifies fresh.
+    fn finish_mint(
+        &self,
+        token: String,
+        tag: u64,
+        persisted: Result<PersistOutcome, String>,
+    ) -> Result<Option<String>, String> {
+        if self.record_generation() != tag {
+            self.sessions.remove(&session_key(&token));
+            let _ = self.persist_sessions_locked();
+            return Ok(None);
         }
-        while self.sessions.len() >= MAX_SESSIONS {
-            let Some(oldest) = self
-                .sessions
-                .iter()
-                .min_by_key(|e| e.value().0)
-                .map(|e| e.key().clone())
-            else {
-                break;
-            };
-            self.sessions.remove(&oldest);
-        }
-        let token = format!("sess_{}", random_hex(32));
-        let expiry = now + 7 * 24 * 3600 * 1000;
-        let generation = self
-            .record_generation
-            .load(std::sync::atomic::Ordering::SeqCst);
-        self.sessions
-            .insert(session_key(&token), (expiry, generation));
-        match self.persist_sessions_locked() {
+        match persisted {
             Ok(PersistOutcome::Written | PersistOutcome::Skipped) => Ok(Some(token)),
             Ok(PersistOutcome::DeletedFallback) => {
                 // The stale file is gone (revocation-safe), but this
@@ -1395,15 +1553,22 @@ impl AuthStore {
         // current_record(). current_record clears sessions on change.
         let _ = self.current_record();
         let now = now_ms();
+        let generation = self.record_generation();
         let key = session_key(token);
-        match self.sessions.get(&key) {
-            Some(entry) if entry.0 > now => true,
-            Some(_) => {
-                self.sessions.remove(&key);
-                false
-            }
-            None => false,
+        // Generation must match too: adoption/rotation bumps it
+        // before the retain lands, and a revoked token must not
+        // authenticate in that window. Legitimate sessions always
+        // match (boot gen 0, keeper promoted, upgrade no bump).
+        let state = match self.sessions.get(&key) {
+            Some(entry) if entry.0 > now && entry.1 == generation => 2,
+            Some(entry) if entry.0 <= now => 1,
+            Some(_) => 0,
+            None => 0,
+        };
+        if state == 1 {
+            self.sessions.remove(&key);
         }
+        state == 2
     }
 }
 
@@ -2576,7 +2741,7 @@ mod auth_tests {
         let auth = AuthStore::new(dir.path(), None);
         assert!(!auth.session_valid(&token), "logout persists");
         let token = auth.login("pw-one").unwrap();
-        auth.change_password("pw-two", None).unwrap();
+        auth.change_password("pw-two", None, auth.record_generation()).unwrap();
         drop(auth);
         let auth = AuthStore::new(dir.path(), None);
         assert!(!auth.session_valid(&token), "password change evicts");
@@ -2591,10 +2756,163 @@ mod auth_tests {
         let generation = auth
             .record_generation
             .load(std::sync::atomic::Ordering::SeqCst);
-        auth.change_password("pw-two", None).unwrap();
+        auth.change_password("pw-two", None, auth.record_generation()).unwrap();
         assert!(auth.mint_session(Some(generation)).unwrap().is_none());
         assert!(auth.login("pw-one").is_none());
         assert!(auth.login("pw-two").is_some());
+    }
+
+    #[test]
+    fn keeper_session_survives_restart_after_password_change() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let keeper = auth.login("pw-one").unwrap();
+        let other = auth.login("pw-one").unwrap();
+        let degraded = auth
+            .change_password("pw-two", Some(&keeper), auth.record_generation())
+            .unwrap();
+        assert!(!degraded, "keeper persistence is not degraded");
+        drop(auth);
+        let auth = AuthStore::new(dir.path(), None);
+        assert!(
+            auth.session_valid(&keeper),
+            "keeper promoted to the new generation and persisted"
+        );
+        assert!(!auth.session_valid(&other), "other sessions stay revoked");
+    }
+
+    #[test]
+    fn stale_proof_cannot_re_rotate_after_recovery() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let keeper = auth.login("pw-one").unwrap();
+        // Proof captured under pw-one, then operator recovery rotates.
+        let generation = auth.record_generation();
+        auth.change_password("pw-two", None, auth.record_generation())
+            .unwrap();
+        assert!(matches!(
+            auth.change_password("pw-three", Some(&keeper), generation),
+            Err(ChangePasswordError::Stale)
+        ));
+        assert!(auth.verify("pw-two"), "recovery password unchanged");
+        assert!(!auth.verify("pw-three"));
+        // Keeper revoked by logout: same-generation proof is stale too.
+        let keeper = auth.login("pw-two").unwrap();
+        let generation = auth.record_generation();
+        auth.logout(&keeper).unwrap();
+        assert!(matches!(
+            auth.change_password("pw-three", Some(&keeper), generation),
+            Err(ChangePasswordError::Stale)
+        ));
+        assert!(auth.verify("pw-two"));
+    }
+
+    #[test]
+    fn proof_apply_refuses_after_rotation_or_revocation() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let token = auth.login("pw-one").unwrap();
+        let generation = auth.record_generation();
+        assert_eq!(
+            auth.apply_with_current_proof(&token, generation, || 7),
+            Some(7)
+        );
+        auth.change_password("pw-two", None, auth.record_generation())
+            .unwrap();
+        let mut ran = false;
+        assert_eq!(
+            auth.apply_with_current_proof(&token, generation, || {
+                ran = true;
+                7
+            }),
+            None
+        );
+        assert!(!ran, "stale proof never applies");
+        let token = auth.login("pw-two").unwrap();
+        let generation = auth.record_generation();
+        auth.logout(&token).unwrap();
+        assert_eq!(
+            auth.apply_with_current_proof(&token, generation, || 7),
+            None
+        );
+    }
+
+    #[test]
+    fn unadopted_disk_reset_blocks_stale_change_and_proof() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let keeper = auth.login("pw-one").unwrap();
+        let generation = auth.record_generation();
+        // Operator recovery lands on disk; no request adopts it.
+        reset_password(dir.path(), "recovery-pw").unwrap();
+        assert!(matches!(
+            auth.change_password("pw-three", Some(&keeper), generation),
+            Err(ChangePasswordError::Stale)
+        ));
+        assert_eq!(
+            auth.apply_with_current_proof(&keeper, generation, || 7),
+            None
+        );
+        // Recovery record intact and adoptable.
+        assert!(auth.verify("recovery-pw"));
+        assert!(!auth.session_valid(&keeper));
+    }
+
+    #[test]
+    fn finish_mint_refuses_token_when_generation_moved_mid_mint() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let tag = auth.record_generation();
+        let token = format!("sess_{}", random_hex(32));
+        auth.sessions
+            .insert(session_key(&token), (now_ms() + 60_000, tag));
+        // Rotation bump lands between mint check and finish.
+        auth.record_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            auth.finish_mint(token.clone(), tag, Ok(PersistOutcome::Written))
+                .unwrap(),
+            None
+        );
+        assert!(!auth.sessions.contains_key(&session_key(&token)));
+        assert!(!auth.session_valid(&token));
+    }
+
+    #[test]
+    fn session_valid_rejects_old_generation_before_retain() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let token = auth.login("pw-one").unwrap();
+        assert!(auth.session_valid(&token));
+        // Bump without retain (adoption window): token is revoked.
+        auth.record_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(!auth.session_valid(&token));
+    }
+
+    #[test]
+    fn expired_or_wrong_generation_keeper_is_stale() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let generation = auth.record_generation();
+        auth.sessions.insert(
+            session_key("sess_expired_keeper"),
+            (now_ms().saturating_sub(1), generation),
+        );
+        assert!(matches!(
+            auth.change_password("pw-two", Some("sess_expired_keeper"), generation),
+            Err(ChangePasswordError::Stale)
+        ));
+        auth.sessions.insert(
+            session_key("sess_wrong_gen_keeper"),
+            (now_ms() + 60_000, generation + 9),
+        );
+        assert!(matches!(
+            auth.change_password("pw-two", Some("sess_wrong_gen_keeper"), generation),
+            Err(ChangePasswordError::Stale)
+        ));
+        assert_eq!(auth.record_generation(), generation);
+        assert!(auth.verify("pw-one"), "stale changes leave password intact");
     }
 
     #[test]
@@ -3072,7 +3390,7 @@ mod auth_tests {
         let auth = AuthStore::new(dir.path(), Some("first-password".into()));
         let keeper = auth.login("first-password").unwrap();
         let other = auth.login("first-password").unwrap();
-        auth.change_password("second-password", Some(&keeper)).unwrap();
+        auth.change_password("second-password", Some(&keeper), auth.record_generation()).unwrap();
         assert!(auth.session_valid(&keeper), "the changing session survives");
         assert!(!auth.session_valid(&other), "other sessions die with the old password");
         assert!(auth.login("first-password").is_none());

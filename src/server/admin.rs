@@ -355,6 +355,11 @@ pub async fn change_password(
     headers: HeaderMap,
     bytes: axum::body::Bytes,
 ) -> axum::response::Response {
+    // Capture the record generation before ANY proof check
+    // (session, default-password state, current password): the
+    // change rechecks it under lock, so a proof captured before
+    // an operator-recovery rotation cannot re-rotate afterwards.
+    let generation = state.auth.record_generation();
     // An explicit API-key Bearer decides alone: it cannot rotate the
     // password by riding a valid session cookie.
     let session = if crate::server::auth::ambiguous_credentials(&headers)
@@ -437,9 +442,24 @@ pub async fn change_password(
         }
         state.auth.record_successful_reconfirm();
     }
-    let sessions_degraded = match state.auth.change_password(new_password, session.as_deref()) {
+    let sessions_degraded = match state
+        .auth
+        .change_password(new_password, session.as_deref(), generation)
+    {
         Ok(degraded) => degraded,
-        Err(e) => {
+        Err(crate::server::security::ChangePasswordError::Stale) => {
+            state.audit(
+                "auth.change_password",
+                "stale session/password proof refused; password unchanged",
+                false,
+            );
+            return crate::errors::ApiError::new(
+                401,
+                "session or current password is no longer current; log in again and retry",
+            )
+            .into();
+        }
+        Err(crate::server::security::ChangePasswordError::Persist(e)) => {
             state.audit(
                 "auth.change_password",
                 "persist failed; password unchanged",
