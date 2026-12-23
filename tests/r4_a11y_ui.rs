@@ -144,7 +144,11 @@ fn light_hover_covered(selector: &str) -> bool {
 fn luminance(rgb: [f64; 3]) -> f64 {
     let lin = |c: f64| {
         let c = c / 255.0;
-        if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        if c <= 0.03928 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
     };
     0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
 }
@@ -157,9 +161,7 @@ fn hex_token(block: &str, token: &str) -> [f64; 3] {
         .unwrap_or_else(|| panic!("{token} in light block"))
         .trim_start();
     let hex = rest.strip_prefix('#').expect("hex token value");
-    let channel = |i: usize| {
-        u8::from_str_radix(&hex[i..i + 2], 16).expect("hex channel") as f64
-    };
+    let channel = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex channel") as f64;
     [channel(0), channel(2), channel(4)]
 }
 
@@ -197,7 +199,10 @@ fn light_theme_covers_nav_surface_and_hovers() {
     ];
     let (hi, lo) = (luminance(wash), luminance(primary));
     let ratio = (hi + 0.05) / (lo + 0.05);
-    assert!(ratio >= 4.5, "light nav primary contrast {ratio:.2}:1 < 4.5:1");
+    assert!(
+        ratio >= 4.5,
+        "light nav primary contrast {ratio:.2}:1 < 4.5:1"
+    );
 }
 
 #[test]

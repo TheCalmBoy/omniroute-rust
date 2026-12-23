@@ -41,7 +41,8 @@ fn preserve_system_prompt_lives_once_in_compression() {
 
 #[test]
 fn backup_warnings_match_backend_behaviour() {
-    assert!(APP_JS.contains("Snapshots are full backups — secrets and history included"));
+    assert!(!APP_JS.contains("Snapshots are full backups — secrets and history included"));
+    assert!(APP_JS.contains("history_included"));
     assert!(APP_JS.contains(
         "Only enable this to restore a redacted backup. Placeholder secrets are disabled or cleared on restore, and the dashboard password stays locked until reset."
     ));
