@@ -33,7 +33,7 @@ struct Cli {
 enum Command {
     /// Start the gateway (default subcommand)
     Serve {
-        /// TCP port (defaults: --port > PORT env > 20129)
+        /// TCP port (defaults: --port > PORT env > [server] port in omniroute.toml > 20129)
         #[arg(long)]
         port: Option<u16>,
         /// bind address
@@ -149,6 +149,40 @@ async fn async_main() {
     }
     let cli = Cli::parse();
     omniroute_rust::set_json_output(cli.output == "json");
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let explicit = |flag: &str| {
+        argv.iter()
+            .any(|arg| arg == flag || arg.starts_with(&format!("{flag}=")))
+    };
+    let base_url_ignored = cli.base_url.is_some()
+        && !matches!(
+            cli.command,
+            Some(Command::Status { .. } | Command::Models { .. } | Command::Providers { .. })
+        );
+    let api_key_ignored = explicit("--api-key")
+        && matches!(
+            cli.command,
+            Some(
+                Command::Stop
+                    | Command::Combos
+                    | Command::Mcp
+                    | Command::Doctor { .. }
+                    | Command::ResetPassword { .. }
+            )
+        );
+    let output_ignored =
+        explicit("--output") && matches!(cli.command, None | Some(Command::Serve { .. } | Command::Mcp));
+    if base_url_ignored || api_key_ignored || output_ignored {
+        let flag = if base_url_ignored {
+            "--base-url (only status/models/providers consume it)"
+        } else if api_key_ignored {
+            "--api-key (this command does not consume it)"
+        } else {
+            "--output (serve/mcp do not consume it)"
+        };
+        eprintln!("error: {flag} would be silently ignored; refusing");
+        std::process::exit(2);
+    }
 
     // Routing diagnostics (candidate skips, fallbacks, cooldown probes) are
     // emitted through `tracing`; without a subscriber those records vanish and
@@ -160,7 +194,7 @@ async fn async_main() {
 
     let result = match &cli.command {
         Some(Command::Serve { port, host, .. }) => omniroute_rust::cli::serve(*port, host.clone(), cli.api_key.clone()).await,
-        Some(Command::Status { port }) => match omniroute_rust::cli::status(*port).await {
+        Some(Command::Status { port }) => match omniroute_rust::cli::status(cli.base_url.clone(), *port).await {
             // Scripts/supervisors key off the exit code: not running or
             // unhealthy is a failure, not a successful status print.
             Ok(true) => Ok(()),
@@ -185,7 +219,17 @@ async fn async_main() {
     };
 
     if let Err(e) = result {
-        if omniroute_rust::is_json_output() {
+        let already_reported_json = omniroute_rust::is_json_output()
+            && matches!(
+                (&cli.command, format!("{e:#}").as_str()),
+                (Some(Command::Doctor { .. }), "doctor found problems")
+                    | (
+                        Some(Command::Status { .. }),
+                        "gateway not running or unhealthy"
+                    )
+            );
+        if already_reported_json {
+        } else if omniroute_rust::is_json_output() {
             eprintln!("{}", serde_json::json!({"error": format!("{e:#}")}));
         } else {
             eprintln!("error: {e:#}");

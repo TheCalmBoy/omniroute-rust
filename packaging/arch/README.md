@@ -7,16 +7,16 @@ Two channels ship the same gateway; pick one, do not mix them:
   per build. Rollback retention there is **N-1 only**: the previous
   build stays downloadable, anything older is gone, so keep your
   pacman cache (`/var/cache/pacman/pkg`) if you want a deeper
-  rollback. Downgrading the gateway within a version does not require
-  downgrading the GUI (its dependency floor is the version, not the
-  exact package release).
+  rollback. The GUI exact-pins its gateway build
+  (`omniroute=$pkgver-$pkgrel`), so upgrading or downgrading either
+  package requires moving the other to the same pkgver-pkgrel.
 - **GitHub releases**: `omniroute-rust-bin` + `omniroute-rust-gui`
   attached to version tags, plus the Linux tarball. The two gateway
   packages conflict by name, so switching channels is a clean
-  replacement. Both gateway packages provide the versioned virtual
-  `omniroute=$pkgver` and both GUIs depend on `omniroute>=$pkgver`, so
-  either channel's GUI installs against either channel's gateway —
-  mixing channels is no longer mutually uninstallable.
+  replacement. Both gateway packages provide the exact virtual
+  `omniroute=$pkgver-$pkgrel` and both GUIs depend on that exact
+  build, so either channel's GUI installs against either channel's
+  gateway at the same pkgrel — and against no other build.
 
 ## Install from the binary repo
 
@@ -44,7 +44,8 @@ keeps executing the old binary until you do:
 
 ```bash
 systemctl --user restart omniroute-rust
-omniroute --version   # shows version+commit of the exact build
+omniroute --version   # shows version+commit.pkgrelN of the exact build
+omniroute doctor      # post-install config/credentials checkup
 ```
 
 Removing the package leaves `~/.omniroute-rust` (credentials,
@@ -80,6 +81,17 @@ manually from the branch. GitHub Actions provides the
 `.pkg.tar.zst`, binary archive, and checksums as a 30-day workflow
 artifact. A versioned `PKGBUILD`/`.SRCINFO` is attached only to
 matching version-tag releases, where its download URL exists.
+
+Both packages install a CycloneDX SBOM generated from their
+`Cargo.lock` (`/usr/share/doc/<package>/omniroute-rust-<version>.cdx.json`
+and `omniroute-gui-<version>.cdx.json`); the packaging scripts
+assert it appears in the built package's file list (`pacman -Ql`)
+before anything is collected as a release asset. The same SBOMs are
+attached to the GitHub release, and CI attests build provenance for
+the packages, tarball, and SBOMs — verify with
+`gh attestation verify <asset> --repo TheCalmBoy/omniroute-rust`.
+The binary repo's pacman signing key (above) is separate from
+these attestations; there is no keyring package yet.
 
 The gateway package installs `/usr/bin/omniroute`, a user service unit
 at `/usr/lib/systemd/user/omniroute-rust.service`, a user-tmpfiles.d

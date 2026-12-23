@@ -126,11 +126,9 @@ fn secure_cookie_suffix(
     remote: std::net::SocketAddr,
     headers: &HeaderMap,
 ) -> &'static str {
-    if headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("https"))
-        && crate::server::auth::is_trusted_proxy_peer(remote.ip(), &state.config.trusted_proxies)
+    if crate::server::auth::forwarded_proto(remote, headers, &state.config.trusted_proxies)
+        .as_deref()
+        == Some("https")
     {
         "; Secure"
     } else {
@@ -152,7 +150,7 @@ pub async fn login(
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(b) => b,
         Err(e) => {
-            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into()
+            return crate::errors::ApiError::new(400, crate::plain_json_error(&e)).into()
         }
     };
     let Some(object) = body.as_object() else {
@@ -173,12 +171,12 @@ pub async fn login(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    let exempt_global =
+    let direct_loopback =
         crate::server::auth::effectively_loopback(remote, &headers);
     // Check-and-count atomically, before verification: a parallel
     // burst must not overshoot the lockout threshold while PBKDF2
     // verifications are in flight. Settled exactly once below.
-    if let Err(retry_after) = state.auth.reserve_login_attempt(client, now, exempt_global) {
+    if let Err(retry_after) = state.auth.reserve_login_attempt(client, now, direct_loopback) {
         // Name the wait in the body too: dashboard/clients that
         // ignore `Retry-After` otherwise retry blindly.
         let mut resp: axum::response::Response = crate::errors::ApiError::new(
@@ -196,7 +194,7 @@ pub async fn login(
         return resp;
     }
     if state.auth.is_redacted_placeholder_password() {
-        state.auth.release_login_attempt(client, exempt_global);
+        state.auth.release_login_attempt(client, direct_loopback);
         return crate::errors::ApiError::new(
             503,
             "dashboard password is a redacted-backup placeholder; login is locked until `omniroute reset-password` or OMNIROUTE_ADMIN_PASSWORD is set",
@@ -204,7 +202,7 @@ pub async fn login(
         .into();
     }
     if let Some(load_error) = state.auth.load_error() {
-        state.auth.release_login_attempt(client, exempt_global);
+        state.auth.release_login_attempt(client, direct_loopback);
         return crate::errors::ApiError::new(503, load_error.to_string()).into();
     }
     // CHANGEME restricted: loopback only, proxy-aware (a same-host
@@ -213,7 +211,7 @@ pub async fn login(
         && state.auth.is_default_password()
         && !crate::server::auth::effectively_loopback(remote, &headers)
     {
-        // The reservation already counted this attempt.
+        state.auth.release_login_attempt(client, direct_loopback);
         state.audit("auth.login", "default password refused from non-loopback", false);
         return crate::errors::ApiError::new(
             403,
@@ -222,7 +220,7 @@ pub async fn login(
         .into();
     }
     if !state.auth.try_begin_verify() {
-        state.auth.release_login_attempt(client, exempt_global);
+        state.auth.release_login_attempt(client, direct_loopback);
         let mut resp: axum::response::Response =
             crate::errors::ApiError::new(429, "too many concurrent login attempts").into();
         resp.headers_mut().insert(
@@ -239,19 +237,19 @@ pub async fn login(
             // Correct password, unpersistable session: not a failed
             // login, so refund the reservation instead of counting
             // it toward lockout.
-            state.auth.release_login_attempt(client, exempt_global);
+            state.auth.release_login_attempt(client, direct_loopback);
             state.audit("auth.login", "session persist failed", false);
             return crate::errors::ApiError::new(500, e).into();
         }
     };
     match verified {
         Some(token) => {
-            state.auth.record_successful_login_identity(client, exempt_global);
+            state.auth.record_successful_login_identity(client, direct_loopback);
             let secure = secure_cookie_suffix(&state, remote, &headers);
             let cookie = format!(
                 "omniroute_session={token}; HttpOnly; Path=/; Max-Age=604800; SameSite=Strict{secure}"
             );
-            state.audit("auth.login", "password accepted", true);
+            state.audit_as("operator-session", "auth.login", "password accepted", true);
             (
                 axum::http::StatusCode::OK,
                 [
@@ -842,9 +840,8 @@ pub async fn api_keys_create(
             .into();
         }
     }
-    // validate name (parity: MAX 200 chars)
-    if name.chars().count() > 200 {
-        return crate::errors::ApiError::new(400, "name too long (max 200)").into();
+    if let Err(e) = crate::validate_stored_name("name", name, 200) {
+        return crate::errors::ApiError::new(400, e).into();
     }
     // Same scoping rules as PATCH: an unknown mode or a malformed list must be
     // rejected here rather than silently create a key that behaves as "all".
@@ -883,6 +880,19 @@ pub async fn api_keys_create(
         ("allowedProviders", "allowed_providers"),
     ] {
         if let Some(arr) = scoping_arr(camel, snake) {
+            if arr.len() > 1024
+                || arr.iter().any(|v| {
+                    v.as_str().is_some_and(|s| {
+                        s.chars().count() > 200 || s.chars().any(|c| c.is_control())
+                    })
+                })
+            {
+                return crate::errors::ApiError::new(
+                    400,
+                    format!("{snake} accepts at most 1024 entries of 200 characters"),
+                )
+                .into();
+            }
             if arr.iter().any(|v| v.as_str().is_none()) {
                 return crate::errors::ApiError::new(
                     400,
@@ -931,6 +941,13 @@ pub async fn api_keys_create(
         Ok(v) => v,
         Err(e) => return e.into(),
     };
+    if expires_at_ms.is_some_and(|at| at <= crate::server::security::now_ms()) {
+        return crate::errors::ApiError::new(
+            400,
+            "expiresAtMs is in the past; the key would be born expired",
+        )
+        .into();
+    }
     for field in [
         "dailyUsageLimitUsd", "daily_usage_limit_usd",
         "weeklyUsageLimitUsd", "weekly_usage_limit_usd",
@@ -1075,7 +1092,11 @@ pub async fn api_keys_update(
     }
     if let Some(v) = body.get("name") {
         match v.as_str() {
-            Some(n) if !n.trim().is_empty() && n.chars().count() <= 200 => {}
+            Some(n) if !n.trim().is_empty() => {
+                if let Err(e) = crate::validate_stored_name("name", n, 200) {
+                    return crate::errors::ApiError::new(400, e).into();
+                }
+            }
             _ => {
                 return crate::errors::ApiError::new(
                     400,
@@ -1192,9 +1213,15 @@ pub async fn api_keys_update(
         }
         for field in ["allowed_models", "allowed_combos", "allowed_providers"] {
             if let Some(list) = body.get(field) {
-                let valid = list
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(|v| v.is_string()));
+                let valid = list.as_array().is_some_and(|items| {
+                    items.len() <= 1024
+                        && items.iter().all(|v| {
+                            v.as_str().is_some_and(|s| {
+                                s.chars().count() <= 200
+                                    && !s.chars().any(|c| c.is_control())
+                            })
+                        })
+                });
                 if !valid {
                     return crate::errors::ApiError::new(
                         400,
@@ -1385,16 +1412,10 @@ pub async fn api_keys_revoke(
     if let Err(e) = crate::server::auth::require_management(&state, &headers) {
         return e.into();
     }
-    if state
-        .api_keys
-        .reveal(&id)
-        .is_some_and(|entry| entry.role == "admin")
+    if let Err(e) =
+        crate::server::auth::require_not_admin_key(&state, &headers, "revoking an API key")
     {
-        if let Err(e) =
-            crate::server::auth::require_not_admin_key(&state, &headers, "revoking an admin API key")
-        {
-            return e.into();
-        }
+        return e.into();
     }
     let revoked = match state.api_keys.revoke(&id) {
         Ok(revoked) => revoked,
@@ -1430,6 +1451,9 @@ fn conn_json_reveal(c: &ProviderConnection, reveal_key: bool) -> Value {
             None => Value::Null,
         },
         "apiKeyFull": reveal_key && c.api_key.as_ref().is_some_and(|k| !k.trim().is_empty()),
+        "credentialConfigured": c.api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
+            || c.oauth.access_token.as_ref().is_some_and(|t| !t.trim().is_empty())
+            || c.oauth.refresh_token.as_ref().is_some_and(|t| !t.trim().is_empty()),
         "baseUrl": c.base_url, "allowInternal": c.allow_internal_effective(),
         "allowInternalInferred": c.allow_internal_inferred,
         "allowInternalTokenUrl": c.allow_internal_token_url, "apiType": c.api_type,
@@ -1991,23 +2015,22 @@ fn spec_bare(spec: &str) -> String {
 }
 
 pub(crate) fn model_spec_touches_internal(state: &AppState, spec: &str) -> bool {
-    model_spec_touches_internal_seen(state, spec, &mut Vec::new())
+    model_spec_touches_internal_seen(state, spec, &mut std::collections::HashSet::new())
 }
 
 fn model_spec_touches_internal_seen(
     state: &AppState,
     spec: &str,
-    seen: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
 ) -> bool {
     // Seen is keyed by the raw spelling, tagged by kind: the same
     // normalized name can be a public alias key and an internal
     // combo name, and each identity must be judged on its own.
     let raw = spec.trim().to_string();
     let seen_key = format!("spec:{raw}");
-    if raw.is_empty() || seen.iter().any(|s| s == &seen_key) {
+    if raw.is_empty() || !seen.insert(seen_key) {
         return false;
     }
-    seen.push(seen_key);
     let normalized = normalize_model_spec(&raw);
     let spec = normalized.as_str();
     let spellings = spec_spellings(&raw);
@@ -2035,8 +2058,14 @@ fn model_spec_touches_internal_seen(
     // so declared identities are judged too.
     let combo_name = bare;
     let declares = |models: &[String], providers: &[String]| {
-        models.iter().any(|m| spellings.iter().any(|sp| sp == m))
-            || providers.iter().any(|spec| {
+        models
+            .iter()
+            .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+            .any(|m| spellings.iter().any(|sp| sp == m))
+            || providers
+                .iter()
+                .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+                .any(|spec| {
                 crate::router::combo::parse_provider_spec(spec)
                     .1
                     .is_some_and(|m| spellings.iter().any(|sp| sp == &m))
@@ -2063,6 +2092,7 @@ fn model_spec_touches_internal_seen(
                 .providers
                 .iter()
                 .chain(combo.models.iter())
+                .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
                 .cloned()
                 .collect::<Vec<_>>();
             if specs
@@ -2122,20 +2152,23 @@ pub(crate) fn combo_touches_internal(
     state: &AppState,
     combo: &crate::server::combos_admin::ManagedCombo,
 ) -> bool {
-    combo_touches_internal_seen(state, combo, &mut Vec::new())
+    combo_touches_internal_seen(state, combo, &mut std::collections::HashSet::new())
 }
 
 fn combo_touches_internal_seen(
     state: &AppState,
     combo: &crate::server::combos_admin::ManagedCombo,
-    seen: &mut Vec<String>,
+    seen: &mut std::collections::HashSet<String>,
 ) -> bool {
     let combo_name = format!("combo:{}:{}", combo.id, combo.name);
-    if seen.iter().any(|s| s == &combo_name) {
+    if !seen.insert(combo_name) {
         return false;
     }
-    seen.push(combo_name);
-    for target in &combo.targets {
+    for target in combo
+        .targets
+        .iter()
+        .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+    {
         if target
             .connection_id
             .as_deref()
@@ -2153,6 +2186,7 @@ fn combo_touches_internal_seen(
         .providers
         .iter()
         .chain(combo.models.iter())
+        .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
         .any(|spec| model_spec_touches_internal_seen(state, spec, seen))
 }
 
@@ -2515,11 +2549,17 @@ pub async fn provider_connections_create(
     }
     let raw: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(e) => return crate::errors::ApiError::new(400, format!("invalid body: {e}")).into(),
+        Err(e) => return crate::errors::ApiError::new(400, crate::plain_json_error(&e)).into(),
     };
     let mut conn = match serde_json::from_value::<ProviderConnection>(raw.clone()) {
         Ok(c) => c,
-        Err(e) => return crate::errors::ApiError::new(400, format!("invalid body: {e}")).into(),
+        Err(_) => {
+            return crate::errors::ApiError::new(
+                400,
+                "provider-connection body has a field with the wrong type",
+            )
+            .into()
+        }
     };
     if conn.provider.is_empty() {
         return crate::errors::ApiError::new(400, "missing required field: provider").into();
@@ -2587,6 +2627,10 @@ pub async fn provider_connections_create(
     if conn.name.is_empty() {
         conn.name = conn.provider.clone();
     }
+    if let Err(e) = crate::validate_stored_name("name", &conn.name, 200) {
+        return crate::errors::ApiError::new(400, e).into();
+    }
+    let provider_was_known = state.registry.get(&conn.provider).is_some();
     // Distinguish "field absent" (a new account, inherit) from "explicit []"
     // (the operator cleared the mask) — serde alone cannot tell them apart.
     let requested_hidden = raw
@@ -2760,9 +2804,27 @@ pub async fn provider_connections_create(
         }
     }
     spawn_connection_sync(&state, &headers, conn.clone());
+    let mut warnings: Vec<String> = Vec::new();
+    if !provider_was_known && conn.effective_custom_kind().is_some() {
+        warnings.push(format!(
+            "provider '{}' is not in the registry; it was registered as a custom {}-compatible provider",
+            conn.provider,
+            conn.effective_custom_kind().map(|k| k.as_str()).unwrap_or("")
+        ));
+    }
+    if conn.enabled
+        && conn.api_key.as_ref().is_none_or(|k| k.trim().is_empty())
+        && conn.oauth.access_token.as_ref().is_none_or(|t| t.trim().is_empty())
+        && conn.oauth.refresh_token.as_ref().is_none_or(|t| t.trim().is_empty())
+    {
+        warnings.push(
+            "this connection is enabled with no credential configured; it will only work for keyless providers"
+                .to_string(),
+        );
+    }
     (
         axum::http::StatusCode::CREATED,
-        axum::Json(json!({ "connection": conn_json(&conn) })),
+        axum::Json(json!({ "connection": conn_json(&conn), "warnings": warnings })),
     )
         .into_response()
 }
@@ -2807,6 +2869,9 @@ pub async fn provider_connections_update(
             .map(str::to_string);
     }
     if let Some(n) = body.get("name").and_then(|x| x.as_str()) {
+        if let Err(e) = crate::validate_stored_name("name", n, 200) {
+            return crate::errors::ApiError::new(400, e).into();
+        }
         conn.name = n.to_string();
     }
     // Wrong-typed fields are 400s: `enabled:"false"` must not enable,
@@ -3741,7 +3806,7 @@ pub async fn provider_connections_batch_models_visibility(
     let body: Value = match serde_json::from_slice(&bytes) {
         Ok(body) => body,
         Err(e) => {
-            return crate::errors::ApiError::new(400, format!("invalid JSON body: {e}")).into();
+            return crate::errors::ApiError::new(400, crate::plain_json_error(&e)).into();
         }
     };
     let request = match parse_batch_visibility(&body) {
@@ -5798,8 +5863,15 @@ pub async fn provider_connections_test(
         json!(classify_test_failure(status, &detail))
     };
     let default_message_model = candidates.first().map(|c| c.model.clone());
+    let detail = if conn.enabled {
+        detail
+    } else {
+        format!(
+            "{detail}; note: this account is disabled and will not serve traffic until enabled"
+        )
+    };
     // Classify on the full detail; display a bounded copy.
-    let detail: String = detail.chars().take(300).collect();
+    let detail: String = detail.chars().take(400).collect();
     (
         axum::http::StatusCode::OK,
         axum::Json(json!({
@@ -5814,6 +5886,7 @@ pub async fn provider_connections_test(
             "verdict": verdict,
             "messageCandidates": message_candidates_json(&candidates),
             "defaultMessageModel": default_message_model,
+            "enabled": conn.enabled,
         })),
     )
         .into_response()
@@ -6501,7 +6574,7 @@ pub async fn api_keys_rotate(
             state.audit("api_key.rotate", format!("id={id} conflict"), false);
             crate::errors::ApiError::new(
                 409,
-                "another rotate of this API key is in flight; retry to get the live secret",
+                "this API key was just rotated or a rotate is in flight; retry shortly to get the live secret",
             )
             .into()
         }

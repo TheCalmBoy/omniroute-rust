@@ -561,27 +561,6 @@ fn add_opencode_headers(provider: &str, headers: &mut Vec<(String, String)>) {
 }
 
 
-fn percent_decode(raw: &str) -> Vec<u8> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(value) = u8::from_str_radix(hex, 16) {
-                out.push(value);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
-
-
 /// Drop hop-by-hop headers (and anything a `Connection:` token
 /// names) from an outbound header list. They describe one hop's
 /// framing, not the origin request; forwarding a caller's
@@ -756,9 +735,12 @@ async fn connect_tunnel_send(
         );
         if !proxy.username().is_empty() || proxy.password().is_some() {
             use base64::Engine as _;
-            let mut credentials = percent_decode(proxy.username());
+            let mut credentials = crate::percent_decode_bytes(proxy.username(), false);
             credentials.push(b':');
-            credentials.extend(percent_decode(proxy.password().unwrap_or_default()));
+            credentials.extend(crate::percent_decode_bytes(
+                proxy.password().unwrap_or_default(),
+                false,
+            ));
             request.push_str(&format!(
                 "Proxy-Authorization: Basic {}\r\n",
                 base64::engine::general_purpose::STANDARD.encode(credentials)
@@ -1077,6 +1059,7 @@ pub(crate) fn with_extra_ca(builder: reqwest::ClientBuilder) -> reqwest::ClientB
 pub fn explicit_egress_client() -> Client {
     with_extra_ca(
         Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .redirect(same_origin_redirect_policy())
@@ -1105,6 +1088,7 @@ impl UpstreamClient {
 
     fn build_client(connect_timeout_ms: u64, request_timeout_ms: u64) -> Client {
         with_extra_ca(Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .redirect(same_origin_redirect_policy())
@@ -2183,6 +2167,15 @@ mod egress_dispatch_tests {
 
     /// Fail-closed: an unavailable required proxy produces the 503 ApiError the
     /// dispatch site maps to `EGRESS_ERROR_CODE`, never a direct dial.
+    #[test]
+    fn proxy_credentials_percent_decode_never_panics_on_multibyte() {
+        assert_eq!(
+            crate::percent_decode_bytes("%a\u{e9}", false),
+            "%a\u{e9}".as_bytes()
+        );
+        assert_eq!(crate::percent_decode_bytes("a%40b", false), b"a@b");
+    }
+
     #[test]
     fn an_unavailable_required_proxy_maps_to_the_egress_error() {
         let mut pool = pool_with(Vec::new());

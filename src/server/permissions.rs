@@ -97,7 +97,7 @@ pub static ACTIONS: &[Action] = &[
         "delete_v1_api_keys_id",
         "DELETE",
         "/v1/api-keys/{id}",
-        Who::Management,
+        Who::OperatorMaster,
         WRITE | SPEND | SECRETS | DESTRUCTIVE
     ),
     action!(
@@ -637,6 +637,13 @@ pub static ACTIONS: &[Action] = &[
         "get_v1_quota_usage",
         "GET",
         "/v1/quota/usage",
+        Who::Management,
+        READ | INTERNAL | SPEND | ROUTING
+    ),
+    action!(
+        "get_v1_quota",
+        "GET",
+        "/v1/quota",
         Who::Management,
         READ | INTERNAL | SPEND | ROUTING
     ),
@@ -1731,6 +1738,19 @@ mod tests {
             assert_eq!(a.who, Who::Management, "{path}");
             assert!(a.effects & INTERNAL != 0, "{path} must declare INTERNAL");
             assert!(a.effects & ROUTING != 0, "{path} must declare ROUTING");
+        }
+        for (method, path) in [
+            (Method::POST, "/v1/api-keys"),
+            (Method::DELETE, "/v1/api-keys/abc"),
+            (Method::POST, "/v1/api-keys/abc/reveal"),
+            (Method::POST, "/v1/api-keys/abc/rotate"),
+        ] {
+            let a = lookup(&method, path).unwrap();
+            assert_eq!(
+                a.who,
+                Who::OperatorMaster,
+                "{path}: credential mint/reveal/rotate/delete is operator-only; an admin key cannot create keys, so every key is an operator asset"
+            );
         }
         let redaction = lookup(&Method::PUT, "/v1/security/secret-redaction").unwrap();
         assert_eq!(redaction.who, Who::Management);

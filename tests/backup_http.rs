@@ -585,7 +585,7 @@ async fn download_returns_the_snapshot_bytes_with_a_filename() {
         "download must return the document set, got keys: {body}"
     );
     assert_eq!(body["mode"].as_str(), Some("redacted"));
-    assert_eq!(body["format_version"].as_u64(), Some(1));
+    assert_eq!(body["format_version"].as_u64(), Some(2));
     assert!(
         body["files"].as_array().map(|a| !a.is_empty()).unwrap_or(false),
         "download must list the documents it carries: {body}"

@@ -40,9 +40,9 @@ does `OMNIROUTE_BUILD_ID`, for the pkgrel to appear).
 cd packaging/arch/gui && makepkg -si
 ```
 
-Depends on `omniroute-rust-bin` at this version or newer (shell and
-gateway ship as a pair; CI asserts the version sites match, and a
-mismatched gateway is a tray warning), `webkit2gtk-4.1`, `gtk3`,
+Depends on the exact gateway build `omniroute=$pkgver-$pkgrel`
+(either channel; shell and gateway ship as a matched pair and move
+together on upgrade/downgrade), `webkit2gtk-4.1`, `gtk3`,
 `libayatana-appindicator` (tray). CI also builds `omniroute-rust-gui`
 alongside the gateway package on version tags / manual workflow runs and
 attaches it to the GitHub release when the GUI build succeeds.

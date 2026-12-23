@@ -16,6 +16,54 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// aggregate board is invisible; the live history sample stays uncached.
 const DASHBOARD_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
+
+pub fn combo_usage_json(
+    state: &AppState,
+    provider: &str,
+    connection_id: Option<&str>,
+) -> serde_json::Value {
+    let mut combos: Vec<String> = Vec::new();
+    let mut check = |name: &str, providers: &[String], targets: &[crate::server::combos_admin::ComboTarget]| {
+        let provider_hit = providers.iter().any(|spec| {
+            crate::router::combo::parse_provider_spec(spec).0 == provider
+        }) || targets.iter().any(|target| {
+            crate::router::combo::parse_provider_spec(&target.target).0 == provider
+        });
+        let account_hit = connection_id.is_none_or(|connection_id| {
+            targets.iter().any(|target| {
+                target.connection_id.as_deref() == Some(connection_id)
+                    || target
+                        .allowed_connection_ids
+                        .iter()
+                        .any(|id| id == connection_id)
+            }) || (provider_hit
+                && targets.iter().all(|target| {
+                    target.connection_id.is_none()
+                        && target.allowed_connection_ids.is_empty()
+                }))
+        });
+        if provider_hit && account_hit && !combos.iter().any(|known| known == name) {
+            combos.push(name.to_string());
+        }
+    };
+    for combo in state.combos.list() {
+        check(&combo.name, &combo.providers, &combo.targets);
+    }
+    for combo in &state.config.combos {
+        check(&combo.name, &combo.providers, &[]);
+    }
+    combos.sort();
+    serde_json::json!({ "count": combos.len(), "combos": combos })
+}
+
+fn success_rate_pct(requests: u64, errors: u64) -> f64 {
+    if requests == 0 {
+        0.0
+    } else {
+        (((requests - errors) as f64 / requests as f64) * 1000.0).round() / 10.0
+    }
+}
+
 fn dashboard_cache_get(state: &AppState, key: &str) -> Option<bytes::Bytes> {
     let cache = state.dashboard_cache.lock().unwrap_or_else(|e| e.into_inner());
     let (stored_at, body) = cache.get(key)?;
@@ -190,6 +238,7 @@ fn dashboard_shell(headers: &HeaderMap) -> axum::response::Response {
 struct CachedAsset {
     etag: String,
     gzip: Option<bytes::Bytes>,
+    brotli: Option<bytes::Bytes>,
 }
 
 fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
@@ -217,7 +266,13 @@ fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
         let _ = encoder.write_all(body);
         encoder.finish().ok().map(bytes::Bytes::from)
     }).flatten().filter(|gz| gz.len() * 10 < body.len() * 9); // retain only if gzip saves >=10% (font: ~4MB duplicate for 1.6KB)
-    let asset = Arc::new(CachedAsset { etag, gzip });
+    let brotli = (body.len() >= 1024).then(|| {
+        use std::io::Write as _;
+        let mut encoder = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        let _ = encoder.write_all(body);
+        bytes::Bytes::from(encoder.into_inner())
+    }).filter(|br| br.len() * 10 < body.len() * 9);
+    let asset = Arc::new(CachedAsset { etag, gzip, brotli });
     cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -226,17 +281,17 @@ fn cached_asset(body: &'static [u8]) -> Arc<CachedAsset> {
     asset
 }
 
-/// Does an `Accept-Encoding` value admit gzip (token present, not `q=0`)?
-fn accepts_gzip(headers: &HeaderMap) -> bool {
+/// `Accept-Encoding` q-value for one coding token (wildcard applies).
+fn encoding_q(headers: &HeaderMap, token_name: &str) -> f32 {
     let Some(value) = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
     else {
-        return false;
+        return 0.0;
     };
     // Coding tokens are case-insensitive (`GZIP` is gzip), and the
     // qvalue is a number, not one of four spellings of zero.
-    let mut gzip_q: Option<f32> = None;
+    let mut token_q: Option<f32> = None;
     let mut star_q: Option<f32> = None;
     for token in value.split(',') {
         let mut parts = token.split(';');
@@ -251,13 +306,13 @@ fn accepts_gzip(headers: &HeaderMap) -> bool {
             })
             .next()
             .unwrap_or(1.0);
-        if name.eq_ignore_ascii_case("gzip") {
-            gzip_q = Some(q);
+        if name.eq_ignore_ascii_case(token_name) {
+            token_q = Some(q);
         } else if name == "*" {
             star_q = Some(q);
         }
     }
-    gzip_q.or(star_q).is_some_and(|q| q > 0.0)
+    token_q.or(star_q).unwrap_or(0.0)
 }
 
 /// Serve one embedded text asset with a strong ETag (revalidation under
@@ -276,8 +331,13 @@ fn asset_response(
     // they get different strong ETags: sharing one let a cache
     // revalidate a gzip body against an identity request (and vice
     // versa) and serve the wrong bytes under a 304.
-    let serve_gzip = accepts_gzip(headers) && cached.gzip.is_some();
-    let etag = if serve_gzip {
+    let gzip_q = encoding_q(headers, "gzip");
+    let br_q = encoding_q(headers, "br");
+    let serve_br = br_q > 0.0 && br_q >= gzip_q && cached.brotli.is_some();
+    let serve_gzip = !serve_br && gzip_q > 0.0 && cached.gzip.is_some();
+    let etag = if serve_br {
+        format!("\"{}-br\"", cached.etag.trim_matches('"'))
+    } else if serve_gzip {
         format!("\"{}-gzip\"", cached.etag.trim_matches('"'))
     } else {
         cached.etag.clone()
@@ -298,6 +358,13 @@ fn asset_response(
         });
         if matches {
             *response.status_mut() = StatusCode::NOT_MODIFIED;
+            return response;
+        }
+    }
+    if serve_br {
+        if let Some(brotli) = &cached.brotli {
+            out.insert(header::CONTENT_ENCODING, "br".parse().unwrap());
+            *response.body_mut() = axum::body::Body::from(brotli.clone());
             return response;
         }
     }
@@ -630,6 +697,32 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
     let cooling = state.circuits.cooldown_snapshot();
     let model_cooling = state.circuits.model_cooldown_snapshot();
     let count_kind = |kind: &str| model_cooling.iter().filter(|r| r.kind == kind).count();
+    let circuits = serde_json::json!({
+        "tracked_connections": tracked.len(),
+        "in_flight": tracked.iter().map(|(_, n, _)| (*n).max(0)).sum::<i64>(),
+        "cooling_connections": cooling.len(),
+        "open_breakers": cooling.iter().filter(|r| r.breaker_remaining_ms > 0).count(),
+        "model_cooldowns": count_kind("model-cooldown"),
+        "account_model_cooldowns": count_kind("account-model-cooldown"),
+        "model_bans": count_kind("model-ban"),
+        "cooling": cooling.iter().map(|r| serde_json::json!({
+            "provider": r.provider,
+            "connection_id": r.connection_id,
+            "account_label": label(&r.connection_id),
+            "cooldown_remaining_ms": r.cooldown_remaining_ms,
+            "breaker_remaining_ms": r.breaker_remaining_ms,
+            "backoff_level": r.backoff_level,
+            "in_flight": r.in_flight,
+        })).collect::<Vec<_>>(),
+        "model_cooling": model_cooling.iter().map(|r| serde_json::json!({
+            "provider": r.provider,
+            "model": r.model,
+            "kind": r.kind,
+            "connection_id": r.connection_id,
+            "account_label": label(&r.connection_id),
+            "cooldown_remaining_ms": r.cooldown_remaining_ms,
+        })).collect::<Vec<_>>(),
+    });
     (
         StatusCode::OK,
         axum::Json(serde_json::json!({
@@ -643,6 +736,9 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
             "requests": state.request_log_total.load(std::sync::atomic::Ordering::Relaxed),
             "failures": state.request_log_failures.load(std::sync::atomic::Ordering::Relaxed),
             "providers_with_keys": providers.len(),
+            "routableProviders": providers.len(),
+            "providerModelPairs": models,
+            "catalogModelIds": crate::model_catalog::model_count(),
             "providers_with_keys_scope": "routable providers: keyed, OAuth, local/base-url connections, and the keyless OpenCode free lane (hasKey stays false for keyless rows in /v1/providers)",
             "models": models,
             "models_scope": "sum of per-provider model rosters over routable providers (provider/model pairs; excludes auto/* combos, so it differs from the /v1/models list length by design)",
@@ -677,32 +773,7 @@ pub async fn stats(State(state): State<Arc<AppState>>, headers: HeaderMap) -> im
                 "oldest_ts_ms": audit_oldest,
                 "newest_ts_ms": audit_newest,
             },
-            "circuits": {
-                "tracked_connections": tracked.len(),
-                "in_flight": tracked.iter().map(|(_, n, _)| (*n).max(0)).sum::<i64>(),
-                "cooling_connections": cooling.len(),
-                "open_breakers": cooling.iter().filter(|r| r.breaker_remaining_ms > 0).count(),
-                "model_cooldowns": count_kind("model-cooldown"),
-                "account_model_cooldowns": count_kind("account-model-cooldown"),
-                "model_bans": count_kind("model-ban"),
-                "cooling": cooling.iter().map(|r| serde_json::json!({
-                    "provider": r.provider,
-                    "connection_id": r.connection_id,
-                    "account_label": label(&r.connection_id),
-                    "cooldown_remaining_ms": r.cooldown_remaining_ms,
-                    "breaker_remaining_ms": r.breaker_remaining_ms,
-                    "backoff_level": r.backoff_level,
-                    "in_flight": r.in_flight,
-                })).collect::<Vec<_>>(),
-                "model_cooling": model_cooling.iter().map(|r| serde_json::json!({
-                    "provider": r.provider,
-                    "model": r.model,
-                    "kind": r.kind,
-                    "connection_id": r.connection_id,
-                    "account_label": label(&r.connection_id),
-                    "cooldown_remaining_ms": r.cooldown_remaining_ms,
-                })).collect::<Vec<_>>(),
-            },
+            "circuits": circuits,
         })),
     )
         .into_response()
@@ -1617,8 +1688,10 @@ fn stats_providers_body(state: &AppState, range: &AnalyticsRange) -> serde_json:
                 a.1 += 1;
             }
             a.2 += e.latency_ms;
-            a.3 += e.prompt_tokens;
-            a.4 += e.completion_tokens as i64;
+            if e.status < 400 {
+                a.3 += e.prompt_tokens;
+                a.4 += e.completion_tokens as i64;
+            }
         },
     );
     let sampled = durable + ring_only;
@@ -1634,11 +1707,14 @@ fn stats_providers_body(state: &AppState, range: &AnalyticsRange) -> serde_json:
             "provider": name,
             "requests": requests,
             "errors": errors,
-            "success_rate": if requests > 0 { ((requests - errors) as f64 / requests as f64 * 100.0).round() } else { 0.0 },
+            "success_rate": success_rate_pct(requests, errors),
             "avg_latency_ms": lat_sum.checked_div(requests).unwrap_or(0),
             "prompt_tokens": tin,
             "completion_tokens": tout,
             "cooldown_ms": rt.map(|p| p.cooldown_ms).unwrap_or(0),
+            "cooldown_reason": rt.and_then(|p| p.cooldown_reason.clone()),
+            "cooling_accounts": rt.map(|p| p.cooling_accounts).unwrap_or(0),
+            "account_count": rt.map(|p| p.account_count).unwrap_or(0),
             "in_flight": rt.map(|p| p.in_flight).unwrap_or(0),
             "has_key": rt.map(|p| p.has_key).unwrap_or(false),
             "format": rt.map(|p| p.format.clone()).unwrap_or_else(|| "unknown".into()),
@@ -1890,7 +1966,7 @@ fn combo_health_body(state: &AppState) -> serde_json::Value {
                     .collect::<Vec<String>>(),
                 "requests": requests,
                 "errors": errors,
-                "success_rate": if requests == 0 { 0.0 } else { (((requests - errors) as f64 / requests as f64) * 100.0).round() },
+                "success_rate": success_rate_pct(requests, errors),
                 "avg_latency_ms": if requests == 0 { 0 } else { lat / requests },
                 "by_model": by_model,
                 "model_status": model_status,
@@ -2176,8 +2252,11 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
             a.iter()
                 .map(|p| {
                     let id = p.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-                    let matching: Vec<_> =
-                        connections.iter().filter(|c| c.provider == id).collect();
+                    let canonical_id = crate::registry::resolve_provider_alias(id).unwrap_or(id);
+                    let matching: Vec<_> = connections
+                        .iter()
+                        .filter(|c| c.provider == id || c.provider == canonical_id)
+                        .collect();
                     let conn = matching.first();
                     let live = runtime.iter().find(|r| r.id == id || r.id.ends_with(&format!("-{id}")));
                     let has_key = live.map(|l| l.has_key).unwrap_or(false)
@@ -2203,7 +2282,7 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                         state.registry.models_for(id)
                     };
                     let mut v = p.clone();
-                    if crate::oauth::is_subscription_provider(id) {
+                    if crate::oauth::is_subscription_provider(canonical_id) {
                         v["category"] = serde_json::json!("oauth");
                         v["auth"] = serde_json::json!("oauth");
                     }
@@ -2230,9 +2309,20 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                             total > 0,
                         )
                     );
+                    v["canonicalId"] = serde_json::json!(canonical_id);
                     {
                         let reg = state.registry.get(id);
-                        v["baseUrl"] = serde_json::json!(reg.as_ref().map(|e| e.base_url.clone()).filter(|b| !b.is_empty()));
+                        let raw_base = reg
+                            .as_ref()
+                            .map(|e| e.base_url.clone())
+                            .filter(|b| !b.is_empty());
+                        let placeholder = reg.as_ref().is_some_and(|e| e.requires_base_url)
+                            || raw_base
+                                .as_deref()
+                                .is_some_and(|b| !crate::config::is_usable_base_url(b));
+                        v["baseUrl"] = serde_json::json!(if placeholder { None } else { raw_base });
+                        v["exampleBaseUrl"] = serde_json::json!(placeholder
+                            .then(|| { crate::registry::example_base_url(canonical_id) }));
                         v["requiresBaseUrl"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.requires_base_url));
                         v["isLocal"] = serde_json::json!(reg.as_ref().is_some_and(|e| e.is_local));
                         v["keyRequired"] = match reg.as_ref() { None => serde_json::Value::Null, Some(e) => serde_json::json!(e.auth_type != crate::registry::AuthType::Local) };
@@ -2252,6 +2342,10 @@ fn provider_catalog_body(state: &AppState) -> serde_json::Value {
                     v["connected"] = serde_json::json!(connected > 0);
                     v["hasKey"] = serde_json::json!(has_key);
                     v["cooldownMs"] = serde_json::json!(cooldown_ms);
+                    v["cooldownReason"] = serde_json::json!(live.and_then(|l| l.cooldown_reason.clone()));
+                    v["coolingAccounts"] = serde_json::json!(live.map(|l| l.cooling_accounts).unwrap_or(0));
+                    v["accountCount"] = serde_json::json!(live.map(|l| l.account_count).unwrap_or(0));
+                    v["comboUsage"] = combo_usage_json(state, id, None);
                     v["inFlight"] = serde_json::json!(live.map(|l| l.in_flight).unwrap_or(0));
                     v["connectionId"] = serde_json::json!(conn.map(|c| c.id.clone()));
                     v["connectionIds"] = serde_json::json!(matching.iter().map(|c| c.id.clone()).collect::<Vec<_>>());
@@ -3176,7 +3270,8 @@ fn analytics_entries(
 /// `summary.errorCount`, and the hardcoded `byServiceTier` row
 /// ("standard", savings 0) is removed. `byModel` is keyed by
 /// provider+model, `summary.uniqueProviders` is the honest name for the
-/// provider count (`uniqueAccounts` kept as a compat alias, same value),
+/// provider count, `uniqueAccounts` is distinct provider+account pairs
+/// (null account = `unattributedRequests`),
 /// and `errorBreakdown` names every error status `http_<status>`,
 /// 5xx included. No USD cost is
 /// reported: `summary.totalCost` and the per-day/model/provider `cost`
@@ -3213,55 +3308,67 @@ pub async fn usage_analytics(
     cached_json(body)
 }
 
-fn usage_analytics_body(
-    state: &AppState,
-    range: &AnalyticsRange,
-    now_ms: u128,
-) -> serde_json::Value {
+type AnalyticsByModel =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, (u64, u64, u64, u64, u128, u64)>>;
 
-    let mut prompt: u64 = 0;
-    let mut completion: u64 = 0;
-    let mut ok: u64 = 0;
-    let mut lat_sum: u64 = 0;
-    let mut error_count: u64 = 0;
-    let mut models: std::collections::BTreeSet<String> = Default::default();
-    let mut providers: std::collections::BTreeSet<String> = Default::default();
-    // epoch-day -> (requests, prompt, completion, total); formatted to a
-    // date string only for the (few) output buckets, not per entry.
-    let mut daily: std::collections::BTreeMap<i64, (u64, u64, u64, u64)> = Default::default();
-    let mut activity: std::collections::BTreeMap<i64, u64> = Default::default();
-    // provider -> model -> (requests, prompt, completion, total, last ts,
-    // latency sum). Keyed by the pair: the same model name served by two
-    // providers is two rows, not one row credited to whichever provider
-    // was seen first. Nested maps keep the per-row lookup borrowed.
-    type ModelAgg = (u64, u64, u64, u64, u128, u64);
-    let mut by_model: std::collections::BTreeMap<
-        String,
-        std::collections::BTreeMap<String, ModelAgg>,
-    > = Default::default();
-    // provider -> (requests, prompt, completion, total, latency sum, last ts)
-    let mut by_provider: std::collections::BTreeMap<String, (u64, u64, u64, u64, u64, u128)> = Default::default();
-    let mut errors: std::collections::BTreeMap<String, u64> = Default::default();
-    let mut weekly_tokens = [0u64; 7];
-    let mut weekly_counts = [0u64; 7];
-    let mut first_ts: Option<u128> = None;
-    let mut last_ts: Option<u128> = None;
+#[derive(Default)]
+struct AnalyticsAcc {
+    prompt: u64,
+    completion: u64,
+    failed_estimated_prompt: u64,
+    requesters: std::collections::BTreeSet<String>,
+    accounts: std::collections::BTreeSet<String>,
+    unattributed: u64,
+    ok: u64,
+    lat_sum: u64,
+    error_count: u64,
+    models: std::collections::BTreeSet<String>,
+    providers: std::collections::BTreeSet<String>,
+    daily: std::collections::BTreeMap<i64, (u64, u64, u64, u64)>,
+    activity: std::collections::BTreeMap<i64, u64>,
+    by_model: AnalyticsByModel,
+    by_provider: std::collections::BTreeMap<String, (u64, u64, u64, u64, u64, u128)>,
+    errors: std::collections::BTreeMap<String, u64>,
+    weekly_tokens: [u64; 7],
+    weekly_counts: [u64; 7],
+    first_ts: Option<u128>,
+    last_ts: Option<u128>,
+}
 
-    let (durable_count, ring_only_count) =
-        analytics_fold(state, range, now_ms, &mut |e| {
-        prompt += e.prompt_tokens;
-        completion += e.completion_tokens;
-        let total = e.prompt_tokens + e.completion_tokens;
+impl AnalyticsAcc {
+    fn add_row(&mut self, e: &AnalyticsRow) {
+        let counted_prompt = if e.status < 400 { e.prompt_tokens } else { 0 };
+        let counted_completion = if e.status < 400 { e.completion_tokens } else { 0 };
+        if e.status >= 400 {
+            self.failed_estimated_prompt += e.prompt_tokens;
+        }
+        self.prompt += counted_prompt;
+        self.completion += counted_completion;
+        let total = counted_prompt + counted_completion;
+        if let Some(requester) = e.requester {
+            if requester != "master key" && requester != "dashboard operator" {
+                self.requesters.insert(requester.to_string());
+            }
+        }
+        match e.account {
+            Some(account) if !account.is_empty() => {
+                self.accounts.insert(format!(
+                    "{}\u{1f}{account}",
+                    e.provider.unwrap_or("(unrouted)")
+                ));
+            }
+            _ => self.unattributed += 1,
+        }
         if e.status < 400 {
-            ok += 1;
+            self.ok += 1;
         } else {
             // Every error status names itself, 5xx included: lumping
             // server errors into "unclassified" hid exactly the class
             // the breakdown exists to show.
-            *errors.entry(format!("http_{}", e.status)).or_insert(0) += 1;
-            error_count += 1;
+            *self.errors.entry(format!("http_{}", e.status)).or_insert(0) += 1;
+            self.error_count += 1;
         }
-        lat_sum += e.latency_ms;
+        self.lat_sum += e.latency_ms;
         // Key the breakdown by what actually served. A combo request logs its
         // combo name in `model`, so keying by `model` put all a combo's
         // traffic under one fake model — the same symptom the log/CSV split
@@ -3269,56 +3376,207 @@ fn usage_analytics_body(
         // Borrow keys; clone only on first sight of a model/provider. At
         // 283k entries the per-row clones dominated this loop.
         let served: &str = e.routed_model.unwrap_or(e.model);
-        if !models.contains(served) {
-            models.insert(served.to_string());
+        if !self.models.contains(served) {
+            self.models.insert(served.to_string());
         }
         let provider: &str = e.provider.unwrap_or("(unrouted)");
-        if !providers.contains(provider) {
-            providers.insert(provider.to_string());
+        if !self.providers.contains(provider) {
+            self.providers.insert(provider.to_string());
         }
         let day = (e.ts_ms / 86_400_000) as i64;
-        let d = daily.entry(day).or_insert((0, 0, 0, 0));
+        let d = self.daily.entry(day).or_insert((0, 0, 0, 0));
         d.0 += 1;
-        d.1 += e.prompt_tokens;
-        d.2 += e.completion_tokens;
+        d.1 += counted_prompt;
+        d.2 += counted_completion;
         d.3 += total;
-        *activity.entry(day).or_insert(0) += total;
-        if !by_model.contains_key(provider) {
-            by_model.insert(provider.to_string(), Default::default());
+        *self.activity.entry(day).or_insert(0) += total;
+        if !self.by_model.contains_key(provider) {
+            self.by_model.insert(provider.to_string(), Default::default());
         }
-        let provider_models = by_model.get_mut(provider).expect("just inserted");
+        let provider_models = self.by_model.get_mut(provider).expect("just inserted");
         if !provider_models.contains_key(served) {
             provider_models.insert(served.to_string(), (0, 0, 0, 0, e.ts_ms, 0));
         }
         let m = provider_models.get_mut(served).expect("just inserted");
         m.0 += 1;
-        m.1 += e.prompt_tokens;
-        m.2 += e.completion_tokens;
+        m.1 += counted_prompt;
+        m.2 += counted_completion;
         m.3 += total;
         m.4 = m.4.max(e.ts_ms);
         // True mean below: (avg + next) / 2 is an exponential decay that
         // weights the last request at 50%, not an average.
         m.5 += e.latency_ms;
-        if !by_provider.contains_key(provider) {
-            by_provider.insert(provider.to_string(), (0, 0, 0, 0, 0, e.ts_ms));
+        if !self.by_provider.contains_key(provider) {
+            self.by_provider.insert(provider.to_string(), (0, 0, 0, 0, 0, e.ts_ms));
         }
-        let p = by_provider.get_mut(provider).expect("just inserted");
+        let p = self.by_provider.get_mut(provider).expect("just inserted");
         p.0 += 1;
-        p.1 += e.prompt_tokens;
-        p.2 += e.completion_tokens;
+        p.1 += counted_prompt;
+        p.2 += counted_completion;
         p.3 += total;
         p.4 += e.latency_ms;
         p.5 = p.5.max(e.ts_ms);
         let wd = weekday_index(e.ts_ms);
-        weekly_tokens[wd] += total;
-        weekly_counts[wd] += 1;
-        first_ts = Some(first_ts.map_or(e.ts_ms, |v| v.min(e.ts_ms)));
-        last_ts = Some(last_ts.map_or(e.ts_ms, |v| v.max(e.ts_ms)));
-        });
+        self.weekly_tokens[wd] += total;
+        self.weekly_counts[wd] += 1;
+        self.first_ts = Some(self.first_ts.map_or(e.ts_ms, |v| v.min(e.ts_ms)));
+        self.last_ts = Some(self.last_ts.map_or(e.ts_ms, |v| v.max(e.ts_ms)));
+    }
+
+    fn add_group(&mut self, g: &crate::history::AnalyticsGroup) {
+        let counted_prompt = if g.status < 400 { g.prompt_tokens } else { 0 };
+        let counted_completion = if g.status < 400 { g.completion_tokens } else { 0 };
+        if g.status >= 400 {
+            self.failed_estimated_prompt += g.prompt_tokens;
+        }
+        self.prompt += counted_prompt;
+        self.completion += counted_completion;
+        let total = counted_prompt + counted_completion;
+        if let Some(requester) = &g.requester {
+            if requester != "master key" && requester != "dashboard operator" {
+                self.requesters.insert(requester.clone());
+            }
+        }
+        match &g.account {
+            Some(account) if !account.is_empty() => {
+                self.accounts
+                    .insert(format!("{}\u{1f}{account}", g.provider));
+            }
+            _ => self.unattributed += g.requests,
+        }
+        if g.status < 400 {
+            self.ok += g.requests;
+        } else {
+            *self.errors.entry(format!("http_{}", g.status)).or_insert(0) += g.requests;
+            self.error_count += g.requests;
+        }
+        self.lat_sum += g.latency_sum;
+        self.models.insert(g.served_model.clone());
+        self.providers.insert(g.provider.clone());
+        let d = self.daily.entry(g.day).or_insert((0, 0, 0, 0));
+        d.0 += g.requests;
+        d.1 += counted_prompt;
+        d.2 += counted_completion;
+        d.3 += total;
+        *self.activity.entry(g.day).or_insert(0) += total;
+        let m = self
+            .by_model
+            .entry(g.provider.clone())
+            .or_default()
+            .entry(g.served_model.clone())
+            .or_insert((0, 0, 0, 0, g.last_ts_ms, 0));
+        m.0 += g.requests;
+        m.1 += counted_prompt;
+        m.2 += counted_completion;
+        m.3 += total;
+        m.4 = m.4.max(g.last_ts_ms);
+        m.5 += g.latency_sum;
+        let p = self
+            .by_provider
+            .entry(g.provider.clone())
+            .or_insert((0, 0, 0, 0, 0, g.last_ts_ms));
+        p.0 += g.requests;
+        p.1 += counted_prompt;
+        p.2 += counted_completion;
+        p.3 += total;
+        p.4 += g.latency_sum;
+        p.5 = p.5.max(g.last_ts_ms);
+        let wd = ((g.day + 4).rem_euclid(7)) as usize;
+        self.weekly_tokens[wd] += total;
+        self.weekly_counts[wd] += g.requests;
+        self.first_ts = Some(self.first_ts.map_or(g.first_ts_ms, |v| v.min(g.first_ts_ms)));
+        self.last_ts = Some(self.last_ts.map_or(g.last_ts_ms, |v| v.max(g.last_ts_ms)));
+    }
+}
+
+fn analytics_acc_sql(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> Option<(AnalyticsAcc, usize, usize)> {
+    let cutoff = range.window_ms.map(|w| now_ms.saturating_sub(w));
+    let ring = state.request_log_snapshot(usize::MAX);
+    let ring_oldest = ring.iter().map(|e| e.ts_ms).min();
+    let tail_limit = ring.len().saturating_mul(4).saturating_add(4096);
+    let (groups, tail) =
+        state.analytics_snapshot(range.read_days, cutoff, ring_oldest, tail_limit)?;
+    let mut acc = AnalyticsAcc::default();
+    let mut durable_count = 0usize;
+    for g in &groups {
+        durable_count += g.requests as usize;
+        acc.add_group(g);
+    }
+    let mut durable_twins: HashMap<u64, usize> = HashMap::new();
+    for record in &tail {
+        *durable_twins
+            .entry(AnalyticsRow::from(record).twin_key())
+            .or_insert(0) += 1;
+    }
+    let mut ring_only = 0usize;
+    for e in &ring {
+        if cutoff.is_some_and(|c| e.ts_ms < c) {
+            continue;
+        }
+        let row = AnalyticsRow::from(e);
+        let twin = durable_twins
+            .get_mut(&row.twin_key())
+            .filter(|count| **count > 0);
+        match twin {
+            Some(count) => *count -= 1,
+            None => {
+                ring_only += 1;
+                acc.add_row(&row);
+            }
+        }
+    }
+    Some((acc, durable_count, ring_only))
+}
+
+fn usage_analytics_body(
+    state: &AppState,
+    range: &AnalyticsRange,
+    now_ms: u128,
+) -> serde_json::Value {
+    let (acc, durable_count, ring_only_count) = match analytics_acc_sql(state, range, now_ms) {
+        Some(done) => done,
+        None => {
+            let mut acc = AnalyticsAcc::default();
+            let (durable, ring_only) =
+                analytics_fold(state, range, now_ms, &mut |e| acc.add_row(e));
+            (acc, durable, ring_only)
+        }
+    };
+    let AnalyticsAcc {
+        prompt,
+        completion,
+        failed_estimated_prompt,
+        requesters,
+        accounts,
+        unattributed,
+        ok,
+        lat_sum,
+        error_count,
+        models,
+        providers,
+        daily,
+        activity,
+        by_model,
+        by_provider,
+        errors,
+        weekly_tokens,
+        weekly_counts,
+        first_ts,
+        last_ts,
+    } = acc;
 
     let total_requests = (durable_count + ring_only_count) as u64;
     let total_tokens = prompt + completion;
-    let enabled_api_keys = state.api_keys.list().iter().filter(|k| k.enabled).count();
+    let enabled_api_keys = state
+        .api_keys
+        .list()
+        .iter()
+        .filter(|k| k.enabled && !k.is_expired_at(now_ms))
+        .count();
     let summary = serde_json::json!({
         "totalRequests": total_requests,
         "promptTokens": prompt,
@@ -3327,11 +3585,13 @@ fn usage_analytics_body(
         // Distinct provider+model pairs, matching the byModel rows.
         "uniqueModels": by_model.values().map(|m| m.len()).sum::<usize>(),
         "uniqueProviders": providers.len(),
-        // Compat alias: this was always a provider count, never accounts.
-        "uniqueAccounts": providers.len(),
+        "uniqueAccounts": accounts.len(),
+        "unattributedRequests": unattributed,
         "enabledApiKeys": enabled_api_keys,
-        // Compat alias: enabled keys, not keys seen in the window.
-        "uniqueApiKeys": enabled_api_keys,
+        "uniqueApiKeys": requesters.len(),
+        "uniqueApiKeysScope": "distinct api-key requester names with at least one event in window",
+        "failedEstimatedPromptTokens": failed_estimated_prompt,
+        "tokenScope": "promptTokens/completionTokens/totalTokens count successful requests only; failed estimated prompt tokens are separate",
         "successfulRequests": ok,
         "successRatePct": if total_requests > 0 { ((ok as f64 / total_requests as f64) * 10000.0).round() / 100.0 } else { 0.0 },
         "avgLatencyMs": lat_sum.checked_div(total_requests).unwrap_or(0),
@@ -3566,8 +3826,14 @@ fn unknown_combo_target_warnings(
         // model names the combo claims, not targets.
         specs.extend(combo.providers.iter().cloned());
     }
+    let combo_names: std::collections::HashSet<String> =
+        state.combos.list().into_iter().map(|c| c.name).collect();
     let mut warnings = Vec::new();
-    for spec in specs {
+    let mut warned = std::collections::HashSet::new();
+    for spec in specs
+        .into_iter()
+        .take(crate::server::combos_admin::MAX_COMBO_TARGETS)
+    {
         let spec = spec.trim();
         let bare = spec
             .rsplit_once('=')
@@ -3579,14 +3845,16 @@ fn unknown_combo_target_warnings(
         if head.is_empty()
             || crate::server::combos_admin::is_reserved_combo_name(bare)
             || state.registry.contains(head)
-            || state.combos.get(bare).is_some()
+            || combo_names.contains(bare)
             || state.config.combos.iter().any(|c| c.name == bare)
         {
             continue;
         }
-        warnings.push(format!(
-            "target '{spec}' names unknown provider/combo '{head}'; it will not resolve until that provider or combo exists"
-        ));
+        if warned.insert(head.to_string()) {
+            warnings.push(format!(
+                "target '{spec}' names unknown provider/combo '{head}'; it will not resolve until that provider or combo exists"
+            ));
+        }
     }
     warnings
 }
@@ -3739,6 +4007,10 @@ pub async fn combos_upsert(
         Err(crate::server::combos_admin::ComboUpsertError::DuplicateName(e)) => {
             state.audit("combo.upsert", "duplicate name", false);
             return crate::errors::ApiError::new(409, e).into();
+        }
+        Err(crate::server::combos_admin::ComboUpsertError::Invalid(e)) => {
+            state.audit("combo.upsert", "invalid combo", false);
+            return crate::errors::ApiError::new(400, e).into();
         }
         Err(e) => {
             state.audit("combo.upsert", "persist failed", false);
@@ -3893,6 +4165,10 @@ pub async fn combos_patch(
             state.audit("combo.patch", "duplicate name", false);
             return crate::errors::ApiError::new(409, e).into();
         }
+        Err(crate::server::combos_admin::ComboUpsertError::Invalid(e)) => {
+            state.audit("combo.patch", "invalid combo", false);
+            return crate::errors::ApiError::new(400, e).into();
+        }
         Err(e) => {
             state.audit("combo.patch", format!("id={id} persist failed"), false);
             return crate::errors::ApiError::new(500, e.to_string()).into();
@@ -4016,12 +4292,24 @@ pub async fn provider_quotas(
         .filter(|p| connected.contains(&p.id))
         .collect::<Vec<_>>();
     let mut accounts: Vec<serde_json::Value> = Vec::new();
-    let mut totals = (0u32, 0u32, 0u32, 0u32); // total, critical, warning, healthy
+    let mut totals = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
     for connection in &connections {
         let Some(p) = live.iter().find(|p| p.id == connection.provider) else { continue };
         let circuit_key = format!("{}#{}", connection.provider, connection.id);
         let circuit = circuits.iter().find(|(key, _, _)| key == &circuit_key);
-        let cooldown = circuit.map(|(_, _, cooldown)| *cooldown).unwrap_or(0);
+        let gate = state.ratelimit.gate_remaining_for_account(
+            &connection.provider,
+            &connection.id,
+            crate::router::quota::now_ms(),
+        );
+        let cooldown = circuit
+            .map(|(_, _, cooldown)| *cooldown)
+            .unwrap_or(0)
+            .max(gate.0 as i64);
+        let cooldown_reason = gate.1.or_else(|| {
+            (circuit.map(|(_, _, cooldown)| *cooldown).unwrap_or(0) > 0)
+                .then_some("circuit-cooldown")
+        });
         let concurrent = circuit.map(|(_, concurrent, _)| *concurrent).unwrap_or(0);
         let oauth = crate::oauth::is_subscription_provider(&connection.provider);
         let has_credential = connection.api_key.as_ref().is_some_and(|key| !key.is_empty())
@@ -4077,15 +4365,26 @@ pub async fn provider_quotas(
                 crate::router::quota::now_ms(),
             )
             .unwrap_or(0);
-        let severity = crate::server::combos_admin::QuotaStore::severity(
-            hits,
-            ov.and_then(|o| o.cutoff),
+        let stated = state.ratelimit.stated_remaining_snapshot(
+            &connection.provider,
+            &connection.id,
+            crate::router::quota::now_ms(),
         );
+        let severity = match verdict {
+            "disabled" => "disabled",
+            "available" => crate::server::combos_admin::QuotaStore::severity(
+                hits,
+                ov.and_then(|o| o.cutoff),
+            ),
+            _ => "unavailable",
+        };
         match severity {
             "critical" => totals.1 += 1,
             "warning" => totals.2 += 1,
             "healthy" => totals.3 += 1,
-            _ => {}
+            "disabled" => totals.4 += 1,
+            "unavailable" => totals.5 += 1,
+            _ => totals.6 += 1,
         }
         totals.0 += 1;
         accounts.push(serde_json::json!({
@@ -4099,19 +4398,79 @@ pub async fn provider_quotas(
             "available": available,
             "verdict": verdict,
             "retryAfterMs": retry_after_ms,
-            "quotaAvailable": false,
+            "quotaAvailable": !stated.is_empty(),
             "usageScope": "account",
             "quotaStatus": "Provider quota fetching is not implemented; counters below are this account's local request activity, and the cutoff applies per account",
             "windowHits": hits,
-            "statedRemaining": state.ratelimit.stated_remaining_snapshot(&connection.provider, &connection.id, crate::router::quota::now_ms()).into_iter().map(|(model, dim, fraction, expiry)| serde_json::json!({"model": model, "dimension": dim.name(), "fraction": fraction, "expiresAtMs": expiry})).collect::<Vec<_>>(),
+            "statedRemaining": stated.into_iter().map(|(model, dim, fraction, expiry)| serde_json::json!({"model": model, "dimension": dim.name(), "fraction": fraction, "expiresAtMs": expiry})).collect::<Vec<_>>(),
             "concurrent": concurrent,
             "cooldownMs": cooldown,
+            "cooldownReason": cooldown_reason,
+            "comboUsage": combo_usage_json(&state, &connection.provider, Some(&connection.id)),
             "severity": severity,
             "tier": ov.and_then(|o| o.tier.clone()).unwrap_or_else(|| "unknown".into()),
             "authKind": if oauth { "oauth".to_string() } else {
                 ov.and_then(|o| o.auth_kind.clone()).unwrap_or_else(|| "apikey".into())
             },
             "balance": ov.and_then(|o| o.balance),
+            "balanceScope": "provider",
+            "sharedAccountCount": connections.iter().filter(|c| c.provider == connection.provider).count(),
+            "currency": ov.and_then(|o| o.currency.clone()),
+            "cutoff": ov.and_then(|o| o.cutoff),
+            "cutoffScope": "account",
+            "note": ov.and_then(|o| o.note.clone()),
+            "updatedAtMs": ov.map(|o| o.updated_at_ms).unwrap_or(0),
+        }));
+    }
+    let runtimes: std::collections::HashMap<String, crate::state::ProviderRuntime> = state
+        .provider_runtime_snapshot()
+        .into_iter()
+        .map(|runtime| (runtime.id.clone(), runtime))
+        .collect();
+    for provider in state.providers_with_keys() {
+        if connected.contains(&provider) {
+            continue;
+        }
+        let runtime = runtimes.get(&provider);
+        let cooldown = runtime.map(|r| r.cooldown_ms).unwrap_or(0);
+        let verdict = if cooldown > 0 { "cooldown" } else { "available" };
+        let severity = if cooldown > 0 { "unavailable" } else { "healthy" };
+        match severity {
+            "healthy" => totals.3 += 1,
+            _ => totals.5 += 1,
+        }
+        totals.0 += 1;
+        let stated = state.ratelimit.stated_remaining_snapshot(
+            &provider,
+            &provider,
+            crate::router::quota::now_ms(),
+        );
+        let ov = overrides.iter().find(|o| o.provider == provider);
+        accounts.push(serde_json::json!({
+            "provider": provider,
+            "connectionId": serde_json::Value::Null,
+            "name": provider,
+            "enabled": true,
+            "format": runtime.map(|r| r.format.clone()).unwrap_or_else(|| "configured".into()),
+            "hasKey": true,
+            "active": verdict == "available",
+            "available": verdict == "available",
+            "verdict": verdict,
+            "retryAfterMs": cooldown,
+            "quotaAvailable": !stated.is_empty(),
+            "usageScope": "account",
+            "windowHits": state.quota.used(&provider, &provider, "rpm", crate::router::quota::now_ms()).unwrap_or(0),
+            "statedRemaining": stated.into_iter().map(|(model, dim, fraction, expiry)| serde_json::json!({"model": model, "dimension": dim.name(), "fraction": fraction, "expiresAtMs": expiry})).collect::<Vec<_>>(),
+            "concurrent": runtime.map(|r| r.in_flight).unwrap_or(0),
+            "cooldownMs": cooldown,
+            "cooldownReason": runtime.and_then(|r| r.cooldown_reason.clone()),
+            "comboUsage": combo_usage_json(&state, &provider, None),
+            "severity": severity,
+            "tier": ov.and_then(|o| o.tier.clone()).unwrap_or_else(|| "unknown".into()),
+            "authKind": ov.and_then(|o| o.auth_kind.clone()).unwrap_or_else(|| "apikey".into()),
+            "balance": ov.and_then(|o| o.balance),
+            "balanceScope": "provider",
+            "sharedAccountCount": 1,
             "currency": ov.and_then(|o| o.currency.clone()),
             "cutoff": ov.and_then(|o| o.cutoff),
             "cutoffScope": "account",
@@ -4121,8 +4480,12 @@ pub async fn provider_quotas(
     }
     // overrides for providers with no live registration still render an account
     for ov in &overrides {
-        if !live.iter().any(|p| p.id == ov.provider) {
+        if !live.iter().any(|p| p.id == ov.provider)
+            && !connected.contains(&ov.provider)
+            && !state.providers_with_keys().contains(&ov.provider)
+        {
             totals.0 += 1;
+            totals.6 += 1;
             accounts.push(serde_json::json!({
                 "provider": ov.provider,
                 "format": "configured",
@@ -4154,6 +4517,8 @@ pub async fn provider_quotas(
             "summary": {
                 "total": totals.0, "critical": totals.1,
                 "warning": totals.2, "healthy": totals.3,
+                "disabled": totals.4, "unavailable": totals.5,
+                "unknown": totals.6,
             },
         })),
     )
@@ -4250,8 +4615,8 @@ pub async fn provider_quotas_upsert(
     }
     let patched = (|| -> Result<(), String> {
         patch_num(&body, "cutoff", &mut o.cutoff)?;
-        if o.cutoff.is_some_and(|c| c < 0.0) {
-            return Err("cutoff must not be negative".to_string());
+        if o.cutoff.is_some_and(|c| !(0.0..=100_000.0).contains(&c)) {
+            return Err("cutoff must be between 0 and 100000".to_string());
         }
         if o.cutoff == Some(0.0) {
             o.cutoff = None; // 0 = no threshold, same as empty
@@ -4278,7 +4643,22 @@ pub async fn provider_quotas_upsert(
             }
         };
         patch_count(&body, "rpm", &mut o.rpm)?;
+        if o.rpm.is_some_and(|v| v > 100_000) {
+            return Err("rpm must be at most 100000".to_string());
+        }
         patch_count(&body, "concurrent", &mut o.concurrent)?;
+        if o.concurrent.is_some_and(|v| v > 10_000) {
+            return Err("concurrent must be at most 10000".to_string());
+        }
+        for (field, value, max) in [
+            ("currency", &o.currency, 16usize),
+            ("tier", &o.tier, 64),
+            ("note", &o.note, 500),
+        ] {
+            if let Some(value) = value {
+                crate::validate_stored_name(field, value, max)?;
+            }
+        }
         Ok(())
     })();
     if let Err(message) = patched {
@@ -4342,6 +4722,9 @@ pub async fn combo_studio(
                         "provider": c.provider, "model": c.model, "position": c.position,
                         "available": state.circuits.is_available(&c.provider),
                         "cooldownMs": rt.map(|p| p.cooldown_ms).unwrap_or(0),
+                        "cooldownReason": rt.and_then(|p| p.cooldown_reason.clone()),
+                        "coolingAccounts": rt.map(|p| p.cooling_accounts).unwrap_or(0),
+                        "accountCount": rt.map(|p| p.account_count).unwrap_or(0),
                         "inFlight": rt.map(|p| p.in_flight).unwrap_or(0),
                         "hasKey": rt.map(|p| p.has_key).unwrap_or(false),
                         "modelBanned": state.circuits.is_model_banned(&c.provider, &c.model),
@@ -4448,6 +4831,8 @@ pub async fn embedded_services(
             serde_json::json!({
                 "id": p.id, "format": p.format, "hasKey": p.has_key,
                 "inFlight": p.in_flight, "cooldownMs": p.cooldown_ms,
+                "cooldownReason": p.cooldown_reason, "coolingAccounts": p.cooling_accounts,
+                "accountCount": p.account_count,
                 "baseUrl": state.base_url_for(&state.registry, &p.id),
                 "kind": "local-inference",
             })
@@ -4510,6 +4895,7 @@ pub async fn quota_share(
                 "concurrent": o.concurrent.unwrap_or(6),
                 "inFlight": rt.map(|p| p.in_flight).unwrap_or(0),
                 "cooldownMs": rt.map(|p| p.cooldown_ms).unwrap_or(0),
+                "cooldownReason": rt.and_then(|p| p.cooldown_reason.clone()),
                 "tier": o.tier.clone().unwrap_or_else(|| "unknown".into()),
             })
         })
@@ -5436,7 +5822,7 @@ fn asset_response_gzips_and_revalidates() {
 
     // Gzip request: encoded body that round-trips to the asset.
     let mut headers = HeaderMap::new();
-    headers.insert(header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
+    headers.insert(header::ACCEPT_ENCODING, "gzip".parse().unwrap());
     let gzipped = asset_response(&headers, "application/javascript", body, "no-cache");
     assert_eq!(gzipped.headers()[header::CONTENT_ENCODING], "gzip");
     // Different representation, different strong ETag.
@@ -5475,9 +5861,33 @@ fn asset_response_gzips_and_revalidates() {
     let upper = asset_response(&headers, "application/javascript", body, "no-cache");
     assert_eq!(upper.headers()[header::CONTENT_ENCODING], "gzip");
 
-    // gzip refused with q=0 (any spelling) stays raw, and an
-    // explicit gzip;q=0 beats a wildcard.
-    for value in ["gzip;q=0", "gzip;q=0.0000", "*;q=1, gzip;q=0"] {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, "br".parse().unwrap());
+    let brotlied = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_eq!(brotlied.headers()[header::CONTENT_ENCODING], "br");
+    let br_etag = brotlied.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert!(br_etag.contains("-br"));
+    assert_ne!(br_etag, gzip_etag);
+    let encoded = futures::executor::block_on(axum::body::to_bytes(
+        brotlied.into_body(),
+        usize::MAX,
+    ))
+    .unwrap();
+    assert!(encoded.len() < body.len() / 2, "app.js should brotli well");
+    let mut decoded = Vec::new();
+    brotli::Decompressor::new(&encoded[..], 4096)
+        .read_to_end(&mut decoded)
+        .unwrap();
+    assert_eq!(decoded, body);
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, "br;q=0, gzip".parse().unwrap());
+    let refused_br = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_eq!(refused_br.headers()[header::CONTENT_ENCODING], "gzip");
+
+    // gzip refused with q=0 (any spelling) stays raw; an explicit
+    // gzip;q=0 beats a wildcard for gzip, but the wildcard still
+    // permits brotli.
+    for value in ["gzip;q=0", "gzip;q=0.0000"] {
         let mut headers = HeaderMap::new();
         headers.insert(header::ACCEPT_ENCODING, value.parse().unwrap());
         let refused = asset_response(&headers, "application/javascript", body, "no-cache");
@@ -5486,6 +5896,14 @@ fn asset_response_gzips_and_revalidates() {
             "{value} must stay raw"
         );
     }
+    let mut headers = HeaderMap::new();
+    headers.insert(header::ACCEPT_ENCODING, "*;q=1, gzip;q=0".parse().unwrap());
+    let wildcard = asset_response(&headers, "application/javascript", body, "no-cache");
+    assert_ne!(
+        wildcard.headers().get(header::CONTENT_ENCODING).map(|v| v.to_str().unwrap()),
+        Some("gzip"),
+        "explicit gzip;q=0 must beat the wildcard"
+    );
 }
 
 #[test]
@@ -5728,6 +6146,70 @@ fn analytics_entries_merge_durable_and_ring_without_double_counting() {
 }
 
 #[test]
+fn analytics_group_acc_matches_row_acc() {
+    let now = crate::server::security::now_ms();
+    let day_ms = 86_400_000u128;
+    let entries = [
+        analytics_test_entry(now - 60_000, Some("alpha"), Some("shared"), 200, 10, 5),
+        analytics_test_entry(now - 50_000, Some("alpha"), Some("shared"), 200, 20, 5),
+        analytics_test_entry(now - 40_000, Some("beta"), Some("shared"), 503, 30, 0),
+        analytics_test_entry(now - day_ms - 60_000, None, None, 429, 40, 0),
+    ];
+    let mut row_acc = AnalyticsAcc::default();
+    for e in &entries {
+        row_acc.add_row(&AnalyticsRow::from(e));
+    }
+    let group = |provider: &str,
+                 served: &str,
+                 ts: u128,
+                 status: u16,
+                 requests: u64,
+                 prompt: u64,
+                 completion: u64| crate::history::AnalyticsGroup {
+        provider: provider.into(),
+        served_model: served.into(),
+        day: (ts / day_ms) as i64,
+        status,
+        requests,
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        latency_sum: 10 * requests,
+        first_ts_ms: ts,
+        last_ts_ms: ts,
+        account: None,
+        requester: None,
+    };
+    let mut group_acc = AnalyticsAcc::default();
+    group_acc.add_group(&group("alpha", "shared", now - 50_000, 200, 2, 30, 10));
+    group_acc.add_group(&group("beta", "shared", now - 40_000, 503, 1, 30, 0));
+    group_acc.add_group(&group("(unrouted)", "combo-x", now - day_ms - 60_000, 429, 1, 40, 0));
+    assert_eq!(group_acc.prompt, row_acc.prompt);
+    assert_eq!(group_acc.completion, row_acc.completion);
+    assert_eq!(group_acc.ok, row_acc.ok);
+    assert_eq!(group_acc.error_count, row_acc.error_count);
+    assert_eq!(group_acc.errors, row_acc.errors);
+    assert_eq!(group_acc.lat_sum, row_acc.lat_sum);
+    assert_eq!(group_acc.daily, row_acc.daily);
+    assert_eq!(group_acc.activity, row_acc.activity);
+    assert_eq!(group_acc.weekly_tokens, row_acc.weekly_tokens);
+    assert_eq!(group_acc.weekly_counts, row_acc.weekly_counts);
+    assert_eq!(group_acc.providers, row_acc.providers);
+    assert_eq!(group_acc.by_provider.len(), row_acc.by_provider.len());
+    assert_eq!(
+        group_acc.by_model["alpha"]["shared"].0,
+        row_acc.by_model["alpha"]["shared"].0
+    );
+    assert_eq!(group_acc.last_ts, row_acc.last_ts);
+    assert_eq!(
+        group_acc.failed_estimated_prompt,
+        row_acc.failed_estimated_prompt
+    );
+    assert_eq!(group_acc.requesters, row_acc.requesters);
+    assert_eq!(group_acc.accounts, row_acc.accounts);
+    assert_eq!(group_acc.unattributed, row_acc.unattributed);
+}
+
+#[test]
 fn usage_analytics_reports_only_measured_metrics() {
     let dir = tempfile::tempdir().unwrap();
     let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
@@ -5758,7 +6240,12 @@ fn usage_analytics_reports_only_measured_metrics() {
     let summary = &body["summary"];
     assert_eq!(summary["totalRequests"], 5, "{body}");
     assert_eq!(summary["uniqueProviders"], 2);
-    assert_eq!(summary["uniqueAccounts"], 2, "compat alias, same value");
+    assert_eq!(summary["uniqueAccounts"], 0);
+    assert_eq!(summary["unattributedRequests"], 5);
+    assert_eq!(summary["uniqueApiKeys"], 0);
+    assert_eq!(summary["promptTokens"], 20);
+    assert_eq!(summary["failedEstimatedPromptTokens"], 30);
+    assert_eq!(success_rate_pct(3, 1), 66.7);
     assert_eq!(summary["uniqueModels"], 3, "provider+model pairs");
     assert_eq!(summary["errorCount"], 3);
     assert!(summary.get("fallbackCount").is_none(), "no fallback event exists to count");

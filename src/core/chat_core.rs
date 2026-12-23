@@ -906,15 +906,12 @@ fn spend_estimate_usd(
 ) -> Option<f64> {
     let mut worst = 0.0f64;
     for candidate in candidates {
-        let cost = if matches!(
-            candidate.provider.as_str(),
-            "ollama" | "lmstudio" | "vllm" | "ollama-local"
-        ) || combo::is_free_model(state, &candidate.provider, &candidate.model)
+        let cost = if candidate.provider == "ollama-local"
+            || combo::is_free_model(state, &candidate.provider, &candidate.model)
         {
             Some(0.0)
         } else {
-            crate::model_catalog::lookup(&candidate.provider, &candidate.model)
-                .and_then(|entry| entry.cost)
+            combo::model_cost(&candidate.provider, &candidate.model)
                 .and_then(|cost| cost.cost_usd(prompt_tokens, output_tokens, 0, prompt_tokens))
         };
         worst = worst.max(cost?);
@@ -975,6 +972,42 @@ fn no_redial_after_dispatch(err: &ApiError) -> bool {
 /// Client-facing Retry-After: never shorter than the cooldown the
 /// gateway itself will enforce, or a client honouring it retries
 /// straight into a 503 carrying the longer number.
+fn request_error_failover(err: &ApiError) -> bool {
+    if !matches!(err.status, 400 | 422) {
+        return true;
+    }
+    let code = err.code.to_ascii_lowercase();
+    if [
+        "context_length_exceeded",
+        "model_not_found",
+        "unsupported_model",
+        "unsupported_parameter",
+        "model_not_available",
+    ]
+    .iter()
+    .any(|known| code.contains(known))
+    {
+        return true;
+    }
+    let message = err.message.to_ascii_lowercase();
+    [
+        "model not found",
+        "model does not exist",
+        "unsupported model",
+        "model is not available",
+        "context length",
+        "maximum context",
+        "input is too long",
+        "prompt is too long",
+        "unsupported parameter",
+        "does not support",
+        "not supported for this model",
+        "inference_failed",
+    ]
+    .iter()
+    .any(|known| message.contains(known))
+}
+
 fn client_retry_after_ms(lane_signal_ms: i64, internal_cooldown_ms: i64) -> i64 {
     lane_signal_ms.max(internal_cooldown_ms)
 }
@@ -1367,6 +1400,51 @@ fn validate_chat_request(format: Format, body: &Value) -> Result<(), ApiError> {
                 "tool_choice requires a non-empty tools array".into(),
             ));
         }
+        if has_tools {
+            let tool_names: Vec<&str> = obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(|tools| {
+                    tools
+                        .iter()
+                        .filter_map(|t| {
+                            t.pointer("/function/name")
+                                .or_else(|| t.get("name"))
+                                .and_then(Value::as_str)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let named: Vec<&str> = match tc.get("type").and_then(Value::as_str) {
+                Some("function" | "tool") => tc
+                    .pointer("/function/name")
+                    .or_else(|| tc.get("name"))
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect(),
+                Some("allowed_tools") => tc
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .map(|tools| {
+                        tools
+                            .iter()
+                            .filter_map(|t| {
+                                t.pointer("/function/name")
+                                    .or_else(|| t.get("name"))
+                                    .and_then(Value::as_str)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            if let Some(ghost) = named.iter().find(|name| !tool_names.contains(name)) {
+                return Err(bad(
+                    "tool_choice",
+                    format!("tool_choice names tool '{ghost}' which is not in tools"),
+                ));
+            }
+        }
     }
     if let Some(format_v) = obj.get("response_format") {
         let ty = format_v.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1539,16 +1617,6 @@ fn unsupported_param_for_wire(
                         {
                             return Some(ApiError::unsupported_param("messages", lane));
                         }
-                        let detail = part
-                            .pointer("/image_url/detail")
-                            .or_else(|| part.get("detail"))
-                            .and_then(Value::as_str);
-                        if detail.is_some_and(|d| d != "auto") {
-                            return Some(ApiError::unsupported_param(
-                                "image_url.detail",
-                                lane,
-                            ));
-                        }
                     }
                     ProvFormat::Gemini => {
                         if matches!(ptype, "image_url" | "input_image") {
@@ -1569,16 +1637,6 @@ fn unsupported_param_for_wire(
                                 )
                             {
                                 return Some(ApiError::unsupported_param("messages", lane));
-                            }
-                            let detail = part
-                                .pointer("/image_url/detail")
-                                .or_else(|| part.get("detail"))
-                                .and_then(Value::as_str);
-                            if detail.is_some_and(|d| d != "auto") {
-                                return Some(ApiError::unsupported_param(
-                                    "image_url.detail",
-                                    lane,
-                                ));
                             }
                         }
                         // file_id names an OpenAI-side upload Gemini
@@ -1906,8 +1964,10 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // only call the models and combos on its allow lists; a key with a
     // non-empty `allowed_providers` may only be served by those providers
     // (whatever model/combo it named, in any mode, admin included). The
-    // explicit `provider/model` verdict happens here; combo/bare/auto
-    // targets are provider-filtered at candidate resolution below.
+    // explicit `provider/model` verdict happens here; every resolved
+    // candidate (combo/failover/nested/auto/alias) is judged against
+    // the same allow lists below, and one member outside them refuses
+    // the whole request rather than silently narrowing the chain.
     let scoped_entry = req
         .api_key
         .as_deref()
@@ -2064,11 +2124,16 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         );
         return e.into_response_for(req.inbound_format);
     }
-    let mut candidates = combo::resolve_candidates_with_features(
+    let order_affinity = combo::OrderAffinity {
+        key: affinity_key.clone(),
+        est_prefix_tokens,
+    };
+    let mut candidates = combo::resolve_candidates_with_affinity(
         &state,
         &req.model_str,
         request_fit,
         decision_features.as_ref(),
+        Some(&order_affinity),
     );
     // Built-in free-lane opt-in: strip free-lane candidates (explicit,
     // combo and auto/* alike) while the lane is off. Other candidates
@@ -2091,21 +2156,22 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         }
     }
     let resolved_any = !candidates.is_empty();
-    // Provider access at routing selection: a combo/auto/bare target the
-    // key may name still must not fall back to a provider outside its
-    // list. Filter the whole chain; if nothing survives, that is a
-    // provider-scope refusal (403), not model-not-found.
     if let Some(entry) = &scoped_entry {
-        if !entry.allowed_providers.is_empty() {
-            candidates.retain(|candidate| entry.provider_access_allows(&candidate.provider));
-            if resolved_any && candidates.is_empty() {
-                return crate::errors::ApiError::provider_not_allowed(
+        if let Some(candidate) = candidates.iter().find(|candidate| {
+            !state
+                .api_keys
+                .admits_candidate(entry, &candidate.provider, &candidate.model)
+        }) {
+            let e = if !entry.provider_access_allows(&candidate.provider) {
+                crate::errors::ApiError::provider_not_allowed(
                     &entry.name,
                     &req.model_str,
                     &entry.allowed_providers,
                 )
-                .into_response_for(req.inbound_format);
-            }
+            } else {
+                crate::errors::ApiError::model_not_allowed(&entry.name, &req.model_str)
+            };
+            return e.into_response_for(req.inbound_format);
         }
     }
     let needs_image = request_contains_type(&req.body, &["image_url", "image", "input_image"]);
@@ -2250,6 +2316,38 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             let e = ApiError::combo_schedule_inactive(&req.model_str);
             return e.into_response_for(req.inbound_format);
         }
+        state.log_request(crate::state::RequestLogEntry {
+            id: String::new(),
+            ts_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            model: req.model_str.clone(),
+            combo: None,
+            combo_known: true,
+            routed_model: None,
+            provider: None,
+            account: None,
+            requester: req.requester.clone(),
+            api_key_id: req.api_key_id.clone(),
+            endpoint: req.endpoint.clone(),
+            reasoning_effort: req.reasoning_effort.clone(),
+            client_ip: req.client_ip.clone(),
+            status: 404,
+            latency_ms: 0,
+            tokens_saved,
+            compressed: compressed_flag,
+            prompt_tokens: request_prompt_tokens(&req.body).max(0) as u64,
+            completion_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            reasoning_tokens: 0,
+            neurons: 0.0,
+            stream: req.stream,
+            selection_reason: None,
+            is_fallback: None,
+            request_id: String::new(),
+        });
         let e = ApiError::new(404, format!("model not found: {}", req.model_str));
         return e.into_response_for(req.inbound_format);
     }
@@ -2289,19 +2387,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             match state.api_keys.try_reserve_spend(key_id, estimate) {
                 Ok(reservation) => reservation.map(std::sync::Arc::new),
                 Err(window) => {
-                    let message = if window == "unpriced" && !crate::model_catalog::has_pricing() {
-                        // Never-refreshed catalog (fresh/offline install):
-                        // every model looks unpriced, which is a catalog
-                        // state, not a per-model verdict. The cap still
-                        // refuses — unknown price must not read as free —
-                        // but the operator is told the actual fix.
+                    let message = if window == "unpriced" {
                         format!(
-                            "API key has a spend limit but the price catalog has never refreshed (built-in snapshot carries no pricing), so model '{}' cannot be priced; refresh the model catalog or remove the spend limit",
-                            req.model_str
-                        )
-                    } else if window == "unpriced" {
-                        format!(
-                            "API key has a spend limit but model '{}' has no published price; refusing rather than spending unpriced",
+                            "API key has a spend limit but model '{}' has no bundled or refreshed price; refresh the model catalog or remove the spend limit",
                             req.model_str
                         )
                     } else {
@@ -2344,6 +2432,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     // Failures tagged with the lane (provider) they came from, so the
     // terminal error can tell a shared quota problem from one lane's own.
     let mut lanes: Vec<(String, ApiError)> = Vec::new();
+    let mut last_account_label: Option<String> = None;
     // Human-readable reasons for candidates that were never dispatched.
     let mut skipped: Vec<String> = Vec::new();
     // Set once any candidate has failed with a quota / rate-limit exhaustion:
@@ -2404,12 +2493,27 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     .into_response_for(req.inbound_format);
                 }
                 if let Some(fresh) = fresh {
-                    if !fresh.provider_access_allows(&cand.provider) {
-                        skipped.push(format!(
-                            "{}/{} (provider not in this key's allowed providers)",
-                            cand.provider, cand.model
-                        ));
-                        continue;
+                    let scoped = (fresh.model_access_mode == "restricted"
+                        && fresh.role != "admin")
+                        || !fresh.allowed_providers.is_empty();
+                    if scoped
+                        && !state
+                            .api_keys
+                            .admits_candidate(&fresh, &cand.provider, &cand.model)
+                    {
+                        let e = if !fresh.provider_access_allows(&cand.provider) {
+                            crate::errors::ApiError::provider_not_allowed(
+                                &fresh.name,
+                                &req.model_str,
+                                &fresh.allowed_providers,
+                            )
+                        } else {
+                            crate::errors::ApiError::model_not_allowed(
+                                &fresh.name,
+                                &req.model_str,
+                            )
+                        };
+                        return e.into_response_for(req.inbound_format);
                     }
                 }
             }
@@ -2488,7 +2592,13 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 // the rotation below will pick a live account.
                 if !is_retry && state.circuits.is_model_cooling(&cand.provider, &cand.model) {
                     let accounts = state.accounts_for(&cand.provider);
-                    let any_live = (accounts.is_empty() && !cand.account_restricted())
+                    let any_live = (accounts.is_empty()
+                        && !cand.account_restricted()
+                        && state.circuits.account_model_cooldown_remaining_ms(
+                            &cand.provider,
+                            &cand.model,
+                            &cand.provider,
+                        ) <= 0)
                         || accounts.iter().any(|a| {
                             // A pinned/subset step lives or dies by its own
                             // accounts' cooldowns, never a sibling's.
@@ -2515,6 +2625,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             "{}/{} (model cooling on every account, retry in {}ms)",
                             cand.provider, cand.model, wait
                         ));
+                        soft_skipped.push((cand.provider.clone(), cand.model.clone()));
                         continue;
                     }
                 }
@@ -2913,17 +3024,19 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                     // 401 as AuthRejected before that handler ran).
                     let refresh_failure = err.code == crate::oauth::REFRESH_ERROR_CODE;
                     if quota_retry {
-                        if err.status == 429 && !refresh_failure {
-                            record_rate_limited(
+                        let stated_cooldown = if err.status == 429 && !refresh_failure {
+                            Some(record_rate_limited(
                                 &state, &cand.provider, &cand.model, &account, err,
                                 reserved_tokens.attribution_tokens().max(1),
-                            );
-                        }
+                            ))
+                        } else {
+                            error_retry_after(err)
+                        };
                         if !refresh_failure {
                             state.circuits.record_account_model_failure_with_retry_after(
                                 &cand.provider, &cand.model, &circuit_key,
                                 FailureKind::RateLimit, entry.is_local,
-                                error_retry_after(err),
+                                stated_cooldown,
                             );
                         }
                     } else if !refresh_failure {
@@ -3045,6 +3158,9 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                 None => cand.provider.clone(),
             };
             let account_label = account.as_ref().map(|a| a.label());
+            if account_label.is_some() {
+                last_account_label = account_label.clone();
+            }
             match result {
                 TryResult::Responded(resp, usage, post) => {
                     // Live stream: success is recorded by the pump when
@@ -3288,9 +3404,17 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             provider = %cand.provider, model = %cand.model, status = err.status,
                             msg = %err.message, "candidate rejected the request; falling back"
                         );
+                        let failover = is_model_scoped_failure_bypass(
+                            &cand.provider,
+                            &entry,
+                            &err,
+                        ) || request_error_failover(&err);
                         lanes.push((cand.provider.clone(), err.clone()));
                         last_err = Some(err);
-                        continue;
+                        if failover {
+                            continue;
+                        }
+                        break 'passes;
                     }
                     // A model-level answer says nothing about the provider:
                     // cooling the whole provider would put every healthy sibling
@@ -3318,25 +3442,39 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             && crate::opencode_free::classify_failure(err.status, &err.message)
                                 .is_some_and(|reason| reason.is_model_level()));
                     if model_level {
-                        // Cool the *model*, never the provider: the siblings of
-                        // this id may still have quota, and freezing the whole
-                        // family is what made a healthy tier look exhausted.
+                        let stated_cooldown = if kind == FailureKind::RateLimit {
+                            let quota_key = account
+                                .as_ref()
+                                .map(|a| a.quota_key(&cand.provider))
+                                .unwrap_or_else(|| cand.provider.clone());
+                            let wait = state.ratelimit.cooldown_remaining_ms(
+                                &cand.provider,
+                                &cand.model,
+                                &quota_key,
+                                crate::router::quota::now_ms(),
+                            );
+                            if wait > 0 {
+                                Some(Duration::from_millis(wait))
+                            } else {
+                                error_retry_after(&err)
+                            }
+                        } else {
+                            error_retry_after(&err)
+                        };
                         state.circuits.record_model_failure_with_retry_after(
                             &cand.provider,
                             &cand.model,
                             kind,
                             entry.is_local,
-                            error_retry_after(&err),
+                            stated_cooldown,
                         );
-                        // Also scope it to the account that actually saw the
-                        // rejection, so its siblings are not parked with it.
                         state.circuits.record_account_model_failure_with_retry_after(
                             &cand.provider,
                             &cand.model,
                             &circuit_key,
                             kind,
                             entry.is_local,
-                            error_retry_after(&err),
+                            stated_cooldown,
                         );
                         tracing::warn!(
                             provider = %cand.provider, model = %cand.model, status = err.status,
@@ -3470,7 +3608,15 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             .map(String::as_str)
             .filter(|s| s.contains("subscription quota exhausted"))
             .collect();
-        if quota_skips.is_empty() {
+        if quota_skips.is_empty() && lanes.len() > 1 {
+            let providers: Vec<&str> = lanes.iter().map(|(provider, _)| provider.as_str()).collect();
+            format!(
+                "all {} candidates failed ({}): {}",
+                lanes.len(),
+                providers.join(", "),
+                e.message
+            )
+        } else if quota_skips.is_empty() {
             e.message.clone()
         } else {
             format!("{}; skipped: {}", e.message, quota_skips.join(", "))
@@ -3498,13 +3644,23 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             .map(|d| d.as_millis() as i64)
             .max()
             .unwrap_or(0);
+        let gates = state
+            .ratelimit
+            .gates_snapshot(crate::router::quota::now_ms());
         let internal_ms = candidates
             .iter()
             .map(|c| {
+                let gate = gates
+                    .iter()
+                    .filter(|((provider, _), _)| provider == &c.provider)
+                    .map(|(_, (wait, _))| *wait as i64)
+                    .max()
+                    .unwrap_or(0);
                 state
                     .circuits
                     .provider_blocked_remaining_ms(&c.provider)
                     .max(state.circuits.model_cooldown_remaining_ms(&c.provider, &c.model))
+                    .max(gate)
             })
             .max()
             .unwrap_or(0);
@@ -3513,7 +3669,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
         // Earliest reset across the budgets that refused this request; the
         // response rounds it up to whole seconds below. The gate reports u64,
         // the other two arms carry the circuit store's i64.
-        quota_gate.retry_after_ms() as i64
+        quota_gate.max_retry_after_ms() as i64
     } else {
         let cooldown = candidates
             .iter()
@@ -3574,7 +3730,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             .first()
             .map(|(provider, _)| provider.clone())
             .or_else(|| candidates.first().map(|c| c.provider.clone())),
-        account: None,
+        account: last_account_label.clone(),
         requester: req.requester.clone(),
         api_key_id: req.api_key_id.clone(),
         endpoint: req.endpoint.clone(),
@@ -4218,13 +4374,12 @@ fn request_output_tokens(body: &Value) -> i64 {
 /// unclamped against a 65536 ceiling and died on that lane while the same
 /// request on the OpenAI lane was clamped and served.
 fn clamp_output_tokens(body: &mut Value, cap: i64) {
-    if cap <= 0 {
-        return;
-    }
     let clamp = |value: &mut Value| {
-        if let Some(requested) = value.as_i64() {
-            if requested > cap {
-                *value = json!(cap);
+        if cap > 0 {
+            if let Some(requested) = value.as_i64() {
+                if requested > cap {
+                    *value = json!(cap);
+                }
             }
         }
     };
@@ -4234,13 +4389,34 @@ fn clamp_output_tokens(body: &mut Value, cap: i64) {
                 clamp(value);
             }
         }
-        // Gemini dialect: `generationConfig.maxOutputTokens`.
         if let Some(gen) = map
             .get_mut("generationConfig")
             .and_then(|g| g.as_object_mut())
         {
             if let Some(value) = gen.get_mut("maxOutputTokens") {
                 clamp(value);
+            }
+        }
+        let max_tokens = map
+            .get("max_tokens")
+            .and_then(Value::as_f64)
+            .map(|v| v.floor() as i64);
+        if let Some(max_tokens) = max_tokens {
+            let squeezed = map
+                .get("thinking")
+                .filter(|t| t.get("type").and_then(Value::as_str) == Some("enabled"))
+                .and_then(|t| t.get("budget_tokens").and_then(Value::as_i64))
+                .map(|budget| budget.min(max_tokens.saturating_sub(1)));
+            match squeezed {
+                Some(budget) if budget < 1024 => {
+                    map.remove("thinking");
+                }
+                Some(budget) => {
+                    if let Some(thinking) = map.get_mut("thinking") {
+                        thinking["budget_tokens"] = json!(budget);
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -4281,6 +4457,7 @@ const QUOTA_QUEUE_SLICE_MS: u64 = 50;
 struct QuotaDenial {
     /// `(retry_after_ms, limit)` of the soonest-resetting spent budget seen.
     exhausted: Option<(u64, &'static str)>,
+    max_exhausted_ms: u64,
     /// Soonest a busy account is expected to free an in-flight slot.
     busy_ms: Option<u64>,
 }
@@ -4292,6 +4469,7 @@ impl QuotaDenial {
         if self.exhausted.map_or(true, |(known, _)| retry_after_ms < known) {
             self.exhausted = Some((retry_after_ms, limit));
         }
+        self.max_exhausted_ms = self.max_exhausted_ms.max(retry_after_ms);
     }
 
     fn note_busy(&mut self, retry_after_ms: u64) {
@@ -4306,6 +4484,7 @@ impl QuotaDenial {
         if let Some((retry_after_ms, limit)) = other.exhausted {
             self.note_exhausted(retry_after_ms, limit);
         }
+        self.max_exhausted_ms = self.max_exhausted_ms.max(other.max_exhausted_ms);
         if let Some(retry_after_ms) = other.busy_ms {
             self.note_busy(retry_after_ms);
         }
@@ -4316,6 +4495,10 @@ impl QuotaDenial {
     }
 
     /// Milliseconds until the provider may serve again (0 = unknown).
+    fn max_retry_after_ms(&self) -> u64 {
+        self.max_exhausted_ms.max(self.retry_after_ms())
+    }
+
     fn retry_after_ms(&self) -> u64 {
         match (self.exhausted, self.busy_ms) {
             (Some((retry_after_ms, _)), _) => retry_after_ms,
@@ -4434,20 +4617,22 @@ fn record_rate_limited(
     account: &Option<crate::state::AccountCredential>,
     err: &ApiError,
     est_tokens: u64,
-) {
+) -> Duration {
     let account_key = account
         .as_ref()
         .map(|a| a.quota_key(provider))
         .unwrap_or_else(|| provider.to_string());
     let signal = err.rate_limit.clone().unwrap_or_default();
-    state.ratelimit.record_rate_limited(
+    let now = crate::router::quota::now_ms();
+    let until = state.ratelimit.record_rate_limited(
         provider,
         model,
         &account_key,
         est_tokens,
         &signal,
-        crate::router::quota::now_ms(),
+        now,
     );
+    Duration::from_millis(until.saturating_sub(now).max(1_000))
 }
 
 /// Admit one account of `provider` for dispatch, honouring the quota tracker.
@@ -7520,6 +7705,9 @@ fn value_has_output(value: &Value) -> bool {
                         b.get("text")
                             .and_then(|t| t.as_str())
                             .is_some_and(|t| !t.is_empty())
+                            || b.get("refusal")
+                                .and_then(|t| t.as_str())
+                                .is_some_and(|t| !t.is_empty())
                     })
                 })
             {
@@ -7769,6 +7957,26 @@ fn is_refusal_response(value: &Value) -> bool {
             })
         });
     if choice_refusal {
+        return true;
+    }
+    let responses_refusal = value
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|blocks| {
+                        blocks.iter().any(|b| {
+                            b.get("type").and_then(Value::as_str) == Some("refusal")
+                                || b.get("refusal")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|r| !r.is_empty())
+                        })
+                    })
+            })
+        });
+    if responses_refusal {
         return true;
     }
     value
@@ -8217,6 +8425,14 @@ impl InboundSink {
     }
 }
 
+fn malformed_sse_frame(ev: &SseEvent) -> bool {
+    let data = ev.data.trim().trim_start_matches('\u{feff}').trim();
+    if data.is_empty() || data == DONE_MARKER {
+        return false;
+    }
+    !serde_json::from_str::<Value>(data).is_ok_and(|v| v.is_object())
+}
+
 /// An upstream SSE event that is itself an error, in any wire format:
 /// OpenAI/Gemini `{"error": {...}}`, Anthropic `event: error`, Responses
 /// `response.failed` / `error`. Providers send these on a 200 stream
@@ -8478,16 +8694,14 @@ fn stream_response_pump(
         // Stream outcome bookkeeping lives here, not at headers: a
         // headers-then-silence provider must cool down and its EWMA must
         // learn, instead of being re-picked forever as a "success".
-        let record_stream_outcome = |success: bool| {
+        let record_stream_outcome = |success: bool, cool_down: bool| {
             if success {
                 state_for_log.circuits.record_success_for_model(
                     &circuit_key,
                     Some(&model),
                     Some(started),
                 );
-            } else {
-                // Model-scoped like the non-stream 5xx path: a dead
-                // stream on one id must not park sibling models.
+            } else if cool_down {
                 state_for_log.circuits.record_account_model_failure(
                     &provider,
                     &model,
@@ -8647,6 +8861,13 @@ fn stream_response_pump(
                         }
                     };
                     for ev in events {
+                        if malformed_sse_frame(&ev) {
+                            failure = Some((
+                                "upstream_stream_malformed",
+                                "upstream stream sent a malformed frame".to_string(),
+                            ));
+                            break 'pump;
+                        }
                         if let Some(message) = upstream_stream_error(&ev) {
                             failure = Some(("upstream_stream_error", message));
                             break 'pump;
@@ -8817,7 +9038,7 @@ fn stream_response_pump(
             if let Some(permit) = &quota_permit {
                 permit.release(usage.prompt, usage.completion);
             }
-            record_stream_outcome(false);
+            record_stream_outcome(false, !saw_output);
             state_for_log.log_request(crate::state::RequestLogEntry {
                 id: String::new(),
                 ts_ms: std::time::SystemTime::now()
@@ -8878,7 +9099,7 @@ fn stream_response_pump(
             if let Some(permit) = &quota_permit {
                 permit.release(usage.prompt, usage.completion);
             }
-            record_stream_outcome(false);
+            record_stream_outcome(false, !saw_output);
             state_for_log.log_request(crate::state::RequestLogEntry {
                 id: String::new(),
                 ts_ms: std::time::SystemTime::now()
@@ -8940,7 +9161,7 @@ fn stream_response_pump(
             if let Some(permit) = &quota_permit {
                 permit.release(usage.prompt, 0);
             }
-            record_stream_outcome(false);
+            record_stream_outcome(false, true);
             state_for_log.log_request(crate::state::RequestLogEntry {
                 id: String::new(),
                 ts_ms: std::time::SystemTime::now()
@@ -9043,7 +9264,7 @@ fn stream_response_pump(
             permit.release(usage.prompt, usage.completion);
         }
         if upstream_status != 499 {
-            record_stream_outcome(upstream_status == 200 && saw_output);
+            record_stream_outcome(upstream_status == 200 && saw_output, false);
         }
         if upstream_status == 200 && saw_output {
             let now = crate::router::quota::now_ms();
@@ -9173,6 +9394,12 @@ async fn accumulate_stream_json(
             .feed(&buf)
             .map_err(|e| ApiError::new(502, e.to_string()))?;
         for ev in events {
+            if malformed_sse_frame(&ev) {
+                return Err(ApiError::new(
+                    502,
+                    "upstream stream sent a malformed frame",
+                ));
+            }
             // Nothing is downstream yet, so an upstream error event
             // fails the attempt and the combo can fall back —
             // delivering the partial fold as a complete reply is the
@@ -9448,6 +9675,18 @@ pub fn sse_response(frames: Vec<Bytes>) -> axum::response::Response {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn request_error_failover_only_when_model_specific() {
+        let generic = crate::errors::ApiError::new(400, "invalid request: missing field");
+        assert!(!super::request_error_failover(&generic));
+        let context = crate::errors::ApiError::new(
+            400,
+            "This model's maximum context length is 8192 tokens",
+        );
+        assert!(super::request_error_failover(&context));
+        let missing = crate::errors::ApiError::new(422, "model not found: x");
+        assert!(super::request_error_failover(&missing));
+    }
     use super::*;
 
     #[test]
@@ -11373,6 +11612,31 @@ mod refusal_precision_tests {
 mod output_clamp_tests {
     use super::clamp_output_tokens;
     use serde_json::json;
+
+    #[test]
+    fn thinking_budget_reclamped_after_output_ceiling() {
+        let mut body = json!({
+            "max_tokens": 100000,
+            "thinking": {"type": "enabled", "budget_tokens": 63999}
+        });
+        clamp_output_tokens(&mut body, 32768);
+        assert_eq!(body["max_tokens"], 32768);
+        assert_eq!(body["thinking"]["budget_tokens"], 32767);
+
+        let mut native = json!({
+            "max_tokens": 2048,
+            "thinking": {"type": "enabled", "budget_tokens": 4096}
+        });
+        clamp_output_tokens(&mut native, 131072);
+        assert_eq!(native["thinking"]["budget_tokens"], 2047);
+
+        let mut squeezed = json!({
+            "max_tokens": 100000,
+            "thinking": {"type": "enabled", "budget_tokens": 8192}
+        });
+        clamp_output_tokens(&mut squeezed, 512);
+        assert!(squeezed.get("thinking").is_none());
+    }
 
     /// N2: the Gemini dialect carries its cap under `generationConfig`; the
     /// top-level pass alone let an oversized request reach that lane and die.
@@ -14018,6 +14282,72 @@ mod reasoning_only_output {
         let reply = json!({"stop_reason": "refusal", "content": []});
         assert!(value_has_output(&reply));
         assert!(!upstream_content_is_empty(&reply));
+    }
+
+    #[test]
+    fn responses_refusal_is_output_not_empty() {
+        let reply = json!({
+            "output": [{"type": "message", "content": [
+                {"type": "refusal", "refusal": "no can do"}
+            ]}],
+            "usage": {"input_tokens": 3, "output_tokens": 2}
+        });
+        assert!(value_has_output(&reply));
+        assert!(!upstream_content_is_empty(&reply));
+        assert!(is_refusal_response(&reply));
+    }
+
+    #[test]
+    fn image_detail_dropped_on_claude_and_gemini_lanes() {
+        let body = json!({"model": "m", "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {
+                "url": "data:image/png;base64,AA==", "detail": "high"}}
+        ]}]});
+        assert!(unsupported_param_for_wire(
+            Format::OpenAI, ProvFormat::Claude, "anthropic", &body
+        )
+        .is_none());
+        assert!(unsupported_param_for_wire(
+            Format::OpenAI, ProvFormat::Gemini, "gemini", &body
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn tool_choice_naming_absent_tool_is_400() {
+        for tc in [
+            json!({"type": "function", "function": {"name": "ghost"}}),
+            json!({"type": "tool", "name": "ghost"}),
+            json!({"type": "allowed_tools", "mode": "auto",
+                   "tools": [{"type": "function", "name": "ghost"}]}),
+        ] {
+            let body = json!({"model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f"}}],
+                "tool_choice": tc});
+            let e = validate_chat_request(Format::OpenAI, &body).unwrap_err();
+            assert_eq!(e.status, 400, "{body}");
+            assert_eq!(e.param.as_deref(), Some("tool_choice"), "{body}");
+        }
+        let body = json!({"model": "m",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "f"}}],
+            "tool_choice": {"type": "function", "function": {"name": "f"}}});
+        assert!(validate_chat_request(Format::OpenAI, &body).is_ok());
+    }
+
+    #[test]
+    fn malformed_sse_frames_are_not_clean() {
+        let ev = |data: &str| SseEvent {
+            event: None,
+            data: data.to_string(),
+        };
+        for bad in ["\"just a string\"", "42", "[1,2]", "{not json", "{\"x\":"] {
+            assert!(malformed_sse_frame(&ev(bad)), "{bad}");
+        }
+        for good in ["", "[DONE]", "{\"choices\":[]}", "{\"type\":\"ping\"}"] {
+            assert!(!malformed_sse_frame(&ev(good)), "{good}");
+        }
     }
 
     #[test]

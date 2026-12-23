@@ -1032,55 +1032,12 @@ impl ProviderConnectionStore {
         // Per-entry salvage + quarantine: corrupt must never read as
         // "no connections" and then be overwritten by the first upsert,
         // destroying every stored credential.
+        let mut seen_ids = std::collections::HashSet::new();
         let (mut connections, mut load_error, mut write_blocked) =
-            match std::fs::read_to_string(&path) {
-                Ok(t) => match serde_json::from_str::<serde_json::Value>(&t) {
-                    Ok(serde_json::Value::Array(rows)) => {
-                        let mut kept = Vec::new();
-                        let mut dropped = 0usize;
-                        let mut seen = std::collections::HashSet::new();
-                        for row in rows {
-                            match serde_json::from_value::<ProviderConnection>(row) {
-                                Ok(conn)
-                                    if !conn.provider.trim().is_empty()
-                                        && (conn.id.is_empty()
-                                            || seen.insert(conn.id.clone())) =>
-                                {
-                                    kept.push(conn)
-                                }
-                                _ => dropped += 1,
-                            }
-                        }
-                        if dropped > 0 {
-                            let blocked = if crate::read_only_mode() {
-                                true
-                            } else {
-                                crate::quarantine_corrupt_file(&path).is_err()
-                            };
-                            (
-                                kept,
-                                Some(format!(
-                                    "provider-connections.json had {dropped} invalid/duplicate record(s); salvaged the rest, original quarantined"
-                                )),
-                                blocked,
-                            )
-                        } else {
-                            (kept, None, false)
-                        }
-                    }
-                    _ => {
-                        let (value, error, blocked) =
-                            crate::load_json_or_quarantine::<Vec<ProviderConnection>>(&path);
-                        (value.unwrap_or_default(), error, blocked)
-                    }
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None, false),
-                Err(e) => (
-                    Vec::new(),
-                    Some(format!("provider-connections.json cannot be read ({e}); writes blocked")),
-                    true,
-                ),
-            };
+            crate::load_json_array_salvage::<ProviderConnection, _>(&path, |conn| {
+                !conn.provider.trim().is_empty()
+                    && (conn.id.is_empty() || seen_ids.insert(conn.id.clone()))
+            });
         let before = connections.len();
         connections.retain(|c| !is_stray_demo_connection(c));
         if connections.len() != before && !crate::read_only_mode() && !write_blocked {
@@ -1117,9 +1074,9 @@ impl ProviderConnectionStore {
         }
         let extras_path = data_dir.join("provider-connection-extras.json");
         let (extras, extras_error, extras_blocked) =
-            crate::load_json_or_quarantine::<
-                std::collections::HashMap<String, ConnectionExtras>,
-            >(&extras_path);
+            crate::load_json_map_salvage::<ConnectionExtras, _>(&extras_path, |_, _| true);
+        let extras: std::collections::HashMap<String, ConnectionExtras> =
+            extras.into_iter().collect();
         if load_error.is_none() {
             load_error = extras_error;
         }
@@ -1127,7 +1084,7 @@ impl ProviderConnectionStore {
         Self {
             mutate: std::sync::Mutex::new(()),
             connections: std::sync::RwLock::new(connections),
-            extras: std::sync::RwLock::new(extras.unwrap_or_default()),
+            extras: std::sync::RwLock::new(extras),
             path,
             extras_path,
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -1163,7 +1120,9 @@ impl ProviderConnectionStore {
                 self.generation
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            Err(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "provider connections reload failed; keeping live records");
+            }
         }
         match std::fs::read_to_string(&self.extras_path) {
             Ok(text) => {
@@ -2737,6 +2696,30 @@ mod allow_internal_tests {
         assert!(matches!(conn.token_ssrf_policy(), SsrfPolicy::PublicOnly));
         conn.allow_internal_token_url = true;
         assert!(matches!(conn.token_ssrf_policy(), SsrfPolicy::AllowInternal));
+    }
+
+    #[test]
+    fn salvaged_connections_survive_double_construction_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("provider-connections.json"),
+            r#"[{"id":"good","provider":"openai","api_key":"sk-good","enabled":true},{"id":"bad","provider":"openai","oauth":{"access_token":12345}},{"id":"good","provider":"openai","api_key":"sk-dupe","enabled":true}]"#,
+        )
+        .unwrap();
+        let throwaway = ProviderConnectionStore::new(dir.path());
+        assert_eq!(throwaway.all_unmasked().len(), 1);
+        drop(throwaway);
+        let live = ProviderConnectionStore::new(dir.path());
+        assert_eq!(live.all_unmasked().len(), 1);
+        assert_eq!(live.all_unmasked()[0].id, "good");
+        drop(live);
+        let restarted = ProviderConnectionStore::new(dir.path());
+        assert_eq!(restarted.all_unmasked().len(), 1);
+        assert!(std::fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt-")));
     }
 
     #[test]

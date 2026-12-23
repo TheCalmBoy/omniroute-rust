@@ -582,8 +582,10 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     let mut preset_names = std::collections::HashSet::new();
     for preset in &u.compression_presets {
         let name = preset.name.trim();
-        if name.is_empty() || name.chars().count() > 60 {
-            errors.push("ui.compression_presets: name must be 1-60 characters".into());
+        if name.is_empty()
+            || crate::validate_stored_name("ui.compression_presets name", name, 60).is_err()
+        {
+            errors.push("ui.compression_presets: name must be 1-60 characters without control characters".into());
         }
         if !preset_names.insert(name.to_lowercase()) {
             errors.push(format!("ui.compression_presets: duplicate name \"{name}\""));
@@ -1290,6 +1292,73 @@ fn settings_routing_gate(
 /// values are rejected with a 400 before anything is written. Both
 /// the grouped document shape and the flat `GET /v1/settings` shape
 /// are accepted (see [`translate_flat_settings_patch`]).
+fn validate_settings_types(raw: &serde_json::Value) -> Result<(), String> {
+    fn check(path: &str, template: &serde_json::Value, value: &serde_json::Value) -> Result<(), String> {
+        if value.is_null() || template.is_null() {
+            return Ok(());
+        }
+        let leaf = path.rsplit('.').next().unwrap_or(path);
+        let signed = matches!(
+            leaf,
+            "auto_trigger_tokens" | "rate_concurrent_requests" | "thinking_budget"
+        );
+        match template {
+            serde_json::Value::Bool(_) if !value.is_boolean() => {
+                Err(format!("{path}: must be true or false"))
+            }
+            serde_json::Value::Number(n) if n.is_f64() => {
+                if value.is_number() {
+                    Ok(())
+                } else {
+                    Err(format!("{path}: must be a number"))
+                }
+            }
+            serde_json::Value::Number(_) if signed && value.as_i64().is_none() => {
+                Err(format!("{path}: must be a whole number"))
+            }
+            serde_json::Value::Number(_) if !signed && value.as_u64().is_none() => {
+                Err(format!("{path}: must be a non-negative whole number"))
+            }
+            serde_json::Value::String(_) if !value.is_string() => {
+                Err(format!("{path}: must be text"))
+            }
+            serde_json::Value::Array(items) => {
+                let Some(values) = value.as_array() else {
+                    return Err(format!("{path}: must be a list"));
+                };
+                if let Some(item_template) = items.first() {
+                    for item in values {
+                        check(path, item_template, item)?;
+                    }
+                }
+                Ok(())
+            }
+            serde_json::Value::Object(fields) => {
+                let Some(values) = value.as_object() else {
+                    return Err(format!("{path}: must be an object"));
+                };
+                for (key, item) in values {
+                    if let Some(field_template) = fields.get(key) {
+                        check(&format!("{path}.{key}"), field_template, item)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    let template = serde_json::to_value(Settings::default()).unwrap_or_default();
+    let (Some(fields), Some(values)) = (template.as_object(), raw.as_object()) else {
+        return Ok(());
+    };
+    for (key, value) in values {
+        if let Some(field_template) = fields.get(key) {
+            check(key, field_template, value)?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn patch_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1373,9 +1442,14 @@ pub async fn patch_settings(
         }
         serde_json::to_vec(&raw).unwrap_or_else(|_| bytes.to_vec())
     };
+    if let Ok(raw) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Err(e) = validate_settings_types(&raw) {
+            return bad_request(e);
+        }
+    }
     let patch: SettingsPatch = match serde_json::from_slice(&bytes) {
         Ok(p) => p,
-        Err(e) => return bad_request(format!("invalid JSON body: {e}")),
+        Err(e) => return bad_request(crate::plain_json_error(&e)),
     };
     // Serialise the whole read-modify-write: without the lock two concurrent
     // PATCHes merge onto the same base and the second write drops the first.
@@ -1558,7 +1632,7 @@ pub async fn replace_settings(
     }
     let body: serde_json::Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
-        Err(e) => return bad_request(format!("invalid JSON body: {e}")),
+        Err(e) => return bad_request(crate::plain_json_error(&e)),
     };
     let current_password = body
         .get("current_password")
@@ -1603,9 +1677,12 @@ pub async fn replace_settings(
         }
         _ => return bad_request("settings replace must be a non-empty JSON object".into()),
     }
+    if let Err(e) = validate_settings_types(&body) {
+        return bad_request(e);
+    }
     let mut incoming: Settings = match serde_json::from_value(body) {
         Ok(s) => s,
-        Err(e) => return bad_request(format!("invalid JSON body: {e}")),
+        Err(e) => return bad_request(crate::plain_json_error(&e)),
     };
     match normalize_cors_origins(&incoming.security.cors_allowed_origins) {
         Ok(origins) => incoming.security.cors_allowed_origins = origins,
@@ -2180,6 +2257,33 @@ mod settings_patch_tests {
         assert!(errors.iter().any(|e| e.contains("rate_rpm")), "{errors:?}");
         assert!(errors.iter().any(|e| e.contains("thinking_mode")), "{errors:?}");
         assert!(errors.iter().any(|e| e.contains("stream_readiness")), "{errors:?}");
+    }
+
+    #[test]
+    fn settings_type_validation_accepts_default_document_round_trip() {
+        let doc = serde_json::to_value(Settings::default()).unwrap();
+        assert_eq!(validate_settings_types(&doc), Ok(()));
+    }
+
+    #[test]
+    fn settings_type_errors_name_field_without_serde_internals() {
+        let err = validate_settings_types(&serde_json::json!({
+            "runtime_limits": {"rate_rpm": -5}
+        }))
+        .unwrap_err();
+        assert_eq!(err, "runtime_limits.rate_rpm: must be a non-negative whole number");
+        assert!(validate_settings_types(&serde_json::json!({
+            "runtime_limits": {"rate_rpm": 120, "thinking_budget": -1}
+        }))
+        .is_ok());
+        assert!(validate_settings_types(&serde_json::json!({
+            "ui": {"locale": 7}
+        }))
+        .is_err());
+        assert!(validate_settings_types(&serde_json::json!({
+            "security": {"show_full_api_keys": "yes"}
+        }))
+        .is_err());
     }
 
     #[test]

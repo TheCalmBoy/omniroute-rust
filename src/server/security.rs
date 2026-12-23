@@ -427,8 +427,11 @@ struct LoginLockout {
     /// Global failed-login bucket for non-operator lanes: per-IP
     /// alone lets rotating forwarded identities guess unbounded.
     /// A direct loopback operator attempt is exempt from this
-    /// bucket (never from its own per-identity bucket), so an
-    /// attacker rotating identities cannot lock the operator out.
+    /// bucket and from its per-identity bucket, so neither an
+    /// attacker rotating identities nor the operator's own typos
+    /// can lock the operator out of their own machine. Proxied
+    /// and remote lanes keep both ceilings; PBKDF2 cost and the
+    /// verify-concurrency cap bound direct-loopback guessing.
     global: (u32, u128),
 }
 
@@ -668,8 +671,14 @@ impl AuthStore {
         let sessions = dashmap::DashMap::new();
         if !read_only && load_error.is_none() && record_unchanged {
             if let Ok(text) = std::fs::read_to_string(data_dir.join("dashboard-sessions.json")) {
-                if text.len() <= 64 * 1024 {
-                    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+                if text.len() > 64 * 1024 {
+                    crate::quarantine_corrupt_state(
+                        &data_dir.join("dashboard-sessions.json"),
+                        "dashboard sessions document exceeds 64KiB",
+                    );
+                } else {
+                    match serde_json::from_str::<serde_json::Value>(&text) {
+                        Ok(doc) if doc.is_object() => {
                         // Bound to the password record: an offline
                         // reset/env change evicts persisted sessions.
                         if doc.get("record").and_then(|v| v.as_str())
@@ -693,6 +702,13 @@ impl AuthStore {
                             for (key, expiry) in entries.into_iter().take(64) {
                                 sessions.insert(key, (expiry, 0));
                             }
+                        }
+                        }
+                        _ => {
+                            crate::quarantine_corrupt_state(
+                                &data_dir.join("dashboard-sessions.json"),
+                                "dashboard sessions document is not a JSON object",
+                            );
                         }
                     }
                 }
@@ -1114,29 +1130,32 @@ impl AuthStore {
         &self,
         ip: std::net::IpAddr,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) -> Option<u64> {
-        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, exempt_global)
+        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, direct_loopback)
     }
 
     fn login_retry_after_identity(
         &self,
         identity: LoginIdentity,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) -> Option<u64> {
         let lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
-        Self::retry_after_locked(&lockout, identity, now_ms, exempt_global)
+        Self::retry_after_locked(&lockout, identity, now_ms, direct_loopback)
     }
 
     fn retry_after_locked(
         lockout: &LoginLockout,
         identity: LoginIdentity,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) -> Option<u64> {
+        if direct_loopback {
+            return None;
+        }
         let mut retry: Option<u128> = None;
-        if !exempt_global
+        if !direct_loopback
             && lockout.global.0 >= LOGIN_GLOBAL_MAX_FAILS
             && now_ms.saturating_sub(lockout.global.1) < LOGIN_WINDOW_MS
         {
@@ -1167,13 +1186,13 @@ impl AuthStore {
         &self,
         identity: LoginIdentity,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) -> Result<(), u64> {
         let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(retry) = Self::retry_after_locked(&lockout, identity, now_ms, exempt_global) {
+        if let Some(retry) = Self::retry_after_locked(&lockout, identity, now_ms, direct_loopback) {
             return Err(retry);
         }
-        Self::count_failure_locked(&mut lockout, identity, now_ms, exempt_global);
+        Self::count_failure_locked(&mut lockout, identity, now_ms, direct_loopback);
         Ok(())
     }
 
@@ -1181,9 +1200,12 @@ impl AuthStore {
         lockout: &mut LoginLockout,
         identity: LoginIdentity,
         now_ms: u128,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) {
-        if !exempt_global {
+        if direct_loopback {
+            return;
+        }
+        if !direct_loopback {
             if now_ms.saturating_sub(lockout.global.1) > LOGIN_WINDOW_MS {
                 lockout.global = (0, now_ms);
             }
@@ -1225,7 +1247,7 @@ impl AuthStore {
 
     /// Refund a reserved attempt that never reached password
     /// verification, restoring both counters to their prior values.
-    pub fn release_login_attempt(&self, identity: LoginIdentity, exempt_global: bool) {
+    pub fn release_login_attempt(&self, identity: LoginIdentity, direct_loopback: bool) {
         let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = lockout.attempts.get_mut(&identity) {
             entry.0 = entry.0.saturating_sub(1);
@@ -1233,13 +1255,13 @@ impl AuthStore {
                 lockout.attempts.remove(&identity);
             }
         }
-        if !exempt_global {
+        if !direct_loopback {
             lockout.global.0 = lockout.global.0.saturating_sub(1);
         }
     }
 
     pub fn login_allowed(&self, ip: std::net::IpAddr, now_ms: u128) -> bool {
-        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, true)
+        self.login_retry_after_identity(LoginIdentity::from(ip), now_ms, ip.is_loopback())
             .is_none()
     }
 
@@ -1301,7 +1323,7 @@ impl AuthStore {
 
     /// A successful login clears the failure counter for `ip`.
     pub fn record_successful_login(&self, ip: std::net::IpAddr) {
-        self.record_successful_login_identity(LoginIdentity::from(ip), true);
+        self.record_successful_login_identity(LoginIdentity::from(ip), ip.is_loopback());
     }
 
     /// Settle a reserved attempt that verified: the identity's
@@ -1311,11 +1333,11 @@ impl AuthStore {
     pub fn record_successful_login_identity(
         &self,
         identity: LoginIdentity,
-        exempt_global: bool,
+        direct_loopback: bool,
     ) {
         let mut lockout = self.login_lockout.lock().unwrap_or_else(|e| e.into_inner());
         lockout.attempts.remove(&identity);
-        if !exempt_global {
+        if !direct_loopback {
             lockout.global.0 = lockout.global.0.saturating_sub(1);
         }
     }
@@ -1595,12 +1617,16 @@ pub struct ApiKeyStore {
     /// the estimated maximum so a concurrent burst cannot all pass a cap
     /// none of them has been charged for yet.
     spend_reservations: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, f64>>>,
-    /// Key ids with a rotate currently in flight. Parallel rotates
-    /// each mint a secret but only the last persists as valid, so
-    /// every earlier caller walks away holding a dead secret it
-    /// believes is live. The loser must get a 409 and retry, not a
-    /// silently-invalidated secret.
-    rotate_in_flight: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Key ids with a rotate in flight or just completed. Parallel
+    /// rotates each mint a secret but only the last persists as
+    /// valid, so every earlier caller walks away holding a dead
+    /// secret it believes is live. The in-flight set alone missed
+    /// sequentialised racers: each arrived after the previous
+    /// finished, minted again, and invalidated the prior winner.
+    /// A short completion grace window makes those losers 409.
+    rotate_in_flight: std::sync::Mutex<
+        std::collections::HashMap<String, Option<std::time::Instant>>,
+    >,
 }
 
 /// Why a rotate did not happen.
@@ -1742,9 +1768,28 @@ impl ApiKeyStore {
                                 kept.len()
                             ));
                             if !read_only {
-                                if let Err(e) = crate::quarantine_corrupt_file(&path) {
-                                    write_blocked = true;
-                                    tracing::error!(error = %e, "api-keys quarantine failed; writes blocked");
+                                match crate::quarantine_corrupt_file(&path) {
+                                    Ok(q) => {
+                                        let payload = serde_json::to_string_pretty(&kept)
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|text| {
+                                                crate::write_secret_file(&path, &text)
+                                                    .map_err(|e| e.to_string())
+                                            });
+                                        if let Err(e) = payload {
+                                            write_blocked = true;
+                                            load_error = Some(format!(
+                                                "api-keys.json had {dropped} invalid/duplicate record(s); salvaged {} key(s) in memory, original quarantined to {}, but persisting the salvaged keys failed ({e}); writes blocked",
+                                                kept.len(),
+                                                q.display()
+                                            ));
+                                            tracing::error!(error = %e, "api-keys salvage persist failed; writes blocked");
+                                        }
+                                    }
+                                    Err(e) => {
+                                        write_blocked = true;
+                                        tracing::error!(error = %e, "api-keys quarantine failed; writes blocked");
+                                    }
                                 }
                             } else {
                                 write_blocked = true;
@@ -1846,7 +1891,7 @@ impl ApiKeyStore {
             write_blocked,
             read_only,
             spend_reservations: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            rotate_in_flight: std::sync::Mutex::new(std::collections::HashSet::new()),
+            rotate_in_flight: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -2200,14 +2245,27 @@ impl ApiKeyStore {
     /// [`RotateError::Conflict`] instead of minting a secret the
     /// winner immediately invalidates.
     pub fn rotate(&self, id: &str) -> Result<Option<ApiKeyEntry>, RotateError> {
+        self.rotate_at(id, std::time::Instant::now())
+    }
+
+    fn rotate_at(
+        &self,
+        id: &str,
+        now: std::time::Instant,
+    ) -> Result<Option<ApiKeyEntry>, RotateError> {
+        const CONFLICT_WINDOW: std::time::Duration = std::time::Duration::from_secs(5);
         {
             let mut in_flight = self
                 .rotate_in_flight
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if !in_flight.insert(id.to_string()) {
+            in_flight.retain(|_, done| {
+                done.is_none_or(|at| now.duration_since(at) < CONFLICT_WINDOW)
+            });
+            if in_flight.contains_key(id) {
                 return Err(RotateError::Conflict);
             }
+            in_flight.insert(id.to_string(), None);
         }
         let result = self.mutate(|keys| {
             let entry = keys.iter_mut().find(|x| x.id == id)?;
@@ -2215,10 +2273,18 @@ impl ApiKeyStore {
             entry.last_used_at_ms = None;
             Some(entry.clone())
         });
-        self.rotate_in_flight
+        let mut in_flight = self
+            .rotate_in_flight
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(id);
+            .unwrap_or_else(|e| e.into_inner());
+        match &result {
+            Ok(Some(_)) => {
+                in_flight.insert(id.to_string(), Some(std::time::Instant::now()));
+            }
+            _ => {
+                in_flight.remove(id);
+            }
+        }
         result.map_err(RotateError::Persist)
     }
 
@@ -2663,6 +2729,21 @@ impl ApiKeyStore {
         })
     }
 
+    pub fn admits_candidate(&self, entry: &ApiKeyEntry, provider: &str, model: &str) -> bool {
+        if !entry.provider_access_allows(provider) {
+            return false;
+        }
+        if entry.role == "admin" || entry.model_access_mode == "all" {
+            return true;
+        }
+        if entry.model_access_mode != "restricted" {
+            return false;
+        }
+        let model = crate::model::strip_context_window_suffix(model).0;
+        self.admits_model(entry, &format!("{provider}/{model}"), false)
+            || self.admits_model(entry, &model, false)
+    }
+
     pub fn by_key(&self, key: &str) -> Option<ApiKeyEntry> {
         self.keys
             .read()
@@ -2726,6 +2807,67 @@ mod auth_tests {
         assert!(auth
             .login_retry_after_exempt("127.0.0.1".parse().unwrap(), now, true)
             .is_none());
+    }
+
+    #[test]
+    fn direct_loopback_never_locks_but_proxied_and_rotating_lanes_do() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw".into()));
+        let now = now_ms();
+        let loopback = LoginIdentity::Ip("127.0.0.1".parse().unwrap());
+        for _ in 0..50 {
+            assert!(auth.reserve_login_attempt(loopback, now, true).is_ok());
+        }
+        assert!(auth.login_retry_after_exempt("127.0.0.1".parse().unwrap(), now, true).is_none());
+        let released = LoginIdentity::ProxiedUnknown;
+        for _ in 0..(LOGIN_MAX_FAILS + 5) {
+            assert!(auth.reserve_login_attempt(released, now, false).is_ok());
+            auth.release_login_attempt(released, false);
+        }
+        let proxied = LoginIdentity::Ip("203.0.113.9".parse().unwrap());
+        for _ in 0..LOGIN_MAX_FAILS {
+            assert!(auth.reserve_login_attempt(proxied, now, false).is_ok());
+        }
+        assert!(auth.reserve_login_attempt(proxied, now, false).is_err());
+        for i in 0..LOGIN_GLOBAL_MAX_FAILS {
+            let identity = LoginIdentity::Ip(format!("198.51.100.{i}").parse().unwrap());
+            let _ = auth.reserve_login_attempt(identity, now, false);
+        }
+        let fresh = LoginIdentity::Ip("192.0.2.55".parse().unwrap());
+        assert!(
+            auth.reserve_login_attempt(fresh, now, false).is_err(),
+            "rotating forwarded identities share the global ceiling"
+        );
+        assert!(auth.reserve_login_attempt(loopback, now, true).is_ok());
+    }
+
+    #[test]
+    fn candidate_admission_judges_every_combo_member() {
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let mut entry = store
+            .try_create("k", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        entry.model_access_mode = "restricted".to_string();
+        entry.allowed_models = vec!["fast-1".to_string()];
+        entry.allowed_combos = vec!["mix".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "slow-1"));
+        entry.allowed_models = vec!["alpha/*".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "anything"));
+        assert!(!store.admits_candidate(&entry, "beta", "anything"));
+        entry.allowed_models = vec!["alpha/fast-1".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "fast-1"));
+        entry.allowed_providers = vec!["beta".to_string()];
+        assert!(!store.admits_candidate(&entry, "alpha", "fast-1"));
+        entry.model_access_mode = "all".to_string();
+        assert!(store.admits_candidate(&entry, "beta", "slow-1"));
+        assert!(!store.admits_candidate(&entry, "alpha", "fast-1"));
+        entry.role = "admin".to_string();
+        assert!(!store.admits_candidate(&entry, "alpha", "fast-1"));
+        entry.allowed_providers = Vec::new();
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
     }
 
     #[test]
@@ -3145,6 +3287,24 @@ mod auth_tests {
             .unwrap();
         assert!(cleared.allowed_providers.is_empty());
         assert!(cleared.provider_access_allows("anthropic"));
+    }
+
+
+    #[test]
+    fn salvaged_api_keys_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("api-keys.json"),
+            r#"[{"id":"good","name":"g","key":"sk-good-key","enabled":true},{"id":"bad","key":123},{"id":"good","name":"dupe","key":"sk-dupe-key","enabled":true}]"#,
+        )
+        .unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        assert_eq!(store.list().len(), 1);
+        drop(store);
+        let restarted = ApiKeyStore::new(dir.path());
+        assert_eq!(restarted.list().len(), 1);
+        assert_eq!(restarted.list()[0].id, "good");
+        assert!(restarted.ever_configured());
     }
 
     #[test]
@@ -3876,7 +4036,7 @@ mod rotate_race_tests {
             .rotate_in_flight
             .lock()
             .unwrap()
-            .insert(created.id.clone());
+            .insert(created.id.clone(), None);
         assert!(matches!(
             store.rotate(&created.id),
             Err(RotateError::Conflict)
@@ -3892,7 +4052,48 @@ mod rotate_race_tests {
         assert_ne!(rotated.key, created.key);
         assert!(store.matches_enabled(&rotated.key));
         assert!(!store.matches_enabled(&created.key));
-        // Unknown id still 404s (None), not a conflict.
+        assert!(
+            matches!(store.rotate(&created.id), Err(RotateError::Conflict)),
+            "sequentialised racer inside the grace window loses with 409"
+        );
+        assert!(store.matches_enabled(&rotated.key), "loser minted nothing");
+        let later = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        let rotated_again = store.rotate_at(&created.id, later).unwrap().unwrap();
+        assert!(store.matches_enabled(&rotated_again.key));
+        assert!(!store.matches_enabled(&rotated.key));
         assert!(store.rotate("key_missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn ten_parallel_rotates_have_exactly_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(ApiKeyStore::new(dir.path()));
+        let created = store
+            .try_create("k", "user", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(10));
+        let handles: Vec<_> = (0..10)
+            .map(|_| {
+                let store = store.clone();
+                let barrier = barrier.clone();
+                let id = created.id.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    store.rotate(&id)
+                })
+            })
+            .collect();
+        let mut winners = Vec::new();
+        let mut conflicts = 0;
+        for handle in handles {
+            match handle.join().unwrap() {
+                Ok(Some(entry)) => winners.push(entry),
+                Err(RotateError::Conflict) => conflicts += 1,
+                other => panic!("unexpected rotate outcome: {other:?}"),
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(conflicts, 9);
+        assert!(store.matches_enabled(&winners[0].key));
     }
 }

@@ -2287,6 +2287,7 @@ async fn run(
             Err(e) => {
                 let status = match e {
                     crate::server::combos_admin::ComboUpsertError::DuplicateName(_) => 409,
+                    crate::server::combos_admin::ComboUpsertError::Invalid(_) => 400,
                     crate::server::combos_admin::ComboUpsertError::Persist(_) => 500,
                 };
                 rollback(&state);

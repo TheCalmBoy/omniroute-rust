@@ -4507,7 +4507,7 @@ fn import_from_conn(
             format_version: backup::FORMAT_VERSION,
             mode: "full".to_string(),
             created_at_ms: crate::server::security::now_ms(),
-            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            app_version: crate::VERSION_LONG.to_string(),
             files,
             history_db: None,
             complete: false,

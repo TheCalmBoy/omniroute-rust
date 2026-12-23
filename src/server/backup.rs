@@ -183,10 +183,25 @@ const TRACKED: &[TrackedFile] = &[
         secret: false,
         text: false,
     },
+    TrackedFile { name: "provider-credentials.json", secret: true, text: false },
+    TrackedFile { name: "learned-rate-limits.json", secret: false, text: false },
+    TrackedFile { name: "quota-usage.json", secret: true, text: false },
+    TrackedFile { name: "selection-affinity.json", secret: true, text: false },
+    TrackedFile { name: "opencode-free.json", secret: false, text: false },
+    TrackedFile { name: "opencode-free-budget.json", secret: false, text: false },
+    TrackedFile { name: "opencode-free-sessions.json", secret: true, text: false },
+    TrackedFile { name: "aa-quality-budget.json", secret: false, text: false },
+    TrackedFile { name: "discovered-providers.json", secret: true, text: false },
+    TrackedFile { name: "free-catalog-overlay.json", secret: false, text: false },
+    TrackedFile { name: "free-catalog-sync.json", secret: false, text: false },
+    TrackedFile { name: "free-catalog-sync-pending.json", secret: false, text: false },
+    TrackedFile { name: "model-aggregates.json", secret: false, text: false },
+    TrackedFile { name: "upstream-quota-anchors.json", secret: true, text: false },
+    TrackedFile { name: "api-keys.ever-configured", secret: false, text: true },
 ];
 
 /// Backup format version. Bumped only for a change a reader must understand.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 /// One document inside a backup.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -283,6 +298,55 @@ impl Backup {
                 "filtered export: documents not listed are left untouched on restore"
                     .to_string(),
             );
+        }
+        let missing: Vec<&str> = TRACKED
+            .iter()
+            .filter(|tracked| self.file(tracked.name).is_none())
+            .map(|tracked| tracked.name)
+            .collect();
+        if !missing.is_empty() {
+            out.push(format!(
+                "documents not carried by this backup (older format or filtered): {}; restore leaves them untouched",
+                missing.join(", ")
+            ));
+        }
+        out.push(
+            "cache snapshots not carried: model-catalog.json, aa-quality.json (re-fetched; restore does not delete them)"
+                .to_string(),
+        );
+        out.push(
+            "never exported: dashboard-sessions.json (live sessions), secret-redaction-vault.json (sealed secrets), omniroute.toml and .env (operator config/secrets), backups and quarantine files"
+                .to_string(),
+        );
+        if self.history_db.is_none() {
+            out.push(
+                "history/audit JSONL fallback files are not carried; only a history.db snapshot travels in a full backup"
+                    .to_string(),
+            );
+        }
+        let current_major: u64 = crate::VERSION
+            .split('.')
+            .next()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let backup_major: Option<u64> = self
+            .app_version
+            .split(['.', '+', '-'])
+            .next()
+            .and_then(|v| v.parse().ok());
+        if backup_major.is_some_and(|major| major > current_major) {
+            out.push(format!(
+                "backup app_version {} is newer than this build {}; documents are validated before restore, unknown documents are refused",
+                self.app_version,
+                crate::VERSION_LONG
+            ));
+        }
+        let now = crate::server::security::now_ms();
+        if self.created_at_ms > now + 86_400_000 {
+            out.push(format!(
+                "backup created_at_ms {} is in the future relative to this host; treat its provenance with care",
+                self.created_at_ms
+            ));
         }
         out
     }
@@ -469,7 +533,7 @@ pub fn export_filtered(
         format_version: FORMAT_VERSION,
         mode: if redacted { "redacted" } else { "full" }.to_string(),
         created_at_ms: crate::server::security::now_ms(),
-        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        app_version: crate::VERSION_LONG.to_string(),
         files,
         history_db,
         complete: documents.is_none(),
@@ -495,6 +559,16 @@ fn redact_document(name: &str, text: &str) -> Result<String, String> {
             finish_redaction(&value)
         }
         "custom-system-prompt.txt" => Ok("[redacted]".to_string()),
+        "provider-credentials.json"
+        | "quota-usage.json"
+        | "selection-affinity.json"
+        | "opencode-free-sessions.json"
+        | "discovered-providers.json"
+        | "upstream-quota-anchors.json" => {
+            let mut value = parse_redactable(text)?;
+            redact_credential_shaped(&mut value);
+            finish_redaction(&value)
+        }
         other => Err(format!("no redactor for tracked file {other}")),
     }
 }
@@ -1285,9 +1359,9 @@ fn validated_documents(
     backup: &Backup,
     allow_redacted: bool,
 ) -> Result<ValidatedRestore, String> {
-    if backup.format_version != FORMAT_VERSION {
+    if backup.format_version == 0 || backup.format_version > FORMAT_VERSION {
         return Err(format!(
-            "unsupported backup format version {} (this build reads {FORMAT_VERSION})",
+            "unsupported backup format version {} (this build reads 1..={FORMAT_VERSION})",
             backup.format_version
         ));
     }
@@ -1660,7 +1734,12 @@ fn reject_unknown_entries(backup: &Backup) -> Result<(), String> {
 fn validate_document(name: &str, text: &str) -> Result<(), String> {
     match name {
         "settings.json" => {
-            let doc: crate::server::settings::Settings = serde_json::from_str(text)
+            let raw: serde_json::Value = serde_json::from_str(text)
+                .map_err(|e| format!("invalid settings document: {e}"))?;
+            if !raw.is_object() {
+                return Err("invalid settings document: expected a JSON object".to_string());
+            }
+            let doc: crate::server::settings::Settings = serde_json::from_value(raw)
                 .map_err(|e| format!("invalid settings document: {e}"))?;
             if doc.schema_version > 1 {
                 return Err(format!(
@@ -1858,6 +1937,52 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                 }
             }
             Ok(())
+        }
+        "api-keys.ever-configured" => {
+            if text.trim() == "1" || text.trim().is_empty() {
+                Ok(())
+            } else {
+                Err("invalid ever-configured marker document".to_string())
+            }
+        }
+        "discovered-providers.json" | "model-aggregates.json" => {
+            let doc: serde_json::Value = serde_json::from_str(text)
+                .map_err(|e| format!("invalid {name} document: {e}"))?;
+            if doc.is_array() {
+                Ok(())
+            } else {
+                Err(format!("invalid {name} document: expected a JSON array"))
+            }
+        }
+        "free-catalog-overlay.json" => {
+            let doc: crate::free_catalog::CatalogFile = serde_json::from_str(text)
+                .map_err(|e| format!("invalid free catalog overlay document: {e}"))?;
+            if doc.schema_version != 1 {
+                return Err(format!(
+                    "invalid free catalog overlay document: unsupported schemaVersion {} (expected 1)",
+                    doc.schema_version
+                ));
+            }
+            Ok(())
+        }
+        "provider-credentials.json"
+        | "learned-rate-limits.json"
+        | "quota-usage.json"
+        | "selection-affinity.json"
+        | "opencode-free.json"
+        | "opencode-free-budget.json"
+        | "opencode-free-sessions.json"
+        | "aa-quality-budget.json"
+        | "free-catalog-sync.json"
+        | "free-catalog-sync-pending.json"
+        | "upstream-quota-anchors.json" => {
+            let doc: serde_json::Value = serde_json::from_str(text)
+                .map_err(|e| format!("invalid {name} document: {e}"))?;
+            if doc.is_object() {
+                Ok(())
+            } else {
+                Err(format!("invalid {name} document: expected a JSON object"))
+            }
         }
         other => Err(format!("unknown tracked file \"{other}\"")),
     }
@@ -2130,6 +2255,77 @@ mod backup_tests {
         let target2 = data_dir_with(&[("quotas.json", "[]")]);
         restore(target2.path(), &filtered, false).unwrap();
         assert!(target2.path().join("quotas.json").exists());
+    }
+
+
+    #[test]
+    fn complete_backup_covers_usage_state_and_names_never_export() {
+        let source = data_dir_with(&[
+            ("quota-usage.json", r#"{"saved_at_ms":1,"accounts":{}}"#),
+            ("upstream-quota-anchors.json", "{}"),
+            ("provider-credentials.json", r#"{"openai":{"api_key":"sk-canary-credential"}}"#),
+            ("api-keys.ever-configured", "1\n"),
+            ("dashboard-sessions.json", r#"{"record":"x","sessions":{"tok":1}}"#),
+            ("secret-redaction-vault.json", "{}"),
+            ("model-catalog.json", "{}"),
+        ]);
+        let full = export(source.path(), false).unwrap();
+        assert_eq!(full.format_version, 2);
+        assert!(full.app_version.contains('+'), "{}", full.app_version);
+        for name in [
+            "quota-usage.json",
+            "upstream-quota-anchors.json",
+            "provider-credentials.json",
+            "api-keys.ever-configured",
+        ] {
+            assert!(full.file(name).is_some_and(|f| f.present), "{name}");
+        }
+        for name in [
+            "dashboard-sessions.json",
+            "secret-redaction-vault.json",
+            "model-catalog.json",
+        ] {
+            assert!(full.file(name).is_none(), "{name} must not be carried");
+        }
+        let omissions = full.omissions().join(" ");
+        assert!(omissions.contains("dashboard-sessions.json"), "{omissions}");
+        assert!(omissions.contains("model-catalog.json"), "{omissions}");
+        let redacted = export(source.path(), true).unwrap();
+        let creds = redacted
+            .file("provider-credentials.json")
+            .unwrap()
+            .json
+            .clone()
+            .unwrap();
+        assert!(!creds.contains("sk-canary-credential"), "{creds}");
+        let target = data_dir_with(&[
+            ("quota-usage.json", r#"{"saved_at_ms":2,"accounts":{"stale":{}}}"#),
+            ("dashboard-sessions.json", "keep-me"),
+        ]);
+        let empty_source = tempfile::tempdir().unwrap();
+        let complete_empty = export(empty_source.path(), false).unwrap();
+        restore(target.path(), &complete_empty, false).unwrap();
+        assert!(!target.path().join("quota-usage.json").exists());
+        assert_eq!(
+            std::fs::read_to_string(target.path().join("dashboard-sessions.json")).unwrap(),
+            "keep-me"
+        );
+    }
+
+    #[test]
+    fn legacy_v1_complete_backup_names_missing_documents_and_leaves_them() {
+        let mut legacy = export(tempfile::tempdir().unwrap().path(), false).unwrap();
+        legacy.format_version = 1;
+        legacy
+            .files
+            .retain(|f| f.name != "quota-usage.json");
+        assert!(legacy
+            .omissions()
+            .iter()
+            .any(|o| o.contains("quota-usage.json")));
+        let target = data_dir_with(&[("quota-usage.json", "{}")]);
+        restore(target.path(), &legacy, false).unwrap();
+        assert!(target.path().join("quota-usage.json").exists());
     }
 
     #[test]

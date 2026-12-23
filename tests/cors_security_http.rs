@@ -156,21 +156,27 @@ async fn cors_defaults_to_localhost_dev_only_and_allowlist_needs_password() {
 async fn login_throttling_locks_out_after_repeated_failures() {
     let gw = spawn().await;
     let client = reqwest::Client::new();
+    let attempt = |password: &'static str, proxied: bool| {
+        let client = client.clone();
+        let url = format!("{}/v1/auth/login", gw.base);
+        async move {
+            let mut req = client.post(url).json(&json!({ "password": password }));
+            if proxied {
+                req = req.header("x-forwarded-for", "198.51.100.23");
+            }
+            req.send().await.unwrap().status().as_u16()
+        }
+    };
+    // Direct loopback never locks: the operator cannot DoS their own
+    // login from the same machine (verify concurrency still bounds it).
     for _ in 0..5 {
-        let resp = client
-            .post(format!("{}/v1/auth/login", gw.base))
-            .json(&json!({ "password": "wrong" }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), 401);
+        assert_eq!(attempt("wrong", false).await, 401);
     }
-    // Even the right password is refused while locked out.
-    let resp = client
-        .post(format!("{}/v1/auth/login", gw.base))
-        .json(&json!({ "password": "CHANGEME" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 429);
+    assert_eq!(attempt("CHANGEME", false).await, 200);
+    // The proxied/remote lane still locks after repeated failures,
+    // and even the right password is refused while locked out.
+    for _ in 0..5 {
+        assert_eq!(attempt("wrong", true).await, 401);
+    }
+    assert_eq!(attempt("CHANGEME", true).await, 429);
 }

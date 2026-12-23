@@ -3855,7 +3855,7 @@ mod tests {
 
     #[test]
     fn catalog_aliases_resolve_and_canonical_ids_are_not_shadowed() {
-        // Dashboard catalog (352 entries) advertises these prefixes for
+        // Dashboard catalog (364 entries) advertises these prefixes for
         // registered providers; each must resolve.
         for (alias, canon) in [
             ("nr", "9router"),
@@ -4211,5 +4211,32 @@ mod tests {
         for class in ["seeded", "probeable-hint", "operator-supplied"] {
             assert!(counts.get(class).copied().unwrap_or(0) > 0, "no {class} providers");
         }
+    }
+
+    #[test]
+    fn dashboard_catalog_covers_every_registered_provider() {
+        let catalog: serde_json::Value = serde_json::from_str(include_str!(
+            "server/dashboard_assets/providers.json"
+        ))
+        .expect("providers.json parses");
+        let rows = catalog.as_array().expect("catalog is a list");
+        let ids: std::collections::HashSet<&str> = rows
+            .iter()
+            .filter_map(|row| row.get("id").and_then(|id| id.as_str()))
+            .collect();
+        assert_eq!(ids.len(), rows.len(), "catalog ids are unique");
+        for entry in static_registry() {
+            assert!(
+                ids.contains(entry.id.as_str()),
+                "registered provider {} missing from dashboard catalog",
+                entry.id
+            );
+        }
+        let agy = rows
+            .iter()
+            .find(|row| row.get("id").and_then(|id| id.as_str()) == Some("agy"))
+            .expect("agy row");
+        assert_eq!(agy["category"], "oauth");
+        assert_eq!(agy["auth"], "oauth");
     }
 }

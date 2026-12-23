@@ -960,6 +960,20 @@ impl QuotaTracker {
         }
     }
 
+    pub fn reload(&self, data_dir: &Path) {
+        let fresh = Self::load(data_dir);
+        *self.inner.limits.write().unwrap_or_else(|e| e.into_inner()) = fresh
+            .inner
+            .limits
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        *self.lock_state() = std::mem::take(&mut *fresh.lock_state());
+        let mut persist = self.inner.persist.lock().unwrap_or_else(|e| e.into_inner());
+        persist.path = Some(data_dir.join(USAGE_FILE_NAME));
+        persist.dirty = false;
+    }
+
     fn mark_dirty(&self) {
         self.inner.persist.lock().unwrap_or_else(|e| e.into_inner()).dirty = true;
     }

@@ -3208,18 +3208,21 @@ async fn provider_scoped_key_cannot_route_outside_its_providers() {
     let body = r.json::<Value>().await.unwrap();
     assert_eq!(body["error"]["code"], "provider_not_allowed", "{body}");
 
-    // Combo naming alpha first must skip to beta, never dispatch alpha.
+    // Combo naming alpha first is denied whole (Pedro call: a scoped
+    // key reaching combo members outside its allowlist is refused,
+    // never silently narrowed to the allowed members).
+    let hits_before = seen.lock().unwrap().clone();
     let r = client
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth(&key)
         .json(&json!({"model": "alpha-then-beta",
             "messages": [{"role": "user", "content": "hi"}]}))
         .send().await.unwrap();
-    assert_eq!(r.status(), 200);
-    assert!(
-        last_mock_path(&seen).contains("/beta/"),
-        "combo fallback left the provider list: {}",
-        last_mock_path(&seen)
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        hits_before,
+        "denied combo must not dispatch any member"
     );
 
     // /v1/models hides alpha rows for this key, keeps beta + the combo.
@@ -3388,18 +3391,32 @@ async fn expired_api_keys_are_refused_everywhere() {
     );
     let past_ms = 1_000u64; // 1970: expired under any clock
 
-    // POST honours expiresAtMs, and the born-expired key cannot infer.
+    // POST refuses a past expiresAtMs (born-expired keys are a 400).
     let r = client
         .post(format!("{gw}/v1/api-keys"))
         .header("authorization", format!("Bearer {token}"))
         .json(&json!({"name": "stillborn", "expiresAtMs": past_ms}))
         .send().await.unwrap();
+    assert_eq!(r.status(), 400, "past expiry refused on create");
+    // Create with a future expiry, then PATCH it into the past: the
+    // expired key cannot infer.
+    let future_ms = 4_102_444_800_000u64; // 2100
+    let r = client
+        .post(format!("{gw}/v1/api-keys"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"name": "stillborn", "expiresAtMs": future_ms}))
+        .send().await.unwrap();
     assert_eq!(r.status(), 201);
     let born = r.json::<Value>().await.unwrap();
-    assert_eq!(born["api_key"]["expiresAtMs"], json!(past_ms));
-    assert_eq!(born["api_key"]["status"], "expired");
+    assert_eq!(born["api_key"]["expiresAtMs"], json!(future_ms));
     let born_key = born["api_key"]["key"].as_str().unwrap().to_string();
     let born_id = born["api_key"]["id"].as_str().unwrap().to_string();
+    let r = client
+        .patch(format!("{gw}/v1/api-keys/{born_id}"))
+        .header("authorization", format!("Bearer {token}"))
+        .json(&json!({"expiresAtMs": past_ms}))
+        .send().await.unwrap();
+    assert_eq!(r.status(), 200);
     let status = client
         .post(format!("{gw}/v1/chat/completions"))
         .bearer_auth(&born_key)
@@ -3883,7 +3900,7 @@ async fn cooled_provider_is_probed_instead_of_reporting_zero_attempts() {
     );
     assert!(
         ALPHA_HITS.load(Ordering::SeqCst) > before + 1,
-        "alpha was not re-probed while cooling down"
+        "alpha was not re-probed while cooling down: {second_body}"
     );
 }
 
@@ -4974,9 +4991,11 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert_eq!(acct["cutoffScope"], "account");
     assert!(acct["windowHits"].is_number());
 
-    // Only connected providers may appear. The runtime snapshot enumerates the
-    // whole registry, so an unfiltered page advertised every built-in provider
-    // and buried the ones the operator actually set up.
+    // Only connected or config-credential providers may appear (the
+    // fixture credentials plus the opted-in free lane). The runtime
+    // snapshot enumerates the whole registry, so an unfiltered page
+    // advertised every built-in provider and buried the ones the
+    // operator actually set up.
     let providers: Vec<&str> = q["accounts"]
         .as_array()
         .unwrap()
@@ -4986,8 +5005,15 @@ async fn dashboard_auth_and_api_keys_and_providers() {
     assert!(!providers.is_empty(), "the connected provider must be listed");
     for p in &providers {
         assert!(
-            p.starts_with("openai-compatible-"),
-            "unconnected built-in provider leaked into the quota page: {p}"
+            matches!(
+                *p,
+                "openai-compatible-alpha"
+                    | "openai-compatible-beta"
+                    | "anthropic-compatible-zai"
+                    | "opencode"
+                    | "opencode-zen"
+            ),
+            "unconnected built-in provider leaked into the quota page: {p} in {providers:?}"
         );
     }
 

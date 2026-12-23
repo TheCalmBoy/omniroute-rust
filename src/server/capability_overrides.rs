@@ -158,10 +158,13 @@ pub struct CapabilityOverrideStore {
 impl CapabilityOverrideStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("model-capability-overrides.json");
+        let mut seen = std::collections::HashSet::new();
         let (overrides, load_error, write_blocked) =
-            crate::load_json_or_quarantine::<Vec<CapabilityOverride>>(&path);
+            crate::load_json_array_salvage::<CapabilityOverride, _>(&path, |row| {
+                row.validate().is_ok()
+                    && seen.insert((row.provider.clone(), row.model.clone()))
+            });
         let overrides = overrides
-            .unwrap_or_default()
             .into_iter()
             .map(CapabilityOverride::normalized)
             .collect();

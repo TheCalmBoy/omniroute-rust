@@ -414,10 +414,15 @@ async fn quota_page_lists_real_oauth_accounts_without_exposing_tokens() {
     let text=String::from_utf8(bytes.to_vec()).unwrap();
     assert!(!text.contains("private-test-refresh"));
     let value:Value=serde_json::from_str(&text).unwrap();
-    assert_eq!(value["summary"]["total"],19);
     let accounts=value["accounts"].as_array().unwrap();
+    assert_eq!(value["summary"]["total"],accounts.len());
     assert_eq!(accounts.iter().filter(|a| a["provider"]=="antigravity").count(),18);
-    assert!(accounts.iter().all(|a| a["active"]==true && a["authKind"]=="oauth" && a["quotaAvailable"]==false));
+    assert_eq!(accounts.iter().filter(|a| a["provider"]=="codex").count(),1);
+    // Config-credential/free-lane rows (connectionId null) may also
+    // appear; every real OAuth account row is active and token-free.
+    let oauth:Vec<_>=accounts.iter().filter(|a| !a["connectionId"].is_null()).collect();
+    assert_eq!(oauth.len(),19);
+    assert!(oauth.iter().all(|a| a["active"]==true && a["authKind"]=="oauth" && a["quotaAvailable"]==false));
 }
 
 #[tokio::test]

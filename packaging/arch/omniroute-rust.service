@@ -33,7 +33,10 @@ TasksMax=256
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 RestartSec=2
-TimeoutStopSec=30
+# Must exceed the max shutdown grace (OMNIROUTE_SHUTDOWN_GRACE_SECONDS
+# clamps at 60) plus flush, or systemd SIGKILLs mid-drain.
+TimeoutStopSec=70
+WatchdogSec=30
 # Hardening (user unit: no root-only directives). ProtectHome=tmpfs
 # hides the whole home directory behind an empty tmpfs; only the data
 # dir is bound back in, writable. The gateway cannot read ~/.ssh,

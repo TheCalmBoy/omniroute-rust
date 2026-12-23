@@ -200,11 +200,171 @@ pub fn load_json_or_quarantine<T: serde::de::DeserializeOwned>(
     }
 }
 
+pub fn quarantine_corrupt_state(path: &std::path::Path, error: &str) -> bool {
+    if read_only_mode() {
+        tracing::error!(path = %path.display(), error, "state document corrupt; read-only mode left it untouched");
+        return false;
+    }
+    match quarantine_corrupt_file(path) {
+        Ok(q) => {
+            tracing::error!(path = %path.display(), quarantined = %q.display(), error, "state document corrupt; quarantined, starting fresh");
+            true
+        }
+        Err(qe) => {
+            tracing::error!(path = %path.display(), error, quarantine_error = %qe, "state document corrupt and quarantine failed");
+            false
+        }
+    }
+}
+
+fn salvage_persist<T: serde::Serialize>(
+    path: &std::path::Path,
+    kept: &T,
+    name: &str,
+    dropped: usize,
+    kept_count: usize,
+) -> (Option<String>, bool) {
+    if read_only_mode() {
+        return (
+            Some(format!(
+                "{name} had {dropped} invalid/duplicate record(s); salvaged {kept_count} in memory, read-only mode left the original untouched"
+            )),
+            true,
+        );
+    }
+    match quarantine_corrupt_file(path) {
+        Err(qe) => (
+            Some(format!(
+                "{name} had {dropped} invalid/duplicate record(s); salvaged {kept_count} in memory but quarantine failed ({qe}); writes blocked"
+            )),
+            true,
+        ),
+        Ok(q) => {
+            let payload = serde_json::to_string_pretty(kept)
+                .map_err(|e| e.to_string())
+                .and_then(|text| write_secret_file(path, &text).map_err(|e| e.to_string()));
+            match payload {
+                Ok(()) => {
+                    tracing::error!(path = %path.display(), quarantined = %q.display(), dropped, kept = kept_count, "state document had invalid records; salvaged records persisted");
+                    (
+                        Some(format!(
+                            "{name} had {dropped} invalid/duplicate record(s); salvaged {kept_count}, original quarantined to {}",
+                            q.display()
+                        )),
+                        false,
+                    )
+                }
+                Err(e) => (
+                    Some(format!(
+                        "{name} had {dropped} invalid/duplicate record(s); salvaged {kept_count} in memory, original quarantined to {}, but persisting the salvaged records failed ({e}); writes blocked",
+                        q.display()
+                    )),
+                    true,
+                ),
+            }
+        }
+    }
+}
+
+pub fn load_json_array_salvage<T, F>(
+    path: &std::path::Path,
+    mut valid: F,
+) -> (Vec<T>, Option<String>, bool)
+where
+    T: serde::de::DeserializeOwned + serde::Serialize,
+    F: FnMut(&T) -> bool,
+{
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), None, false),
+        Err(e) => {
+            return (
+                Vec::new(),
+                Some(format!("{name} cannot be read ({e}); writes blocked")),
+                true,
+            )
+        }
+    };
+    let rows = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Array(rows)) => rows,
+        _ => {
+            let (value, error, blocked) = load_json_or_quarantine::<Vec<T>>(path);
+            return (value.unwrap_or_default(), error, blocked);
+        }
+    };
+    let mut kept = Vec::new();
+    let mut dropped = 0usize;
+    for row in rows {
+        match serde_json::from_value::<T>(row) {
+            Ok(entry) if valid(&entry) => kept.push(entry),
+            _ => dropped += 1,
+        }
+    }
+    if dropped == 0 {
+        return (kept, None, false);
+    }
+    let (error, blocked) = salvage_persist(path, &kept, &name, dropped, kept.len());
+    (kept, error, blocked)
+}
+
+pub fn load_json_map_salvage<V, F>(
+    path: &std::path::Path,
+    mut valid: F,
+) -> (std::collections::BTreeMap<String, V>, Option<String>, bool)
+where
+    V: serde::de::DeserializeOwned + serde::Serialize,
+    F: FnMut(&str, &V) -> bool,
+{
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (std::collections::BTreeMap::new(), None, false)
+        }
+        Err(e) => {
+            return (
+                std::collections::BTreeMap::new(),
+                Some(format!("{name} cannot be read ({e}); writes blocked")),
+                true,
+            )
+        }
+    };
+    let entries = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(serde_json::Value::Object(entries)) => entries,
+        _ => {
+            let (value, error, blocked) =
+                load_json_or_quarantine::<std::collections::BTreeMap<String, V>>(path);
+            return (value.unwrap_or_default(), error, blocked);
+        }
+    };
+    let mut kept = std::collections::BTreeMap::new();
+    let mut dropped = 0usize;
+    for (key, row) in entries {
+        match serde_json::from_value::<V>(row) {
+            Ok(entry) if valid(&key, &entry) => {
+                kept.insert(key, entry);
+            }
+            _ => dropped += 1,
+        }
+    }
+    if dropped == 0 {
+        return (kept, None, false);
+    }
+    let (error, blocked) = salvage_persist(path, &kept, &name, dropped, kept.len());
+    (kept, error, blocked)
+}
+
 pub fn set_json_output(v: bool) {
     JSON_OUTPUT.store(v, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// chmod 600 (unix) — used for the dashboard password file.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
     constant_time_eq_bytes(a.as_bytes(), b.as_bytes())
 }
@@ -447,52 +607,108 @@ pub fn percent_decode(value: &str, plus_as_space: bool) -> String {
 /// malformed body into a default action: test-batch probed every
 /// provider, custom-system-prompt cleared the prompt, a key PATCH
 /// reported success while changing nothing.
+pub fn validate_stored_name(field: &str, name: &str, max_chars: usize) -> Result<(), String> {
+    if name.chars().count() > max_chars {
+        return Err(format!("{field} is longer than {max_chars} characters"));
+    }
+    if name.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return Err(format!(
+            "{field} must not contain control or bidi-override characters"
+        ));
+    }
+    Ok(())
+}
+
+pub fn plain_json_error(error: &serde_json::Error) -> String {
+    let raw = error.to_string();
+    for prefix in ["unknown field `", "duplicate field `", "missing field `"] {
+        if let Some(rest) = raw.strip_prefix(prefix) {
+            if let Some((field, _)) = rest.split_once('`') {
+                let kind = prefix.trim_end_matches(" `");
+                return format!("{kind} '{field}' in JSON body");
+            }
+        }
+    }
+    format!(
+        "invalid JSON body at line {} column {}",
+        error.line(),
+        error.column()
+    )
+}
+
+pub fn duplicate_top_level_key(bytes: &[u8]) -> Option<String> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let text = String::from_utf8_lossy(bytes);
+    let chars: Vec<char> = text.chars().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut depth = 0i32;
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                i += 1;
+                let mut decoded = String::new();
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                        match chars[i] {
+                            'u' if i + 4 < chars.len() => {
+                                let hex: String = chars[i + 1..=i + 4].iter().collect();
+                                match u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32) {
+                                    Some(c) => decoded.push(c),
+                                    None => decoded.push_str(&hex),
+                                }
+                                i += 4;
+                            }
+                            'n' => decoded.push('\n'),
+                            't' => decoded.push('\t'),
+                            'r' => decoded.push('\r'),
+                            'b' => decoded.push('\u{8}'),
+                            'f' => decoded.push('\u{c}'),
+                            other => decoded.push(other),
+                        }
+                    } else {
+                        decoded.push(chars[i]);
+                    }
+                    i += 1;
+                }
+                i += 1;
+                if depth == 1 {
+                    let mut j = i;
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == ':' && !seen.insert(decoded.clone()) {
+                        return Some(decoded);
+                    }
+                }
+            }
+            '{' | '[' => {
+                depth += 1;
+                i += 1;
+            }
+            '}' | ']' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 pub fn parse_json_object_body(bytes: &[u8]) -> Result<serde_json::Value, String> {
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(serde_json::json!({}));
     }
-    // Duplicate top-level keys are ambiguous (last-wins silently):
-    // refuse rather than guess which value the caller meant.
-    {
-        let text = String::from_utf8_lossy(bytes);
-        let mut seen = std::collections::HashSet::new();
-        let mut depth = 0i32;
-        let mut chars = text.chars().peekable();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => {
-                    let mut s = String::new();
-                    let mut escaped = false;
-                    for ch in chars.by_ref() {
-                        if escaped {
-                            s.push(ch);
-                            escaped = false;
-                        } else if ch == '\\' {
-                            escaped = true;
-                        } else if ch == '"' {
-                            break;
-                        } else {
-                            s.push(ch);
-                        }
-                    }
-                    if depth == 1 {
-                        let mut look = chars.clone();
-                        let is_key = look
-                            .find(|ch| !ch.is_whitespace())
-                            .is_some_and(|ch| ch == ':');
-                        if is_key && !seen.insert(s.clone()) {
-                            return Err(format!("duplicate field '{s}' in JSON body"));
-                        }
-                    }
-                }
-                '{' | '[' => depth += 1,
-                '}' | ']' => depth -= 1,
-                _ => {}
-            }
-        }
+    if let Some(field) = duplicate_top_level_key(bytes) {
+        return Err(format!("duplicate field '{field}' in JSON body"));
     }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| format!("invalid JSON body: {e}"))?;
+        serde_json::from_slice(bytes).map_err(|e| plain_json_error(&e))?;
     if !value.is_object() {
         return Err("request body must be a JSON object".to_string());
     }
@@ -512,8 +728,8 @@ pub fn stdin_is_tty() -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        constant_time_eq, parse_json_object_body, redact_url_for_log, sanitize_log_field,
-        write_secret_file,
+        constant_time_eq, duplicate_top_level_key, parse_json_object_body, plain_json_error,
+        redact_url_for_log, sanitize_log_field, validate_stored_name, write_secret_file,
     };
 
     /// Concurrent writers to one path must never interleave payloads:
@@ -541,6 +757,22 @@ mod tests {
         );
         assert!(parse_json_object_body(br#"{"a":1,"a":2}"#).is_err());
         assert!(parse_json_object_body(br#"{"a":{"a":1}}"#).is_ok());
+        assert_eq!(
+            duplicate_top_level_key(br#"{"model":"a","\u006dodel":"b"}"#).as_deref(),
+            Some("model")
+        );
+        assert_eq!(duplicate_top_level_key(br#"{"a":"x:y","b":1}"#), None);
+        assert!(validate_stored_name("name", "ok name", 200).is_ok());
+        assert!(validate_stored_name("name", "bad\r\nname", 200).is_err());
+        assert!(validate_stored_name("name", "bad\u{202e}name", 200).is_err());
+        assert!(validate_stored_name("name", &"x".repeat(201), 200).is_err());
+        let err = serde_json::from_str::<std::collections::HashMap<String, u64>>(
+            r#"{"rate_rpm":-5}"#,
+        )
+        .unwrap_err();
+        let plain = plain_json_error(&err);
+        assert!(!plain.contains("u64"), "{plain}");
+        assert!(!plain.contains("-5"), "{plain}");
     }
 
     #[test]
@@ -577,6 +809,43 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
+    }
+
+    #[test]
+    fn salvage_persists_survivors_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.json");
+        std::fs::write(&path, r#"[{"id":"a"},{"id":7},{"id":"a"},{"id":"b"}]"#).unwrap();
+        #[derive(serde::Serialize, serde::Deserialize, PartialEq, Debug)]
+        struct Row {
+            id: String,
+        }
+        let mut seen = std::collections::HashSet::new();
+        let (kept, error, blocked) =
+            super::load_json_array_salvage::<Row, _>(&path, |row| seen.insert(row.id.clone()));
+        assert_eq!(kept.len(), 2);
+        assert!(error.is_some() && !blocked);
+        let (again, error, blocked) = super::load_json_array_salvage::<Row, _>(&path, |_| true);
+        assert_eq!(again, kept);
+        assert!(error.is_none() && !blocked);
+        assert!(std::fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt-")));
+    }
+
+    #[test]
+    fn map_salvage_persists_survivors_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("map.json");
+        std::fs::write(&path, r#"{"a":"x","b":7,"c":"y"}"#).unwrap();
+        let (kept, error, blocked) = super::load_json_map_salvage::<String, _>(&path, |_, _| true);
+        assert_eq!(kept.len(), 2);
+        assert!(error.is_some() && !blocked);
+        let (again, error, _) = super::load_json_map_salvage::<String, _>(&path, |_, _| true);
+        assert_eq!(again, kept);
+        assert!(error.is_none());
     }
 
     #[test]

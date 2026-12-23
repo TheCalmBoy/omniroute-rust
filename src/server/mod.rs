@@ -149,6 +149,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // management-ish read endpoints
         .route("/v1/providers", get(models::providers))
         .route("/v1/quotas", get(models::quotas))
+        .route("/v1/quota", get(models::quotas))
         .route("/v1/combos", get(models::combos))
         .route("/v1/auth/login", post(admin::login))
         .route("/v1/auth/logout", post(admin::logout))
@@ -306,7 +307,43 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             host_and_csrf_guard,
         ))
         .layer(axum::middleware::from_fn(request_id))
+        .layer(axum::middleware::from_fn(vary_accept_encoding))
         .with_state(state)
+}
+
+async fn vary_accept_encoding(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path().to_string();
+    let mut response = next.run(req).await;
+    let encoded = response
+        .headers()
+        .contains_key(axum::http::header::CONTENT_ENCODING);
+    if encoded || path == "/" || path.starts_with("/dashboard") || path.starts_with("/v1/models") {
+        let headers = response.headers_mut();
+        // CORS appends its own Vary value; merge every value into
+        // one so caches (and readers of the first value) see all.
+        let existing = headers
+            .get_all(axum::http::header::VARY)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut tokens: Vec<String> = Vec::new();
+        for token in existing.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            if !tokens.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+                tokens.push(token.to_string());
+            }
+        }
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case("accept-encoding")) {
+            tokens.push("Accept-Encoding".to_string());
+        }
+        if let Ok(value) = tokens.join(", ").parse() {
+            headers.insert(axum::http::header::VARY, value);
+        }
+    }
+    response
 }
 
 /// Correlation id for one inbound request, stored in extensions and
@@ -568,6 +605,8 @@ async fn central_permission_gate(
 /// credentialed management reads) on a response. Applied to guard
 /// early-returns too: a 400/403 from the guard itself previously
 /// carried none of them.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'unsafe-hashes' 'sha256-0jWZ3MCEgUiEpARegcc5LQ+JlsUaFnyh1K0yjEFAUaY=' 'sha256-+GocPgf9Rx4EgSoCBDOvbs8L/mzo7zPJOyn6Q/rhcOo=' 'sha256-9gOBGqEQINNDuds+tkXbNzih6klbz+KeCyxEj4KRLeM='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
+
 fn finalize_guard_response(
     mut resp: axum::response::Response,
     method: &axum::http::Method,
@@ -582,9 +621,7 @@ fn finalize_guard_response(
     h.entry(axum::http::header::REFERRER_POLICY)
         .or_insert(axum::http::HeaderValue::from_static("no-referrer"));
     h.entry(axum::http::header::CONTENT_SECURITY_POLICY)
-        .or_insert(axum::http::HeaderValue::from_static(
-            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
-        ));
+        .or_insert(axum::http::HeaderValue::from_static(CONTENT_SECURITY_POLICY));
     // Authenticated management reads (settings, keys, logs, quotas…)
     // must never sit in a browser/proxy cache: a shared machine or a
     // later logout would otherwise keep serving them. Override, not
@@ -709,30 +746,35 @@ async fn host_and_csrf_guard(
                 // only via a trusted proxy's X-Forwarded-Proto. An
                 // https Origin against a plain-http request is a
                 // different origin.
-                let peer_trusted = req
+                let peer = req
                     .extensions()
                     .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                    .is_some_and(|ci| {
-                        crate::server::auth::is_trusted_proxy_peer(
-                            ci.0.ip(),
+                    .map(|ci| ci.0);
+                let effective_scheme = peer
+                    .and_then(|peer| {
+                        crate::server::auth::forwarded_proto(
+                            peer,
+                            req.headers(),
                             &state.config.trusted_proxies,
                         )
+                    })
+                    .unwrap_or_else(|| "http".to_string());
+                let forwarded_authority = peer
+                    .and_then(|peer| {
+                        crate::server::auth::forwarded_host(
+                            peer,
+                            req.headers(),
+                            &state.config.trusted_proxies,
+                        )
+                    })
+                    .filter(|authority| {
+                        host_allowed(&state, &normalize_host(authority), Some(authority))
                     });
-                let effective_scheme = if peer_trusted {
-                    req.headers()
-                        .get("x-forwarded-proto")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.split(',').next())
-                        .map(|v| v.trim().to_ascii_lowercase())
-                        .filter(|v| v == "http" || v == "https")
-                        .unwrap_or_else(|| "http".to_string())
-                } else {
-                    "http".to_string()
-                };
+                let effective_authority = forwarded_authority
+                    .or_else(|| host_raw.as_deref().map(|h| h.to_ascii_lowercase()));
                 let same_origin = origin_authority.is_some()
                     && origin_scheme == effective_scheme
-                    && origin_authority.as_deref()
-                        == host_raw.as_deref().map(|h| h.to_ascii_lowercase()).as_deref();
+                    && origin_authority.as_deref() == effective_authority.as_deref();
                 let trust = crate::server::settings::normalize_cors_origin(origin)
                     .map(|normalized| origin_trust(&state, &normalized))
                     .unwrap_or(OriginTrust::Other);
@@ -1007,6 +1049,39 @@ mod guard_response_tests {
         (dir, build_router(state), token)
     }
 
+    #[test]
+    fn csp_hashes_pin_the_inline_dashboard_scripts() {
+        use base64::Engine as _;
+        use sha2::Digest as _;
+        assert!(!CONTENT_SECURITY_POLICY.contains("script-src 'self' 'unsafe-inline'"));
+        let html = include_str!("dashboard_assets/index.html");
+        let mut rest = html;
+        let mut inline = 0;
+        while let Some(start) = rest.find("<script") {
+            let after = &rest[start..];
+            let Some(open_end) = after.find('>') else { break };
+            let tag = &after[..open_end];
+            let body_start = open_end + 1;
+            let Some(close) = after[body_start..].find("</script>") else { break };
+            let body = &after[body_start..body_start + close];
+            if !tag.contains("src=") {
+                inline += 1;
+                let hash = base64::engine::general_purpose::STANDARD
+                    .encode(sha2::Sha256::digest(body.as_bytes()));
+                assert!(
+                    CONTENT_SECURITY_POLICY.contains(&format!("'sha256-{hash}'")),
+                    "inline script hash {hash} missing from CSP; update CONTENT_SECURITY_POLICY with the dashboard change"
+                );
+            }
+            rest = &after[body_start + close..];
+        }
+        assert_eq!(inline, 2);
+        let reload = base64::engine::general_purpose::STANDARD
+            .encode(sha2::Sha256::digest(b"location.reload()"));
+        assert!(CONTENT_SECURITY_POLICY.contains(&format!("'sha256-{reload}'")));
+        assert!(CONTENT_SECURITY_POLICY.contains("'unsafe-hashes'"));
+    }
+
     fn assert_security_headers(resp: &axum::response::Response) {
         assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
         assert_eq!(resp.headers()["x-frame-options"], "DENY");
@@ -1031,6 +1106,28 @@ mod guard_response_tests {
             .unwrap();
         assert_eq!(resp.status(), 401);
         assert_security_headers(&resp);
+    }
+
+    #[tokio::test]
+    async fn dashboard_asset_vary_survives_cors_and_serves_brotli() {
+        let (_dir, app, _token) = app();
+        let resp = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/dashboard/app.js")
+                    .header("host", "127.0.0.1")
+                    .header("origin", "http://127.0.0.1:5173")
+                    .header("accept-encoding", "br")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-encoding"], "br");
+        let vary = resp.headers()["vary"].to_str().unwrap().to_ascii_lowercase();
+        assert!(vary.contains("accept-encoding"), "vary: {vary}");
+        assert!(vary.contains("origin"), "vary: {vary}");
     }
 
     #[tokio::test]

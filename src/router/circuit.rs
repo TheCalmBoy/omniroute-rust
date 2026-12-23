@@ -192,6 +192,7 @@ pub struct CircuitStore {
     /// In-flight per provider|model, so load-aware ordering can tell
     /// two models of one provider apart.
     model_inflight: std::sync::Arc<DashMap<String, i64>>,
+    model_reserved: std::sync::Arc<DashMap<String, (i64, Instant)>>,
     /// per-connection concurrency cap (DEFAULT_API_LIMITS.concurrentRequests)
     concurrency_limit: std::sync::atomic::AtomicI64,
 }
@@ -235,12 +236,12 @@ fn extend_cooldown(slot: &mut Option<Instant>, until: Instant) {
 
 impl CircuitStore {
     pub fn new() -> Self {
-        Self { map: std::sync::Arc::new(DashMap::new()), model_inflight: std::sync::Arc::new(DashMap::new()), concurrency_limit: std::sync::atomic::AtomicI64::new(crate::config::DEFAULT_RATE_CONCURRENCY) }
+        Self { map: std::sync::Arc::new(DashMap::new()), model_inflight: std::sync::Arc::new(DashMap::new()), model_reserved: std::sync::Arc::new(DashMap::new()), concurrency_limit: std::sync::atomic::AtomicI64::new(crate::config::DEFAULT_RATE_CONCURRENCY) }
     }
 
     /// Build with explicit limits (loaded from env/config).
     pub fn with_limits(concurrency_limit: i64) -> Self {
-        Self { map: std::sync::Arc::new(DashMap::new()), model_inflight: std::sync::Arc::new(DashMap::new()), concurrency_limit: std::sync::atomic::AtomicI64::new(concurrency_limit) }
+        Self { map: std::sync::Arc::new(DashMap::new()), model_inflight: std::sync::Arc::new(DashMap::new()), model_reserved: std::sync::Arc::new(DashMap::new()), concurrency_limit: std::sync::atomic::AtomicI64::new(concurrency_limit) }
     }
 
     pub fn set_concurrency_limit(&self, limit: i64) {
@@ -361,7 +362,7 @@ impl CircuitStore {
         let mut cooldown = match kind {
             FailureKind::RateLimit => cooldown_for(FailureKind::RateLimit, is_local),
             FailureKind::Auth | FailureKind::Payment => cooldown_for(kind, is_local),
-            _ => Duration::from_secs(30),
+            kind => cooldown_for(kind, is_local),
         };
         if let Some(retry_after) = retry_after {
             cooldown = clamp_retry_after(retry_after);
@@ -434,7 +435,7 @@ impl CircuitStore {
         let mut cooldown = match kind {
             FailureKind::RateLimit => cooldown_for(FailureKind::RateLimit, is_local),
             FailureKind::Auth | FailureKind::Payment => cooldown_for(kind, is_local),
-            _ => Duration::from_secs(30),
+            kind => cooldown_for(kind, is_local),
         };
         if let Some(retry_after) = retry_after {
             cooldown = clamp_retry_after(retry_after);
@@ -816,6 +817,7 @@ impl CircuitStore {
     pub fn begin_request_guard_for_model(&self, provider: &str, model: &str) -> InFlightGuard {
         self.begin_request(provider);
         let model_key = format!("{}|{model}", provider.split('#').next().unwrap_or(provider));
+        self.take_reservation(&model_key);
         *self.model_inflight.entry(model_key.clone()).or_insert(0) += 1;
         InFlightGuard {
             map: self.map.clone(),
@@ -825,11 +827,41 @@ impl CircuitStore {
         }
     }
 
+    pub fn reserve_for_ordering(&self, provider: &str, model: &str) {
+        let key = format!("{provider}|{model}");
+        let now = Instant::now();
+        if self.model_reserved.len() >= 4096 && !self.model_reserved.contains_key(&key) {
+            self.model_reserved.retain(|_, (_, expiry)| *expiry > now);
+        }
+        let mut entry = self
+            .model_reserved
+            .entry(key)
+            .or_insert((0, now + Duration::from_secs(2)));
+        if entry.1 <= now {
+            entry.0 = 0;
+        }
+        entry.0 += 1;
+        entry.1 = now + Duration::from_secs(2);
+    }
+
+    fn take_reservation(&self, model_key: &str) {
+        if let Some(mut entry) = self.model_reserved.get_mut(model_key) {
+            if entry.1 > Instant::now() && entry.0 > 0 {
+                entry.0 -= 1;
+            }
+        }
+    }
+
     pub fn inflight_for_model(&self, provider: &str, model: &str) -> i64 {
-        self.model_inflight
-            .get(&format!("{provider}|{model}"))
-            .map(|v| *v)
-            .unwrap_or(0)
+        let key = format!("{provider}|{model}");
+        let inflight = self.model_inflight.get(&key).map(|v| *v).unwrap_or(0);
+        let reserved = self
+            .model_reserved
+            .get(&key)
+            .filter(|entry| entry.1 > Instant::now())
+            .map(|entry| entry.0)
+            .unwrap_or(0);
+        inflight + reserved
     }
 
     /// Atomic concurrency-cap claim: `None` when the account is already at
@@ -854,6 +886,7 @@ impl CircuitStore {
         }
         let model_key = model.map(|model| {
             let key = format!("{}|{model}", provider.split('#').next().unwrap_or(provider));
+            self.take_reservation(&key);
             *self.model_inflight.entry(key.clone()).or_insert(0) += 1;
             key
         });
@@ -1160,6 +1193,27 @@ impl CircuitStore {
 mod tests {
     use super::*;
     use crate::errors::FailureKind;
+
+    #[test]
+    fn order_reservation_counts_then_converts_on_dispatch() {
+        let store = CircuitStore::default();
+        assert_eq!(store.inflight_for_model("p", "m"), 0);
+        store.reserve_for_ordering("p", "m");
+        store.reserve_for_ordering("p", "m");
+        assert_eq!(store.inflight_for_model("p", "m"), 2);
+        let _guard = store.begin_request_guard_for_model("p", "m");
+        assert_eq!(store.inflight_for_model("p", "m"), 2);
+        drop(_guard);
+        assert_eq!(store.inflight_for_model("p", "m"), 1);
+    }
+
+    #[test]
+    fn account_model_server_cooldown_is_short() {
+        let store = CircuitStore::default();
+        store.record_account_model_failure("p", "m", "p#a", FailureKind::Server, false);
+        let wait = store.account_model_cooldown_remaining_ms("p", "m", "p#a");
+        assert!(wait > 0 && wait <= 2_000, "wait {wait}");
+    }
 
     #[test]
     fn cooldown_values_match_constants() {

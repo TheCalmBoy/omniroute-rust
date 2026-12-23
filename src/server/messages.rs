@@ -25,6 +25,9 @@ pub async fn messages(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into_response_for(Format::Claude);
     }
+    if let Err(e) = crate::server::body::require_json_content_type(&headers) {
+        return e.into_response_for(Format::Claude);
+    }
     let mut body: Value = match crate::server::body::parse_json_body(&bytes.0) {
         Ok(b) => b,
         Err(e) => return e.into_response_for(Format::Claude),
@@ -87,6 +90,9 @@ pub async fn count_tokens(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into_response_for(Format::Claude);
     }
+    if let Err(e) = crate::server::body::require_json_content_type(&headers) {
+        return e.into_response_for(Format::Claude);
+    }
     let body: Value = match crate::server::body::parse_json_body(&bytes.0) {
         Ok(b) => b,
         Err(e) => return e.into_response_for(Format::Claude),
@@ -122,6 +128,10 @@ pub async fn count_tokens(
                 return crate::errors::ApiError::model_not_allowed(&entry.name, model)
                     .into_response_for(Format::Claude);
             }
+            if candidate_outside_scope(&state, &entry, model, 0) {
+                return crate::errors::ApiError::model_not_allowed(&entry.name, model)
+                    .into_response_for(Format::Claude);
+            }
         }
     }
     // Anthropic bills system + messages + tool definitions. The old
@@ -146,4 +156,29 @@ pub async fn count_tokens(
         axum::Json(json!({ "input_tokens": tokens, "omniroute_estimated": true })),
     )
         .into_response()
+}
+
+
+fn candidate_outside_scope(
+    state: &AppState,
+    entry: &crate::server::security::ApiKeyEntry,
+    spec: &str,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return true;
+    }
+    let bare = spec.trim().split('=').next().unwrap_or("").trim().trim_start_matches("combo/");
+    let parsed = state.parse_model(bare);
+    if parsed.provider.is_none() {
+        if let Some(combo) = state.combos.get(bare) {
+            return combo
+                .member_specs()
+                .iter()
+                .any(|member| candidate_outside_scope(state, entry, member, depth + 1));
+        }
+        return false;
+    }
+    let provider = parsed.provider.unwrap_or_default();
+    !state.api_keys.admits_candidate(entry, &provider, &parsed.model)
 }

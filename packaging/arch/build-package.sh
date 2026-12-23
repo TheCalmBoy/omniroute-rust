@@ -37,6 +37,7 @@ runuser -u builder -- bash -c 'cd "$1" && env HOME=/home/builder OMNIROUTE_BIN_S
 
 pkgfile="$(find "$arch_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
+bsdtar -xOf "$pkgfile" .PKGINFO | grep -Fx "provides = omniroute=$pkgver-$pkgrel"
 # namcap exits 0 even when it reports errors; gate on its output.
 namcap_out="$(namcap "$arch_dir/PKGBUILD" "$pkgfile" || true)"
 printf '%s\n' "$namcap_out"
@@ -48,7 +49,11 @@ runuser -u builder -- bash -c 'cd "$1" && unset OMNIROUTE_BIN_SOURCE && makepkg 
 pacman -U --noconfirm "$pkgfile"
 # Smoke: the binary must identify its exact build (version+commit),
 # and the shipped unit must parse under the distro systemd.
-omniroute --version | grep -E '^omniroute [0-9]+\.[0-9]+\.[0-9]+\+'
+omniroute --version | grep -E "^omniroute [0-9]+\.[0-9]+\.[0-9]+\+.+\.pkgrel${pkgrel}$"
 systemd-analyze verify /usr/lib/systemd/user/omniroute-rust.service
 test -f /usr/lib/user-tmpfiles.d/omniroute-rust.conf
 test -f /usr/share/licenses/omniroute-rust-bin/THIRD-PARTY-NOTICES.md
+# Metadata contract: the SBOM must be in the built package's file
+# list (pacman -Ql), not just present somewhere in the build tree.
+pacman -Ql omniroute-rust-bin | grep -q "usr/share/doc/omniroute-rust-bin/omniroute-rust-${pkgver}.cdx.json"
+test -s "/usr/share/doc/omniroute-rust-bin/omniroute-rust-${pkgver}.cdx.json"

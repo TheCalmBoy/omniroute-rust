@@ -18,6 +18,12 @@ use axum::response::{IntoResponse, Response};
 /// surrogates included — is a graceful 400 naming `body`, never a
 /// forwarded-upstream 502.
 pub fn parse_json_body(bytes: &[u8]) -> Result<serde_json::Value, ApiError> {
+    if let Some(field) = crate::duplicate_top_level_key(bytes) {
+        return Err(ApiError::invalid_param(
+            "body",
+            format!("duplicate field '{field}' in JSON body"),
+        ));
+    }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     serde_json::from_slice(bytes).map_err(|e| {
         ApiError::invalid_param(
@@ -29,6 +35,22 @@ pub fn parse_json_body(bytes: &[u8]) -> Result<serde_json::Value, ApiError> {
             ),
         )
     })
+}
+
+#[allow(clippy::result_large_err)]
+pub fn require_json_content_type(headers: &axum::http::HeaderMap) -> Result<(), ApiError> {
+    let Some(raw) = headers.get(axum::http::header::CONTENT_TYPE) else {
+        return Ok(());
+    };
+    let Ok(raw) = raw.to_str() else {
+        return Err(ApiError::new(415, "content-type must be application/json"));
+    };
+    let media = raw.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if media == "application/json" || media.ends_with("+json") {
+        Ok(())
+    } else {
+        Err(ApiError::new(415, "content-type must be application/json"))
+    }
 }
 
 /// Request body cap, mirrored into request extensions by the router so the
@@ -69,6 +91,29 @@ fn body_allowance(received: usize) -> std::time::Duration {
     BODY_GRACE + std::time::Duration::from_secs(received as u64 / BODY_MIN_RATE_BPS)
 }
 
+const DRAIN_MAX_BYTES: usize = 64 * 1024 * 1024;
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn drain_body(body: &mut axum::body::Body) {
+    use http_body_util::BodyExt as _;
+    let started = tokio::time::Instant::now();
+    let mut drained = 0usize;
+    loop {
+        if drained > DRAIN_MAX_BYTES || started.elapsed() > DRAIN_TIMEOUT {
+            return;
+        }
+        let remaining = DRAIN_TIMEOUT.saturating_sub(started.elapsed());
+        match tokio::time::timeout(BODY_CHUNK_IDLE.min(remaining), body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    drained = drained.saturating_add(data.len());
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
 impl<S> FromRequest<S> for ApiBytes
 where
     S: Send + Sync,
@@ -103,6 +148,15 @@ where
             limit.unwrap_or(crate::config::DEFAULT_MAX_BODY_BYTES)
         };
         if declared.is_some_and(|d| d > cap) {
+            let expects_continue = req
+                .headers()
+                .get(axum::http::header::EXPECT)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+            if !expects_continue {
+                let mut body = req.into_body();
+                drain_body(&mut body).await;
+            }
             return Err(
                 ApiError::request_too_large_for(cap, declared, context_bound)
                     .into_response_for(format),
@@ -144,9 +198,11 @@ where
                 Ok(Some(Ok(frame))) => {
                     if let Ok(data) = frame.into_data() {
                         if buf.len() + data.len() > cap {
+                            let received = buf.len() + data.len();
+                            drain_body(&mut body).await;
                             return Err(ApiError::request_too_large_for(
                                 cap,
-                                Some(buf.len() + data.len()),
+                                Some(received),
                                 context_bound,
                             )
                             .into_response_for(format));

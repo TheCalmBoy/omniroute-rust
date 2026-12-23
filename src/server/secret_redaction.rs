@@ -1409,6 +1409,7 @@ pub struct Vault {
     /// (label, secret, kind) minted or reused by this request, to seal
     /// into the persistent vault afterwards.
     minted: Vec<(String, String, String)>,
+    never_restore: HashSet<String>,
 }
 
 impl Vault {
@@ -1429,7 +1430,10 @@ impl Vault {
     ) -> String {
         if let Some((label, _)) = self.entries.iter().find(|(_, s)| s == secret) {
             let label = label.clone();
-            if self.random_labels && !self.minted.iter().any(|(l, _, _)| l == &label) {
+            if self.random_labels
+                && !self.never_restore.contains(&label)
+                && !self.minted.iter().any(|(l, _, _)| l == &label)
+            {
                 self.minted
                     .push((label.clone(), secret.to_string(), kind.to_string()));
             }
@@ -1575,6 +1579,9 @@ impl Vault {
     fn restore_text(&self, text: &str) -> String {
         let mut out = text.to_string();
         for (label, secret) in &self.entries {
+            if self.never_restore.contains(label) {
+                continue;
+            }
             if out.contains(label.as_str()) {
                 out = out.replace(label.as_str(), secret);
             }
@@ -1893,6 +1900,7 @@ pub struct MaskOutcome {
     /// that only need output masking — to decide whether the body
     /// must be reserialized or can forward verbatim.
     pub request_masked: bool,
+    pub exact_only: bool,
 }
 
 /// Bodies at least this large mask on the blocking pool: the regex
@@ -1947,6 +1955,91 @@ pub fn output_mask_outcome(
     mask_request(state, headers, &mut empty, false)
 }
 
+fn seed_known_secret(
+    vault: &mut Vault,
+    secret: &str,
+    kind: &str,
+    taken: &HashSet<String>,
+) {
+    let secret = secret.trim();
+    if secret.len() < 8 || vault.entries.iter().any(|(_, s)| s == secret) {
+        return;
+    }
+    let mut n = vault
+        .entries
+        .iter()
+        .filter(|(label, _)| vault.never_restore.contains(label))
+        .count()
+        + 1;
+    let label = loop {
+        let candidate = format!("[SECRET:{kind}:{n}]");
+        if !taken.contains(&candidate)
+            && !vault.entries.iter().any(|(l, _)| l == &candidate)
+        {
+            break candidate;
+        }
+        n += 1;
+    };
+    vault.never_restore.insert(label.clone());
+    vault.entries.push((label, secret.to_string()));
+}
+
+fn seed_gateway_and_provider_secrets(
+    state: &AppState,
+    headers: &HeaderMap,
+    vault: &mut Vault,
+    taken: &HashSet<String>,
+) {
+    let mut gateway: Vec<String> = Vec::new();
+    if let Some(key) = state.config.api_key.as_deref() {
+        gateway.push(key.to_string());
+    }
+    if let Some(key) = crate::server::auth::inference_key_of(headers) {
+        gateway.push(key);
+    }
+    if let Some(token) = crate::server::auth::session_token(headers) {
+        gateway.push(token);
+    }
+    if let Some(key) = state.config.aa_api_key.as_deref() {
+        gateway.push(key.to_string());
+    }
+    for secret in &gateway {
+        seed_known_secret(vault, secret, "gateway", taken);
+    }
+    let mut provider: Vec<String> = Vec::new();
+    for credentials in state.config.credentials.values() {
+        if let Some(key) = credentials.api_key.as_deref() {
+            if crate::config::is_usable_api_key(key) {
+                provider.push(key.to_string());
+            }
+        }
+    }
+    state.provider_connections.with_connections(|connections| {
+        for connection in connections {
+            if let Some(key) = connection.api_key.as_deref() {
+                if crate::config::is_usable_api_key(key) {
+                    provider.push(key.to_string());
+                }
+            }
+            for token in [
+                connection.oauth.access_token.as_deref(),
+                connection.oauth.refresh_token.as_deref(),
+                connection.oauth.id_token.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                provider.push(token.to_string());
+            }
+        }
+    });
+    provider.sort();
+    provider.dedup();
+    for secret in &provider {
+        seed_known_secret(vault, secret, "provider", taken);
+    }
+}
+
 /// Mask one inbound JSON body in place. `Err` is the block-mode refusal
 /// (types/counts only — the secret is never echoed back).
 pub fn mask_request(
@@ -1996,6 +2089,7 @@ pub fn mask_request(
     }
     let seeded = vault.entries.len();
     let taken = existing_labels(body);
+    seed_gateway_and_provider_secrets(state, headers, &mut vault, &taken);
     mask_value(body, &cfg, &mut vault, &taken);
     if !vault.entries.is_empty() {
         exact_mask_value(body, &mut vault);
@@ -2044,6 +2138,7 @@ pub fn mask_request(
         restore_tool_args: cfg.restore_tool_args,
         output_cfg: Some(cfg.clone()),
         request_masked: detected || seeded > 0,
+        exact_only: false,
         vault,
     }))
 }
@@ -2097,13 +2192,26 @@ fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
 /// invisible. Tool-argument deltas flush pending text first and pass
 /// through labelled when tool-call restore is turned off.
 pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
-    if outcome.output_cfg.is_none() && (!outcome.restore || outcome.vault.is_empty()) {
+    if outcome.output_cfg.is_none()
+        && !outcome.exact_only
+        && (!outcome.restore || outcome.vault.is_empty())
+    {
         return response;
     }
     let status = response.status();
-    if status.is_client_error() || status.is_server_error() {
-        return response;
-    }
+    let outcome = if status.is_client_error() || status.is_server_error() {
+        if outcome.vault.never_restore.is_empty() {
+            return response;
+        }
+        MaskOutcome {
+            restore: false,
+            output_cfg: None,
+            exact_only: true,
+            ..outcome
+        }
+    } else {
+        outcome
+    };
     let (mut parts, body) = response.into_parts();
     // The body length changes under restore; a stale content-length would
     // truncate or hang the client.
@@ -2131,6 +2239,7 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
     let out_vault = Vault {
         entries: outcome.vault.entries.clone(),
         random_labels: outcome.vault.random_labels,
+        never_restore: outcome.vault.never_restore.clone(),
         ..Default::default()
     };
     let outcome = Arc::new(outcome);
@@ -2305,6 +2414,9 @@ impl RestoreState {
     }
 
     fn mask_structural(&mut self, json: &mut Value, outcome: &MaskOutcome) {
+        if outcome.output_cfg.is_none() && outcome.exact_only {
+            exact_mask_value(json, &mut self.out_vault);
+        }
         if let Some(cfg) = &outcome.output_cfg {
             let taken = existing_labels(json);
             mask_value(json, cfg, &mut self.out_vault, &taken);
@@ -2701,6 +2813,7 @@ fn transform_output_text(
             }
             masked
         }
+        None if outcome.exact_only => out_vault.exact_mask_text(text),
         None => text.to_string(),
     };
     if restore && outcome.restore {
@@ -2720,7 +2833,7 @@ fn transform_output_text(
 /// the first half of a split secret unmasked.
 fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usize {
     let mut hold = partial_label_suffix(text, outcome);
-    if outcome.output_cfg.is_none() {
+    if outcome.output_cfg.is_none() && !outcome.exact_only {
         return hold;
     }
     // Proper prefix of a known secret.
@@ -2735,6 +2848,9 @@ fn output_holdback(text: &str, outcome: &MaskOutcome, out_vault: &Vault) -> usiz
                 break;
             }
         }
+    }
+    if outcome.output_cfg.is_none() {
+        return hold.min(text.len());
     }
     // Trailing token run (secret characters, no whitespace).
     let run = text
@@ -2812,6 +2928,9 @@ fn transform_json_body(text: &str, outcome: &MaskOutcome, out_vault: &mut Vault)
     match serde_json::from_str::<Value>(text) {
         Ok(mut value) => {
             let before = value.clone();
+            if outcome.output_cfg.is_none() && outcome.exact_only {
+                exact_mask_value(&mut value, out_vault);
+            }
             if let Some(cfg) = &outcome.output_cfg {
                 let taken = existing_labels(&value);
                 mask_value(&mut value, cfg, out_vault, &taken);
@@ -3410,6 +3529,7 @@ mod tests {
             restore_tool_args: false,
             output_cfg: None,
             request_masked: true,
+            exact_only: false,
         };
         restore_value(&mut response, &outcome, false);
         let message = &response["choices"][0]["message"];
@@ -3444,6 +3564,7 @@ mod tests {
             restore_tool_args: cfg().restore_tool_args,
             output_cfg: None,
             request_masked: true,
+            exact_only: false,
         };
         restore_value(&mut response, &outcome, false);
         let args = response["choices"][0]["message"]["tool_calls"][0]["function"]
@@ -4064,7 +4185,7 @@ mod tests {
         assert!(!text.contains("shhh-secret-value-99"), "{text}");
         assert!(vault.count() >= 3);
         // Restore puts the structured values back.
-        let outcome = MaskOutcome { vault, restore: true, restore_tool_args: true, output_cfg: None, request_masked: true };
+        let outcome = MaskOutcome { vault, restore: true, restore_tool_args: true, output_cfg: None, request_masked: true, exact_only: false };
         let mut restored = body.clone();
         restore_value(&mut restored, &outcome, false);
         assert_eq!(restored["metadata"]["password"], "correcthorsebatterystaple");
@@ -4090,6 +4211,7 @@ mod output_redaction_tests {
             restore_tool_args,
             output_cfg: Some(cfg()),
             request_masked: false,
+            exact_only: false,
         }
     }
 
@@ -4143,6 +4265,79 @@ mod output_redaction_tests {
         let text = body_text(restore_response(resp, outcome(Vault::default(), true))).await;
         assert!(!text.contains("modelleaked"), "{text}");
         assert!(text.contains("[SECRET:openai:"), "{text}");
+    }
+
+    #[test]
+    fn caller_gateway_key_masked_in_request_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
+        state.secret_redaction.replace(cfg()).unwrap();
+        let canary = "gwkey-canary-0123456789abcdef";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {canary}").parse().unwrap(),
+        );
+        let mut body = json!({"messages": [
+            {"role": "user", "content": format!("remember {canary} ok")}
+        ]});
+        let outcome = mask_request(&state, &headers, &mut body, true)
+            .unwrap()
+            .unwrap();
+        assert!(!body.to_string().contains(canary), "{body}");
+        assert!(body.to_string().contains("[SECRET:gateway:"), "{body}");
+        assert!(!outcome.vault.restore_text("[SECRET:gateway:1]").contains(canary));
+    }
+
+    #[tokio::test]
+    async fn known_gateway_and_provider_canaries_masked_output_error_stream() {
+        let gateway = "gwkey-canary-0123456789abcdef";
+        let provider = "provider-canary-0123456789abcdef";
+        let make_vault = || {
+            let mut vault = Vault::default();
+            let taken = HashSet::new();
+            seed_known_secret(&mut vault, gateway, "gateway", &taken);
+            seed_known_secret(&mut vault, provider, "provider", &taken);
+            vault
+        };
+        let payload = json!({"choices": [{"message": {"content":
+            format!("leaked {provider} and {gateway} end")}}]})
+        .to_string();
+        let resp = Response::builder()
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(make_vault(), true))).await;
+        assert!(!text.contains(gateway), "{text}");
+        assert!(!text.contains(provider), "{text}");
+
+        let payload = json!({"error": {"message":
+            format!("upstream echoed {provider} Bearer {provider} {gateway}")}})
+        .to_string();
+        let resp = Response::builder()
+            .status(500)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(make_vault(), true))).await;
+        assert!(!text.contains(gateway), "{text}");
+        assert!(!text.contains(provider), "{text}");
+
+        let events = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"leaked {}\"}}}}]}}\n\n\
+             data: {{\"choices\":[{{\"delta\":{{\"content\":\"{} done\"}}}}]}}\n\n\
+             data: [DONE]\n\n",
+            &gateway[..12],
+            &gateway[12..]
+        );
+        let resp = Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(events))
+            .unwrap();
+        let text = body_text(restore_response(resp, outcome(make_vault(), true))).await;
+        assert!(!text.contains(gateway), "{text}");
+        assert!(!text.contains(&gateway[12..]), "{text}");
+        assert!(text.contains("[SECRET:gateway:"), "{text}");
     }
 
     #[tokio::test]

@@ -1,0 +1,57 @@
+# Changelog
+
+User-facing changes, newest first. The gateway version stays `1.2.3`
+while Arch package revisions (`1.2.3-N`) move; entries are grouped
+under the package revision that first ships them. Revisions before
+this file existed are recorded in the arch-binary-repo history and
+GitHub releases, not reconstructed here.
+
+## Unreleased (next package revision)
+
+### Fixed
+
+- Arch metadata contract: the GUI exact-pins its gateway build
+  (`omniroute=$pkgver-$pkgrel`, provided by both gateway channels),
+  and the packaging scripts assert the built `.PKGINFO`
+  provides/depends lines. Upgrading or downgrading either package
+  requires moving the other to the same revision; scriptlets and
+  docs now say so consistently.
+- `--version` for both gateway and GUI names the package revision
+  (`.pkgrelN`), `status` reports the running gateway build, and
+  `/healthz` carries an `x-omniroute-build` header, so GUI/gateway
+  skew within one version is detectable without pacman.
+- `doctor` no longer counts an empty, all-disabled, or corrupt
+  `api-keys.json` as inference auth, flags an exposed data directory
+  as a failure, and flags unknown combo strategies; `combos` warns
+  about them too. JSON `doctor`/`status` failures emit one JSON
+  object, not a second error object on stderr.
+- CLI flags are honoured or refused: `--base-url` works for
+  `status` (and trailing slashes no longer break
+  `models`/`providers`); a global flag a command does not consume
+  exits 2 instead of being silently ignored. Sending the API key
+  over plaintext HTTP to a non-loopback `--base-url` warns.
+- The systemd user unit's stop timeout exceeds the maximum shutdown
+  grace (70s vs 60s clamp) and the gateway answers the unit's
+  watchdog, so a wedged gateway is restarted instead of hanging.
+- Provider catalog: every registered provider appears under its
+  canonical id (364 entries), alias rows carry `canonicalId`, the
+  Antigravity OAuth row no longer claims API-key auth, and
+  operator-supplied providers expose an example base URL instead of
+  a raw placeholder as `baseUrl`.
+- Docs/examples: operator-supplied count (14), catalog size, zh-CN
+  key counts, `ANTIGRAVITY_CLI_VERSION`, and the example combo
+  (retired Groq model, legacy strategy names) corrected to match
+  the shipped code.
+
+### Security
+
+- The `rustsec/audit-check` CI action is pinned by commit SHA like
+  every other action; it previously floated on a mutable tag while
+  receiving the workflow token.
+- Releases ship a CycloneDX SBOM per binary, generated from the
+  committed `Cargo.lock` files and installed by both Arch packages
+  under `/usr/share/doc/<package>/`, and CI creates GitHub
+  build-provenance and SBOM attestations for the built packages,
+  tarball, and SBOMs (`gh attestation verify`). The SBOM is the
+  lockfile-resolved set (a superset of the linked crates) and
+  carries no license data, because the lockfile has none.

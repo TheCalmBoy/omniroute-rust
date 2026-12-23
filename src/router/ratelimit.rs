@@ -761,6 +761,24 @@ struct Persisted {
     usage: HashMap<String, Vec<UsageBucket>>,
 }
 
+#[derive(Clone, Copy)]
+struct StatedRemaining {
+    fraction: f64,
+    limit: u64,
+    remaining: u64,
+    reset_at_ms: Option<u64>,
+    expiry_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuotaTruth {
+    pub remaining: u64,
+    pub limit: u64,
+    pub fraction: f64,
+    pub reset_at_ms: Option<u64>,
+    pub cooling_ms: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     estimates: HashMap<(String, String), ModelEstimate>,
@@ -776,7 +794,8 @@ struct Inner {
     /// honour `remaining=1/100` headers, not only gateway-counted
     /// usage (shared buckets drain outside this gateway's view).
     /// In-memory only; refreshed by every header-bearing response.
-    stated_remaining: HashMap<(String, String, String, Dimension), (f64, u64)>,
+    stated_remaining: HashMap<(String, String, String, Dimension), StatedRemaining>,
+    zero_streak: HashMap<(String, String, String, String), (u64, u64)>,
     last_save_ms: u64,
     dirty: bool,
     save_seq: u64,
@@ -950,6 +969,18 @@ impl SmartRateLimiter {
         Self { inner: Mutex::new(inner), path, written_seq: Mutex::new(0) }
     }
 
+    pub fn reload(&self, data_dir: &std::path::Path) {
+        let fresh = Self::new(Some(data_dir));
+        let written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
+        let mut fresh_inner = fresh.lock();
+        fresh_inner.save_seq = *written;
+        fresh_inner.dirty = false;
+        *inner = std::mem::take(&mut fresh_inner);
+        drop(inner);
+        drop(written);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -964,7 +995,7 @@ impl SmartRateLimiter {
         inner: &mut Inner,
         now_ms: u64,
         force: bool,
-    ) -> Option<(u64, PathBuf, String)> {
+    ) -> Option<(u64, PathBuf, Persisted)> {
         if !inner.dirty {
             return None;
         }
@@ -995,11 +1026,10 @@ impl SmartRateLimiter {
                 })
                 .collect(),
         };
-        let text = serde_json::to_string(&persisted).ok()?;
         inner.dirty = false;
         inner.last_save_ms = now_ms;
         inner.save_seq += 1;
-        Some((inner.save_seq, path.clone(), text))
+        Some((inner.save_seq, path.clone(), persisted))
     }
 
     /// Write a snapshot taken by `maybe_save`, outside the inner lock:
@@ -1007,8 +1037,15 @@ impl SmartRateLimiter {
     /// decision behind disk latency. Writes are sequenced so an older
     /// snapshot can never land after a newer one; a failed write
     /// re-marks the state dirty for the next save.
-    fn finish_save(&self, pending: Option<(u64, PathBuf, String)>) {
-        let Some((seq, path, text)) = pending else { return };
+    fn finish_save(&self, pending: Option<(u64, PathBuf, Persisted)>) {
+        let Some((seq, path, persisted)) = pending else { return };
+        let text = match serde_json::to_string(&persisted) {
+            Ok(text) => text,
+            Err(_) => {
+                self.lock().dirty = true;
+                return;
+            }
+        };
         let mut written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
         if seq <= *written {
             return;
@@ -1109,12 +1146,23 @@ impl SmartRateLimiter {
                 if limit == 0 {
                     continue;
                 }
+                if bucket.reset_at_ms.is_some_and(|reset| reset <= now_ms) {
+                    inner.stated_remaining.remove(&(
+                        key.0.clone(),
+                        key.1.clone(),
+                        key.2.clone(),
+                        dim,
+                    ));
+                    continue;
+                }
                 if inner.stated_remaining.len() >= MAX_USAGE_KEYS * 4
                     && !inner
                         .stated_remaining
                         .contains_key(&(key.0.clone(), key.1.clone(), key.2.clone(), dim))
                 {
-                    inner.stated_remaining.retain(|_, (_, expiry)| *expiry > now_ms);
+                    inner
+                        .stated_remaining
+                        .retain(|_, stated| stated.expiry_ms > now_ms);
                 }
                 let expiry = bucket
                     .reset_at_ms
@@ -1122,7 +1170,13 @@ impl SmartRateLimiter {
                     .unwrap_or_else(|| now_ms.saturating_add(dim.window_ms()));
                 inner.stated_remaining.insert(
                     (key.0.clone(), key.1.clone(), key.2.clone(), dim),
-                    ((remaining as f64 / limit as f64).clamp(0.0, 1.0), expiry),
+                    StatedRemaining {
+                        fraction: (remaining as f64 / limit as f64).clamp(0.0, 1.0),
+                        limit,
+                        remaining,
+                        reset_at_ms: bucket.reset_at_ms,
+                        expiry_ms: expiry,
+                    },
                 );
             }
         }
@@ -1300,36 +1354,49 @@ impl SmartRateLimiter {
                     interval.updated_at_ms = now_ms;
                 }
             }
-            // remaining=0 on a success: the next request would 429.
-            // Cool until the stated reset (bounded by the window).
             for bucket in &signal.buckets {
-                if bucket.remaining == Some(0) {
-                    // Dimension-less buckets are Anthropic
-                    // input-/output-token buckets: they must not pin
-                    // total TPM, but remaining=0 still means the next
-                    // request would 429, so cool until their reset
-                    // (minute-bounded like the other Anthropic buckets).
-                    if let Some(reset) = bucket.reset_at_ms {
-                        let window = bucket.dimension.map(|d| d.window_ms()).unwrap_or(60_000);
-                        let cap = now_ms.saturating_add(window);
-                        let until = reset.min(cap);
-                        if until > now_ms {
-                            let entry = inner.cooldowns.entry(key.clone()).or_insert(Cooldown {
-                                until_ms: 0,
-                                set_at_ms: now_ms,
-                                level: 0,
-                                probe_until_ms: 0,
-                                reason: bucket
-                                    .dimension
-                                    .map(|d| d.name().to_string())
-                                    .unwrap_or_else(|| "tokens".to_string()),
-                                authoritative: true,
-                            });
-                            entry.until_ms = entry.until_ms.max(until);
-                            remaining_cooldown_set = true;
-                            entry.set_at_ms = now_ms;
-                        }
-                    }
+                let label = bucket
+                    .dimension
+                    .map(|d| d.name().to_string())
+                    .unwrap_or_else(|| "tokens".to_string());
+                let streak_key = (key.0.clone(), key.1.clone(), key.2.clone(), label.clone());
+                if bucket.remaining.is_some_and(|remaining| remaining > 0) {
+                    inner.zero_streak.remove(&streak_key);
+                    continue;
+                }
+                if bucket.remaining != Some(0) {
+                    continue;
+                }
+                let Some(reset) = bucket.reset_at_ms.filter(|reset| *reset > now_ms) else {
+                    inner.zero_streak.remove(&streak_key);
+                    continue;
+                };
+                if bucket.limit == Some(0) {
+                    continue;
+                }
+                let streak = match inner.zero_streak.get(&streak_key) {
+                    Some((count, expiry)) if *expiry > now_ms => count.saturating_add(1),
+                    _ => 1,
+                };
+                inner.zero_streak.insert(streak_key, (streak, reset));
+                if streak < 2 {
+                    continue;
+                }
+                let window = bucket.dimension.map(|d| d.window_ms()).unwrap_or(60_000);
+                let until = reset.min(now_ms.saturating_add(window));
+                if until > now_ms {
+                    let entry = inner.cooldowns.entry(key.clone()).or_insert(Cooldown {
+                        until_ms: 0,
+                        set_at_ms: now_ms,
+                        level: 0,
+                        probe_until_ms: 0,
+                        reason: label,
+                        authoritative: true,
+                    });
+                    entry.until_ms = entry.until_ms.max(until);
+                    entry.authoritative = true;
+                    remaining_cooldown_set = true;
+                    entry.set_at_ms = now_ms;
                 }
             }
         }
@@ -1617,9 +1684,11 @@ impl SmartRateLimiter {
         let mut out: Vec<_> = inner
             .stated_remaining
             .iter()
-            .filter(|((p, _, a, _), (_, expiry))| p == provider && a == account && *expiry > now_ms)
-            .map(|((_, model, _, dim), (fraction, expiry))| {
-                (model.clone(), *dim, *fraction, *expiry)
+            .filter(|((p, _, a, _), stated)| {
+                p == provider && a == account && stated.expiry_ms > now_ms
+            })
+            .map(|((_, model, _, dim), stated)| {
+                (model.clone(), *dim, stated.fraction, stated.expiry_ms)
             })
             .collect();
         out.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
@@ -1675,10 +1744,30 @@ impl SmartRateLimiter {
         };
         let estimate = inner.estimates.get(&(provider.to_string(), model.to_string()));
         let mut block: Option<u64> = None;
-        let mut score = 1.0f64;
+        let mut score: Option<f64> = None;
         for dim in Dimension::all() {
             let user = user_limit(dim);
             let interval = estimate.and_then(|e| e.dims.get(&dim));
+            let stated = inner
+                .stated_remaining
+                .get(&(provider.to_string(), model.to_string(), account.to_string(), dim))
+                .copied();
+            let usage_dim = match stated.and_then(|stated| stated.reset_at_ms) {
+                Some(reset) if reset <= now_ms => inner
+                    .usage
+                    .get(&key)
+                    .map(|events| {
+                        events
+                            .iter()
+                            .filter(|event| event.at_ms >= reset)
+                            .map(|event| {
+                                if dim.is_tokens() { event.tokens } else { event.count }
+                            })
+                            .sum()
+                    })
+                    .unwrap_or(0),
+                _ => usage[&dim],
+            };
             // Assumed output (no client max_tokens) is capped
             // relative to the cap pacing enforces: projecting a
             // flat 4096 default against a learned tpm=1000 served
@@ -1691,9 +1780,9 @@ impl SmartRateLimiter {
                     .filter(|lower| *lower > 0)
                     .or(user)
                     .unwrap_or(u64::MAX);
-                usage[&dim].saturating_add(reserve.effective_for_cap(cap).max(1))
+                usage_dim.saturating_add(reserve.effective_for_cap(cap).max(1))
             } else {
-                usage[&dim] + 1
+                usage_dim + 1
             };
             // Pacing only from learned tight intervals: user limits are
             // enforced exactly by QuotaTracker (with its reset semantics),
@@ -1706,9 +1795,7 @@ impl SmartRateLimiter {
                 interval
                     .filter(|i| i.tight() && i.samples >= 3 && i.confidence() >= 0.3)
                     .map(|i| {
-                        // Floor of 1: cap=0.95*1 deadlocked RPM=1
-                        // forever (projected 1 > 0.95 at any usage).
-                        (i.lower as f64 * 0.95)
+                        (i.lower as f64)
                             .max(1.0)
                             .min(user.map(|u| u as f64).unwrap_or(f64::MAX))
                     })
@@ -1718,11 +1805,11 @@ impl SmartRateLimiter {
             if let Some(cap) = pace_cap {
                 // A single request larger than the pace cap cannot be
                 // paced smaller; at zero usage it must go or deadlock.
-                if projected as f64 > cap && usage[&dim] > 0 {
+                if projected as f64 > cap && usage_dim > 0 {
                     // Wait until enough recorded usage ages out of
                     // the window for this request to fit the cap —
                     // the honest reset, not a spacing guess.
-                    let excess = usage[&dim] as f64 + (projected - usage[&dim]) as f64 - cap;
+                    let excess = projected as f64 - cap;
                     let mut freed = 0f64;
                     let mut wait = dim.window_ms();
                     if let Some(events) = inner.usage.get(&key) {
@@ -1742,6 +1829,11 @@ impl SmartRateLimiter {
                             }
                         }
                     }
+                    if let Some(reset) = stated.and_then(|stated| stated.reset_at_ms) {
+                        if reset > now_ms {
+                            wait = wait.min(reset - now_ms).max(1);
+                        }
+                    }
                     block = Some(block.map_or(wait, |known: u64| known.max(wait)));
                 }
             }
@@ -1756,19 +1848,19 @@ impl SmartRateLimiter {
                     .map(|i| i.lower)
             });
             if let Some(cap) = headroom_cap.filter(|c| *c > 0) {
-                let remaining = 1.0 - (usage[&dim] as f64 / cap as f64).min(1.0);
-                score = score.min(remaining);
+                let remaining = 1.0 - (usage_dim as f64 / cap as f64).min(1.0);
+                score = Some(score.map_or(remaining, |known: f64| known.min(remaining)));
             }
-        }
-        for dim in Dimension::all() {
-            if let Some((fraction, expiry)) = inner.stated_remaining.get(&(
-                provider.to_string(),
-                model.to_string(),
-                account.to_string(),
-                dim,
-            )) {
-                if *expiry > now_ms {
-                    score = score.min(*fraction);
+            if let Some(stated) = stated {
+                let fraction = if stated.expiry_ms > now_ms {
+                    Some(stated.fraction)
+                } else if stated.reset_at_ms.is_some_and(|reset| reset <= now_ms) {
+                    Some(1.0)
+                } else {
+                    None
+                };
+                if let Some(fraction) = fraction {
+                    score = Some(score.map_or(fraction, |known: f64| known.min(fraction)));
                 }
             }
         }
@@ -1779,7 +1871,7 @@ impl SmartRateLimiter {
                 estimate.gateway_pacing_blocks += 1;
             }
         }
-        (block, score)
+        (block, score.unwrap_or(0.5))
     }
 
     /// Pacing verdict for dispatching on this key+model now.
@@ -1830,7 +1922,7 @@ impl SmartRateLimiter {
             accounts
         };
         if accounts.is_empty() {
-            return 1.0;
+            return 0.5;
         }
         accounts
             .iter()
@@ -1842,6 +1934,192 @@ impl SmartRateLimiter {
                 }
             })
             .fold(0.0f64, f64::max)
+    }
+
+    pub fn provider_model_quota_truth(
+        &self,
+        provider: &str,
+        model: &str,
+        now_ms: u64,
+    ) -> Option<QuotaTruth> {
+        let accounts: Vec<String> = {
+            let inner = self.lock();
+            let mut accounts: Vec<String> = inner
+                .usage
+                .keys()
+                .chain(inner.cooldowns.keys())
+                .filter(|(p, m, _)| p == provider && m == model)
+                .map(|(_, _, a)| a.clone())
+                .collect();
+            accounts.extend(
+                inner
+                    .stated_remaining
+                    .keys()
+                    .filter(|(p, m, _, _)| p == provider && m == model)
+                    .map(|(_, _, a, _)| a.clone()),
+            );
+            accounts.sort();
+            accounts.dedup();
+            accounts
+        };
+        let mut best: Option<QuotaTruth> = None;
+        for account in accounts {
+            let cooling = self.cooldown_remaining_ms(provider, model, &account, now_ms);
+            let stated = {
+                let inner = self.lock();
+                inner
+                    .stated_remaining
+                    .iter()
+                    .filter(|((p, m, a, _), stated)| {
+                        p == provider
+                            && m == model
+                            && a == &account
+                            && stated.expiry_ms > now_ms
+                    })
+                    .map(|(_, stated)| *stated)
+                    .min_by(|a, b| a.fraction.total_cmp(&b.fraction))
+            };
+            let truth = if cooling > 0 {
+                Some(QuotaTruth {
+                    remaining: 0,
+                    limit: stated.map(|stated| stated.limit).unwrap_or(0),
+                    fraction: 0.0,
+                    reset_at_ms: Some(now_ms.saturating_add(cooling)),
+                    cooling_ms: cooling,
+                })
+            } else if let Some(stated) = stated {
+                Some(QuotaTruth {
+                    remaining: stated.remaining,
+                    limit: stated.limit,
+                    fraction: stated.fraction,
+                    reset_at_ms: stated.reset_at_ms,
+                    cooling_ms: 0,
+                })
+            } else {
+                let interval = self.interval(provider, model, Dimension::Rpm);
+                interval
+                    .filter(|interval| {
+                        interval.tight() && interval.samples >= 3 && interval.lower > 0
+                    })
+                    .map(|interval| {
+                        let used = self
+                            .observed_windows_for_account(provider, &account, now_ms)
+                            .iter()
+                            .find(|window| window["name"] == "rpm")
+                            .and_then(|window| window["used"].as_u64())
+                            .unwrap_or(0);
+                        let remaining = interval.lower.saturating_sub(used);
+                        QuotaTruth {
+                            remaining,
+                            limit: interval.lower,
+                            fraction: remaining as f64 / interval.lower as f64,
+                            reset_at_ms: None,
+                            cooling_ms: 0,
+                        }
+                    })
+            };
+            if let Some(truth) = truth {
+                let better = best.is_none_or(|known| {
+                    (truth.cooling_ms == 0, truth.fraction)
+                        > (known.cooling_ms == 0, known.fraction)
+                });
+                if better {
+                    best = Some(truth);
+                }
+            }
+        }
+        best
+    }
+
+    pub fn gate_remaining_for_account(
+        &self,
+        provider: &str,
+        account: &str,
+        now_ms: u64,
+    ) -> (u64, Option<&'static str>) {
+        let models: Vec<String> = {
+            let inner = self.lock();
+            let mut models: Vec<String> = inner
+                .usage
+                .keys()
+                .chain(inner.cooldowns.keys())
+                .filter(|(p, _, a)| p == provider && a == account)
+                .map(|(_, m, _)| m.clone())
+                .collect();
+            models.sort();
+            models.dedup();
+            models
+        };
+        let mut wait = 0u64;
+        let mut reason = None;
+        for model in models {
+            let cooling = self.cooldown_remaining_ms(provider, &model, account, now_ms);
+            if cooling > wait {
+                wait = cooling;
+                reason = Some("quota-cooldown");
+            }
+            if let Some(pacing) = self.pacing_block_ms(
+                provider,
+                &model,
+                account,
+                TokenReserve::declared(1, 0),
+                |_| None,
+                now_ms,
+            ) {
+                if pacing > wait {
+                    wait = pacing;
+                    reason = Some("pacing");
+                }
+            }
+        }
+        (wait, reason)
+    }
+
+    pub fn gates_snapshot(
+        &self,
+        now_ms: u64,
+    ) -> std::collections::HashMap<(String, String), (u64, &'static str)> {
+        let models: Vec<(String, String, String)> = {
+            let inner = self.lock();
+            let mut models: Vec<(String, String, String)> = inner
+                .usage
+                .keys()
+                .chain(inner.cooldowns.keys())
+                .cloned()
+                .collect();
+            models.sort();
+            models.dedup();
+            models
+        };
+        let mut out: std::collections::HashMap<(String, String), (u64, &'static str)> =
+            std::collections::HashMap::new();
+        for (provider, model, account) in models {
+            let cooling = self.cooldown_remaining_ms(&provider, &model, &account, now_ms);
+            let pacing = self
+                .pacing_block_ms(
+                    &provider,
+                    &model,
+                    &account,
+                    TokenReserve::declared(1, 0),
+                    |_| None,
+                    now_ms,
+                )
+                .unwrap_or(0);
+            let (wait, reason) = if cooling >= pacing {
+                (cooling, "quota-cooldown")
+            } else {
+                (pacing, "pacing")
+            };
+            if wait > 0 {
+                let entry = out
+                    .entry((provider, account))
+                    .or_insert((0, reason));
+                if wait > entry.0 {
+                    *entry = (wait, reason);
+                }
+            }
+        }
+        out
     }
 
     pub fn last_used_ms(&self, provider: &str, model: &str, account: &str) -> u64 {
@@ -1877,6 +2155,7 @@ impl SmartRateLimiter {
         inner.usage.retain(|(p, _, a), _| !matches(p, a));
         inner.snapshot_cache.retain(|(p, _, a), _| !matches(p, a));
         inner.stated_remaining.retain(|(p, _, a, _), _| !matches(p, a));
+        inner.zero_streak.retain(|(p, _, a, _), _| !matches(p, a));
         inner.dirty = true;
         let pending = self.maybe_save(&mut inner, now_ms, true);
 
@@ -2020,9 +2299,11 @@ impl SmartRateLimiter {
     }
 
     pub fn snapshot_json(&self, now_ms: u64) -> Value {
-        let inner = self.lock();
-        let mut models: Vec<Value> = inner
-            .estimates
+        let (estimates, cooldowns_snapshot) = {
+            let inner = self.lock();
+            (inner.estimates.clone(), inner.cooldowns.clone())
+        };
+        let mut models: Vec<Value> = estimates
             .iter()
             .map(|((provider, model), estimate)| {
                 let dims: serde_json::Map<String, Value> = estimate
@@ -2061,8 +2342,7 @@ impl SmartRateLimiter {
             (a["provider"].as_str(), a["model"].as_str())
                 .cmp(&(b["provider"].as_str(), b["model"].as_str()))
         });
-        let mut cooldowns: Vec<Value> = inner
-            .cooldowns
+        let mut cooldowns: Vec<Value> = cooldowns_snapshot
             .iter()
             .filter(|(_, c)| c.until_ms > now_ms || c.probe_until_ms > now_ms)
             .map(|((provider, model, account), c)| {
@@ -2077,8 +2357,7 @@ impl SmartRateLimiter {
                     "blockedByEstimate": !c.authoritative,
                     "estimateConfidence": Dimension::from_name(&c.reason)
                         .and_then(|dim| {
-                            inner
-                                .estimates
+                            estimates
                                 .get(&(provider.clone(), model.clone()))
                                 .and_then(|e| e.dims.get(&dim))
                                 .map(|i| (i.confidence() * 1000.0).round() / 1000.0)
@@ -2270,7 +2549,7 @@ mod tests {
         }
         limiter.record_rate_limited("p", "m", "a", 10, &signal(Some(Dimension::Rpm)), now + 100);
         let later = now + 120_000;
-        for i in 0..57 {
+        for i in 0..60 {
             limiter.record_success("p", "m", "a", 10, None, later + i);
         }
         assert!(limiter
@@ -2492,7 +2771,9 @@ mod tests {
         );
         let limiter = SmartRateLimiter::default();
         limiter.record_success("p", "m", "a", 100, Some(&sig), now);
-        let cooling = limiter.cooldown_remaining_ms("p", "m", "a", now);
+        assert_eq!(limiter.cooldown_remaining_ms("p", "m", "a", now), 0);
+        limiter.record_success("p", "m", "a", 100, Some(&sig), now + 100);
+        let cooling = limiter.cooldown_remaining_ms("p", "m", "a", now + 100);
         assert!(cooling > 40_000 && cooling <= 45_000, "cooling {cooling}ms");
         // Total TPM pin comes from the tokens bucket, not input.
         let tpm = limiter.interval("p", "m", Dimension::Tpm).unwrap();
@@ -2515,7 +2796,7 @@ mod tests {
         assert!(headroom <= 0.01 + f64::EPSILON, "headroom {headroom}");
         assert!(limiter.provider_model_headroom("pa", "m", now + 100) <= 0.01 + f64::EPSILON);
         // Unknown candidate keeps full headroom and wins steering.
-        assert_eq!(limiter.provider_model_headroom("pb", "m", now + 100), 1.0);
+        assert_eq!(limiter.provider_model_headroom("pb", "m", now + 100), 0.5);
         // After reset the stated fraction expires.
         assert!(limiter.headroom("pa", "m", "a", |_| None, now + 61_000) > 0.5);
         let snap = limiter.stated_remaining_snapshot("pa", "a", now + 100);
@@ -2534,14 +2815,63 @@ mod tests {
             limiter.record_success("p", "m", "a", 10, None, now + i);
         }
         limiter.record_rate_limited("p", "m", "a", 10, &signal(Some(Dimension::Rpm)), now + 100);
-        // Next minute: 57 successes = 95% of proven 60; pacing blocks #58.
         let later = now + 120_000;
-        for i in 0..57 {
+        for i in 0..59 {
             limiter.record_success("p", "m", "a", 10, None, later + i);
         }
+        assert_eq!(
+            limiter.pacing_block_ms(
+                "p", "m", "a", TokenReserve::declared(10, 0), |_| None, later + 100
+            ),
+            None
+        );
+        limiter.record_success("p", "m", "a", 10, None, later + 100);
         assert!(limiter
-            .pacing_block_ms("p", "m", "a", TokenReserve::declared(10, 0), |_| None, later + 100)
+            .pacing_block_ms("p", "m", "a", TokenReserve::declared(10, 0), |_| None, later + 200)
             .is_some());
+    }
+
+    #[test]
+    fn small_quota_last_unit_and_reset_refill() {
+        let now = 10_000_000u64;
+        let limiter = SmartRateLimiter::default();
+        let mut sig = signal(Some(Dimension::Rpm));
+        sig.buckets = vec![BucketSignal {
+            dimension: Some(Dimension::Rpm),
+            limit: Some(5),
+            remaining: Some(1),
+            reset_at_ms: Some(now + 3_000),
+        }];
+        for i in 0..4 {
+            limiter.record_success("p", "m", "a", 10, Some(&sig), now + i);
+        }
+        assert_eq!(
+            limiter.pacing_block_ms(
+                "p", "m", "a", TokenReserve::declared(10, 0), |_| None, now + 100
+            ),
+            None
+        );
+        let truth = limiter.provider_model_quota_truth("p", "m", now + 100).unwrap();
+        assert_eq!((truth.remaining, truth.limit), (1, 5));
+        assert_eq!(truth.reset_at_ms, Some(now + 3_000));
+        assert_eq!(limiter.provider_model_headroom("unknown", "m", now), 0.5);
+        assert!(limiter.provider_model_headroom("p", "m", now + 3_100) > 0.5);
+    }
+
+    #[test]
+    fn past_reset_zero_never_cools() {
+        let now = 10_000_000u64;
+        let limiter = SmartRateLimiter::default();
+        let mut sig = signal(Some(Dimension::Rpm));
+        sig.buckets = vec![BucketSignal {
+            dimension: Some(Dimension::Rpm),
+            limit: Some(5),
+            remaining: Some(0),
+            reset_at_ms: Some(now - 1_000),
+        }];
+        limiter.record_success("p", "m", "a", 10, Some(&sig), now);
+        limiter.record_success("p", "m", "a", 10, Some(&sig), now + 100);
+        assert_eq!(limiter.cooldown_remaining_ms("p", "m", "a", now + 100), 0);
     }
 
     /// Synthetic provider: 60 RPM / 100k TPM per key, 20 keys, bursty
@@ -2647,14 +2977,14 @@ mod tests {
             // Clear cooldown via reset of another account scope is not
             // possible; instead age past it by using a second key whose
             // usage we then check after restart.
-            for i in 0..57 {
+            for i in 0..60 {
                 limiter.record_success("p", "m", "b", 10, None, now + i);
             }
             limiter.flush(now + 200);
         }
         let limiter = SmartRateLimiter::new(Some(dir.path()));
-        // Key b's 57 requests this minute survived: pacing (95% of the
-        // proven 60) still blocks, instead of a blind first window.
+        // Key b's 60 requests this minute survived: pacing at the
+        // proven 60 still blocks, instead of a blind first window.
         assert!(limiter
             .pacing_block_ms("p", "m", "b", TokenReserve::declared(10, 0), |_| None, now + 300)
             .is_some());

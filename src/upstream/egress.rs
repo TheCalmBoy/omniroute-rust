@@ -1156,6 +1156,7 @@ fn build_tunnel_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     }
     let proxy = ProxyUrl::parse(&entry.url)?;
     let mut builder = crate::upstream::executor::with_extra_ca(Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
@@ -1193,6 +1194,7 @@ fn build_worker_client(entry: &ProxyEntry, connect_timeout_ms: u64, request_time
     }
     crate::upstream::executor::with_extra_ca(
         Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)
@@ -1604,6 +1606,7 @@ impl EgressPlan {
         let mut plan = self.clone();
         plan.compose()?;
         let mut builder = crate::upstream::executor::with_extra_ca(Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .user_agent(crate::upstream::executor::DEFAULT_USER_AGENT)

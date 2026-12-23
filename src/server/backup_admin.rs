@@ -36,6 +36,39 @@ fn bad_request(e: impl Into<String>) -> ApiError {
     ApiError::new(400, e)
 }
 
+fn export_error(e: String) -> ApiError {
+    let lower = e.to_ascii_lowercase();
+    if lower.contains("no space") || lower.contains("disk full") {
+        ApiError::new(507, e)
+    } else if lower.contains("could not be read")
+        || lower.contains("history.db could not")
+        || lower.contains("history.db snapshot")
+        || lower.contains("refusing export")
+        || lower.contains("refusing to export")
+        || lower.contains("is not valid json")
+    {
+        ApiError::new(500, e)
+    } else {
+        ApiError::new(400, e)
+    }
+}
+
+fn restore_space_required(declared: u64) -> u64 {
+    declared
+        .saturating_mul(2)
+        .saturating_add(1024 * 1024)
+}
+
+fn upload_stream_limit(available: Option<u64>) -> u64 {
+    match available {
+        Some(avail) => avail
+            .saturating_sub(1024 * 1024)
+            .saturating_div(2)
+            .min(16 * 1024 * 1024 * 1024),
+        None => 16 * 1024 * 1024 * 1024,
+    }
+}
+
 fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(500, e.to_string())
 }
@@ -361,8 +394,20 @@ fn list_snapshots(data_dir: &Path) -> Vec<Snapshot> {
             let id = e.file_name().to_string_lossy().to_string();
             let path = e.path();
             let meta = e.metadata().ok()?;
-            let text = std::fs::read_to_string(&path).ok()?;
-            let backup: Backup = serde_json::from_str(&text).ok()?;
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "backup snapshot unreadable; omitted from list");
+                    return None;
+                }
+            };
+            let backup: Backup = match serde_json::from_str(&text) {
+                Ok(backup) => backup,
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "backup snapshot corrupt; omitted from list, file left in place");
+                    return None;
+                }
+            };
             Some(Snapshot {
                 id,
                 created_at_ms: backup.created_at_ms,
@@ -462,7 +507,7 @@ pub async fn create(
     let full = q.full_redacted()?;
     let documents = q.documents()?;
     let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
-        .map_err(bad_request)?;
+        .map_err(export_error)?;
     let snap = write_snapshot(&state.config.data_dir, &backup)?;
     // Cap the store once the new file is safely on disk, so a scheduled
     // snapshotter cannot grow `$DATA_DIR/backups` without bound.
@@ -518,7 +563,7 @@ pub async fn export_current(
     let full = q.full_redacted()?;
     let documents = q.documents()?;
     let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
-        .map_err(bad_request)?;
+        .map_err(export_error)?;
     // A full export carries every credential: the read itself is
     // audited, like a key reveal.
     state.audit("backup.export", format!("full={full}"), true);
@@ -589,21 +634,19 @@ async fn stream_upload(
     // disk minus a reserve (16 GiB hard ceiling when free space is
     // unknown) — enforced during streaming, so a chunked body with no
     // declared length cannot fill the disk.
-    let upload_limit = available_disk_bytes(data_dir)
-        .map(|avail| avail.saturating_sub(256 * 1024 * 1024))
-        .unwrap_or(16 * 1024 * 1024 * 1024)
-        .min(16 * 1024 * 1024 * 1024);
+    let upload_limit = upload_stream_limit(available_disk_bytes(data_dir));
     if let Some(declared) = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
     {
         if let Some(avail) = available_disk_bytes(data_dir) {
-            if declared > avail.saturating_sub(64 * 1024 * 1024) {
+            let required = restore_space_required(declared);
+            if required > avail {
                 return Err(ApiError::new(
                     507,
                     format!(
-                        "not enough disk space: upload is {declared} bytes, {avail} available"
+                        "not enough disk space: upload is {declared} bytes, {avail} available; restore needs about {required} bytes free (upload temp file plus applied documents plus 1MiB margin)"
                     ),
                 ));
             }
@@ -619,7 +662,7 @@ async fn stream_upload(
             return Err(ApiError::new(
                 507,
                 format!(
-                    "upload exceeds the {upload_limit}-byte streaming limit (free disk minus reserve); refusing to fill the disk"
+                    "upload exceeds the {upload_limit}-byte streaming limit (half of free disk after a 1MiB margin, so applied documents still fit); refusing to fill the disk"
                 ),
             ));
         }
@@ -829,6 +872,15 @@ fn reload_after_restore(state: &Arc<AppState>) {
     state.capability_overrides.reload();
     state.secret_redaction.reload();
     state.reload_custom_system_prompt();
+    state.quota.reload(&state.config.data_dir);
+    state.ratelimit.reload(&state.config.data_dir);
+    state.selection.reload(&state.config.data_dir);
+    crate::opencode_free::bootstrap(&state.config.data_dir);
+    crate::opencode_free_budget::bootstrap(&state.config.data_dir);
+    crate::opencode_free::bootstrap_sessions(
+        &state.config.data_dir,
+        &state.config.opencode_free_session_memo_file,
+    );
     providers.extend(
         state
             .provider_connections
@@ -1133,7 +1185,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
 
 #[cfg(test)]
 mod apply_guard_tests {
-    use super::ApplyGuard;
+    use super::{export_error, restore_space_required, upload_stream_limit, ApplyGuard};
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
 
@@ -1141,6 +1193,17 @@ mod apply_guard_tests {
     /// block a different instance (the parallel-test 409 flake), while a
     /// second apply on the same instance still conflicts, and dropping
     /// the guard releases it.
+
+    #[test]
+    fn restore_space_gate_is_proportional() {
+        assert!(restore_space_required(153_255) < 1_708_032);
+        assert!(restore_space_required(5_000) < 2_000_000);
+        assert!(upload_stream_limit(Some(1_708_032)) > 153_255);
+        assert_eq!(export_error("history.db snapshot failed: No space left on device".into()).status, 507);
+        assert_eq!(export_error("history.db could not be opened for backup: malformed".into()).status, 500);
+        assert_eq!(export_error("unknown document".into()).status, 400);
+    }
+
     #[test]
     fn apply_gate_is_per_instance_not_process_wide() {
         let a = Arc::new(AtomicBool::new(false));

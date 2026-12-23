@@ -445,6 +445,9 @@ pub struct ProviderRuntime {
     pub has_key: bool,
     pub in_flight: u64,
     pub cooldown_ms: u64,
+    pub cooldown_reason: Option<String>,
+    pub cooling_accounts: usize,
+    pub account_count: usize,
 }
 
 /// Everything the handlers need, one instance.
@@ -479,7 +482,7 @@ pub struct AppState {
     /// Single-flight lock for models rebuilds: one rebuild runs, the
     /// rest wait and share its bytes. Without it a TTL expiry under
     /// 32 concurrent pickers rebuilt 32 times (~200 MB HWM).
-    pub models_rebuild_lock: tokio::sync::Mutex<()>,
+    pub models_rebuild_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
     /// Total models rebuilds this process (diagnostics + the
     /// single-flight test's oracle).
     pub models_build_count: std::sync::atomic::AtomicU64,
@@ -687,6 +690,17 @@ fn load_audit_log(
 
 impl AppState {
     pub fn build(config: Config) -> Self {
+        let auth_handle = {
+            let data_dir = config.data_dir.clone();
+            let admin_password = config.admin_password.clone();
+            std::thread::spawn(move || {
+                if crate::read_only_mode() {
+                    crate::server::security::AuthStore::new_read_only(&data_dir)
+                } else {
+                    crate::server::security::AuthStore::new(&data_dir, admin_password)
+                }
+            })
+        };
         let connection_store =
             crate::server::providers_admin::ProviderConnectionStore::new(&config.data_dir);
         let managed_connections = connection_store.all_unmasked();
@@ -792,19 +806,10 @@ impl AppState {
         // start writing elided tool content to disk on upgrade.
         // The directory is defaulted only when the operator
         // explicitly enables dump via POST /v1/compression.
-        let (auth_store, api_key_store) = if crate::read_only_mode() {
-            (
-                crate::server::security::AuthStore::new_read_only(&config.data_dir),
-                crate::server::security::ApiKeyStore::new_read_only(&config.data_dir),
-            )
+        let api_key_store = if crate::read_only_mode() {
+            crate::server::security::ApiKeyStore::new_read_only(&config.data_dir)
         } else {
-            (
-                crate::server::security::AuthStore::new(
-                    &config.data_dir,
-                    config.admin_password.clone(),
-                ),
-                crate::server::security::ApiKeyStore::new(&config.data_dir),
-            )
+            crate::server::security::ApiKeyStore::new(&config.data_dir)
         };
         let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
             .load();
@@ -877,6 +882,9 @@ impl AppState {
         let aggregates_file = data_dir_for_stores.join("model-aggregates.json");
         let model_aggregates = load_model_aggregates(&aggregates_file, &history);
         let audit_log = load_audit_log(&history);
+        let auth_store = auth_handle
+            .join()
+            .unwrap_or_else(|e| std::panic::resume_unwind(e));
         Self {
             config,
             registry,
@@ -889,7 +897,7 @@ impl AppState {
             request_log: std::sync::Mutex::new(std::collections::VecDeque::new()),
             dashboard_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             models_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
-            models_rebuild_lock: tokio::sync::Mutex::new(()),
+            models_rebuild_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             models_build_count: std::sync::atomic::AtomicU64::new(0),
             models_cache_generation: std::sync::atomic::AtomicU64::new(0),
             audit_log: std::sync::Mutex::new(audit_log),
@@ -1490,6 +1498,20 @@ impl AppState {
         self.history.for_each_recent(days, f)
     }
 
+    pub fn analytics_snapshot(
+        &self,
+        days: u64,
+        cutoff_ms: Option<u128>,
+        tail_since_ms: Option<u128>,
+        tail_limit: usize,
+    ) -> Option<(
+        Vec<crate::history::AnalyticsGroup>,
+        Vec<crate::history::HistoryRecord>,
+    )> {
+        self.history
+            .analytics_snapshot(days, cutoff_ms, tail_since_ms, tail_limit)
+    }
+
     /// Filtered durable history, newest first with pre-cap total
     /// (`/v1/history`); predicates run in SQL when SQLite is live.
     pub fn history_query(
@@ -1596,11 +1618,20 @@ impl AppState {
 
     /// Record a management action (login, key/provider change, service action…).
     pub fn audit(&self, action: &str, detail: impl Into<String>, ok: bool) {
+        self.audit_as("", action, detail, ok);
+    }
+
+    pub fn audit_as(&self, actor_override: &str, action: &str, detail: impl Into<String>, ok: bool) {
         // Bounded fields: the audit trail is durable now, so a caller
         // passing an unbounded string must not grow it without limit.
         let (actor, ip) = AUDIT_ACTOR
             .try_with(|ctx| ctx.clone())
             .unwrap_or_else(|_| ("system".to_string(), String::new()));
+        let actor = if actor_override.is_empty() {
+            actor
+        } else {
+            actor_override.to_string()
+        };
         // Control chars stripped at this choke point: detail/actor
         // interpolate client/operator names at ~126 call sites, and a
         // newline in a name must not forge lines in exports/grep.
@@ -1751,29 +1782,80 @@ impl AppState {
     /// Live per-provider runtime view (registry × circuit state × key presence),
     /// shared by `/v1/providers` and `/v1/stats/providers`.
     pub fn provider_runtime_snapshot(&self) -> Vec<ProviderRuntime> {
-        // One circuit snapshot for the whole registry: snapshot() clones and
-        // sorts every circuit key, so calling it per provider made this
-        // quadratic in registry size (dashboard home/quota/providers all
-        // pay it on every load).
         let circuits: std::collections::HashMap<String, (i64, i64)> = self
             .circuits
             .snapshot()
             .into_iter()
             .map(|(k, in_flight, cooldown)| (k, (in_flight, cooldown)))
             .collect();
+        let gates = self
+            .ratelimit
+            .gates_snapshot(crate::router::quota::now_ms());
         self.registry
             .ids()
             .into_iter()
             .filter_map(|id| {
                 let entry = self.registry.get(&id)?;
                 let format = entry.format.as_str().to_string();
-                let s = circuits.get(&id).map(|(i, c)| (id.clone(), *i, *c));
+                let accounts = self.accounts_for(&id);
+                let keys: Vec<(String, String)> = if accounts.is_empty() {
+                    vec![(id.clone(), id.clone())]
+                } else {
+                    accounts
+                        .iter()
+                        .map(|account| {
+                            (account.circuit_key(&id), account.quota_key(&id))
+                        })
+                        .collect()
+                };
+                let mut in_flight = 0i64;
+                let mut waits: Vec<(u64, Option<String>)> = Vec::new();
+                for (circuit_key, quota_key) in &keys {
+                    if let Some((flight, _)) = circuits.get(circuit_key) {
+                        in_flight += (*flight).max(0);
+                    }
+                    let circuit_wait = self
+                        .circuits
+                        .blocked_remaining_ms(circuit_key)
+                        .max(0) as u64;
+                    let (gate_wait, gate_reason) = gates
+                        .get(&(id.clone(), quota_key.clone()))
+                        .copied()
+                        .unwrap_or((0, ""));
+                    if gate_wait >= circuit_wait && gate_wait > 0 {
+                        waits.push((gate_wait, Some(gate_reason.to_string())));
+                    } else if circuit_wait > 0 {
+                        waits.push((circuit_wait, Some("circuit-cooldown".to_string())));
+                    } else {
+                        waits.push((0, None));
+                    }
+                }
+                let cooling_accounts = waits.iter().filter(|(wait, _)| *wait > 0).count();
+                let all_cooling = cooling_accounts == keys.len() && !keys.is_empty();
+                let (cooldown_ms, cooldown_reason) = if all_cooling {
+                    waits
+                        .iter()
+                        .min_by_key(|(wait, _)| *wait)
+                        .map(|(wait, reason)| (*wait, reason.clone()))
+                        .unwrap_or((0, None))
+                } else {
+                    (
+                        0,
+                        waits
+                            .iter()
+                            .find(|(wait, _)| *wait > 0)
+                            .and_then(|(_, reason)| reason.clone()),
+                    )
+                };
                 Some(ProviderRuntime {
                     has_key: self.api_key_for(&id).is_some(),
                     format,
                     id,
-                    in_flight: s.as_ref().map(|(_, i, _)| *i).unwrap_or(0).max(0) as u64,
-                    cooldown_ms: s.as_ref().map(|(_, _, c)| *c).unwrap_or(0).max(0) as u64,
+                    in_flight: in_flight.max(0) as u64,
+                    cooldown_ms,
+                    cooldown_reason,
+                    cooling_accounts,
+                    account_count: keys.len(),
                 })
             })
             .collect()

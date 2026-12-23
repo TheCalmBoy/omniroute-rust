@@ -183,8 +183,13 @@ jobs:
     needs: [test, supply_chain, perf_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # id-token + attestations: build-provenance and SBOM
+    # attestations for the package built below (L-02). Nothing
+    # else in this job may write; contents stays read.
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     outputs:
       pkgver: ${{ steps.version.outputs.pkgver }}
     steps:
@@ -216,9 +221,14 @@ jobs:
           PKGVER: ${{ steps.version.outputs.pkgver }}
         run: |
           # Bake the exact commit into --version (build.rs).
-          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" cargo build --release --locked
+          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" OMNIROUTE_PKGREL="${{ inputs.pkgrel || '1' }}" cargo build --release --locked
           mkdir -p dist/root dist/release
           install -m 755 target/release/omniroute dist/root/omniroute
+          # CycloneDX SBOM from the committed lockfile (stdlib-only
+          # generator, deterministic). It rides in the tarball so
+          # the Arch package installs it, and is copied to the
+          # release assets below.
+          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$PKGVER" --output "dist/root/omniroute-rust-${PKGVER}.cdx.json"
           install -m 644 LICENSE THIRD-PARTY-NOTICES.md README.md packaging/arch/omniroute-rust.service packaging/arch/omniroute-rust.tmpfiles packaging/arch/omniroute-rust.install dist/root/
           archive="omniroute-${PKGVER}-x86_64-linux-gnu.tar.gz"
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C dist/root -cf - . | gzip -n > "dist/$archive"
@@ -243,10 +253,26 @@ jobs:
           (cd dist && sha256sum -c "$ARCHIVE.sha256")
           cp "dist/$ARCHIVE" "dist/$ARCHIVE.sha256" dist/release/
           cp dist/arch/*.pkg.tar.zst dist/release/
+          cp "dist/root/omniroute-rust-${PKGVER}.cdx.json" dist/release/
+          # Metadata contract: no SBOM, no publishable artifact.
+          test -s "dist/release/omniroute-rust-${PKGVER}.cdx.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['bomFormat']=='CycloneDX' and d['components']" "dist/release/omniroute-rust-${PKGVER}.cdx.json"
           (cd dist/release && sha256sum *.pkg.tar.zst > omniroute-rust-bin-${PKGVER}-x86_64.pkg.tar.zst.sha256)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             cp dist/arch/PKGBUILD dist/arch/.SRCINFO dist/arch/omniroute-rust.install dist/release/
           fi
+      - name: Attest build provenance (package, tarball, SBOM)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release/*.pkg.tar.zst
+            dist/release/*.tar.gz
+            dist/release/*.cdx.json
+      - name: Attest SBOM for the gateway package
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/release/*.pkg.tar.zst
+          sbom-path: dist/release/omniroute-rust-${{ steps.version.outputs.pkgver }}.cdx.json
       - name: Upload package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -262,8 +288,13 @@ jobs:
     needs: [test, supply_chain, perf_gate]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    # id-token + attestations: build-provenance and SBOM
+    # attestations for the package built below (L-02). Nothing
+    # else in this job may write; contents stays read.
     permissions:
       contents: read
+      id-token: write
+      attestations: write
     outputs:
       pkgver: ${{ steps.version.outputs.pkgver }}
     steps:
@@ -292,6 +323,13 @@ jobs:
           pkg="$(grep -m1 '^pkgver=' packaging/arch/gui/PKGBUILD | cut -d= -f2)"
           echo "gateway=$gw gui=$gui conf=$conf pkgbuild=$pkg"
           [[ "$gw" == "$gui" && "$gw" == "$conf" && "$gw" == "$pkg" ]]
+      - name: Generate GUI SBOM from src-tauri/Cargo.lock
+        env:
+          PKGVER: ${{ steps.version.outputs.pkgver }}
+        run: |
+          mkdir -p dist/sbom
+          python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock --name omniroute-gui --version "$PKGVER" --output "dist/sbom/omniroute-gui-${PKGVER}.cdx.json"
+          test -s "dist/sbom/omniroute-gui-${PKGVER}.cdx.json"
       - name: Build and verify the Arch GUI package
         env:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}
@@ -305,12 +343,26 @@ jobs:
           sudo chown -R "$(id -u)" dist
           mkdir -p dist/release-gui
           cp dist/arch-gui/*.pkg.tar.zst dist/release-gui/
+          cp "dist/sbom/omniroute-gui-${PKGVER}.cdx.json" dist/release-gui/
+          test -s "dist/release-gui/omniroute-gui-${PKGVER}.cdx.json"
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['bomFormat']=='CycloneDX' and d['components']" "dist/release-gui/omniroute-gui-${PKGVER}.cdx.json"
           (cd dist/release-gui && sha256sum *.pkg.tar.zst > omniroute-rust-gui-${PKGVER}-x86_64.pkg.tar.zst.sha256)
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             cp dist/arch-gui/PKGBUILD dist/release-gui/PKGBUILD.gui
             cp dist/arch-gui/.SRCINFO dist/release-gui/.SRCINFO.gui
             cp dist/arch-gui/omniroute-rust-gui.install dist/release-gui/
           fi
+      - name: Attest build provenance (GUI package, SBOM)
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/release-gui/*.pkg.tar.zst
+            dist/release-gui/*.cdx.json
+      - name: Attest SBOM for the GUI package
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: dist/release-gui/*.pkg.tar.zst
+          sbom-path: dist/release-gui/omniroute-gui-${{ steps.version.outputs.pkgver }}.cdx.json
       - name: Upload GUI package artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -343,6 +395,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # Metadata contract: a release without the gateway SBOM
+          # must fail here, not publish quietly without one.
+          ls dist/release/omniroute-rust-*.cdx.json >/dev/null
           assets=(dist/release/* dist/release/.SRCINFO)
           [[ -f dist/release/.SRCINFO.gui ]] && assets+=(dist/release/.SRCINFO.gui)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -365,14 +420,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: SBOM generator fixture tests
+        run: python3 tools/test_generate_sbom.py
+      - name: Generate SBOMs from both lockfiles
+        run: |
+          version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          mkdir -p dist/sbom
+          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$version" --output "dist/sbom/omniroute-rust-${version}.cdx.json"
+          python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock --name omniroute-gui --version "$version" --output "dist/sbom/omniroute-gui-${version}.cdx.json"
+          ls -l dist/sbom/
+      - name: Upload SBOM artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: dist/sbom/
+          if-no-files-found: error
+          retention-days: 30
       - name: Verify vendored dashboard JS against pinned hashes
         run: cd src/server/dashboard_assets/vendor && sha256sum -c SHA256SUMS
       - name: Audit gateway dependencies
-        uses: rustsec/audit-check@v2.0.0
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Audit Tauri shell dependencies
-        uses: rustsec/audit-check@v2.0.0
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           working-directory: src-tauri

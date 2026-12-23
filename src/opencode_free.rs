@@ -2440,6 +2440,7 @@ pub fn roster_rows() -> Vec<serde_json::Value> {
 pub fn spawn_background(data_dir: std::path::PathBuf, base: String, ttl_seconds: u64) {
     tokio::spawn(async move {
         let client = match reqwest::Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .connect_timeout(std::time::Duration::from_secs(10))

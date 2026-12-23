@@ -549,8 +549,22 @@ pub fn save_snapshot(data_dir: &Path, snapshot: &Snapshot) -> std::io::Result<()
 }
 
 pub fn load_snapshot(data_dir: &Path) -> Option<Snapshot> {
-    let text = std::fs::read_to_string(snapshot_path(data_dir)).ok()?;
-    let cache: CacheFile = serde_json::from_str(&text).ok()?;
+    let path = snapshot_path(data_dir);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "aa quality snapshot unreadable");
+            return None;
+        }
+    };
+    let cache: CacheFile = match serde_json::from_str(&text) {
+        Ok(cache) => cache,
+        Err(e) => {
+            crate::quarantine_corrupt_state(&path, &e.to_string());
+            return None;
+        }
+    };
     if cache.models.is_empty() {
         return None;
     }
@@ -577,10 +591,21 @@ pub struct Budget {
 }
 
 pub fn load_budget(data_dir: &Path) -> Budget {
-    std::fs::read_to_string(budget_path(data_dir))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    let path = budget_path(data_dir);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(budget) => budget,
+            Err(e) => {
+                crate::quarantine_corrupt_state(&path, &e.to_string());
+                Budget::default()
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Budget::default(),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "aa quality budget unreadable; starting fresh");
+            Budget::default()
+        }
+    }
 }
 
 fn save_budget(data_dir: &Path, budget: &Budget) -> std::io::Result<()> {
@@ -679,6 +704,7 @@ pub fn bootstrap(data_dir: &Path) -> usize {
 /// returns the reason; the API key never appears in errors or logs.
 pub async fn refresh(api_key: &str, data_dir: &Path) -> Result<usize, String> {
     let client = reqwest::Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
         // The key must only ever reach artificialanalysis.ai: refuse

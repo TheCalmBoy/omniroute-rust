@@ -748,9 +748,16 @@ pub fn builtin_index() -> Index {
             .lines()
             .filter_map(|line| {
                 let mut parts = line.split('|');
+                let provider = parts.next()?.to_string();
+                let model = parts.next()?.to_string();
+                let cost = if crate::router::combo::is_free_name(&model) {
+                    Some(ModelCost::FREE)
+                } else {
+                    None
+                };
                 Some(Row {
-                    provider: parts.next()?.to_string(),
-                    model: parts.next()?.to_string(),
+                    provider,
+                    model,
                     context_window: parts.next()?.parse().ok()?,
                     max_output_tokens: parts.next()?.parse().ok()?,
                     modalities: parts
@@ -765,10 +772,7 @@ pub fn builtin_index() -> Index {
                     output_modalities: Vec::new(),
                     tool_call: None,
                     structured_output: None,
-                    // The built-in snapshot carries no pricing: the free
-                    // decision falls back to the name/verified rules until the
-                    // first models.dev refresh lands.
-                    cost: None,
+                    cost,
                     legacy_free: None,
                     deprecated: false,
                 })
@@ -790,8 +794,21 @@ pub fn cache_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 
 /// Load the on-disk cache. Returns the index and its fetch timestamp.
 pub fn load_disk(path: &std::path::Path) -> Option<(Index, u128)> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let cache: CacheFile = serde_json::from_str(&text).ok()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "model catalog cache unreadable");
+            return None;
+        }
+    };
+    let cache: CacheFile = match serde_json::from_str(&text) {
+        Ok(cache) => cache,
+        Err(e) => {
+            crate::quarantine_corrupt_state(path, &e.to_string());
+            return None;
+        }
+    };
     Some((Index::from_rows(cache.rows), cache.fetched_at_ms))
 }
 
@@ -829,18 +846,6 @@ fn shared() -> &'static std::sync::RwLock<std::sync::Arc<Index>> {
 
 pub fn install(index: Index) {
     *shared().write().unwrap_or_else(|poison| poison.into_inner()) = std::sync::Arc::new(index);
-}
-
-/// Whether the active index carries any pricing at all. The built-in
-/// snapshot has none, so `false` means no models.dev refresh (or priced
-/// disk cache) has ever landed — spend-cap refusals must say that
-/// instead of blaming each model for having no published price.
-pub fn has_pricing() -> bool {
-    shared()
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .priced_row_count()
-        > 0
 }
 
 /// Model ids currently resolvable (built-in snapshot until a refresh lands).
@@ -927,6 +932,7 @@ pub fn client_for(url: &str) -> reqwest::Client {
     .is_ok();
     if public {
         reqwest::Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .dns_resolver(crate::server::providers_admin::public_only_dns_resolver())
             .redirect(crate::server::providers_admin::public_redirect_policy())
@@ -936,6 +942,7 @@ pub fn client_for(url: &str) -> reqwest::Client {
         // Local mirror: default redirects, but still no inherited
         // environment proxy (see explicit_egress_client).
         reqwest::Client::builder()
+            .tcp_nodelay(true)
             .no_proxy()
             .build()
             .unwrap_or_else(|_| crate::upstream::executor::explicit_egress_client())
@@ -1074,6 +1081,17 @@ mod tests {
         assert_eq!(step.context_window, 1_000_000);
         assert_eq!(step.max_output_tokens, 65_536);
         assert!(step.modalities.contains(&"image".to_string()));
+    }
+
+    #[test]
+    fn builtin_snapshot_prices_free_named_rows_only() {
+        let index = builtin_index();
+        let free = index
+            .lookup("opencode-go", "step-5-preview-free")
+            .expect("free row");
+        assert_eq!(free.cost, Some(ModelCost::FREE));
+        let paid = index.lookup("opencode-go", "space-bunny").expect("paid row");
+        assert_eq!(paid.cost, None);
     }
 
     #[test]

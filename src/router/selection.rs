@@ -489,6 +489,12 @@ struct SelectionStats {
     affinity_broken: u64,
     #[serde(default)]
     affinity_capped: u64,
+    #[serde(default)]
+    combo_selections: u64,
+    #[serde(default)]
+    combo_affinity_hits: u64,
+    #[serde(default)]
+    combo_affinity_capped: u64,
     spreads: u64,
     cold_ingest_tokens: u64,
     est_cache_saved_tokens: u64,
@@ -577,6 +583,18 @@ impl SelectionStore {
             }
         }
         Self { inner: Mutex::new(inner), path, written_seq: Mutex::new(0) }
+    }
+
+    pub fn reload(&self, data_dir: &std::path::Path) {
+        let fresh = Self::new(Some(data_dir));
+        let written = self.written_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
+        let mut fresh_inner = fresh.lock();
+        fresh_inner.save_seq = *written;
+        fresh_inner.dirty = false;
+        *inner = std::mem::take(&mut fresh_inner);
+        drop(inner);
+        drop(written);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -1186,6 +1204,88 @@ impl SelectionStore {
         (index, reason)
     }
 
+    pub fn ewma_latency_ms(&self, account_key: &str, now_ms: u64) -> Option<f64> {
+        let inner = self.lock();
+        let stats = inner.account_stats.get(account_key)?;
+        if stats.samples == 0 {
+            return None;
+        }
+        let decay = if stats.last_outcome_ms > 0 {
+            ewma_decay(now_ms.saturating_sub(stats.last_outcome_ms))
+        } else {
+            1.0
+        };
+        Some(
+            EWMA_PRIOR_LATENCY_MS
+                + (stats.ewma_latency_ms - EWMA_PRIOR_LATENCY_MS) * decay,
+        )
+    }
+
+    pub fn combo_pin_index(
+        &self,
+        config: &SelectionConfig,
+        key: &AffinityKey,
+        est_prefix_tokens: u64,
+        candidates: &[(String, String)],
+        now_ms: u64,
+    ) -> Option<usize> {
+        if est_prefix_tokens < AFFINITY_MIN_PREFIX_TOKENS || candidates.len() < 2 {
+            return None;
+        }
+        let ttl_ms = config.affinity_ttl_seconds.saturating_mul(1_000);
+        let mut inner = self.lock();
+        inner.stats.combo_selections += 1;
+        let pinned = candidates.iter().position(|(provider, model)| {
+            Self::live_pin(&mut inner, provider, model, key, ttl_ms, now_ms).is_some()
+        });
+        let Some(index) = pinned else {
+            inner.dirty = true;
+            let pending = self.maybe_save(&mut inner, now_ms, false);
+            drop(inner);
+            self.finish_save(pending);
+            return None;
+        };
+        let (provider, model) = &candidates[index];
+        let window_key = format!("combo\u{1f}{}\u{1f}{provider}\u{1f}{model}", key.0);
+        if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
+            && !inner.affinity_window.contains_key(&window_key)
+        {
+            inner.affinity_window.clear();
+        }
+        let over_cap = {
+            let entry = inner.affinity_window.entry(window_key).or_default();
+            if entry.0 >= 100 {
+                entry.0 /= 2;
+                for wins in entry.1.values_mut() {
+                    *wins /= 2;
+                }
+            }
+            let wins = entry.1.get("pinned").copied().unwrap_or(0);
+            let over_cap = entry.0 >= 10
+                && (wins as f64)
+                    >= affinity_cap_share(candidates.len()) * (entry.0 as f64 + 1.0);
+            entry.0 += 1;
+            if !over_cap {
+                *entry.1.entry("pinned".to_string()).or_default() += 1;
+            }
+            over_cap
+        };
+        if over_cap {
+            inner.stats.combo_affinity_capped += 1;
+            inner.dirty = true;
+            let pending = self.maybe_save(&mut inner, now_ms, false);
+            drop(inner);
+            self.finish_save(pending);
+            return None;
+        }
+        inner.stats.combo_affinity_hits += 1;
+        inner.dirty = true;
+        let pending = self.maybe_save(&mut inner, now_ms, false);
+        drop(inner);
+        self.finish_save(pending);
+        Some(index)
+    }
+
     pub fn snapshot_json(&self, config: &SelectionConfig, now_ms: u64) -> Value {
         let mut inner = self.lock();
         let ttl_ms = config.affinity_ttl_seconds.saturating_mul(1_000);
@@ -1219,6 +1319,9 @@ impl SelectionStore {
             "selections": stats.selections,
             "affinityHits": stats.affinity_hits,
             "affinityCapped": stats.affinity_capped,
+            "comboSelections": stats.combo_selections,
+            "comboAffinityHits": stats.combo_affinity_hits,
+            "comboAffinityCapped": stats.combo_affinity_capped,
             // Contract for Eli's quota/selection UI: why balancing
             // looks uneven, in plain words, plus the numbers behind it.
             "affinityShare": if stats.selections > 0 {
@@ -1259,6 +1362,31 @@ fn rendezvous(key: &AffinityKey, account_key: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combo_affinity_pins_and_caps_herding() {
+        let store = SelectionStore::default();
+        let config = SelectionConfig::default();
+        let key = AffinityKey("conv".into());
+        let now = 1_000_000u64;
+        store.record_served(&config, "pb", "m", &key, "pb", 4096, 0, now);
+        let candidates = vec![
+            ("pa".to_string(), "m".to_string()),
+            ("pb".to_string(), "m".to_string()),
+        ];
+        assert_eq!(store.combo_pin_index(&config, &key, 4096, &candidates, now), Some(1));
+        let mut capped = false;
+        for _ in 0..40 {
+            if store.combo_pin_index(&config, &key, 4096, &candidates, now).is_none() {
+                capped = true;
+                break;
+            }
+        }
+        assert!(capped, "soft cap must shed herding");
+        let snap = store.snapshot_json(&config, now);
+        assert!(snap["comboAffinityHits"].as_u64().unwrap() > 0);
+        assert!(snap["comboAffinityCapped"].as_u64().unwrap() > 0);
+    }
 
     fn accounts(n: usize, headroom: f64) -> Vec<AccountSignals> {
         (0..n)

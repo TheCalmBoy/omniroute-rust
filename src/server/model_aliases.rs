@@ -82,8 +82,9 @@ impl ModelAliasStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join(FILE_NAME);
         let (raw, load_error, write_blocked) =
-            crate::load_json_or_quarantine::<BTreeMap<String, String>>(&path);
-        let raw = raw.unwrap_or_default();
+            crate::load_json_map_salvage::<String, _>(&path, |alias, target| {
+                validate_alias(alias.trim(), target.trim()).is_ok()
+            });
         // A hand-edited or stale file must not poison routing: keep only
         // entries that would pass today's validation.
         let mut aliases = BTreeMap::new();

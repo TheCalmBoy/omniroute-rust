@@ -749,7 +749,14 @@ pub fn init(data_dir: &std::path::Path) {
 /// old behaviour ignored the corrupt file in place, so the next save
 /// silently overwrote the only evidence of what was lost.
 fn load_anchor_file(path: &std::path::Path) -> Option<BTreeMap<String, Anchor>> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "upstream quota anchors unreadable; starting fresh");
+            return None;
+        }
+    };
     match serde_json::from_str::<BTreeMap<String, Anchor>>(&text) {
         Ok(loaded) => Some(loaded),
         Err(error) => {

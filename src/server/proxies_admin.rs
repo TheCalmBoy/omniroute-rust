@@ -800,6 +800,52 @@ fn parse_store_file(text: &str) -> Result<StoreFile, String> {
 /// Move a corrupt store aside byte-for-byte, never clobbering an earlier
 /// quarantine. The file holds proxy credentials, so the quarantined copy is
 /// tightened to 0600 on unix.
+fn parse_store_file_salvage(text: &str) -> Result<(StoreFile, usize), String> {
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let Some(object) = value.as_object() else {
+        return Err("proxy store document is not an object".to_string());
+    };
+    let mut dropped = 0usize;
+    let mut file = StoreFile::default();
+    if let Some(rows) = object.get("proxies") {
+        match rows.as_array() {
+            Some(rows) => {
+                let mut seen = std::collections::HashSet::new();
+                for row in rows {
+                    match serde_json::from_value::<Proxy>(row.clone()) {
+                        Ok(mut proxy)
+                            if !proxy.id.trim().is_empty()
+                                && seen.insert(proxy.id.clone()) =>
+                        {
+                            proxy.name = sanitize_credentialled_name(&proxy.name);
+                            file.proxies.push(proxy);
+                        }
+                        _ => dropped += 1,
+                    }
+                }
+            }
+            None => dropped += 1,
+        }
+    }
+    macro_rules! salvage_field {
+        ($field:ident, $key:literal) => {
+            if let Some(raw) = object.get($key) {
+                match serde_json::from_value(raw.clone()) {
+                    Ok(parsed) => file.$field = parsed,
+                    Err(_) => dropped += 1,
+                }
+            }
+        };
+    }
+    salvage_field!(provider_proxies, "provider_proxies");
+    salvage_field!(account_proxies, "account_proxies");
+    salvage_field!(upstream, "upstream");
+    salvage_field!(proxies_enabled, "proxies_enabled");
+    salvage_field!(probe_meta, "probe_meta");
+    Ok((file, dropped))
+}
+
 fn quarantine_corrupt(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
     let stamp = now_ms();
     for attempt in 0..100 {
@@ -838,8 +884,50 @@ impl ProxyStore {
         // quarantined byte-for-byte; if quarantine is impossible, writes
         // are blocked until an operator repairs the file.
         let (file, load_error, write_blocked) = match std::fs::read_to_string(&path) {
-            Ok(text) => match parse_store_file(&text) {
-                Ok(file) => (file, None, false),
+            Ok(text) => match parse_store_file_salvage(&text) {
+                Ok((file, 0)) => (file, None, false),
+                Ok((file, dropped)) if crate::read_only_mode() => (
+                    file,
+                    Some(format!(
+                        "proxies.json had {dropped} invalid/duplicate record(s); salvaged the rest in memory, read-only mode left the original untouched"
+                    )),
+                    true,
+                ),
+                Ok((file, dropped)) => match quarantine_corrupt(&path) {
+                    Ok(quarantined) => {
+                        let payload = serde_json::to_string_pretty(&file)
+                            .map_err(|e| e.to_string())
+                            .and_then(|text| {
+                                crate::server::providers_admin::write_private_json(&path, &text)
+                                    .map_err(|e| e.to_string())
+                            });
+                        match payload {
+                            Ok(()) => (
+                                file,
+                                Some(format!(
+                                    "proxies.json had {dropped} invalid/duplicate record(s); salvaged the rest, original quarantined to {}",
+                                    quarantined.display()
+                                )),
+                                false,
+                            ),
+                            Err(e) => (
+                                file,
+                                Some(format!(
+                                    "proxies.json had {dropped} invalid/duplicate record(s); salvaged the rest in memory, original quarantined to {}, but persisting the salvaged records failed ({e}); writes blocked",
+                                    quarantined.display()
+                                )),
+                                true,
+                            ),
+                        }
+                    }
+                    Err(quarantine_error) => (
+                        file,
+                        Some(format!(
+                            "proxies.json had {dropped} invalid/duplicate record(s); salvaged the rest in memory but quarantine failed ({quarantine_error}); writes blocked"
+                        )),
+                        true,
+                    ),
+                },
                 Err(error) if crate::read_only_mode() => (
                     StoreFile::default(),
                     Some(format!(
@@ -2387,24 +2475,6 @@ fn proxy_affects_designated(state: &Arc<crate::server::AppState>, proxy_id: &str
         })
 }
 
-fn percent_decoded(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Canonical identity of one proxy dial for equality judgement:
 /// host, effective port, and decoded credentials. Scheme and path
 /// are not identity: a dual-protocol exit accepts http/https/socks
@@ -2435,10 +2505,10 @@ fn normalized_proxy_identity(
     Some((
         host,
         port,
-        percent_decoded(parsed.username()),
+        crate::percent_decode(parsed.username(), false),
         parsed
             .password()
-            .map(percent_decoded)
+            .map(|v| crate::percent_decode(v, false))
             .filter(|password| !password.is_empty()),
     ))
 }
@@ -2461,7 +2531,7 @@ fn strip_host_zone(raw: &str) -> String {
 /// http URL to get IDNA/punycode and IPv4-form normalization for
 /// every scheme.
 fn canonical_proxy_host(host: &str) -> String {
-    let decoded = percent_decoded(host.trim());
+    let decoded = crate::percent_decode(host.trim(), false);
     let decoded = decoded.trim_end_matches('.').to_string();
     let unbracketed = decoded
         .strip_prefix('[')
@@ -3620,6 +3690,13 @@ mod store_tests {
     use super::*;
 
     #[test]
+    fn proxy_identity_never_panics_on_multibyte_after_percent() {
+        let _ = normalized_proxy_identity("http://user%a\u{e9}:pw@127.0.0.1:3128");
+        let _ = canonical_proxy_host("%a\u{e9}example.com");
+        assert_eq!(crate::percent_decode("%a\u{e9}", false), "%a\u{e9}");
+    }
+
+    #[test]
     fn distribute_plans_round_robin_by_id() {
         let conns: Vec<(String, String)> = (0..5)
             .map(|i| (format!("conn-{i}"), "prov".to_string()))
@@ -4505,6 +4582,23 @@ mod store_tests {
             .await
             .unwrap_err();
         assert!(!err.contains("relay-s3cret"), "{err}");
+    }
+
+
+    #[test]
+    fn salvaged_proxies_survive_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(PROXY_STORE_FILE),
+            r#"{"proxies":[{"id":"good","name":"g","kind":"http","url":"http://127.0.0.1:8080","enabled":true},{"id":"bad","kind":"http","url":7},{"id":"good","name":"dupe","kind":"http","url":"http://127.0.0.1:8081","enabled":true}],"provider_proxies":{"openai":"good"}}"#,
+        )
+        .unwrap();
+        let store = ProxyStore::new(dir.path());
+        assert_eq!(store.all_unmasked().len(), 1);
+        drop(store);
+        let restarted = ProxyStore::new(dir.path());
+        assert_eq!(restarted.all_unmasked().len(), 1);
+        assert_eq!(restarted.all_unmasked()[0].id, "good");
     }
 
     #[test]

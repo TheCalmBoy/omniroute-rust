@@ -44,11 +44,12 @@ fi
 # needs write access there in the disposable CI checkout.
 chown -R builder:builder "$gui_dir" "$workspace/src-tauri"
 runuser -u builder -- bash -c \
-  'cd "$1" && env HOME=/home/builder OMNIROUTE_REPO_ROOT="$2" OMNIROUTE_BUILD_ID="${OMNIROUTE_BUILD_ID:-}" makepkg --noconfirm --cleanbuild --log --nodeps' \
-  _ "$gui_dir" "$workspace"
+  'cd "$1" && env HOME=/home/builder OMNIROUTE_REPO_ROOT="$2" OMNIROUTE_BUILD_ID="${OMNIROUTE_BUILD_ID:-}" OMNIROUTE_PKGREL="$3" makepkg --noconfirm --cleanbuild --log --nodeps' \
+  _ "$gui_dir" "$workspace" "$pkgrel"
 
 pkgfile="$(find "$gui_dir" -maxdepth 1 -type f -name '*.pkg.tar.zst' -print -quit)"
 test -n "$pkgfile"
+bsdtar -xOf "$pkgfile" .PKGINFO | grep -Fx "depend = omniroute=$pkgver-$pkgrel"
 # namcap exits 0 even when it reports errors; gate on its output.
 namcap_out="$(namcap "$gui_dir/PKGBUILD" "$pkgfile" || true)"
 printf '%s\n' "$namcap_out"
@@ -63,9 +64,13 @@ pacman -U --noconfirm -dd "$pkgfile"
 test -x /usr/bin/omniroute-gui
 # The shell must identify its exact build (version+commit, parity
 # with the gateway) without launching the GUI.
-omniroute-gui --version | grep -E '^omniroute-gui [0-9]+\.[0-9]+\.[0-9]+\+.+$'
+omniroute-gui --version | grep -E "^omniroute-gui [0-9]+\.[0-9]+\.[0-9]+\+.+\.pkgrel${pkgrel}$"
 test -f /usr/share/applications/omniroute-gui.desktop
 # The icon is a 512x512 PNG; it must land in the 512x512 slot.
 test -f /usr/share/icons/hicolor/512x512/apps/omniroute-gui.png
 test -f /usr/share/licenses/omniroute-rust-gui/THIRD-PARTY-NOTICES.md
+# Metadata contract: the SBOM must be in the built package's file
+# list (pacman -Ql), not just present somewhere in the build tree.
+pacman -Ql omniroute-rust-gui | grep -q "usr/share/doc/omniroute-rust-gui/omniroute-gui-${pkgver}.cdx.json"
+test -s "/usr/share/doc/omniroute-rust-gui/omniroute-gui-${pkgver}.cdx.json"
 chmod -R a+rX "$gui_dir"

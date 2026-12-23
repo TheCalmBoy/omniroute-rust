@@ -291,6 +291,9 @@ async fn run(
     if let Err(e) = crate::server::auth::require(&state, &headers) {
         return e.into();
     }
+    if let Err(e) = crate::server::body::require_json_content_type(&headers) {
+        return e.into();
+    }
     let mut body = match parse_body(&bytes) {
         Ok(b) => b,
         Err(e) => return e.into(),
@@ -2708,7 +2711,7 @@ async fn passthrough_provider_path_body(
 }
 
 fn valid_resource_id(id: &str) -> Option<String> {
-    let decoded = percent_decode(id);
+    let decoded = crate::percent_decode(id, false);
     if decoded.is_empty()
         || decoded.contains('/')
         || decoded.contains('\\')
@@ -2946,26 +2949,6 @@ macro_rules! upload_handler {
 upload_handler!(passthrough_uploads_part, "parts");
 upload_handler!(passthrough_uploads_complete, "complete");
 upload_handler!(passthrough_uploads_cancel, "cancel");
-
-/// Percent-decode a path segment, leaving an invalid sequence as-is.
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &value[i + 1..i + 3];
-            if let Ok(byte) = u8::from_str_radix(hex, 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
 
 /// Settles the quota permit and writes the request-log/history row when a
 /// passthrough response stream ends (or is dropped by a disconnect).
@@ -3783,6 +3766,13 @@ async fn forward_passthrough_attempt(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn valid_resource_id_never_panics_on_multibyte_after_percent() {
+        assert!(super::valid_resource_id("%a\u{e9}").is_some());
+        assert!(super::valid_resource_id("%\u{e9}x").is_some());
+        assert_eq!(super::valid_resource_id("a%2Fb"), None);
+    }
+
+    #[test]
     fn embeddings_shape_validation_rejects_chat_completion() {
         assert!(super::valid_embeddings_response(&serde_json::json!({
             "object": "list",
@@ -4066,6 +4056,15 @@ mod tests {
                 ..Default::default()
             });
         };
+        let combo_unchecked = |name: &str, targets: Vec<ComboTarget>| {
+            state.combos.seed_unchecked_for_tests(ManagedCombo {
+                id: format!("combo_{name}"),
+                name: name.into(),
+                targets,
+                enabled: true,
+                ..Default::default()
+            });
+        };
         let ids = |name: &str| {
             search_combo_candidates(&state, name)
                 .unwrap_or_else(|| panic!("{name} is a combo"))
@@ -4137,8 +4136,8 @@ mod tests {
         assert_eq!(ids("scheduled"), vec![("conn-e1".to_string(), false)]);
 
         // Cycles terminate and still field the reachable leaf.
-        combo("cycle-a", vec![step("cycle-b")]);
-        combo("cycle-b", vec![step("cycle-a"), step("exa/search")]);
+        combo_unchecked("cycle-a", vec![step("cycle-b")]);
+        combo_unchecked("cycle-b", vec![step("cycle-a"), step("exa/search")]);
         assert_eq!(ids("cycle-a"), vec![("conn-e1".to_string(), false)]);
 
         assert!(search_combo_candidates(&state, "not-a-combo").is_none());

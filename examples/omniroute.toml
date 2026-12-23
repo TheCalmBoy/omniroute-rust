@@ -27,14 +27,14 @@ mode = "passthrough"
 # Combo routing: candidates tried in order until one succeeds
 [[combos]]
 name = "coding"
-strategy = "priority"       # failover|priority|round-robin|fill-first|weighted|random|least-used|p2c|cost-optimized|context-optimized|lkgp|auto|smart|decision
+strategy = "priority"       # canonical: priority|round-robin|weighted|random|least-used|p2c|cost-optimized|context-optimized|lkgp|smart
 providers = ["anthropic/claude-sonnet-4-5", "openai/gpt-4o", "groq=2"]
 models = ["claude-sonnet-4-5", "gpt-4o"]
 
 [[combos]]
 name = "fast-cheap"
 strategy = "round-robin"
-providers = ["groq/llama-3.3-70b-versatile", "deepseek/deepseek-chat"]
+providers = ["groq/openai/gpt-oss-20b", "deepseek/deepseek-chat"]
 
 # ── Token compression (RTK / Caveman parity, opt-in — default off) ──────────
 [compression]

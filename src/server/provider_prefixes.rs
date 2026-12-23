@@ -182,9 +182,14 @@ pub struct ProviderPrefixStore {
 impl ProviderPrefixStore {
     pub fn new(data_dir: &Path) -> Self {
         let path = data_dir.join("provider-prefixes.json");
+        let mut claimed = std::collections::HashSet::new();
         let (raw, load_error, write_blocked) =
-            crate::load_json_or_quarantine::<BTreeMap<String, String>>(&path);
-        let raw = raw.unwrap_or_default();
+            crate::load_json_map_salvage::<String, _>(&path, |provider, prefix| {
+                validate_provider_shape(provider.trim()).is_ok()
+                    && validate_prefix_shape(prefix.trim()).is_ok()
+                    && !is_reserved(prefix.trim())
+                    && claimed.insert(prefix.trim().to_string())
+            });
         // A hand-edited or stale file must not poison routing: keep only
         // entries that would pass today's validation, first claim wins.
         let mut overrides = BTreeMap::new();

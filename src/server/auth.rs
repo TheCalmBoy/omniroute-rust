@@ -51,11 +51,16 @@ fn bearer(headers: &HeaderMap) -> Option<String> {
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| {
-            let (scheme, rest) = v.split_once(char::is_whitespace)?;
-            scheme.eq_ignore_ascii_case("bearer").then_some(rest)
+            let (scheme, rest) = v.split_once(' ')?;
+            if !scheme.eq_ignore_ascii_case("bearer") {
+                return None;
+            }
+            let token = rest.trim_start_matches(' ');
+            if token.is_empty() || token.chars().any(char::is_whitespace) {
+                return None;
+            }
+            Some(token.to_string())
         })
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
 }
 
 /// Duplicated credential headers are ambiguous: `HeaderMap::get`
@@ -209,23 +214,79 @@ pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
 /// no header names a client, bucketing lockout separately from the
 /// operator). A proxy that strips `X-Forwarded-For` but sets e.g.
 /// `CF-Connecting-IP` or `Via` must not present remote users as
-/// direct loopback peers. Any `x-forwarded-*` header counts, so a
-/// future spelling cannot slip the list.
+/// direct loopback peers. Matching is by pattern (`forwarded`,
+/// `client-ip`, `proxy`, …), never an enumerated spelling list: a
+/// denylist of exact names is what let `X-Client-IP` and eight
+/// siblings slip through. A false positive only removes the
+/// bootstrap privilege, which is the safe direction.
+pub const PROXY_CLIENT_HEADERS: [&str; 12] = [
+    "x-forwarded-for",
+    "x-real-ip",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-cluster-client-ip",
+    "x-original-forwarded-for",
+    "x-client-ip",
+    "client-ip",
+    "fastly-client-ip",
+    "x-azure-clientip",
+    "x-proxyuser-ip",
+    "forwarded-for",
+];
+
 pub fn has_proxy_indication(headers: &HeaderMap) -> bool {
     headers.keys().any(|name| {
         let name = name.as_str();
-        name.starts_with("x-forwarded-")
+        name.contains("forwarded")
+            || name.contains("client-ip")
+            || name.contains("clientip")
+            || name.contains("connecting-ip")
+            || name.contains("proxy")
+            || name.starts_with("x-envoy-")
             || matches!(
                 name,
-                "forwarded"
-                    | "via"
-                    | "cf-connecting-ip"
-                    | "true-client-ip"
-                    | "x-real-ip"
-                    | "x-cluster-client-ip"
-                    | "x-original-forwarded-for"
+                "via" | "x-real-ip" | "x-host" | "x-original-host"
+                    | "x-original-url" | "x-rewrite-url" | "x-varnish"
+                    | "x-amzn-trace-id"
             )
     })
+}
+
+pub fn forwarded_proto(
+    remote: std::net::SocketAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> Option<String> {
+    if !is_trusted_proxy_peer(remote.ip(), trusted_proxies) {
+        return None;
+    }
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| v == "http" || v == "https")
+}
+
+pub fn forwarded_host(
+    remote: std::net::SocketAddr,
+    headers: &HeaderMap,
+    trusted_proxies: &[String],
+) -> Option<String> {
+    if !is_trusted_proxy_peer(remote.ip(), trusted_proxies) {
+        return None;
+    }
+    let raw = headers.get("x-forwarded-host").and_then(|v| v.to_str().ok())?;
+    let host = raw.split(',').next()?.trim().to_ascii_lowercase();
+    if host.is_empty()
+        || host.len() > 255
+        || host.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?' | '#' | '_')
+        })
+    {
+        return None;
+    }
+    Some(host)
 }
 
 /// Parse one forwarded client header strictly: every chain entry
@@ -306,14 +367,7 @@ pub fn login_identity(
     }
     // First present client header decides; a present-but-broken
     // header must not fall through to a later header or the peer.
-    for name in [
-        "x-forwarded-for",
-        "x-real-ip",
-        "cf-connecting-ip",
-        "true-client-ip",
-        "x-cluster-client-ip",
-        "x-original-forwarded-for",
-    ] {
+    for name in PROXY_CLIENT_HEADERS {
         if let Some(raw) = headers.get(name) {
             let Some(entries) = raw.to_str().ok().and_then(parse_forwarded_chain) else {
                 return LoginIdentity::UnparseableProxy;
@@ -1057,7 +1111,12 @@ mod g4_identity_tests {
                 "x-forwarded-for", "x-real-ip", "forwarded", "via",
                 "cf-connecting-ip", "true-client-ip", "x-cluster-client-ip",
                 "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
-                "x-forwarded-server",
+                "x-forwarded-server", "x-client-ip", "client-ip",
+                "fastly-client-ip", "x-azure-clientip", "x-original-host",
+                "x-host", "forwarded-for", "x-proxyuser-ip", "proxy-connection",
+                "x-original-url", "x-rewrite-url", "x-envoy-external-address",
+                "x-varnish", "x-amzn-trace-id", "x-some-future-forwarded-thing",
+                "x-acme-client-ip", "x-acme-proxy-ip",
             ] {
                 assert!(
                     !effectively_loopback(remote(peer), &headers(&[(name, "x")])),
@@ -1074,6 +1133,68 @@ mod g4_identity_tests {
             "::ffff:10.0.0.5".parse().unwrap(),
             &["10.0.0.0/8".to_string()]
         ));
+    }
+
+    #[test]
+    fn benign_headers_are_not_proxy_indication() {
+        for name in [
+            "authorization", "cookie", "x-api-key", "content-type", "origin",
+            "referer", "user-agent", "x-request-id", "x-correlation-id",
+            "x-omniroute-compression", "accept", "host",
+        ] {
+            assert!(
+                effectively_loopback(remote("127.0.0.1:1"), &headers(&[(name, "x")])),
+                "{name} must not remove the direct-loopback lane"
+            );
+        }
+    }
+
+    #[test]
+    fn every_client_header_names_lockout_identity_from_trusted_peer() {
+        let peer = remote("127.0.0.1:1234");
+        for name in PROXY_CLIENT_HEADERS {
+            assert_eq!(
+                login_identity(peer, &headers(&[(name, "203.0.113.30")]), &[]),
+                ip("203.0.113.30"),
+                "{name}"
+            );
+            assert_eq!(
+                login_identity(peer, &headers(&[(name, "junk")]), &[]),
+                LoginIdentity::UnparseableProxy,
+                "{name} junk"
+            );
+        }
+    }
+
+    #[test]
+    fn forwarded_proto_and_host_require_trusted_peer() {
+        let h = headers(&[
+            ("x-forwarded-proto", "https"),
+            ("x-forwarded-host", "Example.COM:8443"),
+        ]);
+        assert_eq!(forwarded_proto(remote("127.0.0.1:1"), &h, &[]).as_deref(), Some("https"));
+        assert_eq!(
+            forwarded_host(remote("127.0.0.1:1"), &h, &[]).as_deref(),
+            Some("example.com:8443")
+        );
+        assert_eq!(forwarded_proto(remote("203.0.113.7:1"), &h, &[]), None);
+        assert_eq!(forwarded_host(remote("203.0.113.7:1"), &h, &[]), None);
+        for bad in ["evil.com/path", "user@evil.com", "evil com", ""] {
+            let h = headers(&[("x-forwarded-host", bad)]);
+            assert_eq!(forwarded_host(remote("127.0.0.1:1"), &h, &[]), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn bearer_presentation_is_strict_about_whitespace() {
+        let ok = |v: &str| bearer(&headers(&[("authorization", v)]));
+        assert_eq!(ok("Bearer sk-1").as_deref(), Some("sk-1"));
+        assert_eq!(ok("bearer  sk-1").as_deref(), Some("sk-1"));
+        assert_eq!(ok("Bearer\tsk-1"), None);
+        assert_eq!(ok("Bearer sk-1 extra"), None);
+        assert_eq!(ok("Bearer sk-1 "), None);
+        assert_eq!(ok("Bearer"), None);
+        assert_eq!(ok("Basic sk-1"), None);
     }
 }
 

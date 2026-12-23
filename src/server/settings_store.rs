@@ -71,8 +71,22 @@ impl SettingsStore {
     /// the operator had configured, with no trace of why it vanished.
     pub fn load(&self) -> Settings {
         let mut settings: Settings = match std::fs::read_to_string(&self.path) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(settings) => settings,
+            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                Ok(value) if value.is_object() => match serde_json::from_value(value) {
+                    Ok(settings) => settings,
+                    Err(e) => {
+                        self.quarantine_corrupt(&e);
+                        Settings::default()
+                    }
+                },
+                Ok(_) => {
+                    let e = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+                        &text,
+                    )
+                    .unwrap_err();
+                    self.quarantine_corrupt(&e);
+                    Settings::default()
+                }
                 Err(e) => {
                     self.quarantine_corrupt(&e);
                     Settings::default()
@@ -392,6 +406,22 @@ mod store_tests {
     use crate::server::settings::{self, ProviderDefaults, ProxyDefaults};
 
 
+
+    #[test]
+    fn non_object_settings_document_is_quarantined() {
+        for body in ["[]", "null", "\"text\"", "7"] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("settings.json"), body).unwrap();
+            let loaded = SettingsStore::new(dir.path()).load();
+            assert_eq!(loaded, Settings::default(), "{body}");
+            assert!(!dir.path().join("settings.json").exists(), "{body}");
+            assert!(std::fs::read_dir(dir.path()).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .contains(".corrupt-")));
+        }
+    }
     #[test]
     fn future_schema_refuses_save_and_unknown_fields_survive() {
         let dir = tempfile::tempdir().unwrap();

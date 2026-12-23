@@ -7,7 +7,7 @@
 //!
 //! Storage
 //! -------
-//! `<data_dir>/history.db` (WAL, `synchronous=NORMAL`, 4 MB page cache),
+//! `<data_dir>/history.db` (WAL, `synchronous=NORMAL`, 1 MB writer page cache),
 //! two normalised tables — `history` (one row per completed request, every
 //! ring field as its own column, no JSON blob) and `audit` (one row per
 //! management action) — plus a `meta` table carrying the schema version and
@@ -630,7 +630,18 @@ impl HistoryWriter {
             quarantine_non_sqlite_history_db(&dir);
         }
 
-        match start_sqlite(&dir, retention_days, &counters) {
+        let first_attempt = start_sqlite(&dir, retention_days, &counters);
+        let first_attempt = match first_attempt {
+            Err(e)
+                if !crate::read_only_mode()
+                    && history_db_is_unrecoverable(&dir, &e.to_string())
+                    && quarantine_history_db(&dir, &e.to_string()) =>
+            {
+                start_sqlite(&dir, retention_days, &counters)
+            }
+            other => other,
+        };
+        match first_attempt {
             Ok(store) => {
                 let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(CHANNEL_CAPACITY);
                 let thread = {
@@ -1005,6 +1016,29 @@ impl HistoryWriter {
         let total = entries.len();
         entries.truncate(limit);
         (entries, total)
+    }
+
+    pub fn analytics_snapshot(
+        &self,
+        days: u64,
+        cutoff_ms: Option<u128>,
+        tail_since_ms: Option<u128>,
+        tail_limit: usize,
+    ) -> Option<(Vec<AnalyticsGroup>, Vec<HistoryRecord>)> {
+        if let Some(conn) = self.read_conn() {
+            match query_analytics_snapshot(&conn, days, cutoff_ms, tail_since_ms, tail_limit) {
+                Ok(snapshot) => return snapshot,
+                Err(e) => tracing::warn!(error = %e, "analytics aggregate query failed"),
+            }
+        } else if let Some(store) = &self.store {
+            if let Ok(conn) = store.conn.lock() {
+                match query_analytics_snapshot(&conn, days, cutoff_ms, tail_since_ms, tail_limit) {
+                    Ok(snapshot) => return snapshot,
+                    Err(e) => tracing::warn!(error = %e, "analytics aggregate query failed"),
+                }
+            }
+        }
+        None
     }
 
     /// Compression + prompt-cache aggregates over all retained history.
@@ -1604,7 +1638,7 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
     conn.execute_batch(&format!(
         "CREATE VIRTUAL TABLE IF NOT EXISTS history_search USING fts5( \
              {HISTORY_SEARCH_COLUMNS}, \
-             content='history', content_rowid='id', tokenize='trigram'); \
+             content='history', content_rowid='id', tokenize='trigram', columnsize=0); \
          {}",
         history_search_triggers_sql()
     ))?;
@@ -1665,6 +1699,81 @@ fn ensure_schema(conn: &Connection) -> DbResult<()> {
 /// is non-empty, and does not carry the SQLite file header. Returns
 /// true when a file was moved. An empty file is left alone (SQLite
 /// treats it as a fresh database).
+fn history_db_is_unrecoverable(dir: &Path, error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("newer than this build")
+        || lower.contains("locked")
+        || lower.contains("busy")
+        || lower.contains("permission")
+        || lower.contains("readonly")
+        || lower.contains("read-only")
+        || lower.contains("disk is full")
+        || lower.contains("no space")
+    {
+        return false;
+    }
+    if lower.contains("foreign schema") {
+        return true;
+    }
+    let path = dir.join(DB_FILE);
+    if !path.exists() {
+        return false;
+    }
+    if lower.contains("malformed")
+        || lower.contains("corrupt")
+        || lower.contains("not a database")
+        || lower.contains("file is encrypted")
+        || lower.contains("database disk image")
+    {
+        return true;
+    }
+    match Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(conn) => match conn.query_row("PRAGMA quick_check", [], |row| {
+            row.get::<_, String>(0)
+        }) {
+            Ok(result) => result != "ok",
+            Err(e) => {
+                let message = e.to_string().to_ascii_lowercase();
+                message.contains("malformed") || message.contains("corrupt")
+            }
+        },
+        Err(_) => false,
+    }
+}
+
+fn quarantine_history_db(dir: &Path, reason: &str) -> bool {
+    let path = dir.join(DB_FILE);
+    match crate::quarantine_corrupt_file(&path) {
+        Ok(q) => {
+            tracing::error!(
+                path = %path.display(),
+                quarantined = %q.display(),
+                reason,
+                "history.db is corrupt or foreign; quarantined, starting fresh"
+            );
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = dir.join(format!("{DB_FILE}{suffix}"));
+                if sidecar.exists() {
+                    let _ = crate::quarantine_corrupt_file(&sidecar);
+                }
+            }
+            true
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                reason,
+                error = %e,
+                "history.db is corrupt or foreign and quarantine failed; falling back to JSONL"
+            );
+            false
+        }
+    }
+}
+
 fn quarantine_non_sqlite_history_db(dir: &Path) -> bool {
     use std::io::Read as _;
     let path = dir.join(DB_FILE);
@@ -1736,6 +1845,34 @@ fn start_sqlite(
                         .into());
                     }
                 }
+            }
+        }
+    }
+    if path.exists() {
+        if let Ok(peek) = Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) {
+            let tables: Vec<String> = peek
+                .prepare(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([], |row| row.get::<_, String>(0))?
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_default();
+            if !tables.is_empty()
+                && !tables
+                    .iter()
+                    .any(|name| matches!(name.as_str(), "meta" | "history" | "audit"))
+            {
+                return Err(format!(
+                    "history.db has a foreign schema (tables: {}); refusing to adopt it",
+                    tables.join(", ")
+                )
+                .into());
             }
         }
     }
@@ -2085,6 +2222,114 @@ fn query_compression_cache_stats(
     })?;
     stats.by_model = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(stats)
+}
+
+pub struct AnalyticsGroup {
+    pub provider: String,
+    pub served_model: String,
+    pub day: i64,
+    pub status: u16,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub latency_sum: u64,
+    pub first_ts_ms: u128,
+    pub last_ts_ms: u128,
+    pub account: Option<String>,
+    pub requester: Option<String>,
+}
+
+fn analytics_cutoff_param(cutoff_ms: Option<u128>) -> i64 {
+    match cutoff_ms {
+        Some(c) => c.min(i64::MAX as u128) as i64,
+        None => i64::MIN,
+    }
+}
+
+fn query_analytics_groups(
+    conn: &Connection,
+    days: u64,
+    cutoff_ms: Option<u128>,
+) -> rusqlite::Result<Vec<AnalyticsGroup>> {
+    let mut stmt = conn.prepare(
+        "SELECT coalesce(provider, '(unrouted)'), \
+                coalesce(routed_model, model), \
+                max(ts_ms, 0) / 86400000, status & 65535, account, requester, COUNT(*), \
+                COALESCE(SUM(max(prompt_tokens, 0)), 0), \
+                COALESCE(SUM(max(completion_tokens, 0)), 0), \
+                COALESCE(SUM(max(latency_ms, 0)), 0), \
+                MIN(max(ts_ms, 0)), MAX(max(ts_ms, 0)) \
+         FROM history \
+         WHERE ts_ms >= ?1 AND max(ts_ms, 0) >= ?2 \
+         GROUP BY 1, 2, 3, 4, 5, 6",
+    )?;
+    let rows = stmt.query_map(
+        rusqlite::params![window_cutoff_ms(days), analytics_cutoff_param(cutoff_ms)],
+        |row| {
+            Ok(AnalyticsGroup {
+                provider: row.get(0)?,
+                served_model: row.get(1)?,
+                day: row.get(2)?,
+                status: u64_of(row.get(3)?) as u16,
+                account: row.get(4)?,
+                requester: row.get(5)?,
+                requests: u64_of(row.get(6)?),
+                prompt_tokens: u64_of(row.get(7)?),
+                completion_tokens: u64_of(row.get(8)?),
+                latency_sum: u64_of(row.get(9)?),
+                first_ts_ms: u128_of(row.get(10)?),
+                last_ts_ms: u128_of(row.get(11)?),
+            })
+        },
+    )?;
+    rows.collect()
+}
+
+fn query_analytics_tail(
+    conn: &Connection,
+    days: u64,
+    cutoff_ms: Option<u128>,
+    since_ms: u128,
+    limit: usize,
+) -> rusqlite::Result<Option<Vec<HistoryRecord>>> {
+    let mut stmt = conn.prepare(&format!(
+        "{HISTORY_SELECT} WHERE ts_ms >= ?1 AND max(ts_ms, 0) >= ?2 \
+         AND max(ts_ms, 0) >= ?3 LIMIT ?4"
+    ))?;
+    let rows = stmt.query_map(
+        rusqlite::params![
+            window_cutoff_ms(days),
+            analytics_cutoff_param(cutoff_ms),
+            analytics_cutoff_param(Some(since_ms)),
+            (limit as i64).saturating_add(1),
+        ],
+        |row| row_to_record_iso(row, false),
+    )?;
+    let rows: Vec<HistoryRecord> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.len() > limit {
+        return Ok(None);
+    }
+    Ok(Some(rows))
+}
+
+fn query_analytics_snapshot(
+    conn: &Connection,
+    days: u64,
+    cutoff_ms: Option<u128>,
+    tail_since_ms: Option<u128>,
+    tail_limit: usize,
+) -> rusqlite::Result<Option<(Vec<AnalyticsGroup>, Vec<HistoryRecord>)>> {
+    conn.execute_batch("BEGIN DEFERRED")?;
+    let result = (|| {
+        let groups = query_analytics_groups(conn, days, cutoff_ms)?;
+        let tail = match tail_since_ms {
+            Some(since) => query_analytics_tail(conn, days, cutoff_ms, since, tail_limit)?,
+            None => Some(Vec::new()),
+        };
+        Ok::<_, rusqlite::Error>(tail.map(|tail| (groups, tail)))
+    })();
+    let _ = conn.execute_batch("ROLLBACK");
+    result
 }
 
 fn query_recent(conn: &Connection, days: u64) -> rusqlite::Result<Vec<HistoryRecord>> {
@@ -4063,6 +4308,44 @@ mod tests {
     }
 
     #[test]
+    fn analytics_snapshot_groups_and_tail_are_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        let now = now_ms();
+        let records: Vec<HistoryRecord> = [
+            (now - 60_000, 200, 10, 5),
+            (now - 50_000, 200, 20, 5),
+            (now - 40_000, 429, 30, 0),
+            (now - 10 * 86_400_000, 200, 40, 5),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(seq, (ts, status, prompt, completion))| {
+            HistoryRecord::from_entry(&entry(*ts, *status, *prompt, *completion), seq as u64, 7)
+        })
+        .collect();
+        let (inserted, _, _) = import_history_rows(dir.path(), &records, false).unwrap();
+        assert_eq!(inserted, 4);
+        let (groups, tail) = writer
+            .analytics_snapshot(36_500, None, Some(now - 120_000), 100)
+            .expect("sqlite snapshot");
+        assert_eq!(groups.iter().map(|g| g.requests).sum::<u64>(), 4);
+        assert_eq!(groups.iter().map(|g| g.prompt_tokens).sum::<u64>(), 100);
+        assert_eq!(groups.iter().map(|g| g.completion_tokens).sum::<u64>(), 15);
+        assert!(groups.iter().all(|g| g.provider == "prov" && g.served_model == "prov/deep"));
+        assert_eq!(groups.iter().filter(|g| g.status == 429).map(|g| g.requests).sum::<u64>(), 1);
+        assert_eq!(tail.len(), 3);
+        let cutoff = now - 86_400_000;
+        let (groups, _) = writer
+            .analytics_snapshot(36_500, Some(cutoff), None, 0)
+            .expect("sqlite snapshot");
+        assert_eq!(groups.iter().map(|g| g.requests).sum::<u64>(), 3);
+        assert!(writer
+            .analytics_snapshot(36_500, None, Some(now - 120_000), 2)
+            .is_none());
+    }
+
+    #[test]
     fn entry_to_entry_round_trip() {
         let original = entry(1_765_000_000_000, 200, 10, 20);
         let back = HistoryRecord::from_entry(&original, 7, 42).to_entry();
@@ -4521,6 +4804,60 @@ mod tests {
         // Audit still persists (legacy append) in fallback mode.
         w.record_audit(&audit_entry(now_ms(), "auth.login", true));
         assert_eq!(w.audit_recent(10).len(), 1);
+    }
+
+
+    #[test]
+    fn malformed_sqlite_history_is_quarantined_and_restarts_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        w.record(&entry(now_ms(), 200, 3, 4));
+        w.flush();
+        drop(w);
+        let db = dir.path().join(DB_FILE);
+        let mut bytes = std::fs::read(&db).unwrap();
+        assert!(bytes.len() > 4096);
+        bytes.truncate(4096);
+        std::fs::write(&db, &bytes).unwrap();
+        for suffix in ["-wal", "-shm"] {
+            let _ = std::fs::remove_file(dir.path().join(format!("{DB_FILE}{suffix}")));
+        }
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w.backend(), Backend::Sqlite);
+        assert!(std::fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt-")));
+        w.record(&entry(now_ms(), 200, 5, 6));
+        w.flush();
+        assert_eq!(w.recent(2).len(), 1);
+    }
+
+    #[test]
+    fn foreign_schema_history_is_quarantined_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let conn = Connection::open(dir.path().join(DB_FILE)).unwrap();
+            conn.execute_batch("CREATE TABLE someone_elses (id INTEGER); INSERT INTO someone_elses VALUES (1);")
+                .unwrap();
+        }
+        let w = HistoryWriter::start(dir.path().to_path_buf(), 30);
+        assert_eq!(w.backend(), Backend::Sqlite);
+        assert!(std::fs::read_dir(dir.path()).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".corrupt-")));
+        let conn = Connection::open(dir.path().join(DB_FILE)).unwrap();
+        let foreign: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='someone_elses'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(foreign, 0);
     }
 
     #[test]

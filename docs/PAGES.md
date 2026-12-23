@@ -21,7 +21,7 @@ planned/removed IA, not the shipped dashboard, and was corrected
 | `home` | Gateway status, quick start, connected-provider topology, recent requests |
 | `endpoints` | Served endpoints, local server, per-endpoint model counts, custom system prompt, CLI-code tab |
 | `apikeys` | API Manager: client key CRUD + rotate, filters, usage columns |
-| `providers` | Provider connections + 352-entry catalog, batch test, detail view, model sync |
+| `providers` | Provider connections + 364-entry catalog, batch test, detail view, model sync |
 | `proxies` | Egress proxy pool |
 | `combos`, `combostudio` | Combo builder and live routing view |
 | `compression` | Compression modes/engines/settings (upstream context routes alias here) |
