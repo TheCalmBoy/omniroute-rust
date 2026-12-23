@@ -2002,9 +2002,7 @@ pub(crate) fn credential_assignment_at(
         }) {
             return Some(attr_assignment(attrs[at].0.clone(), at));
         }
-        let Some(context_name) = context_name else {
-            return None;
-        };
+        let context_name = context_name?;
         if self_closing {
             return None;
         }

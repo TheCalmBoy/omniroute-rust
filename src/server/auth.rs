@@ -844,7 +844,7 @@ impl CredentialProof {
     /// between the recheck and the write (store writers reenter
     /// the gate on the same thread). `None` = stale proof; the
     /// writer must not run and the caller answers 401.
-    pub fn acquire_writer_gate(
+    pub(crate) fn acquire_writer_gate(
         &self,
         state: &Arc<AppState>,
     ) -> Option<crate::server::backup::RestoreWriterGuard> {

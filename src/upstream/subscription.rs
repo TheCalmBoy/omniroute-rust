@@ -226,6 +226,7 @@ pub async fn execute(
 /// [`execute`] drawing each dispatch — including the refresh retry after a
 /// 401 — from the caller's per-request attempt budget, so a sibling fan-out
 /// cannot double its upstream calls through token refreshes.
+#[allow(clippy::result_large_err)]
 pub async fn execute_with_budget(
     state: &Arc<AppState>, provider: &str, connection_id: &str, model: &str,
     base_url: &str, body: Value, budget: &crate::router::combo::AttemptBudget,
