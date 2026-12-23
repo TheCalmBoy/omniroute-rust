@@ -282,6 +282,15 @@ enum TryResult {
     ),
     /// try the next candidate with this failure
     Next(ApiError),
+    /// Pre-dispatch local failure (OAuth refresh, build/missing
+    /// base, subscription setup, egress resolution, deadline,
+    /// attempt budget, refresh-after-401): the upstream never
+    /// produced a verdict for this attempt, so it must never
+    /// overwrite a dispatched sibling verdict — above all a
+    /// quota 429 with its Retry-After (BLOCK8; search and
+    /// passthrough already treat these as local). It may still
+    /// rotate to a sibling account/candidate that can serve.
+    Local(ApiError),
     /// free-lane quota 429 with its Retry-After (ms): the credential pool
     /// loop cools this credential and retries the same candidate on a sibling
     FreeQuota(ApiError, u128),
@@ -3260,7 +3269,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                         // A live stream (usage == None) has not succeeded yet:
                         // its outcome is recorded by the pump at stream end,
                         // not at headers.
-                        if !matches!(out, TryResult::Responded(_, None, _)) {
+                        if !matches!(out, TryResult::Responded(_, None, _) | TryResult::Local(_)) {
                             state.selection.record_outcome_for_model(
                                 &cand.provider,
                                 &cand.model,
@@ -3304,14 +3313,29 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             intra_quota_seen |=
                                 terminal_quota_lane_verdict(&cand.provider, err);
                         }
-                        let Some(err) = quota_refusal(&out) else {
-                            break {
-                                let lane_id = combo::lane_id_for(
-                                    &account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
-                                    &account.as_ref().map(|a| a.circuit_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
-                                    None,
-                                );
-                                AttemptOutcome::Dispatched(
+                        // BLOCK8: B failed before dispatch (OAuth
+                        // refresh, build/missing base, subscription
+                        // setup, egress, deadline, refresh-after-401).
+                        // No upstream verdict, no cooldown, and A's
+                        // dispatched verdict — quota 429 + Retry-After
+                        // above all — is never overwritten; rotate to
+                        // a sibling that may still serve.
+                        if is_local_result(&out) {
+                            let terminal = match &out {
+                                TryResult::Local(error) | TryResult::Next(error) => {
+                                    is_terminal_local(error)
+                                }
+                                _ => false,
+                            };
+                            accounts_left = accounts_left.saturating_sub(1);
+                            let lane_id = combo::lane_id_for(
+                                &account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                &account.as_ref().map(|a| a.circuit_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                None,
+                            );
+                            let folded = fold_last_try(
+                                last_try.take(),
+                                (
                                     account,
                                     out,
                                     Some(combined_selection_reason(
@@ -3319,6 +3343,43 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                                         selection_reason.as_str(),
                                     )),
                                     lane_id,
+                                ),
+                                &cand.provider,
+                            );
+                            if terminal
+                                || accounts_left == 0
+                                || attempt_budget.exhausted()
+                                || Instant::now() >= deadline
+                            {
+                                break AttemptOutcome::Dispatched(
+                                    folded.0, folded.1, folded.2, folded.3,
+                                );
+                            }
+                            last_try = Some(folded);
+                            continue;
+                        }
+                        let Some(err) = quota_refusal(&out) else {
+                            break {
+                                let lane_id = combo::lane_id_for(
+                                    &account.as_ref().map(|a| a.quota_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                    &account.as_ref().map(|a| a.circuit_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
+                                    None,
+                                );
+                                let folded = fold_last_try(
+                                    last_try.take(),
+                                    (
+                                        account,
+                                        out,
+                                        Some(combined_selection_reason(
+                                            cand.decision_reason.as_deref(),
+                                            selection_reason.as_str(),
+                                        )),
+                                        lane_id,
+                                    ),
+                                    &cand.provider,
+                                );
+                                AttemptOutcome::Dispatched(
+                                    folded.0, folded.1, folded.2, folded.3,
                                 )
                             };
                         };
@@ -3352,14 +3413,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                                     &account.as_ref().map(|a| a.circuit_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
                                     None,
                                 );
+                                let folded = fold_last_try(
+                                    last_try.take(),
+                                    (
+                                        account,
+                                        out,
+                                        Some(combined_selection_reason(
+                                            cand.decision_reason.as_deref(),
+                                            selection_reason.as_str(),
+                                        )),
+                                        lane_id,
+                                    ),
+                                    &cand.provider,
+                                );
                                 AttemptOutcome::Dispatched(
-                                    account,
-                                    out,
-                                    Some(combined_selection_reason(
-                                        cand.decision_reason.as_deref(),
-                                        selection_reason.as_str(),
-                                    )),
-                                    lane_id,
+                                    folded.0, folded.1, folded.2, folded.3,
                                 )
                             };
                         }
@@ -3441,14 +3509,21 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                                     &account.as_ref().map(|a| a.circuit_key(&cand.provider)).unwrap_or_else(|| cand.provider.clone()),
                                     None,
                                 );
+                                let folded = fold_last_try(
+                                    last_try.take(),
+                                    (
+                                        account,
+                                        out,
+                                        Some(combined_selection_reason(
+                                            cand.decision_reason.as_deref(),
+                                            selection_reason.as_str(),
+                                        )),
+                                        lane_id,
+                                    ),
+                                    &cand.provider,
+                                );
                                 AttemptOutcome::Dispatched(
-                                    account,
-                                    out,
-                                    Some(combined_selection_reason(
-                                        cand.decision_reason.as_deref(),
-                                        selection_reason.as_str(),
-                                    )),
-                                    lane_id,
+                                    folded.0, folded.1, folded.2, folded.3,
                                 )
                             };
                         }
@@ -3465,14 +3540,18 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             .unwrap_or_else(|| cand.provider.clone()),
                         None,
                     );
-                    last_try = Some((
-                        account,
-                        result,
-                        Some(combined_selection_reason(
-                            cand.decision_reason.as_deref(),
-                            selection_reason.as_str(),
-                        )),
-                        lane_id,
+                    last_try = Some(fold_last_try(
+                        last_try.take(),
+                        (
+                            account,
+                            result,
+                            Some(combined_selection_reason(
+                                cand.decision_reason.as_deref(),
+                                selection_reason.as_str(),
+                            )),
+                            lane_id,
+                        ),
+                        &cand.provider,
                     ));
                 };
                 outcome
@@ -3571,7 +3650,11 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
             // did, via `last_try`): chain exhaustion must pass the upstream
             // verdict through instead of reporting a synthetic 503, which is
             // reserved for chains where nothing could be dispatched at all.
-            dispatched_any = true;
+            // A purely local failure dispatched nothing: it must not
+            // mask an earlier quota gate's 429 + Retry-After.
+            if !matches!(result, TryResult::Local(_)) {
+                dispatched_any = true;
+            }
             if selection_reason.is_some() {
                 last_selection_reason = selection_reason.clone();
             }
@@ -3775,6 +3858,33 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
                             "combo failover_on_429 is off; returning the 429 instead of trying the next candidate"
                         );
                         break 'passes;
+                    }
+                    continue;
+                }
+                TryResult::Local(err) => {
+                    // BLOCK8: B never dispatched. No cooldown, no
+                    // quota flag, and an earlier candidate's quota
+                    // verdict (429 / terminal-quota 402/403, with
+                    // its Retry-After signal already recorded)
+                    // stands untouched; the chain keeps walking to
+                    // a candidate that may still serve. With no
+                    // prior quota verdict the local error is kept
+                    // as a lane so it can name the terminal.
+                    tracing::warn!(
+                        provider = %cand.provider, model = %cand.model,
+                        status = err.status, code = %err.code,
+                        "candidate failed before dispatch; falling back"
+                    );
+                    let prior_quota = lanes
+                        .iter()
+                        .any(|(provider, error)| is_quota_verdict(provider, error));
+                    if !prior_quota {
+                        lanes.push((cand.provider.clone(), err.clone()));
+                        last_err = Some(err);
+                    }
+                    // Nothing dispatched: refund the rate slot.
+                    if let Some(permit) = rate_permit.take() {
+                        permit.refund(&state.rate);
                     }
                     continue;
                 }
@@ -4238,7 +4348,7 @@ pub async fn handle_chat(state: Arc<AppState>, mut req: ChatRequest) -> axum::re
     if retry_after_ms > 0 {
         // Seconds-remaining hint so clients wait out a cooldown/open breaker
         // instead of treating the combo failure as permanent.
-        let secs = ((retry_after_ms + 999) / 1000).max(1);
+        let secs = (retry_after_ms.div_ceil(1000)).max(1);
         if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
             resp.headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, hv);
@@ -5123,6 +5233,81 @@ fn last_try_or_undispatchable(
     }
 }
 
+/// A dispatched quota verdict: a 429 (rate-limit or quota) or a
+/// terminal-quota 402/403. This is the verdict a later local
+/// failure must never discard, Retry-After included.
+fn is_quota_verdict(provider: &str, error: &ApiError) -> bool {
+    error.status == 429 || terminal_quota_lane_verdict(provider, error)
+}
+
+/// Whether this attempt produced no upstream verdict: a
+/// pre-dispatch local failure, or a pinned-egress transport
+/// failure (the tunnel died before the upstream saw the
+/// request; the free lane already rotates/refunds on it).
+fn is_local_result(result: &TryResult) -> bool {
+    match result {
+        TryResult::Local(_) => true,
+        TryResult::Next(error) => {
+            error.code == crate::upstream::egress::EGRESS_ERROR_CODE
+        }
+        _ => false,
+    }
+}
+
+/// Local failures after which no sibling can dispatch either:
+/// the request deadline or the global attempt budget is spent.
+fn is_terminal_local(error: &ApiError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "attempt_budget_exhausted" | "combo_deadline_exceeded"
+    )
+}
+
+/// BLOCK8 choke for sibling rotation: fold one attempt into the
+/// candidate's kept verdict. A local B never overwrites a
+/// dispatched A (quota 429 + Retry-After above all); between
+/// two quota verdicts the earliest Retry-After wins (unknown
+/// wait never beats a known one, ties keep the first verdict);
+/// a dispatched B verdict otherwise stands, and a local B only
+/// fills an empty or purely-local slot.
+fn fold_last_try(prior: Option<LastTry>, next: LastTry, provider: &str) -> LastTry {
+    let Some(prior) = prior else { return next };
+    if is_local_result(&next.1) {
+        return if is_local_result(&prior.1) { next } else { prior };
+    }
+    if let (TryResult::Next(prior_err), TryResult::Next(next_err)) = (&prior.1, &next.1) {
+        if is_quota_verdict(provider, prior_err) && is_quota_verdict(provider, next_err) {
+            let prior_wait = error_retry_after(prior_err).map(|d| d.as_millis() as u64);
+            let next_wait = error_retry_after(next_err).map(|d| d.as_millis() as u64);
+            let next_sooner = match (prior_wait, next_wait) {
+                (Some(prior_ms), Some(next_ms)) => next_ms < prior_ms,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            return if next_sooner { next } else { prior };
+        }
+    }
+    next
+}
+
+/// Earliest free-lane quota verdict: a later credential's 429
+/// only replaces the kept one when its Retry-After is sooner
+/// (unknown wait never beats a known one).
+fn merge_free_quota(
+    prior: Option<(ApiError, u128)>,
+    error: ApiError,
+    retry_after_ms: u128,
+) -> (ApiError, u128) {
+    match prior {
+        Some((prior_error, prior_ms))
+            if prior_ms > 0 && (retry_after_ms == 0 || prior_ms <= retry_after_ms) =>
+        {
+            (prior_error, prior_ms)
+        }
+        _ => (error, retry_after_ms),
+    }
+}
+
 /// Next queue slice to sleep, or `None` once the queue window is spent.
 fn quota_slice_after(waited_ms: u64, queue_wait_ms: u64) -> Option<u64> {
     if waited_ms >= queue_wait_ms {
@@ -5758,6 +5943,10 @@ async fn try_free_lane_candidate(
     // A tunnel failure is retried on the next proxy exit, not reported as a
     // quota/deadline verdict; keep the last one in case the whole pool fails.
     let mut last_egress_error: Option<ApiError> = None;
+    // Last pre-dispatch local failure (build/missing base,
+    // egress resolution, deadline): rotates like egress and
+    // never discards a tried quota 429 (BLOCK8).
+    let mut last_local_error: Option<ApiError> = None;
     // Last quota verdict, returned when the global attempt budget runs out
     // mid-rotation: the cap must stop the fan-out without inventing a new
     // verdict or losing the upstream's own.
@@ -5770,9 +5959,10 @@ async fn try_free_lane_candidate(
     let mut last_bucket: Option<String> = None;
     loop {
         if attempt_budget.exhausted() {
-            let fallback = match last_egress_error.take() {
-                Some(error) => TryResult::Next(error),
-                None => TryResult::Next(attempt_budget_error()),
+            let fallback = match (last_egress_error.take(), last_local_error.take()) {
+                (Some(error), _) => TryResult::Next(error),
+                (None, Some(error)) => TryResult::Local(error),
+                (None, None) => TryResult::Local(attempt_budget_error()),
             };
             return (
                 last_account,
@@ -5926,9 +6116,24 @@ async fn try_free_lane_candidate(
                                                 result = 429,
                                                 "opencode free lane: warm session was refused too; treating this as quota exhaustion"
                                             );
-                                            error = next_error;
-                                            retry_after_ms = next_retry;
+                                            let merged = merge_free_quota(
+                                                Some((error, retry_after_ms)),
+                                                next_error,
+                                                next_retry,
+                                            );
+                                            error = merged.0;
+                                            retry_after_ms = merged.1;
                                             lane_session = warm;
+                                        }
+                                        // BLOCK8: warm retry failed before
+                                        // dispatch; A's quota 429 stands.
+                                        TryResult::Local(_) => {
+                                            return (
+                                                retry_account,
+                                                TryResult::FreeQuota(error, retry_after_ms),
+                                                last_bucket,
+                                                quota_proven,
+                                            )
                                         }
                                         other => return (retry_account, other, last_bucket, quota_proven),
                                     }
@@ -5966,7 +6171,11 @@ async fn try_free_lane_candidate(
                                 "opencode free lane: low-usage 429 — suspected session admission rather than quota exhaustion; short cooldown only"
                             );
                         }
-                        last_free_quota = Some((error.clone(), retry_after_ms));
+                        last_free_quota = Some(merge_free_quota(
+                            last_free_quota.take(),
+                            error.clone(),
+                            retry_after_ms,
+                        ));
                         tried.push(credential.bucket);
                         if outcome.egress_learned {
                             // A second account of the same model failed inside
@@ -6015,6 +6224,27 @@ async fn try_free_lane_candidate(
                         last_egress_error = Some(error);
                         continue;
                     }
+                    TryResult::Local(error) => {
+                        // BLOCK8: B failed before dispatch; refund
+                        // and rotate like egress. A tried quota
+                        // 429 is preserved by every terminal below
+                        // (`free_lane_terminal`), never overwritten.
+                        budget::refund(&credential.bucket);
+                        tried.push(credential.bucket.clone());
+                        if is_terminal_local(&error) {
+                            return (
+                                credential.account,
+                                free_lane_terminal(
+                                    last_free_quota.take(),
+                                    TryResult::Local(error),
+                                ),
+                                Some(credential.bucket.clone()),
+                                quota_proven,
+                            );
+                        }
+                        last_local_error = Some(error);
+                        continue;
+                    }
                     other => return (credential.account, other, Some(credential.bucket.clone()), quota_proven),
                 }
             }
@@ -6053,6 +6283,9 @@ async fn try_free_lane_candidate(
                         "opencode free lane: every attempted proxy exit failed; reporting the last egress error"
                     );
                     return (last_account, TryResult::Next(error), last_bucket, quota_proven);
+                }
+                if let Some(error) = last_local_error.take() {
+                    return (last_account, TryResult::Local(error), last_bucket, quota_proven);
                 }
                 // Egress scope was already logged once when it was learned; a
                 // combo holding many free ids would otherwise repeat the same
@@ -6134,9 +6367,20 @@ async fn try_free_lane_candidate(
                                     &warm,
                                 );
                                 last_account = account.or(last_account);
-                                if probe_quota.is_none() {
-                                    probe_quota = Some((error, retry_after_ms));
-                                }
+                                probe_quota = Some(merge_free_quota(
+                                    probe_quota.take(),
+                                    error,
+                                    retry_after_ms,
+                                ));
+                                continue;
+                            }
+                            Some((account, TryResult::Local(_))) => {
+                                // Probe failed before dispatch: the
+                                // warm session is not proven dead, and
+                                // any probe quota verdict stands.
+                                budget::refund(&probe_credential.bucket);
+                                drop(probe_guard);
+                                last_account = account.or(last_account);
                                 continue;
                             }
                             Some((account, TryResult::Next(_))) => {
@@ -7416,7 +7660,7 @@ async fn try_candidate(
     if let Some(e) =
         unsupported_param_for_wire(req.inbound_format, wire_format, &cand.provider, &req.body)
     {
-        return TryResult::Next(e);
+        return TryResult::Local(e);
     }
     // The anonymous lane only answers a streaming, agent-shaped body
     // (`stream: true` + the official prompt and `read` tool) — see
@@ -7593,7 +7837,7 @@ async fn try_candidate(
                             configured_key = oauth_token.clone();
                             oauth_connection_id = Some(conn.id.clone());
                         }
-                        Err(e) => return TryResult::Next(e),
+                        Err(e) => return TryResult::Local(e),
                     }
                 }
             }
@@ -7670,7 +7914,7 @@ async fn try_candidate(
         },
     ) {
         Ok(v) => v,
-        Err(e) => return TryResult::Next(e),
+        Err(e) => return TryResult::Local(e),
     };
     // The free tier moved off `/zen/v1`: only the zero-cost lane is re-homed
     // onto the inference surface, then the 2.1 client's family route. Both
@@ -7725,7 +7969,7 @@ async fn try_candidate(
         .unwrap_or_default();
     let dispatched = if crate::oauth::is_subscription_provider(&cand.provider) {
         let Some(account) = &account else {
-            return TryResult::Next(ApiError::new(
+            return TryResult::Local(ApiError::new(
                 401,
                 "Add an OAuth account for this subscription provider",
             ));
@@ -7748,7 +7992,8 @@ async fn try_candidate(
         .await
         {
             Ok(response) => Ok(response),
-            Err(error) => return TryResult::Next(error),
+            Err(failure) if failure.local => return TryResult::Local(failure.error),
+            Err(failure) => return TryResult::Next(failure.error),
         }
     } else {
         // The egress must be resolved before dispatch: a pinned proxy that cannot
@@ -7781,13 +8026,13 @@ async fn try_candidate(
                 headers.clone(),
             ) {
                 Ok(v) => v,
-                Err(e) => return TryResult::Next(e),
+                Err(e) => return TryResult::Local(e),
             };
             // The slot is taken here, at the wire: local refusals above
             // (translation, egress resolution) never dispatched and must not
             // consume the cap or inflate the terminal attempt count.
             if !ctx.attempt_budget.try_take() {
-                return TryResult::Next(attempt_budget_error());
+                return TryResult::Local(attempt_budget_error());
             }
             // Clip the attempt to the request deadline, and cap
             // time-to-headers for a streaming request at the readiness
@@ -7798,10 +8043,12 @@ async fn try_candidate(
                 .saturating_duration_since(Instant::now())
                 .as_millis() as u64;
             if remaining_ms == 0 {
-                return TryResult::Next(ApiError::new(
+                let mut error = ApiError::new(
                     504,
                     "combo deadline exceeded before dispatch",
-                ));
+                );
+                error.code = "combo_deadline_exceeded".to_string();
+                return TryResult::Local(error);
             }
             let ttfb_cap_ms = if want_stream {
                 let readiness_max = state
@@ -7873,7 +8120,7 @@ async fn try_candidate(
                             attempt += 1;
                             continue;
                         }
-                        Err(e) => return TryResult::Next(e),
+                        Err(e) => return TryResult::Local(e),
                     }
                 }
             }
@@ -10701,6 +10948,150 @@ mod tests {
                 TryResult::Next(error) => assert_eq!(error.status, 503, "{label}"),
                 _ => panic!("{label}: fallback stands without a tried quota"),
             }
+        }
+    }
+
+    #[test]
+    fn block8_local_b_never_discards_quota_a_matrix() {
+        // A = dispatched quota 429 (Retry-After 120s). B = every
+        // pre-dispatch local failure class. The fold choke must
+        // keep A, its lane and its Retry-After in every cell.
+        let quota_try = |wait_ms: Option<u64>, lane: &str| {
+            let mut error = ApiError::new(429, "insufficient_quota: quota exhausted");
+            error.code = "insufficient_quota".to_string();
+            error.rate_limit = wait_ms.map(|ms| {
+                crate::router::ratelimit::RateLimitSignal {
+                    retry_after_ms: Some(ms),
+                    source: "retry-after".to_string(),
+                    ..Default::default()
+                }
+            });
+            (None, TryResult::Next(error), None, lane.to_string())
+        };
+        let local_b = |label: &str| {
+            let (status, code) = match label {
+                "oauth-refresh" => (401, crate::oauth::REFRESH_ERROR_CODE),
+                "refresh-after-401" => (401, crate::oauth::REFRESH_ERROR_CODE),
+                "build" => (500, "internal_error"),
+                "missing-base" => (500, "internal_error"),
+                "subscription" => (401, "invalid_api_key"),
+                "egress" => (503, crate::upstream::egress::EGRESS_ERROR_CODE),
+                "deadline" => (504, "combo_deadline_exceeded"),
+                "attempt-budget" => (503, "attempt_budget_exhausted"),
+                "unsupported" => (400, "unsupported_parameter"),
+                _ => unreachable!(),
+            };
+            let mut error = ApiError::new(status, label);
+            error.code = code.to_string();
+            (None, TryResult::Local(error), None, "lane-b".to_string())
+        };
+        for label in [
+            "oauth-refresh",
+            "refresh-after-401",
+            "build",
+            "missing-base",
+            "subscription",
+            "egress",
+            "deadline",
+            "attempt-budget",
+            "unsupported",
+        ] {
+            let folded = fold_last_try(
+                Some(quota_try(Some(120_000), "lane-a")),
+                local_b(label),
+                "alpha",
+            );
+            match folded.1 {
+                TryResult::Next(error) => {
+                    assert_eq!(error.status, 429, "{label}: A quota stands");
+                    assert_eq!(
+                        error.rate_limit.and_then(|s| s.retry_after_ms),
+                        Some(120_000),
+                        "{label}: Retry-After survives"
+                    );
+                }
+                _ => panic!("{label}: local B discarded quota A"),
+            }
+            assert_eq!(folded.3, "lane-a", "{label}");
+            // No prior verdict: the local error itself stands.
+            let folded = fold_last_try(None, local_b(label), "alpha");
+            assert!(matches!(folded.1, TryResult::Local(_)), "{label}");
+        }
+        // Pinned-egress transport failure is local for folding.
+        let mut egress = ApiError::new(502, "tunnel failed");
+        egress.code = crate::upstream::egress::EGRESS_ERROR_CODE.to_string();
+        let folded = fold_last_try(
+            Some(quota_try(Some(120_000), "lane-a")),
+            (None, TryResult::Next(egress), None, "lane-b".to_string()),
+            "alpha",
+        );
+        assert_eq!(folded.3, "lane-a");
+        // Earliest quota Retry-After wins in either order;
+        // unknown wait never beats a known one.
+        for (a_wait, b_wait, expected_lane) in [
+            (Some(120_000), Some(30_000), "lane-b"),
+            (Some(30_000), Some(120_000), "lane-a"),
+            (None, Some(30_000), "lane-b"),
+            (Some(30_000), None, "lane-a"),
+            (Some(30_000), Some(30_000), "lane-a"),
+        ] {
+            let folded = fold_last_try(
+                Some(quota_try(a_wait, "lane-a")),
+                quota_try(b_wait, "lane-b"),
+                "alpha",
+            );
+            assert_eq!(folded.3, expected_lane, "{a_wait:?} vs {b_wait:?}");
+        }
+        // A dispatched B verdict still stands over quota A;
+        // a local B never overwrites a dispatched B either.
+        let dispatched_b = (
+            None,
+            TryResult::Next(ApiError::new(500, "upstream 500")),
+            None,
+            "lane-b".to_string(),
+        );
+        let folded = fold_last_try(
+            Some(quota_try(Some(120_000), "lane-a")),
+            dispatched_b,
+            "alpha",
+        );
+        assert_eq!(folded.3, "lane-b", "dispatched B stands");
+        let folded = fold_last_try(Some(folded), local_b("egress"), "alpha");
+        assert_eq!(folded.3, "lane-b", "local never overwrites dispatched");
+        // Terminal-local classification: only deadline/budget.
+        for (code, expected) in [
+            ("combo_deadline_exceeded", true),
+            ("attempt_budget_exhausted", true),
+            (crate::oauth::REFRESH_ERROR_CODE, false),
+            (crate::upstream::egress::EGRESS_ERROR_CODE, false),
+        ] {
+            let mut error = ApiError::new(503, code);
+            error.code = code.to_string();
+            assert_eq!(is_terminal_local(&error), expected, "{code}");
+        }
+        // Free lane: earliest quota merge + Local fallback.
+        for (prior_ms, next_ms, expected_ms) in [
+            (120_000u128, 30_000u128, 30_000u128),
+            (30_000, 120_000, 30_000),
+            (0, 30_000, 30_000),
+            (30_000, 0, 30_000),
+        ] {
+            let merged = merge_free_quota(
+                Some((ApiError::new(429, "a"), prior_ms)),
+                ApiError::new(429, "b"),
+                next_ms,
+            );
+            assert_eq!(merged.1, expected_ms, "{prior_ms} vs {next_ms}");
+        }
+        match free_lane_terminal(
+            Some((ApiError::new(429, "free quota"), 120_000)),
+            TryResult::Local(ApiError::new(500, "missing base")),
+        ) {
+            TryResult::FreeQuota(error, retry_after_ms) => {
+                assert_eq!(error.status, 429);
+                assert_eq!(retry_after_ms, 120_000);
+            }
+            _ => panic!("free quota must survive local B"),
         }
     }
 

@@ -217,7 +217,7 @@ fn quota_denied_response(
     err.code = code.to_string();
     err.etype = "rate_limit_error".to_string();
     let mut resp: axum::response::Response = err.into();
-    let secs = ((earliest_wait_ms + 999) / 1000).max(1);
+    let secs = earliest_wait_ms.div_ceil(1000).max(1);
     if let Ok(hv) = axum::http::HeaderValue::from_str(&secs.to_string()) {
         resp.headers_mut().insert(axum::http::header::RETRY_AFTER, hv);
     }
@@ -239,22 +239,47 @@ fn passthrough_retry_after(status: u16, upstream: Option<std::time::Duration>) -
     }
 }
 
-/// BLOCK7: a quota 429 already answered by sibling A in a
-/// passthrough replay chain. B's pre-dispatch terminal reason
-/// (admission exhausted/saturated, no credential/base, OAuth
-/// or egress local failure) must not discard it: the terminal
-/// answer stays 429 `quota_exhausted` carrying the earliest
+/// BLOCK7/8: a quota verdict already answered by sibling A in
+/// a passthrough replay chain — 429, 402, or a quota-classified
+/// 403. B's pre-dispatch terminal reason (admission
+/// exhausted/saturated, no credential/base, OAuth or egress
+/// local failure) must not discard it: the terminal answer
+/// keeps A's status as `quota_exhausted` carrying the earliest
 /// known Retry-After. A dispatched B verdict (200/500/…) still
 /// stands — this only outranks local refusals.
 #[derive(Clone)]
 struct PriorQuota {
     provider: String,
+    status: u16,
     retry_after_ms: Option<u64>,
+}
+
+/// Whether a passthrough sibling verdict is a quota verdict
+/// worth carrying: 429 and 402 by status, 403 only when its
+/// body carries a terminal-quota code/phrase (a bare 403 is a
+/// permission refusal, never quota).
+fn passthrough_quota_verdict(status: u16, body_text: &str) -> bool {
+    match status {
+        429 | 402 => true,
+        403 => {
+            let body_json = serde_json::from_str::<Value>(body_text).ok();
+            let error = crate::upstream::executor::upstream_error_with_text(
+                status,
+                body_json,
+                Some(body_text),
+            );
+            crate::errors::has_terminal_quota_text(&error.message)
+                || crate::errors::has_terminal_quota_code(&error.code, &error.etype)
+                || crate::errors::has_terminal_quota_text(body_text)
+        }
+        _ => false,
+    }
 }
 
 fn merge_prior_quota(
     prior: Option<PriorQuota>,
     provider: &str,
+    status: u16,
     retry_after: Option<std::time::Duration>,
 ) -> PriorQuota {
     let retry_after_ms = retry_after
@@ -271,6 +296,7 @@ fn merge_prior_quota(
         }
         None => PriorQuota {
             provider: provider.to_string(),
+            status,
             retry_after_ms,
         },
     }
@@ -287,14 +313,18 @@ fn prior_quota_response(
         .min()
         .unwrap_or(1_000);
     let mut error = ApiError::new(
-        429,
+        prior.status,
         format!(
-            "quota exhausted: provider '{}' returned 429",
-            prior.provider
+            "quota exhausted: provider '{}' returned {}",
+            prior.provider, prior.status
         ),
     );
     error.code = "quota_exhausted".to_string();
-    error.etype = "rate_limit_error".to_string();
+    error.etype = if prior.status == 429 {
+        "rate_limit_error".to_string()
+    } else {
+        "insufficient_quota".to_string()
+    };
     error.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
         retry_after_ms: Some(wait_ms),
         source: "retry-after".to_string(),
@@ -2045,7 +2075,7 @@ fn search_terminal_error(
             ApiError::new(502, "all search providers failed")
         }
     });
-    if error.status == 429 {
+    if matches!(error.status, 429 | 402 | 403) {
         let existing = error
             .rate_limit
             .as_ref()
@@ -2055,7 +2085,10 @@ fn search_terminal_error(
             (Some(a), Some(b)) => a.min(b),
             (Some(a), None) => a,
             (None, Some(b)) => b,
-            (None, None) => 1_000,
+            // Only a 429 floors to a beat; a 402/403 with no
+            // known wait promises no instant.
+            (None, None) if error.status == 429 => 1_000,
+            (None, None) => return error,
         };
         let signal = error.rate_limit.get_or_insert_with(Default::default);
         signal.retry_after_ms = Some(signal_ms);
@@ -2246,6 +2279,15 @@ async fn execute_search(
                 Ok(r) => r,
                 Err(e) => {
                     permit.release(0, 0);
+                    // Egress resolution/throttle failed before
+                    // dispatch: local, never overwrites a prior
+                    // dispatched (quota) verdict, no cooldown.
+                    if e.code == crate::upstream::egress::EGRESS_ERROR_CODE
+                        || e.code == "egress_throttle"
+                    {
+                        note_search_local_error(&mut last_error, e);
+                        break;
+                    }
                     state.circuits.record_failure(
                         &cand.circuit_key(),
                         FailureKind::Network,
@@ -2322,6 +2364,24 @@ async fn execute_search(
                         cand.provider
                     ),
                 );
+                if status == 402 {
+                    // Payment/quota verdict: unlocks the
+                    // quota-only reserve and carries its
+                    // Retry-After like a 429.
+                    quota_seen = true;
+                    if let Some(signal_ms) = retry_after_ms {
+                        quota_retry_after_ms = Some(
+                            quota_retry_after_ms
+                                .map_or(signal_ms, |known| known.min(signal_ms)),
+                        );
+                        error.rate_limit =
+                            Some(crate::router::ratelimit::RateLimitSignal {
+                                retry_after_ms: Some(signal_ms),
+                                source: "retry-after".to_string(),
+                                ..Default::default()
+                            });
+                    }
+                }
                 if status == 429 {
                     quota_seen = true;
                     // No header: the circuit cooldown just recorded
@@ -3714,6 +3774,10 @@ async fn forward_passthrough_attempt(
             | reqwest::Method::PUT
     ) || sub.ends_with("/cancel");
     let Some(entry) = state.registry.get(&provider) else {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 404, Default::default());
         return ApiError::unknown_provider(404, &provider).into_response();
     };
@@ -3789,7 +3853,7 @@ async fn forward_passthrough_attempt(
     };
     let Some(base) = base else {
         if let Some(prior) = &prior_quota {
-            ctx.log(&state, Some(&provider), None, 429, Default::default());
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
             return prior_quota_response(prior, None);
         }
         ctx.log(&state, Some(&provider), None, 500, Default::default());
@@ -3810,7 +3874,7 @@ async fn forward_passthrough_attempt(
             Some(resolved) => resolved,
             None => {
                 if let Some(prior) = &prior_quota {
-                    ctx.log(&state, Some(&provider), None, 429, Default::default());
+                    ctx.log(&state, Some(&provider), None, prior.status, Default::default());
                     return prior_quota_response(prior, None);
                 }
                 ctx.log(&state, Some(&provider), None, 500, Default::default());
@@ -3831,7 +3895,7 @@ async fn forward_passthrough_attempt(
     // is a guaranteed nonsense call against the operator's key.
     if base.contains('{') || base.contains('}') {
         if let Some(prior) = &prior_quota {
-            ctx.log(&state, Some(&provider), None, 429, Default::default());
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
             return prior_quota_response(prior, None);
         }
         ctx.log(&state, Some(&provider), None, 500, Default::default());
@@ -3847,6 +3911,10 @@ async fn forward_passthrough_attempt(
     if (crate::search::SearchKind::for_provider(&provider).is_some() && sub != "search")
         || crate::oauth::is_subscription_provider(&provider)
     {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 400, Default::default());
         return ApiError::unsupported_param(&sub, "non-chat provider").into_response();
     }
@@ -3864,6 +3932,10 @@ async fn forward_passthrough_attempt(
         && !sub.starts_with("files")
         && !gemini_embeddings
     {
+        if let Some(prior) = &prior_quota {
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+            return prior_quota_response(prior, None);
+        }
         ctx.log(&state, Some(&provider), None, 400, Default::default());
         let mut error = ApiError::unsupported_param(&sub, entry.format.as_str());
         error.message = format!(
@@ -3902,6 +3974,10 @@ async fn forward_passthrough_attempt(
                 gemini_embedding_model = Some((model, batch));
             }
             Err(e) => {
+                if let Some(prior) = &prior_quota {
+                    ctx.log(&state, Some(&provider), None, prior.status, Default::default());
+                    return prior_quota_response(prior, None);
+                }
                 ctx.log(&state, Some(&provider), None, e.status, Default::default());
                 return e.into_response();
             }
@@ -3919,7 +3995,7 @@ async fn forward_passthrough_attempt(
         && !entry.is_local
     {
         if let Some(prior) = &prior_quota {
-            ctx.log(&state, Some(&provider), None, 429, Default::default());
+            ctx.log(&state, Some(&provider), None, prior.status, Default::default());
             return prior_quota_response(prior, None);
         }
         ctx.log(&state, Some(&provider), None, 404, Default::default());
@@ -3983,7 +4059,13 @@ async fn forward_passthrough_attempt(
     let permit = match admit_passthrough(&state, &provider, &quota_key, ctx.est_tokens) {
         Ok(permit) => permit,
         Err((retry_after_ms, limit, _quota_exhausted)) => {
-            ctx.log(&state, Some(&provider), account_label, 429, Default::default());
+            ctx.log(
+                &state,
+                Some(&provider),
+                account_label,
+                prior_quota.as_ref().map(|prior| prior.status).unwrap_or(429),
+                Default::default(),
+            );
             // BLOCK7: B exhausted/saturated locally; A's quota
             // verdict names the terminal, earliest wait wins.
             if let Some(prior) = &prior_quota {
@@ -4019,7 +4101,7 @@ async fn forward_passthrough_attempt(
                     Err(e) => {
                         permit.release(0, 0);
                         if let Some(prior) = &prior_quota {
-                            ctx.log(&state, Some(&provider), account_label, 429, Default::default());
+                            ctx.log(&state, Some(&provider), account_label.clone(), prior.status, Default::default());
                             return prior_quota_response(prior, None);
                         }
                         ctx.log(&state, Some(&provider), account_label, e.status, Default::default());
@@ -4044,7 +4126,7 @@ async fn forward_passthrough_attempt(
         Err(e) => {
             permit.release(0, 0);
             if let Some(prior) = &prior_quota {
-                ctx.log(&state, Some(&provider), account_label, 429, Default::default());
+                ctx.log(&state, Some(&provider), account_label.clone(), prior.status, Default::default());
                 return prior_quota_response(prior, None);
             }
             ctx.log(&state, Some(&provider), account_label, e.status, Default::default());
@@ -4106,10 +4188,24 @@ async fn forward_passthrough_attempt(
                 permit.release(0, 0);
                 let mut exclude = exclude;
                 exclude.push(conn_id.clone());
-                // BLOCK7: carry A's quota 429 into the sibling
-                // attempt; B's local terminal must not erase it.
-                let prior_quota = if status.as_u16() == 429 {
-                    Some(merge_prior_quota(prior_quota, &provider, retry_after))
+                // BLOCK7/8: carry A's quota verdict (429, 402,
+                // quota-classified 403) into the sibling attempt;
+                // B's local terminal must not erase it. The 403
+                // body is read capped here — it is discarded on
+                // replay either way — to tell quota from a bare
+                // permission refusal.
+                let body_text = if status.as_u16() == 403 {
+                    r.text_capped(64 * 1024).await.unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let prior_quota = if passthrough_quota_verdict(status.as_u16(), &body_text) {
+                    Some(merge_prior_quota(
+                        prior_quota,
+                        &provider,
+                        status.as_u16(),
+                        retry_after,
+                    ))
                 } else {
                     prior_quota
                 };
@@ -4510,6 +4606,7 @@ mod tests {
         let prior = super::merge_prior_quota(
             None,
             "alpha",
+            429,
             Some(std::time::Duration::from_secs(120)),
         );
         for (label, sooner, expected) in [
@@ -4534,11 +4631,12 @@ mod tests {
         let merged = super::merge_prior_quota(
             Some(prior),
             "alpha",
+            429,
             Some(std::time::Duration::from_secs(30)),
         );
         assert_eq!(merged.retry_after_ms, Some(30_000));
         // Unknown wait floors to a beat, never headerless.
-        let bare = super::merge_prior_quota(None, "alpha", None);
+        let bare = super::merge_prior_quota(None, "alpha", 429, None);
         let resp = super::prior_quota_response(&bare, None);
         assert_eq!(
             resp.headers()
@@ -4546,6 +4644,80 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("1")
         );
+    }
+
+    #[test]
+    fn block8_passthrough_and_search_quota_verdict_matrix() {
+        // Passthrough carry classification: 429/402 by status,
+        // 403 only with a terminal-quota body, bare 403 never.
+        for (status, body, expected) in [
+            (429, "", true),
+            (402, "", true),
+            (402, "payment required", true),
+            (403, r#"{"error":{"code":"insufficient_quota"}}"#, true),
+            (403, r#"{"error":{"message":"credits exhausted"}}"#, true),
+            (403, r#"{"error":{"message":"forbidden"}}"#, false),
+            (403, "", false),
+            (401, r#"{"error":{"code":"insufficient_quota"}}"#, false),
+            (500, "quota exhausted", false),
+        ] {
+            assert_eq!(
+                super::passthrough_quota_verdict(status, body),
+                expected,
+                "{status} {body}"
+            );
+        }
+        // A 402/403 quota verdict keeps its own status over
+        // every B local terminal, earliest Retry-After wins,
+        // and a later sibling only shortens the wait.
+        for status in [402u16, 403] {
+            let prior = super::merge_prior_quota(
+                None,
+                "alpha",
+                status,
+                Some(std::time::Duration::from_secs(120)),
+            );
+            for label in ["oauth", "egress", "no-base", "unsupported", "saturated"] {
+                let resp = super::prior_quota_response(&prior, None);
+                assert_eq!(resp.status(), status, "{label}");
+                assert_eq!(
+                    resp.headers()
+                        .get(axum::http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("120"),
+                    "{label}"
+                );
+            }
+            let merged = super::merge_prior_quota(
+                Some(prior),
+                "beta",
+                429,
+                Some(std::time::Duration::from_secs(30)),
+            );
+            assert_eq!(merged.status, status, "earliest verdict stands");
+            assert_eq!(merged.retry_after_ms, Some(30_000), "earliest wait wins");
+        }
+        // Search: a 402 quota verdict carries the earliest
+        // Retry-After; a bare 403 promises no instant.
+        let mut quota402 = super::ApiError::new(402, "search provider 'a' returned 402");
+        quota402.rate_limit = Some(crate::router::ratelimit::RateLimitSignal {
+            retry_after_ms: Some(120_000),
+            source: "retry-after".to_string(),
+            ..Default::default()
+        });
+        let error = super::search_terminal_error(Some(quota402), false, Some(30_000));
+        assert_eq!(error.status, 402);
+        assert_eq!(
+            error.rate_limit.and_then(|s| s.retry_after_ms),
+            Some(30_000)
+        );
+        let error = super::search_terminal_error(
+            Some(super::ApiError::new(403, "forbidden")),
+            false,
+            None,
+        );
+        assert_eq!(error.status, 403);
+        assert!(error.rate_limit.is_none());
     }
 
     #[test]

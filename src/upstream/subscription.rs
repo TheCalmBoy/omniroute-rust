@@ -169,10 +169,12 @@ pub(crate) async fn dispatch(
     if let Some(key) = exit.throttle_key().map(str::to_string) {
         let max_wait = std::time::Duration::from_millis(state.config.rate_max_wait_ms);
         if !state.wait_egress_slot(&key, max_wait).await {
-            return Err(ApiError::new(
+            let mut error = ApiError::new(
                 429,
                 "egress throttle wait exceeded; retry later",
-            ));
+            );
+            error.code = "egress_throttle".to_string();
+            return Err(error);
         }
     }
     state
@@ -191,6 +193,26 @@ fn bearer_headers(token: &str) -> Vec<(String, String)> {
     vec![("authorization".into(), format!("Bearer {}", token.trim()))]
 }
 
+/// A subscription dispatch failure, split by whether the
+/// upstream produced a verdict. `local` failures (OAuth
+/// refresh, account/token/project setup, egress resolution or
+/// throttle, attempt budget, refresh-after-401) never reached
+/// the inference upstream and must not overwrite a dispatched
+/// sibling verdict; dispatched failures (network, read) stand.
+pub struct SubscriptionFailure {
+    pub error: ApiError,
+    pub local: bool,
+}
+
+impl SubscriptionFailure {
+    fn local(error: ApiError) -> Self {
+        Self { error, local: true }
+    }
+    fn dispatched(error: ApiError) -> Self {
+        Self { error, local: false }
+    }
+}
+
 pub async fn execute(
     state: &Arc<AppState>, provider: &str, connection_id: &str, model: &str,
     base_url: &str, body: Value,
@@ -198,7 +220,7 @@ pub async fn execute(
     execute_with_budget(
         state, provider, connection_id, model, base_url, body,
         &crate::router::combo::AttemptBudget::new(),
-    ).await
+    ).await.map_err(|failure| failure.error)
 }
 
 /// [`execute`] drawing each dispatch — including the refresh retry after a
@@ -207,25 +229,31 @@ pub async fn execute(
 pub async fn execute_with_budget(
     state: &Arc<AppState>, provider: &str, connection_id: &str, model: &str,
     base_url: &str, body: Value, budget: &crate::router::combo::AttemptBudget,
-) -> Result<UpstreamResponse, ApiError> {
-    let mut oauth = state.oauth.credentials(state, connection_id, None).await?;
+) -> Result<UpstreamResponse, SubscriptionFailure> {
+    let mut oauth = state.oauth.credentials(state, connection_id, None).await
+        .map_err(SubscriptionFailure::local)?;
     for attempt in 0..2 {
         let conn = state.provider_connections.get(connection_id)
-            .ok_or_else(|| ApiError::new(401, "OAuth account removed"))?;
+            .ok_or_else(|| SubscriptionFailure::local(
+                ApiError::new(401, "OAuth account removed")))?;
         let mut request = body.clone();
         let base = base_url.trim_end_matches('/');
         if provider == "antigravity" && oauth.project_id.as_deref().filter(|p| !p.trim().is_empty()).is_none()
             && oauth.metadata_str("projectId").is_none() {
-            discover_project(state, connection_id, base, conn.proxy_url.as_deref(), &mut oauth).await?;
+            discover_project(state, connection_id, base, conn.proxy_url.as_deref(), &mut oauth).await
+                .map_err(SubscriptionFailure::local)?;
         }
         let url = if provider == "codex" {
             shape_codex(&mut request, model);
             if base.ends_with("/responses") { base.to_string() } else { format!("{base}/responses") }
         } else {
-            shape_antigravity(&mut request, model, &oauth, connection_id)?;
+            shape_antigravity(&mut request, model, &oauth, connection_id)
+                .map_err(SubscriptionFailure::local)?;
             format!("{base}/v1internal:streamGenerateContent?alt=sse")
         };
-        let token = oauth.access_token.as_deref().filter(|t| !t.trim().is_empty()).ok_or_else(|| ApiError::new(401, "Missing OAuth access token"))?;
+        let token = oauth.access_token.as_deref().filter(|t| !t.trim().is_empty())
+            .ok_or_else(|| SubscriptionFailure::local(
+                ApiError::new(401, "Missing OAuth access token")))?;
         let mut headers = bearer_headers(token);
         headers.push(("content-type".into(), "application/json".into()));
         if provider == "codex" {
@@ -257,9 +285,12 @@ pub async fn execute_with_budget(
             // here spent means the refresh retry has no slot: keep the
             // upstream's 401 verdict instead of inventing a gateway error.
             return Err(if attempt == 0 {
-                ApiError::new(503, "global attempt budget exhausted")
+                let mut error = ApiError::new(503, "global attempt budget exhausted");
+                error.code = "attempt_budget_exhausted".to_string();
+                SubscriptionFailure::local(error)
             } else {
-                ApiError::new(401, "OAuth account rejected; global attempt budget exhausted before refresh retry")
+                SubscriptionFailure::dispatched(ApiError::new(401,
+                    "OAuth account rejected; global attempt budget exhausted before refresh retry"))
             });
         }
         let response = dispatch(
@@ -268,18 +299,28 @@ pub async fn execute_with_budget(
             Some(Bytes::from(request.to_string())),
             state.effective_timeouts().request_ms,
             "Subscription upstream network error",
-        ).await?;
+        ).await.map_err(|error| {
+            if error.code == crate::upstream::egress::EGRESS_ERROR_CODE
+                || error.code == "egress_throttle" {
+                SubscriptionFailure::local(error)
+            } else {
+                SubscriptionFailure::dispatched(error)
+            }
+        })?;
         if response.status().as_u16() == 401 && attempt == 0 {
-            oauth = state.oauth.credentials(state, connection_id, Some(token)).await?;
+            oauth = state.oauth.credentials(state, connection_id, Some(token)).await
+                .map_err(SubscriptionFailure::local)?;
             continue;
         }
         if response.status().is_success() {
             return response.sniff_sse().await
-                .map_err(|_| ApiError::new(502, "Subscription upstream read error"));
+                .map_err(|_| SubscriptionFailure::dispatched(
+                    ApiError::new(502, "Subscription upstream read error")));
         }
         return Ok(response);
     }
-    Err(ApiError::new(401, "OAuth account rejected after refresh"))
+    Err(SubscriptionFailure::dispatched(
+        ApiError::new(401, "OAuth account rejected after refresh")))
 }
 
 /// Discover the authenticated account's live catalog using its native protocol.
