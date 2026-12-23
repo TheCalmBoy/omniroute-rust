@@ -2263,6 +2263,44 @@ pub(crate) fn credential_assignment_at(
         if !credential_shaped_name(&name) {
             return None;
         }
+        // Pair-name field whose value is a plain identifier
+        // naming something non-credential, in structural
+        // context (`<entry key="model">`, `{"key":"theme",…}`):
+        // the value is a label, not a secret. A standalone
+        // `key=<token>` at prose end still masks below.
+        if credential_pair_name_field(&name) {
+            let mut j = i;
+            while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                j += 1;
+            }
+            if matches!(bytes.get(j), Some(b'=' | b':')) {
+                j += 1;
+                while matches!(bytes.get(j), Some(b' ' | b'\t')) {
+                    j += 1;
+                }
+                if let Some((vs, ve, _, after)) = pair_value_span(text, j) {
+                    let value = &text[vs..ve];
+                    let identifier = !value.is_empty()
+                        && value.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || matches!(c, '_' | '-')
+                        })
+                        && !value.chars().any(|c| c.is_ascii_digit());
+                    let mut k = after;
+                    while matches!(bytes.get(k), Some(b' ' | b'\t')) {
+                        k += 1;
+                    }
+                    if identifier
+                        && !credential_shaped_name(value)
+                        && matches!(
+                            bytes.get(k),
+                            Some(b'>' | b',' | b'}' | b']' | b';' | b'&' | b'|')
+                        )
+                    {
+                        return None;
+                    }
+                }
+            }
+        }
     }
     let mut bracket_root = false;
     if !credential_shaped_name(&name) {

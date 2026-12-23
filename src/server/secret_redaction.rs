@@ -1357,7 +1357,7 @@ const PATTERNS: &[Pattern] = &[
         // value; prose followers are stoplisted in `detect`.
         category: "generic",
         kind: "token",
-        regex: r#"(?i)\b(?:token|apikey|api[-_ ]?key)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
+        regex: r#"(?i)\b(?:token|apikey|api[-_ ]?key)(?:\s+|\s*[:=]\s*)["'`]?[<(\[{!#~]*["'`]?(?!(?:bearer|basic|token|apikey|api[-_ ]?key|negotiate|ntlm|hmac|oauth2?|signature|hawk|mac|dpop|aws4-hmac-sha256|digest)(?:\s|[\"'`]|:|=|$))(?!--(?:verbose|help|version|quiet|silent|debug|force|dry-run|output|input|config|model|url|host|port|user|username|password|passwd|token|api-key|secret|auth|header|data|json|format|timeout|retries|insecure|location|fail)\b)(?!-v\b)([A-Za-z0-9_\-.~+/=:]{4,}(?:[!#$%^*?@][A-Za-z0-9_\-.~+/=:]+)*)"#,
         group: 1,
     },
     Pattern {
