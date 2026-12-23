@@ -2517,6 +2517,7 @@ pub(crate) fn mask_embedded_credential_shapes(text: &str) -> String {
                         "authentication" | "authorization" | "authentification"
                             | "required" | "expired" | "invalid" | "missing"
                             | "rotation" | "refresh" | "token" | "tokens"
+                            | "redacted" | "masked" | "placeholder"
                     )
                 {
                     out.push_str(&text[i..token_start]);
@@ -6949,7 +6950,18 @@ mod tests {
             format!("curl -u \\\n  usercanary123:{canary} https://api.example.com"),
         ] {
             assert_masked(&spelling, &[canary, "abcdefghij", "abcde", "usercanary123"]);
-            assert_assignment(&spelling, canary);
+            // Dash-value spellings carry their own token, not
+            // the canary; the grammar must span that token.
+            let token = if spelling.contains(canary) {
+                canary
+            } else if spelling.contains("abcdefghij") {
+                "abcdefghij"
+            } else if spelling.contains("abcdefgh") {
+                "abcdefgh"
+            } else {
+                "abcde"
+            };
+            assert_assignment(&spelling, token);
         }
         // PEM: spaced pure-alpha body and header variants.
         for spelling in [
