@@ -4304,9 +4304,11 @@ async fn dashboard_shell_served() {
     let js = r.text().await.unwrap();
     // the sidebar must be built during boot (regression: it was only built by the
     // language switcher, so a fresh load rendered an empty sidebar).
+    // English-only: chrome labels are plain literals applied at boot,
+    // with no language switcher left to build the sidebar instead.
     assert!(
-        js.contains("const code = 'en'; // English-only"),
-        "boot forces English (no language selector) + builds sidebar"
+        js.contains("const applyChromeLabels = () => {") && !js.contains("setLang"),
+        "boot applies English chrome labels (no language selector) + builds sidebar"
     );
     assert!(js.matches("buildSidebar(").count() >= 2, "buildSidebar defined and called");
     assert!(js.contains("function showLogin"), "login overlay helper");
