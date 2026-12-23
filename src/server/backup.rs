@@ -1679,9 +1679,15 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
             }
             // One credential-family list, shared with redaction
             // seeding (`credential_shaped_name`).
-            if let Some((pair_name, value_key)) = crate::credential_pair(object) {
-                if let Some(slot) = object.get_mut(&value_key) {
-                    mask_credential_value_named(slot, &pair_name);
+            // Duplicate pair value slots are all credential
+            // slots (BLOCK8): mask every one, not just first.
+            if let Some((pair_name, value_keys)) =
+                crate::credential_pair_values(object)
+            {
+                for value_key in value_keys {
+                    if let Some(slot) = object.get_mut(&value_key) {
+                        mask_credential_value_named(slot, &pair_name);
+                    }
                 }
             }
             for (key, slot) in object.iter_mut() {
