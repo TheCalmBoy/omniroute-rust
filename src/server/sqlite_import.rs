@@ -3250,9 +3250,11 @@ fn apply_settings_patch(
             }
             "locale" | "language" => {
                 if let Some(locale) = value.as_str() {
+                    // English-only: an imported zh/en preference
+                    // lands as en; anything else leaves the default.
                     let locale = locale.split(['-', '_']).next().unwrap_or("");
                     if ["en", "zh"].contains(&locale) {
-                        settings.ui.locale = locale.to_string();
+                        settings.ui.locale = "en".to_string();
                     }
                 }
             }
@@ -4511,6 +4513,7 @@ fn import_from_conn(
             files,
             history_db: None,
             complete: false,
+            envelope_warnings: Vec::new(),
         };
         let restore = backup::restore(data_dir, &backup, false).map_err(|e| ImportError {
             status: 400,

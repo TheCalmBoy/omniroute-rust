@@ -70,6 +70,7 @@ pub async fn messages(
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
         require_parameters: false,
         body_tokens: 0,
+        forward_headers: crate::core::chat_core::protocol_headers_from(&headers),
     };
     let response = handle_chat(state, req).await;
     match redaction {
@@ -104,7 +105,13 @@ pub async fn count_tokens(
         return ApiError::invalid_param("model", "model is required")
             .into_response_for(Format::Claude);
     }
-    if state.parse_model(model).provider.is_none() {
+    // A named combo / auto/* / alias has no provider prefix but is
+    // a real target (the old provider-only check made the combo
+    // scope branch below dead code).
+    if state.parse_model(model).provider.is_none()
+        && crate::router::combo::configured_members(&state, model).is_none()
+        && !crate::core::chat_core::scope_target(&state, model).1
+    {
         return ApiError::invalid_param("model", format!("unknown model: {model}"))
             .into_response_for(Format::Claude);
     }
@@ -128,7 +135,7 @@ pub async fn count_tokens(
                 return crate::errors::ApiError::model_not_allowed(&entry.name, model)
                     .into_response_for(Format::Claude);
             }
-            if candidate_outside_scope(&state, &entry, model, 0) {
+            if candidate_outside_scope(&state, &entry, model) {
                 return crate::errors::ApiError::model_not_allowed(&entry.name, model)
                     .into_response_for(Format::Claude);
             }
@@ -162,23 +169,29 @@ pub async fn count_tokens(
 fn candidate_outside_scope(
     state: &AppState,
     entry: &crate::server::security::ApiKeyEntry,
-    spec: &str,
-    depth: usize,
+    model: &str,
 ) -> bool {
-    if depth > 8 {
-        return true;
+    // Deny-whole on configured members, same verdict as chat:
+    // hidden/schedule/free-lane pruning must not narrow the combo
+    // for a scoped key, and an unprovable tail denies.
+    if let Some(configured) = crate::router::combo::configured_members(state, model) {
+        return configured.unprovable
+            || configured.members.iter().any(|(provider, member)| {
+                !state.api_keys.admits_candidate(entry, provider, member)
+            });
     }
-    let bare = spec.trim().split('=').next().unwrap_or("").trim().trim_start_matches("combo/");
-    let parsed = state.parse_model(bare);
-    if parsed.provider.is_none() {
-        if let Some(combo) = state.combos.get(bare) {
-            return combo
-                .member_specs()
-                .iter()
-                .any(|member| candidate_outside_scope(state, entry, member, depth + 1));
-        }
-        return false;
+    let parsed = state.parse_model(model);
+    match parsed.provider {
+        Some(provider) => !state.api_keys.admits_candidate(entry, &provider, &parsed.model),
+        // Bare model: judged by the providers that would serve it.
+        // No serving candidate means nothing to widen; the target
+        // check above already judged the bare id itself.
+        None => crate::router::combo::resolve_candidates(state, model)
+            .iter()
+            .any(|candidate| {
+                !state
+                    .api_keys
+                    .admits_candidate(entry, &candidate.provider, &candidate.model)
+            }),
     }
-    let provider = parsed.provider.unwrap_or_default();
-    !state.api_keys.admits_candidate(entry, &provider, &parsed.model)
 }

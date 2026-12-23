@@ -13,18 +13,23 @@ use axum::extract::{FromRequest, Request};
 use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH};
 use axum::response::{IntoResponse, Response};
 
-/// Parse a JSON request body: a UTF-8 BOM is tolerated (several
-/// Windows-era clients emit one), everything else malformed — lone
-/// surrogates included — is a graceful 400 naming `body`, never a
-/// forwarded-upstream 502.
+/// Parse a JSON request body strictly: duplicate top-level keys
+/// and a UTF-8 BOM are 400s naming `body` (parser-differential
+/// leniency vs any front proxy), as is everything else malformed
+/// — lone surrogates included — never a forwarded-upstream 502.
 pub fn parse_json_body(bytes: &[u8]) -> Result<serde_json::Value, ApiError> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err(ApiError::invalid_param(
+            "body",
+            "JSON body must not start with a UTF-8 BOM",
+        ));
+    }
     if let Some(field) = crate::duplicate_top_level_key(bytes) {
         return Err(ApiError::invalid_param(
             "body",
             format!("duplicate field '{field}' in JSON body"),
         ));
     }
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     serde_json::from_slice(bytes).map_err(|e| {
         ApiError::invalid_param(
             "body",
@@ -64,11 +69,21 @@ pub struct ApiBytes(pub Bytes);
 fn decode_gzip(bytes: &[u8], cap: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read as _;
     let mut decoder = flate2::read::MultiGzDecoder::new(bytes);
+    // Chunked with early abort at cap+1: read_to_end's growth
+    // doubling held ~2.5x the cap for a rejected bomb.
     let mut out = Vec::new();
-    decoder
-        .by_ref()
-        .take(cap as u64 + 1)
-        .read_to_end(&mut out)?;
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let read = decoder.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        let take = read.min(cap + 1 - out.len().min(cap + 1));
+        out.extend_from_slice(&chunk[..take]);
+        if out.len() > cap {
+            break;
+        }
+    }
     Ok(out)
 }
 
@@ -91,11 +106,37 @@ fn body_allowance(received: usize) -> std::time::Duration {
     BODY_GRACE + std::time::Duration::from_secs(received as u64 / BODY_MIN_RATE_BPS)
 }
 
-const DRAIN_MAX_BYTES: usize = 64 * 1024 * 1024;
-const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Oversized-body drain budget. Draining exists so a client that
+/// slightly overshot still reads its 413 instead of a reset; it is
+/// not a service for absorbing arbitrary uploads. The old bound
+/// (64 MiB / 10 s per request, unbounded concurrency) let N
+/// clients pin N connections and bandwidth for the full window —
+/// a drain DoS. Now: drain only a modest excess (declared excess
+/// or mid-stream remainder up to 8 MiB), at most 8 drains at once
+/// process-wide, 5 s total, 2 s idle. Anything bigger answers 413
+/// immediately and closes.
+const DRAIN_MAX_BYTES: usize = 8 * 1024 * 1024;
+const DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DRAIN_CHUNK_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+const DRAIN_MAX_CONCURRENT: usize = 8;
+
+fn drain_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(DRAIN_MAX_CONCURRENT))
+}
+
+/// Whether an oversized body is worth draining at all: known
+/// excess within budget, or unknown (mid-stream) remainder.
+fn drain_worthwhile(declared_excess: Option<usize>) -> bool {
+    declared_excess.is_none_or(|excess| excess <= DRAIN_MAX_BYTES)
+}
 
 async fn drain_body(body: &mut axum::body::Body) {
     use http_body_util::BodyExt as _;
+    // No slot = answer immediately; queueing drains is the DoS.
+    let Ok(_permit) = drain_slots().try_acquire() else {
+        return;
+    };
     let started = tokio::time::Instant::now();
     let mut drained = 0usize;
     loop {
@@ -103,7 +144,7 @@ async fn drain_body(body: &mut axum::body::Body) {
             return;
         }
         let remaining = DRAIN_TIMEOUT.saturating_sub(started.elapsed());
-        match tokio::time::timeout(BODY_CHUNK_IDLE.min(remaining), body.frame()).await {
+        match tokio::time::timeout(DRAIN_CHUNK_IDLE.min(remaining), body.frame()).await {
             Ok(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
                     drained = drained.saturating_add(data.len());
@@ -153,7 +194,9 @@ where
                 .get(axum::http::header::EXPECT)
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
-            if !expects_continue {
+            if !expects_continue
+                && drain_worthwhile(declared.map(|d| d.saturating_sub(cap)))
+            {
                 let mut body = req.into_body();
                 drain_body(&mut body).await;
             }
@@ -168,7 +211,7 @@ where
             .and_then(|v| v.to_str().ok())
             .map(|v| v.trim().to_ascii_lowercase());
         let mut body = req.into_body();
-        let mut buf: Vec<u8> = Vec::with_capacity(declared.unwrap_or(0).min(cap));
+        let mut buf: Vec<u8> = Vec::with_capacity(declared.unwrap_or(0).min(cap).min(1024 * 1024));
         let started = tokio::time::Instant::now();
         loop {
             let remaining = body_allowance(buf.len()).saturating_sub(started.elapsed());
@@ -262,6 +305,15 @@ mod tests {
         assert!(body_allowance(3) < std::time::Duration::from_secs(61));
         // 1 MB at 10 KB/s takes ~100 s; allowance is far beyond.
         assert!(body_allowance(1024 * 1024) > std::time::Duration::from_secs(600));
+    }
+
+    #[test]
+    fn drain_only_for_modest_excess() {
+        assert!(drain_worthwhile(None));
+        assert!(drain_worthwhile(Some(1024)));
+        assert!(drain_worthwhile(Some(DRAIN_MAX_BYTES)));
+        assert!(!drain_worthwhile(Some(DRAIN_MAX_BYTES + 1)));
+        assert!(!drain_worthwhile(Some(512 * 1024 * 1024)));
     }
 
     #[test]

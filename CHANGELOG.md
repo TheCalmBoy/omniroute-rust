@@ -10,6 +10,19 @@ GitHub releases, not reconstructed here.
 
 ### Fixed
 
+- English-only settings: a stored `ui.locale=zh` migrates to `en` at
+  load and new non-`en` writes are rejected. Doctor/config no longer
+  hang on FIFO state files, early SIGTERM drains instead of leaving
+  a stale pidfile, abstract `NOTIFY_SOCKET` works, `HOME`-unset uses
+  the passwd home instead of the cwd, and the tmpfiles entry lands
+  in `/usr/share/user-tmpfiles.d` where the user instance reads it.
+- Free-lane directory refresh dials the configured
+  `OMNIROUTE_OPENCODE_FREE_URL` (not the static registry base), and
+  a tier-priced model (`context_over_200k`) is never reported free.
+- Release publish gate: both packages, both SBOMs, exact-pin pair
+  proof and attestation verification before a release is created;
+  SBOMs disclose vendored JS and system-library scope.
+
 - Arch metadata contract: the GUI exact-pins its gateway build
   (`omniroute=$pkgver-$pkgrel`, provided by both gateway channels),
   and the packaging scripts assert the built `.PKGINFO`

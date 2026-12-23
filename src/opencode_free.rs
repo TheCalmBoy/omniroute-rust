@@ -735,6 +735,17 @@ pub fn is_canonical_session(value: &str) -> bool {
 /// Filename of the persisted session memo and warm-session set inside the data
 /// dir (overridable with `OPENCODE_FREE_SESSION_MEMO_FILE`).
 pub const SESSION_FILE: &str = "opencode-free-sessions.json";
+/// Semantic restore validation for the session memo document: the
+/// exact shape `bootstrap_sessions` loads, not just "an object".
+pub fn validate_session_document(text: &str) -> Result<(), String> {
+    serde_json::from_str::<SessionFile>(text).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Semantic restore validation for `opencode-free.json`.
+pub fn validate_cache_document(text: &str) -> Result<(), String> {
+    serde_json::from_str::<CacheFile>(text).map(|_| ()).map_err(|e| e.to_string())
+}
+
 /// Most recent upstream-accepted sessions kept per lane (oldest evicted first).
 pub const WARM_SESSION_LIMIT: usize = 8;
 /// How many refusals evict a warm session. Two keeps a single stray 429 from
@@ -1094,6 +1105,9 @@ pub fn session_runtime() -> SessionRuntime {
 pub fn bootstrap_sessions(data_dir: &std::path::Path, file_name: &str) -> usize {
     let path = data_dir.join(file_name);
     let Ok(text) = std::fs::read_to_string(&path) else {
+        // Missing file after a restore deleted it: clear the live
+        // store too, or the saver rewrites the pre-restore sessions.
+        reset_sessions();
         return 0;
     };
     let Ok(file) = serde_json::from_str::<SessionFile>(&text) else {
@@ -2000,9 +2014,20 @@ pub async fn refresh(client: &reqwest::Client, base: &str) -> Result<usize, Stri
     // coalesces onto the running round instead of duplicating the
     // directory fetch (and its fallback chain).
     static REFRESH_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let Ok(_flight) = REFRESH_FLIGHT.try_lock() else {
-        let _ = REFRESH_FLIGHT.lock().await;
-        return Ok(models().len());
+    let _flight = match REFRESH_FLIGHT.try_lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            // Coalesce onto the running round — unless it died
+            // (holder cancelled) without installing a fresh
+            // roster, in which case this waiter runs the round
+            // instead of reporting stale success.
+            let waited_from = snapshot().live_at_ms;
+            let guard = REFRESH_FLIGHT.lock().await;
+            if snapshot().live_at_ms > waited_from {
+                return Ok(models().len());
+            }
+            guard
+        }
     };
     match fetch_live_models(client, base).await {
         Ok(ids) => {
@@ -2475,7 +2500,9 @@ pub fn spawn_background(data_dir: std::path::PathBuf, base: String, ttl_seconds:
             match refresh(&client, &base).await {
                 Ok(count) => {
                     tracing::info!("opencode free lane: live directory refreshed ({count} ids)");
-                    let _ = save_disk(&data_dir);
+                    if let Err(error) = save_disk(&data_dir) {
+                        tracing::warn!(%error, "failed to persist opencode free directory");
+                    }
                     attempts = 0;
                 }
                 Err(error) => {
@@ -3004,6 +3031,7 @@ mod tests {
             max_output_tokens: 100,
             modalities: vec!["text".into()],
             reasoning: true,
+            reasoning_known: true,
             output_modalities: Vec::new(),
             tool_call: None,
             structured_output: None,

@@ -1237,7 +1237,9 @@ pub async fn preview(data_dir: &Path, source_url: &str) -> Result<PendingPreview
             state.last_error_at = Some(today_iso());
         }
     }
-    let _ = save_state(data_dir, &state);
+    if let Err(error) = save_state(data_dir, &state) {
+        tracing::warn!(%error, "failed to persist free-catalog sync state");
+    }
     result
 }
 

@@ -13,6 +13,16 @@ shipped binary. Cargo.lock carries no license data, so no license
 field is emitted (inventing one would be a label, not evidence);
 per-crate licenses remain THIRD-PARTY-NOTICES.md territory.
 
+What a lockfile cannot see is disclosed, not hidden: vendored
+dashboard JS (preact/hooks/htm) is added as components from the
+vendor SHA256SUMS when --vendored-dir is given (hashes verified
+against the files), and system libraries the binary links or loads
+(glibc/gcc-libs for the gateway; webkit2gtk/gtk3 for the GUI) plus
+native code inside crates (SQLite amalgamation, ring, mimalloc) are
+named in a scope property — they are NOT components with invented
+versions. The root package is not published on crates.io; its
+pkg:cargo purl is an identity, flagged as such.
+
 Deterministic: components and edges are sorted, no timestamp is
 emitted, and the serial number is a UUIDv5 over the component set,
 so the same lockfile always produces byte-identical output.
@@ -84,7 +94,64 @@ def bom_ref(pkg, seen):
     return ref
 
 
-def build_sbom(packages, root_name, root_version):
+# Vendored dashboard JS: versions recorded where the files are
+# embedded (src/server/dashboard.rs) and in THIRD-PARTY-NOTICES.md.
+# preact-htm.js is this repo's own binding, not an upstream release.
+VENDORED = {
+    "preact.mjs": ("preact", "11.3.0", "https://github.com/preactjs/preact"),
+    "hooks.mjs": ("preact-hooks", "11.3.0", "https://github.com/preactjs/preact"),
+    "htm.mjs": ("htm", "3.1.1", "https://github.com/developit/htm"),
+    "preact-htm.js": ("preact-htm-binding", None, None),
+}
+
+
+def vendored_components(vendored_dir):
+    """Components for the vendored JS, hashes from SHA256SUMS and
+    verified against the files on disk. Fail closed on any drift."""
+    base = Path(vendored_dir)
+    sums = {}
+    for line in (base / "SHA256SUMS").read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        digest, _, name = line.partition("  ")
+        if not CHECKSUM_RE.match(digest) or not name:
+            raise SbomError(f"malformed SHA256SUMS line: {line!r}")
+        sums[name] = digest
+    if set(sums) != set(VENDORED):
+        raise SbomError(
+            f"vendored files {sorted(sums)} != known set {sorted(VENDORED)}; "
+            "record the new file's upstream version before shipping it"
+        )
+    components = []
+    for filename in sorted(VENDORED):
+        name, version, source = VENDORED[filename]
+        actual = hashlib.sha256((base / filename).read_bytes()).hexdigest()
+        if actual != sums[filename]:
+            raise SbomError(
+                f"vendored {filename} hash {actual} != SHA256SUMS {sums[filename]}"
+            )
+        component = {
+            "type": "library",
+            "bom-ref": f"pkg:generic/{name}@{version or 'vendored'}",
+            "name": name,
+            "hashes": [{"alg": "SHA-256", "content": actual}],
+            "properties": [
+                {"name": "omniroute:vendored-file", "value": filename},
+            ],
+        }
+        if version:
+            component["version"] = version
+            component["purl"] = f"pkg:generic/{name}@{version}"
+        if source:
+            component["externalReferences"] = [
+                {"type": "vcs", "url": source}
+            ]
+        components.append(component)
+    return components
+
+
+def build_sbom(packages, root_name, root_version, vendored=()):
     roots = [
         p
         for p in packages
@@ -143,13 +210,18 @@ def build_sbom(packages, root_name, root_version):
         owner = f"{pkg['name']} {pkg['version']}"
         return sorted({resolve(d, owner) for d in pkg.get("dependencies", [])})
 
-    dependencies = [{"ref": root_ref, "dependsOn": edges(root)}]
+    vendored_refs = sorted(c["bom-ref"] for c in vendored)
+    dependencies = [
+        {"ref": root_ref, "dependsOn": sorted(set(edges(root)) | set(vendored_refs))}
+    ]
     for pkg, component in zip(deps, components):
         dependencies.append(
             {"ref": component["bom-ref"], "dependsOn": edges(pkg)}
         )
     dependencies.sort(key=lambda d: d["ref"])
 
+    components = components + list(vendored)
+    components.sort(key=lambda c: c["bom-ref"])
     serial_seed = "\n".join(
         [root_ref] + [c["bom-ref"] for c in components]
     )
@@ -183,6 +255,28 @@ def build_sbom(packages, root_name, root_version):
                     "name": "omniroute:license-data",
                     "value": "absent-from-cargo-lock-not-invented",
                 },
+                {
+                    "name": "omniroute:root-purl",
+                    "value": "identity-only-root-package-not-published-on-crates-io",
+                },
+                {
+                    "name": "omniroute:system-libraries",
+                    "value": (
+                        "not-components: gateway links glibc/gcc-libs; "
+                        "GUI links webkit2gtk-4.1/gtk3/libayatana-appindicator; "
+                        "native code inside crates (sqlite amalgamation, ring, "
+                        "mimalloc) rides its crate component; versions are the "
+                        "distro's, not recorded here"
+                    ),
+                },
+                {
+                    "name": "omniroute:vendored-js",
+                    "value": (
+                        "preact/hooks/htm components from vendor SHA256SUMS"
+                        if vendored
+                        else "not-included-no-vendored-dir-given"
+                    ),
+                },
             ],
         },
         "components": components,
@@ -199,11 +293,20 @@ def main(argv=None):
     parser.add_argument("--lock", required=True, help="path to Cargo.lock")
     parser.add_argument("--name", required=True, help="root package name")
     parser.add_argument("--version", required=True, help="root package version")
+    parser.add_argument(
+        "--vendored-dir",
+        help="dashboard vendor dir with SHA256SUMS (gateway SBOM)",
+    )
     parser.add_argument("--output", help="output path (default: stdout)")
     args = parser.parse_args(argv)
     try:
         packages = parse_lock(Path(args.lock).read_text(encoding="utf-8"))
-        text = render(build_sbom(packages, args.name, args.version))
+        vendored = (
+            vendored_components(args.vendored_dir) if args.vendored_dir else ()
+        )
+        text = render(
+            build_sbom(packages, args.name, args.version, vendored=vendored)
+        )
     except (OSError, SbomError) as exc:
         print(f"generate_sbom: {exc}", file=sys.stderr)
         return 2

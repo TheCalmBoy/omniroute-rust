@@ -636,7 +636,9 @@ fn reserve_request(data_dir: &Path) -> Result<(), String> {
 fn record_outcome(data_dir: &Path, error: Option<String>) {
     let mut budget = load_budget(data_dir);
     budget.last_error = error;
-    let _ = save_budget(data_dir, &budget);
+    if let Err(error) = save_budget(data_dir, &budget) {
+        tracing::warn!(%error, "failed to persist Artificial Analysis budget outcome");
+    }
 }
 
 /// Requests already spent in the current UTC day.

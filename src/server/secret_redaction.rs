@@ -1159,6 +1159,21 @@ const PATTERNS: &[Pattern] = &[
         group: 0,
     },
     Pattern {
+        // Dashboard session tokens: bearer-equivalent credentials.
+        category: "generic",
+        kind: "session",
+        regex: r"\bsess_[0-9a-f]{32,}\b",
+        group: 0,
+    },
+    Pattern {
+        // OpenCode free-lane session ids (official shape): a live
+        // session id is replayable lane identity.
+        category: "generic",
+        kind: "session",
+        regex: r"\bses_[0-9a-f]{12}[0-9A-Za-z]{14}\b",
+        group: 0,
+    },
+    Pattern {
         category: "generic",
         kind: "jwt",
         regex: r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
@@ -1984,12 +1999,75 @@ fn seed_known_secret(
     vault.entries.push((label, secret.to_string()));
 }
 
+/// Credential material inside a URL: the password, the whole
+/// userinfo, and the full URL (a model echoing the proxy URL
+/// verbatim must mask even when it never splits the userinfo out).
+fn url_secret_material(url: &str, out: &mut Vec<String>) {
+    let Some((_, rest)) = url.split_once("://") else {
+        return;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((userinfo, _)) = authority.rsplit_once('@') else {
+        return;
+    };
+    if userinfo.is_empty() {
+        return;
+    }
+    out.push(url.to_string());
+    out.push(userinfo.to_string());
+    if let Some((_, password)) = userinfo.split_once(':') {
+        if !password.is_empty() {
+            out.push(password.to_string());
+            // Percent-decoded spelling too: the same password
+            // echoed decoded is the same secret.
+            let decoded = crate::percent_decode(password, false);
+            if decoded != password {
+                out.push(decoded);
+            }
+        }
+    }
+}
+
+/// Secret-shaped string leaves of a free-form object (OAuth
+/// provider_specific_data: clientSecret, workspace tokens, …).
+fn collect_secret_leaves(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, leaf) in map {
+                let lowered = key.to_ascii_lowercase();
+                let secret_shaped = [
+                    "secret", "token", "password", "passwd", "api_key", "apikey",
+                    "access_key", "private", "credential", "auth",
+                ]
+                .iter()
+                .any(|needle| lowered.contains(needle));
+                if secret_shaped {
+                    if let Some(text) = leaf.as_str() {
+                        out.push(text.to_string());
+                    }
+                }
+                collect_secret_leaves(leaf, out);
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                collect_secret_leaves(row, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn seed_gateway_and_provider_secrets(
     state: &AppState,
     headers: &HeaderMap,
     vault: &mut Vault,
     taken: &HashSet<String>,
 ) {
+    // Every credential the gateway holds or the caller presented:
+    // a model that echoes any of them (prompt injection, tool
+    // result, upstream error) must meet a label, not a live secret.
+    // Seeded labels are never restored.
     let mut gateway: Vec<String> = Vec::new();
     if let Some(key) = state.config.api_key.as_deref() {
         gateway.push(key.to_string());
@@ -2003,15 +2081,52 @@ fn seed_gateway_and_provider_secrets(
     if let Some(key) = state.config.aa_api_key.as_deref() {
         gateway.push(key.to_string());
     }
+    if let Some(password) = state.config.admin_password.as_deref() {
+        gateway.push(password.to_string());
+    }
+    // Other dashboard API keys, not just the caller's.
+    for entry in state.api_keys.list() {
+        gateway.push(entry.key);
+    }
+    // Inbound credential headers beyond bearer/x-api-key.
+    for name in [
+        "authorization",
+        "x-api-key",
+        "api-key",
+        "x-goog-api-key",
+        "anthropic-api-key",
+        "cookie",
+    ] {
+        if let Some(value) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let value = value.trim();
+            gateway.push(value.to_string());
+            if let Some((_, credential)) = value.split_once(' ') {
+                gateway.push(credential.trim().to_string());
+            }
+            if name == "cookie" {
+                for part in value.split(';') {
+                    if let Some((_, cookie_value)) = part.trim().split_once('=') {
+                        gateway.push(cookie_value.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    gateway.sort();
+    gateway.dedup();
     for secret in &gateway {
         seed_known_secret(vault, secret, "gateway", taken);
     }
+
     let mut provider: Vec<String> = Vec::new();
     for credentials in state.config.credentials.values() {
         if let Some(key) = credentials.api_key.as_deref() {
             if crate::config::is_usable_api_key(key) {
                 provider.push(key.to_string());
             }
+        }
+        if let Some(base) = credentials.base_url.as_deref() {
+            url_secret_material(base, &mut provider);
         }
     }
     state.provider_connections.with_connections(|connections| {
@@ -2031,12 +2146,55 @@ fn seed_gateway_and_provider_secrets(
             {
                 provider.push(token.to_string());
             }
+            if let Some(data) = &connection.oauth.provider_specific_data {
+                collect_secret_leaves(data, &mut provider);
+            }
+            for url in [connection.proxy_url.as_deref(), connection.base_url.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                url_secret_material(url, &mut provider);
+            }
         }
     });
+    // Per-connection custom header values (extras sidecar): these
+    // routinely carry upstream API keys.
+    for extras in state.provider_connections.all_extras() {
+        for header in extras.headers {
+            provider.push(header.value);
+        }
+    }
     provider.sort();
     provider.dedup();
     for secret in &provider {
         seed_known_secret(vault, secret, "provider", taken);
+    }
+
+    // Proxy/egress credentials: stored proxies (password, relay
+    // token, URL userinfo), the settings egress URL, the free-lane
+    // proxy pool, and every live pool entry/pin URL.
+    let mut proxy: Vec<String> = Vec::new();
+    for record in state.proxies.all_unmasked() {
+        for secret in [record.password, record.relay_token].into_iter().flatten() {
+            proxy.push(secret);
+        }
+        url_secret_material(&record.url, &mut proxy);
+    }
+    if let Some(url) = state.settings().proxy_defaults.egress_proxy_url.as_deref() {
+        url_secret_material(url, &mut proxy);
+    }
+    for url in &state.config.opencode_free_proxy_pool {
+        url_secret_material(url, &mut proxy);
+    }
+    if let Ok(pool) = state.proxy_pool.read() {
+        for url in pool.entry_urls() {
+            url_secret_material(&url, &mut proxy);
+        }
+    }
+    proxy.sort();
+    proxy.dedup();
+    for secret in &proxy {
+        seed_known_secret(vault, secret, "proxy", taken);
     }
 }
 
@@ -2191,6 +2349,88 @@ fn restore_value(value: &mut Value, outcome: &MaskOutcome, in_tool_args: bool) {
 /// safe text in the first queued event and empty strings in the rest is
 /// invisible. Tool-argument deltas flush pending text first and pass
 /// through labelled when tool-call restore is turned off.
+///
+/// Streaming body decoder for encoded upstream replies. An encoded
+/// body used to bypass output masking entirely: gzip the secret
+/// and it sailed through. Decode, mask, send identity.
+enum BodyDecoder {
+    Gzip(flate2::write::MultiGzDecoder<Vec<u8>>),
+    Deflate(flate2::write::ZlibDecoder<Vec<u8>>),
+    Brotli(Box<brotli::DecompressorWriter<Vec<u8>>>),
+}
+
+impl BodyDecoder {
+    fn feed(&mut self, chunk: &[u8]) -> std::io::Result<Vec<u8>> {
+        use std::io::Write;
+        match self {
+            Self::Gzip(d) => {
+                d.write_all(chunk)?;
+                Ok(std::mem::take(d.get_mut()))
+            }
+            Self::Deflate(d) => {
+                d.write_all(chunk)?;
+                Ok(std::mem::take(d.get_mut()))
+            }
+            Self::Brotli(d) => {
+                d.write_all(chunk)?;
+                Ok(std::mem::take(d.get_mut()))
+            }
+        }
+    }
+
+    fn finish(self) -> std::io::Result<Vec<u8>> {
+        match self {
+            Self::Gzip(d) => d.finish(),
+            Self::Deflate(d) => d.finish(),
+            Self::Brotli(d) => d.into_inner().map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "brotli decode failed")
+            }),
+        }
+    }
+}
+
+/// Exact known-secret masking on raw bytes (non-text bodies: audio,
+/// file downloads). Pattern detection is text-only, but a known
+/// gateway/provider/proxy secret must not ride out inside a binary
+/// body either. Labels are never restored into binary.
+fn exact_mask_bytes(bytes: &[u8], vault: &Vault) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    for (label, secret) in &vault.entries {
+        if secret.len() < 8 {
+            continue;
+        }
+        let needle = secret.as_bytes();
+        let mut masked = Vec::with_capacity(out.len());
+        let mut at = 0;
+        while at < out.len() {
+            if out[at..].starts_with(needle) {
+                masked.extend_from_slice(label.as_bytes());
+                at += needle.len();
+            } else {
+                masked.push(out[at]);
+                at += 1;
+            }
+        }
+        out = masked;
+    }
+    out
+}
+
+/// End offset (exclusive) of the first complete SSE event in
+/// `text`, honouring LF, CRLF and CR blank lines. Splitting only
+/// on `\n\n` buffered a CRLF stream whole and then judged it as
+/// one malformed event — verbatim, secrets included.
+fn sse_event_boundary(text: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for sep in ["\n\n", "\r\n\r\n", "\r\r", "\n\r\n", "\r\n\n"] {
+        if let Some(at) = text.find(sep) {
+            let end = at + sep.len();
+            best = Some(best.map_or(end, |b| b.min(end)));
+        }
+    }
+    best
+}
+
 pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
     if outcome.output_cfg.is_none()
         && !outcome.exact_only
@@ -2223,15 +2463,44 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
         .unwrap_or("")
         .to_string();
     let is_sse = content_type.contains("text/event-stream");
-    // Only text-shaped bodies can carry a label back. Buffering a binary
-    // body (speech audio, file download) through a lossy UTF-8 round-trip
-    // would corrupt it, and an encoded body is not ours to rewrite.
     let textual = is_sse
         || content_type.contains("json")
         || content_type.starts_with("text/");
-    if !textual || parts.headers.contains_key(axum::http::header::CONTENT_ENCODING) {
-        return Response::from_parts(parts, body);
+    // Encoded and non-text bodies used to bypass masking wholesale.
+    // Now: gzip/deflate/br decode-mask-identity; non-text gets exact
+    // known-secret byte masking; an encoding we cannot decode
+    // fails closed instead of leaking.
+    let encoding = parts
+        .headers
+        .get(axum::http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.trim().to_ascii_lowercase());
+    let decoder = match encoding.as_deref() {
+        None | Some("") | Some("identity") => None,
+        Some("gzip") | Some("x-gzip") => Some(BodyDecoder::Gzip(
+            flate2::write::MultiGzDecoder::new(Vec::new()),
+        )),
+        Some("deflate") => Some(BodyDecoder::Deflate(
+            flate2::write::ZlibDecoder::new(Vec::new()),
+        )),
+        Some("br") => Some(BodyDecoder::Brotli(Box::new(
+            brotli::DecompressorWriter::new(Vec::new(), 4096),
+        ))),
+        Some(other) => {
+            let mut error = ApiError::new(
+                502,
+                format!(
+                    "upstream used content-encoding '{other}', which secret redaction cannot inspect; refusing to forward unmasked"
+                ),
+            );
+            error.code = "upstream_invalid_response".to_string();
+            return error.into_response();
+        }
+    };
+    if decoder.is_some() {
+        parts.headers.remove(axum::http::header::CONTENT_ENCODING);
     }
+    let binary = !textual;
     // Output masking runs in its own vault seeded with the request
     // entries: a known secret masks to its request label (and
     // restores back), a new model-emitted secret mints a label only
@@ -2253,6 +2522,9 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
             outbox: std::collections::VecDeque::new(),
             done: false,
             out_vault,
+            decoder,
+            binary,
+            byte_pending: Vec::new(),
         },
         move |mut st| {
             let outcome = Arc::clone(&outcome);
@@ -2265,9 +2537,9 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                     if st.done {
                         return None;
                     }
-                    if is_sse {
-                        if let Some(at) = st.raw_pending.find("\n\n") {
-                            let event: String = st.raw_pending.drain(..at + 2).collect();
+                    if is_sse && !st.binary {
+                        if let Some(end) = sse_event_boundary(&st.raw_pending) {
+                            let event: String = st.raw_pending.drain(..end).collect();
                             st.ingest_event(&event, &outcome);
                             continue;
                         }
@@ -2275,7 +2547,72 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                     match st.body.frame().await {
                         Some(Ok(frame)) => {
                             if let Ok(data) = frame.into_data() {
-                                st.raw_pending.push_str(&String::from_utf8_lossy(&data));
+                                let decoded = match &mut st.decoder {
+                                    Some(decoder) => match decoder.feed(&data) {
+                                        Ok(bytes) => bytes,
+                                        Err(e) => {
+                                            st.done = true;
+                                            return Some((Err(axum::Error::new(e)), st));
+                                        }
+                                    },
+                                    None => data.to_vec(),
+                                };
+                                if st.binary {
+                                    st.byte_pending.extend_from_slice(&decoded);
+                                    // Hold back a tail a split secret
+                                    // could still complete in.
+                                    let hold = st
+                                        .out_vault
+                                        .entries
+                                        .iter()
+                                        .map(|(_, s)| s.len())
+                                        .max()
+                                        .unwrap_or(0)
+                                        .saturating_sub(1);
+                                    if st.byte_pending.len() > hold {
+                                        // Emit only a prefix no known
+                                        // secret crosses: a secret
+                                        // straddling the boundary stays
+                                        // pending whole, so its tail can
+                                        // never leak unmasked next pass.
+                                        let mut emit = st.byte_pending.len() - hold;
+                                        for (_, secret) in &st.out_vault.entries {
+                                            if secret.len() < 8 {
+                                                continue;
+                                            }
+                                            let needle = secret.as_bytes();
+                                            let mut at = 0;
+                                            while at + needle.len()
+                                                <= st.byte_pending.len()
+                                            {
+                                                if st.byte_pending[at..]
+                                                    .starts_with(needle)
+                                                {
+                                                    if at < emit
+                                                        && at + needle.len() > emit
+                                                    {
+                                                        emit = at;
+                                                    }
+                                                    at += needle.len();
+                                                } else {
+                                                    at += 1;
+                                                }
+                                            }
+                                        }
+                                        if emit > 0 {
+                                            let masked = exact_mask_bytes(
+                                                &st.byte_pending[..emit],
+                                                &st.out_vault,
+                                            );
+                                            st.outbox
+                                                .push_back(bytes::Bytes::from(masked));
+                                            st.byte_pending.drain(..emit);
+                                        }
+                                    }
+                                } else {
+                                    st.raw_pending
+                                        .push_str(&String::from_utf8_lossy(&decoded));
+                                }
                             }
                         }
                         Some(Err(e)) => {
@@ -2284,7 +2621,32 @@ pub fn restore_response(response: Response, outcome: MaskOutcome) -> Response {
                         }
                         None => {
                             st.done = true;
-                            if is_sse {
+                            if let Some(decoder) = st.decoder.take() {
+                                match decoder.finish() {
+                                    Ok(tail) => {
+                                        if st.binary {
+                                            st.byte_pending.extend_from_slice(&tail);
+                                        } else {
+                                            st.raw_pending.push_str(
+                                                &String::from_utf8_lossy(&tail),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        return Some((Err(axum::Error::new(e)), st));
+                                    }
+                                }
+                            }
+                            if st.binary {
+                                if !st.byte_pending.is_empty() {
+                                    let masked = exact_mask_bytes(
+                                        &st.byte_pending,
+                                        &st.out_vault,
+                                    );
+                                    st.byte_pending.clear();
+                                    st.outbox.push_back(bytes::Bytes::from(masked));
+                                }
+                            } else if is_sse {
                                 if !st.raw_pending.is_empty() {
                                     let event = std::mem::take(&mut st.raw_pending);
                                     st.ingest_event(&event, &outcome);
@@ -2351,6 +2713,9 @@ struct RestoreState {
     outbox: std::collections::VecDeque<bytes::Bytes>,
     done: bool,
     out_vault: Vault,
+    decoder: Option<BodyDecoder>,
+    binary: bool,
+    byte_pending: Vec<u8>,
 }
 
 impl RestoreState {
@@ -2358,7 +2723,11 @@ impl RestoreState {
         let (prefix, data) = split_sse_event(event);
         let Some(data) = data else {
             self.flush(outcome);
-            self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+            // Comment/keepalive or malformed framing: mask known
+            // and shaped secrets instead of forwarding verbatim.
+            let masked =
+                transform_output_text(event, outcome, &mut self.out_vault, false);
+            self.outbox.push_back(bytes::Bytes::from(masked));
             return;
         };
         if data.trim() == "[DONE]" {
@@ -2368,7 +2737,11 @@ impl RestoreState {
         }
         let Ok(json) = serde_json::from_str::<Value>(&data) else {
             self.flush(outcome);
-            self.outbox.push_back(bytes::Bytes::from(event.to_string()));
+            // Malformed JSON data: the old verbatim forward was a
+            // masking bypass with extra steps.
+            let masked =
+                transform_output_text(event, outcome, &mut self.out_vault, false);
+            self.outbox.push_back(bytes::Bytes::from(masked));
             return;
         };
         let slots = extract_delta_slots(&json);
@@ -3356,6 +3729,30 @@ mod tests {
         assert!(!text.contains("s3cr3tpass"), "{text}");
         assert!(text.contains("alice:"), "username stays: {text}");
         assert_eq!(vault.count(), 3);
+    }
+
+    #[test]
+    fn session_tokens_are_masked_by_shape() {
+        let mut body = json!({
+            "messages": [{ "role": "user", "content":
+                "dashboard sess_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef lane ses_0123456789abABCDEFGHIJKLMN" }]
+        });
+        let vault = mask(&mut body, &cfg());
+        let text = body["messages"][0]["content"].as_str().unwrap();
+        assert!(!text.contains("sess_0123"), "{text}");
+        assert!(!text.contains("ses_0123"), "{text}");
+        assert_eq!(vault.count(), 2);
+    }
+
+    #[test]
+    fn sse_boundary_handles_crlf_and_exact_mask_bytes() {
+        assert_eq!(sse_event_boundary("data: x\r\n\r\ndata: y"), Some(11));
+        assert_eq!(sse_event_boundary("data: x\n\ndata: y"), Some(9));
+        assert_eq!(sse_event_boundary("data: x\r\n"), None);
+        let mut vault = Vault::default();
+        vault.entries.push(("[SECRET:proxy:1]".into(), "canary-secret-123".into()));
+        let masked = exact_mask_bytes(b"\x00\x01canary-secret-123\xff", &vault);
+        assert_eq!(masked, b"\x00\x01[SECRET:proxy:1]\xff".to_vec());
     }
 
     #[test]

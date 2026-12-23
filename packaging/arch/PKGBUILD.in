@@ -24,11 +24,13 @@ package() {
   install -Dm755 "$srcdir/omniroute" "$pkgdir/usr/bin/omniroute"
   install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 "$srcdir/THIRD-PARTY-NOTICES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD-PARTY-NOTICES.md"
-  # user-tmpfiles.d, not tmpfiles.d: the system instance would expand
-  # %h to /root and create the dir in the wrong home. The user
-  # instance runs this at login; the unit also mkdirs on start, so a
-  # same-session enable --now works before the next login.
-  install -Dm644 "$srcdir/omniroute-rust.tmpfiles" "$pkgdir/usr/lib/user-tmpfiles.d/omniroute-rust.conf"
+  # /usr/share/user-tmpfiles.d, not tmpfiles.d (the system instance
+  # would expand %h to /root) and not /usr/lib/user-tmpfiles.d
+  # (the user instance never searches /usr/lib — verified with
+  # systemd-tmpfiles --user --cat-config). The user instance runs
+  # this at login; the unit also mkdirs on start, so a same-session
+  # enable --now works before the next login.
+  install -Dm644 "$srcdir/omniroute-rust.tmpfiles" "$pkgdir/usr/share/user-tmpfiles.d/omniroute-rust.conf"
   install -Dm644 "$srcdir/README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
   # CycloneDX SBOM generated from Cargo.lock in CI and carried in
   # the release tarball; a tarball without it fails the build here

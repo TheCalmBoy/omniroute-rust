@@ -240,6 +240,12 @@ pub struct Backup {
     /// Filtered/legacy backups leave absent documents untouched.
     #[serde(default)]
     pub complete: bool,
+    /// Envelope problems found at parse time (unknown top-level or
+    /// per-file fields a newer build wrote). Never serialised: they
+    /// describe this upload, not the backup. Surfaced via omissions
+    /// so inspect/dry-run warn instead of silently dropping them.
+    #[serde(skip)]
+    pub envelope_warnings: Vec<String>,
 }
 
 /// A `history.db` snapshot inside a full backup.
@@ -318,10 +324,18 @@ impl Backup {
             "never exported: dashboard-sessions.json (live sessions), secret-redaction-vault.json (sealed secrets), omniroute.toml and .env (operator config/secrets), backups and quarantine files"
                 .to_string(),
         );
-        if self.history_db.is_none() {
+        out.push(
+            "history/audit JSONL files are not carried: history/*.jsonl, audit/*.jsonl, history-jsonl-backup/ and audit-jsonl-backup/ stay on this host; only a history.db snapshot travels in a full backup"
+                .to_string(),
+        );
+        out.push(
+            "lrc-dumps/ compression dump files are not carried (opt-in debug dumps; may contain prompt text, restore does not delete them)"
+                .to_string(),
+        );
+        out.extend(self.envelope_warnings.iter().cloned());
+        if self.created_at_ms == 0 {
             out.push(
-                "history/audit JSONL fallback files are not carried; only a history.db snapshot travels in a full backup"
-                    .to_string(),
+                "backup created_at_ms is 0; its provenance timestamp is missing".to_string(),
             );
         }
         let current_major: u64 = crate::VERSION
@@ -394,6 +408,43 @@ pub fn export(data_dir: &Path, redacted: bool) -> Result<Backup, String> {
     export_filtered(data_dir, redacted, None)
 }
 
+/// Canonical tracked name for the OpenCode session memo document. The
+/// on-disk file may be renamed by `session_memo_file` config; the
+/// backup always carries it under this name so a restore onto a host
+/// with a different custom name still lands in that host's file.
+pub const SESSION_DOCUMENT: &str = "opencode-free-sessions.json";
+
+/// Resolve the session memo path for export/restore. A custom name
+/// that collides with another tracked document (or a never-export
+/// file) would let the session writer clobber that document, so it
+/// is refused here rather than backed up/restored over it.
+fn session_document_path(data_dir: &Path, session_file: Option<&str>) -> Result<std::path::PathBuf, String> {
+    let Some(name) = session_file.map(str::trim).filter(|n| !n.is_empty()) else {
+        return Ok(data_dir.join(SESSION_DOCUMENT));
+    };
+    let path = data_dir.join(name);
+    if name != SESSION_DOCUMENT {
+        if let Some(base) = path.file_name().and_then(|n| n.to_str()) {
+            let collides = TRACKED.iter().any(|t| t.name == base)
+                || matches!(base, "dashboard-sessions.json" | "secret-redaction-vault.json" | "history.db" | "omniroute.toml" | ".env");
+            if collides {
+                return Err(format!(
+                    "custom session_memo_file '{name}' collides with tracked document '{base}'; refusing backup/restore over it"
+                ));
+            }
+        }
+    }
+    Ok(path)
+}
+
+pub fn export_with_session_file(
+    data_dir: &Path,
+    redacted: bool,
+    session_file: Option<&str>,
+) -> Result<Backup, String> {
+    export_filtered_with_session_file(data_dir, redacted, None, session_file)
+}
+
 /// Like [`export`], but only the named documents are read at all.
 ///
 /// `documents` is the server-side filter behind
@@ -412,6 +463,15 @@ pub fn export_filtered(
     data_dir: &Path,
     redacted: bool,
     documents: Option<&[String]>,
+) -> Result<Backup, String> {
+    export_filtered_with_session_file(data_dir, redacted, documents, None)
+}
+
+pub fn export_filtered_with_session_file(
+    data_dir: &Path,
+    redacted: bool,
+    documents: Option<&[String]>,
+    session_file: Option<&str>,
 ) -> Result<Backup, String> {
     let _io_guard = backup_io_lock();
     let want_history_db = match documents {
@@ -447,9 +507,14 @@ pub fn export_filtered(
                 .collect()
         }
     };
+    let session_path = session_document_path(data_dir, session_file)?;
     let mut files = Vec::with_capacity(selected.len());
     for tracked in selected {
-        let path = data_dir.join(tracked.name);
+        let path = if tracked.name == SESSION_DOCUMENT {
+            session_path.clone()
+        } else {
+            data_dir.join(tracked.name)
+        };
         let json = match std::fs::read_to_string(&path) {
             Ok(text) => Some(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -537,6 +602,7 @@ pub fn export_filtered(
         files,
         history_db,
         complete: documents.is_none(),
+        envelope_warnings: Vec::new(),
     })
 }
 
@@ -559,10 +625,10 @@ fn redact_document(name: &str, text: &str) -> Result<String, String> {
             finish_redaction(&value)
         }
         "custom-system-prompt.txt" => Ok("[redacted]".to_string()),
+        "opencode-free-sessions.json" => redact_opencode_sessions(text),
         "provider-credentials.json"
         | "quota-usage.json"
         | "selection-affinity.json"
-        | "opencode-free-sessions.json"
         | "discovered-providers.json"
         | "upstream-quota-anchors.json" => {
             let mut value = parse_redactable(text)?;
@@ -571,6 +637,75 @@ fn redact_document(name: &str, text: &str) -> Result<String, String> {
         }
         other => Err(format!("no redactor for tracked file {other}")),
     }
+}
+
+/// Dedicated redactor for the OpenCode session memo. The generic
+/// credential-shaped walk misses this shape entirely: session ids
+/// live as `memo.<hash>.session`, as bare strings in `warm.<lane>[]`,
+/// and as *keys* of `warm_refusals.<lane>` — none credential-shaped,
+/// so a redacted export used to carry live warm session ids verbatim
+/// (Eli blocker 4). Every session id is stripped to its mask, memo
+/// seed hashes are masked too (they identify a conversation), and
+/// unknown/future fields still get the generic walk. Fail closed on
+/// any misshapen known field.
+fn redact_opencode_sessions(text: &str) -> Result<String, String> {
+    let mut value = parse_redactable(text)?;
+    let object = value.as_object_mut().ok_or_else(|| {
+        "opencode sessions document is not an object; cannot redact safely".to_string()
+    })?;
+    if let Some(memo) = object.get_mut("memo") {
+        let memo = memo.as_object_mut().ok_or_else(|| {
+            "opencode sessions memo is not an object; cannot redact safely".to_string()
+        })?;
+        let mut masked = serde_json::Map::new();
+        for (seed_hash, entry) in memo.iter_mut() {
+            let entry = entry.as_object_mut().ok_or_else(|| {
+                "opencode sessions memo entry is not an object; cannot redact safely".to_string()
+            })?;
+            mask_string_field(entry, "session")?;
+            masked.insert(mask(seed_hash), serde_json::Value::Object(entry.clone()));
+        }
+        *memo = masked;
+    }
+    if let Some(warm) = object.get_mut("warm") {
+        let warm = warm.as_object_mut().ok_or_else(|| {
+            "opencode sessions warm is not an object; cannot redact safely".to_string()
+        })?;
+        for (_, ids) in warm.iter_mut() {
+            let ids = ids.as_array_mut().ok_or_else(|| {
+                "opencode sessions warm lane is not an array; cannot redact safely".to_string()
+            })?;
+            for id in ids.iter_mut() {
+                match id {
+                    serde_json::Value::String(raw) => *id = serde_json::json!(mask(raw)),
+                    _ => {
+                        return Err(
+                            "opencode sessions warm id is not a string; cannot redact safely"
+                                .to_string(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    if let Some(refusals) = object.get_mut("warm_refusals") {
+        let refusals = refusals.as_object_mut().ok_or_else(|| {
+            "opencode sessions warm_refusals is not an object; cannot redact safely".to_string()
+        })?;
+        for (_, lane) in refusals.iter_mut() {
+            let lane = lane.as_object_mut().ok_or_else(|| {
+                "opencode sessions warm_refusals lane is not an object; cannot redact safely"
+                    .to_string()
+            })?;
+            let masked: serde_json::Map<String, serde_json::Value> = lane
+                .iter()
+                .map(|(id, count)| (mask(id), count.clone()))
+                .collect();
+            *lane = masked;
+        }
+    }
+    redact_credential_shaped(&mut value);
+    finish_redaction(&value)
 }
 
 fn parse_redactable(text: &str) -> Result<serde_json::Value, String> {
@@ -645,6 +780,14 @@ fn mask_credential_value(slot: &mut serde_json::Value) {
     }
 }
 
+/// Dashboard / OpenCode lane session-id shape check.
+fn session_shaped(text: &str) -> bool {
+    // Dashboard session token (sess_ + hex) or OpenCode lane
+    // session id (ses_ + official shape / warm-list entries).
+    (text.starts_with("sess_") && text.len() >= 20)
+        || (text.starts_with("ses_") && text.len() >= 12)
+}
+
 /// Defence in depth for unknown/future fields in a secret document: mask any
 /// value whose key is credential-shaped, wherever it nests. Masking a
 /// same-named non-secret in a *redacted* export is acceptable; leaking one
@@ -652,6 +795,18 @@ fn mask_credential_value(slot: &mut serde_json::Value) {
 fn redact_credential_shaped(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(object) => {
+            // Session ids as object KEYS (warm_refusals:
+            // {lane: {"ses_…": count}}) leak exactly like values.
+            let renames: Vec<String> = object
+                .keys()
+                .filter(|key| session_shaped(key))
+                .cloned()
+                .collect();
+            for key in renames {
+                if let Some(slot) = object.remove(&key) {
+                    object.insert(mask(&key), slot);
+                }
+            }
             let header_name = object
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -662,7 +817,10 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                         .collect::<String>()
                 })
                 .filter(|n| {
-                    ["apikey", "token", "authorization", "cookie", "secret", "auth"]
+                    [
+                        "apikey", "token", "authorization", "cookie", "secret", "auth",
+                        "session",
+                    ]
                         .iter()
                         .any(|needle| n.contains(needle))
                 });
@@ -677,18 +835,24 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
                     .filter(|c| c.is_ascii_alphanumeric())
                     .flat_map(|c| c.to_lowercase())
                     .collect();
+                // "session" covers the opencode-free-sessions shapes
+                // (`memo: {hash: {session: "ses_…"}}`, warm lists);
+                // numeric neighbours (sticky_session_window_seconds)
+                // survive because mask_credential_value leaves
+                // numbers/bools alone.
                 let credential_shaped = [
                     "apikey", "accesstoken", "refreshtoken", "idtoken", "sessiontoken",
-                    "authtoken", "password", "passwd", "passphrase", "secret", "privatekey",
-                    "authorization", "cookie", "credential", "webhook", "bearer",
-                    "clientsecret", "signature", "jwt",
+                    "session", "authtoken", "password", "passwd", "passphrase", "secret",
+                    "privatekey", "authorization", "cookie", "credential", "webhook",
+                    "bearer", "clientsecret", "signature", "jwt",
                 ]
                 .iter()
                 .any(|needle| normalized.contains(needle))
                     || matches!(
                         normalized.as_str(),
                         "token" | "key" | "salt" | "username" | "user" | "login"
-                            | "relaytoken" | "auth" | "private"
+                            | "relaytoken" | "auth" | "private" | "session"
+                            | "sessionid"
                     );
                 if credential_shaped {
                     if matches!(normalized.as_str(), "username" | "user" | "login")
@@ -719,11 +883,14 @@ fn redact_credential_shaped(value: &mut serde_json::Value) {
         serde_json::Value::String(raw) => {
             if raw.contains("://") {
                 *raw = sanitize_url_for_redaction(raw);
-            } else if raw.starts_with("sk-")
+            } else if raw.starts_with("ses_")
+                || raw.starts_with("sk-")
                 || raw.starts_with("sk-or-")
                 || raw.starts_with("ghp_")
                 || raw.starts_with("github_pat_")
                 || raw.to_ascii_lowercase().starts_with("bearer ")
+                || session_shaped(raw)
+                || raw.contains("sess_")
             {
                 *raw = mask(raw);
             }
@@ -1067,6 +1234,7 @@ fn clear_placeholder_recursive(value: &mut serde_json::Value) -> bool {
                 let credential_shaped = [
                     "apikey", "token", "password", "passwd", "passphrase", "secret",
                     "authorization", "cookie", "credential", "username", "user", "login",
+                    "session",
                 ]
                 .iter()
                 .any(|needle| normalized.contains(needle));
@@ -1340,6 +1508,55 @@ fn sanitize_placeholders(name: &str, text: &str) -> Result<(String, Vec<String>)
                 ));
             }
         }
+        "opencode-free-sessions.json" => {
+            // Masked session ids must never go live: a placeholder
+            // warm id would be sent upstream as a real session.
+            // Drop every placeholder memo/warm/refusal entry.
+            let mut dropped = 0usize;
+            if let Some(memo) = value.get_mut("memo").and_then(|v| v.as_object_mut()) {
+                let before = memo.len();
+                memo.retain(|hash, entry| {
+                    !is_placeholder(hash)
+                        && !entry
+                            .get("session")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(is_placeholder)
+                });
+                dropped += before - memo.len();
+            }
+            if let Some(warm) = value.get_mut("warm").and_then(|v| v.as_object_mut()) {
+                for ids in warm.values_mut() {
+                    if let Some(ids) = ids.as_array_mut() {
+                        let before = ids.len();
+                        ids.retain(|id| !id.as_str().is_some_and(is_placeholder));
+                        dropped += before - ids.len();
+                    }
+                }
+            }
+            if let Some(refusals) =
+                value.get_mut("warm_refusals").and_then(|v| v.as_object_mut())
+            {
+                for lane in refusals.values_mut() {
+                    if let Some(lane) = lane.as_object_mut() {
+                        let before = lane.len();
+                        lane.retain(|id, _| !is_placeholder(id));
+                        dropped += before - lane.len();
+                    }
+                }
+            }
+            // Unknown/future shapes (e.g. future_field.session) get
+            // the same recursive placeholder clearing as every
+            // other document; the known shapes above are dropped
+            // whole instead of nulled.
+            if clear_placeholder_recursive(&mut value) {
+                dropped += 1;
+            }
+            if dropped > 0 {
+                warnings.push(format!(
+                    "opencode-free-sessions.json: {dropped} placeholder session entr(ies) dropped"
+                ));
+            }
+        }
         _ => {
             if clear_placeholder_recursive(&mut value) {
                 warnings.push(format!(
@@ -1436,7 +1653,7 @@ fn document_carries_masked_secret(text: &str) -> bool {
                     .collect();
                 let credential = [
                     "apikey", "token", "password", "secret", "key", "salt",
-                    "authorization", "credential",
+                    "authorization", "credential", "session",
                 ]
                 .iter()
                 .any(|n| normalized.contains(n));
@@ -1509,7 +1726,22 @@ pub fn restore(
     backup: &Backup,
     allow_redacted: bool,
 ) -> Result<RestoreReport, String> {
-    restore_with_writer(data_dir, backup, allow_redacted, &crate::write_secret_file)
+    restore_with_session_file(data_dir, backup, allow_redacted, None)
+}
+
+pub fn restore_with_session_file(
+    data_dir: &Path,
+    backup: &Backup,
+    allow_redacted: bool,
+    session_file: Option<&str>,
+) -> Result<RestoreReport, String> {
+    restore_with_writer(
+        data_dir,
+        backup,
+        allow_redacted,
+        session_file,
+        &crate::write_secret_file,
+    )
 }
 
 /// [`restore`] with the file writer injected, so tests can fail a write
@@ -1519,8 +1751,17 @@ fn restore_with_writer(
     data_dir: &Path,
     backup: &Backup,
     allow_redacted: bool,
+    session_file: Option<&str>,
     write_file: &dyn Fn(&Path, &str) -> std::io::Result<()>,
 ) -> Result<RestoreReport, String> {
+    let session_path = session_document_path(data_dir, session_file)?;
+    let doc_path = |name: &str| -> std::path::PathBuf {
+        if name == SESSION_DOCUMENT {
+            session_path.clone()
+        } else {
+            data_dir.join(name)
+        }
+    };
     let _io_guard = backup_io_lock();
     // Restore replaces the provenance document wholesale: serialize
     // against onboarding load-modify-save so neither side is lost.
@@ -1540,7 +1781,7 @@ fn restore_with_writer(
     let mut writes: Vec<PlannedWrite> = Vec::new();
     let mut unchanged = Vec::new();
     for (name, text) in plan {
-        let path = data_dir.join(name);
+        let path = doc_path(name);
         let original = match std::fs::read_to_string(&path) {
             Ok(existing) => Some(existing),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1574,7 +1815,7 @@ fn restore_with_writer(
         });
     }
     for name in &deleted_absent {
-        let path = data_dir.join(name);
+        let path = doc_path(name);
         let original = match std::fs::read_to_string(&path) {
             Ok(existing) => Some(existing),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1598,7 +1839,7 @@ fn restore_with_writer(
     // ── write, rolling back on failure ────────────────────────────────────
     let mut written: Vec<&PlannedWrite> = Vec::new();
     for write in &writes {
-        let path = data_dir.join(&write.name);
+        let path = doc_path(&write.name);
         let result = match &write.text {
             Some(text) => write_file(&path, text),
             None => std::fs::remove_file(&path),
@@ -1607,7 +1848,7 @@ fn restore_with_writer(
             let mut message = format!("writing {} failed: {e}", write.name);
             let mut rollback_errors = Vec::new();
             for done in written.iter().rev() {
-                let done_path = data_dir.join(&done.name);
+                let done_path = doc_path(&done.name);
                 let rolled = match &done.original {
                     Some(original) => write_file(&done_path, original),
                     None => std::fs::remove_file(&done_path),
@@ -1641,7 +1882,7 @@ fn restore_with_writer(
         if let Err(e) = crate::history::stage_pending_restore(data_dir, bytes) {
             let mut rollback_errors = Vec::new();
             for done in written.iter().rev() {
-                let done_path = data_dir.join(&done.name);
+                let done_path = doc_path(&done.name);
                 let rolled = match &done.original {
                     Some(original) => write_file(&done_path, original),
                     None => std::fs::remove_file(&done_path),
@@ -1755,9 +1996,55 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
             }
         }
         "combos.json" => {
-            serde_json::from_str::<Vec<crate::server::combos_admin::ManagedCombo>>(text)
-                .map(|_| ())
-                .map_err(|e| format!("invalid combos document: {e}"))
+            let rows = serde_json::from_str::<Vec<crate::server::combos_admin::ManagedCombo>>(text)
+                .map_err(|e| format!("invalid combos document: {e}"))?;
+            if rows.len() > crate::server::combos_admin::MAX_MANAGED_COMBOS {
+                return Err(format!(
+                    "invalid combos document: {} combos exceeds the {} cap",
+                    rows.len(),
+                    crate::server::combos_admin::MAX_MANAGED_COMBOS
+                ));
+            }
+            // Duplicate ids/names make PATCH/DELETE/routing ambiguous
+            // (GAP6 G3); >1024-step combos must not enter through
+            // restore either (validate_combo is the internal gate).
+            let mut ids = std::collections::HashSet::new();
+            let mut names = std::collections::HashSet::new();
+            for row in &rows {
+                if !row.id.trim().is_empty() && !ids.insert(row.id.as_str()) {
+                    return Err(format!(
+                        "invalid combos document: duplicate combo id '{}'",
+                        row.id
+                    ));
+                }
+                if !names.insert(row.name.trim()) {
+                    return Err(format!(
+                        "invalid combos document: duplicate combo name '{}'",
+                        row.name.trim()
+                    ));
+                }
+                // Cap gate only, not full validate_combo: legacy
+                // stored combos (unknown strategy, removed fields)
+                // must round-trip through their own backup; the
+                // write path enforces the full rules on edit.
+                let members = if !row.targets.is_empty() {
+                    row.targets.len()
+                } else {
+                    row.providers.len() + row.models.len()
+                };
+                if members > crate::server::combos_admin::MAX_COMBO_TARGETS
+                    || row.targets.len() > crate::server::combos_admin::MAX_COMBO_TARGETS
+                    || row.providers.len() > crate::server::combos_admin::MAX_COMBO_TARGETS
+                    || row.models.len() > crate::server::combos_admin::MAX_COMBO_TARGETS
+                {
+                    return Err(format!(
+                        "invalid combos document: combo '{}' has {members} steps, over the {} cap",
+                        row.name,
+                        crate::server::combos_admin::MAX_COMBO_TARGETS
+                    ));
+                }
+            }
+            Ok(())
         }
         "quotas.json" => {
             serde_json::from_str::<Vec<crate::server::combos_admin::QuotaOverride>>(text)
@@ -1945,15 +2232,28 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
                 Err("invalid ever-configured marker document".to_string())
             }
         }
-        "discovered-providers.json" | "model-aggregates.json" => {
-            let doc: serde_json::Value = serde_json::from_str(text)
-                .map_err(|e| format!("invalid {name} document: {e}"))?;
-            if doc.is_array() {
-                Ok(())
-            } else {
-                Err(format!("invalid {name} document: expected a JSON array"))
+        "discovered-providers.json" => {
+            let rows = serde_json::from_str::<Vec<crate::discovery::Candidate>>(text)
+                .map_err(|e| format!("invalid discovered-providers document: {e}"))?;
+            let mut ids = std::collections::HashSet::new();
+            for row in &rows {
+                if row.id.trim().is_empty() || !ids.insert(row.id.as_str()) {
+                    return Err(format!(
+                        "invalid discovered-providers document: empty or duplicate id '{}'",
+                        row.id
+                    ));
+                }
+                if row.enabled {
+                    return Err(format!(
+                        "invalid discovered-providers document: candidate '{}' is enabled; candidates are never routable",
+                        row.id
+                    ));
+                }
             }
+            Ok(())
         }
+        "model-aggregates.json" => crate::state::validate_aggregates_document(text)
+            .map_err(|e| format!("invalid model-aggregates document: {e}")),
         "free-catalog-overlay.json" => {
             let doc: crate::free_catalog::CatalogFile = serde_json::from_str(text)
                 .map_err(|e| format!("invalid free catalog overlay document: {e}"))?;
@@ -1965,24 +2265,72 @@ fn validate_document(name: &str, text: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        "provider-credentials.json"
-        | "learned-rate-limits.json"
-        | "quota-usage.json"
-        | "selection-affinity.json"
-        | "opencode-free.json"
-        | "opencode-free-budget.json"
-        | "opencode-free-sessions.json"
-        | "aa-quality-budget.json"
-        | "free-catalog-sync.json"
-        | "free-catalog-sync-pending.json"
-        | "upstream-quota-anchors.json" => {
+        // Semantic validation for the newer tracked documents: each
+        // is parsed with the exact type its owner loads, so a
+        // wrong-shape-but-valid-JSON document is refused at
+        // inspect/dry-run instead of quarantined at next boot.
+        "provider-credentials.json" => {
             let doc: serde_json::Value = serde_json::from_str(text)
-                .map_err(|e| format!("invalid {name} document: {e}"))?;
-            if doc.is_object() {
-                Ok(())
-            } else {
-                Err(format!("invalid {name} document: expected a JSON object"))
+                .map_err(|e| format!("invalid provider-credentials document: {e}"))?;
+            let obj = doc
+                .get("providers")
+                .and_then(|v| v.as_object())
+                .or_else(|| doc.as_object())
+                .ok_or_else(|| {
+                    "invalid provider-credentials document: expected an object".to_string()
+                })?;
+            for (id, entry) in obj {
+                serde_json::from_value::<crate::config::ProviderCredentials>(entry.clone())
+                    .map_err(|e| {
+                        format!("invalid provider-credentials document: entry '{id}': {e}")
+                    })?;
             }
+            Ok(())
+        }
+        "learned-rate-limits.json" => crate::router::ratelimit::validate_persisted_document(text)
+            .map_err(|e| format!("invalid learned-rate-limits document: {e}")),
+        "quota-usage.json" => crate::router::quota::validate_persisted_document(text)
+            .map_err(|e| format!("invalid quota-usage document: {e}")),
+        "selection-affinity.json" => crate::router::selection::validate_persisted_document(text)
+            .map_err(|e| format!("invalid selection-affinity document: {e}")),
+        "opencode-free.json" => crate::opencode_free::validate_cache_document(text)
+            .map_err(|e| format!("invalid opencode-free document: {e}")),
+        "opencode-free-budget.json" => {
+            crate::opencode_free_budget::validate_budget_document(text)
+                .map_err(|e| format!("invalid opencode-free-budget document: {e}"))
+        }
+        "opencode-free-sessions.json" => {
+            crate::opencode_free::validate_session_document(text)
+                .map_err(|e| format!("invalid opencode-free-sessions document: {e}"))
+        }
+        "aa-quality-budget.json" => {
+            serde_json::from_str::<crate::aa_quality::Budget>(text)
+                .map(|_| ())
+                .map_err(|e| format!("invalid aa-quality-budget document: {e}"))
+        }
+        "free-catalog-sync.json" => {
+            serde_json::from_str::<crate::free_catalog_sync::SyncState>(text)
+                .map(|_| ())
+                .map_err(|e| format!("invalid free-catalog-sync document: {e}"))
+        }
+        "free-catalog-sync-pending.json" => {
+            let pending =
+                serde_json::from_str::<crate::free_catalog_sync::PendingPreview>(text)
+                    .map_err(|e| format!("invalid free-catalog-sync-pending document: {e}"))?;
+            if pending.overlay.schema_version != 1 {
+                return Err(format!(
+                    "invalid free-catalog-sync-pending document: overlay schemaVersion {} (expected 1)",
+                    pending.overlay.schema_version
+                ));
+            }
+            Ok(())
+        }
+        "upstream-quota-anchors.json" => {
+            serde_json::from_str::<
+                std::collections::BTreeMap<String, crate::upstream_quota::Anchor>,
+            >(text)
+            .map(|_| ())
+            .map_err(|e| format!("invalid upstream-quota-anchors document: {e}"))
         }
         other => Err(format!("unknown tracked file \"{other}\"")),
     }
@@ -2098,6 +2446,7 @@ impl Backup {
             files,
             history_db: None,
             complete: self.complete,
+            envelope_warnings: self.envelope_warnings.clone(),
         })
     }
 
@@ -2149,8 +2498,42 @@ pub fn parse_upload(bytes: &[u8]) -> Result<Backup, String> {
             bytes.len()
         ));
     }
-    let backup: Backup =
+    let raw: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| format!("not a valid backup document: {e}"))?;
+    let mut backup: Backup = serde_json::from_value(raw.clone())
+        .map_err(|e| format!("not a valid backup document: {e}"))?;
+    // Envelope blindness (GAP6 G8): unknown top-level / per-file
+    // fields from a newer build were dropped by serde with no
+    // trace. Warn in inspect/dry-run omissions; do not refuse —
+    // the documents themselves are still validated semantically.
+    const ENVELOPE_KEYS: &[&str] = &[
+        "format_version", "mode", "created_at_ms", "app_version", "files",
+        "history_db", "complete",
+    ];
+    const FILE_KEYS: &[&str] = &["name", "json", "present"];
+    if let Some(object) = raw.as_object() {
+        for key in object.keys() {
+            if !ENVELOPE_KEYS.contains(&key.as_str()) {
+                backup.envelope_warnings.push(format!(
+                    "unknown backup envelope field '{key}' ignored (newer build?); it will not be restored"
+                ));
+            }
+        }
+        if let Some(files) = object.get("files").and_then(|f| f.as_array()) {
+            for file in files {
+                if let Some(file) = file.as_object() {
+                    for key in file.keys() {
+                        if !FILE_KEYS.contains(&key.as_str()) {
+                            backup.envelope_warnings.push(format!(
+                                "unknown field '{key}' on backup document '{}' ignored",
+                                file.get("name").and_then(|n| n.as_str()).unwrap_or("?")
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
     reject_unknown_entries(&backup)?;
     Ok(backup)
 }
@@ -2218,6 +2601,130 @@ mod backup_tests {
         assert!(auth.contains("redacted_placeholder"), "{auth}");
         let proxies = std::fs::read_to_string(target.path().join("proxies.json")).unwrap();
         assert!(!proxies.contains("proxyuser"), "{proxies}");
+    }
+
+    #[test]
+    fn redacted_export_strips_opencode_session_ids_everywhere() {
+        // Eli blocker 4 canary: session ids as memo values, warm
+        // array strings, warm_refusals keys, and memo seed hashes.
+        let sessions = r#"{
+            "memo": {"seedhashcanary": {"session": "ses_memocanary", "used_at_ms": 1}},
+            "warm": {"opencode-zen": ["ses_warmcanary"]},
+            "admission_blocked": true, "blocked_at_ms": 2,
+            "new_session_refusals": 3,
+            "warm_refusals": {"opencode-zen": {"ses_refusalcanary": 1}},
+            "future_field": {"session": "ses_futurecanary"}
+        }"#;
+        let source = data_dir_with(&[("opencode-free-sessions.json", sessions)]);
+        let redacted = export(source.path(), true).unwrap();
+        let blob = redacted
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for canary in [
+            "ses_memocanary",
+            "ses_warmcanary",
+            "ses_refusalcanary",
+            "ses_futurecanary",
+            "seedhashcanary",
+        ] {
+            assert!(!blob.contains(canary), "{canary} leaked: {blob}");
+        }
+        // Complete includes the sessions document; redacted strips
+        // ids but keeps the shape, and restoring it drops the
+        // placeholders instead of arming them upstream.
+        assert!(redacted.complete);
+        validate_backup(&redacted, true).unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let report = restore(target.path(), &redacted, true).unwrap();
+        assert!(
+            report.warnings.iter().any(|w| w.contains("placeholder session")),
+            "{report:?}"
+        );
+        let restored =
+            std::fs::read_to_string(target.path().join("opencode-free-sessions.json")).unwrap();
+        assert!(!restored.contains("****"), "{restored}");
+        // Full export carries sessions verbatim (complete = everything).
+        let full = export(source.path(), false).unwrap();
+        assert_eq!(
+            full.file("opencode-free-sessions.json").unwrap().json.as_deref(),
+            Some(sessions)
+        );
+        // Misshapen sessions fail closed on redacted export.
+        let bad = data_dir_with(&[(
+            "opencode-free-sessions.json",
+            r#"{"warm": {"opencode-zen": [123]}}"#,
+        )]);
+        assert!(export(bad.path(), true).is_err());
+    }
+
+    #[test]
+    fn custom_session_memo_file_is_backed_up_and_restored() {
+        let source = data_dir_with(&[(
+            "warm-custom.json",
+            r#"{"memo":{},"warm":{"opencode-zen":["ses_custom"]}}"#,
+        )]);
+        let backup =
+            export_with_session_file(source.path(), false, Some("warm-custom.json")).unwrap();
+        assert!(
+            backup
+                .file("opencode-free-sessions.json")
+                .is_some_and(|f| f.present),
+            "custom session file must travel under the canonical name"
+        );
+        let target = tempfile::tempdir().unwrap();
+        restore_with_session_file(target.path(), &backup, false, Some("other-name.json"))
+            .unwrap();
+        assert!(target.path().join("other-name.json").exists());
+        assert!(!target.path().join("opencode-free-sessions.json").exists());
+        // Collision with a tracked document is refused.
+        assert!(
+            export_with_session_file(source.path(), false, Some("settings.json")).is_err()
+        );
+    }
+
+    #[test]
+    fn envelope_unknown_fields_warn_and_semantic_validation_refuses_wrong_shapes() {
+        let upload = br#"{
+            "format_version": 2, "mode": "full", "created_at_ms": 0,
+            "app_version": "99.0.0", "future_envelope": true,
+            "files": [{"name": "quota-usage.json", "json": "{\"zzz\":1}",
+                       "present": true, "future_file_field": 1}],
+            "complete": false
+        }"#;
+        let backup = parse_upload(upload).unwrap();
+        let omissions = backup.omissions().join(" ");
+        assert!(omissions.contains("future_envelope"), "{omissions}");
+        assert!(omissions.contains("future_file_field"), "{omissions}");
+        assert!(omissions.contains("lrc-dumps/"), "{omissions}");
+        assert!(omissions.contains("history-jsonl-backup/"), "{omissions}");
+        assert!(omissions.contains("created_at_ms is 0"), "{omissions}");
+        // quota-usage {"zzz":1} is valid JSON, wrong shape: refused.
+        assert!(validate_backup(&backup, false).is_err());
+        // Duplicate combo ids + >1024 steps refused at validation.
+        let dup = backup_with(vec![BackupFile {
+            name: "combos.json".into(),
+            json: Some(
+                r#"[{"id":"c1","name":"a","providers":["p/m"]},
+                    {"id":"c1","name":"b","providers":["p/m"]}]"#
+                    .into(),
+            ),
+            present: true,
+        }]);
+        assert!(validate_backup(&dup, false)
+            .unwrap_err()
+            .contains("duplicate combo id"));
+        let steps: Vec<String> = (0..1025).map(|i| format!("p{i}/m")).collect();
+        let big = backup_with(vec![BackupFile {
+            name: "combos.json".into(),
+            json: Some(
+                serde_json::json!([{"id":"c1","name":"a","providers":steps}]).to_string(),
+            ),
+            present: true,
+        }]);
+        assert!(validate_backup(&big, false).unwrap_err().contains("cap"));
     }
 
     #[test]
@@ -2732,6 +3239,7 @@ mod backup_tests {
             ],
             history_db: None,
             complete: false,
+            envelope_warnings: Vec::new(),
         };
 
         let target = tempfile::tempdir().unwrap();
@@ -2764,6 +3272,7 @@ mod backup_tests {
             }],
             history_db: None,
             complete: false,
+            envelope_warnings: Vec::new(),
         };
         // Fresh target: the imported origins do not land.
         let target = tempfile::tempdir().unwrap();
@@ -2793,6 +3302,7 @@ mod backup_tests {
             files: vec![],
             history_db: None,
             complete: false,
+            envelope_warnings: Vec::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         let err = restore(dir.path(), &backup, false).unwrap_err();
@@ -2835,11 +3345,31 @@ mod backup_tests {
             }],
             history_db: None,
             complete: false,
+            envelope_warnings: Vec::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         let err = restore(dir.path(), &backup, false).unwrap_err();
         assert!(err.contains("unknown document"), "{err}");
         assert!(!dir.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn redacted_backup_masks_session_shapes() {
+        // opencode-free-sessions.json shapes: memo session value,
+        // warm list entries, warm_refusals session-id keys; plus a
+        // dashboard sess_ token and a numeric session neighbour.
+        let sessions = r#"{"memo":{"abc123":{"session":"ses_0123456789abABCDEFGHIJKLMN","used_at_ms":1}},"warm":{"lane":["ses_0123456789abABCDEFGHIJKLMN"]},"warm_refusals":{"lane":{"ses_0123456789abABCDEFGHIJKLMN":3}},"dashboard":"sess_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","sticky_session_window_seconds":300}"#;
+        let dir = data_dir_with(&[("opencode-free-sessions.json", sessions)]);
+        let redacted = export(dir.path(), true).unwrap();
+        let blob = redacted
+            .files
+            .iter()
+            .filter_map(|f| f.json.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!blob.contains("ses_0123456789ab"), "lane session leaked: {blob}");
+        assert!(!blob.contains("sess_0123456789abcdef"), "dashboard session leaked: {blob}");
+        assert!(blob.contains("300"), "numeric neighbour must survive: {blob}");
     }
 
     #[test]
@@ -2899,6 +3429,7 @@ mod backup_tests {
             files: vec![],
             history_db: None,
             complete: false,
+            envelope_warnings: Vec::new(),
         };
         assert_eq!(
             suggested_filename(&backup),
@@ -2920,6 +3451,7 @@ mod backup_tests {
             files,
             history_db: None,
             complete: false,
+            envelope_warnings: Vec::new(),
         }
     }
 
@@ -3089,7 +3621,7 @@ mod backup_tests {
             }
         };
         let err =
-            restore_with_writer(dir.path(), &backup, false, &fail_connections).unwrap_err();
+            restore_with_writer(dir.path(), &backup, false, None, &fail_connections).unwrap_err();
         assert!(err.contains("provider-connections.json"), "{err}");
         assert!(err.contains("rolled back"), "{err}");
         assert_eq!(

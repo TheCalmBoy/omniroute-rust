@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Hard limits (comboPredicates.ts).
-pub const MAX_COMBO_DEPTH: usize = 3;
+pub const MAX_COMBO_DEPTH: usize = 8;
 pub const MAX_COMBO_DEPTH_HARD: usize = 10;
 pub const MAX_GLOBAL_ATTEMPTS: usize = 30;
 /// Hard cap on candidates one combo expansion may materialise. Depth alone
@@ -39,14 +39,16 @@ pub struct AttemptBudget {
     limit: usize,
 }
 
-
 impl AttemptBudget {
     pub fn new() -> Self {
         Self::with_limit(MAX_GLOBAL_ATTEMPTS)
     }
 
     pub fn with_limit(limit: usize) -> Self {
-        Self { used: Arc::new(AtomicUsize::new(0)), limit }
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            limit,
+        }
     }
 
     /// Take one dispatch slot. `false` means the cap is spent and the
@@ -317,12 +319,12 @@ impl Candidate {
 /// candidate-list fingerprint for ad-hoc ordering). A single shared cursor
 /// made alternating combos starve each other exactly ([100,0]/[0,100])
 /// and froze nested round-robin blocks.
-static RR_COUNTERS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<String, u64>>,
-> = std::sync::OnceLock::new();
+static RR_COUNTERS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+    std::sync::OnceLock::new();
 
 fn next_rr_offset(cursor_key: &str, n: u64) -> u64 {
-    let counters = RR_COUNTERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let counters =
+        RR_COUNTERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let mut counters = counters.lock().unwrap_or_else(|e| e.into_inner());
     if counters.len() > 4096 && !counters.contains_key(cursor_key) {
         // Evict one, not all: clearing reset every combo's rotation.
@@ -600,8 +602,17 @@ pub fn request_features(
                     // agent client sends, often with no code in the text yet.
                     let name = text.to_ascii_lowercase();
                     if [
-                        "bash", "shell", "terminal", "exec", "edit", "write", "patch", "apply",
-                        "read_file", "grep", "glob",
+                        "bash",
+                        "shell",
+                        "terminal",
+                        "exec",
+                        "edit",
+                        "write",
+                        "patch",
+                        "apply",
+                        "read_file",
+                        "grep",
+                        "glob",
                     ]
                     .iter()
                     .any(|marker| name.contains(marker))
@@ -619,9 +630,25 @@ pub fn request_features(
     if !features.code && !sample.is_empty() {
         let lower = sample.to_ascii_lowercase();
         let markers = [
-            "fn ", "def ", "class ", "import ", "#include", "function ", "const ", "let ",
-            "public static", "=>", "();", "</", "select ", "git ", "cargo ", "npm ",
-            "traceback", "stack trace", "compile",
+            "fn ",
+            "def ",
+            "class ",
+            "import ",
+            "#include",
+            "function ",
+            "const ",
+            "let ",
+            "public static",
+            "=>",
+            "();",
+            "</",
+            "select ",
+            "git ",
+            "cargo ",
+            "npm ",
+            "traceback",
+            "stack trace",
+            "compile",
         ];
         let hits = markers.iter().filter(|m| lower.contains(**m)).count();
         features.code = lower.contains("```") || hits >= 2;
@@ -713,7 +740,9 @@ pub fn small_tier_model_name(model: &str) -> bool {
 /// without becoming unreachable. Unknown pricing (no catalog row, partial
 /// figures, or a legacy known-paid row without amounts) is exactly neutral:
 /// missing data must neither reward nor punish a candidate.
-pub fn decision_cost_score(cost: Option<&crate::model_catalog::ModelCost>) -> (i64, Option<&'static str>) {
+pub fn decision_cost_score(
+    cost: Option<&crate::model_catalog::ModelCost>,
+) -> (i64, Option<&'static str>) {
     let Some(cost) = cost else {
         return (0, None);
     };
@@ -797,11 +826,8 @@ pub fn decision_score(features: &RequestFeatures, profile: &DecisionProfile) -> 
     // code, agentic for tools, intelligence otherwise; unmatched models
     // are neutral. Recorded as `aa-quality` / `aa-quality-low` so the
     // request log shows when benchmark data moved the order.
-    let (quality_score, quality_reason) = crate::aa_quality::quality_score(
-        features.code,
-        features.has_tools,
-        profile.quality,
-    );
+    let (quality_score, quality_reason) =
+        crate::aa_quality::quality_score(features.code, features.has_tools, profile.quality);
     score += quality_score;
     if let Some(reason) = quality_reason {
         reasons.push(reason);
@@ -873,7 +899,9 @@ fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile 
             .aa_api_key
             .as_ref()
             .and_then(|_| crate::aa_quality::lookup(&candidate.model)),
-        load: state.circuits.inflight_for_model(&candidate.provider, &candidate.model),
+        load: state
+            .circuits
+            .inflight_for_model(&candidate.provider, &candidate.model),
         coding_name: coding_model_name(&candidate.model),
         small_tier: small_tier_model_name(&candidate.model),
     }
@@ -884,19 +912,17 @@ fn decision_profile(state: &AppState, candidate: &Candidate) -> DecisionProfile 
 /// default), so non-decision traffic pays nothing for this feature.
 pub fn any_decision_combo(state: &AppState) -> bool {
     normalize_strategy(&state.default_combo_strategy()) == "decision"
-        || state
-        .combos
-        .list()
-        .iter()
-        .filter(|c| c.enabled)
-        .any(|c| c.strategy.as_deref().is_some_and(|s| normalize_strategy(s) == "decision"))
-        || state
-            .config
-            .combos
-            .iter()
-            .any(|c| c.strategy.as_deref().is_some_and(|s| normalize_strategy(s) == "decision"))
+        || state.combos.list().iter().filter(|c| c.enabled).any(|c| {
+            c.strategy
+                .as_deref()
+                .is_some_and(|s| normalize_strategy(s) == "decision")
+        })
+        || state.config.combos.iter().any(|c| {
+            c.strategy
+                .as_deref()
+                .is_some_and(|s| normalize_strategy(s) == "decision")
+        })
 }
-
 
 /// One step of a combo after expansion: a leaf target, one `auto/*`
 /// candidate, or a whole nested combo whose own strategy has already ordered
@@ -913,54 +939,196 @@ struct StepGroup {
     order_locked: bool,
 }
 
+fn allowed_accounts(
+    state: &AppState,
+    candidate: &Candidate,
+) -> Vec<crate::state::AccountCredential> {
+    state
+        .accounts_for(&candidate.provider)
+        .into_iter()
+        .filter(|account| candidate.account_allowed(&account.connection_id))
+        .collect()
+}
+
+/// (tier, reset_in_ms, remaining, spendable, account_keys) for one
+/// candidate judged only on accounts that may serve it: a pin/subset
+/// naming a disabled/missing account is tier 4 (unavailable), never
+/// rescued by a healthy sibling's quota truth.
+fn candidate_quota(
+    state: &AppState,
+    candidate: &Candidate,
+    now_ms: u64,
+) -> (u8, u64, u64, bool, Vec<String>) {
+    if state
+        .circuits
+        .is_model_banned(&candidate.provider, &candidate.model)
+    {
+        let wait = state
+            .circuits
+            .model_ban_remaining_ms(&candidate.provider, &candidate.model)
+            .max(0) as u64;
+        return (3, wait, 0, false, Vec::new());
+    }
+    let accounts = state.accounts_for(&candidate.provider);
+    if candidate.account_restricted() && allowed_accounts(state, candidate).is_empty() {
+        return (4, u64::MAX, 0, false, Vec::new());
+    }
+    // (quota_key, circuit_key) pairs that may serve this candidate.
+    let lanes: Vec<(String, String)> = if accounts.is_empty() {
+        vec![(candidate.provider.clone(), candidate.provider.clone())]
+    } else {
+        allowed_accounts(state, candidate)
+            .iter()
+            .map(|account| {
+                (
+                    account.quota_key(&candidate.provider),
+                    account.circuit_key(&candidate.provider),
+                )
+            })
+            .collect()
+    };
+    if lanes.is_empty() {
+        return (4, u64::MAX, 0, false, Vec::new());
+    }
+    let account_keys: Vec<String> = lanes.iter().map(|(quota, _)| quota.clone()).collect();
+    let mut best: Option<(u8, u64, u64)> = None;
+    for (quota_key, circuit_key) in &lanes {
+        let blocked = state
+            .circuits
+            .blocked_remaining_ms(circuit_key)
+            .max(state.circuits.account_model_cooldown_remaining_ms(
+                &candidate.provider,
+                &candidate.model,
+                circuit_key,
+            ))
+            .max(0) as u64;
+        let truth = state.ratelimit.account_model_quota_truth(
+            &candidate.provider,
+            &candidate.model,
+            quota_key,
+            now_ms,
+        );
+        let (tier, reset_in, remaining) = if blocked > 0 {
+            (3, blocked, 0)
+        } else {
+            quota_tier(truth, now_ms)
+        };
+        let key = (tier, reset_in, remaining);
+        if best.is_none_or(|known| key < known) {
+            best = Some(key);
+        }
+    }
+    let (tier, reset_in, remaining) = best.unwrap_or((1, u64::MAX, 0));
+    (tier, reset_in, remaining, tier <= 1, account_keys)
+}
+
 fn group_load(state: &AppState, group: &StepGroup) -> i64 {
-    // Per-candidate model load, deduped: summing provider load per
-    // candidate double-counted same-provider members, and provider
-    // load alone cannot tell two models of one provider apart.
-    let mut seen: Vec<(&str, &str)> = Vec::new();
+    // Load of the lane dispatch would actually pick: least-loaded
+    // allowed account per candidate, plus ordering reservations.
+    // Provider/model load alone herded same-provider models and
+    // credited a pinned candidate with its siblings' idleness.
+    let mut seen: Vec<(&str, &str, Option<&str>)> = Vec::new();
     let mut load = 0i64;
     for c in &group.candidates {
-        if seen.contains(&(c.provider.as_str(), c.model.as_str())) {
+        let marker = (
+            c.provider.as_str(),
+            c.model.as_str(),
+            c.pinned_connection_id.as_deref(),
+        );
+        if seen.contains(&marker) {
             continue;
         }
-        seen.push((&c.provider, &c.model));
-        load += state.circuits.inflight_for_model(&c.provider, &c.model);
+        seen.push(marker);
+        let accounts = allowed_accounts(state, c);
+        let account_load = if accounts.is_empty() {
+            if c.account_restricted() {
+                i64::MAX / 4
+            } else {
+                state.circuits.inflight(&c.provider)
+            }
+        } else {
+            accounts
+                .iter()
+                .map(|account| state.circuits.inflight(&account.circuit_key(&c.provider)))
+                .min()
+                .unwrap_or(0)
+        };
+        // Model in-flight distinguishes same-provider models sharing
+        // one account (or none): account load alone ties them and
+        // least-used degenerates to declared order.
+        let model_load = state
+            .circuits
+            .inflight_for_model(&c.provider, &c.model)
+            .saturating_sub(state.circuits.reserved_for_model(&c.provider, &c.model));
+        load = load.saturating_add(
+            account_load
+                .saturating_add(model_load)
+                .saturating_add(state.circuits.reserved_for_model(&c.provider, &c.model)),
+        );
     }
     load
 }
 
-fn group_last_success(state: &AppState, group: &StepGroup) -> u128 {
-    group
-        .candidates
-        .iter()
-        .filter_map(|c| state.circuits.last_success_for_provider(&c.provider))
-        .map(|t| t.elapsed().as_nanos())
-        .min()
-        .unwrap_or(u128::MAX)
+fn group_last_used_ms(state: &AppState, group: &StepGroup) -> u64 {
+    // Per account+model last success: provider-level last success is
+    // shared by every model of the provider, so least-used degenerated
+    // to priority for same-provider candidates.
+    let mut latest = 0u64;
+    for c in &group.candidates {
+        let accounts = allowed_accounts(state, c);
+        if accounts.is_empty() {
+            if !c.account_restricted() {
+                latest = latest.max(state.ratelimit.last_used_ms(
+                    &c.provider,
+                    &c.model,
+                    &c.provider,
+                ));
+            }
+            continue;
+        }
+        for account in accounts {
+            latest = latest.max(state.ratelimit.last_used_ms(
+                &c.provider,
+                &c.model,
+                &account.quota_key(&c.provider),
+            ));
+        }
+    }
+    latest
 }
 
 fn group_context_window(state: &AppState, group: &StepGroup) -> i64 {
     group
         .candidates
         .iter()
-        .map(|c| state.capabilities_for_model(&c.provider, &c.model).context_window)
+        .map(|c| {
+            state
+                .capabilities_for_model(&c.provider, &c.model)
+                .context_window
+        })
         .max()
         .unwrap_or(0)
 }
 
 fn group_cost(group: &StepGroup) -> u64 {
     // Known price in milli-$/1M (ceil, so sub-$0.001 never truncates
-    // to free; a stated $0 stays 0). Unknown price sorts after every
-    // known price, ordered by provider tier: the old tier*10000 scale
-    // made an unknown tier-1 look like $10/1M, so known-expensive
-    // models lost to unknown ones.
+    // to free; a stated $0 stays 0). A compatible relay with no price
+    // of its own orders by the median priced row for the same model
+    // (ordering estimate only, never billing); truly unknown sorts
+    // after every known price. Sorting only by exact-provider price
+    // made cost-optimized degenerate to priority on priced relays.
     group
         .candidates
         .iter()
-        .map(|c| match model_cost(&c.provider, &c.model).and_then(|cost| cost.blended_per_1m()) {
-            Some(price) if price > 0.0 => ((price * 1000.0).ceil() as u64).max(1),
-            Some(_) => 0,
-            None => 1_000_000_000 + provider_cost(&c.provider) * 1000,
+        .map(|c| {
+            let price = model_cost(&c.provider, &c.model)
+                .and_then(|cost| cost.blended_per_1m())
+                .or_else(|| crate::model_catalog::ordering_blended_estimate(&c.provider, &c.model));
+            match price {
+                Some(price) if price > 0.0 => ((price * 1000.0).ceil() as u64).max(1),
+                Some(_) => 0,
+                None => 1_000_000_000 + provider_cost(&c.provider) * 1000,
+            }
         })
         .min()
         .unwrap_or(u64::MAX)
@@ -1004,35 +1172,56 @@ fn group_quota_tier(state: &AppState, group: &StepGroup, now_ms: u64) -> (u8, u6
         .candidates
         .iter()
         .map(|candidate| {
-            quota_tier(
-                state
-                    .ratelimit
-                    .provider_model_quota_truth(&candidate.provider, &candidate.model, now_ms),
-                now_ms,
-            )
+            let (tier, reset_in, remaining, _, _) = candidate_quota(state, candidate, now_ms);
+            (tier, reset_in, remaining)
         })
         .min()
-        .unwrap_or((1, u64::MAX, 0))
+        .unwrap_or((4, u64::MAX, 0))
+}
+
+fn group_spendable(state: &AppState, group: &StepGroup, now_ms: u64) -> bool {
+    group
+        .candidates
+        .iter()
+        .any(|candidate| candidate_quota(state, candidate, now_ms).3)
 }
 
 fn group_latency_ms(state: &AppState, group: &StepGroup, now_ms: u64) -> i64 {
+    // Model+account EWMA only: a fast sibling model/account must not
+    // lend its latency to a dead pin or a slow model. No sample yet
+    // is the neutral prior, not a sibling's verdict.
     let mut best: Option<f64> = None;
     for candidate in &group.candidates {
-        let accounts = state.accounts_for(&candidate.provider);
+        let accounts = allowed_accounts(state, candidate);
         let keys: Vec<String> = if accounts.is_empty() {
+            if candidate.account_restricted() {
+                continue;
+            }
             vec![candidate.provider.clone()]
         } else {
             accounts
                 .iter()
-                .filter(|account| candidate.account_allowed(&account.connection_id))
                 .map(|account| account.quota_key(&candidate.provider))
                 .collect()
         };
         for key in keys {
-            if let Some(latency) = state.selection.ewma_latency_ms(&key, now_ms) {
+            if let Some(latency) = state.selection.ewma_latency_for_model_ms(
+                &candidate.provider,
+                &candidate.model,
+                &key,
+                now_ms,
+            ) {
                 best = Some(best.map_or(latency, |known: f64| known.min(latency)));
             }
         }
+    }
+    if best.is_none()
+        && group
+            .candidates
+            .iter()
+            .all(|c| c.account_restricted() && allowed_accounts(state, c).is_empty())
+    {
+        return i64::MAX / 4;
     }
     best.map(|latency| latency.round() as i64).unwrap_or(500)
 }
@@ -1046,14 +1235,26 @@ fn reserve_head(state: &AppState, strategy: &str, candidates: &[Candidate]) {
         "smart" | "least-used" | "p2c" | "lkgp"
     ) {
         if let Some(head) = candidates.first() {
-            state
-                .circuits
-                .reserve_for_ordering(&head.provider, &head.model);
+            let now = crate::router::quota::now_ms();
+            if candidate_quota(state, head, now).0 < 3 {
+                state
+                    .circuits
+                    .reserve_for_ordering(&head.provider, &head.model);
+            }
         }
     }
 }
 
 fn explore_equal_load(state: &AppState, sub: &mut [StepGroup], cursor_key: &str) {
+    explore_equal_load_spendable(state, sub, cursor_key, true);
+}
+
+fn explore_equal_load_spendable(
+    state: &AppState,
+    sub: &mut [StepGroup],
+    cursor_key: &str,
+    spendable_only: bool,
+) {
     if preview_only() || sub.len() < 2 {
         return;
     }
@@ -1067,7 +1268,10 @@ fn explore_equal_load(state: &AppState, sub: &mut [StepGroup], cursor_key: &str)
         &format!("explore-target:{cursor_key}"),
         (sub.len() - 1) as u64,
     ) as usize;
-    if group_load(state, &sub[target]) <= group_load(state, &sub[0]) {
+    let now = crate::router::quota::now_ms();
+    if group_load(state, &sub[target]) <= group_load(state, &sub[0])
+        && (!spendable_only || group_spendable(state, &sub[target], now))
+    {
         sub.swap(0, target);
     }
 }
@@ -1088,7 +1292,7 @@ fn order_groups_with_features(
     features: Option<&RequestFeatures>,
     cursor_key: &str,
 ) -> Vec<StepGroup> {
-    order_groups_with_affinity(state, strategy, groups, features, cursor_key, None)
+    order_groups_with_affinity(state, strategy, groups, features, cursor_key, "", None)
 }
 
 fn order_groups_with_affinity(
@@ -1097,6 +1301,7 @@ fn order_groups_with_affinity(
     mut groups: Vec<StepGroup>,
     features: Option<&RequestFeatures>,
     cursor_key: &str,
+    combo_name: &str,
     affinity: Option<&OrderAffinity>,
 ) -> Vec<StepGroup> {
     if groups.len() <= 1 {
@@ -1115,14 +1320,29 @@ fn order_groups_with_affinity(
     match normalize_strategy(strategy) {
         "round-robin" => {
             if !preview_only() {
+                // Normalize by the smallest positive weight: stored
+                // 1e308 weights summed to inf and the last candidate
+                // took 100% of draws, while scaling the largest to
+                // 100 slots froze equal weights at head for 100 calls.
+                // Smallest-positive = 1 slot keeps the ratio and the
+                // rotation period short (equal weights: 1 slot each).
+                let min_weight = sub
+                    .iter()
+                    .map(|group| group.weight)
+                    .filter(|weight| weight.is_finite() && *weight > 0.0)
+                    .fold(f64::INFINITY, f64::min);
                 let slots: Vec<u64> = sub
                     .iter()
                     .map(|group| {
-                        if group.weight.is_finite() && group.weight > 0.0 {
-                            (group.weight.round() as u64).clamp(1, 100)
+                        if min_weight.is_finite()
+                            && group.weight.is_finite()
+                            && group.weight > 0.0
+                        {
+                            (group.weight / min_weight).round() as u64
                         } else {
                             1
                         }
+                        .clamp(1, 100)
                     })
                     .collect();
                 let total: u64 = slots.iter().sum();
@@ -1173,8 +1393,8 @@ fn order_groups_with_affinity(
                 let score = |g: &StepGroup| {
                     (
                         load(g),
+                        group_last_used_ms(state, g),
                         group_latency_ms(state, g, now),
-                        std::cmp::Reverse(group_last_success(state, g)),
                     )
                 };
                 let lighter = if a != b && score(&sub[a]) > score(&sub[b]) {
@@ -1206,14 +1426,22 @@ fn order_groups_with_affinity(
                         0.0
                     }
                 };
-                let total: f64 = sub.iter().map(weight_of).sum();
-                if total <= 0.0 {
+                let max_weight = sub.iter().map(weight_of).fold(0.0f64, f64::max);
+                let normalized = |g: &StepGroup| {
+                    if max_weight > 0.0 {
+                        weight_of(g) / max_weight
+                    } else {
+                        0.0
+                    }
+                };
+                let total: f64 = sub.iter().map(normalized).sum();
+                if total <= 0.0 || !total.is_finite() {
                     rand::Rng::random_range(&mut rand::rng(), 0..sub.len())
                 } else {
                     let mut pick = rand::Rng::random::<f64>(&mut rand::rng()) * total;
                     let mut chosen = sub.len() - 1;
                     for (i, g) in sub.iter().enumerate() {
-                        pick -= weight_of(g);
+                        pick -= normalized(g);
                         if pick < 0.0 {
                             chosen = i;
                             break;
@@ -1235,8 +1463,8 @@ fn order_groups_with_affinity(
             sub.sort_by_key(|g| {
                 (
                     group_load(state, g),
+                    group_last_used_ms(state, g),
                     group_latency_ms(state, g, now),
-                    std::cmp::Reverse(group_last_success(state, g)),
                 )
             });
             explore_equal_load(state, &mut sub, cursor_key);
@@ -1250,19 +1478,27 @@ fn order_groups_with_affinity(
             // evidence; stale groups sort by load among themselves.
             let now = crate::router::quota::now_ms();
             sub.sort_by_key(|g| {
-                let elapsed = group_last_success(state, g);
-                let stale = elapsed > 600_000_000_000u128;
+                let last_used = group_last_used_ms(state, g);
+                let stale = last_used == 0 || now.saturating_sub(last_used) > 600_000;
                 (
                     stale,
+                    std::cmp::Reverse(last_used),
                     group_latency_ms(state, g, now),
-                    if stale { 0 } else { elapsed },
                     group_load(state, g),
                 )
             });
             explore_equal_load(state, &mut sub, cursor_key);
         }
         "cost-optimized" => {
-            sub.sort_by_key(group_cost);
+            let now = crate::router::quota::now_ms();
+            sub.sort_by_key(|g| {
+                (
+                    group_cost(g),
+                    group_load(state, g),
+                    group_last_used_ms(state, g),
+                    group_latency_ms(state, g, now),
+                )
+            });
         }
         "context-optimized" => {
             // Largest context window first (the candidate most likely to hold
@@ -1298,8 +1534,7 @@ fn order_groups_with_affinity(
                 .map(|mut group| {
                     let mut best: Option<(bool, i64)> = None;
                     for candidate in &mut group.candidates {
-                        let verdict =
-                            decision_score(features, &decision_profile(state, candidate));
+                        let verdict = decision_score(features, &decision_profile(state, candidate));
                         candidate.decision_reason =
                             Some(format!("decision:{}", verdict.reasons.join("+")));
                         let key = (verdict.eligible, verdict.score);
@@ -1320,8 +1555,8 @@ fn order_groups_with_affinity(
         "smart" => {
             let now = crate::router::quota::now_ms();
             sub.sort_by_key(|g| {
-                let elapsed = group_last_success(state, g);
-                let stale = elapsed > 600_000_000_000u128;
+                let last_used = group_last_used_ms(state, g);
+                let stale = last_used == 0 || now.saturating_sub(last_used) > 600_000;
                 let (tier, reset_in, remaining) = group_quota_tier(state, g, now);
                 (
                     group_load(state, g),
@@ -1331,40 +1566,54 @@ fn order_groups_with_affinity(
                     group_latency_ms(state, g, now),
                     group_cost(g),
                     stale,
-                    std::cmp::Reverse(elapsed.min(600_000_000_000)),
+                    last_used,
                 )
             });
             let mut pinned = false;
             if let Some(affinity) = affinity.filter(|_| !preview_only()) {
-                let pairs: Vec<(String, String)> = sub
+                // Every candidate in every group (nested members are
+                // not just the group's head), judged spendable on its
+                // allowed accounts only.
+                let mut flat: Vec<(usize, crate::router::selection::ComboAffinityCandidate)> =
+                    Vec::new();
+                for (group_index, group) in sub.iter().enumerate() {
+                    for candidate in &group.candidates {
+                        let (_, _, _, spendable, account_keys) =
+                            candidate_quota(state, candidate, now);
+                        flat.push((
+                            group_index,
+                            crate::router::selection::ComboAffinityCandidate {
+                                provider: candidate.provider.clone(),
+                                model: candidate.model.clone(),
+                                spendable,
+                                account_keys,
+                            },
+                        ));
+                    }
+                }
+                let affinity_candidates: Vec<_> = flat
                     .iter()
-                    .map(|group| {
-                        group
-                            .candidates
-                            .first()
-                            .map(|candidate| {
-                                (candidate.provider.clone(), candidate.model.clone())
-                            })
-                            .unwrap_or_default()
-                    })
+                    .map(|(_, candidate)| candidate.clone())
                     .collect();
                 let config = state
                     .selection_config
                     .read()
                     .map(|config| config.clone())
                     .unwrap_or_default();
-                if let Some(index) = state.selection.combo_pin_index(
+                if let Some(flat_index) = state.selection.combo_pin_index(
                     &config,
+                    combo_name,
                     &affinity.key,
                     affinity.est_prefix_tokens,
-                    &pairs,
+                    &affinity_candidates,
                     now,
                 ) {
-                    if group_quota_tier(state, &sub[index], now).0 < 3 {
+                    let index = flat[flat_index].0;
+                    if index != 0 {
                         let group = sub.remove(index);
                         sub.insert(0, group);
-                        pinned = true;
                     }
+                    pinned = true;
                 }
             }
             if !pinned {
@@ -1424,6 +1673,7 @@ pub fn parse_provider_spec(spec: &str) -> (String, Option<String>, f64) {
             w.parse::<f64>()
                 .ok()
                 .filter(|weight| weight.is_finite() && *weight >= 0.0)
+                .map(|weight| weight.min(100.0))
                 .unwrap_or(1.0),
         ),
         _ => (spec, 1.0),
@@ -1565,11 +1815,12 @@ fn candidates_for_combo(
         groups,
         features,
         &cursor_key,
+        combo_name,
         affinity,
     )
-        .into_iter()
-        .flat_map(|group| group.candidates)
-        .collect();
+    .into_iter()
+    .flat_map(|group| group.candidates)
+    .collect();
     for (position, candidate) in cands.iter_mut().enumerate() {
         candidate.position = position;
     }
@@ -1619,6 +1870,154 @@ fn combo_reference(state: &AppState, name: &str) -> Option<ComboRef> {
     None
 }
 
+/// Configured members of the combo a request names, for deny-whole
+/// scope judgment (Pedro: a restricted key reaching any combo
+/// member outside its allow lists is refused whole, never narrowed
+/// to the allowed members).
+///
+/// Judged as configured, before request-time pruning: hidden,
+/// schedule-inactive, free-lane-off, local-lane-unopted, pin/subset
+/// unavailable and quota-only members all count — pruning them
+/// first silently narrowed the combo for exactly the keys the
+/// deny-whole rule protects. Explicit exceptions, the only ones:
+/// disabled combos/steps are not configured members (the operator
+/// removed them), and a bare-model claim (request names a model a
+/// combo declares, not the combo) is not a combo request — it can
+/// only ever serve the named model, judged as a candidate.
+/// `auto/*` members are the live roster with no request-fit filter.
+/// Nested combos expand recursively; a cycle, depth overflow, or a
+/// member count past the cap sets `unprovable` — the caller must
+/// deny rather than guess the tail was in scope.
+pub struct ConfiguredMembers {
+    pub members: Vec<(String, String)>,
+    pub unprovable: bool,
+}
+
+const MAX_CONFIGURED_MEMBERS: usize = 4096;
+
+pub fn configured_members(state: &AppState, model_str: &str) -> Option<ConfiguredMembers> {
+    let aliased;
+    let model_str = match state.model_aliases.resolve(model_str) {
+        Some(target) => {
+            aliased = target;
+            aliased.as_str()
+        }
+        None => model_str,
+    };
+    let mut out = ConfiguredMembers {
+        members: Vec::new(),
+        unprovable: false,
+    };
+    if let Some(canonical) = canonical_auto_name(model_str) {
+        for candidate in auto_candidates(state, canonical, None) {
+            push_configured(&mut out, candidate.provider, candidate.model);
+        }
+        return Some(out);
+    }
+    let requested = model_str.strip_prefix("combo/").unwrap_or(model_str);
+    // Every enabled mirror of the named combo: resolution serves
+    // the first mirror that fields a candidate, so judging only one
+    // mirror could bless a chain another mirror actually serves.
+    let mut found = false;
+    for combo in state.combos.list().into_iter().filter(|c| c.enabled) {
+        if combo.name != requested {
+            continue;
+        }
+        found = true;
+        let specs: Vec<String> = if combo.targets.is_empty() {
+            combo.providers.clone()
+        } else {
+            combo
+                .targets
+                .iter()
+                .filter(|t| t.enabled && !t.target.trim().is_empty())
+                .map(|t| t.target.clone())
+                .collect()
+        };
+        let mut chain = vec![requested.to_string()];
+        expand_configured(state, &specs, requested, 0, &mut chain, &mut out);
+    }
+    for combo in &state.config.combos {
+        if combo.name != requested {
+            continue;
+        }
+        found = true;
+        let mut chain = vec![requested.to_string()];
+        expand_configured(state, &combo.providers, requested, 0, &mut chain, &mut out);
+    }
+    found.then_some(out)
+}
+
+fn push_configured(out: &mut ConfiguredMembers, provider: String, model: String) {
+    if out.members.len() >= MAX_CONFIGURED_MEMBERS {
+        out.unprovable = true;
+        return;
+    }
+    out.members.push((provider, model));
+}
+
+fn expand_configured(
+    state: &AppState,
+    specs: &[String],
+    member_model: &str,
+    depth: usize,
+    chain: &mut Vec<String>,
+    out: &mut ConfiguredMembers,
+) {
+    for spec in specs {
+        let spec = spec.trim();
+        if spec.is_empty() {
+            continue;
+        }
+        let spec_name = spec
+            .rsplit_once('=')
+            .map(|(head, _)| head)
+            .filter(|head| !head.is_empty())
+            .unwrap_or(spec);
+        let (provider, model, _weight) = parse_provider_spec(spec);
+        let is_provider = state.registry.contains(&provider);
+        if !is_provider {
+            if let Some(canonical) = canonical_auto_name(spec_name) {
+                if depth >= MAX_COMBO_DEPTH {
+                    out.unprovable = true;
+                    continue;
+                }
+                for candidate in auto_candidates(state, canonical, None) {
+                    push_configured(out, candidate.provider, candidate.model);
+                }
+                continue;
+            }
+            if let Some(nested) = combo_reference(state, spec_name) {
+                let bare = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
+                if depth >= MAX_COMBO_DEPTH || chain.iter().any(|name| name == bare) {
+                    out.unprovable = true;
+                    continue;
+                }
+                let specs: Vec<String> = if nested.targets.is_empty() {
+                    nested.providers
+                } else {
+                    nested
+                        .targets
+                        .iter()
+                        .filter(|t| t.enabled && !t.target.trim().is_empty())
+                        .map(|t| t.target.clone())
+                        .collect()
+                };
+                chain.push(bare.to_string());
+                expand_configured(state, &specs, member_model, depth + 1, chain, out);
+                chain.pop();
+                continue;
+            }
+        }
+        let provider = state.resolve_provider_token(&provider);
+        push_configured(
+            out,
+            provider,
+            model.unwrap_or_else(|| member_model.to_string()),
+        );
+    }
+}
+
 /// A local lane (Ollama / LM Studio / a compatible id on a loopback base)
 /// is dialable only when the operator opted it in with an enabled
 /// connection or credential — exactly the set `providers_with_keys`
@@ -1647,13 +2046,13 @@ fn dedupe_groups(groups: Vec<StepGroup>) -> Vec<StepGroup> {
                     && g.candidates[0].provider == candidate.provider
                     && g.candidates[0].model == candidate.model
                     && g.candidates[0].pinned_connection_id == candidate.pinned_connection_id
-                    && g.candidates[0].allowed_connection_ids
-                        == candidate.allowed_connection_ids
+                    && g.candidates[0].allowed_connection_ids == candidate.allowed_connection_ids
                     && g.candidates[0].quota_only == candidate.quota_only
                     && g.candidates[0].hidden == candidate.hidden
             }) {
-                existing.weight += group.weight;
-                existing.candidates[0].weight += candidate.weight;
+                existing.weight = (existing.weight + group.weight).min(1_000_000.0);
+                existing.candidates[0].weight =
+                    (existing.candidates[0].weight + candidate.weight).min(1_000_000.0);
                 continue;
             }
         }
@@ -1688,8 +2087,17 @@ fn expand_groups(
 ) -> Vec<StepGroup> {
     let mut budget = MAX_EXPANDED_CANDIDATES;
     expand_groups_budgeted(
-        state, specs, targets, member_model, depth, chain, combo_name, fit, features,
-        affinity, &mut budget,
+        state,
+        specs,
+        targets,
+        member_model,
+        depth,
+        chain,
+        combo_name,
+        fit,
+        features,
+        affinity,
+        &mut budget,
     )
 }
 
@@ -1765,20 +2173,27 @@ fn expand_groups_budgeted(
             }
         }
         let weight = match meta {
-            Some(t) if t.weight > 0.0 => t.weight,
+            Some(t) if t.weight.is_finite() && t.weight > 0.0 => t.weight.min(100.0),
             _ => weight,
         };
 
         if !is_provider && canonical_auto_name(spec_name).is_some() {
             if depth >= MAX_COMBO_DEPTH {
                 tracing::warn!(combo = %combo_name, step = %spec, "combo step exceeds the nesting depth; skipped");
+                if let Some(last) = out.last_mut().and_then(|g| g.candidates.last_mut()) {
+                    last.expansion_truncated = true;
+                }
                 continue;
             }
             // The scored free roster's order *is* its ranking: mark those
             // candidates so the enclosing combo's strategy cannot rotate or
             // shuffle them away (only this step, not the whole combo).
             let roster_locked = canonical_auto_name(spec_name) == Some("auto/free");
-            let roster = auto_candidates(state, canonical_auto_name(spec_name).unwrap_or(spec_name), fit);
+            let roster = auto_candidates(
+                state,
+                canonical_auto_name(spec_name).unwrap_or(spec_name),
+                fit,
+            );
             let roster_len = roster.len().max(1) as f64;
             for mut candidate in roster {
                 if *budget == 0 {
@@ -1800,8 +2215,7 @@ fn expand_groups_budgeted(
                     // Innermost subset wins: an outer step's subset only
                     // applies when the expanded candidate carries none.
                     if candidate.allowed_connection_ids.is_empty() {
-                        candidate.allowed_connection_ids =
-                            meta.allowed_connection_ids.clone();
+                        candidate.allowed_connection_ids = meta.allowed_connection_ids.clone();
                     }
                 }
                 out.push(StepGroup {
@@ -1821,6 +2235,9 @@ fn expand_groups_budgeted(
                 }
                 if depth >= MAX_COMBO_DEPTH {
                     tracing::warn!(combo = %combo_name, step = %spec, "combo step exceeds the nesting depth; skipped");
+                    if let Some(last) = out.last_mut().and_then(|g| g.candidates.last_mut()) {
+                        last.expansion_truncated = true;
+                    }
                     continue;
                 }
                 chain.push(spec_name.to_string());
@@ -1847,15 +2264,18 @@ fn expand_groups_budgeted(
                     dedupe_groups(visible_groups(state, inner)),
                     features,
                     spec_name,
+                    spec_name,
                     affinity,
                 );
-                let mut candidates: Vec<Candidate> =
-                    ordered.into_iter().flat_map(|group| group.candidates).collect();
+                let mut candidates: Vec<Candidate> = ordered
+                    .into_iter()
+                    .flat_map(|group| group.candidates)
+                    .collect();
                 if candidates.is_empty() {
                     continue;
                 }
                 for candidate in &mut candidates {
-                    candidate.weight *= weight;
+                    candidate.weight = (candidate.weight * weight).min(1_000_000.0);
                     if let Some(meta) = meta {
                         candidate.hidden |= meta.hidden;
                         candidate.quota_only |= meta.fallback_only_on_quota_exhaustion;
@@ -1870,8 +2290,7 @@ fn expand_groups_budgeted(
                         // Innermost subset wins: an outer step's subset only
                         // applies when the expanded candidate carries none.
                         if candidate.allowed_connection_ids.is_empty() {
-                            candidate.allowed_connection_ids =
-                                meta.allowed_connection_ids.clone();
+                            candidate.allowed_connection_ids = meta.allowed_connection_ids.clone();
                         }
                     }
                 }
@@ -2243,7 +2662,7 @@ pub fn free_candidates(state: &AppState, combo_name: &str) -> Vec<Candidate> {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
-                expansion_truncated: false,
+            expansion_truncated: false,
         })
         .collect()
 }
@@ -2431,7 +2850,8 @@ pub fn resolve_candidates_with_affinity(
     if !named.is_empty() {
         for (name, strategy, providers, models, targets) in &named {
             if let Some(cands) = candidates_for_combo(
-                state, name, *strategy, providers, models, targets, model_str, &parsed, fit, features, affinity,
+                state, name, *strategy, providers, models, targets, model_str, &parsed, fit,
+                features, affinity,
             ) {
                 return cands;
             }
@@ -2500,7 +2920,7 @@ pub fn resolve_candidates_with_affinity(
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
-                expansion_truncated: false,
+            expansion_truncated: false,
         });
         return out;
     }
@@ -2532,7 +2952,6 @@ pub fn resolve_candidates_with_affinity(
     }
     out
 }
-
 
 /// Runtime behaviour (retries / retry delay / failover-on-429) of the
 /// named combo: dashboard-managed first, then `omniroute.toml`, else the
@@ -2662,14 +3081,20 @@ pub fn candidate_skip_reason(state: &AppState, candidate: &Candidate) -> Option<
             ));
         }
     }
-    if state.circuits.is_model_banned(&candidate.provider, &candidate.model) {
+    if state
+        .circuits
+        .is_model_banned(&candidate.provider, &candidate.model)
+    {
         return Some("model banned".to_string());
     }
     if !state.circuits.is_available(&candidate.provider) {
         let wait = state.circuits.cooldown_remaining_ms(&candidate.provider);
         return Some(format!("provider unavailable, retry in {wait}ms"));
     }
-    if state.circuits.is_model_cooling(&candidate.provider, &candidate.model) {
+    if state
+        .circuits
+        .is_model_cooling(&candidate.provider, &candidate.model)
+    {
         let wait = state
             .circuits
             .model_cooldown_remaining_ms(&candidate.provider, &candidate.model);
@@ -2696,7 +3121,11 @@ pub fn combo_step_skip_reasons(
         combo
             .providers
             .iter()
-            .map(|spec| ComboTarget { target: spec.clone(), enabled: true, ..Default::default() })
+            .map(|spec| ComboTarget {
+                target: spec.clone(),
+                enabled: true,
+                ..Default::default()
+            })
             .collect()
     } else {
         combo.targets.clone()
@@ -2726,7 +3155,9 @@ pub fn combo_step_skip_reasons(
         }
         let (provider, model, _) = parse_provider_spec(spec);
         let is_leaf = state.registry.contains(&provider)
-            || state.registry.contains(&state.resolve_provider_token(&provider));
+            || state
+                .registry
+                .contains(&state.resolve_provider_token(&provider));
         if !is_leaf
             && !AUTO_COMBO_NAMES.contains(&bare)
             && combo_reference(state, bare).is_none()
@@ -2809,7 +3240,7 @@ mod load_order_tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
-                expansion_truncated: false,
+            expansion_truncated: false,
         }
     }
 
@@ -2873,7 +3304,6 @@ mod load_order_tests {
         assert!(b <= 8, "exploration swamped the greedy head: {heads:?}");
     }
 
-
     #[test]
     fn smart_exploration_reaches_candidate_c() {
         let state = AppState::for_tests(Vec::new(), None);
@@ -2899,7 +3329,16 @@ mod load_order_tests {
     #[test]
     fn lkgp_prefers_the_most_recent_success() {
         let state = crate::state::AppState::for_tests(Vec::new(), None);
-        state.circuits.record_success("p2"); // p2 has the most recent success
+        // Last-used truth is per provider+model+account (ratelimit),
+        // recorded on dispatch success alongside the circuit verdict.
+        state.ratelimit.record_success(
+            "p2",
+            "m",
+            "p2",
+            10,
+            None,
+            crate::router::quota::now_ms(),
+        );
         let out = order_candidates(&state, "lkgp", vec![cand("p0"), cand("p1"), cand("p2")]);
         assert_eq!(
             out[0].provider, "p2",
@@ -2953,8 +3392,14 @@ mod tests {
         assert!(quota_tier(truth(1, 100, Some(now + 5_000)), now) < quota_tier(None, now));
         assert!(quota_tier(None, now) < quota_tier(truth(0, 5, Some(now + 60_000)), now));
         for legacy in [
-            "quota-weighted", "quota-share", "reset-aware", "reset-window",
-            "weekly-reset", "reset-window-order", "cache-optimized", "decision",
+            "quota-weighted",
+            "quota-share",
+            "reset-aware",
+            "reset-window",
+            "weekly-reset",
+            "reset-window-order",
+            "cache-optimized",
+            "decision",
         ] {
             assert_eq!(try_normalize_strategy(legacy), Some("smart"), "{legacy}");
         }
@@ -3068,10 +3513,31 @@ mod tests {
 
     #[test]
     fn deterministic_label_follows_strategy_aliases() {
-        for s in ["priority", "failover", "round-robin", "rr", "roundrobin", " RR ", "fill-first", "auto"] {
+        for s in [
+            "priority",
+            "failover",
+            "round-robin",
+            "rr",
+            "roundrobin",
+            " RR ",
+            "fill-first",
+            "auto",
+        ] {
             assert!(is_deterministic_strategy(s), "{s}");
         }
-        for s in ["smart", "cache-optimized", "quota-weighted", "reset-aware", "usage", "least-used", "context", "cost", "random", "decision", "weighted"] {
+        for s in [
+            "smart",
+            "cache-optimized",
+            "quota-weighted",
+            "reset-aware",
+            "usage",
+            "least-used",
+            "context",
+            "cost",
+            "random",
+            "decision",
+            "weighted",
+        ] {
             assert!(!is_deterministic_strategy(s), "{s}");
         }
     }
@@ -3112,10 +3578,16 @@ mod tests {
         assert!(is_known_strategy("decision"));
         assert!(!is_canonical_strategy("decision"));
         assert!(strategy_write_error("decision").unwrap().contains("smart"));
-        assert!(strategy_write_error("quota-share").unwrap().contains("smart"));
-        assert!(strategy_write_error("fill-first").unwrap().contains("priority"));
+        assert!(strategy_write_error("quota-share")
+            .unwrap()
+            .contains("smart"));
+        assert!(strategy_write_error("fill-first")
+            .unwrap()
+            .contains("priority"));
         assert!(strategy_write_error("smart").is_none());
-        assert!(strategy_write_error("bogus").unwrap().contains("unknown strategy"));
+        assert!(strategy_write_error("bogus")
+            .unwrap()
+            .contains("unknown strategy"));
         assert_eq!(canonical_auto_name("auto/best-fast"), Some("auto/best"));
         assert_eq!(canonical_auto_name("auto/claude-opus"), Some("auto/best"));
         assert_eq!(canonical_auto_name("auto/best-free"), Some("auto/free"));
@@ -3168,7 +3640,11 @@ mod tests {
             &vision,
             &DecisionProfile {
                 supports_vision: true,
-                cost: Some(crate::model_catalog::ModelCost::priced(3.0, 15.0, Some(0.3))),
+                cost: Some(crate::model_catalog::ModelCost::priced(
+                    3.0,
+                    15.0,
+                    Some(0.3),
+                )),
                 ..decision_profile_for_test()
             },
         );
@@ -3275,7 +3751,10 @@ mod tests {
         // Free dominates: +50, far clear of even a near-free paid bonus.
         assert_eq!(score(Some(ModelCost::FREE)), (50, Some("free")));
         let near_free = score(priced(0.001, 0.001)).0;
-        assert!(near_free <= 15 && 50 - near_free >= 35, "near-free paid: {near_free}");
+        assert!(
+            near_free <= 15 && 50 - near_free >= 35,
+            "near-free paid: {near_free}"
+        );
 
         // Unknown is exactly neutral — no data, no reward, no punishment —
         // and so is known-paid without amounts (legacy/partial pricing).
@@ -3289,7 +3768,11 @@ mod tests {
         assert_eq!(score(priced(0.5, 0.5)).0, 0);
         assert_eq!(score(priced(5.0, 5.0)), (-12, Some("pricey")));
         assert_eq!(score(priced(50.0, 50.0)).0, -24);
-        assert_eq!(score(priced(10_000.0, 10_000.0)).0, -40, "penalty is clamped");
+        assert_eq!(
+            score(priced(10_000.0, 10_000.0)).0,
+            -40,
+            "penalty is clamped"
+        );
         // Monotonic in price, and the 75/25 blend weights input heavier:
         // swapping input/output prices moves the term.
         assert!(score(priced(1.0, 1.0)).0 > score(priced(2.0, 2.0)).0);
@@ -3303,9 +3786,19 @@ mod tests {
 
         // End to end through decision_score: with equal capability, free
         // beats cheap beats unknown beats pricey.
-        let features = RequestFeatures { code: true, ..Default::default() };
+        let features = RequestFeatures {
+            code: true,
+            ..Default::default()
+        };
         let verdict = |cost: Option<ModelCost>| {
-            decision_score(&features, &DecisionProfile { cost, ..decision_profile_for_test() }).score
+            decision_score(
+                &features,
+                &DecisionProfile {
+                    cost,
+                    ..decision_profile_for_test()
+                },
+            )
+            .score
         };
         assert!(verdict(Some(ModelCost::FREE)) > verdict(priced(0.05, 0.05)));
         assert!(verdict(priced(0.05, 0.05)) > verdict(None));
@@ -3323,11 +3816,20 @@ mod tests {
             })
         };
         let verdict = |features: &RequestFeatures, quality: Option<AaQuality>| {
-            decision_score(features, &DecisionProfile { quality, ..decision_profile_for_test() })
+            decision_score(
+                features,
+                &DecisionProfile {
+                    quality,
+                    ..decision_profile_for_test()
+                },
+            )
         };
 
         // General request: intelligence index orders, reason recorded.
-        let general = RequestFeatures { reasoning: true, ..Default::default() };
+        let general = RequestFeatures {
+            reasoning: true,
+            ..Default::default()
+        };
         let strong = verdict(&general, quality(55.0, 30.0, 30.0));
         let weak = verdict(&general, quality(15.0, 90.0, 90.0));
         assert!(strong.score > weak.score, "{strong:?} vs {weak:?}");
@@ -3336,13 +3838,22 @@ mod tests {
 
         // Code request reads the coding index, not intelligence: the
         // coding-strong model wins despite weaker general intelligence.
-        let code = RequestFeatures { code: true, ..Default::default() };
+        let code = RequestFeatures {
+            code: true,
+            ..Default::default()
+        };
         let coder = verdict(&code, quality(30.0, 65.0, 30.0));
         let generalist = verdict(&code, quality(60.0, 35.0, 30.0));
-        assert!(coder.score > generalist.score, "{coder:?} vs {generalist:?}");
+        assert!(
+            coder.score > generalist.score,
+            "{coder:?} vs {generalist:?}"
+        );
 
         // Tool request reads the agentic index.
-        let tools = RequestFeatures { has_tools: true, ..Default::default() };
+        let tools = RequestFeatures {
+            has_tools: true,
+            ..Default::default()
+        };
         let agent = verdict(&tools, quality(30.0, 30.0, 60.0));
         let talker = verdict(&tools, quality(60.0, 60.0, 25.0));
         assert!(agent.score > talker.score, "{agent:?} vs {talker:?}");
@@ -3351,8 +3862,14 @@ mod tests {
         // and a matched weak model ranks below it (measured weakness is
         // information; absence of data is not).
         let unmatched = verdict(&general, None);
-        assert_eq!(unmatched.score, verdict(&general, Some(AaQuality::default())).score);
-        assert!(!unmatched.reasons.iter().any(|reason| reason.starts_with("aa-")));
+        assert_eq!(
+            unmatched.score,
+            verdict(&general, Some(AaQuality::default())).score
+        );
+        assert!(!unmatched
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("aa-")));
         assert!(weak.score < unmatched.score && unmatched.score < strong.score);
 
         // Quality never outranks free on its own: the +50 free term stays
@@ -3373,7 +3890,10 @@ mod tests {
                 ..decision_profile_for_test()
             },
         );
-        assert!(free_weak.score > paid_strong.score, "{free_weak:?} vs {paid_strong:?}");
+        assert!(
+            free_weak.score > paid_strong.score,
+            "{free_weak:?} vs {paid_strong:?}"
+        );
     }
 
     #[test]
@@ -3385,7 +3905,10 @@ mod tests {
         // unknown rather than guessed.
         assert_eq!(model_cost("ollama", "gpt-5"), Some(ModelCost::FREE));
         assert_eq!(model_cost("lmstudio", "anything"), Some(ModelCost::FREE));
-        assert_eq!(model_cost("openrouter", "some-model-free"), Some(ModelCost::FREE));
+        assert_eq!(
+            model_cost("openrouter", "some-model-free"),
+            Some(ModelCost::FREE)
+        );
         assert_eq!(model_cost("openai", "gpt-5"), None);
         assert_eq!(model_cost("no-such-provider", "no-such-model"), None);
     }
@@ -3406,7 +3929,7 @@ mod tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
-                expansion_truncated: false,
+            expansion_truncated: false,
         };
         let features = RequestFeatures {
             needs_vision: true,
@@ -3415,10 +3938,7 @@ mod tests {
         let ordered = order_candidates_with_features(
             &state,
             "decision",
-            vec![
-                cand("deepseek", "deepseek-chat"),
-                cand("openai", "gpt-4o"),
-            ],
+            vec![cand("deepseek", "deepseek-chat"), cand("openai", "gpt-4o")],
             Some(&features),
         );
         assert_eq!(ordered.len(), 2, "candidates are kept, not dropped");
@@ -3444,7 +3964,7 @@ mod tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
-                expansion_truncated: false,
+            expansion_truncated: false,
         };
         let _busy: Vec<_> = (0..3)
             .map(|_| state.circuits.begin_request_guard_for_model("busy", "m"))
@@ -3498,7 +4018,9 @@ mod tests {
     #[test]
     fn legacy_decision_combo_resolves_as_smart() {
         let state = AppState::for_tests(Vec::new(), None);
-        managed_combo_with_strategy(
+        // Legacy stored spelling: write validation rejects it now
+        // (save as "smart"), routing still resolves it as smart.
+        managed_combo_with_strategy_unchecked(
             &state,
             "decide",
             "decision",
@@ -3510,7 +4032,10 @@ mod tests {
         );
         assert!(!any_decision_combo(&state), "decision collapsed to smart");
         let preview = resolve_candidates(&state, "decide");
-        assert_eq!(preview[0].model, "qwen3-coder-free", "smart: idle + cheapest first: {preview:?}");
+        assert_eq!(
+            preview[0].model, "qwen3-coder-free",
+            "smart: idle + cheapest first: {preview:?}"
+        );
         assert!(preview.iter().all(|c| c.decision_reason.is_none()));
     }
 
@@ -3530,7 +4055,7 @@ mod tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
-                expansion_truncated: false,
+            expansion_truncated: false,
         };
         for strategy in ["context-optimized", "context"] {
             let ordered = order_candidates(
@@ -3735,6 +4260,29 @@ mod tests {
             });
     }
 
+    pub(super) fn managed_combo_with_strategy_unchecked(
+        state: &AppState,
+        name: &str,
+        strategy: &str,
+        providers: Vec<String>,
+    ) {
+        state
+            .combos
+            .seed_unchecked_for_tests(crate::server::combos_admin::ManagedCombo {
+                id: format!("combo_test_{name}"),
+                name: name.to_string(),
+                strategy: Some(strategy.to_string()),
+                providers,
+                models: vec![],
+                targets: vec![],
+                enabled: true,
+                default_model: None,
+                tags: vec![],
+                created_at_ms: 0,
+                ..Default::default()
+            });
+    }
+
     /// Register a dashboard-managed combo (the dashboard path matches a combo
     /// by its exact name, unlike config combos which double as catch-alls).
     pub(super) fn managed_combo(state: &AppState, name: &str, providers: Vec<String>) {
@@ -3879,7 +4427,11 @@ mod tests {
                 "groq/llama-3.1-70b-versatile".into(),
             ],
         );
-        managed_combo(&state, "outer", vec!["inner-rr".into(), "openai/gpt-4o".into()]);
+        managed_combo(
+            &state,
+            "outer",
+            vec!["inner-rr".into(), "openai/gpt-4o".into()],
+        );
 
         let mut heads = std::collections::HashSet::new();
         for _ in 0..8 {
@@ -3887,18 +4439,32 @@ mod tests {
             heads.insert(candidates.first().unwrap().model.clone());
             // The block is never split: its two members stay adjacent.
             assert_eq!(
-                candidates[..2].iter().map(|c| c.provider.as_str()).collect::<Vec<_>>(),
+                candidates[..2]
+                    .iter()
+                    .map(|c| c.provider.as_str())
+                    .collect::<Vec<_>>(),
                 vec!["groq", "groq"]
             );
         }
-        assert!(heads.len() > 1, "the nested round-robin must rotate: {heads:?}");
+        assert!(
+            heads.len() > 1,
+            "the nested round-robin must rotate: {heads:?}"
+        );
     }
 
     #[test]
     fn outer_round_robin_rotates_step_blocks_and_keeps_their_inner_order() {
         let state = AppState::for_tests(Vec::new(), None);
-        managed_combo(&state, "block-a", vec!["groq/a-one".into(), "groq/a-two".into()]);
-        managed_combo(&state, "block-b", vec!["openai/b-one".into(), "openai/b-two".into()]);
+        managed_combo(
+            &state,
+            "block-a",
+            vec!["groq/a-one".into(), "groq/a-two".into()],
+        );
+        managed_combo(
+            &state,
+            "block-b",
+            vec!["openai/b-one".into(), "openai/b-two".into()],
+        );
         managed_combo_with_strategy(
             &state,
             "outer",
@@ -3933,34 +4499,37 @@ mod tests {
     fn hidden_members_are_filtered_before_the_nested_block_is_ordered() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
-        state.provider_connections.upsert(crate::server::providers_admin::ProviderConnection {
-            free_lane_account: false,
-            custom_kind: None,
-            oauth: Default::default(),
-            id: "hidden-groq".into(),
-            provider: "groq".into(),
-            name: "Groq".into(),
-            api_key: Some("k-groq".into()),
-            base_url: None,
-            api_type: None,
-            force_responses_upstream: None,
-            chat_path: None,
-            search_provider: None,
-            account_id: None,
-            proxy_url: None,
-            model_list: vec!["a".into()],
-            synced_models: Vec::new(),
-            model_metadata: std::collections::HashMap::new(),
-            synced_at_ms: 0,
-            hidden_models: vec!["a".into()],
-            enabled: true,
-            priority: None,
-            created_at_ms: 0,
-            requires_plain_string_content: false,
-            allow_internal: None,
-            allow_internal_inferred: false,
-            allow_internal_token_url: false,
-        });
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                free_lane_account: false,
+                custom_kind: None,
+                oauth: Default::default(),
+                id: "hidden-groq".into(),
+                provider: "groq".into(),
+                name: "Groq".into(),
+                api_key: Some("k-groq".into()),
+                base_url: None,
+                api_type: None,
+                force_responses_upstream: None,
+                chat_path: None,
+                search_provider: None,
+                account_id: None,
+                proxy_url: None,
+                model_list: vec!["a".into()],
+                synced_models: Vec::new(),
+                model_metadata: std::collections::HashMap::new(),
+                synced_at_ms: 0,
+                hidden_models: vec!["a".into()],
+                enabled: true,
+                priority: None,
+                created_at_ms: 0,
+                requires_plain_string_content: false,
+                allow_internal: None,
+                allow_internal_inferred: false,
+                allow_internal_token_url: false,
+            })
+            .unwrap();
         managed_combo_with_strategy(
             &state,
             "inner-rr",
@@ -3974,7 +4543,11 @@ mod tests {
                 .iter()
                 .map(|c| c.model.clone())
                 .collect();
-            assert_eq!(models.len(), 2, "the hidden member must leave no slot: {models:?}");
+            assert_eq!(
+                models.len(),
+                2,
+                "the hidden member must leave no slot: {models:?}"
+            );
             assert!(!models.contains(&"a".to_string()), "{models:?}");
         }
     }
@@ -4086,7 +4659,6 @@ mod tests {
         assert_eq!(pin_of("gpt-4o-mini"), None, "unpinned stays unpinned");
     }
 
-
     #[test]
     fn a_step_subset_rides_on_the_candidate_and_innermost_wins() {
         use crate::server::combos_admin::{ComboTarget, ManagedCombo};
@@ -4147,14 +4719,20 @@ mod tests {
             "outer subset fills an unrestricted nested step"
         );
         assert_eq!(subset_of("claude-sonnet-4"), vec!["conn-leaf"]);
-        assert!(subset_of("gpt-4o-mini").is_empty(), "empty stays unrestricted");
+        assert!(
+            subset_of("gpt-4o-mini").is_empty(),
+            "empty stays unrestricted"
+        );
 
         // account_allowed: subset membership, pin intersection.
         let restricted = candidates.iter().find(|c| c.model == "gpt-4o").unwrap();
         assert!(restricted.account_allowed("conn-a"));
         assert!(!restricted.account_allowed("conn-outer"));
         assert!(restricted.account_restricted());
-        let open = candidates.iter().find(|c| c.model == "gpt-4o-mini").unwrap();
+        let open = candidates
+            .iter()
+            .find(|c| c.model == "gpt-4o-mini")
+            .unwrap();
         assert!(open.account_allowed("anything"));
         assert!(!open.account_restricted());
     }
@@ -4202,11 +4780,18 @@ mod tests {
                 .find(|r| r.target == target)
                 .map(|r| r.reason.clone())
         };
-        assert!(reason_for("groq/llama-3.1-8b-instant")
-            .is_some_and(|r| r.contains("disabled")), "{reasons:?}");
-        assert!(reason_for("draft").is_some_and(|r| r.contains("self-reference")), "{reasons:?}");
-        assert!(reason_for("no-such-provider/model")
-            .is_some_and(|r| r.contains("unknown")), "{reasons:?}");
+        assert!(
+            reason_for("groq/llama-3.1-8b-instant").is_some_and(|r| r.contains("disabled")),
+            "{reasons:?}"
+        );
+        assert!(
+            reason_for("draft").is_some_and(|r| r.contains("self-reference")),
+            "{reasons:?}"
+        );
+        assert!(
+            reason_for("no-such-provider/model").is_some_and(|r| r.contains("unknown")),
+            "{reasons:?}"
+        );
         assert_eq!(draft.runtime_config().max_retries, 2);
         assert!(!draft.runtime_config().failover_on_429);
     }
@@ -4229,32 +4814,23 @@ mod tests {
     #[test]
     fn nesting_is_bounded_by_max_combo_depth() {
         let state = AppState::for_tests(Vec::new(), None);
-        // Three nested references are allowed (MAX_COMBO_DEPTH); a fourth is
-        // skipped instead of looping, so the deep leaf never dispatches.
+        // Depth-4 nesting (d0->d1->d2->d3->d4->leaf) routes: the old
+        // depth-3 bound dropped it to model_not_found.
         managed_combo(&state, "d0", vec!["d1".into()]);
         managed_combo(&state, "d1", vec!["d2".into()]);
         managed_combo(&state, "d2", vec!["d3".into()]);
         managed_combo(&state, "d3", vec!["d4".into()]);
         managed_combo(&state, "d4", vec!["openai/gpt-4o".into()]);
         let candidates = resolve_candidates(&state, "d0");
-        assert!(
-            candidates.is_empty(),
-            "a chain deeper than MAX_COMBO_DEPTH must resolve to nothing, got {:?}",
-            candidates
-                .iter()
-                .map(|c| c.provider.clone())
-                .collect::<Vec<_>>()
-        );
-        // ...and a chain within the bound does reach its leaf.
-        managed_combo(&state, "e0", vec!["e1".into()]);
-        managed_combo(&state, "e1", vec!["e2".into()]);
-        managed_combo(&state, "e2", vec!["openai/gpt-4o".into()]);
-        let shallow = resolve_candidates(&state, "e0");
-        let ids: Vec<String> = shallow.iter().map(|c| c.model.clone()).collect();
-        assert_eq!(ids, vec!["gpt-4o".to_string()], "{ids:?}");
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        // Beyond MAX_COMBO_DEPTH still terminates.
+        for i in 0..12 {
+            managed_combo_unchecked(&state, &format!("x{i}"), vec![format!("x{}", i + 1)]);
+        }
+        managed_combo_unchecked(&state, "x12", vec!["openai/gpt-4o".into()]);
+        assert!(resolve_candidates(&state, "x0").is_empty());
     }
 
-    #[test]
     fn free_model_detection_uses_the_name_only_as_a_fallback() {
         let state = AppState::for_tests(Vec::new(), None);
         // The name rule: a `-free` suffix, a `free-` prefix, or the literal
@@ -4268,7 +4844,11 @@ mod tests {
         assert!(!is_free_model(&state, "openrouter", "gpt-5.2"));
         // Provider having a free tier never makes paid models free;
         // catalog-listed :free models are free.
-        assert!(!is_free_model(&state, "openrouter", "anthropic/claude-sonnet-4.5"));
+        assert!(!is_free_model(
+            &state,
+            "openrouter",
+            "anthropic/claude-sonnet-4.5"
+        ));
         assert!(is_free_model(
             &state,
             "openrouter",
@@ -4313,6 +4893,7 @@ mod tests {
             max_output_tokens: 8_000,
             modalities: vec!["text".to_string()],
             reasoning: false,
+            reasoning_known: true,
             output_modalities: Vec::new(),
             tool_call: None,
             structured_output: None,
@@ -4436,7 +5017,11 @@ mod tests {
                 "openai/shared-model".into(),
             ],
         );
-        for request in ["groq/shared-model", "openai/shared-model", "anthropic/shared-model"] {
+        for request in [
+            "groq/shared-model",
+            "openai/shared-model",
+            "anthropic/shared-model",
+        ] {
             let cands = resolve_candidates(&state, request);
             assert_eq!(cands.len(), 1, "{request}: {cands:?}");
             assert_eq!(
@@ -4460,7 +5045,7 @@ mod tests {
             .provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
                 free_lane_account: false,
-            custom_kind: None,
+                custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-openai".into(),
                 provider: "openai".into(),
@@ -4485,7 +5070,8 @@ mod tests {
                 allow_internal: None,
                 allow_internal_inferred: false,
                 allow_internal_token_url: false,
-            }).unwrap();
+            })
+            .unwrap();
         // Groq advertises the same id and would happily take a reroute.
         state.config.credentials.insert(
             "groq".into(),
@@ -4496,7 +5082,10 @@ mod tests {
             },
         );
         let cands = resolve_candidates(&state, "openai/gpt-4o");
-        assert!(cands.is_empty(), "hidden direct request must fail, got {cands:?}");
+        assert!(
+            cands.is_empty(),
+            "hidden direct request must fail, got {cands:?}"
+        );
     }
 
     #[test]
@@ -4613,7 +5202,7 @@ mod tests {
         st.provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
                 free_lane_account: false,
-            custom_kind: None,
+                custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-openai-model".into(),
                 provider: "openai".into(),
@@ -4638,7 +5227,8 @@ mod tests {
                 allow_internal: None,
                 allow_internal_inferred: false,
                 allow_internal_token_url: false,
-            }).unwrap();
+            })
+            .unwrap();
 
         let cands = resolve_candidates(&st, "code");
         assert_eq!(cands.len(), 1);
@@ -4705,7 +5295,7 @@ mod tests {
             .provider_connections
             .upsert(crate::server::providers_admin::ProviderConnection {
                 free_lane_account: false,
-            custom_kind: None,
+                custom_kind: None,
                 oauth: Default::default(),
                 id: "hidden-glm".into(),
                 provider: "openai".into(),
@@ -4730,7 +5320,8 @@ mod tests {
                 allow_internal: None,
                 allow_internal_inferred: false,
                 allow_internal_token_url: false,
-            }).unwrap();
+            })
+            .unwrap();
         state.config.credentials.insert(
             "openai".into(),
             crate::config::ProviderCredentials {
@@ -4881,7 +5472,7 @@ mod preview_guard_tests {
             decision_reason: None,
             pinned_connection_id: None,
             allowed_connection_ids: Vec::new(),
-                expansion_truncated: false,
+            expansion_truncated: false,
         }
     }
 
@@ -4994,10 +5585,12 @@ mod target_metadata_tests {
             target("beta/m"),
         ];
         let mut chain = vec!["c".to_string()];
-        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None)
-            .into_iter()
-            .flat_map(|group| group.candidates)
-            .collect();
+        let out: Vec<Candidate> = expand_groups(
+            &state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None,
+        )
+        .into_iter()
+        .flat_map(|group| group.candidates)
+        .collect();
 
         assert_eq!(out.len(), 2);
         assert_eq!(out[0].weight, 5.0);
@@ -5008,7 +5601,7 @@ mod target_metadata_tests {
         assert!(out[1].label.is_none());
     }
 
-/// targetSchedule.ts@v3.8.55 — a step outside its active hours is dropped
+    /// targetSchedule.ts@v3.8.55 — a step outside its active hours is dropped
     /// for this request while its siblings keep serving.
     #[test]
     fn a_step_outside_its_active_hours_is_dropped() {
@@ -5029,7 +5622,9 @@ mod target_metadata_tests {
             timezone: "UTC".to_string(),
             mode: None,
             windows: vec![crate::router::schedule::ScheduleWindow {
-                days: vec![crate::router::schedule::COMBO_SCHEDULE_DAYS[(clock.day + 3) % 7].to_string()],
+                days: vec![
+                    crate::router::schedule::COMBO_SCHEDULE_DAYS[(clock.day + 3) % 7].to_string(),
+                ],
                 start: "00:00".to_string(),
                 end: "24:00".to_string(),
             }],
@@ -5048,10 +5643,12 @@ mod target_metadata_tests {
             },
         ];
         let mut chain = vec!["c".to_string()];
-        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None)
-            .into_iter()
-            .flat_map(|group| group.candidates)
-            .collect();
+        let out: Vec<Candidate> = expand_groups(
+            &state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None,
+        )
+        .into_iter()
+        .flat_map(|group| group.candidates)
+        .collect();
         assert_eq!(out.len(), 1, "only the open step may serve: {out:?}");
         assert_eq!(out[0].provider, "beta");
     }
@@ -5085,10 +5682,12 @@ mod target_metadata_tests {
             },
         ];
         let mut chain = vec!["c".to_string()];
-        let out: Vec<Candidate> = expand_groups(&state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None)
-            .into_iter()
-            .flat_map(|group| group.candidates)
-            .collect();
+        let out: Vec<Candidate> = expand_groups(
+            &state, &specs, &targets, "m", 0, &mut chain, "c", None, None, None,
+        )
+        .into_iter()
+        .flat_map(|group| group.candidates)
+        .collect();
         assert_eq!(out.len(), 2, "{out:?}");
         assert_eq!(out[0].label.as_deref(), Some("first"));
         assert_eq!(out[0].pinned_connection_id.as_deref(), Some("conn-1"));
@@ -5106,10 +5705,21 @@ mod target_metadata_tests {
         let state = AppState::for_tests(Vec::new(), None);
         let specs = vec!["alpha/m=3".to_string()];
         let mut chain = vec!["c".to_string()];
-        let out: Vec<Candidate> = expand_groups(&state, &specs, &[], "m", 0, &mut chain, "c", None, None, None)
-            .into_iter()
-            .flat_map(|group| group.candidates)
-            .collect();
+        let out: Vec<Candidate> = expand_groups(
+            &state,
+            &specs,
+            &[],
+            "m",
+            0,
+            &mut chain,
+            "c",
+            None,
+            None,
+            None,
+        )
+        .into_iter()
+        .flat_map(|group| group.candidates)
+        .collect();
 
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].weight, 3.0);
@@ -5148,8 +5758,14 @@ mod target_metadata_tests {
             a_heads.push(resolve_candidates(&state, "rr-a")[0].model.clone());
             b_heads.push(resolve_candidates(&state, "rr-b")[0].model.clone());
         }
-        assert!(a_heads.contains(&"m1".to_string()) && a_heads.contains(&"m2".to_string()), "{a_heads:?}");
-        assert!(b_heads.contains(&"m3".to_string()) && b_heads.contains(&"m4".to_string()), "{b_heads:?}");
+        assert!(
+            a_heads.contains(&"m1".to_string()) && a_heads.contains(&"m2".to_string()),
+            "{a_heads:?}"
+        );
+        assert!(
+            b_heads.contains(&"m3".to_string()) && b_heads.contains(&"m4".to_string()),
+            "{b_heads:?}"
+        );
     }
 
     #[test]
@@ -5189,6 +5805,22 @@ mod target_metadata_tests {
             let out = order_candidates(&state, "weighted", vec![zero.clone(), one.clone()]);
             assert_eq!(out[0].provider, "one");
         }
+        // Stored huge weights: sum overflowed to inf and the last
+        // candidate took every draw. Normalized, both lead sometimes.
+        let mut huge_a = super::preview_guard_tests::cand("huge-a");
+        huge_a.weight = 1e308;
+        let mut huge_b = super::preview_guard_tests::cand("huge-b");
+        huge_b.weight = 1e308;
+        let mut heads = std::collections::HashSet::new();
+        for _ in 0..50 {
+            heads.insert(
+                order_candidates(&state, "weighted", vec![huge_a.clone(), huge_b.clone()])[0]
+                    .provider
+                    .clone(),
+            );
+        }
+        assert_eq!(heads.len(), 2, "{heads:?}");
+        assert_eq!(parse_provider_spec("openai/m=1e308").2, 100.0);
     }
 
     #[test]

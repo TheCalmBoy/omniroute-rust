@@ -1511,10 +1511,12 @@ pub fn enforce(
         }
         if path == "/mcp" || path.starts_with("/v1/") || path == "/v1" || path.starts_with("/api/")
         {
-            return Err(crate::errors::ApiError::new(
-                403,
-                "undeclared action: this route has no permission declaration and is denied by default",
-            ));
+            // Still default-denied (no handler ever runs), but an
+            // undeclared path is a missing route, not a permission
+            // verdict: stock clients read 403 as "key lacks scope"
+            // and retry/rotate keys; 404 unknown_route is the
+            // OpenAI-shaped truth.
+            return Err(crate::errors::ApiError::not_found_unknown_route(path));
         }
         return Ok(());
     };
@@ -1540,9 +1542,7 @@ pub fn enforce(
                 && !crate::server::auth::explicit_api_key_bearer(headers)
                 && crate::server::auth::session_token(headers)
                     .is_some_and(|t| state.auth.session_valid(&t));
-            let open_dev = state.config.api_key.is_none()
-                && state.api_keys.list().iter().all(|k| !k.enabled)
-                && !state.auth.login_enabled;
+            let open_dev = crate::server::auth::open_dev_default(state);
             if session || open_dev {
                 Ok(())
             } else {
@@ -1789,8 +1789,12 @@ mod tests {
             Some(dir.path().to_path_buf()),
         ));
         let headers = HeaderMap::new();
+        // Unknown API routes are 404 unknown_route (still
+        // default-denied: no handler runs), not a 403 that reads
+        // as a credential problem.
         let err = enforce(&state, &Method::POST, "/v1/undeclared-thing", &headers).unwrap_err();
-        assert_eq!(err.status, 403);
+        assert_eq!(err.status, 404);
+        assert_eq!(err.code, "unknown_route");
         // Non-API unknown paths fall through to the router 404.
         assert!(enforce(&state, &Method::GET, "/nope", &headers).is_ok());
         // Public and preflight pass without credentials.
@@ -2703,7 +2707,7 @@ mod block339_tests {
         assert_eq!(status(resp), 403, "admin declared-model alias");
         for body in [
             r#"{"name":"pubdecl","providers":["fast-local"]}"#,
-            r#"{"name":"pubx","providers":["x=abc"]}"#,
+            r#"{"name":"pubx","providers":["x=2"]}"#,
             r#"{"name":"pubs1","providers":["shared","openai/gpt-5"]}"#,
             r#"{"name":"pubs2","providers":["openai/gpt-5","shared"]}"#,
         ] {

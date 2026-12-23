@@ -2,7 +2,9 @@
 
 A Rust rewrite of the **gateway core** of [OmniRoute](https://github.com/diegosouzapw/OmniRoute)
 (the TypeScript/Next.js original, v3.8.x): one local endpoint that routes
-OpenAI-, Anthropic- and Gemini-shaped requests across many providers, with
+OpenAI- and Anthropic-shaped requests (routed to OpenAI-, Anthropic- and
+Gemini-speaking upstreams; there is no Gemini-native inbound route) across
+many providers, with
 quota-aware fallback, streaming format translation, and an embedded web
 dashboard. No Node.js runtime is needed to run it.
 
@@ -603,6 +605,15 @@ full resolved dependency set, including dev-dependencies and
 packages for other platforms, so the SBOM is a superset of what is
 linked into the binary; and a lockfile carries no license data, so
 the SBOM invents none — see `THIRD-PARTY-NOTICES.md` for licenses.
+The gateway SBOM also carries the vendored dashboard JS
+(preact/hooks/htm, hash-verified from the vendor `SHA256SUMS`).
+System libraries (glibc/gcc-libs; webkit2gtk/gtk3 for the GUI) and
+native code inside crates (SQLite, ring, mimalloc) are disclosed in
+the SBOM's scope properties, not listed as components with invented
+versions. The root `pkg:cargo/...` purl is an identity only: the
+root package is not published on crates.io. `cargo-deny`/`cargo-vet`
+are deliberately not part of this yet (SBOM + SHA-pinned actions
+first).
 
 CI also creates GitHub artifact attestations for the built Arch
 packages, the Linux tarball, and the SBOMs (build provenance, plus
@@ -618,6 +629,14 @@ Attestations prove the asset was built by this repository's
 workflow from the attested commit; they are not a signature by a
 personal key, and the Arch binary repo's package signing is a
 separate mechanism (see `packaging/arch/README.md`).
+
+Plainly: packages rebuilt in the separate Arch binary repo are
+**not** attested by this workflow — attestations cover only the
+CI-built assets attached to the GitHub release. The publish job
+verifies every asset's attestation, both SBOMs, and the exact-pin
+gateway+GUI pair (`tools/verify_package_pair.py`) before uploading;
+that publish gate is separate from the merge gate (tests/supply
+chain on every PR).
 
 ## License
 

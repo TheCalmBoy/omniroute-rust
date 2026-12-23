@@ -645,6 +645,19 @@ pub fn validate_base_url(url: &str, policy: SsrfPolicy) -> Result<String, String
     Ok(trimmed.to_string())
 }
 
+/// Validate an OAuth token endpoint. Same rules as a base URL, but
+/// the internal-address refusal names `allowInternalTokenUrl` — the
+/// separate opt-in that actually governs token URLs — instead of
+/// `allow_internal`, which the operator may already have set.
+pub fn validate_token_url(url: &str, policy: SsrfPolicy) -> Result<String, String> {
+    validate_base_url(url, policy).map_err(|e| {
+        e.replace(
+            "set allow_internal to reach it deliberately",
+            "set allowInternalTokenUrl to reach it deliberately (allowInternal covers the base URL only, never the token endpoint)",
+        )
+    })
+}
+
 pub fn url_host_is_internal(url: &str) -> bool {
     reqwest::Url::parse(url.trim())
         .ok()
@@ -1146,6 +1159,35 @@ impl ProviderConnectionStore {
     }
 
     fn persist(&self, connections: &[ProviderConnection]) -> Result<(), String> {
+        // Unknown/future connection fields (incl. oauth.*) on disk
+        // would be dropped by this rewrite; refuse (GAP6 G2).
+        const KNOWN: &[&str] = &[
+            "oauth", "id", "provider", "custom_kind", "customKind", "name",
+            "api_key", "apiKey", "base_url", "baseUrl", "allow_internal",
+            "allowInternal", "allow_internal_inferred", "allowInternalInferred",
+            "allow_internal_token_url", "allowInternalTokenUrl", "api_type",
+            "apiType", "force_responses_upstream",
+            "_omnirouteForceResponsesUpstream", "chat_path", "chatPath",
+            "search_provider", "searchProvider", "account_id", "accountId",
+            "proxy_url", "proxyUrl", "requires_plain_string_content",
+            "requiresPlainStringContent", "model_list", "models",
+            "synced_models", "model_metadata", "synced_at_ms",
+            "hidden_models", "enabled", "priority", "created_at_ms",
+            "free_lane_account", "freeLaneAccount",
+        ];
+        const OAUTH_KNOWN: &[&str] = &[
+            "access_token", "accessToken", "refresh_token", "refreshToken",
+            "id_token", "idToken", "expires_at", "expiresAt", "project_id",
+            "projectId", "provider_specific_data", "providerSpecificData",
+        ];
+        let unknown =
+            crate::unknown_array_record_fields(&self.path, KNOWN, Some(("oauth", OAUTH_KNOWN)));
+        if !unknown.is_empty() {
+            return Err(crate::unknown_fields_persist_error(
+                "provider-connections.json",
+                &unknown,
+            ));
+        }
         if self.write_blocked || crate::read_only_mode() {
             return Err(format!(
                 "persist blocked: {}",
@@ -1218,6 +1260,17 @@ impl ProviderConnectionStore {
             .iter()
             .find(|x| x.id == id)
             .cloned()
+    }
+
+    /// Every connection's extras (secret-redaction seeding needs
+    /// all custom header values, not one connection at a time).
+    pub fn all_extras(&self) -> Vec<ConnectionExtras> {
+        self.extras
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .cloned()
+            .collect()
     }
 
     /// The connection's extras (headers + timeout). An unknown id reads as

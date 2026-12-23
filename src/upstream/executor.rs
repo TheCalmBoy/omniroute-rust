@@ -133,6 +133,124 @@ async fn read_stream_truncated(
     Ok(text)
 }
 
+
+/// Decode an upstream text body honouring its declared charset.
+/// Lossy UTF-8 turned an iso-8859-1 reply into replacement-char
+/// mojibake behind a 200, and a UTF-16/BOM reply into a 502 parse
+/// failure. Supported: utf-8 (BOM stripped, strict), utf-16le/be
+/// (declared or BOM-sniffed), iso-8859-1 / windows-1252, us-ascii.
+/// An unknown declared charset is an honest error, never mojibake.
+pub fn decode_upstream_text(
+    bytes: &[u8],
+    content_type: Option<&str>,
+) -> Result<String, UpstreamError> {
+    let charset = content_type.and_then(|ct| {
+        ct.split(';').skip(1).find_map(|param| {
+            let (name, value) = param.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("charset")
+                .then(|| value.trim().trim_matches('"').to_ascii_lowercase())
+        })
+    });
+    let decode_utf16 = |bytes: &[u8], little_endian: bool| -> Result<String, UpstreamError> {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                if little_endian {
+                    u16::from_le_bytes([pair[0], pair[1]])
+                } else {
+                    u16::from_be_bytes([pair[0], pair[1]])
+                }
+            })
+            .collect();
+        String::from_utf16(&units).map_err(|_| {
+            UpstreamError::Transport("upstream body is not valid UTF-16".to_string())
+        })
+    };
+    match charset.as_deref() {
+        Some("utf-16") | Some("utf-16le") => {
+            let body = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+            // A BE BOM under a generic utf-16 label wins.
+            if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+                return decode_utf16(body, false);
+            }
+            decode_utf16(body, true)
+        }
+        Some("utf-16be") => {
+            let body = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
+            decode_utf16(body, false)
+        }
+        Some("iso-8859-1") | Some("latin1") | Some("iso8859-1") | Some("iso_8859-1") => {
+            Ok(bytes.iter().map(|b| *b as char).collect())
+        }
+        Some("windows-1252") | Some("cp1252") => Ok(bytes
+            .iter()
+            .map(|b| match b {
+                0x80 => '\u{20AC}',
+                0x82 => '\u{201A}',
+                0x83 => '\u{0192}',
+                0x84 => '\u{201E}',
+                0x85 => '\u{2026}',
+                0x86 => '\u{2020}',
+                0x87 => '\u{2021}',
+                0x88 => '\u{02C6}',
+                0x89 => '\u{2030}',
+                0x8A => '\u{0160}',
+                0x8B => '\u{2039}',
+                0x8C => '\u{0152}',
+                0x8E => '\u{017D}',
+                0x91 => '\u{2018}',
+                0x92 => '\u{2019}',
+                0x93 => '\u{201C}',
+                0x94 => '\u{201D}',
+                0x95 => '\u{2022}',
+                0x96 => '\u{2013}',
+                0x97 => '\u{2014}',
+                0x98 => '\u{02DC}',
+                0x99 => '\u{2122}',
+                0x9A => '\u{0161}',
+                0x9B => '\u{203A}',
+                0x9C => '\u{0153}',
+                0x9E => '\u{017E}',
+                0x9F => '\u{0178}',
+                _ => *b as char,
+            })
+            .collect()),
+        Some("us-ascii") | Some("ascii") => {
+            if bytes.iter().all(|b| b.is_ascii()) {
+                Ok(bytes.iter().map(|b| *b as char).collect())
+            } else {
+                Err(UpstreamError::Transport(
+                    "upstream body is not valid US-ASCII".to_string(),
+                ))
+            }
+        }
+        Some("utf-8") | Some("utf8") => {
+            let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            String::from_utf8(body.to_vec()).map_err(|_| {
+                UpstreamError::Transport("upstream body is not valid UTF-8".to_string())
+            })
+        }
+        Some(other) => Err(UpstreamError::Transport(format!(
+            "upstream declared unsupported charset {other}"
+        ))),
+        None => {
+            // Undeclared: BOM sniffing, else lossy UTF-8 (the
+            // historical behaviour for unlabelled bodies).
+            if let Some(body) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+                return decode_utf16(body, true);
+            }
+            if let Some(body) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+                return decode_utf16(body, false);
+            }
+            let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            Ok(String::from_utf8_lossy(body).into_owned())
+        }
+    }
+}
+
 /// Bounded text read for a bare `reqwest::Response` (catalog, OAuth, usage
 /// and other fetches that bypass `UpstreamResponse`). Same contract as
 /// `UpstreamResponse::text_capped`: over-cap and read errors are errors.
@@ -143,13 +261,18 @@ pub async fn read_response_text_capped(
     if response.content_length().is_some_and(|len| len > limit as u64) {
         return Err(UpstreamError::BodyTooLarge { limit });
     }
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
     let stream = Box::pin(
         response
             .bytes_stream()
             .map(|chunk| chunk.map_err(|e| std::io::Error::other(e.to_string()))),
     );
     let bytes = read_stream_capped(stream, limit).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    decode_upstream_text(&bytes, content_type.as_deref())
 }
 
 /// Truncating variant of [`read_response_text_capped`] for error bodies.
@@ -390,8 +513,13 @@ impl UpstreamResponse {
     /// [`text`](Self::text) with an explicit cap for smaller payloads
     /// (OAuth tokens, discovery listings).
     pub async fn text_capped(self, limit: usize) -> Result<String, UpstreamError> {
+        let content_type = self
+            .headers
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let bytes = self.body.bytes_capped(limit).await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        decode_upstream_text(&bytes, content_type.as_deref())
     }
 
     /// Read a non-2xx diagnostic body, truncating past
@@ -459,86 +587,10 @@ impl Exit {
     }
 }
 
-/// The User-Agent the OpenCode CLI sends.
-pub const OFFICIAL_USER_AGENT: &str = "opencode/latest/2.1.4/cli";
-
-/// The four header names the official client uses for one session value.
-pub const SESSION_HEADER_NAMES: [&str; 4] = [
-    "x-opencode-session",
-    "x-opencode-session-id",
-    "x-session-id",
-    "x-session-affinity",
-];
-
-const BASE62: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-
-fn oc_id_clock() -> &'static std::sync::Mutex<(u64, u64)> {
-    static CLOCK: std::sync::OnceLock<std::sync::Mutex<(u64, u64)>> = std::sync::OnceLock::new();
-    CLOCK.get_or_init(|| std::sync::Mutex::new((0, 0)))
-}
-
-fn next_oc_counter(now_ms: u128) -> u64 {
-    let now = now_ms.min(u128::from(u64::MAX)) as u64;
-    let mut clock = oc_id_clock().lock().unwrap_or_else(|e| e.into_inner());
-    if clock.0 != now {
-        clock.0 = now;
-        clock.1 = 0;
-    }
-    clock.1 = clock.1.wrapping_add(1);
-    clock.1
-}
-
-fn random_base62_tail() -> String {
-    use rand::Rng as _;
-    let mut rng = rand::rng();
-    (0..14)
-        .map(|_| BASE62[rng.random_range(0..BASE62.len())] as char)
-        .collect()
-}
-
-/// One 26-character OpenCode id body: a 12-hex timestamp prefix plus 14 random
-/// base62 characters. `descending` is true for `ses_`, false for `msg_`.
-///
-/// The free tier decodes the 12-hex prefix as a timestamp+counter (inverted for
-/// `ses_` so ids sort newest-first) and refuses arbitrary shapes with
-/// `403 FreeTierError`, so the prefix is not cosmetic.
-fn new_oc_shape_id(descending: bool) -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let counter = u128::from(next_oc_counter(now) % 64);
-    let raw = ((now << 12) + counter) & 0xffff_ffff_ffff;
-    let value = if descending {
-        (!raw) & 0xffff_ffff_ffff
-    } else {
-        raw
-    };
-    format!("{value:012x}{}", random_base62_tail())
-}
-
-/// A fresh `ses_` session id.
-pub fn new_session_id() -> String {
-    format!("ses_{}", new_oc_shape_id(true))
-}
-
-/// A fresh `msg_` request id.
-pub fn new_request_id() -> String {
-    format!("msg_{}", new_oc_shape_id(false))
-}
-
-/// Point every session header at `session`, adding any the caller did not set.
-pub fn set_session_headers(headers: &mut Vec<(String, String)>, session: &str) {
-    for name in SESSION_HEADER_NAMES {
-        match headers
-            .iter_mut()
-            .find(|(key, _)| key.eq_ignore_ascii_case(name))
-        {
-            Some(slot) => slot.1 = session.to_string(),
-            None => headers.push((name.to_string(), session.to_string())),
-        }
-    }
-}
+// OpenCode id/header shapes live in crate::opencode_free (one
+// counter clock): a second copy here minted ids from a separate
+// per-millisecond counter, so the two subsystems could emit
+// colliding (timestamp, counter) prefixes in the same millisecond.
 
 fn add_opencode_headers(provider: &str, headers: &mut Vec<(String, String)>) {
     if !matches!(provider, "opencode" | "opencode-zen" | "opencode-go") {
@@ -552,11 +604,11 @@ fn add_opencode_headers(provider: &str, headers: &mut Vec<(String, String)>) {
     crate::opencode_free::set_session_headers(headers, &session);
     headers.push(("x-opencode-client".into(), "cli".into()));
     headers.push(("x-opencode-project".into(), "global".into()));
-    headers.push(("user-agent".into(), OFFICIAL_USER_AGENT.into()));
+    headers.push(("user-agent".into(), crate::opencode_free::OFFICIAL_USER_AGENT.into()));
     if provider == "opencode-go" {
         // The Go surface expects the ascending message id; the inference
         // surface rejects the header's mere presence.
-        headers.push(("x-opencode-request".into(), new_request_id()));
+        headers.push(("x-opencode-request".into(), crate::opencode_free::new_request_id()));
     }
 }
 
@@ -2373,6 +2425,36 @@ mod tests {
             build_upstream_request(&c, &reg, &openai, "openai", "gpt-4o", false, None, None)
                 .unwrap();
         assert_eq!(url, "https://api.openai.com/v1/chat/completions");
+    }
+
+    #[test]
+    fn decode_upstream_text_honours_charset_and_bom() {
+        // iso-8859-1 e-acute, not replacement-char mojibake.
+        let text = decode_upstream_text(
+            b"caf\xe9",
+            Some("application/json; charset=iso-8859-1"),
+        )
+        .unwrap();
+        assert_eq!(text, "caf\u{e9}");
+        // UTF-8 BOM stripped.
+        let text = decode_upstream_text(
+            b"\xef\xbb\xbf{\"ok\":true}",
+            Some("application/json; charset=utf-8"),
+        )
+        .unwrap();
+        assert_eq!(text, "{\"ok\":true}");
+        // UTF-16LE with BOM, declared and sniffed.
+        let utf16: Vec<u8> = [0xFF, 0xFE]
+            .into_iter()
+            .chain("hi".encode_utf16().flat_map(|u| u.to_le_bytes()))
+            .collect();
+        assert_eq!(
+            decode_upstream_text(&utf16, Some("application/json; charset=utf-16")).unwrap(),
+            "hi"
+        );
+        assert_eq!(decode_upstream_text(&utf16, None).unwrap(), "hi");
+        // Unknown declared charset errors honestly.
+        assert!(decode_upstream_text(b"hi", Some("text/plain; charset=shift_jis")).is_err());
     }
 
     #[test]

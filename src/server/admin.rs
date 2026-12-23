@@ -368,9 +368,7 @@ pub async fn change_password(
         crate::server::auth::session_token(&headers)
             .filter(|t| state.auth.session_valid(t))
     };
-    let open_dev = state.config.api_key.is_none()
-        && state.api_keys.list().iter().all(|k| !k.enabled)
-        && !state.auth.login_enabled;
+    let open_dev = crate::server::auth::open_dev_default(&state);
     if session.is_none() && !open_dev {
         return crate::errors::ApiError::new(
             403,
@@ -549,7 +547,10 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
         "dailyUsageLimitUsd": k.daily_usage_limit_usd,
         "weeklyUsageLimitUsd": k.weekly_usage_limit_usd,
         "chaosModeEnabled": k.chaos_mode_enabled,
-        "enabled": k.enabled, "created_at_ms": k.created_at_ms,
+        "enabled": k.enabled,
+        "active": k.is_active_at(crate::server::security::now_ms()),
+        "expired": k.is_expired_at(crate::server::security::now_ms()),
+        "created_at_ms": k.created_at_ms,
         "last_used_at_ms": k.last_used_at_ms, "total_requests": k.total_requests,
         "type": k.key_type, "expiresAtMs": k.expires_at_ms, "cost_usd": k.cost_usd,
         "dailySpentUsd": k.spend_view(crate::server::security::now_ms()).0,
@@ -674,6 +675,8 @@ fn patch_response(
             "ok": true,
             "id": id,
             "enabled": e.enabled,
+            "active": e.is_active_at(crate::server::security::now_ms()),
+            "expired": e.is_expired_at(crate::server::security::now_ms()),
             "role": e.role,
             "type": e.key_type,
             "key": {
@@ -1280,7 +1283,17 @@ pub async fn api_keys_update(
         }
         if admin_credential {
             let existing = Some(existing);
-            let widens = body.get("enabled").and_then(|v| v.as_bool()) == Some(true)
+            // Renaming is an identity change (audit/requester
+            // attribution follows the name): an admin key must not
+            // rename any key, operator's included — same ownership
+            // split as reveal/rotate/delete.
+            let widens = body
+                .get("name")
+                .and_then(|v| v.as_str())
+                .is_some_and(|name| {
+                    existing.as_ref().is_none_or(|e| e.name != name)
+                })
+                || body.get("enabled").and_then(|v| v.as_bool()) == Some(true)
                 && existing.as_ref().is_some_and(|e| !e.enabled)
                 || body.get("model_access_mode").and_then(|v| v.as_str()) == Some("all")
                     && existing
@@ -3130,7 +3143,10 @@ pub async fn provider_connections_update(
         let mut extras = state.provider_connections.extras(&conn.id);
         if extras.probe_model.is_some() {
             extras.probe_model = None;
-            let _ = state.provider_connections.set_extras(&conn.id, extras);
+            if let Err(error) = state.provider_connections.set_extras(&conn.id, extras) {
+                tracing::warn!(%error, connection = %conn.id,
+                    "failed to clear stale probe model from connection extras");
+            }
         }
     }
     refresh_account_pool(&state, &conn.provider);
@@ -3367,7 +3383,7 @@ pub fn apply_connection(
         } else {
             crate::server::providers_admin::SsrfPolicy::AllowInternal
         };
-        crate::server::providers_admin::validate_base_url(token_url, policy)
+        crate::server::providers_admin::validate_token_url(token_url, policy)
         .map_err(|e| format!("connection '{}' has an invalid oauth tokenUrl: {e}", conn.id))?;
     }
     if let Some(method) = conn
@@ -4344,7 +4360,8 @@ fn metadata_from_model(
     value: &serde_json::Value,
 ) -> crate::registry::ModelMetadata {
     let limit = value.get("limit");
-    let context_window = positive_i64(value.get("contextWindow"))
+    let context_window = positive_i64(value.get("contextLength"))
+        .or_else(|| positive_i64(value.get("contextWindow")))
         .or_else(|| positive_i64(value.get("context_window")))
         .or_else(|| positive_i64(value.get("context_length")))
         .or_else(|| positive_i64(value.get("max_input_tokens")))
@@ -5832,7 +5849,12 @@ pub async fn provider_connections_test(
                 if verdict == "proven" {
                     let mut extras = state.provider_connections.extras(&conn.id);
                     extras.probe_model = Some(model.clone());
-                    let _ = state.provider_connections.set_extras(&conn.id, extras);
+                    if let Err(error) =
+                        state.provider_connections.set_extras(&conn.id, extras)
+                    {
+                        tracing::warn!(%error, connection = %conn.id,
+                            "failed to persist proven probe model");
+                    }
                 }
                 (
                     ok || verdict == "valid_quota",

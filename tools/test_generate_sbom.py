@@ -160,6 +160,40 @@ class GenerateSbomTest(unittest.TestCase):
             )
             self.assertEqual(bad.returncode, 2)
 
+    def test_scope_discloses_system_libs_and_root_purl(self):
+        doc = self.build()
+        props = {p["name"]: p["value"] for p in doc["metadata"]["properties"]}
+        self.assertIn("not-components", props["omniroute:system-libraries"])
+        self.assertIn("not-published-on-crates-io", props["omniroute:root-purl"])
+        self.assertIn("not-included", props["omniroute:vendored-js"])
+
+    def test_vendored_components_hash_verified(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            lines = []
+            for name in sbom.VENDORED:
+                data = f"// {name}\n".encode()
+                (base / name).write_bytes(data)
+                lines.append(f"{hashlib.sha256(data).hexdigest()}  {name}")
+            (base / "SHA256SUMS").write_text("\n".join(lines) + "\n")
+            components = sbom.vendored_components(base)
+            self.assertEqual(len(components), 4)
+            by_name = {c["name"]: c for c in components}
+            self.assertEqual(by_name["preact"]["version"], "11.3.0")
+            self.assertEqual(by_name["htm"]["version"], "3.1.1")
+            self.assertNotIn("version", by_name["preact-htm-binding"])
+            doc = sbom.build_sbom(
+                sbom.parse_lock(FIXTURE), "app", "0.1.0", vendored=components
+            )
+            root = [d for d in doc["dependencies"] if d["ref"].endswith("app@0.1.0")][0]
+            self.assertIn("pkg:generic/preact@11.3.0", root["dependsOn"])
+            # Drift fails closed.
+            (base / "preact.mjs").write_bytes(b"tampered")
+            with self.assertRaises(sbom.SbomError):
+                sbom.vendored_components(base)
+
 
 if __name__ == "__main__":
     unittest.main()

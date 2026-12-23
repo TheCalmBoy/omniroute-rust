@@ -63,19 +63,18 @@ of the Apache License 2.0 is available at
 
 ## 3. Preact + htm (vendored dashboard JS)
 
-- Projects: **Preact** — <https://github.com/preactjs/preact> (MIT,
+- Projects: **Preact 11.3.0** — <https://github.com/preactjs/preact> (MIT,
   Copyright (c) 2015-present Jason Miller; including `preact/hooks`) and
-  **htm** — <https://github.com/developit/htm> (Apache License 2.0,
+  **htm 3.1.1** — <https://github.com/developit/htm> (Apache License 2.0,
   Copyright Jason Miller).
 - Files: `src/server/dashboard_assets/vendor/{preact.mjs,hooks.mjs,htm.mjs}`
   (minified upstream builds, bundled for offline dashboard use);
   `vendor/preact-htm.js` is this repo's own binding of htm to Preact.
 - Integrity: SHA-256 pins in
-  `src/server/dashboard_assets/vendor/SHA256SUMS`, verified in CI.
-  Updating a vendored file means updating its pin in the same commit
-  and noting the upstream version here. (The versions currently
-  vendored were not recorded when they were added; the SHA-256 pins
-  are the integrity record until the next vendor update names them.)
+  `src/server/dashboard_assets/vendor/SHA256SUMS`, verified in CI
+  and carried into the gateway SBOM as components. Updating a
+  vendored file means updating its pin, the version above, and the
+  SBOM generator's vendored table in the same commit.
 
 ## 4. Rust crate dependencies
 

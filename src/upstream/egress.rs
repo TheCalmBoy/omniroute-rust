@@ -659,6 +659,16 @@ impl ProxyPool {
         }
     }
 
+    /// Every entry/pin URL (secret-redaction seeding: userinfo in
+    /// these URLs is credential material).
+    pub fn entry_urls(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .chain(self.pins.iter())
+            .map(|e| e.url.clone())
+            .collect()
+    }
+
     /// Replace the pool roster (parity: `proxy_assignments` for a scope,
     /// ordered by `position`). Rotation cursors are preserved so a roster
     /// edit does not reset the deterministic sequence.

@@ -113,7 +113,9 @@ pub fn combo_member_ref(spec: &str) -> Option<String> {
 /// `auto` / `auto/*` (`isReservedComboName`, `autoComboNames` @v3.8.55).
 pub fn is_reserved_combo_name(name: &str) -> bool {
     let bare = name.strip_prefix("combo/").unwrap_or(name).trim();
-    bare == "auto" || bare.starts_with("auto/") || crate::router::combo::AUTO_COMBO_NAMES.contains(&bare)
+    bare == "auto"
+        || bare.starts_with("auto/")
+        || crate::router::combo::AUTO_COMBO_NAMES.contains(&bare)
 }
 
 /// Validate a combo before it is stored.
@@ -148,7 +150,12 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
     // silently ordered as `priority`. Reject it here (the upsert handler
     // turns this into a 400); combos already on disk keep booting through
     // the load-time warn + `priority` fallback.
-    if let Some(strategy) = combo.strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(strategy) = combo
+        .strategy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(error) = crate::router::combo::strategy_write_error(strategy) {
             return Err(error);
         }
@@ -184,9 +191,7 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
         || combo.providers.len() > MAX_COMBO_TARGETS
         || combo.models.len() > MAX_COMBO_TARGETS
     {
-        return Err(format!(
-            "a combo accepts at most {MAX_COMBO_TARGETS} steps"
-        ));
+        return Err(format!("a combo accepts at most {MAX_COMBO_TARGETS} steps"));
     }
     let effective_members = if !combo.targets.is_empty() {
         combo.targets.len()
@@ -194,9 +199,7 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
         combo.providers.len() + combo.models.len()
     };
     if effective_members > MAX_COMBO_TARGETS {
-        return Err(format!(
-            "a combo accepts at most {MAX_COMBO_TARGETS} steps"
-        ));
+        return Err(format!("a combo accepts at most {MAX_COMBO_TARGETS} steps"));
     }
     for (field, entries) in [("provider", &combo.providers), ("model", &combo.models)] {
         for (index, entry) in entries.iter().enumerate() {
@@ -217,10 +220,7 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
                 ));
             }
             if combo_member_ref(entry).as_deref() == Some(name) {
-                return Err(format!(
-                    "{field} {} references the combo itself",
-                    index + 1
-                ));
+                return Err(format!("{field} {} references the combo itself", index + 1));
             }
         }
     }
@@ -239,9 +239,13 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
         // The `=weight` suffix in the spec string is validated too: `=inf`
         // or `=-5` used to store and then break weighted ordering.
         if let Some((_, suffix)) = spec.rsplit_once('=') {
-            if let Ok(weight) = suffix.parse::<f64>() {
-                if !weight.is_finite() || !(0.0..=100.0).contains(&weight) {
-                    return Err(format!("step {step} weight must be between 0 and 100"));
+            match suffix.parse::<f64>() {
+                Ok(weight) if weight.is_finite() && (0.0..=100.0).contains(&weight) => {}
+                // `=banana` stored silently as weight 1 before.
+                _ => {
+                    return Err(format!(
+                        "step {step} weight suffix '={suffix}' must be a number between 0 and 100"
+                    ))
                 }
             }
         }
@@ -252,7 +256,9 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
             crate::validate_stored_name(&format!("step {step} label"), label, 120)?;
         }
         if let Some(schedule) = &target.schedule {
-            schedule.validate().map_err(|e| format!("step {step}: {e}"))?;
+            schedule
+                .validate()
+                .map_err(|e| format!("step {step}: {e}"))?;
         }
         let check_connection_id = |field: &str, raw: &str| -> Result<(), String> {
             let id = raw.trim();
@@ -260,9 +266,7 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
                 return Err(format!("step {step} {field} must not be empty"));
             }
             if id.chars().count() > 200 {
-                return Err(format!(
-                    "step {step} {field} is longer than 200 characters"
-                ));
+                return Err(format!("step {step} {field} is longer than 200 characters"));
             }
             if id.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(format!(
@@ -299,12 +303,15 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
             .and_then(|(_, suffix)| suffix.parse::<f64>().ok())
     };
     for (index, spec) in combo.providers.iter().enumerate() {
-        if let Some(weight) = spec_weight(spec.trim()) {
-            if !weight.is_finite() || !(0.0..=100.0).contains(&weight) {
-                return Err(format!(
-                    "provider {} weight must be between 0 and 100",
-                    index + 1
-                ));
+        if let Some((_, suffix)) = spec.trim().rsplit_once('=') {
+            match suffix.parse::<f64>() {
+                Ok(weight) if weight.is_finite() && (0.0..=100.0).contains(&weight) => {}
+                _ => {
+                    return Err(format!(
+                        "provider {} weight suffix '={suffix}' must be a number between 0 and 100",
+                        index + 1
+                    ))
+                }
             }
         }
     }
@@ -337,9 +344,7 @@ pub fn validate_combo(combo: &ManagedCombo) -> Result<(), String> {
             vec![1.0; combo.models.len()]
         };
         if !effective.is_empty() && effective.iter().all(|w| *w <= 0.0) {
-            return Err(
-                "weighted combo needs at least one member with weight above 0".to_string(),
-            );
+            return Err("weighted combo needs at least one member with weight above 0".to_string());
         }
     }
     Ok(())
@@ -449,7 +454,11 @@ pub struct ComboRuntimeConfig {
 
 impl Default for ComboRuntimeConfig {
     fn default() -> Self {
-        Self { max_retries: 0, retry_delay_ms: 0, failover_on_429: true }
+        Self {
+            max_retries: 0,
+            retry_delay_ms: 0,
+            failover_on_429: true,
+        }
     }
 }
 
@@ -494,21 +503,45 @@ impl ComboRuntimeConfig {
 /// the lenient parser, so an old/hand-edited combos.json still boots.)
 pub fn unknown_combo_fields(value: &serde_json::Value) -> Vec<String> {
     const COMBO_KEYS: &[&str] = &[
-        "id", "name", "description", "strategy", "providers", "models",
-        "targets", "enabled", "tags", "created_at_ms",
-        "max_retries", "maxRetries", "retries",
-        "retry_delay_ms", "retryDelayMs",
-        "failover_on_429", "failoverOn429",
+        "id",
+        "name",
+        "description",
+        "strategy",
+        "providers",
+        "models",
+        "targets",
+        "enabled",
+        "tags",
+        "created_at_ms",
+        "max_retries",
+        "maxRetries",
+        "retries",
+        "retry_delay_ms",
+        "retryDelayMs",
+        "failover_on_429",
+        "failoverOn429",
     ];
     const TARGET_KEYS: &[&str] = &[
-        "target", "weight", "label", "hidden",
-        "fallback_only_on_quota_exhaustion", "schedule", "enabled",
-        "connection_id", "connectionId", "account_id", "accountId",
-        "allowed_connection_ids", "allowedConnectionIds",
-        "allowed_account_ids", "allowedAccountIds",
+        "target",
+        "weight",
+        "label",
+        "hidden",
+        "fallback_only_on_quota_exhaustion",
+        "schedule",
+        "enabled",
+        "connection_id",
+        "connectionId",
+        "account_id",
+        "accountId",
+        "allowed_connection_ids",
+        "allowedConnectionIds",
+        "allowed_account_ids",
+        "allowedAccountIds",
     ];
     let mut unknown = Vec::new();
-    let Some(obj) = value.as_object() else { return unknown };
+    let Some(obj) = value.as_object() else {
+        return unknown;
+    };
     for key in obj.keys() {
         if !COMBO_KEYS.contains(&key.as_str()) {
             unknown.push(key.clone());
@@ -520,6 +553,30 @@ pub fn unknown_combo_fields(value: &serde_json::Value) -> Vec<String> {
                 for key in step.keys() {
                     if !TARGET_KEYS.contains(&key.as_str()) {
                         unknown.push(format!("targets[{}].{key}", index));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(targets) = obj.get("targets").and_then(|t| t.as_array()) {
+        for (index, target) in targets.iter().enumerate() {
+            if let Some(schedule) = target.get("schedule").and_then(|v| v.as_object()) {
+                for key in schedule.keys() {
+                    if !matches!(key.as_str(), "timezone" | "mode" | "windows") {
+                        unknown.push(format!("targets[{index}].schedule.{key}"));
+                    }
+                }
+                if let Some(windows) = schedule.get("windows").and_then(|v| v.as_array()) {
+                    for (w, window) in windows.iter().enumerate() {
+                        if let Some(window) = window.as_object() {
+                            for key in window.keys() {
+                                if !matches!(key.as_str(), "days" | "start" | "end") {
+                                    unknown.push(format!(
+                                        "targets[{index}].schedule.windows[{w}].{key}"
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -545,7 +602,10 @@ pub fn canonicalize_combo_aliases(value: &mut serde_json::Value) -> Result<(), S
         ("accountId", "account_id"),
         ("allowedConnectionIds", "allowed_connection_ids"),
         ("allowedAccountIds", "allowed_account_ids"),
-        ("fallbackOnlyOnQuotaExhaustion", "fallback_only_on_quota_exhaustion"),
+        (
+            "fallbackOnlyOnQuotaExhaustion",
+            "fallback_only_on_quota_exhaustion",
+        ),
     ];
     fn rewrite(
         object: &mut serde_json::Map<String, serde_json::Value>,
@@ -715,6 +775,9 @@ impl ManagedCombo {
                 }
             }
             target.allowed_connection_ids = kept;
+            if let Some(schedule) = target.schedule.as_mut() {
+                schedule.normalize();
+            }
         }
         self.targets.retain(|t| !t.target.is_empty());
         // Tags are display chips: trim, drop blanks, dedupe in order so
@@ -801,7 +864,8 @@ fn combo_cycle_through(list: &[ManagedCombo], candidate: &ManagedCombo) -> bool 
         let combo = if candidate.name.trim() == name {
             Some(candidate)
         } else {
-            list.iter().find(|c| c.name.trim() == name && c.id != candidate.id)
+            list.iter()
+                .find(|c| c.name.trim() == name && c.id != candidate.id)
         };
         let Some(combo) = combo else { return false };
         combo
@@ -850,7 +914,12 @@ impl ComboStore {
         // `priority` for the unknown name, the stored value stays visible
         // so the operator can fix it in the dashboard.
         for combo in &combos {
-            if let Some(strategy) = combo.strategy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(strategy) = combo
+                .strategy
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
                 if !crate::router::combo::is_known_strategy(strategy) {
                     tracing::warn!(
                         combo = %combo.name,
@@ -876,7 +945,16 @@ impl ComboStore {
     pub fn reload(&self) {
         match std::fs::read_to_string(&self.path) {
             Ok(text) => {
-                if let Ok(combos) = serde_json::from_str::<Vec<ManagedCombo>>(&text) {
+                if let Ok(mut combos) = serde_json::from_str::<Vec<ManagedCombo>>(&text) {
+                    // Same dedupe as load: duplicate ids/names from a
+                    // restore must not resurrect shadow records.
+                    let mut seen_ids = std::collections::HashSet::new();
+                    let mut seen_names = std::collections::HashSet::new();
+                    combos.retain(|c| {
+                        !c.name.trim().is_empty()
+                            && (c.id.is_empty() || seen_ids.insert(c.id.clone()))
+                            && seen_names.insert(c.name.trim().to_string())
+                    });
                     *self.combos.write().unwrap_or_else(|e| e.into_inner()) = combos;
                     self.generation
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -892,11 +970,29 @@ impl ComboStore {
     }
 
     fn persist(&self, list: &[ManagedCombo]) -> Result<(), String> {
+        // Unknown/future combo fields on disk would be dropped by
+        // this rewrite; refuse instead (GAP6 G2).
+        if let Ok(text) = std::fs::read_to_string(&self.path) {
+            if let Ok(serde_json::Value::Array(rows)) =
+                serde_json::from_str::<serde_json::Value>(&text)
+            {
+                let unknown: Vec<String> =
+                    rows.iter().flat_map(unknown_combo_fields).collect();
+                if !unknown.is_empty() {
+                    return Err(crate::unknown_fields_persist_error(
+                        "combos.json",
+                        &unknown,
+                    ));
+                }
+            }
+        }
         if self.write_blocked || crate::read_only_mode() {
             return Err(format!(
                 "persist blocked: {}",
-                self.load_error.clone().unwrap_or_else(|| "combo store is read-only".to_string())
-                ));
+                self.load_error
+                    .clone()
+                    .unwrap_or_else(|| "combo store is read-only".to_string())
+            ));
         }
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -942,7 +1038,10 @@ impl ComboStore {
     }
 
     pub fn list(&self) -> Vec<ManagedCombo> {
-        self.combos.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.combos
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn get(&self, id: &str) -> Option<ManagedCombo> {
@@ -980,11 +1079,13 @@ impl ComboStore {
         .expect("seed unchecked combo");
     }
 
-    pub fn try_upsert(
-        &self,
-        mut combo: ManagedCombo,
-    ) -> Result<ManagedCombo, ComboUpsertError> {
+    pub fn try_upsert(&self, mut combo: ManagedCombo) -> Result<ManagedCombo, ComboUpsertError> {
         combo.normalize();
+        // Internal gate: every writer (handlers, onboarding, sqlite
+        // import, future callers) goes through validate_combo here,
+        // so a >1024-step or otherwise invalid combo cannot enter
+        // by bypassing a handler's own check.
+        validate_combo(&combo).map_err(ComboUpsertError::Invalid)?;
         if combo.id.is_empty() {
             combo.id = format!("combo_{}", crate::server::security::random_id(8));
         }
@@ -1173,20 +1274,28 @@ impl QuotaStore {
         if self.write_blocked || crate::read_only_mode() {
             return Err(format!(
                 "persist blocked: {}",
-                self.load_error.clone().unwrap_or_else(|| "quota store is read-only".to_string())
-                ));
+                self.load_error
+                    .clone()
+                    .unwrap_or_else(|| "quota store is read-only".to_string())
+            ));
         }
         // Atomic replace, same reasoning as ComboStore::persist: a torn
         // quotas.json parses as "no overrides" on the next boot.
         let text = serde_json::to_string_pretty(list)
             .map_err(|e| format!("failed to serialize quota overrides: {e}"))?;
         crate::write_secret_file(&self.path, &text).map_err(|e| {
-            format!("failed to persist quota overrides to {}: {e}", self.path.display())
+            format!(
+                "failed to persist quota overrides to {}: {e}",
+                self.path.display()
+            )
         })
     }
 
     pub fn list(&self) -> Vec<QuotaOverride> {
-        self.overrides.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.overrides
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Operator cutoffs as per-account rpm caps for the quota tracker:
@@ -1214,7 +1323,9 @@ impl QuotaStore {
                 crate::validate_stored_name(field, value, max)?;
             }
         }
-        if o.cutoff.is_some_and(|c| !c.is_finite() || c < 0.0 || c > 100_000.0) {
+        if o.cutoff
+            .is_some_and(|c| !c.is_finite() || c < 0.0 || c > 100_000.0)
+        {
             return Err("cutoff must be between 0 and 100000".to_string());
         }
         if o.rpm.is_some_and(|v| v > 100_000) {
@@ -1301,11 +1412,20 @@ mod validation_tests {
 
     #[test]
     fn a_step_list_is_validated_before_it_is_stored() {
-        assert!(validate_combo(&combo("coding", Vec::new())).is_err(), "a combo needs a member");
+        assert!(
+            validate_combo(&combo("coding", Vec::new())).is_err(),
+            "a combo needs a member"
+        );
         assert!(validate_combo(&combo("coding", vec![step("  ")])).is_err());
-        let heavy = ComboTarget { weight: 101.0, ..step("alpha/m") };
+        let heavy = ComboTarget {
+            weight: 101.0,
+            ..step("alpha/m")
+        };
         assert!(validate_combo(&combo("coding", vec![heavy])).is_err());
-        let long_label = ComboTarget { label: Some("x".repeat(121)), ..step("alpha/m") };
+        let long_label = ComboTarget {
+            label: Some("x".repeat(121)),
+            ..step("alpha/m")
+        };
         assert!(validate_combo(&combo("coding", vec![long_label])).is_err());
         let mut too_many = Vec::new();
         for _ in 0..MAX_COMBO_TARGETS + 1 {
@@ -1335,10 +1455,7 @@ mod validation_tests {
         c.strategy = Some("weighted".into());
         let err = validate_combo(&c).unwrap_err();
         assert!(err.contains("weight above 0"), "{err}");
-        let mut c = combo(
-            "coding",
-            vec![step("alpha/m=0"), step("beta/m=0")],
-        );
+        let mut c = combo("coding", vec![step("alpha/m=0"), step("beta/m=0")]);
         c.strategy = Some("weighted".into());
         assert!(validate_combo(&c).is_err());
         // Zero members are fine when another carries the weight,
@@ -1366,7 +1483,13 @@ mod validation_tests {
             good.strategy = Some(ok.into());
             assert!(validate_combo(&good).is_ok(), "{ok}");
         }
-        for legacy in ["cache-optimized", "quota-share", "decision", "fill-first", "auto"] {
+        for legacy in [
+            "cache-optimized",
+            "quota-share",
+            "decision",
+            "fill-first",
+            "auto",
+        ] {
             let mut old = combo("coding", vec![step("alpha/m")]);
             old.strategy = Some(legacy.into());
             let err = validate_combo(&old).expect_err("legacy strategy must be rejected on write");
@@ -1441,7 +1564,10 @@ mod validation_tests {
         assert!(validate_combo(&pinned("conn-1")).is_ok());
         assert!(validate_combo(&pinned("  ")).is_err(), "blank pin");
         assert!(validate_combo(&pinned("conn 1")).is_err(), "whitespace pin");
-        assert!(validate_combo(&pinned(&"x".repeat(201))).is_err(), "long pin");
+        assert!(
+            validate_combo(&pinned(&"x".repeat(201))).is_err(),
+            "long pin"
+        );
 
         let lookup = |pin: &str| match pin {
             "conn-alpha" => Some("alpha".to_string()),
@@ -1460,13 +1586,8 @@ mod validation_tests {
         // applies to expanded candidates, only matching ones can serve.
         let mut nested = step("other-combo");
         nested.connection_id = Some("conn-beta".to_string());
-        assert!(
-            validate_combo_pins(&combo("coding", vec![nested]), lookup, registered).is_ok()
-        );
+        assert!(validate_combo_pins(&combo("coding", vec![nested]), lookup, registered).is_ok());
     }
-
-
-
 
     #[test]
     fn an_account_subset_round_trips_and_is_validated() {
@@ -1478,11 +1599,23 @@ mod validation_tests {
             ]
         }))
         .unwrap();
-        assert_eq!(parsed.targets[0].allowed_connection_ids, vec!["conn-1", "conn-2"]);
-        assert!(parsed.targets[1].allowed_connection_ids.is_empty(), "empty = unrestricted");
+        assert_eq!(
+            parsed.targets[0].allowed_connection_ids,
+            vec!["conn-1", "conn-2"]
+        );
+        assert!(
+            parsed.targets[1].allowed_connection_ids.is_empty(),
+            "empty = unrestricted"
+        );
         let out = serde_json::to_value(&parsed).unwrap();
-        assert_eq!(out["targets"][0]["allowed_connection_ids"], serde_json::json!(["conn-1", "conn-2"]));
-        assert!(out["targets"][1].get("allowed_connection_ids").is_none(), "unrestricted stays absent: {out}");
+        assert_eq!(
+            out["targets"][0]["allowed_connection_ids"],
+            serde_json::json!(["conn-1", "conn-2"])
+        );
+        assert!(
+            out["targets"][1].get("allowed_connection_ids").is_none(),
+            "unrestricted stays absent: {out}"
+        );
         assert!(validate_combo(&parsed).is_ok());
 
         let subset = |ids: Vec<&str>| {
@@ -1491,12 +1624,23 @@ mod validation_tests {
             combo("coding", vec![target])
         };
         assert!(validate_combo(&subset(vec!["conn-1"])).is_ok());
-        assert!(validate_combo(&subset(vec!["  "])).is_err(), "blank subset id");
-        assert!(validate_combo(&subset(vec!["conn 1"])).is_err(), "whitespace subset id");
-        let too_many: Vec<String> = (0..=MAX_ALLOWED_CONNECTION_IDS).map(|i| format!("c{i}")).collect();
+        assert!(
+            validate_combo(&subset(vec!["  "])).is_err(),
+            "blank subset id"
+        );
+        assert!(
+            validate_combo(&subset(vec!["conn 1"])).is_err(),
+            "whitespace subset id"
+        );
+        let too_many: Vec<String> = (0..=MAX_ALLOWED_CONNECTION_IDS)
+            .map(|i| format!("c{i}"))
+            .collect();
         let mut target = step("alpha/m");
         target.allowed_connection_ids = too_many;
-        assert!(validate_combo(&combo("coding", vec![target])).is_err(), "subset cap");
+        assert!(
+            validate_combo(&combo("coding", vec![target])).is_err(),
+            "subset cap"
+        );
 
         // Pin vs subset on one step: explicit rejection, even when the
         // pin is a member of the subset.
@@ -1514,9 +1658,15 @@ mod validation_tests {
             _ => None,
         };
         let registered = |provider: &str| matches!(provider, "alpha" | "beta");
-        assert!(validate_combo_pins(&subset(vec!["conn-alpha", "conn-alpha-2"]), lookup, registered).is_ok());
-        let unknown = validate_combo_pins(&subset(vec!["conn-alpha", "conn-gone"]), lookup, registered)
-            .expect_err("unknown subset member must be refused on write");
+        assert!(validate_combo_pins(
+            &subset(vec!["conn-alpha", "conn-alpha-2"]),
+            lookup,
+            registered
+        )
+        .is_ok());
+        let unknown =
+            validate_combo_pins(&subset(vec!["conn-alpha", "conn-gone"]), lookup, registered)
+                .expect_err("unknown subset member must be refused on write");
         assert!(unknown.contains("allowed_connection_ids"), "{unknown}");
         let mismatch = validate_combo_pins(&subset(vec!["conn-beta"]), lookup, registered)
             .expect_err("a subset member from another provider can never dispatch");
@@ -1525,7 +1675,10 @@ mod validation_tests {
         // Normalize trims and dedupes, preserving order.
         let mut saved = subset(vec![" conn-2 ", "conn-1", "conn-2", ""]);
         saved.normalize();
-        assert_eq!(saved.targets[0].allowed_connection_ids, vec!["conn-2", "conn-1"]);
+        assert_eq!(
+            saved.targets[0].allowed_connection_ids,
+            vec!["conn-2", "conn-1"]
+        );
     }
 
     #[test]
@@ -1548,7 +1701,10 @@ mod validation_tests {
         assert!(runtime.should_retry(500, 1));
         assert!(runtime.should_retry(429, 0));
         assert!(!runtime.should_retry(500, 2), "retry budget spent");
-        assert!(!runtime.should_retry(400, 0), "client errors are not retried");
+        assert!(
+            !runtime.should_retry(400, 0),
+            "client errors are not retried"
+        );
         assert!(runtime.stops_chain(429));
         assert!(!runtime.stops_chain(500));
 
@@ -1563,8 +1719,14 @@ mod validation_tests {
 
         for (field, value) in [
             ("max_retries", serde_json::json!(MAX_COMBO_RETRIES + 1)),
-            ("retry_delay_ms", serde_json::json!(MAX_COMBO_RETRY_DELAY_MS + 1)),
-            ("description", serde_json::json!("x".repeat(MAX_COMBO_DESCRIPTION_CHARS + 1))),
+            (
+                "retry_delay_ms",
+                serde_json::json!(MAX_COMBO_RETRY_DELAY_MS + 1),
+            ),
+            (
+                "description",
+                serde_json::json!("x".repeat(MAX_COMBO_DESCRIPTION_CHARS + 1)),
+            ),
         ] {
             let mut bad = combo("coding", vec![step("alpha/m")]);
             match field {
@@ -1582,11 +1744,22 @@ mod validation_tests {
         let unknown = unknown_combo_fields(&serde_json::json!({
             "name": "coding",
             "concurrency": 4,
+            "budget": 100,
+            "max_attempts": 3,
             "sticky": true,
             "max_retries": 1,
             "targets": [{"target": "alpha/m", "timeout_ms": 1000, "enabled": true}]
         }));
-        assert_eq!(unknown, vec!["concurrency", "sticky", "targets[0].timeout_ms"]);
+        assert_eq!(
+            unknown,
+            vec![
+                "concurrency",
+                "budget",
+                "max_attempts",
+                "sticky",
+                "targets[0].timeout_ms"
+            ]
+        );
         assert!(unknown_combo_fields(&serde_json::json!({
             "name": "coding", "description": "d", "failoverOn429": false,
             "targets": [{"target": "alpha/m", "connectionId": "c1"}]
@@ -1772,7 +1945,11 @@ mod validation_tests {
         }))
         .unwrap();
         reloaded.preserve_omitted_tags(&mut omitting, false);
-        assert_eq!(omitting.tags, vec!["team", "coding"], "omitted tags preserved");
+        assert_eq!(
+            omitting.tags,
+            vec!["team", "coding"],
+            "omitted tags preserved"
+        );
         let mut clearing = omitting.clone();
         clearing.tags = Vec::new();
         reloaded.preserve_omitted_tags(&mut clearing, true);
@@ -1786,8 +1963,14 @@ mod validation_tests {
         let mut saved = combo(
             "  coding  ",
             vec![
-                ComboTarget { label: Some(" first ".into()), ..step("alpha/m") },
-                ComboTarget { enabled: false, ..step("beta/m") },
+                ComboTarget {
+                    label: Some(" first ".into()),
+                    ..step("alpha/m")
+                },
+                ComboTarget {
+                    enabled: false,
+                    ..step("beta/m")
+                },
                 step("gamma/m"),
             ],
         );
@@ -1798,7 +1981,6 @@ mod validation_tests {
         assert_eq!(saved.member_specs(), vec!["alpha/m", "gamma/m"]);
         assert!(saved.target_for("gamma/m").is_some());
     }
-
 
     #[test]
     fn salvaged_combos_survive_restart() {
@@ -1814,6 +1996,33 @@ mod validation_tests {
         let restarted = ComboStore::new(dir.path());
         assert_eq!(restarted.list().len(), 1);
         assert_eq!(restarted.list()[0].name, "good");
+    }
+
+    #[test]
+    fn unknown_future_combo_field_blocks_rewrite_and_internal_gate_caps_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("combos.json"),
+            r#"[{"id":"c1","name":"a","providers":["p/m"],"future_combo":1}]"#,
+        )
+        .unwrap();
+        let store = ComboStore::new(dir.path());
+        let mut combo = store.get("c1").unwrap();
+        combo.description = Some("edited".into());
+        let err = store.try_upsert(combo).unwrap_err();
+        assert!(err.to_string().contains("future_combo"), "{err}");
+        // File untouched: future field survives the refused PATCH.
+        let text = std::fs::read_to_string(dir.path().join("combos.json")).unwrap();
+        assert!(text.contains("future_combo"), "{text}");
+        // Internal gate: >1024 steps rejected by try_upsert itself.
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = ComboStore::new(dir2.path());
+        let big = ManagedCombo {
+            name: "big".into(),
+            providers: (0..=MAX_COMBO_TARGETS).map(|i| format!("p{i}/m")).collect(),
+            ..Default::default()
+        };
+        assert!(store2.try_upsert(big).is_err());
     }
 
     #[test]
@@ -1906,7 +2115,9 @@ mod validation_tests {
             .expect_err("cycle must be rejected");
         assert!(matches!(err, ComboUpsertError::Invalid(_)), "{err}");
         assert_eq!(store.list().len(), 1);
-        store.try_upsert(combo("bb", vec![step("alpha/m")])).unwrap();
+        store
+            .try_upsert(combo("bb", vec![step("alpha/m")]))
+            .unwrap();
         let mut update = store.get("aa").unwrap();
         update.targets = vec![step("bb")];
         store.try_upsert(update).unwrap();

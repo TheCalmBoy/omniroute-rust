@@ -306,7 +306,9 @@ async fn search_translation_failover_allowlist_and_back_compat() {
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["native"], "tavily");
 
-    // Restricted key: search/auto only tries admitted providers, and an
+    // Restricted key: search/auto is denied whole when any roster
+    // member is outside the allowlist (Pedro deny-whole, never
+    // silently narrowed); explicit admitted provider still works,
     // explicit unadmitted provider is refused before dispatch.
     let restricted = state.api_keys.create(
         "scoped",
@@ -330,14 +332,22 @@ async fn search_translation_failover_allowlist_and_back_compat() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
-    let v: Value = r.json().await.unwrap();
-    assert_eq!(v["provider"], "exa");
+    assert_eq!(r.status(), 403, "search/auto denied whole for scoped key");
     assert_eq!(
         hits(&seen, "/tavily/search").len(),
         tavily_before,
         "restricted key must not dispatch to unadmitted tavily"
     );
+    let r = client
+        .post(format!("{gw}/v1/search"))
+        .bearer_auth(&restricted.key)
+        .json(&json!({"model": "exa/search", "query": "scoped"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "explicit admitted provider works");
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["provider"], "exa");
     let r = client
         .post(format!("{gw}/v1/search"))
         .bearer_auth(&restricted.key)

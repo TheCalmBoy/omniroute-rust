@@ -91,10 +91,18 @@ attached to the GitHub release, and CI attests build provenance for
 the packages, tarball, and SBOMs — verify with
 `gh attestation verify <asset> --repo TheCalmBoy/omniroute-rust`.
 The binary repo's pacman signing key (above) is separate from
-these attestations; there is no keyring package yet.
+these attestations; there is no keyring package yet. Packages
+rebuilt in the binary repo are not attested by this repo's
+workflow — attestations cover only the CI-built GitHub-release
+assets, and the publish job verifies them (plus both SBOMs and
+the exact-pin pair via `tools/verify_package_pair.py`) before a
+release is created. That is the publish gate; the merge gate is
+the test/supply-chain CI on the PR.
 
 The gateway package installs `/usr/bin/omniroute`, a user service unit
-at `/usr/lib/systemd/user/omniroute-rust.service`, a user-tmpfiles.d
-entry that creates `~/.omniroute-rust` (0700) at login (the unit also
-creates it on start), and `LICENSE` + `THIRD-PARTY-NOTICES.md`. It
-does not include credentials or create configuration files.
+at `/usr/lib/systemd/user/omniroute-rust.service`, a
+`/usr/share/user-tmpfiles.d/omniroute-rust.conf` entry that creates
+`~/.omniroute-rust` (0700) at login (the unit also creates it on
+start; `/usr/lib/user-tmpfiles.d` is never searched by the user
+instance), and `LICENSE` + `THIRD-PARTY-NOTICES.md`. It does not
+include credentials or create configuration files.

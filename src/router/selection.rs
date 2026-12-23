@@ -45,6 +45,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const FILE_NAME: &str = "selection-affinity.json";
+/// Semantic restore validation for this store's persisted document.
+pub fn validate_persisted_document(text: &str) -> Result<(), String> {
+    serde_json::from_str::<Persisted>(text).map(|_| ()).map_err(|e| e.to_string())
+}
+
 const MAX_PINS: usize = 4096;
 const MAX_ACCOUNT_STATS: usize = 4096;
 /// Evict in batches when a bound is hit: evicting one entry per
@@ -495,6 +500,8 @@ struct SelectionStats {
     combo_affinity_hits: u64,
     #[serde(default)]
     combo_affinity_capped: u64,
+    #[serde(default)]
+    combo_affinity_broken: u64,
     spreads: u64,
     cold_ingest_tokens: u64,
     est_cache_saved_tokens: u64,
@@ -516,10 +523,26 @@ struct Inner {
     /// affinity wins) in the current soft-cap window. In-memory only;
     /// halved at 100 selections so the cap tracks recent share.
     affinity_window: HashMap<String, (u64, HashMap<String, u64>)>,
+    /// provider|model|account EWMA for combo ordering: account EWMA
+    /// alone cannot tell two models on one account apart.
+    model_account_stats: HashMap<String, AccountStats>,
     stats: SelectionStats,
     dirty: bool,
     last_save_ms: u64,
     save_seq: u64,
+}
+
+/// One combo candidate as affinity may judge it: spendable means an
+/// allowed, enabled account can serve it now (quota tier usable or
+/// unknown, not cooling/banned). Affinity never pins the rest.
+#[derive(Clone, Debug)]
+pub struct ComboAffinityCandidate {
+    pub provider: String,
+    pub model: String,
+    pub spendable: bool,
+    /// Quota keys of allowed enabled accounts; empty = config credential
+    /// keyed by provider id.
+    pub account_keys: Vec<String>,
 }
 
 /// Affinity pins + per-account EWMA + selection stats, persisted bounded.
@@ -582,7 +605,11 @@ impl SelectionStore {
                 }
             }
         }
-        Self { inner: Mutex::new(inner), path, written_seq: Mutex::new(0) }
+        Self {
+            inner: Mutex::new(inner),
+            path,
+            written_seq: Mutex::new(0),
+        }
     }
 
     pub fn reload(&self, data_dir: &std::path::Path) {
@@ -640,7 +667,9 @@ impl SelectionStore {
     /// older snapshot can never land after a newer one; a failed write
     /// re-marks the state dirty for the next save.
     fn finish_save(&self, pending: Option<(u64, PathBuf, Persisted)>) {
-        let Some((seq, path, persisted)) = pending else { return };
+        let Some((seq, path, persisted)) = pending else {
+            return;
+        };
         let Ok(text) = serde_json::to_string(&persisted) else {
             self.lock().dirty = true;
             return;
@@ -656,7 +685,6 @@ impl SelectionStore {
             self.lock().dirty = true;
         }
     }
-
 
     pub fn flush(&self, now_ms: u64) {
         let mut inner = self.lock();
@@ -814,6 +842,61 @@ impl SelectionStore {
         );
     }
 
+    pub fn record_outcome_for_model(
+        &self,
+        provider: &str,
+        model: &str,
+        account_key: &str,
+        latency_ms: u64,
+        success: bool,
+    ) {
+        self.record_outcome(account_key, latency_ms, success);
+        let now_ms = crate::router::quota::now_ms();
+        let mut inner = self.lock();
+        if inner.model_account_stats.len() >= MAX_ACCOUNT_STATS * 4 {
+            inner
+                .model_account_stats
+                .retain(|_, stats| now_ms.saturating_sub(stats.last_outcome_ms) < 86_400_000);
+        }
+        let key = format!("{provider}\u{1f}{model}\u{1f}{account_key}");
+        let stats = inner.model_account_stats.entry(key).or_default();
+        if stats.samples == 0 {
+            stats.ewma_latency_ms = EWMA_PRIOR_LATENCY_MS;
+            stats.ewma_error_rate = 0.0;
+        } else if stats.last_outcome_ms > 0 {
+            let decay = ewma_decay(now_ms.saturating_sub(stats.last_outcome_ms));
+            stats.ewma_error_rate *= decay;
+            stats.ewma_latency_ms =
+                EWMA_PRIOR_LATENCY_MS + (stats.ewma_latency_ms - EWMA_PRIOR_LATENCY_MS) * decay;
+        }
+        stats.ewma_latency_ms += EWMA_ALPHA * (latency_ms as f64 - stats.ewma_latency_ms);
+        let error = if success { 0.0 } else { 1.0 };
+        stats.ewma_error_rate += EWMA_ALPHA * (error - stats.ewma_error_rate);
+        stats.samples += 1;
+        stats.last_outcome_ms = now_ms;
+    }
+
+    pub fn ewma_latency_for_model_ms(
+        &self,
+        provider: &str,
+        model: &str,
+        account_key: &str,
+        now_ms: u64,
+    ) -> Option<f64> {
+        let inner = self.lock();
+        let key = format!("{provider}\u{1f}{model}\u{1f}{account_key}");
+        let stats = inner.model_account_stats.get(&key)?;
+        if stats.samples == 0 {
+            return None;
+        }
+        let decay = if stats.last_outcome_ms > 0 {
+            ewma_decay(now_ms.saturating_sub(stats.last_outcome_ms))
+        } else {
+            1.0
+        };
+        Some(EWMA_PRIOR_LATENCY_MS + (stats.ewma_latency_ms - EWMA_PRIOR_LATENCY_MS) * decay)
+    }
+
     pub fn record_outcome_at(
         &self,
         account_key: &str,
@@ -839,7 +922,10 @@ impl SelectionStore {
                 inner.account_stats.remove(&victim);
             }
         }
-        let stats = inner.account_stats.entry(account_key.to_string()).or_default();
+        let stats = inner
+            .account_stats
+            .entry(account_key.to_string())
+            .or_default();
         if stats.samples == 0 {
             stats.ewma_latency_ms = EWMA_PRIOR_LATENCY_MS;
             stats.ewma_error_rate = 0.0;
@@ -978,9 +1064,7 @@ impl SelectionStore {
             match &pin {
                 None => Warmth::Cold,
                 Some(pin) if pin.account_key == account.account_key => Warmth::Same,
-                Some(pin) if pin.group == config.group_of(&account.account_key) => {
-                    Warmth::Group
-                }
+                Some(pin) if pin.group == config.group_of(&account.account_key) => Warmth::Group,
                 Some(_) => Warmth::Cold,
             }
         };
@@ -1010,15 +1094,14 @@ impl SelectionStore {
                     // unscaled, one slow first sample exiled the account
                     // behind a fresh sibling for every later draw.
                     let confidence = stats.samples as f64 / (stats.samples as f64 + 3.0);
-                    score -= ((latency.max(1.0) / 200.0).log2() * 0.25).clamp(0.0, 1.0)
-                        * confidence;
+                    score -=
+                        ((latency.max(1.0) / 200.0).log2() * 0.25).clamp(0.0, 1.0) * confidence;
                     // A failure is stronger evidence than a latency
                     // sample: scale it by sqrt(confidence) so one
                     // first-sample failure still loses to a proven
                     // sibling, without exiling the account.
-                    score -= (stats.ewma_error_rate * decay).clamp(0.0, 1.0)
-                        * 1.5
-                        * confidence.sqrt();
+                    score -=
+                        (stats.ewma_error_rate * decay).clamp(0.0, 1.0) * 1.5 * confidence.sqrt();
                     // Exploration floor: an account with few samples keeps a
                     // small bonus so one bad first sample cannot starve it
                     // of the second sample that would rehabilitate it.
@@ -1033,12 +1116,8 @@ impl SelectionStore {
                 // same-org sibling still holds the shared cache warm and
                 // must keep its group bonus — stripping both sent the
                 // conversation cold when a warm sibling was available.
-                Warmth::Same if !pin_critical && bonus > 0.0 => {
-                    score += bonus + config.hysteresis
-                }
-                Warmth::Group if bonus > 0.0 => {
-                    score += bonus * 0.9 + config.hysteresis * 0.5
-                }
+                Warmth::Same if !pin_critical && bonus > 0.0 => score += bonus + config.hysteresis,
+                Warmth::Group if bonus > 0.0 => score += bonus * 0.9 + config.hysteresis * 0.5,
                 _ => {}
             }
             if pin.is_none() && bonus > 0.0 {
@@ -1069,6 +1148,27 @@ impl SelectionStore {
         // account instead. Below the cap the cache win is preserved.
         let cap_share = affinity_cap_share(accounts.len());
         let mut capped = false;
+        // Denominator = every affinity-eligible selection for this
+        // conversation, not only greedy-warm wins (share was ~100%
+        // by construction when only wins counted).
+        let affinity_eligible = bonus > 0.0 && accounts.len() >= 2;
+        if affinity_eligible {
+            let window_key = format!("{provider}\u{1f}{model}\u{1f}{}", key.0);
+            let mut inner = self.lock();
+            if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
+                && !inner.affinity_window.contains_key(&window_key)
+            {
+                inner.affinity_window.clear();
+            }
+            let entry = inner.affinity_window.entry(window_key).or_default();
+            if entry.0 >= 100 {
+                entry.0 /= 2;
+                for wins in entry.1.values_mut() {
+                    *wins /= 2;
+                }
+            }
+            entry.0 += 1;
+        }
         let greedy_warm = pin.is_some() && bonus > 0.0 && warmth(&accounts[greedy]) != Warmth::Cold;
         let index = if greedy_warm {
             // Cap window is per conversation identity, not per
@@ -1086,12 +1186,6 @@ impl SelectionStore {
                     inner.affinity_window.clear();
                 }
                 let entry = inner.affinity_window.entry(window_key).or_default();
-                if entry.0 >= 100 {
-                    entry.0 /= 2;
-                    for wins in entry.1.values_mut() {
-                        *wins /= 2;
-                    }
-                }
                 let wins = entry
                     .1
                     .get(&accounts[greedy].account_key)
@@ -1102,9 +1196,7 @@ impl SelectionStore {
                 // past 30 identical requests (share 0.967 vs cap
                 // 0.667, capped once in 60); a lone session still
                 // keeps its first 10 turns warm.
-                let over = entry.0 >= 10
-                    && (wins as f64) >= cap_share * (entry.0 as f64 + 1.0);
-                entry.0 += 1;
+                let over = entry.0 >= 10 && (wins as f64) >= cap_share * entry.0 as f64;
                 if !over {
                     *entry
                         .1
@@ -1171,9 +1263,7 @@ impl SelectionStore {
             accounts
                 .iter()
                 .enumerate()
-                .filter(|(i, a)| {
-                    *i != greedy && a.headroom >= config.break_headroom_threshold
-                })
+                .filter(|(i, a)| *i != greedy && a.headroom >= config.break_headroom_threshold)
                 .min_by_key(|(_, a)| {
                     (
                         account_stats
@@ -1189,6 +1279,17 @@ impl SelectionStore {
         } else {
             greedy
         };
+        if affinity_eligible && !greedy_warm {
+            let mut inner = self.lock();
+            let entry = inner
+                .affinity_window
+                .entry(format!("{provider}\u{1f}{model}\u{1f}{}", key.0))
+                .or_default();
+            *entry
+                .1
+                .entry(accounts[index].account_key.clone())
+                .or_default() += 1;
+        }
         let reason = if capped {
             SelectionReason::AffinityCapped
         } else {
@@ -1215,61 +1316,104 @@ impl SelectionStore {
         } else {
             1.0
         };
-        Some(
-            EWMA_PRIOR_LATENCY_MS
-                + (stats.ewma_latency_ms - EWMA_PRIOR_LATENCY_MS) * decay,
-        )
+        Some(EWMA_PRIOR_LATENCY_MS + (stats.ewma_latency_ms - EWMA_PRIOR_LATENCY_MS) * decay)
     }
 
     pub fn combo_pin_index(
         &self,
         config: &SelectionConfig,
+        combo_name: &str,
         key: &AffinityKey,
         est_prefix_tokens: u64,
-        candidates: &[(String, String)],
+        candidates: &[ComboAffinityCandidate],
         now_ms: u64,
     ) -> Option<usize> {
-        if est_prefix_tokens < AFFINITY_MIN_PREFIX_TOKENS || candidates.len() < 2 {
+        if est_prefix_tokens < AFFINITY_MIN_PREFIX_TOKENS
+            || candidates.iter().filter(|c| c.spendable).count() < 2
+            || config.affinity_ttl_seconds == 0
+        {
             return None;
         }
         let ttl_ms = config.affinity_ttl_seconds.saturating_mul(1_000);
         let mut inner = self.lock();
         inner.stats.combo_selections += 1;
-        let pinned = candidates.iter().position(|(provider, model)| {
-            Self::live_pin(&mut inner, provider, model, key, ttl_ms, now_ms).is_some()
-        });
-        let Some(index) = pinned else {
-            inner.dirty = true;
-            let pending = self.maybe_save(&mut inner, now_ms, false);
-            drop(inner);
-            self.finish_save(pending);
-            return None;
-        };
-        let (provider, model) = &candidates[index];
-        let window_key = format!("combo\u{1f}{}\u{1f}{provider}\u{1f}{model}", key.0);
-        if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
-            && !inner.affinity_window.contains_key(&window_key)
-        {
-            inner.affinity_window.clear();
+        // Most recent live pin among spendable candidates whose allowed
+        // accounts include the pinned account (or its cache group).
+        let mut pinned: Option<(usize, Pin)> = None;
+        let mut dead_pin = false;
+        for (index, candidate) in candidates.iter().enumerate() {
+            let Some(pin) = Self::live_pin(
+                &mut inner,
+                &candidate.provider,
+                &candidate.model,
+                key,
+                ttl_ms,
+                now_ms,
+            ) else {
+                continue;
+            };
+            let allowed_keys: Vec<String> = if candidate.account_keys.is_empty() {
+                vec![candidate.provider.clone()]
+            } else {
+                candidate.account_keys.clone()
+            };
+            let account_ok = allowed_keys.iter().any(|account_key| {
+                account_key == &pin.account_key || config.group_of(account_key) == pin.group
+            });
+            if !candidate.spendable || !account_ok {
+                dead_pin = true;
+                continue;
+            }
+            if pinned
+                .as_ref()
+                .is_none_or(|(_, known)| pin.last_seen_ms > known.last_seen_ms)
+            {
+                pinned = Some((index, pin));
+            }
         }
-        let over_cap = {
-            let entry = inner.affinity_window.entry(window_key).or_default();
+        // Cap window is per combo + conversation: two combos sharing a
+        // provider/model must not spend each other's cap, and the
+        // denominator is every eligible selection of this combo, not
+        // only pinned wins (which made the share ~100% by construction).
+        let window_key = format!("combo\u{1f}{combo_name}\u{1f}{}", key.0);
+        let total = {
+            if inner.affinity_window.len() >= MAX_ACCOUNT_STATS
+                && !inner.affinity_window.contains_key(&window_key)
+            {
+                inner.affinity_window.clear();
+            }
+            let entry = inner.affinity_window.entry(window_key.clone()).or_default();
             if entry.0 >= 100 {
                 entry.0 /= 2;
                 for wins in entry.1.values_mut() {
                     *wins /= 2;
                 }
             }
-            let wins = entry.1.get("pinned").copied().unwrap_or(0);
-            let over_cap = entry.0 >= 10
-                && (wins as f64)
-                    >= affinity_cap_share(candidates.len()) * (entry.0 as f64 + 1.0);
             entry.0 += 1;
-            if !over_cap {
-                *entry.1.entry("pinned".to_string()).or_default() += 1;
-            }
-            over_cap
+            entry.0
         };
+        let Some((index, pin)) = pinned else {
+            if dead_pin {
+                inner.stats.combo_affinity_broken += 1;
+            }
+            inner.dirty = true;
+            let pending = self.maybe_save(&mut inner, now_ms, false);
+            drop(inner);
+            self.finish_save(pending);
+            return None;
+        };
+        let win_key = format!(
+            "{}\u{1f}{}\u{1f}{}",
+            candidates[index].provider, candidates[index].model, pin.account_key
+        );
+        let wins = inner
+            .affinity_window
+            .get(&window_key)
+            .and_then(|entry| entry.1.get(&win_key).copied())
+            .unwrap_or(0);
+        let spendable = candidates.iter().filter(|c| c.spendable).count();
+        let over_cap =
+            total >= 10 && (wins as f64) >= affinity_cap_share(spendable) * (total as f64);
         if over_cap {
             inner.stats.combo_affinity_capped += 1;
             inner.dirty = true;
@@ -1277,6 +1421,9 @@ impl SelectionStore {
             drop(inner);
             self.finish_save(pending);
             return None;
+        }
+        if let Some(entry) = inner.affinity_window.get_mut(&window_key) {
+            *entry.1.entry(win_key).or_default() += 1;
         }
         inner.stats.combo_affinity_hits += 1;
         inner.dirty = true;
@@ -1295,12 +1442,10 @@ impl SelectionStore {
             .pins
             .retain(|_, pin| ttl_ms > 0 && now_ms.saturating_sub(pin.last_seen_ms) <= ttl_ms);
         let stats = &inner.stats;
-        let pinned_selections = stats.affinity_hits
-            + stats.affinity_group_hits
-            + stats.affinity_broken;
+        let pinned_selections =
+            stats.affinity_hits + stats.affinity_group_hits + stats.affinity_broken;
         let hit_rate = if pinned_selections > 0 {
-            (stats.affinity_hits + stats.affinity_group_hits) as f64
-                / pinned_selections as f64
+            (stats.affinity_hits + stats.affinity_group_hits) as f64 / pinned_selections as f64
         } else {
             0.0
         };
@@ -1322,6 +1467,8 @@ impl SelectionStore {
             "comboSelections": stats.combo_selections,
             "comboAffinityHits": stats.combo_affinity_hits,
             "comboAffinityCapped": stats.combo_affinity_capped,
+            "comboAffinityBroken": stats.combo_affinity_broken,
+            "comboAffinityScope": "combo+conversation, spendable candidates only",
             // Contract for Eli's quota/selection UI: why balancing
             // looks uneven, in plain words, plus the numbers behind it.
             "affinityShare": if stats.selections > 0 {
@@ -1370,14 +1517,34 @@ mod tests {
         let key = AffinityKey("conv".into());
         let now = 1_000_000u64;
         store.record_served(&config, "pb", "m", &key, "pb", 4096, 0, now);
-        let candidates = vec![
-            ("pa".to_string(), "m".to_string()),
-            ("pb".to_string(), "m".to_string()),
-        ];
-        assert_eq!(store.combo_pin_index(&config, &key, 4096, &candidates, now), Some(1));
+        let cand = |provider: &str, spendable: bool| ComboAffinityCandidate {
+            provider: provider.to_string(),
+            model: "m".to_string(),
+            spendable,
+            account_keys: vec![provider.to_string()],
+        };
+        let candidates = vec![cand("pa", true), cand("pb", true)];
+        assert_eq!(
+            store.combo_pin_index(&config, "combo-a", &key, 4096, &candidates, now),
+            Some(1)
+        );
+        // Dead pin: pinned candidate not spendable -> no hit, broken counted.
+        let dead = vec![cand("pa", true), cand("pb", false), cand("pc", true)];
+        assert_eq!(
+            store.combo_pin_index(&config, "combo-a", &key, 4096, &dead, now),
+            None
+        );
+        // A different combo has its own cap window.
+        assert_eq!(
+            store.combo_pin_index(&config, "combo-b", &key, 4096, &candidates, now),
+            Some(1)
+        );
         let mut capped = false;
         for _ in 0..40 {
-            if store.combo_pin_index(&config, &key, 4096, &candidates, now).is_none() {
+            if store
+                .combo_pin_index(&config, "combo-a", &key, 4096, &candidates, now)
+                .is_none()
+            {
                 capped = true;
                 break;
             }
@@ -1386,6 +1553,7 @@ mod tests {
         let snap = store.snapshot_json(&config, now);
         assert!(snap["comboAffinityHits"].as_u64().unwrap() > 0);
         assert!(snap["comboAffinityCapped"].as_u64().unwrap() > 0);
+        assert_eq!(snap["comboAffinityBroken"].as_u64().unwrap(), 1);
     }
 
     fn accounts(n: usize, headroom: f64) -> Vec<AccountSignals> {
@@ -1427,7 +1595,8 @@ mod tests {
 
     #[test]
     fn explicit_session_survives_dynamic_system_prompt() {
-        let turn1 = json!({"system":"date: 2026-12-18","messages":[{"role":"user","content":"hi"}]});
+        let turn1 =
+            json!({"system":"date: 2026-12-18","messages":[{"role":"user","content":"hi"}]});
         let turn2 = json!({"system":"date: 2026-12-19","tools":[{"name":"new"}],
             "messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"yo"},
                         {"role":"user","content":"next"}]});
@@ -1456,7 +1625,10 @@ mod tests {
     #[test]
     fn expired_pin_served_again_counts_cold_not_warm() {
         let store = SelectionStore::default();
-        let config = SelectionConfig { affinity_ttl_seconds: 60, ..SelectionConfig::default() };
+        let config = SelectionConfig {
+            affinity_ttl_seconds: 60,
+            ..SelectionConfig::default()
+        };
         let k = key("conv");
         store.record_served(&config, "p", "m", &k, "conn-0", 50_000, 0, 1_000);
         // Same account, but past TTL: cold ingest, no cache-saved credit.
@@ -1465,7 +1637,6 @@ mod tests {
         assert_eq!(snap["estCacheSavedTokens"], 0);
         assert_eq!(snap["pins"], 1);
     }
-
 
     #[test]
     fn affinity_soft_cap_stops_one_account_taking_everything() {
@@ -1484,7 +1655,14 @@ mod tests {
             }
             *picks.entry(index).or_insert(0usize) += 1;
             store.record_served(
-                &config, "p", "m", &k, &pool[index].account_key, 50_000, 0, 2_000 + i as u64,
+                &config,
+                "p",
+                "m",
+                &k,
+                &pool[index].account_key,
+                50_000,
+                0,
+                2_000 + i as u64,
             );
         }
         let top = picks.values().copied().max().unwrap_or(0);
@@ -1496,7 +1674,13 @@ mod tests {
         // (Roxy r28: 29/31/0 over 60).
         assert_eq!(picks.len(), 3, "all accounts must serve: {picks:?}");
         let snap = store.snapshot_json(&config, 3_000);
-        assert!(snap["balancingReason"].as_str().unwrap().contains("affinity"), "{snap}");
+        assert!(
+            snap["balancingReason"]
+                .as_str()
+                .unwrap()
+                .contains("affinity"),
+            "{snap}"
+        );
         assert!(snap["affinityCapped"].as_u64().unwrap() > 0, "{snap}");
     }
 
@@ -1540,15 +1724,22 @@ mod tests {
         let mut first_picks = std::collections::HashSet::new();
         for conv in 0..40 {
             let k = key(&format!("conv-{conv}"));
-            let (index, reason) =
-                store.select(&config, "p", "m", &k, 50_000, &pool, conv, 1_000);
+            let (index, reason) = store.select(&config, "p", "m", &k, 50_000, &pool, conv, 1_000);
             assert_eq!(reason, SelectionReason::NewConversation);
             first_picks.insert(index);
-            store.record_served(&config, "p", "m", &k, &pool[index].account_key, 50_000, 0, 1_000);
+            store.record_served(
+                &config,
+                "p",
+                "m",
+                &k,
+                &pool[index].account_key,
+                50_000,
+                0,
+                1_000,
+            );
             for turn in 0..5 {
-                let (again, reason) = store.select(
-                    &config, "p", "m", &k, 50_000, &pool, conv + turn, 2_000,
-                );
+                let (again, reason) =
+                    store.select(&config, "p", "m", &k, 50_000, &pool, conv + turn, 2_000);
                 assert_eq!(again, index, "turn {turn} moved accounts");
                 assert_eq!(reason, SelectionReason::AffinityHit);
             }
@@ -1754,8 +1945,7 @@ mod tests {
             mode: SelectionMode::Headroom,
             ..SelectionConfig::default()
         };
-        let (index, reason) =
-            store.select(&headroom, "p", "m", &key("c"), 50_000, &pool, 0, 1_000);
+        let (index, reason) = store.select(&headroom, "p", "m", &key("c"), 50_000, &pool, 0, 1_000);
         assert_eq!((index, reason), (2, SelectionReason::Headroom));
     }
 
@@ -1771,7 +1961,16 @@ mod tests {
         let pool = accounts(3, 0.5);
         let picks: Vec<(usize, SelectionReason)> = (0..3)
             .map(|offset| {
-                store.select(&config, "rr-provider", "m", &key("c"), 50_000, &pool, offset, 1_000)
+                store.select(
+                    &config,
+                    "rr-provider",
+                    "m",
+                    &key("c"),
+                    50_000,
+                    &pool,
+                    offset,
+                    1_000,
+                )
             })
             .collect();
         assert_eq!(
@@ -1783,8 +1982,7 @@ mod tests {
             ]
         );
         // A different provider still uses the gateway-wide smart mode.
-        let (_, reason) =
-            store.select(&config, "other", "m", &key("c"), 50_000, &pool, 1, 1_000);
+        let (_, reason) = store.select(&config, "other", "m", &key("c"), 50_000, &pool, 1, 1_000);
         assert_ne!(reason, SelectionReason::RoundRobin);
         assert_eq!(config.mode_for("rr-provider"), SelectionMode::RoundRobin);
         assert_eq!(config.mode_for("other"), SelectionMode::Smart);
@@ -1802,8 +2000,16 @@ mod tests {
             .insert("quota-provider".into(), SelectionMode::Headroom);
         let mut pool = accounts(3, 0.5);
         pool[2].headroom = 0.99;
-        let (index, reason) =
-            store.select(&config, "quota-provider", "m", &key("c"), 50_000, &pool, 0, 1_000);
+        let (index, reason) = store.select(
+            &config,
+            "quota-provider",
+            "m",
+            &key("c"),
+            50_000,
+            &pool,
+            0,
+            1_000,
+        );
         assert_eq!((index, reason), (2, SelectionReason::Headroom));
         let (index, reason) =
             store.select(&config, "other", "m", &key("c"), 50_000, &pool, 0, 1_000);
@@ -1813,8 +2019,7 @@ mod tests {
     #[test]
     fn provider_modes_serde_and_validation() {
         // Documents written before provider_modes existed still load.
-        let legacy: SelectionConfig =
-            serde_json::from_str(r#"{"mode":"headroom"}"#).unwrap();
+        let legacy: SelectionConfig = serde_json::from_str(r#"{"mode":"headroom"}"#).unwrap();
         assert!(legacy.provider_modes.is_empty());
         assert_eq!(legacy.mode_for("anthropic"), SelectionMode::Headroom);
 
@@ -1823,7 +2028,10 @@ mod tests {
             .provider_modes
             .insert("openai-compatible-relay".into(), SelectionMode::RoundRobin);
         let text = serde_json::to_string(&config).unwrap();
-        assert!(text.contains(r#""provider_modes":{"openai-compatible-relay":"round-robin"}"#), "{text}");
+        assert!(
+            text.contains(r#""provider_modes":{"openai-compatible-relay":"round-robin"}"#),
+            "{text}"
+        );
         let back: SelectionConfig = serde_json::from_str(&text).unwrap();
         assert_eq!(back, config);
         assert!(config.validate().is_empty());
@@ -1893,8 +2101,7 @@ mod tests {
                         continue;
                     }
                     let k = key(&format!("conv-{conv}"));
-                    let (pick, _) =
-                        store.select(&config, "p", "m", &k, 60_000, &pool, cursor, now);
+                    let (pick, _) = store.select(&config, "p", "m", &k, 60_000, &pool, cursor, now);
                     cursor += 1;
                     let account = pool[pick].index;
                     if warm_on.get(&conv) == Some(&account) {
@@ -1954,11 +2161,22 @@ mod tests {
         let later = 1_000 + 3_600_000;
         let mut picks = std::collections::HashSet::new();
         for conv in 0..20 {
-            let (index, _) =
-                store.select(&config, "p", "m", &key(&format!("later-{conv}")), 0, &pool, 0, later);
+            let (index, _) = store.select(
+                &config,
+                "p",
+                "m",
+                &key(&format!("later-{conv}")),
+                0,
+                &pool,
+                0,
+                later,
+            );
             picks.insert(pool[index].account_key.clone());
         }
-        assert!(picks.contains("conn-0"), "decayed account never retried: {picks:?}");
+        assert!(
+            picks.contains("conn-0"),
+            "decayed account never retried: {picks:?}"
+        );
     }
 
     #[test]
@@ -1974,15 +2192,24 @@ mod tests {
             let mut sibling = 0;
             for draw in 0..30 {
                 let (index, _) = store.select(
-                    &config, "p", "m", &key(&format!("d{draw}")), 0, &pool, draw, 2_000,
+                    &config,
+                    "p",
+                    "m",
+                    &key(&format!("d{draw}")),
+                    0,
+                    &pool,
+                    draw,
+                    2_000,
                 );
                 if pool[index].account_key == "conn-1" {
                     sibling += 1;
                 }
             }
             assert!(sibling < 27, "slow={slow}: sibling took {sibling}/30 draws");
-            assert!(sibling > 15, "slow={slow}: greedy winner lost its majority ({sibling}/30)");
+            assert!(
+                sibling > 15,
+                "slow={slow}: greedy winner lost its majority ({sibling}/30)"
+            );
         }
     }
-
 }

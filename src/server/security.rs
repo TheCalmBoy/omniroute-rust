@@ -525,7 +525,9 @@ impl AuthStore {
     ) -> Self {
         let path = data_dir.join("dashboard-auth.json");
         if !read_only {
-            let _ = crate::ensure_private_dir(data_dir);
+            if let Err(error) = crate::ensure_private_dir(data_dir) {
+                tracing::warn!(%error, "failed to ensure private data dir");
+            }
         }
         let mut load_error: Option<String> = None;
         let mut write_blocked = false;
@@ -934,7 +936,9 @@ impl AuthStore {
                         // A failed write leaves the stale file bound
                         // to the old record; restart evicts it on
                         // binding mismatch, so nothing resurrects.
-                        let _ = self.persist_sessions_locked();
+                        if let Err(error) = self.persist_sessions_locked() {
+                            tracing::warn!(%error, "failed to persist dashboard sessions after external password change");
+                        }
                         drop(_guard);
                         if !rec.is_redacted_placeholder() {
                             // Recovery landed on disk: login is no
@@ -1011,7 +1015,9 @@ impl AuthStore {
             // Rebind persisted sessions to the upgraded record. A
             // failed write leaves the old binding on disk; restart
             // then evicts (safe), never resurrects.
-            let _ = self.persist_sessions();
+            if let Err(error) = self.persist_sessions() {
+                tracing::warn!(%error, "failed to rebind dashboard sessions after KDF upgrade");
+            }
         }
         true
     }
@@ -1462,7 +1468,9 @@ impl AuthStore {
     ) -> Result<Option<String>, String> {
         if self.record_generation() != tag {
             self.sessions.remove(&session_key(&token));
-            let _ = self.persist_sessions_locked();
+            if let Err(error) = self.persist_sessions_locked() {
+                tracing::warn!(%error, "failed to persist dashboard sessions after mint rollback");
+            }
             return Ok(None);
         }
         match persisted {
@@ -1849,7 +1857,9 @@ impl ApiKeyStore {
             ever_configured = true;
         }
         if ever_configured && !marker_present && !read_only {
-            let _ = crate::write_secret_file(&marker_path, "1\n");
+            if let Err(error) = crate::write_secret_file(&marker_path, "1\n") {
+                tracing::warn!(%error, "failed to write api-keys ever-configured marker");
+            }
         }
         let mut normalized = false;
         for entry in keys.iter_mut() {
@@ -1877,7 +1887,20 @@ impl ApiKeyStore {
             }
         }
         if normalized && !read_only && !write_blocked {
-            Self::write_normalized(&path, &keys);
+            // Never let boot normalization drop unknown/future fields.
+            const KNOWN: &[&str] = &[
+                "id", "name", "key", "model_access_mode", "allowed_models",
+                "allowed_combos", "allowed_providers", "role", "enabled",
+                "no_log", "allow_usage_command", "usage_limit_enabled",
+                "daily_usage_limit_usd", "weekly_usage_limit_usd",
+                "chaos_mode_enabled", "key_type", "expires_at_ms", "cost_usd",
+                "daily_spent_usd", "weekly_spent_usd", "spend_day",
+                "spend_week", "unpriced_requests", "created_at_ms",
+                "last_used_at_ms", "total_requests",
+            ];
+            if crate::unknown_array_record_fields(&path, KNOWN, None).is_empty() {
+                Self::write_normalized(&path, &keys);
+            }
         }
         Self {
             keys: RwLock::new(keys),
@@ -1933,10 +1956,13 @@ impl ApiKeyStore {
                             .store(true, std::sync::atomic::Ordering::SeqCst);
                         if !self.read_only {
                             if let Some(dir) = self.path.parent() {
-                                let _ = crate::write_secret_file(
+                                if let Err(error) = crate::write_secret_file(
                                     &dir.join("api-keys.ever-configured"),
                                     "1\n",
-                                );
+                                ) {
+                                    tracing::warn!(%error,
+                                        "failed to write api-keys ever-configured marker");
+                                }
                             }
                         }
                     }
@@ -1952,6 +1978,26 @@ impl ApiKeyStore {
 
     /// Write one snapshot, unless a newer generation already reached disk.
     fn persist_snapshot(&self, keys: &[ApiKeyEntry], generation: u64) -> Result<(), String> {
+        // Unknown/future key fields on disk would be dropped by
+        // this rewrite; refuse instead (GAP6 G2). Checked before
+        // the generation gate so a flush cannot slip past either.
+        const KNOWN: &[&str] = &[
+            "id", "name", "key", "model_access_mode", "allowed_models",
+            "allowed_combos", "allowed_providers", "role", "enabled",
+            "no_log", "allow_usage_command", "usage_limit_enabled",
+            "daily_usage_limit_usd", "weekly_usage_limit_usd",
+            "chaos_mode_enabled", "key_type", "expires_at_ms", "cost_usd",
+            "daily_spent_usd", "weekly_spent_usd", "spend_day",
+            "spend_week", "unpriced_requests", "created_at_ms",
+            "last_used_at_ms", "total_requests",
+        ];
+        let unknown = crate::unknown_array_record_fields(&self.path, KNOWN, None);
+        if !unknown.is_empty() {
+            return Err(crate::unknown_fields_persist_error(
+                "api-keys.json",
+                &unknown,
+            ));
+        }
         let mut state = self
             .persist_state
             .lock()
@@ -2626,8 +2672,9 @@ impl ApiKeyStore {
 
     /// Does this key admit a request for `model` (a bare id or
     /// `provider/model`)? `all` mode admits everything; `restricted` matches the
-    /// allow lists: a bare allow-list entry matches any provider that carries
-    /// the id, a `provider/model` entry must match exactly, and combo names are
+    /// allow lists: a bare allow-list entry matches any provider carrying that
+    /// exact no-slash model id, a `provider/model` entry must match the
+    /// provider+remainder identity exactly (no suffix matching), and combo names are
     /// checked separately against `allowed_combos`.
     pub fn admits_model(&self, entry: &ApiKeyEntry, model: &str, is_combo: bool) -> bool {
         self.admits_model_checked(entry, model, is_combo, true)
@@ -2679,22 +2726,37 @@ impl ApiKeyStore {
                 .iter()
                 .any(|allowed| allowed.to_ascii_lowercase() == requested);
         }
-        let requested = canonical_lane(&model.to_ascii_lowercase());
-        entry
-            .allowed_models
-            .iter()
-            .any(|allowed| {
-                let allowed = canonical_lane(&allowed.to_ascii_lowercase());
-                allowed == "*"
-                    || allowed.strip_suffix("/*").is_some_and(|p| {
-                        requested.starts_with(&format!("{p}/"))
-                    })
-                    || allowed == requested
-                    || requested
-                        .strip_suffix(&format!("/{allowed}"))
-                        .map(|provider| !provider.is_empty())
-                        .unwrap_or(false)
-            })
+        // Identity choke: parse the requested id at the FIRST slash
+        // as provider + remainder. A qualified allow entry
+        // (`provider/model`, remainder may itself contain slashes)
+        // matches that identity exactly and nothing else — the old
+        // suffix match let `alpha/fast-1` admit the aggregator id
+        // `beta/alpha/fast-1` served by beta. A bare allow entry
+        // (no slash) matches only a candidate whose model remainder
+        // has no slash: `fast-1` admits `alpha/fast-1` on any
+        // provider, never `beta/alpha/fast-1` (model
+        // `alpha/fast-1`) and never a namespaced model id that
+        // merely ends in `/fast-1`.
+        let requested = canonical_lane(&model.trim().to_ascii_lowercase());
+        let (req_provider, req_model) = match requested.split_once('/') {
+            Some((provider, rest)) => (Some(provider), rest),
+            None => (None, requested.as_str()),
+        };
+        entry.allowed_models.iter().any(|allowed| {
+            let allowed = canonical_lane(&allowed.trim().to_ascii_lowercase());
+            if allowed == "*" {
+                return true;
+            }
+            if let Some(provider) = allowed.strip_suffix("/*") {
+                return !provider.is_empty()
+                    && req_provider == Some(provider)
+                    && !req_model.is_empty();
+            }
+            if allowed.contains('/') {
+                return allowed == requested;
+            }
+            !allowed.is_empty() && !req_model.contains('/') && req_model == allowed
+        })
     }
 
     /// Does this key admit *any* model of `provider`? Used by the provider-only
@@ -2740,8 +2802,11 @@ impl ApiKeyStore {
             return false;
         }
         let model = crate::model::strip_context_window_suffix(model).0;
+        // One identity verdict only: provider + remainder judged as
+        // a unit. A second bare-model call re-parsed a slash model
+        // id's namespace as a provider (`deepseek/deepseek-v4` on
+        // openrouter admitted by a bare `deepseek-v4` entry).
         self.admits_model(entry, &format!("{provider}/{model}"), false)
-            || self.admits_model(entry, &model, false)
     }
 
     pub fn by_key(&self, key: &str) -> Option<ApiKeyEntry> {
@@ -2868,6 +2933,47 @@ mod auth_tests {
         assert!(!store.admits_candidate(&entry, "alpha", "fast-1"));
         entry.allowed_providers = Vec::new();
         assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+    }
+
+    #[test]
+    fn slash_model_ids_never_suffix_match_an_allow_entry() {
+        // Eli BLOCK #344 blocker 1: identity is provider + remainder
+        // split at the first slash. Qualified entries are exact;
+        // bare entries match only a no-slash model remainder.
+        let dir = tempdir().unwrap();
+        let store = ApiKeyStore::new(dir.path());
+        let mut entry = store
+            .try_create(
+                "k", "user", None, vec![], vec![], false, false, false, None, None, false,
+                None,
+            )
+            .unwrap();
+        entry.model_access_mode = "restricted".to_string();
+        // Qualified entry: aggregator id on another provider refused.
+        entry.allowed_models = vec!["alpha/fast-1".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "alpha/fast-1"));
+        assert!(!store.admits_model(&entry, "beta/alpha/fast-1", false));
+        assert!(!store.admits_model(&entry, "fast-1", false));
+        // Bare entry: any provider carrying the no-slash id, never a
+        // slash model id ending in it.
+        entry.allowed_models = vec!["fast-1".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "fast-1"));
+        assert!(store.admits_candidate(&entry, "beta", "fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "alpha/fast-1"));
+        assert!(!store.admits_model(&entry, "beta/alpha/fast-1", false));
+        // Namespaced model id: bare entry for its last segment does
+        // not admit it on an aggregator; the full qualified entry does.
+        entry.allowed_models = vec!["deepseek-v4".to_string()];
+        assert!(!store.admits_candidate(&entry, "openrouter", "deepseek/deepseek-v4"));
+        entry.allowed_models = vec!["openrouter/deepseek/deepseek-v4".to_string()];
+        assert!(store.admits_candidate(&entry, "openrouter", "deepseek/deepseek-v4"));
+        assert!(!store.admits_candidate(&entry, "beta", "openrouter/deepseek/deepseek-v4"));
+        // Provider wildcard is provider-exact, slash models included.
+        entry.allowed_models = vec!["alpha/*".to_string()];
+        assert!(store.admits_candidate(&entry, "alpha", "beta/fast-1"));
+        assert!(!store.admits_candidate(&entry, "beta", "alpha/fast-1"));
+        assert!(!store.admits_model(&entry, "alpha/", false));
     }
 
     #[test]

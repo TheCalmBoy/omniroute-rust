@@ -351,6 +351,13 @@ pub struct HistoryStats {
     /// Rows (SQLite) or day files (JSONL) removed by retention.
     pub pruned: u64,
     pub retention_days: u64,
+    /// Effective audit retention: `max(AUDIT_RETENTION_DAYS,
+    /// retention_days)` — the 90-day floor is stated, not hidden.
+    pub audit_retention_days: u64,
+    /// Retention keeps this many UTC calendar days including today
+    /// (start-of-day cutoff), so the oldest kept row is between
+    /// `retention_days - 1` and `retention_days` old.
+    pub retention_semantics: &'static str,
     /// Current `history.db` size on disk (0 in JSONL/disabled mode).
     pub db_bytes: u64,
     /// Effective size cap for `history.db` (see
@@ -749,6 +756,13 @@ impl HistoryWriter {
     /// The id is assigned even when persistence is disabled or the
     /// channel drops the record — identity must not depend on disk.
     pub fn record_assigning_id(&self, entry: &mut RequestLogEntry) {
+        // Future-dated rows are immortal under retention (cutoff is
+        // in the past); clamp a clock-skewed stamp to now + 5min
+        // slack so the row ages out normally (GAP6 G9).
+        let ceiling = now_ms() + 300_000;
+        if entry.ts_ms > ceiling {
+            entry.ts_ms = ceiling;
+        }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         entry.id = format!("{}-{seq}", self.boot_ms);
         let Some(tx) = self.tx.as_ref() else {
@@ -773,6 +787,13 @@ impl HistoryWriter {
         if crate::read_only_mode() {
             return;
         }
+        let clamped;
+        let entry = if entry.ts_ms > now_ms() + 300_000 {
+            clamped = AuditEntry { ts_ms: now_ms() + 300_000, ..entry.clone() };
+            &clamped
+        } else {
+            entry
+        };
         if let Some(store) = &self.store {
             let inserted = store
                 .conn
@@ -1270,6 +1291,9 @@ impl HistoryWriter {
             dropped: self.counters.dropped.load(Ordering::Relaxed),
             pruned: self.counters.pruned.load(Ordering::Relaxed),
             retention_days: self.retention_days.load(Ordering::Relaxed),
+            audit_retention_days: AUDIT_RETENTION_DAYS
+                .max(clamp_retention_days(self.retention_days.load(Ordering::Relaxed))),
+            retention_semantics: "utc_calendar_days_including_today",
             // Main file + WAL sidecar: the WAL was invisible here, so
             // footprint could exceed max_bytes while stats showed room.
             db_bytes: std::fs::metadata(self.dir.join(DB_FILE))
@@ -3179,7 +3203,10 @@ fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Resu
     if db_footprint_bytes(conn)? > max_bytes {
         checkpoint_wal(conn, false);
     }
+    let mut fts_rebuilt = false;
+    let mut stalled_batches = 0u32;
     while db_used_bytes(conn)? > max_bytes {
+        let used_before = db_used_bytes(conn)?;
         // Small batches + vacuum between them: one giant batch
         // overshoots the cap (deleting far more history than the
         // cap requires), and without vacuum the freed pages stay
@@ -3196,6 +3223,32 @@ fn enforce_history_size_cap(conn: &Connection, max_bytes: u64) -> rusqlite::Resu
         }
         deleted += n as u64;
         let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+        // FTS5 shadow tables can hold used-bytes over the cap long
+        // after the rows are gone: deleting every native row then
+        // still misses the cap (GAP6 G4). If batches stop shrinking
+        // used-bytes, rebuild the FTS index once; if it still does
+        // not shrink, stop and surface over-cap instead of eating
+        // the entire history for no disk gain.
+        if db_used_bytes(conn)? >= used_before {
+            stalled_batches += 1;
+            if !fts_rebuilt {
+                fts_rebuilt = true;
+                let _ = conn.execute_batch(
+                    "INSERT INTO history_search(history_search) VALUES ('rebuild');",
+                );
+                let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+            } else if stalled_batches >= 3 {
+                tracing::warn!(
+                    deleted,
+                    max_bytes,
+                    used_bytes = db_used_bytes(conn).unwrap_or(0),
+                    "history.db still over size cap but row deletion is not shrinking it (FTS/audit/imported floor); stopping size prune, over-cap state stays visible in stats"
+                );
+                break;
+            }
+        } else {
+            stalled_batches = 0;
+        }
     }
     if deleted > 0 {
         tracing::warn!(

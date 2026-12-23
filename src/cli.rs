@@ -151,10 +151,12 @@ fn write_pid_file(port: u16, host: &str, stop_token: &str) {
         .map(|p| p.display().to_string())
         .unwrap_or_default();
     let instance = crate::server::health::instance_id();
-    let _ = crate::write_secret_file(
+    if let Err(error) = crate::write_secret_file(
         &pid_file(),
         &format!("{pid} {start} {exe}\nport={port} host={host} instance={instance} stop_token={stop_token}\n"),
-    );
+    ) {
+        eprintln!("warning: failed to write pid file: {error}");
+    }
 }
 
 fn remove_own_pid_file() {
@@ -168,6 +170,8 @@ fn remove_own_pid_file() {
 /// pidfile and silently losing updates.
 struct DataDirLock {
     _file: std::fs::File,
+    #[cfg(unix)]
+    _dir: std::fs::File,
 }
 
 fn acquire_data_dir_lock(data_dir: &std::path::Path) -> anyhow::Result<DataDirLock> {
@@ -208,7 +212,38 @@ fn acquire_data_dir_lock(data_dir: &std::path::Path) -> anyhow::Result<DataDirLo
                 data_dir.display()
             ));
         }
+        // The lock file alone is one `unlink` from split-brain: a
+        // cleanup script deleting .omniroute.lock let a second
+        // instance create a fresh inode and flock that (GAP6 G5).
+        // Also flock the directory itself — unlinking the lock
+        // file cannot detach that — and verify the locked file is
+        // still the path's inode (replaced between open and flock).
+        use std::os::unix::fs::MetadataExt;
+        let dir_file = std::fs::File::open(data_dir).map_err(|e| {
+            anyhow!("opening data dir {} for locking: {e}", data_dir.display())
+        })?;
+        if unsafe { flock(dir_file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
+            return Err(anyhow!(
+                "another omniroute instance is already using data dir {}; refusing to start a second one",
+                data_dir.display()
+            ));
+        }
+        let fd_meta = file.metadata().ok();
+        let path_meta = std::fs::metadata(&path).ok();
+        let same_inode = match (&fd_meta, &path_meta) {
+            (Some(a), Some(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        };
+        if !same_inode {
+            return Err(anyhow!(
+                "data-dir lock {} was replaced while starting; refusing to start a second instance on {}",
+                path.display(),
+                data_dir.display()
+            ));
+        }
+        Ok(DataDirLock { _file: file, _dir: dir_file })
     }
+    #[cfg(not(unix))]
     Ok(DataDirLock { _file: file })
 }
 
@@ -376,6 +411,12 @@ pub async fn serve(
     host: Option<String>,
     api_key: Option<String>,
 ) -> anyhow::Result<()> {
+    // Register signal handlers FIRST, before lock/bind/pidfile/init:
+    // a SIGTERM during startup used to hit the default disposition
+    // (exit -15, stale pidfile) because the coordinator only spawned
+    // after listening. Registered streams buffer the signal; the
+    // coordinator below drains on it as soon as it starts.
+    let mut early_signals = EarlySignals::register();
     let mut config = Config::load(port).context("loading config")?;
     if let Some(h) = host {
         config.host = h;
@@ -552,7 +593,11 @@ pub async fn serve(
     for warning in startup_security_warnings(
         &state.config.host,
         state.config.api_key.as_deref().is_some_and(crate::config::is_usable_master_key),
-        state.api_keys.ever_configured(),
+        state
+            .api_keys
+            .list()
+            .iter()
+            .any(|k| k.is_active_at(crate::server::security::now_ms())),
         state.auth.is_default_password(),
         state.config.admin_password.is_some(),
     ) {
@@ -598,22 +643,12 @@ pub async fn serve(
     let requested_action = std::sync::Arc::new(std::sync::Mutex::new(
         None::<crate::service_control::ServiceAction>,
     ));
-    // SIGHUP must not kill the gateway leaving a stale pidfile: log and
-    // keep serving (there is no config-reload semantics to honour).
-    #[cfg(unix)]
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        if let Ok(mut hup) = signal(SignalKind::hangup()) {
-            while hup.recv().await.is_some() {
-                tracing::info!("SIGHUP received; ignoring (no reload semantics)");
-            }
-        }
-    });
+    // SIGHUP is registered with the early signals at serve() entry.
     let coordinator_action = requested_action.clone();
     let mut control_rx = crate::service_control::register();
     tokio::spawn(async move {
         let first = tokio::select! {
-            _ = shutdown_signal() => None,
+            _ = early_signals.wait() => None,
             action = control_rx.recv() => action,
         };
         if let Some(action) = first {
@@ -634,7 +669,7 @@ pub async fn serve(
         let _ = graceful_tx.send(());
         let _ = drain_tx.send(());
         tokio::select! {
-            _ = shutdown_signal() => {},
+            _ = early_signals.wait() => {},
             _ = control_rx.recv() => {},
         }
         tracing::warn!("second shutdown signal/action; forcing exit now");
@@ -733,15 +768,29 @@ fn sd_notify(state: &str) {
             return;
         };
         let path = socket.to_string_lossy().into_owned();
-        // Abstract-namespace sockets are spelled `@name` in the env.
-        let addr = if let Some(name) = path.strip_prefix('@') {
-            format!("\0{name}")
-        } else {
-            path
-        };
-        match std::os::unix::net::UnixDatagram::unbound()
-            .and_then(|sock| sock.send_to(state.as_bytes(), addr))
-        {
+        // Abstract-namespace sockets are spelled `@name` in the env;
+        // they need a real abstract SocketAddr — a "\0name" path
+        // string is rejected for its interior NUL.
+        let sent = std::os::unix::net::UnixDatagram::unbound().and_then(|sock| {
+            if let Some(name) = path.strip_prefix('@') {
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::linux::net::SocketAddrExt as _;
+                    let addr = std::os::unix::net::SocketAddr::from_abstract_name(name)?;
+                    sock.send_to_addr(state.as_bytes(), &addr)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "abstract NOTIFY_SOCKET is Linux-only",
+                    ))
+                }
+            } else {
+                sock.send_to(state.as_bytes(), &path)
+            }
+        });
+        match sent {
             Ok(_) => tracing::debug!("sd_notify {state} sent"),
             Err(e) => tracing::warn!(error = %e, "sd_notify failed"),
         }
@@ -829,11 +878,13 @@ async fn accept_loop(
                             app.oneshot(req).await
                         }
                     });
-                    let mut builder = hyper_util::server::conn::auto::Builder::new(
-                        hyper_util::rt::TokioExecutor::new(),
-                    );
+                    // HTTP/1.1 only: the auto builder also spoke
+                    // cleartext h2c prior-knowledge on this port —
+                    // an untested surface where one connection
+                    // (counted once against the cap) carried up to
+                    // 200 concurrent streams.
+                    let mut builder = hyper::server::conn::http1::Builder::new();
                     builder
-                        .http1()
                         .timer(hyper_util::rt::TokioTimer::new())
                         .header_read_timeout(HEADER_READ_TIMEOUT)
                         .max_buf_size(64 * 1024);
@@ -887,25 +938,68 @@ fn restart_self(exe_path: Option<PathBuf>) -> anyhow::Result<()> {
     }
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+/// SIGTERM/SIGINT streams registered at `serve()` entry. Tokio
+/// signal streams buffer deliveries, so a signal that arrives during
+/// startup is observed by the first `wait()` instead of killing the
+/// process by default disposition. `wait()` may be called again for
+/// the second-signal force-exit.
+struct EarlySignals {
     #[cfg(unix)]
-    let terminate = async {
-        use tokio::signal::unix::{signal, SignalKind};
-        match signal(SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
+    terminate: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+impl EarlySignals {
+    fn register() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            // SIGHUP: log and keep serving (no reload semantics);
+            // registered early for the same stale-pidfile reason.
+            if let Ok(mut hup) = signal(SignalKind::hangup()) {
+                tokio::spawn(async move {
+                    while hup.recv().await.is_some() {
+                        tracing::info!("SIGHUP received; ignoring (no reload semantics)");
+                    }
+                });
             }
-            Err(_) => std::future::pending::<()>().await,
+            Self {
+                terminate: signal(SignalKind::terminate()).ok(),
+                interrupt: signal(SignalKind::interrupt()).ok(),
+            }
         }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        {
+            match (&mut self.terminate, &mut self.interrupt) {
+                (Some(term), Some(int)) => {
+                    tokio::select! {
+                        _ = term.recv() => {},
+                        _ = int.recv() => {},
+                    }
+                }
+                (Some(term), None) => {
+                    term.recv().await;
+                }
+                (None, Some(int)) => {
+                    int.recv().await;
+                }
+                (None, None) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }
 
@@ -944,11 +1038,24 @@ pub fn shutdown_grace() -> Duration {
 
 fn parse_shutdown_grace(raw: Option<&str>) -> Duration {
     const DEFAULT_SECS: u64 = 10;
-    let secs = raw
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(DEFAULT_SECS)
-        .min(60);
-    Duration::from_secs(secs)
+    let Some(raw) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Duration::from_secs(DEFAULT_SECS);
+    };
+    match raw.parse::<u64>() {
+        Ok(secs) if secs > 60 => {
+            eprintln!(
+                "warning: OMNIROUTE_SHUTDOWN_GRACE_SECONDS={raw} exceeds the 60s ceiling; clamped to 60"
+            );
+            Duration::from_secs(60)
+        }
+        Ok(secs) => Duration::from_secs(secs),
+        Err(_) => {
+            eprintln!(
+                "warning: OMNIROUTE_SHUTDOWN_GRACE_SECONDS={raw:?} is not a whole number of seconds; using the {DEFAULT_SECS}s default"
+            );
+            Duration::from_secs(DEFAULT_SECS)
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1011,6 +1118,9 @@ fn resolve_cli_port_from(
     env_port: Option<String>,
 ) -> anyhow::Result<u16> {
     if let Some(port) = explicit.or(pidfile_port) {
+        if port == 0 {
+            anyhow::bail!("port 0 is not a usable gateway port; pass --port 1..=65535");
+        }
         return Ok(port);
     }
     match env_port.filter(|v| !v.trim().is_empty()) {
@@ -1027,7 +1137,10 @@ fn resolve_cli_port_from(
 /// `status` — pidfile + health probe.
 pub async fn status(base: Option<String>, port: Option<u16>) -> anyhow::Result<bool> {
     let port = if base.is_some() {
-        port.unwrap_or(crate::config::DEFAULT_PORT)
+        match port {
+            Some(0) => anyhow::bail!("port 0 is not a usable gateway port; pass --port 1..=65535"),
+            other => other.unwrap_or(crate::config::DEFAULT_PORT),
+        }
     } else {
         resolve_cli_port(port)?
     };
@@ -1227,7 +1340,11 @@ fn warn_plaintext_key_target(url: &str, has_key: bool) {
 
 /// `models` — GET /v1/models from a running gateway.
 pub async fn models(base: Option<String>, port: Option<u16>, api_key: Option<String>) -> anyhow::Result<()> {
-    let port = if base.is_some() { port.unwrap_or(crate::config::DEFAULT_PORT) } else { resolve_cli_port(port)? };
+    let port = if base.is_some() && port != Some(0) {
+        port.unwrap_or(crate::config::DEFAULT_PORT)
+    } else {
+        resolve_cli_port(port)?
+    };
     let url = format!("{}/v1/models", base_url(base, port));
     warn_plaintext_key_target(
         &url,
@@ -1274,7 +1391,11 @@ pub async fn models(base: Option<String>, port: Option<u16>, api_key: Option<Str
 
 /// `providers` — GET /v1/providers from a running gateway.
 pub async fn providers(base: Option<String>, port: Option<u16>, api_key: Option<String>) -> anyhow::Result<()> {
-    let port = if base.is_some() { port.unwrap_or(crate::config::DEFAULT_PORT) } else { resolve_cli_port(port)? };
+    let port = if base.is_some() && port != Some(0) {
+        port.unwrap_or(crate::config::DEFAULT_PORT)
+    } else {
+        resolve_cli_port(port)?
+    };
     let url = format!("{}/v1/providers", base_url(base, port));
     warn_plaintext_key_target(
         &url,
@@ -1483,11 +1604,33 @@ pub async fn doctor(cli_host: Option<String>) -> anyhow::Result<()> {
         .map(|meta| meta.file_type().is_symlink())
         .unwrap_or(false);
     let dir_exposed = dir_mode.is_some_and(|mode| mode & 0o077 != 0);
+    // Exists-but-not-a-directory (a file, a dangling symlink, a FIFO)
+    // is not a fresh install: serve cannot use it. A directory the
+    // operator cannot write is likewise a FAIL, not OK.
+    let dir_present = std::fs::symlink_metadata(&data_dir).is_ok();
+    let dir_writable = !dir_ok
+        || std::fs::metadata(&data_dir)
+            .map(|meta| !meta.permissions().readonly())
+            .unwrap_or(false);
+    #[cfg(unix)]
+    let dir_writable = dir_writable
+        && dir_mode.is_none_or(|mode| mode & 0o200 != 0);
+    let dir_broken = dir_present && !dir_ok;
     checks.push((
         "data dir".into(),
-        !dir_exposed,
-        !dir_ok || dir_symlink,
-        if !dir_ok {
+        !dir_exposed && !dir_broken && dir_writable,
+        (!dir_ok && !dir_broken) || dir_symlink,
+        if dir_broken {
+            format!(
+                "{} exists but is not a directory (file, dangling symlink or special file); serve cannot use it",
+                data_dir.display()
+            )
+        } else if !dir_writable {
+            format!(
+                "{} is not writable by this user; serve cannot store state there",
+                data_dir.display()
+            )
+        } else if !dir_ok {
             format!("{} does not exist (fresh install: serve creates it)", data_dir.display())
         } else if dir_symlink {
             format!("{} is a symlink; state and secrets live at its target", data_dir.display())
@@ -1522,7 +1665,7 @@ pub async fn doctor(cli_host: Option<String>) -> anyhow::Result<()> {
         describe: impl Fn(&T) -> String,
     ) -> Option<T> {
         let path = data_dir.join(name);
-        match std::fs::read_to_string(&path) {
+        match crate::read_regular_file_to_string(&path) {
             Ok(text) => match serde_json::from_str::<T>(&text) {
                 Ok(value) => {
                     checks.push((name.into(), true, false, describe(&value)));
@@ -1638,9 +1781,12 @@ pub async fn doctor(cli_host: Option<String>) -> anyhow::Result<()> {
             .as_ref()
             .is_some_and(|list| list.iter().any(|conn| conn.enabled));
         let has_env_keys = !c.providers_with_keys().is_empty();
+        // Enabled-but-expired keys do not authenticate; counting
+        // them made doctor claim inference auth was configured.
+        let now = crate::server::security::now_ms();
         let keys_configured = api_keys
             .as_ref()
-            .is_some_and(|k| k.iter().any(|key| key.enabled));
+            .is_some_and(|k| k.iter().any(|key| key.is_active_at(now)));
         let no_key = c.api_key.is_none() && !keys_configured;
         checks.push((
             "can chat".into(),
@@ -1759,6 +1905,14 @@ pub async fn doctor(cli_host: Option<String>) -> anyhow::Result<()> {
     {
         let db = data_dir.join(crate::history::DB_FILE);
         match std::fs::metadata(&db) {
+            Ok(meta) if !meta.is_file() => {
+                checks.push((
+                    "history.db".into(),
+                    false,
+                    false,
+                    "not a regular file".into(),
+                ));
+            }
             Ok(meta) => {
                 // First 16 bytes only: history.db can be hundreds of MB.
                 let header_ok = {
@@ -2129,6 +2283,14 @@ mod drain_tests {
         assert_eq!(parse_shutdown_grace(Some(" 0 ")), Duration::from_secs(0));
         assert_eq!(parse_shutdown_grace(Some("9999")), Duration::from_secs(60));
         assert_eq!(parse_shutdown_grace(Some("soon")), Duration::from_secs(10));
+        assert_eq!(parse_shutdown_grace(Some("")), Duration::from_secs(10));
+    }
+
+    #[test]
+    fn cli_port_zero_is_refused_not_probed() {
+        assert!(resolve_cli_port_from(Some(0), None, None).is_err());
+        assert!(resolve_cli_port_from(None, Some(0), None).is_err());
+        assert_eq!(resolve_cli_port_from(Some(20129), None, None).unwrap(), 20129);
     }
 
     /// Real axum server with /slow (300ms) and /hang (30s) handlers,

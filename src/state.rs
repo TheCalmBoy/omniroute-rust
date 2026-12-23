@@ -293,14 +293,21 @@ fn usage_from_value_raw(v: &serde_json::Value) -> TokenUsage {
             .unwrap_or(0);
         value.min(MAX_USAGE_TOKENS)
     };
-    let get = |obj: &serde_json::Value, key: &str| num(obj.get(key).unwrap_or(&serde_json::Value::Null));
+    let get =
+        |obj: &serde_json::Value, key: &str| num(obj.get(key).unwrap_or(&serde_json::Value::Null));
     // openai / openai-compatible
     if let Some(u) = v.get("usage") {
         let prompt = get(u, "prompt_tokens");
         let completion = get(u, "completion_tokens");
         if prompt > 0 || completion > 0 {
-            let details = u.get("prompt_tokens_details").cloned().unwrap_or(serde_json::Value::Null);
-            let comp_details = u.get("completion_tokens_details").cloned().unwrap_or(serde_json::Value::Null);
+            let details = u
+                .get("prompt_tokens_details")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let comp_details = u
+                .get("completion_tokens_details")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
             // DeepSeek reports cache hits at the top level of `usage` rather than
             // inside `prompt_tokens_details`, and it is the provider this gateway
             // sees most traffic from, so accept both spellings.
@@ -446,6 +453,9 @@ pub struct ProviderRuntime {
     pub in_flight: u64,
     pub cooldown_ms: u64,
     pub cooldown_reason: Option<String>,
+    /// "account" (circuit) or "account-model" (learned gate).
+    pub cooldown_scope: Option<String>,
+    pub cooldown_model: Option<String>,
     pub cooling_accounts: usize,
     pub account_count: usize,
 }
@@ -468,9 +478,8 @@ pub struct AppState {
     /// Key -> (stored at, serialised JSON body). Serialised bytes, not
     /// a Value tree: a cache hit used to clone the whole tree
     /// (analytics body ~110KB, tree several times that) per request.
-    pub dashboard_cache: std::sync::Mutex<
-        std::collections::HashMap<String, (std::time::Instant, bytes::Bytes)>,
-    >,
+    pub dashboard_cache:
+        std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, bytes::Bytes)>>,
     /// Serialised `/v1/models` bodies per key scope, with their own
     /// byte budget. Separate from `dashboard_cache` by construction:
     /// sharing one map let a 947-byte analytics aggregate evict the
@@ -627,6 +636,13 @@ struct PersistedAggregate {
     aggregate: ModelAggregate,
 }
 
+/// Semantic restore validation for `model-aggregates.json`.
+pub fn validate_aggregates_document(text: &str) -> Result<(), String> {
+    serde_json::from_str::<Vec<PersistedAggregate>>(text)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Load cumulative aggregates. The snapshot file is the source of truth
 /// once it exists (history is never re-added, so no double-counting);
 /// only a first boot with no snapshot seeds from durable history (30d),
@@ -646,10 +662,8 @@ fn load_model_aggregates(
                     .collect();
             }
             Err(error) => {
-                let quarantine = file.with_extension(format!(
-                    "json.corrupt-{}",
-                    crate::router::quota::now_ms()
-                ));
+                let quarantine =
+                    file.with_extension(format!("json.corrupt-{}", crate::router::quota::now_ms()));
                 let _ = std::fs::rename(file, &quarantine);
                 tracing::warn!(%error, quarantined = %quarantine.display(),
                     "model aggregates corrupt; quarantined, reseeding from history");
@@ -789,14 +803,14 @@ impl AppState {
             // order, and refresh_account_pool likewise overlays accounts[0].
             // Last-wins here made the boot overlay a different account
             // than the first live refresh would pick.
-            credential_overlays.entry(c.provider.clone()).or_insert(cred);
+            credential_overlays
+                .entry(c.provider.clone())
+                .or_insert(cred);
         }
         let upstream = UpstreamClient::new(&config);
         let mut proxy_pool = ProxyPool::new(config.connect_timeout_ms, config.request_timeout_ms);
-        let mut egress_throttles = EgressThrottles::new(
-            60,
-            crate::config::DEFAULT_RATE_MIN_INTERVAL_MS,
-        );
+        let mut egress_throttles =
+            EgressThrottles::new(60, crate::config::DEFAULT_RATE_MIN_INTERVAL_MS);
         let circuits = CircuitStore::with_limits(config.rate_concurrent_requests);
         let rate = RateLimiter::with_limits(config.rate_rpm, config.rate_min_interval_ms);
         let compression = config.compression.clone();
@@ -811,8 +825,8 @@ impl AppState {
         } else {
             crate::server::security::ApiKeyStore::new(&config.data_dir)
         };
-        let settings_doc = crate::server::settings_store::SettingsStore::new(&config.data_dir)
-            .load();
+        let settings_doc =
+            crate::server::settings_store::SettingsStore::new(&config.data_dir).load();
         // An operator-designated free-lane account is explicit prior use,
         // like spent budget/session evidence on disk.
         let free_lane_prior_use = managed_connections
@@ -854,28 +868,22 @@ impl AppState {
                 history_retention_days,
             )
         } else {
-            crate::history::HistoryWriter::start(
-                config.data_dir.clone(),
-                history_retention_days,
-            )
+            crate::history::HistoryWriter::start(config.data_dir.clone(), history_retention_days)
         };
         let data_dir_for_stores = config.data_dir.clone();
         // Quota limits are read once at boot; the file is the only source, so an
         // installation without one keeps the tracker inert (every check returns
         // `Allowed`).
         let quota = crate::router::quota::QuotaTracker::load(&data_dir_for_stores);
-        let ratelimit =
-            crate::router::ratelimit::SmartRateLimiter::new(Some(&data_dir_for_stores));
-        let selection =
-            crate::router::selection::SelectionStore::new(Some(&data_dir_for_stores));
+        let ratelimit = crate::router::ratelimit::SmartRateLimiter::new(Some(&data_dir_for_stores));
+        let selection = crate::router::selection::SelectionStore::new(Some(&data_dir_for_stores));
         let selection_config = effective_selection_config(&settings_doc);
         if settings_doc.group_live("provider_defaults") {
             let d = &settings_doc.provider_defaults;
             upstream.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
             proxy_pool.set_timeouts(d.connect_timeout_ms, d.request_timeout_ms);
         }
-        let quota_overrides =
-            crate::server::combos_admin::QuotaStore::new(&data_dir_for_stores);
+        let quota_overrides = crate::server::combos_admin::QuotaStore::new(&data_dir_for_stores);
         // Operator quota cutoffs are real per-account rpm caps in the
         // tracker (see QuotaTracker::set_provider_cutoffs), from boot.
         quota.set_provider_cutoffs(quota_overrides.cutoffs());
@@ -916,14 +924,12 @@ impl AppState {
             proxies: crate::server::proxies_admin::ProxyStore::new(&data_dir_for_stores),
             combos: crate::server::combos_admin::ComboStore::new(&data_dir_for_stores),
             quota_overrides,
-            capability_overrides:
-                crate::server::capability_overrides::CapabilityOverrideStore::new(
-                    &data_dir_for_stores,
-                ),
-            provider_prefixes:
-                crate::server::provider_prefixes::ProviderPrefixStore::new(
-                    &data_dir_for_stores,
-                ),
+            capability_overrides: crate::server::capability_overrides::CapabilityOverrideStore::new(
+                &data_dir_for_stores,
+            ),
+            provider_prefixes: crate::server::provider_prefixes::ProviderPrefixStore::new(
+                &data_dir_for_stores,
+            ),
             model_aliases: crate::server::model_aliases::ModelAliasStore::new(&data_dir_for_stores),
             system_prompt: RwLock::new(load_custom_system_prompt(&data_dir_for_stores)),
             credentials_overlay: std::sync::RwLock::new(credential_overlays),
@@ -969,8 +975,7 @@ impl AppState {
                 .resolve(token)
                 .or_else(|| self.registry.contains(token).then(|| token.to_string()))
                 .or_else(|| {
-                    let known =
-                        crate::server::provider_prefixes::known_provider_ids(self);
+                    let known = crate::server::provider_prefixes::known_provider_ids(self);
                     self.provider_prefixes.resolve_dynamic(token, &known)
                 })
         })
@@ -1058,8 +1063,7 @@ impl AppState {
             opencode_free_short_quota_cooldown_secs:
                 crate::opencode_free_budget::DEFAULT_SHORT_QUOTA_COOLDOWN_SECS,
             opencode_free_proxy_pool: Vec::new(),
-            opencode_free_max_proxy_exits:
-                crate::opencode_free_egress::DEFAULT_MAX_PROXY_EXITS,
+            opencode_free_max_proxy_exits: crate::opencode_free_egress::DEFAULT_MAX_PROXY_EXITS,
             opencode_free_proxy_cooldown_secs:
                 crate::opencode_free_egress::DEFAULT_PROXY_COOLDOWN_SECS,
             opencode_quota_auto_update: false,
@@ -1109,18 +1113,22 @@ impl AppState {
             }
         }
         self.provider_connections.with_connections(|connections| {
-        for c in connections {
-            if !c.enabled {
-                continue;
+            for c in connections {
+                if !c.enabled {
+                    continue;
+                }
+                let usable = crate::oauth::has_oauth_credential(c)
+                    || c.api_key
+                        .as_ref()
+                        .is_some_and(|k| crate::config::is_usable_api_key(k))
+                    || c.base_url
+                        .as_ref()
+                        .is_some_and(|b| crate::config::is_usable_base_url(b))
+                    || self.registry.get(&c.provider).is_some_and(|e| e.is_local);
+                if usable && self.registry.get(&c.provider).is_some() {
+                    ids.push(c.provider.clone());
+                }
             }
-            let usable = crate::oauth::has_oauth_credential(&c)
-                || c.api_key.as_ref().is_some_and(|k| crate::config::is_usable_api_key(k))
-                || c.base_url.as_ref().is_some_and(|b| crate::config::is_usable_base_url(b))
-                || self.registry.get(&c.provider).is_some_and(|e| e.is_local);
-            if usable && self.registry.get(&c.provider).is_some() {
-                ids.push(c.provider.clone());
-            }
-        }
         });
         ids.sort();
         ids.dedup();
@@ -1409,9 +1417,12 @@ impl AppState {
             && crate::upstream_quota::has_anchors()
         {
             if let (Some(provider), Some(account)) = (&entry.provider, &entry.account) {
-                if let Some(conn) = self.provider_connections.all_unmasked().into_iter().find(|c| {
-                    &c.provider == provider && (&c.name == account || &c.id == account)
-                }) {
+                if let Some(conn) = self
+                    .provider_connections
+                    .all_unmasked()
+                    .into_iter()
+                    .find(|c| &c.provider == provider && (&c.name == account || &c.id == account))
+                {
                     if let Some(key) = conn.api_key.as_deref().filter(|k| !k.trim().is_empty()) {
                         let routed = entry.routed_model.as_deref().unwrap_or(&entry.model);
                         let model = routed
@@ -1523,8 +1534,14 @@ impl AppState {
         errors_only: bool,
         limit: usize,
     ) -> (Vec<crate::history::HistoryRecord>, usize) {
-        self.history
-            .query(days, provider, combo, model_substr_lower, errors_only, limit)
+        self.history.query(
+            days,
+            provider,
+            combo,
+            model_substr_lower,
+            errors_only,
+            limit,
+        )
     }
 
     /// Durable half of `/v1/logs` from SQL; `None` when SQLite history is
@@ -1536,7 +1553,8 @@ impl AppState {
         fetch: usize,
         cursor: Option<&crate::history::LogCursor>,
     ) -> Option<std::sync::Arc<crate::history::LogPage>> {
-        self.history.logs_page(filter, until_inclusive_ms, fetch, cursor)
+        self.history
+            .logs_page(filter, until_inclusive_ms, fetch, cursor)
     }
 
     /// Rows-only durable logs query for the boundary twin check.
@@ -1591,17 +1609,18 @@ impl AppState {
             .all_unmasked()
             .into_iter()
             .map(|c| {
-                let label = if c.name.trim().is_empty() { c.id.clone() } else { c.name.clone() };
+                let label = if c.name.trim().is_empty() {
+                    c.id.clone()
+                } else {
+                    c.name.clone()
+                };
                 (c.id, label)
             })
             .collect()
     }
 
     /// Which stable log row ids already exist in durable history.
-    pub fn existing_log_ids(
-        &self,
-        ids: &[String],
-    ) -> std::collections::HashSet<String> {
+    pub fn existing_log_ids(&self, ids: &[String]) -> std::collections::HashSet<String> {
         self.history.existing_log_ids(ids)
     }
 
@@ -1621,7 +1640,13 @@ impl AppState {
         self.audit_as("", action, detail, ok);
     }
 
-    pub fn audit_as(&self, actor_override: &str, action: &str, detail: impl Into<String>, ok: bool) {
+    pub fn audit_as(
+        &self,
+        actor_override: &str,
+        action: &str,
+        detail: impl Into<String>,
+        ok: bool,
+    ) {
         // Bounded fields: the audit trail is durable now, so a caller
         // passing an unbounded string must not grow it without limit.
         let (actor, ip) = AUDIT_ACTOR
@@ -1636,7 +1661,10 @@ impl AppState {
         // interpolate client/operator names at ~126 call sites, and a
         // newline in a name must not forge lines in exports/grep.
         let clean = |s: &str, cap: usize| {
-            crate::sanitize_log_field(s).chars().take(cap).collect::<String>()
+            crate::sanitize_log_field(s)
+                .chars()
+                .take(cap)
+                .collect::<String>()
         };
         let entry = AuditEntry {
             ts_ms: std::time::SystemTime::now()
@@ -1710,7 +1738,9 @@ impl AppState {
         if rows.is_empty() {
             return;
         }
-        let Ok(text) = serde_json::to_string(&rows) else { return };
+        let Ok(text) = serde_json::to_string(&rows) else {
+            return;
+        };
         if let Some(parent) = self.aggregates_file.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -1722,6 +1752,31 @@ impl AppState {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .0 = true;
+        }
+    }
+
+    /// Reload aggregates from the snapshot file after a restore.
+    /// Without this the in-memory map is a stale writer: the next
+    /// debounced save overwrites the restored file with pre-restore
+    /// counters. A missing file means the restore deleted it, so
+    /// the map clears instead of reseeding from history.
+    pub fn reload_model_aggregates(&self) {
+        let loaded = match std::fs::read_to_string(&self.aggregates_file) {
+            Ok(text) => serde_json::from_str::<Vec<PersistedAggregate>>(&text)
+                .map(|rows| {
+                    rows.into_iter()
+                        .take(MAX_AGGREGATES)
+                        .map(|r| ((r.combo, r.model), r.aggregate))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            Err(_) => std::collections::HashMap::new(),
+        };
+        if let Ok(mut map) = self.model_aggregates.lock() {
+            *map = loaded;
+        }
+        if let Ok(mut save) = self.aggregates_save.lock() {
+            save.0 = false;
         }
     }
 
@@ -1760,7 +1815,13 @@ impl AppState {
     pub fn request_log_occupancy(&self) -> (usize, Option<u128>, Option<u128>) {
         self.request_log
             .lock()
-            .map(|q| (q.len(), q.front().map(|e| e.ts_ms), q.back().map(|e| e.ts_ms)))
+            .map(|q| {
+                (
+                    q.len(),
+                    q.front().map(|e| e.ts_ms),
+                    q.back().map(|e| e.ts_ms),
+                )
+            })
             .unwrap_or((0, None, None))
     }
 
@@ -1803,48 +1864,65 @@ impl AppState {
                 } else {
                     accounts
                         .iter()
-                        .map(|account| {
-                            (account.circuit_key(&id), account.quota_key(&id))
-                        })
+                        .map(|account| (account.circuit_key(&id), account.quota_key(&id)))
                         .collect()
                 };
                 let mut in_flight = 0i64;
-                let mut waits: Vec<(u64, Option<String>)> = Vec::new();
+                // Per account: (wait, reason, scope, model, account_blocked).
+                // A learned gate cools one model on one account; it
+                // never counts the account (or provider) as cooling
+                // unless every known model is gated on it.
+                let known_models = self.models_for_provider(&id).len();
+                type AccountWait = (u64, Option<String>, Option<String>, Option<String>, bool);
+                let mut waits: Vec<AccountWait> = Vec::new();
                 for (circuit_key, quota_key) in &keys {
                     if let Some((flight, _)) = circuits.get(circuit_key) {
                         in_flight += (*flight).max(0);
                     }
-                    let circuit_wait = self
-                        .circuits
-                        .blocked_remaining_ms(circuit_key)
-                        .max(0) as u64;
-                    let (gate_wait, gate_reason) = gates
-                        .get(&(id.clone(), quota_key.clone()))
-                        .copied()
-                        .unwrap_or((0, ""));
-                    if gate_wait >= circuit_wait && gate_wait > 0 {
-                        waits.push((gate_wait, Some(gate_reason.to_string())));
-                    } else if circuit_wait > 0 {
-                        waits.push((circuit_wait, Some("circuit-cooldown".to_string())));
+                    let circuit_wait =
+                        self.circuits.blocked_remaining_ms(circuit_key).max(0) as u64;
+                    let account_gates: Vec<_> = gates
+                        .iter()
+                        .filter(|row| row.provider == id && row.account == *quota_key)
+                        .collect();
+                    let earliest_gate = account_gates.iter().min_by_key(|row| row.wait_ms);
+                    let all_models_gated = known_models > 0 && account_gates.len() >= known_models;
+                    if circuit_wait > 0 {
+                        waits.push((
+                            circuit_wait,
+                            Some("circuit-cooldown".to_string()),
+                            Some("account".to_string()),
+                            None,
+                            true,
+                        ));
+                    } else if let Some(gate) = earliest_gate {
+                        waits.push((
+                            gate.wait_ms,
+                            Some(gate.reason.to_string()),
+                            Some(gate.scope.to_string()),
+                            Some(gate.model.clone()),
+                            all_models_gated,
+                        ));
                     } else {
-                        waits.push((0, None));
+                        waits.push((0, None, None, None, false));
                     }
                 }
-                let cooling_accounts = waits.iter().filter(|(wait, _)| *wait > 0).count();
+                let cooling_accounts = waits.iter().filter(|wait| wait.4).count();
                 let all_cooling = cooling_accounts == keys.len() && !keys.is_empty();
-                let (cooldown_ms, cooldown_reason) = if all_cooling {
+                let (cooldown_ms, cooldown_reason, cooldown_scope, cooldown_model) = if all_cooling
+                {
                     waits
                         .iter()
-                        .min_by_key(|(wait, _)| *wait)
-                        .map(|(wait, reason)| (*wait, reason.clone()))
-                        .unwrap_or((0, None))
+                        .min_by_key(|wait| wait.0)
+                        .map(|wait| (wait.0, wait.1.clone(), wait.2.clone(), wait.3.clone()))
+                        .unwrap_or((0, None, None, None))
                 } else {
+                    let first = waits.iter().find(|wait| wait.0 > 0);
                     (
                         0,
-                        waits
-                            .iter()
-                            .find(|(wait, _)| *wait > 0)
-                            .and_then(|(_, reason)| reason.clone()),
+                        first.and_then(|wait| wait.1.clone()),
+                        first.and_then(|wait| wait.2.clone()),
+                        first.and_then(|wait| wait.3.clone()),
                     )
                 };
                 Some(ProviderRuntime {
@@ -1854,6 +1932,8 @@ impl AppState {
                     in_flight: in_flight.max(0) as u64,
                     cooldown_ms,
                     cooldown_reason,
+                    cooldown_scope,
+                    cooldown_model,
                     cooling_accounts,
                     account_count: keys.len(),
                 })
@@ -1963,7 +2043,10 @@ impl AppState {
     /// consecutive requests, without adding a lock per request.
     /// Advance the shared account rotation cursor (selection tiebreak).
     pub fn next_account_cursor(&self, provider: &str) -> u64 {
-        let mut cursors = self.account_cursors.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cursors = self
+            .account_cursors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if cursors.len() > 4096 && !cursors.contains_key(provider) {
             if let Some(victim) = cursors.keys().next().cloned() {
                 cursors.remove(&victim);
@@ -2108,9 +2191,7 @@ impl AppState {
                     // A dashboard connection may still point at the retired
                     // OpenCode Zen inference surface; the registry default is
                     // the supported one now.
-                    return Some(
-                        crate::opencode_free::normalize_base(provider, &b).unwrap_or(b),
-                    );
+                    return Some(crate::opencode_free::normalize_base(provider, &b).unwrap_or(b));
                 }
             }
         }
@@ -2193,10 +2274,7 @@ impl AppState {
 
     /// The persisted settings document as last loaded/refreshed.
     pub fn settings(&self) -> crate::server::settings::Settings {
-        self.settings
-            .read()
-            .map(|s| s.clone())
-            .unwrap_or_default()
+        self.settings.read().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// True once the operator has explicitly edited this settings
@@ -2212,7 +2290,8 @@ impl AppState {
     /// Re-fold the operator quota cutoffs into the quota tracker after
     /// an override edit, so the cutoff gates admission immediately.
     pub fn sync_quota_cutoffs(&self) {
-        self.quota.set_provider_cutoffs(self.quota_overrides.cutoffs());
+        self.quota
+            .set_provider_cutoffs(self.quota_overrides.cutoffs());
     }
 
     /// The resolved free-lane opt-in verdict in force right now.
@@ -2272,7 +2351,8 @@ impl AppState {
         if settings.group_live("runtime_limits") {
             let rl = &settings.runtime_limits;
             self.rate.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
-            self.circuits.set_concurrency_limit(rl.rate_concurrent_requests);
+            self.circuits
+                .set_concurrency_limit(rl.rate_concurrent_requests);
             if let Ok(mut throttles) = self.egress_throttles.write() {
                 throttles.set_limits(rl.rate_rpm, rl.rate_min_interval_ms);
             }
@@ -2295,8 +2375,7 @@ impl AppState {
                 if settings.group_live("compression_defaults") {
                     let d = &settings.compression_defaults;
                     c.enabled = d.enabled;
-                    if let Some(mode) =
-                        crate::compression::CompressionMode::parse(&d.default_mode)
+                    if let Some(mode) = crate::compression::CompressionMode::parse(&d.default_mode)
                     {
                         c.default_mode = mode;
                         if let Some(profile) =
@@ -2309,22 +2388,19 @@ impl AppState {
                     c.min_message_length = d.min_message_length;
                 }
                 if settings.group_live("prompt_cache") {
-                    c.preserve_system_prompt =
-                        settings.prompt_cache.preserve_system_prompt;
+                    c.preserve_system_prompt = settings.prompt_cache.preserve_system_prompt;
                 }
                 // Change-gated persist: an unrelated settings PATCH
                 // republishes the whole document and must not
                 // rewrite omniroute.toml every time.
-                (serde_json::to_string(&*c).unwrap_or_default() != before)
-                    .then(|| c.clone())
+                (serde_json::to_string(&*c).unwrap_or_default() != before).then(|| c.clone())
             } else {
                 None
             };
             if let Some(applied) = applied {
-                if let Err(e) = crate::config::persist_compression_config(
-                    &self.config.data_dir,
-                    &applied,
-                ) {
+                if let Err(e) =
+                    crate::config::persist_compression_config(&self.config.data_dir, &applied)
+                {
                     tracing::warn!(error = %e,
                         "settings compression defaults applied live but not persisted");
                 }
@@ -2432,9 +2508,7 @@ impl AppState {
         // relay headers appended below still win over them.
         if !connection_id.is_empty() {
             let extras = self.provider_connections.extras(connection_id);
-            for (name, value) in
-                crate::server::providers_admin::effective_headers(&extras)
-            {
+            for (name, value) in crate::server::providers_admin::effective_headers(&extras) {
                 headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
                 headers.push((name, value));
             }
@@ -2458,7 +2532,11 @@ impl AppState {
         // speaks when the plan above resolved direct, and then it is a hard
         // pin: an unusable fallback fails closed, never dials direct.
         let resolved_plan = match resolved_plan {
-            Ok(plan) if plan.is_direct() && required_proxy_url.is_none() && self.proxies.proxies_enabled() => {
+            Ok(plan)
+                if plan.is_direct()
+                    && required_proxy_url.is_none()
+                    && self.proxies.proxies_enabled() =>
+            {
                 match self
                     .settings_group_live("proxy_defaults")
                     .then(|| self.settings().proxy_defaults.egress_proxy_url)
@@ -2577,8 +2655,7 @@ impl AppState {
                 client,
                 url_override: None,
                 egress_key: resolved.throttle_key(),
-                tunnel_url: (resolved.entry.kind
-                    == crate::upstream::egress::ProxyKind::Http)
+                tunnel_url: (resolved.entry.kind == crate::upstream::egress::ProxyKind::Http)
                     .then(|| resolved.entry.url.clone()),
             },
             headers,
@@ -2637,7 +2714,10 @@ impl AppState {
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
             let wait_ms = {
-                let mut throttles = self.egress_throttles.write().unwrap_or_else(|e| e.into_inner());
+                let mut throttles = self
+                    .egress_throttles
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
                 let wait_ms = throttles.next_slot_ms(egress_key, now_ms);
                 if wait_ms == 0 {
                     throttles.record(egress_key, now_ms);
@@ -2689,8 +2769,7 @@ impl AppState {
         *self
             .system_prompt
             .write()
-            .unwrap_or_else(|e| e.into_inner()) =
-            load_custom_system_prompt(&self.config.data_dir);
+            .unwrap_or_else(|e| e.into_inner()) = load_custom_system_prompt(&self.config.data_dir);
     }
 
     /// Checked set for management writes: compare, persist and
@@ -2739,9 +2818,7 @@ impl AppState {
             None => match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!("failed to delete custom system prompt file: {e}"))
-                }
+                Err(e) => return Err(format!("failed to delete custom system prompt file: {e}")),
             },
         }
         *self
@@ -2889,7 +2966,13 @@ mod tests {
         );
         std::fs::write(
             audit_dir.join(format!("{today}.jsonl")),
-            &format!("{{truncated\n{{\"ts_ms\":{},\"action\":\"x\",\"detail\":\"y\",\"ok\":true}}\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()),
+            format!(
+                "{{truncated\n{{\"ts_ms\":{},\"action\":\"x\",\"detail\":\"y\",\"ok\":true}}\n",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis()
+            ),
         )
         .unwrap();
         let state = AppState::for_tests(Vec::new(), Some(dir.path().to_path_buf()));
@@ -2915,8 +2998,7 @@ mod tests {
         }));
         // for_tests pins the lane on (env-style); set the resolved verdict
         // to the production fresh-install value to exercise the gates.
-        *state.free_lane_opt_in.write().unwrap() =
-            crate::opencode_free::FreeLaneOptIn::disabled();
+        *state.free_lane_opt_in.write().unwrap() = crate::opencode_free::FreeLaneOptIn::disabled();
         let models = state.models_for_provider("opencode-zen");
         assert!(
             !models.iter().any(|m| m == "big-pickle"),
@@ -2927,7 +3009,9 @@ mod tests {
             "paid model on the operator's own connection must stay: {models:?}"
         );
         assert!(
-            !state.providers_with_keys().contains(&"opencode".to_string()),
+            !state
+                .providers_with_keys()
+                .contains(&"opencode".to_string()),
             "keyless built-in provider must not be routable while opted out"
         );
     }
@@ -3026,7 +3110,9 @@ mod tests {
         }))
         .1;
         assert!(
-            unsynced.models_for_provider("opencode-zen").contains(&"roster-only-free".to_string()),
+            unsynced
+                .models_for_provider("opencode-zen")
+                .contains(&"roster-only-free".to_string()),
             "before a sync the live roster is a legitimate source"
         );
 
@@ -3041,7 +3127,10 @@ mod tests {
         }))
         .1;
         let models = synced.models_for_provider("opencode-zen");
-        assert!(!models.contains(&"roster-only-free".to_string()), "roster leaked: {models:?}");
+        assert!(
+            !models.contains(&"roster-only-free".to_string()),
+            "roster leaked: {models:?}"
+        );
         assert_eq!(models, vec!["synced-only-model".to_string()]);
     }
 
@@ -3653,8 +3742,18 @@ mod tests {
     fn no_log_key_leaves_no_log_row() {
         let (_dir, state) = two_accounts();
         let key = state.api_keys.create(
-            "quiet", "default", Some("all"), vec![], vec![],
-            true, false, false, None, None, false, None,
+            "quiet",
+            "default",
+            Some("all"),
+            vec![],
+            vec![],
+            true,
+            false,
+            false,
+            None,
+            None,
+            false,
+            None,
         );
         let entry = |api_key_id: Option<String>| RequestLogEntry {
             id: String::new(),
@@ -3767,13 +3866,21 @@ mod tests {
     #[test]
     fn preserve_system_prompt_applies_when_prompt_cache_edited_alone() {
         let (_dir, state) = two_accounts();
-        let before = state.compression_config.read().unwrap().preserve_system_prompt;
+        let before = state
+            .compression_config
+            .read()
+            .unwrap()
+            .preserve_system_prompt;
         let mut doc = state.settings();
         doc.mark_group_live("prompt_cache");
         doc.prompt_cache.preserve_system_prompt = !before;
         state.refresh_settings(&doc);
         assert_eq!(
-            state.compression_config.read().unwrap().preserve_system_prompt,
+            state
+                .compression_config
+                .read()
+                .unwrap()
+                .preserve_system_prompt,
             !before
         );
     }

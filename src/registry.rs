@@ -540,6 +540,7 @@ pub struct ModelMetadata {
     #[serde(
         default,
         alias = "contextWindow",
+        alias = "contextLength",
         alias = "context_length",
         alias = "context_window"
     )]
@@ -972,15 +973,18 @@ pub fn capabilities(provider: &str, model: &str) -> ModelCapabilities {
             caps.vision_known = true;
             caps.pdf_known = true;
         }
-        // The catalog speaks for reasoning either way: a published
-        // `reasoning: false` overrides the name heuristic, not just true.
-        caps.supports_reasoning = entry.reasoning;
-        caps.reasoning_known = true;
-        if entry.reasoning && caps.reasoning_efforts.is_empty() {
-            caps.reasoning_efforts = provider_reasoning_efforts(provider, model);
-        }
-        if !entry.reasoning {
-            caps.reasoning_efforts.clear();
+        // The catalog speaks for reasoning only when the feed carried
+        // the field: a published `reasoning: false` overrides the name
+        // heuristic, but a missing field is unknown, not "no".
+        if entry.reasoning_known {
+            caps.supports_reasoning = entry.reasoning;
+            caps.reasoning_known = true;
+            if entry.reasoning && caps.reasoning_efforts.is_empty() {
+                caps.reasoning_efforts = provider_reasoning_efforts(provider, model);
+            }
+            if !entry.reasoning {
+                caps.reasoning_efforts.clear();
+            }
         }
         if !entry.output_modalities.is_empty() {
             caps.output = entry.output_modalities.clone();

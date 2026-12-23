@@ -279,7 +279,7 @@ impl Default for ProviderDefaults {
             request_timeout_ms: crate::config::REQUEST_TIMEOUT_MS,          // 600_000
             connect_timeout_ms: crate::config::CONNECT_TIMEOUT_MS,          //  30_000
             stream_idle_timeout_ms: crate::config::STREAM_IDLE_TIMEOUT_MS,  // 600_000
-            heartbeat_ms: crate::config::SSE_HEARTBEAT_INTERVAL_MS,         //  15_000
+            heartbeat_ms: crate::config::SSE_HEARTBEAT_INTERVAL_MS,         //  5_000
         }
     }
 }
@@ -292,7 +292,8 @@ impl Default for ProviderDefaults {
 pub struct UiPreferences {
     /// `light|dark|system`
     pub theme: String,
-    /// `en|zh` (the two locale packs the dashboard ships)
+    /// `en` only (English-only; stored zh migrates to en at load,
+    /// new non-en writes are rejected)
     pub locale: String,
     /// rows per page on the logs table
     pub log_page_size: u32,
@@ -316,6 +317,7 @@ pub struct UiPreferences {
 /// verbatim (the gateway never applies it directly — applying a preset
 /// fills the form and Save persists the real compression config).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompressionPreset {
     pub name: String,
     pub settings: serde_json::Value,
@@ -572,8 +574,8 @@ pub fn validate(settings: &Settings) -> Vec<String> {
     if !["light", "dark", "system"].contains(&u.theme.as_str()) {
         errors.push(format!("ui.theme: unknown theme \"{}\" (expected light|dark|system)", u.theme));
     }
-    if !["en", "zh"].contains(&u.locale.as_str()) {
-        errors.push(format!("ui.locale: unsupported locale \"{}\" (expected en|zh)", u.locale));
+    if u.locale != "en" {
+        errors.push(format!("ui.locale: unsupported locale \"{}\" (expected en; the dashboard is English-only)", u.locale));
     }
     check_range(&mut errors, "ui.log_page_size", u.log_page_size as u64, 10, 500);
     if u.compression_presets.len() > 50 {
@@ -871,9 +873,7 @@ fn require_password_reconfirm(
     // apply time (apply_with_current_proof), so a rotation or
     // revocation landing after this proof cannot be ridden.
     let generation = state.auth.record_generation();
-    let open_dev = state.config.api_key.is_none()
-        && state.api_keys.list().iter().all(|k| !k.enabled)
-        && !state.auth.login_enabled;
+    let open_dev = crate::server::auth::open_dev_default(state);
     if open_dev {
         return Ok(None);
     }
@@ -1371,14 +1371,7 @@ pub async fn patch_settings(
     // so GET /v1/settings -> PATCH /v1/settings round-trips.
     let bytes = match serde_json::from_slice::<serde_json::Value>(&bytes) {
         Ok(mut raw) => {
-            let current_api_auth =
-                if state.config.api_key.is_some()
-                    || !state.api_keys.list().iter().all(|k| !k.enabled)
-                {
-                    "key-required"
-                } else {
-                    "open"
-                };
+            let current_api_auth = crate::server::auth::api_auth_label(&state);
             if let Err(e) = translate_flat_settings_patch(&mut raw, current_api_auth) {
                 return bad_request(e);
             }

@@ -110,12 +110,10 @@ impl ModelAliasStore {
             Ok(text) => {
                 if let Ok(value) = serde_json::from_str::<BTreeMap<String, String>>(&text) {
                     *self.aliases.write().unwrap_or_else(|e| e.into_inner()) = value;
-                    
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 *self.aliases.write().unwrap_or_else(|e| e.into_inner()) = Default::default();
-                
             }
             Err(_) => {}
         }
@@ -142,15 +140,22 @@ impl ModelAliasStore {
         let mut seen: Vec<String> = vec![input.trim().to_string()];
         for _ in 0..MAX_HOPS {
             if seen.contains(&current) {
-                break;
+                // Stored cycle: fail honestly instead of routing an
+                // intermediate name that may hit an unrelated model.
+                return None;
             }
             seen.push(current.clone());
             match aliases.get(&current) {
                 Some(next) => current = next.clone(),
-                None => break,
+                None => return Some(current),
             }
         }
-        Some(current)
+        // Chain longer than MAX_HOPS: same honest failure.
+        if aliases.contains_key(&current) {
+            None
+        } else {
+            Some(current)
+        }
     }
 
     /// Apply a batch of sets/deletes atomically: validate everything,
@@ -170,6 +175,23 @@ impl ModelAliasStore {
                     }
                     next.remove(&alias);
                 }
+            }
+        }
+        // Whole-map validation: no cycles, no chain over MAX_HOPS.
+        for alias in next.keys() {
+            let mut seen: Vec<String> = vec![alias.clone()];
+            let mut current = alias.clone();
+            while let Some(target) = next.get(&current) {
+                if seen.contains(target) {
+                    return Err(format!("alias '{alias}' forms a cycle"));
+                }
+                seen.push(target.clone());
+                if seen.len() - 1 > MAX_HOPS {
+                    return Err(format!(
+                        "alias '{alias}' chain is longer than {MAX_HOPS} hops"
+                    ));
+                }
+                current = target.clone();
             }
         }
         self.persist(&next)?;
@@ -326,17 +348,24 @@ mod tests {
             .apply(&[
                 ("fast".into(), Some("cheap".into())),
                 ("cheap".into(), Some("acme/acme-large".into())),
-                ("loop-a".into(), Some("loop-b".into())),
-                ("loop-b".into(), Some("loop-a".into())),
             ])
             .unwrap();
         assert_eq!(store.resolve("fast").as_deref(), Some("acme/acme-large"));
         assert_eq!(store.resolve("acme/acme-large"), None);
-        // Cycle: terminates instead of looping the request forever.
-        assert!(store.resolve("loop-a").is_some());
+        // Cycles and over-long chains are write errors.
+        assert!(store
+            .apply(&[
+                ("loop-a".into(), Some("loop-b".into())),
+                ("loop-b".into(), Some("loop-a".into())),
+            ])
+            .is_err());
+        let long: Vec<(String, Option<String>)> = (0..10)
+            .map(|i| (format!("hop{i}"), Some(format!("hop{}", i + 1))))
+            .collect();
+        assert!(store.apply(&long).is_err());
         // Persisted + reloaded.
         let reloaded = ModelAliasStore::new(dir.path());
-        assert_eq!(reloaded.len(), 4);
+        assert_eq!(reloaded.len(), 2);
         // Delete + validation.
         reloaded.apply(&[("fast".into(), None)]).unwrap();
         assert_eq!(reloaded.resolve("fast"), None);
@@ -354,5 +383,4 @@ mod tests {
         assert!(validate_alias("fast", "my-combo").is_ok());
         assert!(validate_alias("fast", "auto/best-free").is_ok());
     }
-
 }

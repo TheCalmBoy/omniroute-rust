@@ -86,7 +86,7 @@ enum Command {
         #[arg(long)]
         password: Option<String>,
         /// Read the new password from stdin (whole stream)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "password")]
         password_stdin: bool,
     },
 }
@@ -163,7 +163,8 @@ async fn async_main() {
         && matches!(
             cli.command,
             Some(
-                Command::Stop
+                Command::Status { .. }
+                    | Command::Stop
                     | Command::Combos
                     | Command::Mcp
                     | Command::Doctor { .. }

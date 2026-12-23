@@ -51,7 +51,9 @@ pacman -U --noconfirm "$pkgfile"
 # and the shipped unit must parse under the distro systemd.
 omniroute --version | grep -E "^omniroute [0-9]+\.[0-9]+\.[0-9]+\+.+\.pkgrel${pkgrel}$"
 systemd-analyze verify /usr/lib/systemd/user/omniroute-rust.service
-test -f /usr/lib/user-tmpfiles.d/omniroute-rust.conf
+test -f /usr/share/user-tmpfiles.d/omniroute-rust.conf
+# The user instance must actually see it (it never searches /usr/lib).
+systemd-tmpfiles --user --cat-config | grep -q omniroute-rust
 test -f /usr/share/licenses/omniroute-rust-bin/THIRD-PARTY-NOTICES.md
 # Metadata contract: the SBOM must be in the built package's file
 # list (pacman -Ql), not just present somewhere in the build tree.

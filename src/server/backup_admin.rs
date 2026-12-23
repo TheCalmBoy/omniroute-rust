@@ -59,8 +59,19 @@ fn restore_space_required(declared: u64) -> u64 {
         .saturating_add(1024 * 1024)
 }
 
+#[cfg(test)]
 fn upload_stream_limit(available: Option<u64>) -> u64 {
+    upload_stream_limit_for(available, false)
+}
+
+/// Inspect/dry-run write only the upload temp, so they need temp
+/// headroom only — not the apply headroom (documents + snapshot)
+/// that made a small dry-run impossible under 256MiB free (GAP6 G1).
+fn upload_stream_limit_for(available: Option<u64>, preview_only: bool) -> u64 {
     match available {
+        Some(avail) if preview_only => avail
+            .saturating_sub(1024 * 1024)
+            .min(16 * 1024 * 1024 * 1024),
         Some(avail) => avail
             .saturating_sub(1024 * 1024)
             .saturating_div(2)
@@ -90,10 +101,21 @@ pub struct Snapshot {
 }
 
 #[derive(Debug, Serialize)]
+pub struct InvalidSnapshot {
+    pub id: String,
+    pub bytes: u64,
+    pub error: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct SnapshotList {
     pub data_dir: String,
     pub format_version: u32,
     pub snapshots: Vec<Snapshot>,
+    /// Snapshot-shaped files that do not parse (corrupt, wrong
+    /// shape, symlink). Listed, counted in total_bytes, and reaped
+    /// by prune instead of invisible and immortal (GAP6 G7).
+    pub invalid_snapshots: Vec<InvalidSnapshot>,
     /// Bytes currently held by snapshot files, for a "this folder is 4 MB"
     /// one-liner.
     pub total_bytes: u64,
@@ -241,10 +263,15 @@ fn bool_flag(raw: &str) -> Result<bool, ApiError> {
     }
 }
 
+/// Snapshot delete takes no options. `force` used to be parsed and
+/// discarded, so `?force=0` (or any typo'd param) deleted anyway
+/// while looking like a guard; unknown params are now a 400 and
+/// `force` itself is refused by name instead of silently ignored.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteQuery {
     #[serde(default)]
-    pub force: bool,
+    pub force: Option<String>,
 }
 
 // ── snapshot store ────────────────────────────────────────────────────────
@@ -269,6 +296,7 @@ fn new_snapshot_id(created_at_ms: u128) -> String {
         files: vec![],
         history_db: None,
         complete: false,
+        envelope_warnings: Vec::new(),
     });
     let stamp = base
         .strip_prefix("omniroute-backup-")
@@ -325,12 +353,20 @@ fn snapshot_keep() -> usize {
 /// into a 500. Never deletes the newest file, even when `keep` is 0 and this is
 /// somehow reached.
 fn prune_snapshots(data_dir: &Path, keep: usize) -> Vec<String> {
-    let snapshots = list_snapshots(data_dir);
+    let (snapshots, invalid) = list_snapshots_detailed(data_dir);
     let keep = keep.max(1);
-    if snapshots.len() <= keep {
-        return Vec::new();
-    }
     let mut removed = Vec::new();
+    // Corrupt/symlink snapshots are reaped by prune: they can never
+    // be restored, and leaving them made the store grow invisibly.
+    // remove_file on a symlink removes the link, not its target.
+    for snap in invalid {
+        if std::fs::remove_file(snapshot_path(data_dir, &snap.id)).is_ok() {
+            removed.push(snap.id);
+        }
+    }
+    if snapshots.len() <= keep {
+        return removed;
+    }
     for snap in snapshots.into_iter().skip(keep) {
         if std::fs::remove_file(snapshot_path(data_dir, &snap.id)).is_ok() {
             removed.push(snap.id);
@@ -376,39 +412,46 @@ fn write_snapshot(data_dir: &Path, backup: &Backup) -> Result<Snapshot, ApiError
     })
 }
 
-fn list_snapshots(data_dir: &Path) -> Vec<Snapshot> {
+fn list_snapshots_detailed(data_dir: &Path) -> (Vec<Snapshot>, Vec<InvalidSnapshot>) {
     let dir = snapshot_dir(data_dir);
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(_) => return Vec::new(),
+        Err(_) => return (Vec::new(), Vec::new()),
     };
-    let mut out: Vec<Snapshot> = entries
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.path()
-                .extension()
-                .map(|x| x == "json")
-                .unwrap_or(false)
-        })
-        .filter_map(|e| {
-            let id = e.file_name().to_string_lossy().to_string();
-            let path = e.path();
-            let meta = e.metadata().ok()?;
-            let text = match std::fs::read_to_string(&path) {
-                Ok(text) => text,
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "backup snapshot unreadable; omitted from list");
-                    return None;
-                }
-            };
-            let backup: Backup = match serde_json::from_str(&text) {
-                Ok(backup) => backup,
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "backup snapshot corrupt; omitted from list, file left in place");
-                    return None;
-                }
-            };
-            Some(Snapshot {
+    let mut out: Vec<Snapshot> = Vec::new();
+    let mut invalid: Vec<InvalidSnapshot> = Vec::new();
+    for entry in entries.filter_map(|e| e.ok()) {
+        if entry.path().extension().map(|x| x != "json").unwrap_or(true) {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        // symlink_metadata: never follow a planted symlink out of
+        // the snapshot store (its target must not be read or sized).
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                invalid.push(InvalidSnapshot { id, bytes: 0, error: format!("unreadable: {e}") });
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            invalid.push(InvalidSnapshot {
+                id,
+                bytes: meta.len(),
+                error: "symlink; target not followed".to_string(),
+            });
+            continue;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) => {
+                invalid.push(InvalidSnapshot { id, bytes: meta.len(), error: format!("unreadable: {e}") });
+                continue;
+            }
+        };
+        match serde_json::from_str::<Backup>(&text) {
+            Ok(backup) => out.push(Snapshot {
                 id,
                 created_at_ms: backup.created_at_ms,
                 mode: backup.mode.clone(),
@@ -416,11 +459,17 @@ fn list_snapshots(data_dir: &Path) -> Vec<Snapshot> {
                 app_version: backup.app_version.clone(),
                 bytes: meta.len(),
                 documents: backup.files.iter().filter(|f| f.present).count(),
-            })
-        })
-        .collect();
+            }),
+            Err(e) => invalid.push(InvalidSnapshot {
+                id,
+                bytes: meta.len(),
+                error: format!("corrupt snapshot: {e}"),
+            }),
+        }
+    }
     out.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
-    out
+    invalid.sort_by(|a, b| a.id.cmp(&b.id));
+    (out, invalid)
 }
 
 // ── auth ──────────────────────────────────────────────────────────────────
@@ -487,12 +536,14 @@ pub async fn list(
     headers: HeaderMap,
 ) -> Result<Json<SnapshotList>, ApiError> {
     require_operator(&state, &headers)?;
-    let snapshots = list_snapshots(&state.config.data_dir);
-    let total_bytes: u64 = snapshots.iter().map(|s| s.bytes).sum();
+    let (snapshots, invalid_snapshots) = list_snapshots_detailed(&state.config.data_dir);
+    let total_bytes: u64 = snapshots.iter().map(|s| s.bytes).sum::<u64>()
+        + invalid_snapshots.iter().map(|s| s.bytes).sum::<u64>();
     Ok(Json(SnapshotList {
         data_dir: state.config.data_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         format_version: FORMAT_VERSION,
         snapshots,
+        invalid_snapshots,
         total_bytes,
     }))
 }
@@ -506,7 +557,7 @@ pub async fn create(
     require_operator(&state, &headers)?;
     let full = q.full_redacted()?;
     let documents = q.documents()?;
-    let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
+    let backup = backup::export_filtered_with_session_file(&state.config.data_dir, !full, documents.as_deref(), Some(&state.config.opencode_free_session_memo_file))
         .map_err(export_error)?;
     let snap = write_snapshot(&state.config.data_dir, &backup)?;
     // Cap the store once the new file is safely on disk, so a scheduled
@@ -562,7 +613,7 @@ pub async fn export_current(
     require_operator(&state, &headers)?;
     let full = q.full_redacted()?;
     let documents = q.documents()?;
-    let backup = backup::export_filtered(&state.config.data_dir, !full, documents.as_deref())
+    let backup = backup::export_filtered_with_session_file(&state.config.data_dir, !full, documents.as_deref(), Some(&state.config.opencode_free_session_memo_file))
         .map_err(export_error)?;
     // A full export carries every credential: the read itself is
     // audited, like a key reveal.
@@ -608,10 +659,11 @@ fn available_disk_bytes(dir: &Path) -> Option<u64> {
     Some(avail_kb * 1024)
 }
 
-async fn stream_upload(
+async fn stream_upload_for(
     data_dir: &Path,
     headers: &HeaderMap,
     body: axum::body::Body,
+    preview_only: bool,
 ) -> Result<UploadTemp, ApiError> {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -634,14 +686,18 @@ async fn stream_upload(
     // disk minus a reserve (16 GiB hard ceiling when free space is
     // unknown) — enforced during streaming, so a chunked body with no
     // declared length cannot fill the disk.
-    let upload_limit = upload_stream_limit(available_disk_bytes(data_dir));
+    let upload_limit = upload_stream_limit_for(available_disk_bytes(data_dir), preview_only);
     if let Some(declared) = headers
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
     {
         if let Some(avail) = available_disk_bytes(data_dir) {
-            let required = restore_space_required(declared);
+            let required = if preview_only {
+                declared.saturating_add(1024 * 1024)
+            } else {
+                restore_space_required(declared)
+            };
             if required > avail {
                 return Err(ApiError::new(
                     507,
@@ -831,7 +887,7 @@ pub async fn inspect(
     body: axum::body::Body,
 ) -> Result<Response, ApiError> {
     require_operator(&state, &headers)?;
-    let upload = stream_upload(&state.config.data_dir, &headers, body).await?;
+    let upload = stream_upload_for(&state.config.data_dir, &headers, body, true).await?;
     if upload.is_sqlite() {
         return sqlite_restore(&state, &headers, &q, upload, true, None).await;
     }
@@ -881,6 +937,8 @@ fn reload_after_restore(state: &Arc<AppState>) {
         &state.config.data_dir,
         &state.config.opencode_free_session_memo_file,
     );
+    state.reload_model_aggregates();
+    crate::upstream_quota::reload(&state.config.data_dir);
     providers.extend(
         state
             .provider_connections
@@ -907,15 +965,22 @@ fn reload_after_restore(state: &Arc<AppState>) {
 /// Snapshot the live documents before a restore replaces them, so a
 /// mistaken (or redacted) restore is one snapshot-restore away from
 /// undo instead of destroying live credentials. Full (unredacted)
-/// documents only — history.db is stripped so the snapshot stays
-/// small; it lives in the operator-only snapshot store at 0600.
+/// documents plus the history.db snapshot; it lives in the
+/// operator-only snapshot store at 0600.
 /// Failure refuses the restore: no snapshot, no overwrite.
 #[allow(clippy::result_large_err)]
 fn pre_restore_snapshot(state: &Arc<AppState>) -> Result<String, ApiError> {
-    let mut backup = backup::export(&state.config.data_dir, false).map_err(|e| {
+    // History included: this snapshot's whole job is undo, and a
+    // restore that staged a bad history.db must be roll-back-able
+    // (GAP6 G6). complete:true now means what it says.
+    let backup = backup::export_with_session_file(
+        &state.config.data_dir,
+        false,
+        Some(&state.config.opencode_free_session_memo_file),
+    )
+    .map_err(|e| {
         ApiError::new(500, format!("pre-restore snapshot failed, restore refused: {e}"))
     })?;
-    backup.history_db = None;
     let snap = write_snapshot(&state.config.data_dir, &backup).map_err(|e| {
         ApiError::new(
             500,
@@ -968,7 +1033,7 @@ pub async fn restore_upload(
             }
         }
     };
-    let upload = stream_upload(&state.config.data_dir, &headers, body).await?;
+    let upload = stream_upload_for(&state.config.data_dir, &headers, body, dry_run).await?;
     if upload.is_sqlite() {
         return sqlite_restore(&state, &headers, &q, upload, dry_run, guard).await;
     }
@@ -992,6 +1057,7 @@ pub async fn restore_upload(
                 "documents": would_restore.len(),
                 "would_write": would_restore,
                 "history_db_pending_restart": backup.history_db.is_some(),
+                "omissions": backup.omissions(),
             }),
         ))));
     }
@@ -999,7 +1065,7 @@ pub async fn restore_upload(
     // then snapshot live state before overwriting it.
     backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
     let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
-    let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
+    let report = backup::restore_with_session_file(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file))
         .map_err(bad_request)?;
     reload_after_restore(&state);
     state.audit(
@@ -1040,12 +1106,13 @@ pub async fn restore_saved(
             "documents": would_write.len(),
             "would_write": would_write,
             "history_db_pending_restart": backup.history_db.is_some(),
+            "omissions": backup.omissions(),
         })));
     }
     let _guard = ApplyGuard::acquire(&state.backup_apply)?;
     backup::validate_backup(&backup, allow_redacted).map_err(bad_request)?;
     let pre_restore_snapshot_id = pre_restore_snapshot(&state)?;
-    let report = backup::restore(&state.config.data_dir, &backup, allow_redacted)
+    let report = backup::restore_with_session_file(&state.config.data_dir, &backup, allow_redacted, Some(&state.config.opencode_free_session_memo_file))
         .map_err(bad_request)?;
     reload_after_restore(&state);
     state.audit(
@@ -1113,9 +1180,15 @@ pub async fn delete_snapshot(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     AxPath(id): AxPath<String>,
-    Query(_q): Query<DeleteQuery>,
+    Query(q): Query<DeleteQuery>,
 ) -> Result<StatusCode, ApiError> {
     require_operator(&state, &headers)?;
+    if q.force.is_some() {
+        return Err(ApiError::new(
+            400,
+            "force is not a snapshot-delete option; DELETE without query params deletes the snapshot",
+        ));
+    }
     let id = sanitize_id(&id)?;
     let path = snapshot_path(&state.config.data_dir, &id);
     std::fs::remove_file(&path).map_err(|e| {
@@ -1195,6 +1268,15 @@ mod apply_guard_tests {
     /// the guard releases it.
 
     #[test]
+    fn preview_upload_needs_only_temp_headroom() {
+        use super::upload_stream_limit_for;
+        // 70MiB free: a 5MiB dry-run fits preview, not apply.
+        assert!(upload_stream_limit_for(Some(70 * 1024 * 1024), true) > 5 * 1024 * 1024);
+        assert!(upload_stream_limit_for(Some(70 * 1024 * 1024), true)
+            > upload_stream_limit_for(Some(70 * 1024 * 1024), false));
+    }
+
+    #[test]
     fn restore_space_gate_is_proportional() {
         assert!(restore_space_required(153_255) < 1_708_032);
         assert!(restore_space_required(5_000) < 2_000_000);
@@ -1221,6 +1303,31 @@ mod apply_guard_tests {
     }
 }
 
+#[cfg(test)]
+mod corrupt_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn corrupt_and_symlink_snapshots_are_listed_counted_and_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        std::fs::write(backups.join("omniroute-backup-bad.json"), "{nope").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", backups.join("omniroute-backup-link.json"))
+            .unwrap();
+        let (valid, invalid) = list_snapshots_detailed(dir.path());
+        assert!(valid.is_empty());
+        assert_eq!(invalid.len(), if cfg!(unix) { 2 } else { 1 }, "{invalid:?}");
+        assert!(invalid.iter().all(|s| !s.error.is_empty()));
+        let removed = prune_snapshots(dir.path(), 10);
+        assert_eq!(removed.len(), invalid.len());
+        assert!(!backups.join("omniroute-backup-bad.json").exists());
+        #[cfg(unix)]
+        assert!(std::path::Path::new("/etc/passwd").exists(), "symlink target untouched");
+    }
+}
+
 #[cfg(all(test, unix))]
 mod backups_dir_mode_tests {
     use super::*;
@@ -1241,6 +1348,7 @@ mod backups_dir_mode_tests {
             files: Vec::new(),
             history_db: None,
             complete: false,
+            envelope_warnings: Vec::new(),
         };
         write_snapshot(dir.path(), &backup).unwrap();
         let mode = std::fs::metadata(&backups).unwrap().permissions().mode() & 0o777;

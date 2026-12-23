@@ -266,6 +266,56 @@ fn salvage_persist<T: serde::Serialize>(
     }
 }
 
+/// Unknown record fields in an on-disk JSON array document: keys a
+/// newer build (or a hand edit) wrote that this build's record type
+/// does not know. Rewriting the document through the typed records
+/// would silently drop them (GAP6 G2), so stores refuse to persist
+/// while any are present — the file stays untouched until the
+/// operator removes the fields or upgrades. `nested` checks one
+/// sub-object per record (e.g. connection `oauth`).
+pub fn unknown_array_record_fields(
+    path: &std::path::Path,
+    known: &[&str],
+    nested: Option<(&str, &[&str])>,
+) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(rows)) = serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return Vec::new();
+    };
+    let mut unknown: Vec<String> = Vec::new();
+    for row in &rows {
+        let Some(object) = row.as_object() else { continue };
+        for key in object.keys() {
+            if !known.contains(&key.as_str()) && !unknown.contains(key) {
+                unknown.push(key.clone());
+            }
+        }
+        if let Some((field, nested_known)) = nested {
+            if let Some(sub) = object.get(field).and_then(|v| v.as_object()) {
+                for key in sub.keys() {
+                    let label = format!("{field}.{key}");
+                    if !nested_known.contains(&key.as_str()) && !unknown.contains(&label) {
+                        unknown.push(label);
+                    }
+                }
+            }
+        }
+    }
+    unknown.truncate(16);
+    unknown
+}
+
+/// Error message for a persist refused by unknown record fields.
+pub fn unknown_fields_persist_error(file: &str, unknown: &[String]) -> String {
+    format!(
+        "persist blocked: {file} carries unknown field(s) {} this build does not know;          refusing to rewrite it and silently drop them (remove the field(s) or upgrade)",
+        unknown.join(", ")
+    )
+}
+
 pub fn load_json_array_salvage<T, F>(
     path: &std::path::Path,
     mut valid: F,
@@ -387,6 +437,21 @@ fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
 /// (newlines forge extra log records, ESC injects terminal sequences)
 /// become `?`, and the result is bounded so a 100k model name cannot
 /// flood the log.
+/// Read a state/config file that must be a regular file. A FIFO (or
+/// device/socket) at a state path would block `read_to_string`
+/// forever — doctor hanging on the wedged data dir it was run to
+/// diagnose. Symlinks to regular files still read through.
+pub fn read_regular_file_to_string(path: &std::path::Path) -> std::io::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    std::fs::read_to_string(path)
+}
+
 pub fn sanitize_log_field(s: &str) -> String {
     s.chars()
         .take(500)
@@ -703,10 +768,12 @@ pub fn parse_json_object_body(bytes: &[u8]) -> Result<serde_json::Value, String>
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(serde_json::json!({}));
     }
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Err("JSON body must not start with a UTF-8 BOM".to_string());
+    }
     if let Some(field) = duplicate_top_level_key(bytes) {
         return Err(format!("duplicate field '{field}' in JSON body"));
     }
-    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let value: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|e| plain_json_error(&e))?;
     if !value.is_object() {

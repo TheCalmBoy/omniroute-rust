@@ -69,9 +69,7 @@ pub fn router() -> axum::Router<Arc<AppState>> {
         .route("/v1/quota/pools", get(pools_get).post(pools_post))
         .route(
             "/v1/quota/pools/{id}",
-            get(pool_get)
-                .patch(pool_patch)
-                .delete(pool_delete),
+            get(pool_get).patch(pool_patch).delete(pool_delete),
         )
         .route("/v1/quota/usage", get(usage_get))
         .route("/v1/quota/learned", get(learned_get))
@@ -148,13 +146,16 @@ fn validate_pool_members_known(
 ) -> Result<(), String> {
     for pool in pools {
         for member in &pool.members {
-            let known_connection = index.get(&member.connection_id).is_some_and(|(provider, _)| {
-                member
-                    .provider
-                    .as_deref()
-                    .is_none_or(|want| provider.is_empty() || provider == want)
-            });
-            let config_credential = member.provider.as_deref() == Some(member.connection_id.as_str())
+            let known_connection = index
+                .get(&member.connection_id)
+                .is_some_and(|(provider, _)| {
+                    member
+                        .provider
+                        .as_deref()
+                        .is_none_or(|want| provider.is_empty() || provider == want)
+                });
+            let config_credential = member.provider.as_deref()
+                == Some(member.connection_id.as_str())
                 && known_providers.iter().any(|p| p == &member.connection_id);
             if !known_connection && !config_credential {
                 return Err(format!(
@@ -314,8 +315,11 @@ fn usage_rows(
                 None => Value::Null,
             }
         };
-        let learned_cooling_ms =
-            ratelimit.cooldown_remaining_for_account(provider, connection_id, now);
+        let learned_gate_rows = ratelimit.gate_rows_for_account(provider, connection_id, now);
+        let learned_cooling_ms = learned_gate_rows
+            .first()
+            .map(|row| row.wait_ms)
+            .unwrap_or(0);
         let (verdict, retry_after_ms) = match tracker.check(provider, connection_id, now) {
             // Local budget allows but a learned/header cooldown is
             // live: say so instead of `allowed`.
@@ -386,10 +390,7 @@ fn usage_rows(
             if !window["limitLower"].is_number() {
                 continue;
             }
-            if let Some(existing) = windows
-                .iter_mut()
-                .find(|w| w["name"] == window["name"])
-            {
+            if let Some(existing) = windows.iter_mut().find(|w| w["name"] == window["name"]) {
                 if let Some(object) = existing.as_object_mut() {
                     object.insert("limitLower".into(), window["limitLower"].clone());
                     object.insert("limitUpper".into(), window["limitUpper"].clone());
@@ -459,6 +460,10 @@ fn usage_rows(
             "countsScope": "account",
             "verdict": verdict,
             "retry_after_ms": retry_after_ms,
+            "cooldownScope": learned_gate_rows.first().map(|row| row.scope),
+            "cooldownReason": learned_gate_rows.first().map(|row| row.reason),
+            "cooldownModel": learned_gate_rows.first().map(|row| row.model.clone()),
+            "anchorTimezone": "UTC",
         }));
     }
     rows
@@ -535,7 +540,40 @@ fn parse_windows(raw: Option<&Value>, label: &str) -> Result<LimitWindows, Strin
     let Some(raw) = raw.filter(|value| !value.is_null()) else {
         return Ok(LimitWindows::default());
     };
-    let windows: LimitWindows = serde_json::from_value(raw.clone())
+    // Unknown window keys / timezone fields are write errors, never
+    // silently ignored: anchors are UTC only, and a dropped
+    // `timezone: "Asia/Tehran"` would reset at the wrong hour.
+    let normalized = if let Some(object) = raw.as_object() {
+        let mut map = Map::new();
+        for (key, value) in object {
+            // Same canonicalisation as limit keys (`rp_month`/`rpMonth`/
+            // `rp-month` are one budget); normalize before deserializing
+            // so a variant spelling is applied, not silently dropped by
+            // the camelCase field names.
+            let Some(canonical) = canonical_field(key) else {
+                return Err(format!(
+                    "{label}: unknown window '{key}' (anchors are UTC; timezone is not configurable)"
+                ));
+            };
+            if let Some(fixed) = value.get("fixed").and_then(|v| v.as_object()) {
+                for field in fixed.keys() {
+                    if !matches!(
+                        field.as_str(),
+                        "anchorMinute" | "anchor_minute" | "anchorWeekday" | "anchor_weekday"
+                    ) {
+                        return Err(format!(
+                            "{label}: unknown fixed-window field '{field}' (anchors are UTC)"
+                        ));
+                    }
+                }
+            }
+            map.insert(canonical.to_string(), value.clone());
+        }
+        Value::Object(map)
+    } else {
+        raw.clone()
+    };
+    let windows: LimitWindows = serde_json::from_value(normalized)
         .map_err(|error| format!("{label}: invalid windows: {error}"))?;
     for (name, mode) in window_entries(&windows) {
         if let WindowMode::Fixed {
@@ -570,9 +608,9 @@ fn parse_limit_set(
                     continue;
                 }
                 if key.eq_ignore_ascii_case("unit") {
-                    let raw = value.as_str().ok_or_else(|| {
-                        format!("{label}: unit must be a string, got {value}")
-                    })?;
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| format!("{label}: unit must be a string, got {value}"))?;
                     set.unit = QuotaUnit::parse(raw).ok_or_else(|| {
                         format!(
                             "{label}: unknown unit '{raw}' (expected tokens|requests|neurons|usd)"
@@ -608,11 +646,7 @@ fn parse_limit_set(
                         // 0 is how the document spells "unlimited".
                         (amount > 0).then_some(amount)
                     }
-                    other => {
-                        return Err(format!(
-                            "{label}: {field} must be a number, got {other}"
-                        ))
-                    }
+                    other => return Err(format!("{label}: {field} must be a number, got {other}")),
                 };
                 set_field(&mut set, field, amount);
             }
@@ -672,7 +706,10 @@ fn parse_pool(raw: &Value) -> Result<QuotaPool, String> {
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(str::to_string);
-                members.push(PoolMember { provider, connection_id });
+                members.push(PoolMember {
+                    provider,
+                    connection_id,
+                });
             }
             other => {
                 return Err(format!(
@@ -692,17 +729,16 @@ fn parse_pool(raw: &Value) -> Result<QuotaPool, String> {
             }
         }
     }
-    let limits = parse_limit_set(
-        Some(&limits_raw),
-        object.get("windows"),
-        &label,
-    )?;
+    let limits = parse_limit_set(Some(&limits_raw), object.get("windows"), &label)?;
     let pool = QuotaPool {
         id,
         name: text("name").unwrap_or_default(),
         members,
         limits,
-        enabled: object.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        enabled: object
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
     };
     pool.validate()?;
     Ok(pool)
@@ -774,11 +810,7 @@ fn build_document(doc: LimitsDoc) -> Result<QuotaLimits, String> {
             continue;
         }
         let label = format!("account '{connection_id}'");
-        let set = parse_limit_set(
-            account.limits.as_ref(),
-            account.windows.as_ref(),
-            &label,
-        )?;
+        let set = parse_limit_set(account.limits.as_ref(), account.windows.as_ref(), &label)?;
         out.accounts.insert(connection_id.to_string(), set);
     }
     if let Some(pools) = &doc.pools {
@@ -800,7 +832,6 @@ fn require_management_or_reply(state: &Arc<AppState>, headers: &HeaderMap) -> Op
         Err(error) => Some(error.into()),
     }
 }
-
 
 fn pool_touches_internal(state: &AppState, pool: &QuotaPool) -> bool {
     pool.members.iter().any(|member| {
@@ -833,8 +864,11 @@ fn limits_diff_touches_internal(
     }) {
         return true;
     }
-    let accounts: std::collections::HashSet<&String> =
-        before.accounts.keys().chain(after.accounts.keys()).collect();
+    let accounts: std::collections::HashSet<&String> = before
+        .accounts
+        .keys()
+        .chain(after.accounts.keys())
+        .collect();
     if accounts.iter().any(|account| {
         before.accounts.get(*account) != after.accounts.get(*account)
             && (crate::server::admin::internal_connection_touched(state, account)
@@ -928,7 +962,10 @@ pub async fn limits_put(
     if let Err(error) = limits.save(&state.config.data_dir) {
         return crate::errors::ApiError::new(
             500,
-            format!("could not write {}: {error}", crate::router::quota::FILE_NAME),
+            format!(
+                "could not write {}: {error}",
+                crate::router::quota::FILE_NAME
+            ),
         )
         .into();
     }
@@ -974,7 +1011,6 @@ pub async fn usage_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -
         .into_response()
 }
 
-
 /// Persist a mutated limits document and apply it live, or report the
 /// write failure without touching the live tracker.
 fn save_limits(state: &Arc<AppState>, limits: QuotaLimits) -> Result<(), Response> {
@@ -984,7 +1020,10 @@ fn save_limits(state: &Arc<AppState>, limits: QuotaLimits) -> Result<(), Respons
     limits.save(&state.config.data_dir).map_err(|error| {
         let response: Response = crate::errors::ApiError::new(
             500,
-            format!("could not write {}: {error}", crate::router::quota::FILE_NAME),
+            format!(
+                "could not write {}: {error}",
+                crate::router::quota::FILE_NAME
+            ),
         )
         .into();
         response
@@ -1059,7 +1098,11 @@ pub async fn pools_post(
             return response;
         }
     }
-    match limits.pools.iter_mut().find(|existing| existing.id == pool.id) {
+    match limits
+        .pools
+        .iter_mut()
+        .find(|existing| existing.id == pool.id)
+    {
         Some(slot) => *slot = pool.clone(),
         None => limits.pools.push(pool.clone()),
     }
@@ -1069,7 +1112,11 @@ pub async fn pools_post(
     state.audit("quota.pool.upsert", format!("pool={}", pool.id), true);
     let now = crate::router::quota::now_ms();
     (
-        if created { StatusCode::CREATED } else { StatusCode::OK },
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
         Json(json!({
             "pool": pool_view(&state.quota, &pool, now),
             "created": created,
@@ -1113,8 +1160,7 @@ pub async fn pool_patch(
     let raw: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(error) => {
-            return crate::errors::ApiError::new(400, format!("invalid pool patch: {error}"))
-                .into()
+            return crate::errors::ApiError::new(400, format!("invalid pool patch: {error}")).into()
         }
     };
     let _gate = crate::server::admin::gate_apply_lock();
@@ -1126,9 +1172,7 @@ pub async fn pool_patch(
     // Merge over the stored document, then parse the whole pool so
     // validation sees exactly what would be stored.
     let mut merged = pool_document(&existing);
-    if let (Some(merged_object), Some(patch_object)) =
-        (merged.as_object_mut(), raw.as_object())
-    {
+    if let (Some(merged_object), Some(patch_object)) = (merged.as_object_mut(), raw.as_object()) {
         for (key, value) in patch_object {
             if key != "id" {
                 merged_object.insert(key.clone(), value.clone());
@@ -1146,8 +1190,7 @@ pub async fn pool_patch(
     }
     {
         let touches = existing != pool
-            && (pool_touches_internal(&state, &existing)
-                || pool_touches_internal(&state, &pool));
+            && (pool_touches_internal(&state, &existing) || pool_touches_internal(&state, &pool));
         if let Some(response) = quota_gate(
             &state,
             &headers,
@@ -1299,12 +1342,14 @@ pub async fn reset_post(
     let connection_id = text("connection_id").or_else(|| text("connectionId"));
     let explicit_provider = text("provider");
     if let Some(pool_id) = text("pool_id").or_else(|| text("poolId")) {
-        if !state.quota.limits().pools.iter().any(|pool| pool.id == pool_id) {
-            return crate::errors::ApiError::new(
-                404,
-                format!("pool '{pool_id}' not found"),
-            )
-            .into();
+        if !state
+            .quota
+            .limits()
+            .pools
+            .iter()
+            .any(|pool| pool.id == pool_id)
+        {
+            return crate::errors::ApiError::new(404, format!("pool '{pool_id}' not found")).into();
         }
         if let Some(pool) = state
             .quota
@@ -1355,24 +1400,26 @@ pub async fn reset_post(
     if let Some(provider) = &provider {
         let known = state.registry.get(provider).is_some()
             || index.values().any(|(p, _)| p == provider)
-            || state.quota.limits().provider_defaults.contains_key(provider);
+            || state
+                .quota
+                .limits()
+                .provider_defaults
+                .contains_key(provider);
         if !known {
-            return crate::errors::ApiError::new(
-                404,
-                format!("provider '{provider}' not found"),
-            )
-            .into();
+            return crate::errors::ApiError::new(404, format!("provider '{provider}' not found"))
+                .into();
         }
     }
     {
         let touches = if reset_all && provider.is_none() && connection_id.is_none() {
             crate::server::admin::any_internal_connection(&state)
         } else {
-            provider.as_deref().is_some_and(|p| {
-                crate::server::admin::internal_provider_touched(&state, p)
-            }) || connection_id.as_deref().is_some_and(|id| {
-                crate::server::admin::internal_connection_touched(&state, id)
-            })
+            provider
+                .as_deref()
+                .is_some_and(|p| crate::server::admin::internal_provider_touched(&state, p))
+                || connection_id
+                    .as_deref()
+                    .is_some_and(|id| crate::server::admin::internal_connection_touched(&state, id))
         };
         if let Some(response) = quota_gate(
             &state,
@@ -1394,11 +1441,10 @@ pub async fn reset_post(
     // The escape hatch must escape: circuit cooldowns/breakers for
     // the same scope clear too, or a lying header keeps the account
     // bricked after reset (learned state cleared, dispatch still 503).
-    let circuits_cleared = state.circuits.reset_cooldowns(
-        provider.as_deref(),
-        None,
-        connection_id.as_deref(),
-    );
+    let circuits_cleared =
+        state
+            .circuits
+            .reset_cooldowns(provider.as_deref(), None, connection_id.as_deref());
     state.audit(
         "quota.reset",
         format!(
@@ -1444,10 +1490,7 @@ pub async fn selection_get(State(state): State<Arc<AppState>>, headers: HeaderMa
         .selection
         .snapshot_json(&config, crate::router::quota::now_ms());
     if let Some(map) = snapshot.as_object_mut() {
-        map.insert(
-            "generatedMs".into(),
-            json!(crate::router::quota::now_ms()),
-        );
+        map.insert("generatedMs".into(), json!(crate::router::quota::now_ms()));
     }
     (StatusCode::OK, Json(snapshot)).into_response()
 }
@@ -1512,37 +1555,34 @@ pub async fn provider_selection_put(
             return crate::errors::ApiError::new(400, format!("invalid body: {error}")).into()
         }
     };
-    let mode = match body.get("mode") {
-        Some(Value::Null) => None,
-        Some(Value::String(raw)) => {
-            match crate::router::selection::SelectionMode::parse(raw) {
+    let mode =
+        match body.get("mode") {
+            Some(Value::Null) => None,
+            Some(Value::String(raw)) => match crate::router::selection::SelectionMode::parse(raw) {
                 Some(mode) => Some(mode),
-                None => {
-                    return crate::errors::ApiError::new(
-                        400,
-                        format!(
-                            "unknown selection mode {raw:?} (expected smart|headroom|round-robin|null)"
-                        ),
-                    )
-                    .into()
-                }
+                None => return crate::errors::ApiError::new(
+                    400,
+                    format!(
+                        "unknown selection mode {raw:?} (expected smart|headroom|round-robin|null)"
+                    ),
+                )
+                .into(),
+            },
+            Some(_) => {
+                return crate::errors::ApiError::new(
+                    400,
+                    "mode must be \"smart\", \"headroom\", \"round-robin\" or null",
+                )
+                .into()
             }
-        }
-        Some(_) => {
-            return crate::errors::ApiError::new(
-                400,
-                "mode must be \"smart\", \"headroom\", \"round-robin\" or null",
-            )
-            .into()
-        }
-        None => {
-            return crate::errors::ApiError::new(
-                400,
-                "missing required field: mode (null clears the override)",
-            )
-            .into()
-        }
-    };
+            None => {
+                return crate::errors::ApiError::new(
+                    400,
+                    "missing required field: mode (null clears the override)",
+                )
+                .into()
+            }
+        };
     // Same write lock as settings PATCH/POST: serialise the
     // read-modify-write so a concurrent settings edit cannot lose (or
     // be lost by) this override. The gate judges the stored
@@ -1778,7 +1818,10 @@ mod tests {
         let rows = usage_rows(&tracker, &ratelimit, &index, now + 100);
         let m1 = rows.iter().find(|r| r["connection_id"] == "m1").unwrap();
         assert_eq!(m1["countsScope"], "account");
-        assert_eq!(m1["requests"]["m"], 2, "per-account count, not provider total");
+        assert_eq!(
+            m1["requests"]["m"], 2,
+            "per-account count, not provider total"
+        );
         let rpm = m1["windows"]
             .as_array()
             .unwrap()
@@ -1796,7 +1839,9 @@ mod tests {
         assert_eq!(rpm["remainingPercent"], Value::Null);
         assert_eq!(rpm["confidence"], Value::Null);
         assert_eq!(rpm["samples"], Value::Null);
-        assert_eq!(rpm["intervalScope"], "provider-model");
+        // Estimates are per provider+model+account now (G4):
+        // intervalScope names that scope for the UI seam.
+        assert_eq!(rpm["intervalScope"], "account-model");
         assert_eq!(rpm["learned"], false);
         assert_eq!(rpm["source"], "observed");
         // Upstream reading: floor-only state is a reading, not unknown.
@@ -1830,8 +1875,7 @@ mod tests {
             "id": "p", "members": ["openai-compatible-pa"], "limits": {"rpm": 5}
         }))
         .unwrap();
-        let err = validate_pool_members_known(&[bare_provider], &index, &providers)
-            .unwrap_err();
+        let err = validate_pool_members_known(&[bare_provider], &index, &providers).unwrap_err();
         assert!(err.contains("not a known connection_id"), "{err}");
         let good = parse_pool(&json!({
             "id": "p", "members": ["conn-a"], "limits": {"rpm": 5}
@@ -1874,13 +1918,11 @@ mod tests {
 
     #[test]
     fn negative_and_fractional_budgets_are_refused() {
-        let error = doc_from(
-            r#"{ "provider_defaults": { "openai": { "rpm": -1 } } }"#,
-        )
-        .unwrap_err();
+        let error =
+            doc_from(r#"{ "provider_defaults": { "openai": { "rpm": -1 } } }"#).unwrap_err();
         assert!(error.contains("non-negative integer"), "{error}");
-        let error = doc_from(r#"{ "provider_defaults": { "openai": { "rpm": 1.5 } } }"#)
-            .unwrap_err();
+        let error =
+            doc_from(r#"{ "provider_defaults": { "openai": { "rpm": 1.5 } } }"#).unwrap_err();
         assert!(error.contains("non-negative integer"), "{error}");
         let error =
             doc_from(r#"{ "provider_defaults": { "openai": { "rpm": "60" } } }"#).unwrap_err();
@@ -1889,7 +1931,6 @@ mod tests {
             doc_from(r#"{ "provider_defaults": { "openai": { "notALimit": 1 } } }"#).unwrap_err();
         assert!(error.contains("unknown limit"), "{error}");
     }
-
 
     #[test]
     fn wrong_shape_account_override_is_refused_not_dropped() {
@@ -1953,7 +1994,10 @@ mod tests {
             limits.provider_defaults.is_empty(),
             "an all-blank provider row is not a limit"
         );
-        assert!(limits.accounts.contains_key("conn-blank"), "blank override is a real config");
+        assert!(
+            limits.accounts.contains_key("conn-blank"),
+            "blank override is a real config"
+        );
         assert!(
             !limits.accounts.contains_key("conn-inherit"),
             "no limits and no windows means 'inherit', not 'unlimited'"
@@ -1965,14 +2009,22 @@ mod tests {
         let mut limits = QuotaLimits::default();
         let mut provider = LimitSet::default();
         provider.rpm = Some(60);
-        limits.provider_defaults.insert("openai".to_string(), provider);
+        limits
+            .provider_defaults
+            .insert("openai".to_string(), provider);
         let mut override_set = LimitSet::default();
         override_set.tpm = Some(1_000);
         limits.accounts.insert("conn-own".to_string(), override_set);
 
         let mut index = BTreeMap::new();
-        index.insert("conn-own".to_string(), ("openai".to_string(), "own".to_string()));
-        index.insert("conn-heir".to_string(), ("openai".to_string(), "heir".to_string()));
+        index.insert(
+            "conn-own".to_string(),
+            ("openai".to_string(), "own".to_string()),
+        );
+        index.insert(
+            "conn-heir".to_string(),
+            ("openai".to_string(), "heir".to_string()),
+        );
 
         let view = document_view(&limits, &index);
         assert_eq!(view["accounts"]["conn-own"]["inherits"], false);
@@ -2054,7 +2106,10 @@ mod tests {
         assert_eq!(view["pools"][0]["id"], "cf-shared");
         assert_eq!(view["pools"][0]["unit"], "neurons");
         assert_eq!(view["pools"][0]["limits"]["tpd"], 10000);
-        assert_eq!(view["units"], json!(["tokens", "requests", "neurons", "usd"]));
+        assert_eq!(
+            view["units"],
+            json!(["tokens", "requests", "neurons", "usd"])
+        );
         // Explicit empty pools clears; absent pools is distinguishable.
         let cleared = doc_from(r#"{"pools": []}"#).unwrap();
         assert!(cleared.pools.is_empty());
@@ -2063,11 +2118,26 @@ mod tests {
     #[test]
     fn bad_units_and_pools_are_refused() {
         for (doc, needle) in [
-            (r#"{"provider_defaults": {"x": {"tpd": 5, "unit": "bananas"}}}"#, "unknown unit"),
-            (r#"{"provider_defaults": {"x": {"tpd": 5, "unit": "usd"}}}"#, "requires units_per_1k_tokens"),
-            (r#"{"pools": [{"id": "p", "members": [], "limits": {"rpm": 1}}]}"#, "at least one member"),
-            (r#"{"pools": [{"id": "p", "members": ["a"], "limits": {"rpm": 1}}, {"id": "p", "members": ["b"], "limits": {"rpm": 1}}]}"#, "duplicate pool id"),
-            (r#"{"pools": [{"id": "bad id", "members": ["a"], "limits": {"rpm": 1}}]}"#, "may only contain"),
+            (
+                r#"{"provider_defaults": {"x": {"tpd": 5, "unit": "bananas"}}}"#,
+                "unknown unit",
+            ),
+            (
+                r#"{"provider_defaults": {"x": {"tpd": 5, "unit": "usd"}}}"#,
+                "requires units_per_1k_tokens",
+            ),
+            (
+                r#"{"pools": [{"id": "p", "members": [], "limits": {"rpm": 1}}]}"#,
+                "at least one member",
+            ),
+            (
+                r#"{"pools": [{"id": "p", "members": ["a"], "limits": {"rpm": 1}}, {"id": "p", "members": ["b"], "limits": {"rpm": 1}}]}"#,
+                "duplicate pool id",
+            ),
+            (
+                r#"{"pools": [{"id": "bad id", "members": ["a"], "limits": {"rpm": 1}}]}"#,
+                "may only contain",
+            ),
         ] {
             let error = doc_from(doc).unwrap_err();
             assert!(error.contains(needle), "{error} should contain {needle}");
@@ -2084,13 +2154,24 @@ mod tests {
         let now = 1_750_000_000_000;
 
         let mut index = BTreeMap::new();
-        index.insert("conn-1".to_string(), ("openai".to_string(), "one".to_string()));
+        index.insert(
+            "conn-1".to_string(),
+            ("openai".to_string(), "one".to_string()),
+        );
         tracker.acquire("openai", "conn-1", now);
 
-        let rows = usage_rows(&tracker, &crate::router::ratelimit::SmartRateLimiter::new(None), &index, now);
+        let rows = usage_rows(
+            &tracker,
+            &crate::router::ratelimit::SmartRateLimiter::new(None),
+            &index,
+            now,
+        );
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["requests"]["m"], 1);
-        assert!(rows[0]["requests"]["h"].is_null(), "rph untracked is null, not fake zero");
+        assert!(
+            rows[0]["requests"]["h"].is_null(),
+            "rph untracked is null, not fake zero"
+        );
         assert!(rows[0]["tokens"]["m"].is_null());
         assert_eq!(rows[0]["verdict"], "exhausted:rpm");
         assert_eq!(rows[0]["windows"][0]["name"], "rpm");
@@ -2108,13 +2189,25 @@ mod tests {
             limiter.record_success("openai", "m", "conn-1", 10, None, now + i);
         }
         let mut index = BTreeMap::new();
-        index.insert("conn-1".to_string(), ("openai".to_string(), "one".to_string()));
+        index.insert(
+            "conn-1".to_string(),
+            ("openai".to_string(), "one".to_string()),
+        );
         let rows = usage_rows(&tracker, &limiter, &index, now + 10);
         let windows = rows[0]["windows"].as_array().unwrap();
-        let rpm = windows.iter().find(|w| w["name"] == "rpm").expect("floor window reaches UI");
+        let rpm = windows
+            .iter()
+            .find(|w| w["name"] == "rpm")
+            .expect("floor window reaches UI");
         assert!(rpm["limitLower"].as_u64().unwrap() >= 5, "{rpm}");
-        assert!(rpm["limit"].is_null() && rpm["limitUpper"].is_null(), "{rpm}");
-        assert!(rpm["remaining"].is_null() && rpm["remainingPercent"].is_null(), "{rpm}");
+        assert!(
+            rpm["limit"].is_null() && rpm["limitUpper"].is_null(),
+            "{rpm}"
+        );
+        assert!(
+            rpm["remaining"].is_null() && rpm["remainingPercent"].is_null(),
+            "{rpm}"
+        );
         assert_eq!(rpm["learned"], false, "{rpm}");
         assert_eq!(rpm["source"], "observed", "{rpm}");
         assert_eq!(rpm["kind"], "per minute", "{rpm}");
@@ -2220,15 +2313,10 @@ mod tests {
         assert_eq!(body["effective_mode"], "round-robin");
         assert_eq!(body["global_mode"], "smart");
         assert_eq!(
-            state
-                .selection_config
-                .read()
-                .unwrap()
-                .mode_for("anthropic"),
+            state.selection_config.read().unwrap().mode_for("anthropic"),
             crate::router::selection::SelectionMode::RoundRobin
         );
-        let on_disk =
-            crate::server::settings_store::SettingsStore::new(dir.path()).load();
+        let on_disk = crate::server::settings_store::SettingsStore::new(dir.path()).load();
         assert_eq!(
             on_disk.selection.provider_modes.get("anthropic"),
             Some(&crate::router::selection::SelectionMode::RoundRobin)
@@ -2267,4 +2355,3 @@ mod tests {
         );
     }
 }
-

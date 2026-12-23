@@ -2890,12 +2890,13 @@ async fn health_endpoints_and_404_and_401() {
     assert_eq!(h["instance_id"], instance_id);
 
     // Undeclared API action: central permission gate default-denies
-    // (403, JSON shape, never HTML). Known path + wrong method stays
-    // the router's 405 (see error_envelope test).
+    // with the stock 404 unknown_route shape (never HTML, never a
+    // misleading 403). Known path + wrong method stays the
+    // router's 405 (see error_envelope test).
     let r = client.get(format!("{gw}/v1/nope")).send().await.unwrap();
-    assert_eq!(r.status(), 403);
+    assert_eq!(r.status(), 404);
     let e = r.json::<Value>().await.unwrap();
-    assert!(e["error"]["message"].as_str().unwrap().contains("undeclared action"), "{e}");
+    assert_eq!(e["error"]["code"], "unknown_route", "{e}");
 
     // 401 without / with wrong key
     let r = client
@@ -3225,7 +3226,9 @@ async fn provider_scoped_key_cannot_route_outside_its_providers() {
         "denied combo must not dispatch any member"
     );
 
-    // /v1/models hides alpha rows for this key, keeps beta + the combo.
+    // /v1/models hides alpha rows for this key and keeps beta.
+    // The combo is not listed: deny-whole means this key cannot
+    // use it at all, so listing it would invite a certain 403.
     let listed: Value = client
         .get(format!("{gw}/v1/models"))
         .bearer_auth(&key)
@@ -3237,7 +3240,7 @@ async fn provider_scoped_key_cannot_route_outside_its_providers() {
         "alpha models leaked: {ids:?}"
     );
     assert!(ids.iter().any(|id| id.starts_with("openai-compatible-beta/")), "{ids:?}");
-    assert!(ids.contains(&"alpha-then-beta"), "{ids:?}");
+    assert!(!ids.contains(&"alpha-then-beta"), "{ids:?}");
 
     // PATCH narrows/widens via snake_case too; response echoes the list,
     // and the stored record persists it.

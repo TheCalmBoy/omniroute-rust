@@ -214,42 +214,79 @@ pub fn is_trusted_proxy_peer(ip: std::net::IpAddr, trusted: &[String]) -> bool {
 /// no header names a client, bucketing lockout separately from the
 /// operator). A proxy that strips `X-Forwarded-For` but sets e.g.
 /// `CF-Connecting-IP` or `Via` must not present remote users as
-/// direct loopback peers. Matching is by pattern (`forwarded`,
-/// `client-ip`, `proxy`, …), never an enumerated spelling list: a
-/// denylist of exact names is what let `X-Client-IP` and eight
-/// siblings slip through. A false positive only removes the
-/// bootstrap privilege, which is the safe direction.
-pub const PROXY_CLIENT_HEADERS: [&str; 12] = [
+/// direct loopback peers. See `has_proxy_indication`: allowlist-grade, never an
+/// enumerated denylist of spellings.
+pub const PROXY_CLIENT_HEADERS: [&str; 26] = [
     "x-forwarded-for",
     "x-real-ip",
+    "real-ip",
+    "x-remote-ip",
+    "remote-ip",
+    "x-remote-addr",
+    "remote-addr",
+    "x-originating-ip",
     "cf-connecting-ip",
+    "cf-connecting-ipv6",
     "true-client-ip",
     "x-cluster-client-ip",
     "x-original-forwarded-for",
     "x-client-ip",
     "client-ip",
+    "x-clientip",
+    "clientip",
     "fastly-client-ip",
     "x-azure-clientip",
     "x-proxyuser-ip",
+    "x-proxy-ip",
+    "proxy-ip",
+    "x-envoy-external-address",
+    "x-forwarded",
     "forwarded-for",
+    "x-forwarded-ip",
 ];
 
+/// Allowlist-grade proxy indication: bootstrap privilege (CHANGEME
+/// login, lockout exemption, stop token) is granted only when every
+/// header is one a direct client is known to send. The old
+/// denylist of spellings kept missing the next proxy's header
+/// (`x-remote-ip`, `cf-ray`, `fly-request-id`, `traceparent`, …),
+/// presenting remote users behind a same-host proxy as direct
+/// loopback. Inverted: an unrecognised header — any unknown `x-*`,
+/// CDN/trace/cache family, or nonstandard name — removes the
+/// privilege. A false positive only refuses the bootstrap lane to
+/// a client sending exotic headers; it never grants anything.
 pub fn has_proxy_indication(headers: &HeaderMap) -> bool {
-    headers.keys().any(|name| {
-        let name = name.as_str();
-        name.contains("forwarded")
-            || name.contains("client-ip")
-            || name.contains("clientip")
-            || name.contains("connecting-ip")
-            || name.contains("proxy")
-            || name.starts_with("x-envoy-")
-            || matches!(
-                name,
-                "via" | "x-real-ip" | "x-host" | "x-original-host"
-                    | "x-original-url" | "x-rewrite-url" | "x-varnish"
-                    | "x-amzn-trace-id"
-            )
-    })
+    headers.keys().any(|name| !is_direct_client_header(name.as_str()))
+}
+
+fn is_direct_client_header(name: &str) -> bool {
+    // Known client/SDK header families.
+    if name.starts_with("sec-")
+        || name.starts_with("x-omniroute-")
+        || name.starts_with("x-stainless-")
+        || name.starts_with("x-claude-")
+        || name.starts_with("anthropic-")
+        || name.starts_with("openai-")
+        || name.starts_with("x-openai-")
+        || name.starts_with("x-anthropic-")
+        || name.starts_with("accept")
+        || name.starts_with("content-")
+        || name.starts_with("if-")
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "host" | "connection" | "authorization" | "cookie" | "origin"
+            | "referer" | "user-agent" | "cache-control" | "pragma"
+            | "dnt" | "upgrade-insecure-requests" | "te" | "trailer"
+            | "transfer-encoding" | "expect" | "range" | "date"
+            | "x-api-key" | "x-request-id" | "x-correlation-id"
+            | "x-app" | "x-purpose" | "x-moz" | "purpose"
+            | "priority" | "viewport-width" | "width" | "device-memory"
+            | "downlink" | "ect" | "rtt" | "save-data" | "keep-alive"
+            | "upgrade" | "from" | "idempotency-key"
+    )
 }
 
 pub fn forwarded_proto(
@@ -506,6 +543,35 @@ pub fn session_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
+/// Unconfigured local-dev default: no master key, no ACTIVE
+/// dashboard key (expired/disabled/placeholder keys do not count
+/// as enabled anywhere), keys never configured, login disabled.
+/// The `ever_configured` leg is load-bearing: an expired-only key
+/// store must stay closed, never resurrect the open default.
+pub fn open_dev_default(state: &AppState) -> bool {
+    let now = crate::server::security::now_ms();
+    state.config.api_key.is_none()
+        && state.api_keys.list().iter().all(|k| !k.is_active_at(now))
+        && !state.api_keys.ever_configured()
+        && !state.auth.login_enabled
+}
+
+/// Truthful `api_auth` label: key-required whenever inference
+/// would refuse a keyless caller (master key set, any active key,
+/// or keys ever configured — expired/disabled-only stores stay
+/// closed), open only on a genuinely unconfigured install.
+pub fn api_auth_label(state: &AppState) -> &'static str {
+    let now = crate::server::security::now_ms();
+    if state.config.api_key.is_some()
+        || state.api_keys.ever_configured()
+        || state.api_keys.list().iter().any(|k| k.is_active_at(now))
+    {
+        "key-required"
+    } else {
+        "open"
+    }
+}
+
 /// Management authorization: session token, admin API key, or master key.
 pub fn management_allowed(
     state: &Arc<AppState>,
@@ -542,12 +608,7 @@ pub fn management_allowed(
             return Ok(());
         }
     }
-    let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
-    if state.config.api_key.is_none()
-        && keys_empty
-        && !state.api_keys.ever_configured()
-        && !state.auth.login_enabled
-    {
+    if open_dev_default(state) {
         return Ok(()); // nothing configured → local dev default
     }
     Err(crate::errors::ApiError::new(
@@ -673,10 +734,20 @@ pub fn require_operator(
     // An explicit API-key Bearer decides alone: it must not reach an
     // operator surface by riding a valid session cookie.
     if bearer(headers).is_some_and(|b| !b.starts_with("sess_")) {
-        return Err(crate::errors::ApiError::new(
-            403,
-            format!("an API key is not accepted for {surface}: log in via /v1/auth/login"),
-        ));
+        // Cookie + API key together: name the conflict instead of
+        // telling a logged-in operator to log in. One credential
+        // decides, and for operator surfaces it must be the session.
+        let cookie_valid = session_token(headers)
+            .map(|t| state.auth.session_valid(&t))
+            .unwrap_or(false);
+        let message = if cookie_valid {
+            format!(
+                "conflicting credentials for {surface}: a valid session cookie and an API key were both sent; remove the Authorization API key and send only the session cookie"
+            )
+        } else {
+            format!("an API key is not accepted for {surface}: log in via /v1/auth/login")
+        };
+        return Err(crate::errors::ApiError::new(403, message));
     }
     if session_token(headers)
         .map(|t| state.auth.session_valid(&t))
@@ -684,12 +755,7 @@ pub fn require_operator(
     {
         return Ok(());
     }
-    let keys_empty = state.api_keys.list().iter().all(|k| !k.enabled);
-    if state.config.api_key.is_none()
-        && keys_empty
-        && !state.api_keys.ever_configured()
-        && !state.auth.login_enabled
-    {
+    if open_dev_default(state) {
         return Ok(()); // local-dev default, same policy as management
     }
     // An invalid/expired session token is 401 (log in again); a
@@ -1117,6 +1183,17 @@ mod g4_identity_tests {
                 "x-original-url", "x-rewrite-url", "x-envoy-external-address",
                 "x-varnish", "x-amzn-trace-id", "x-some-future-forwarded-thing",
                 "x-acme-client-ip", "x-acme-proxy-ip",
+                // Eli BLOCK #344 blocker 2 + GAP3 42-header matrix:
+                "x-remote-ip", "x-remote-addr", "remote-addr", "remote-ip",
+                "real-ip", "x-originating-ip", "x-clientip", "clientip",
+                "cf-connecting-ipv6", "cf-ray", "cf-ipcountry", "cf-visitor",
+                "x-cache", "x-cache-hits", "age", "fly-request-id",
+                "fly-client-ip", "traceparent", "tracestate", "baggage",
+                "x-b3-traceid", "x-trace-id", "x-served-by", "x-backend",
+                "x-upstream", "x-forwarded", "x-proxy-ip", "proxy-ip",
+                "x-akamai-edgescape", "x-sucuri-id", "x-iinfo",
+                "x-vercel-id", "x-netlify-id", "x-fastly-request-id",
+                "x-azure-ref", "x-envoy-attempt-count", "x-unknown-future",
             ] {
                 assert!(
                     !effectively_loopback(remote(peer), &headers(&[(name, "x")])),
@@ -1140,7 +1217,9 @@ mod g4_identity_tests {
         for name in [
             "authorization", "cookie", "x-api-key", "content-type", "origin",
             "referer", "user-agent", "x-request-id", "x-correlation-id",
-            "x-omniroute-compression", "accept", "host",
+            "x-omniroute-compression", "x-omniroute-stop-token",
+            "accept", "host", "sec-fetch-mode", "sec-ch-ua",
+            "x-stainless-lang", "anthropic-beta", "priority",
         ] {
             assert!(
                 effectively_loopback(remote("127.0.0.1:1"), &headers(&[(name, "x")])),

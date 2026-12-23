@@ -133,6 +133,23 @@ async fn bom_body_and_unknown_chat_field() {
         .send()
         .await
         .unwrap();
+    // BOM is rejected outright (parser-differential leniency),
+    // naming `body` before any field validation.
+    assert_eq!(r.status(), 400);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["param"], "body", "{body}");
+    // The same payload without the BOM reaches field validation.
+    let r = client
+        .post(format!("{gw}/v1/chat/completions"))
+        .bearer_auth("test-master-key")
+        .header("content-type", "application/json")
+        .body(
+            br#"{"model":"x","messages":[{"role":"user","content":"hi"}],"bogus_param":1}"#
+                .to_vec(),
+        )
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 400);
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["error"]["param"], "bogus_param", "{body}");

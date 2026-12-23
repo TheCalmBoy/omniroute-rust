@@ -743,6 +743,39 @@ pub fn init(data_dir: &std::path::Path) {
     cap_anchors(&mut guard);
 }
 
+/// Reload anchors from disk after a restore, replacing live state.
+/// `init` only inserts missing entries (boot semantics), so a
+/// restored file would otherwise be overwritten by the next
+/// `save_anchors` from stale in-memory anchors. A missing file
+/// (restore deleted it) clears the store and its reading cache.
+pub fn reload(data_dir: &std::path::Path) {
+    let path = data_dir.join("upstream-quota-anchors.json");
+    {
+        let mut guard = persist_path().write().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(path.clone());
+    }
+    let loaded = load_anchor_file(&path).unwrap_or_default();
+    let now = crate::usage_probe::now_ms();
+    let today = utc_date_string(now);
+    let mut guard = anchors().write().unwrap_or_else(|e| e.into_inner());
+    guard.clear();
+    {
+        let mut readings = cache().write().unwrap_or_else(|e| e.into_inner());
+        readings.clear();
+        for (cred, anchor) in loaded {
+            if anchor.day != today {
+                continue;
+            }
+            readings.insert(
+                anchor.credential.clone(),
+                Arc::new(reading_from_anchor(&anchor)),
+            );
+            guard.insert(cred, anchor);
+        }
+    }
+    cap_anchors(&mut guard);
+}
+
 /// Load persisted anchors. Missing file = first run. A corrupt file is
 /// quarantined byte-for-byte and the store starts empty (fail-open),
 /// matching quota-usage / learned-limits / aggregates / affinity: the

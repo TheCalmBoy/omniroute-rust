@@ -84,6 +84,10 @@ impl PassthroughCtx {
                 "idempotency-key",
                 "openai-organization",
                 "openai-project",
+                "openai-beta",
+                "anthropic-beta",
+                "range",
+                "if-range",
                 "accept",
             ]
             .iter()
@@ -342,6 +346,7 @@ async fn run(
         body_tokens: 0,
         session_id: crate::core::chat_core::session_id_from_headers(&headers),
         require_parameters: false,
+        forward_headers: crate::core::chat_core::protocol_headers_from(&headers),
     };
     let response = handle_chat(state, req).await;
     match redaction {
@@ -825,12 +830,49 @@ fn scope_allows(
         } else {
             model.to_string()
         };
-        return state
-            .api_keys
-            .admits_model(&entry, &format!("{provider}/{native}"), false)
-            || state.api_keys.admits_model(&entry, model, false);
+        // Identity choke: judge provider + remainder as one unit.
+        // A bare-model second call re-parsed a slash model id's
+        // namespace as a provider and widened the key.
+        return state.api_keys.admits_candidate(&entry, provider, &native);
     }
     state.api_keys.admits_provider(&entry, provider)
+}
+
+/// Default provider for stock model-less shapes (moderations
+/// without a model, files, batches): the configured `openai`
+/// provider when usable, else the sole eligible provider, else
+/// None (caller 400s naming the header — ambiguity is never
+/// guessed). Eligible = usable credential, OpenAI/Responses wire
+/// (Claude too for batches, which Anthropic also serves), not the
+/// free lane, and inside the caller's key scope.
+fn default_passthrough_provider(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    sub: &str,
+) -> Option<String> {
+    let eligible: Vec<String> = state
+        .providers_with_keys()
+        .into_iter()
+        .filter(|provider| {
+            !crate::opencode_free::is_free_lane_provider(provider)
+                && state.registry.get(provider).is_some_and(|entry| {
+                    matches!(
+                        entry.format,
+                        crate::registry::ProviderFormat::OpenAI
+                            | crate::registry::ProviderFormat::OpenAIResponses
+                    ) || (sub.starts_with("batches")
+                        && entry.format == crate::registry::ProviderFormat::Claude)
+                })
+                && scope_allows(state, headers, provider, None)
+        })
+        .collect();
+    if eligible.iter().any(|p| p == "openai") {
+        return Some("openai".to_string());
+    }
+    match eligible.len() {
+        1 => eligible.into_iter().next(),
+        _ => None,
+    }
 }
 
 /// Honest denial for a scope check: provider-scope when the key's
@@ -1036,7 +1078,27 @@ fn validate_aux_body(sub: &str, body: &Value) -> Result<(), ApiError> {
             )?;
             need("top_n", positive_int(body.get("top_n")))
         }
-        "moderations" => need("input", text_input(body.get("input"))),
+        "moderations" => {
+            // Stock multimodal shape: input is an array of
+            // {type:"text",text} / {type:"image_url",image_url:{url}}
+            // parts (omni-moderation). Text-only validation 400'd
+            // every image moderation request.
+            let multimodal = match body.get("input") {
+                Some(Value::Array(parts)) => {
+                    !parts.is_empty()
+                        && parts.iter().all(|part| match part.get("type").and_then(Value::as_str) {
+                            Some("text") => nonempty_str(part.get("text")),
+                            Some("image_url") => {
+                                nonempty_str(part.pointer("/image_url/url"))
+                                    || nonempty_str(part.get("image_url"))
+                            }
+                            _ => false,
+                        })
+                }
+                _ => false,
+            };
+            need("input", text_input(body.get("input")) || multimodal)
+        }
         "images/generations" => {
             need("prompt", nonempty_str(body.get("prompt")))?;
             need("n", positive_int(body.get("n")))
@@ -1262,28 +1324,58 @@ async fn passthrough(
     if let Err(e) = validate_aux_body(sub, &body) {
         return e.into();
     }
-    // Moderations model is spec-optional, but without a model or a
-    // provider header there is no provider to route to: say so (400
-    // naming the header) instead of inventing an unroutable default.
-    if sub == "moderations" && body.get("model").and_then(Value::as_str).is_none() {
-        return ApiError::invalid_param(
-            "x-omniroute-provider",
-            "moderations without a model requires an x-omniroute-provider header",
+    // Moderations model is spec-optional and batches have no model
+    // field: stock clients send neither model nor our provider
+    // header. Route to the default provider (configured openai,
+    // else sole eligible); only ambiguity 400s naming the header.
+    if (sub == "moderations" || sub == "batches")
+        && body.get("model").and_then(Value::as_str).is_none()
+    {
+        let Some(provider) = default_passthrough_provider(&state, &headers, sub) else {
+            return ApiError::invalid_param(
+                "x-omniroute-provider",
+                format!(
+                    "/v1/{sub} without a model needs an x-omniroute-provider header: no single default provider is configured"
+                ),
+            )
+            .into();
+        };
+        if let Some(e) = free_lane_passthrough_refusal(&state, &provider, None) {
+            return e.into();
+        }
+        let (body, redaction) = crate::server::secret_redaction::mask_request_off_worker(
+            state.clone(),
+            headers.clone(),
+            body,
+            false,
+            bytes.len(),
         )
-        .into();
+        .await;
+        let redaction = match redaction {
+            Ok(outcome) => outcome,
+            Err(e) => return e.into(),
+        };
+        let bytes = Bytes::from(body.to_string());
+        let est = est_json_tokens(&bytes);
+        let ctx = PassthroughCtx::new(
+            &state,
+            &headers,
+            format!("{provider}/{sub}"),
+            Some(format!("{provider}/{sub}")),
+            sub,
+            est,
+        );
+        let response =
+            forward_single_provider(state, provider, sub, bytes, None, reqwest::Method::POST, ctx)
+                .await;
+        return match redaction {
+            Some(outcome) => crate::server::secret_redaction::restore_response(response, outcome),
+            None => response,
+        };
     }
     let model = match extract_model(&body) {
         Ok(m) => m,
-        Err(e) => {
-            if sub == "batches" {
-                return ApiError::invalid_param(
-                    "x-omniroute-provider",
-                    "batch creation requires an x-omniroute-provider header (batches have no model field)",
-                )
-                .into();
-            }
-            return e.into();
-        }
+        Err(e) => return e.into(),
     };
     let parsed = parse_model_with_registry(&state, &model);
     let Some(provider) = parsed.provider else {
@@ -2023,9 +2115,12 @@ async fn execute_search(
     error.into_response()
 }
 
-/// Filter candidates through the caller's model allow-list. `unscoped`
-/// means the caller named the whole route (search/auto or a combo the
-/// key may use), so every candidate is admitted.
+/// Deny-whole scope verdict for search candidates (Pedro: a
+/// restricted key reaching any combo member outside its allow
+/// lists is refused whole, never narrowed to the allowed members
+/// — the old filter did exactly that narrowing). `unscoped` means
+/// the caller named the whole route (search/auto or a combo the
+/// key may use), waiving the model list, never the provider list.
 fn admit_search_candidates(
     state: &Arc<AppState>,
     headers: &HeaderMap,
@@ -2036,47 +2131,20 @@ fn admit_search_candidates(
     let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
         return Ok(candidates);
     };
-    if unscoped {
-        // Naming the whole route waives the model list, never the
-        // provider list: search/auto must not fail over to a search
-        // provider this key may not use.
-        if entry.allowed_providers.is_empty() {
-            return Ok(candidates);
-        }
-        let admitted: Vec<SearchCandidate> = candidates
-            .into_iter()
-            .filter(|c| {
-                search_candidate_identity_ids(c)
-                    .iter()
-                    .any(|id| entry.provider_access_allows(id))
-            })
-            .collect();
-        if admitted.is_empty() {
-            return Err(crate::errors::ApiError::provider_not_allowed(
-                &entry.name,
-                label,
-                &entry.allowed_providers,
-            )
-            .into());
-        }
-        return Ok(admitted);
-    }
-    let admitted: Vec<SearchCandidate> = candidates
-        .into_iter()
-        .filter(|c| {
-            // Provider identity only: a search kind derived from a tag
-            // or base host must never widen a key's provider scope to
-            // a differently-named connection.
-            search_candidate_identity_ids(c).iter().any(|id| {
-                entry.provider_access_allows(id)
-                    && (state
+    let outside = candidates.iter().any(|c| {
+        // Provider identity only: a search kind derived from a tag
+        // or base host must never widen a key's provider scope to
+        // a differently-named connection.
+        !search_candidate_identity_ids(c).iter().any(|id| {
+            entry.provider_access_allows(id)
+                && (unscoped
+                    || state
                         .api_keys
                         .admits_model(&entry, &format!("{id}/search"), false)
-                        || state.api_keys.admits_provider(&entry, id))
-            })
+                    || state.api_keys.admits_provider(&entry, id))
         })
-        .collect();
-    if admitted.is_empty() {
+    });
+    if outside {
         let e = if entry.allowed_providers.is_empty() {
             crate::errors::ApiError::model_not_allowed(&entry.name, label)
         } else {
@@ -2088,7 +2156,107 @@ fn admit_search_candidates(
         };
         return Err(e.into());
     }
-    Ok(admitted)
+    Ok(candidates)
+}
+
+/// Configured step providers of a named search combo, judged
+/// before pruning (disabled steps excepted — the operator removed
+/// them; hidden/schedule/pin/subset pruning must not narrow the
+/// combo for a scoped key). `None` = not a combo; a cycle/depth
+/// overflow yields an empty-string sentinel that no scope admits.
+fn search_configured_providers(state: &AppState, model: &str) -> Option<Vec<String>> {
+    fn expand(
+        state: &AppState,
+        name: &str,
+        depth: usize,
+        chain: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) {
+        let Some(steps) = search_combo_steps(state, name) else {
+            return;
+        };
+        for step in &steps {
+            if !step.enabled || step.target.trim().is_empty() {
+                continue;
+            }
+            let target = step.target.trim();
+            let spec_name = target
+                .rsplit_once('=')
+                .map(|(head, _)| head)
+                .filter(|head| !head.is_empty())
+                .unwrap_or(target);
+            let head = spec_name.split('/').next().unwrap_or(spec_name);
+            if !state.registry.contains(head) {
+                let nested = spec_name.strip_prefix("combo/").unwrap_or(spec_name);
+                if search_combo_steps(state, nested).is_some() {
+                    if depth >= crate::router::combo::MAX_COMBO_DEPTH
+                        || chain.iter().any(|seen| seen == nested)
+                    {
+                        out.push(String::new());
+                        continue;
+                    }
+                    chain.push(nested.to_string());
+                    expand(state, nested, depth + 1, chain, out);
+                    chain.pop();
+                    continue;
+                }
+            }
+            let parsed = parse_model_with_registry(state, spec_name);
+            out.push(
+                parsed
+                    .provider
+                    .unwrap_or_else(|| state.resolve_provider_token(head)),
+            );
+        }
+    }
+    let name = model.strip_prefix("combo/").unwrap_or(model);
+    search_combo_steps(state, name)?;
+    let mut out = Vec::new();
+    expand(state, name, 0, &mut vec![name.to_string()], &mut out);
+    Some(out)
+}
+
+/// Deny-whole verdict over a search combo's configured members.
+fn admit_search_configured(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    model: &str,
+    unscoped: bool,
+) -> Result<(), axum::response::Response> {
+    let Some(entry) = crate::server::auth::model_access_entry(state, headers) else {
+        return Ok(());
+    };
+    let Some(providers) = search_configured_providers(state, model) else {
+        return Ok(());
+    };
+    let outside = providers.iter().any(|id| {
+        // Same identity spellings as candidate admission
+        // (`tavily-search` answers to `tavily`).
+        let kind_id = crate::search::SearchKind::for_provider(id).map(|k| k.id());
+        let ids = std::iter::once(id.as_str()).chain(kind_id);
+        id.is_empty()
+            || !ids.clone().any(|id| {
+                entry.provider_access_allows(id)
+                    && (unscoped
+                        || state
+                            .api_keys
+                            .admits_model(&entry, &format!("{id}/search"), false)
+                        || state.api_keys.admits_provider(&entry, id))
+            })
+    });
+    if outside {
+        let e = if entry.allowed_providers.is_empty() {
+            crate::errors::ApiError::model_not_allowed(&entry.name, model)
+        } else {
+            crate::errors::ApiError::provider_not_allowed(
+                &entry.name,
+                model,
+                &entry.allowed_providers,
+            )
+        };
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// `POST /v1/search` — normalized search executors with failover;
@@ -2285,6 +2453,9 @@ async fn passthrough_search_inner(
         }
         let unscoped = crate::server::auth::model_access_entry(&state, &headers)
             .is_some_and(|entry| state.api_keys.admits_model(&entry, &model, true));
+        if let Err(r) = admit_search_configured(&state, &headers, &model, unscoped) {
+            return r;
+        }
         let candidates = match admit_search_candidates(
             &state,
             &headers,
@@ -2366,6 +2537,13 @@ async fn passthrough_raw(
     }
     let (provider, model) = match resolve_passthrough_provider(&state, &headers, &bytes) {
         Ok(v) => v,
+        // Stock files/uploads shapes carry no model field at all.
+        Err(e) if matches!(sub, "files" | "uploads") => {
+            match default_passthrough_provider(&state, &headers, sub) {
+                Some(provider) => (provider, None),
+                None => return e.into(),
+            }
+        }
         Err(e) => return e.into(),
     };
     if !scope_allows(&state, &headers, &provider, model.as_deref()) {
@@ -2662,13 +2840,18 @@ async fn passthrough_provider_path_body(
                 .provider
                 .unwrap_or_else(|| state.resolve_provider_token(p))
         }
-        None => {
-            return ApiError::invalid_param(
-                "x-omniroute-provider",
-                format!("/{sub} requires an x-omniroute-provider header"),
-            )
-            .into_response()
-        }
+        None => match default_passthrough_provider(&state, &headers, &sub) {
+            Some(provider) => provider,
+            None => {
+                return ApiError::invalid_param(
+                    "x-omniroute-provider",
+                    format!(
+                        "/{sub} requires an x-omniroute-provider header: no single default provider is configured"
+                    ),
+                )
+                .into_response()
+            }
+        },
     };
     if !scope_allows(&state, &headers, &provider, None) {
         return scope_denied_error(&state, &headers, &provider, &provider).into();
@@ -3538,8 +3721,13 @@ async fn forward_passthrough_attempt(
                 .headers()
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .map(std::time::Duration::from_secs);
+                .and_then(|v| {
+                    crate::router::ratelimit::parse_retry_after(
+                        v,
+                        crate::router::quota::now_ms(),
+                    )
+                })
+                .map(std::time::Duration::from_millis);
             let circuit_key = if conn_id.is_empty() {
                 provider.clone()
             } else {
@@ -3588,7 +3776,11 @@ async fn forward_passthrough_attempt(
                     let name = name.as_str();
                     matches!(
                         name,
-                        "retry-after" | "x-request-id" | "content-disposition"
+                        "retry-after"
+                            | "x-request-id"
+                            | "content-disposition"
+                            | "content-range"
+                            | "accept-ranges"
                     ) || name.starts_with("x-ratelimit-")
                         || name.starts_with("ratelimit-")
                 })
@@ -3773,6 +3965,23 @@ mod tests {
     }
 
     #[test]
+    fn moderations_accepts_multimodal_input() {
+        assert!(super::validate_aux_body(
+            "moderations",
+            &serde_json::json!({"input": [
+                {"type": "text", "text": "hello"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/x.png"}}
+            ]})
+        )
+        .is_ok());
+        assert!(super::validate_aux_body(
+            "moderations",
+            &serde_json::json!({"input": [{"type": "image_url", "image_url": {}}]})
+        )
+        .is_err());
+    }
+
+    #[test]
     fn embeddings_shape_validation_rejects_chat_completion() {
         assert!(super::valid_embeddings_response(&serde_json::json!({
             "object": "list",
@@ -3842,16 +4051,16 @@ mod tests {
             &search_candidate("tavily-search"),
             "tavily"
         ));
-        let admitted = admit_search_candidates(
+        // Deny-whole: one member outside the provider list refuses
+        // the whole route, never narrows to the allowed member.
+        assert!(admit_search_candidates(
             &state,
             &headers,
             vec![alpha, search_candidate("tavily-search")],
             true,
             "search/auto",
         )
-        .unwrap();
-        assert_eq!(admitted.len(), 1);
-        assert_eq!(admitted[0].provider, "tavily-search");
+        .is_err());
         // Combo/scoped admission accepts either identity spelling.
         assert_eq!(
             admit_search_candidates(
@@ -4122,7 +4331,9 @@ mod tests {
         ]);
         assert_eq!(ids("hidden-step"), vec![("conn-e1".to_string(), false)]);
 
-        combo("scheduled", vec![
+        // Empty-window schedule is a legacy stored shape write
+        // validation now rejects; routing must still exclude it.
+        combo_unchecked("scheduled", vec![
             ComboTarget {
                 schedule: Some(crate::router::schedule::TargetSchedule {
                     timezone: "UTC".into(),

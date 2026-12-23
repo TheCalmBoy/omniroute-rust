@@ -123,7 +123,7 @@ async fn chat(state: Arc<AppState>, model: &str, stream: bool) -> axum::response
             inbound_format: omniroute_rust::format::Format::OpenAI,
             body: json!({"model":model,"messages":[{"role":"user","content":"ping"}],"stream":stream}),
             model_str:model.into(), stream, endpoint:"/v1/chat/completions".into(),
-            client_ip:None, reasoning_effort:None, requester:None, api_key_id:None, api_key:None, compression_header:None, compression_pipeline_ran:false, session_id:None, require_parameters:false, body_tokens:0,
+            client_ip:None, reasoning_effort:None, requester:None, api_key_id:None, api_key:None, compression_header:None, compression_pipeline_ran:false, session_id:None, require_parameters:false, body_tokens:0, forward_headers:Vec::new(),
         }).await
 }
 

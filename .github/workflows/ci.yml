@@ -202,6 +202,18 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/catchup/main' || github.ref == 'refs/heads/main' }}
+      - name: Validate pkgrel input
+        env:
+          PKGREL_INPUT: ${{ inputs.pkgrel || '1' }}
+        run: |
+          # workflow_dispatch input reaches shell only through env,
+          # never ${{ }} interpolation in run: (script injection),
+          # and must be an Arch pkgrel before it is baked anywhere.
+          if [[ ! "$PKGREL_INPUT" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]]; then
+            echo "invalid pkgrel input: $PKGREL_INPUT" >&2
+            exit 1
+          fi
+          echo "PKGREL=$PKGREL_INPUT" >> "$GITHUB_ENV"
       - name: Read and verify package version
         id: version
         shell: bash
@@ -221,14 +233,14 @@ jobs:
           PKGVER: ${{ steps.version.outputs.pkgver }}
         run: |
           # Bake the exact commit into --version (build.rs).
-          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" OMNIROUTE_PKGREL="${{ inputs.pkgrel || '1' }}" cargo build --release --locked
+          OMNIROUTE_BUILD_ID="${GITHUB_SHA::12}" OMNIROUTE_PKGREL="$PKGREL" cargo build --release --locked
           mkdir -p dist/root dist/release
           install -m 755 target/release/omniroute dist/root/omniroute
           # CycloneDX SBOM from the committed lockfile (stdlib-only
           # generator, deterministic). It rides in the tarball so
           # the Arch package installs it, and is copied to the
           # release assets below.
-          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$PKGVER" --output "dist/root/omniroute-rust-${PKGVER}.cdx.json"
+          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$PKGVER" --vendored-dir src/server/dashboard_assets/vendor --output "dist/root/omniroute-rust-${PKGVER}.cdx.json"
           install -m 644 LICENSE THIRD-PARTY-NOTICES.md README.md packaging/arch/omniroute-rust.service packaging/arch/omniroute-rust.tmpfiles packaging/arch/omniroute-rust.install dist/root/
           archive="omniroute-${PKGVER}-x86_64-linux-gnu.tar.gz"
           tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C dist/root -cf - . | gzip -n > "dist/$archive"
@@ -240,7 +252,7 @@ jobs:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}
           OMNIROUTE_BIN_SHA256: ${{ steps.archive.outputs.sha256 }}
           OMNIROUTE_BIN_SOURCE: file:///work/dist/${{ steps.archive.outputs.archive }}
-          OMNIROUTE_PKGREL: ${{ inputs.pkgrel || '1' }}
+          OMNIROUTE_PKGREL: ${{ env.PKGREL }}
         run: docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -v "$GITHUB_WORKSPACE/dist:/work/dist" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_PKGREL -e OMNIROUTE_BIN_SHA256 -e OMNIROUTE_BIN_SOURCE archlinux:base-devel bash packaging/arch/build-package.sh
       - name: Collect release assets
         env:
@@ -301,6 +313,18 @@ jobs:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           persist-credentials: false
+      - name: Validate pkgrel input
+        env:
+          PKGREL_INPUT: ${{ inputs.pkgrel || '1' }}
+        run: |
+          # workflow_dispatch input reaches shell only through env,
+          # never ${{ }} interpolation in run: (script injection),
+          # and must be an Arch pkgrel before it is baked anywhere.
+          if [[ ! "$PKGREL_INPUT" =~ ^[1-9][0-9]*(\.[0-9]+)?$ ]]; then
+            echo "invalid pkgrel input: $PKGREL_INPUT" >&2
+            exit 1
+          fi
+          echo "PKGREL=$PKGREL_INPUT" >> "$GITHUB_ENV"
       - name: Read and verify package version
         id: version
         shell: bash
@@ -334,7 +358,7 @@ jobs:
         env:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}
           OMNIROUTE_BUILD_ID: ${{ github.sha }}
-          OMNIROUTE_PKGREL: ${{ inputs.pkgrel || '1' }}
+          OMNIROUTE_PKGREL: ${{ env.PKGREL }}
         run: docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_PKGREL -e OMNIROUTE_BUILD_ID archlinux:base-devel bash packaging/arch/build-gui-package.sh
       - name: Collect GUI release assets
         env:
@@ -374,30 +398,50 @@ jobs:
 
   publish-arch-release:
     name: Attach Arch package to GitHub release
-    # Gateway package publishes even if the GUI build fails; the GUI
-    # package is attached when its job succeeded.
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.arch_bin.result == 'success' }}
+    # Publish gate (separate from the merge gate): a release is a
+    # matched gateway+GUI pair or it does not publish. Both jobs
+    # must succeed, both SBOMs must be present, the exact-pin pair
+    # proof must pass on the built packages, and every attested
+    # asset must verify against this repo's workflow before upload.
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.arch_bin.result == 'success' && needs.arch_gui.result == 'success' }}
     needs: [arch_bin, arch_gui]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: omniroute-rust-bin-${{ needs.arch_bin.outputs.pkgver }}-x86_64
           path: dist/release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: needs.arch_gui.result == 'success'
         with:
           name: omniroute-rust-gui-${{ needs.arch_gui.outputs.pkgver }}-x86_64
           path: dist/release
+      - name: Verify pair, SBOMs and provenance before publishing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PKGVER: ${{ needs.arch_bin.outputs.pkgver }}
+        run: |
+          # Both SBOMs are required: a GUI package without its SBOM
+          # must fail here, not publish quietly without one.
+          test -s "dist/release/omniroute-rust-${PKGVER}.cdx.json"
+          test -s "dist/release/omniroute-gui-${PKGVER}.cdx.json"
+          gateway_pkg="$(ls dist/release/omniroute-rust-bin-*.pkg.tar.zst)"
+          gui_pkg="$(ls dist/release/omniroute-rust-gui-*.pkg.tar.zst)"
+          python3 tools/verify_package_pair.py "$gateway_pkg" "$gui_pkg" dist/release
+          # Provenance drill: the published verify command, executed
+          # against the exact assets about to be uploaded, asserting
+          # this repository's workflow as signer.
+          for asset in "$gateway_pkg" "$gui_pkg" dist/release/*.tar.gz dist/release/*.cdx.json; do
+            gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY"
+          done
       - name: Create release and attach packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # Metadata contract: a release without the gateway SBOM
-          # must fail here, not publish quietly without one.
-          ls dist/release/omniroute-rust-*.cdx.json >/dev/null
           assets=(dist/release/* dist/release/.SRCINFO)
           [[ -f dist/release/.SRCINFO.gui ]] && assets+=(dist/release/.SRCINFO.gui)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
@@ -420,13 +464,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - name: Toolchain pins agree (rust-toolchain/CI/Containerfile)
+        run: python3 tools/check_toolchain_pins.py
       - name: SBOM generator fixture tests
         run: python3 tools/test_generate_sbom.py
       - name: Generate SBOMs from both lockfiles
         run: |
           version="$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
           mkdir -p dist/sbom
-          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$version" --output "dist/sbom/omniroute-rust-${version}.cdx.json"
+          python3 tools/generate_sbom.py --lock Cargo.lock --name omniroute-rust --version "$version" --vendored-dir src/server/dashboard_assets/vendor --output "dist/sbom/omniroute-rust-${version}.cdx.json"
           python3 tools/generate_sbom.py --lock src-tauri/Cargo.lock --name omniroute-gui --version "$version" --output "dist/sbom/omniroute-gui-${version}.cdx.json"
           ls -l dist/sbom/
       - name: Upload SBOM artifacts
