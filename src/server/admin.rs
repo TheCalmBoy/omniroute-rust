@@ -470,6 +470,7 @@ fn key_json(k: &crate::server::security::ApiKeyEntry, key_display: &str) -> Valu
         "dailySpentUsd": k.spend_view(crate::server::security::now_ms()).0,
         "weeklySpentUsd": k.spend_view(crate::server::security::now_ms()).1,
         "unpricedRequests": k.unpriced_requests,
+        "unpricedBlocked": k.usage_limit_enabled && (k.daily_usage_limit_usd.is_some_and(|v| v > 0.0) || k.weekly_usage_limit_usd.is_some_and(|v| v > 0.0)),
         // Stored for parity but not implemented: enabling either is a 400,
         // never a silent no-op toggle.
         "chaosModeSupported": false, "allowUsageCommandSupported": false,

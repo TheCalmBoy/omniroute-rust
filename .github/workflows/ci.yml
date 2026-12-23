@@ -9,6 +9,12 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      pkgrel:
+        description: "Arch package release (matched gateway+GUI)"
+        required: false
+        default: "1"
+        type: string
   # Weekly: a CVE disclosed while the repo is quiet must still
   # surface. Only supply_chain runs on schedule (see job ifs).
   schedule:
@@ -224,7 +230,8 @@ jobs:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}
           OMNIROUTE_BIN_SHA256: ${{ steps.archive.outputs.sha256 }}
           OMNIROUTE_BIN_SOURCE: file:///work/dist/${{ steps.archive.outputs.archive }}
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -v "$GITHUB_WORKSPACE/dist:/work/dist" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_BIN_SHA256 -e OMNIROUTE_BIN_SOURCE archlinux:base-devel bash packaging/arch/build-package.sh
+          OMNIROUTE_PKGREL: ${{ inputs.pkgrel || '1' }}
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/work:ro" -v "$GITHUB_WORKSPACE/dist:/work/dist" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_PKGREL -e OMNIROUTE_BIN_SHA256 -e OMNIROUTE_BIN_SOURCE archlinux:base-devel bash packaging/arch/build-package.sh
       - name: Collect release assets
         env:
           PKGVER: ${{ steps.version.outputs.pkgver }}
@@ -289,7 +296,8 @@ jobs:
         env:
           OMNIROUTE_PKGVER: ${{ steps.version.outputs.pkgver }}
           OMNIROUTE_BUILD_ID: ${{ github.sha }}
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_BUILD_ID archlinux:base-devel bash packaging/arch/build-gui-package.sh
+          OMNIROUTE_PKGREL: ${{ inputs.pkgrel || '1' }}
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work -e OMNIROUTE_PKGVER -e OMNIROUTE_PKGREL -e OMNIROUTE_BUILD_ID archlinux:base-devel bash packaging/arch/build-gui-package.sh
       - name: Collect GUI release assets
         env:
           PKGVER: ${{ steps.version.outputs.pkgver }}

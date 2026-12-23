@@ -235,6 +235,13 @@ fn session_key(token: &str) -> String {
     hex(&sha2::Sha256::digest(token.as_bytes()))
 }
 
+fn session_record_binding(record: &DashboardAuth) -> String {
+    use sha2::Digest;
+    hex(&sha2::Sha256::digest(
+        format!("{}:{}", record.salt, record.password_sha256).as_bytes(),
+    ))
+}
+
 fn pbkdf2_hex(password: &str, salt: &str, iterations: u32) -> String {
     let mut key = [0u8; 32];
     ring::pbkdf2::derive(
@@ -428,6 +435,9 @@ pub struct AuthStore {
     pub record: RwLock<DashboardAuth>,
     /// SHA-256(session token) → expiry ms
     pub sessions: dashmap::DashMap<String, u128>,
+    /// Serializes session snapshot+write so a stale persist cannot
+    /// resurrect a logged-out/evicted session after restart.
+    sessions_io: std::sync::Mutex<()>,
     /// true when dashboard login is required (always, post-bootstrap)
     pub login_enabled: bool,
     record_data_dir: Option<std::path::PathBuf>,
@@ -587,10 +597,44 @@ impl AuthStore {
                 "[DASHBOARD] default admin password is \"CHANGEME\" — change it at /dashboard (Settings) or via OMNIROUTE_ADMIN_PASSWORD + restart"
             );
         }
+        let sessions = dashmap::DashMap::new();
+        if !read_only && load_error.is_none() && record_unchanged {
+            if let Ok(text) = std::fs::read_to_string(data_dir.join("dashboard-sessions.json")) {
+                if text.len() <= 64 * 1024 {
+                    if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&text) {
+                        // Bound to the password record: an offline
+                        // reset/env change evicts persisted sessions.
+                        if doc.get("record").and_then(|v| v.as_str())
+                            == Some(session_record_binding(&record).as_str())
+                        {
+                            let now = now_ms();
+                            let cap = now + 7 * 24 * 3600 * 1000;
+                            let mut entries: Vec<(String, u128)> = doc
+                                .get("sessions")
+                                .and_then(|v| v.as_object())
+                                .map(|m| {
+                                    m.iter()
+                                        .filter_map(|(k, v)| {
+                                            v.as_u64().map(|e| (k.clone(), (e as u128).min(cap)))
+                                        })
+                                        .filter(|(_, e)| *e > now)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            entries.sort_by_key(|(_, e)| std::cmp::Reverse(*e));
+                            for (key, expiry) in entries.into_iter().take(64) {
+                                sessions.insert(key, expiry);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Self {
             record: RwLock::new(record),
-            sessions: dashmap::DashMap::new(),
+            sessions,
             login_enabled: true,
+            sessions_io: std::sync::Mutex::new(()),
             record_data_dir: Some(data_dir.to_path_buf()),
             login_lockout: std::sync::Mutex::new(LoginLockout::default()),
             reconfirm_failures: std::sync::Mutex::new((0, 0)),
@@ -706,6 +750,7 @@ impl AuthStore {
                         // not survive it, or a reset would not evict a
                         // hijacked session.
                         self.sessions.clear();
+                        self.persist_sessions();
                         if !rec.is_redacted_placeholder() {
                             // Recovery landed on disk: login is no
                             // longer locked, so the boot-time 503
@@ -792,6 +837,7 @@ impl AuthStore {
         self.clear_load_error();
         self.sessions
             .retain(|token, _| keep_session.is_some_and(|k| session_key(k) == *token));
+        self.persist_sessions();
         Ok(())
     }
 
@@ -1043,11 +1089,43 @@ impl AuthStore {
         let token = format!("sess_{}", random_hex(32));
         let expiry = now + 7 * 24 * 3600 * 1000;
         self.sessions.insert(session_key(&token), expiry);
+        self.persist_sessions();
         token
+    }
+
+    fn persist_sessions(&self) {
+        if self.read_only {
+            return;
+        }
+        let _guard = self.sessions_io.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dir) = &self.record_data_dir {
+            let now = now_ms();
+            self.sessions.retain(|_, exp| *exp > now);
+            let map: std::collections::HashMap<String, u128> = self
+                .sessions
+                .iter()
+                .map(|e| (e.key().clone(), *e.value()))
+                .collect();
+            let record = self.record.read().unwrap_or_else(|e| e.into_inner());
+            let doc = serde_json::json!({
+                "record": session_record_binding(&record),
+                "sessions": map,
+            });
+            if let Err(e) = crate::write_secret_file(
+                &dir.join("dashboard-sessions.json"),
+                &serde_json::to_string(&doc).unwrap_or_default(),
+            ) {
+                // Revocation must not fail silently: a stale file
+                // would resurrect sessions on restart.
+                tracing::error!(error = %e, "failed to persist dashboard sessions; revocation may not survive restart");
+                eprintln!("[DASHBOARD] ERROR: failed to persist dashboard sessions: {e}");
+            }
+        }
     }
 
     pub fn logout(&self, token: &str) {
         self.sessions.remove(&session_key(token));
+        self.persist_sessions();
     }
 
     /// Session valid? O(1): the old retain-every-check made each
@@ -2225,6 +2303,25 @@ mod auth_tests {
         assert!(auth
             .login_retry_after_exempt("127.0.0.1".parse().unwrap(), now, true)
             .is_none());
+    }
+
+    #[test]
+    fn dashboard_session_survives_restart_but_not_logout_or_password_change() {
+        let dir = tempdir().unwrap();
+        let auth = AuthStore::new(dir.path(), Some("pw-one".into()));
+        let token = auth.login("pw-one").unwrap();
+        drop(auth);
+        let auth = AuthStore::new(dir.path(), None);
+        assert!(auth.session_valid(&token), "restart keeps session");
+        auth.logout(&token);
+        drop(auth);
+        let auth = AuthStore::new(dir.path(), None);
+        assert!(!auth.session_valid(&token), "logout persists");
+        let token = auth.login("pw-one").unwrap();
+        auth.change_password("pw-two", None).unwrap();
+        drop(auth);
+        let auth = AuthStore::new(dir.path(), None);
+        assert!(!auth.session_valid(&token), "password change evicts");
     }
 
     #[test]

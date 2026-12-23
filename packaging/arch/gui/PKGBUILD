@@ -19,9 +19,10 @@ license=('MIT')
 # Gateway: versioned virtual 'omniroute' floor, provided by both
 # channels (omniroute-rust in the binary repo, omniroute-rust-bin
 # here), so this GUI installs against either. The floor is the
-# version, not an exact pkgrel, so a gateway downgrade within the
-# same pkgver is not blocked.
-depends=('webkit2gtk-4.1' 'javascriptcoregtk-4.1' 'gtk3' 'glib2' 'cairo'
+# version floor only: the other channel provides omniroute=$pkgver
+# without pkgrel, so an exact dep would make the GUI uninstallable
+# against it. Matched pkgrel is a publishing rule, not a dep.
+depends=('webkit2gtk-4.1' 'gtk3' 'glib2' 'cairo'
          'gdk-pixbuf2' 'libayatana-appindicator' 'dbus' 'libsoup3'
          'gcc-libs' 'glibc' 'hicolor-icon-theme' "omniroute>=$pkgver")
 install=omniroute-rust-gui.install

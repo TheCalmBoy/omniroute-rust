@@ -695,3 +695,28 @@ async fn subscription_dispatch_queues_on_the_egress_throttle() {
     relay_task.abort();
     task.abort();
 }
+
+#[tokio::test]
+async fn oauth_status_shape_is_pinned_for_dashboard() {
+    let (state, _dir, _mock, task) = setup("codex", false).await;
+    let session = state.auth.new_session();
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {session}").parse().unwrap());
+    let response = omniroute_rust::server::oauth_admin::oauth_status(
+        State(state.clone()),
+        headers,
+        Query(std::collections::HashMap::from([("connectionId".to_string(), "account".to_string())])),
+    ).await;
+    assert_eq!(response.status(), 200);
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["connectionId"], "account");
+    assert_eq!(body["provider"], "codex");
+    assert_eq!(body["pending"], false);
+    assert!(body["pendingExpiresAt"].is_null());
+    assert_eq!(body["hasAccessToken"], true);
+    assert_eq!(body["hasRefreshToken"], true);
+    assert!(body.get("tokenExpiresAt").is_some());
+    assert!(body.get("accessToken").is_none(), "never token values");
+    task.abort();
+}
