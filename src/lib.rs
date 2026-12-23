@@ -968,17 +968,6 @@ pub(crate) fn credential_pair_values(
     None
 }
 
-/// The pair's credential name and the first value-field key.
-/// Surfaces that can mask every duplicate slot use
-/// `credential_pair_values`; this form stays for callers that
-/// mask a single slot.
-pub(crate) fn credential_pair(
-    object: &serde_json::Map<String, serde_json::Value>,
-) -> Option<(String, String)> {
-    let (name, mut value_keys) = credential_pair_values(object)?;
-    Some((name, value_keys.remove(0)))
-}
-
 /// Pure shape-metadata leaf under a credential context
 /// (`api_key: {type: "string"}`, `auth: {scheme: "bearer"}`):
 /// only known enum vocabulary is exempt from masking/seeding.
