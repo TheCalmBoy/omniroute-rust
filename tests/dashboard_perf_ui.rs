@@ -17,7 +17,7 @@ fn boot_renders_page_exactly_once() {
         .nth(1)
         .expect("boot sequence exists");
     let ready = boot.find("BOOT_READY = true;").expect("boot flips the gate");
-    let render = boot.find("if (authed) setPage(CURRENT_PAGE);").expect("boot renders");
+    let render = boot.find("if (signedIn) setPage(CURRENT_PAGE);").expect("boot renders");
     assert!(ready < render, "gate flips before the single boot render");
 }
 
