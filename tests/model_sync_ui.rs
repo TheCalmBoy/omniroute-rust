@@ -70,9 +70,9 @@ fn key_and_message_tests_are_distinct_and_models_auto_hide_permanent_only() {
     assert!(PROVIDERS_JS.contains("Test all models (${modelRows.length} shown)"));
     assert!(PROVIDERS_JS.contains("Auto-hide permanently failed"));
     assert!(PROVIDERS_JS.contains("const [autoHideFailed, setAutoHideFailed] = useState(true);"));
-    // Only permanent failures hide; 429/transient/egress/unknown stay.
+    // Only permanent failures hide; rate-limited/transient/egress/unknown stay.
     assert!(PROVIDERS_JS.contains("results[m].failureClass === 'permanent'"));
-    assert!(PROVIDERS_JS.contains("kept visible (429/transient/egress/unknown)"));
+    assert!(PROVIDERS_JS.contains("kept visible (rate-limited/transient/egress/unknown)"));
     assert!(PROVIDERS_JS.contains("failureClass:'unknown'"));
     assert!(PROVIDERS_JS.contains("Undo hide (${mtestRun.hiddenCount})"));
     // One verdict per model, newest wins: a single retest writes into

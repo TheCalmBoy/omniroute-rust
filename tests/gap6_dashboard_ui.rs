@@ -15,9 +15,9 @@ const SETTINGS_JS: &str =
 
 #[test]
 fn locale_migration_does_not_repatch_the_current_value() {
-    // The boot cache is kept forever; migrating 'en' onto a gateway
-    // already at 'en' PATCHed (and audited) on every page load.
-    assert!(APP_JS.contains("want !== (ui.locale || 'en')"));
+    // English-only (D-13): no locale migration remains to re-PATCH
+    // 'en' onto a gateway already at 'en' on every page load.
+    assert!(!APP_JS.contains("ui.locale"));
     assert!(APP_JS.contains("Never PATCH a value the gateway already holds"));
     // Scalar patches suppress no-ops against the cache too.
     assert!(APP_JS.contains("if (!Object.keys(changed).length) return cache;"));
