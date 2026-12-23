@@ -2826,6 +2826,15 @@ pub async fn provider_connections_import(
                     errors.push(serde_json::json!({ "index": i, "error": e.message }));
                     continue;
                 }
+                if let Err(e) = crate::server::admin::free_lane_designation_gate(
+                    &state,
+                    &headers,
+                    before_conn.as_ref(),
+                    &conn,
+                ) {
+                    errors.push(serde_json::json!({ "index": i, "error": e.message }));
+                    continue;
+                }
                 if let Err(e) = crate::server::admin::apply_connection(&state, &mut conn) {
                     errors.push(serde_json::json!({ "index": i, "error": e }));
                     continue;
@@ -3619,8 +3628,11 @@ pub(crate) fn combo_write_gate(
                         == normalized
                 })
                 || state.registry.contains(&normalized)
-                || state.model_aliases.resolve(&normalized).is_some()
-                || state.model_aliases.resolve(&c.name).is_some())
+                // Any spelling alias resolution could claim is
+                // sabotage prevention (combo names route exact-only).
+                || crate::server::admin::spec_spellings(&c.name)
+                    .iter()
+                    .any(|sp| state.model_aliases.resolve(sp).is_some()))
     };
     let touches = before.is_some_and(|c| {
         crate::server::admin::combo_touches_internal(state, c)

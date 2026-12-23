@@ -134,9 +134,10 @@ async fn sync_one(
     // predate an operator edit (a distributed proxy_url, a rotated key),
     // and upserting it whole would silently revert that edit. A row
     // deleted mid-sync stays deleted.
-    let Some(mut updated_conn) = state.provider_connections.get(&conn.id) else {
+    let Some(snapshot) = state.provider_connections.get(&conn.id) else {
         return Ok(models.len());
     };
+    let mut updated_conn = snapshot.clone();
     updated_conn.synced_models = models.clone();
     updated_conn.model_metadata = metadata;
     updated_conn.synced_at_ms = crate::server::security::now_ms();
@@ -145,7 +146,10 @@ async fn sync_one(
     // waiting for a restart or an unrelated dashboard edit.
     crate::server::admin::apply_connection(state, &mut updated_conn)
         .map_err(|e| format!("connection rejected: {e}"))?;
-    state.provider_connections.upsert(updated_conn)?;
+    // Conditional: an operator edit after the reload wins.
+    let _ = state
+        .provider_connections
+        .upsert_if_unchanged(Some(&snapshot), updated_conn)?;
 
     Ok(models.len())
 }

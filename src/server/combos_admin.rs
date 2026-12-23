@@ -897,6 +897,38 @@ impl ComboStore {
         }
     }
 
+    /// Conditional restore for onboarding rollback: replace the
+    /// slot (exact id) only while it still equals `installed`
+    /// (serde equality; `default_model` is skip-serializing and
+    /// ignored). `restore: None` removes it. Returns Ok(true) when
+    /// restored/removed, Ok(false) when skipped because a
+    /// concurrent edit/delete/recreate won — never resurrects or
+    /// clobbers that edit. Atomic under the store write lock.
+    pub fn restore_if_unchanged(
+        &self,
+        installed: &ManagedCombo,
+        restore: Option<ManagedCombo>,
+    ) -> Result<bool, String> {
+        let same = |a: &ManagedCombo, b: &ManagedCombo| {
+            serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+        };
+        Ok(self
+            .mutate(|list| {
+                let position = list.iter().position(|c| c.id == installed.id)?;
+                if !same(&list[position], installed) {
+                    return None;
+                }
+                match restore {
+                    Some(prior) => list[position] = prior,
+                    None => {
+                        list.remove(position);
+                    }
+                }
+                Some(())
+            })?
+            .is_some())
+    }
+
     pub fn remove(&self, id: &str) -> Result<bool, String> {
         Ok(self
             .mutate(|list| {
@@ -1419,6 +1451,62 @@ mod validation_tests {
         let mut same = serde_json::json!({"max_retries": 1, "retries": 1});
         canonicalize_combo_aliases(&mut same).unwrap();
         assert_eq!(same, serde_json::json!({"max_retries": 1}));
+    }
+
+    #[test]
+    fn restore_if_unchanged_never_resurrects_or_clobbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ComboStore::new(dir.path());
+        let prior = store
+            .try_upsert(combo("keep", vec![step("alpha/m")]))
+            .unwrap();
+        let mut merged = prior.clone();
+        merged.targets.push(step("beta/m"));
+        let installed = store.try_upsert(merged).unwrap();
+        // Current == installed: prior restored.
+        assert!(store
+            .restore_if_unchanged(&installed, Some(prior.clone()))
+            .unwrap());
+        assert_eq!(store.get("keep").unwrap().targets.len(), 1);
+        // Operator edit after install: skipped, edit stands.
+        let installed = store
+            .try_upsert({
+                let mut c = prior.clone();
+                c.targets.push(step("beta/m"));
+                c
+            })
+            .unwrap();
+        let mut edited = installed.clone();
+        edited.targets.push(step("gamma/m"));
+        store.try_upsert(edited).unwrap();
+        assert!(!store
+            .restore_if_unchanged(&installed, Some(prior.clone()))
+            .unwrap());
+        assert_eq!(store.get("keep").unwrap().targets.len(), 3, "edit stands");
+        // Operator delete after install: stays deleted.
+        let installed2 = store.get("keep").unwrap();
+        store.remove(&installed2.id).unwrap();
+        assert!(!store
+            .restore_if_unchanged(&installed2, Some(prior.clone()))
+            .unwrap());
+        assert!(store.get("keep").is_none(), "delete stands");
+        // Created combo, current == installed: removed.
+        let created = store
+            .try_upsert(combo("new", vec![step("alpha/m")]))
+            .unwrap();
+        assert!(store.restore_if_unchanged(&created, None).unwrap());
+        assert!(store.get("new").is_none());
+        // Recreate same name, different id: untouched.
+        let created = store
+            .try_upsert(combo("new", vec![step("alpha/m")]))
+            .unwrap();
+        store.remove(&created.id).unwrap();
+        let recreated = store
+            .try_upsert(combo("new", vec![step("beta/m")]))
+            .unwrap();
+        assert_ne!(created.id, recreated.id);
+        assert!(!store.restore_if_unchanged(&created, None).unwrap());
+        assert!(store.get("new").is_some(), "recreated stands");
     }
 
     #[test]

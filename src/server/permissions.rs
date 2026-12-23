@@ -2455,6 +2455,225 @@ mod block339_tests {
     }
 
     #[tokio::test]
+    async fn admin_eli3_items_closed() {
+        let (_dir, mut state, admin_headers, op_headers) = setup();
+        // Grandfathering judged with no env pin and no explicit
+        // settings choice: only an operator-designated enabled row
+        // may turn the lane on.
+        Arc::get_mut(&mut state).unwrap().config.opencode_free_enabled = None;
+        let settings = state.settings();
+        state.refresh_settings(&settings);
+        assert!(!state.free_lane_opt_in().enabled, "lane starts off");
+
+        // 2. Admin cannot mint grandfathering: create designated
+        // (enabled or not), import designated, PATCH designate.
+        for body in [
+            r#"{"id":"fl1","provider":"opencode","freeLaneAccount":true,"enabled":true}"#,
+            r#"{"id":"fl2","provider":"opencode","freeLaneAccount":true,"enabled":false}"#,
+            r#"{"id":"fl3","provider":"opencode","free_lane_account":true,"enabled":true}"#,
+        ] {
+            let resp = crate::server::admin::provider_connections_create(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 403, "admin designate {body}");
+        }
+        assert!(state.provider_connections.get("fl1").is_none());
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"connections":[
+                    {"id":"fl-imp","provider":"opencode","freeLaneAccount":true,"enabled":true},
+                    {"id":"pub-imp","provider":"openai","enabled":true,"apiKey":"pub-key"}
+                ]}"#,
+            ),
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains(r#""imported":1"#),
+            "import partial: {}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(state.provider_connections.get("fl-imp").is_none(), "designated import refused");
+        assert!(state.provider_connections.get("pub-imp").is_some(), "public import lands");
+        let resp = crate::server::admin::provider_connections_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("pub-imp".to_string()),
+            axum::body::Bytes::from(r#"{"freeLaneAccount":true}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "admin patch designate");
+        state.refresh_settings(&settings);
+        assert!(!state.free_lane_opt_in().enabled, "no minted grandfathering");
+
+        // Operator designates (disabled): still off. Admin cannot
+        // enable it or swap its identity; rename stays admin.
+        let resp = crate::server::admin::provider_connections_create(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"id":"fl-op","provider":"opencode","freeLaneAccount":true,"enabled":false,"apiKey":"op-key"}"#,
+            ),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 201, "operator designate disabled");
+        state.refresh_settings(&settings);
+        assert!(!state.free_lane_opt_in().enabled, "disabled designated is not prior use");
+        for body in [r#"{"enabled":true}"#, r#"{"apiKey":"admin-key"}"#] {
+            let resp = crate::server::admin::provider_connections_update(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path("fl-op".to_string()),
+                axum::body::Bytes::from(body),
+            )
+            .await
+            .into_response();
+            assert_eq!(status(resp), 403, "admin designated mutation {body}");
+        }
+        let resp = crate::server::admin::provider_connections_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"name":"renamed"}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "admin rename designated");
+        // Import over the designated id with a new key: refused.
+        let resp = crate::server::dashboard::provider_connections_import(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(
+                r#"{"connections":[{"id":"fl-op","provider":"opencode","freeLaneAccount":true,"enabled":true,"apiKey":"admin-key"}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status(resp), 200);
+        let row = state.provider_connections.get("fl-op").unwrap();
+        assert!(!row.enabled && row.api_key.as_deref() == Some("op-key"), "import identity refused");
+
+        // Operator enables: grandfathered. Admin identity swap and
+        // delete stay operator; disable is admin tightening.
+        let resp = crate::server::admin::provider_connections_update(
+            State(state.clone()),
+            op_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"enabled":true}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "operator enable designated");
+        state.refresh_settings(&settings);
+        assert_eq!(state.free_lane_opt_in().source, "grandfathered");
+        let resp = crate::server::admin::provider_connections_delete(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 403, "admin delete designated");
+        let resp = crate::server::admin::provider_connections_update(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("fl-op".to_string()),
+            axum::body::Bytes::from(r#"{"enabled":false}"#),
+        )
+        .await
+        .into_response();
+        assert_eq!(status(resp), 200, "admin disable designated");
+        state.refresh_settings(&settings);
+        assert!(!state.free_lane_opt_in().enabled, "disable ends grandfathering");
+
+        // 3. Suffixed/weighted alias keys resolve in the gate.
+        for body in [
+            r#"{"alias":"b[1m]","target":"ollama/llama-local"}"#,
+            r#"{"alias":"w=2","target":"ollama/llama-local"}"#,
+            r#"{"alias":"pub[1m]","target":"openai/gpt-5"}"#,
+        ] {
+            let resp = crate::server::model_aliases::aliases_put(
+                State(state.clone()),
+                op_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert!((200..300).contains(&status(resp)), "operator alias {body}");
+        }
+        for body in [
+            r#"{"alias":"a","target":"b[1m]"}"#,
+            r#"{"alias":"a2","target":"w=2"}"#,
+        ] {
+            let resp = crate::server::model_aliases::aliases_put(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "admin suffixed chain {body}");
+        }
+        let resp = crate::server::model_aliases::aliases_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"alias":"a4","target":"pub[1m]"}"#),
+        )
+        .await;
+        assert!((200..300).contains(&status(resp)), "public suffixed chain admin ok");
+
+        // Declared-model combo claim + non-numeric weight member.
+        for body in [
+            r#"{"name":"decl","models":["fast-local"],"providers":["ollama/llama-local"]}"#,
+            r#"{"name":"x","providers":["ollama/llama-local"]}"#,
+            r#"{"name":"shared","providers":["ollama/llama-local"]}"#,
+        ] {
+            let resp = crate::server::dashboard::combos_upsert(
+                State(state.clone()),
+                op_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert!((200..300).contains(&status(resp)), "operator combo {body}");
+        }
+        let resp = crate::server::model_aliases::aliases_put(
+            State(state.clone()),
+            op_headers.clone(),
+            axum::body::Bytes::from(r#"{"alias":"shared","target":"openai/gpt-5"}"#),
+        )
+        .await;
+        assert!((200..300).contains(&status(resp)));
+        let resp = crate::server::model_aliases::aliases_put(
+            State(state.clone()),
+            admin_headers.clone(),
+            axum::body::Bytes::from(r#"{"alias":"a3","target":"fast-local"}"#),
+        )
+        .await;
+        assert_eq!(status(resp), 403, "admin declared-model alias");
+        for body in [
+            r#"{"name":"pubdecl","providers":["fast-local"]}"#,
+            r#"{"name":"pubx","providers":["x=abc"]}"#,
+            r#"{"name":"pubs1","providers":["shared","openai/gpt-5"]}"#,
+            r#"{"name":"pubs2","providers":["openai/gpt-5","shared"]}"#,
+        ] {
+            let resp = crate::server::dashboard::combos_upsert(
+                State(state.clone()),
+                admin_headers.clone(),
+                axum::body::Bytes::from(body),
+            )
+            .await;
+            assert_eq!(status(resp), 403, "admin combo claim {body}");
+        }
+    }
+
+    #[tokio::test]
     async fn admin_replace_unchanged_freeze_refused() {
         let (dir, state, admin_headers, _op_headers) = setup();
         let store = crate::server::settings_store::SettingsStore::new(dir.path());

@@ -76,6 +76,43 @@ pub(crate) fn normalize_model_spec(spec: &str) -> String {
     }
 }
 
+/// Every spelling routing can judge a spec by. The combo router
+/// resolves aliases on the exact raw string, `parse_model` resolves
+/// after stripping the context suffix, combo member expansion
+/// strips any `=suffix` (numeric or not) for combo/auto reference,
+/// and the gate's own identity strips suffix+numeric weight. An
+/// alias keyed `b[1m]` or `b=2` is invisible to a gate that only
+/// looks up the normalized spelling, so alias/combo/declared-model
+/// lookups run over all of these. Combo members do not actually
+/// alias-resolve, so this over-approximates there — accepted
+/// sabotage prevention, safe direction.
+pub(crate) fn spec_spellings(spec: &str) -> Vec<String> {
+    let raw = spec.trim().to_string();
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |v: String| {
+        let v = v.trim().to_string();
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    push(raw.clone());
+    if let Some(bare) = raw.strip_prefix("combo/") {
+        push(bare.to_string());
+    }
+    push(crate::model::strip_context_window_suffix(&raw).0);
+    if let Some((head, _)) = raw.rsplit_once('=') {
+        if !head.trim().is_empty() {
+            push(head.to_string());
+            push(crate::model::strip_context_window_suffix(head).0);
+        }
+    }
+    push(normalize_model_spec(&raw));
+    let bare = spec_bare(&raw);
+    push(bare.clone());
+    push(normalize_model_spec(&bare));
+    out
+}
+
 // ── auth ────────────────────────────────────────────────────────────────
 
 /// `; Secure` when the request reached us over HTTPS through a trusted
@@ -1861,63 +1898,78 @@ fn model_spec_touches_internal_seen(
     spec: &str,
     seen: &mut Vec<String>,
 ) -> bool {
-    let normalized = normalize_model_spec(spec);
-    let spec = normalized.as_str();
-    if spec.is_empty() || seen.iter().any(|s| s == spec) {
+    // Seen is keyed by the raw spelling, tagged by kind: the same
+    // normalized name can be a public alias key and an internal
+    // combo name, and each identity must be judged on its own.
+    let raw = spec.trim().to_string();
+    let seen_key = format!("spec:{raw}");
+    if raw.is_empty() || seen.iter().any(|s| s == &seen_key) {
         return false;
     }
-    seen.push(spec.to_string());
-    // Alias chain first: an alias naming an internal target, or an
-    // alias key shadowing an internal provider/model spelling.
-    if let Some(resolved) = state.model_aliases.resolve(spec) {
-        if model_spec_touches_internal_seen(state, &resolved, seen) {
-            return true;
-        }
-    }
-    let bare_owned = spec_bare(spec);
-    let bare = bare_owned.as_str();
-    if (bare == "auto" || bare.starts_with("auto/") || spec.trim().starts_with("search/"))
-        && any_internal_connection(state)
-    {
-        return true;
-    }
-    if bare != spec && state.model_aliases.resolve(bare).is_some() {
-        if let Some(resolved) = state.model_aliases.resolve(bare) {
+    seen.push(seen_key);
+    let normalized = normalize_model_spec(&raw);
+    let spec = normalized.as_str();
+    let spellings = spec_spellings(&raw);
+    // Alias chain first, on every spelling routing resolves: the
+    // exact raw key (`b[1m]`, `b=2`), the suffix-stripped key
+    // parse_model uses, and the normalized key.
+    for spelling in &spellings {
+        if let Some(resolved) = state.model_aliases.resolve(spelling) {
             if model_spec_touches_internal_seen(state, &resolved, seen) {
                 return true;
             }
         }
     }
-    // Nested combo by name (managed wins, config fallback), whether
-    // spelled bare or combo/<name>.
-    let combo_name = bare;
-    if let Some(combo) = state
-        .combos
-        .list()
-        .into_iter()
-        .find(|c| normalize_model_spec(&c.name) == combo_name)
+    let bare_owned = spec_bare(spec);
+    let bare = bare_owned.as_str();
+    if (bare == "auto" || bare.starts_with("auto/") || raw.starts_with("search/"))
+        && any_internal_connection(state)
     {
-        if combo_touches_internal_seen(state, &combo, seen) {
+        return true;
+    }
+    // Nested combo by name (managed wins, config fallback), whether
+    // spelled bare or combo/<name>, with any `=suffix` member
+    // expansion would strip. A combo also claims a request naming
+    // a model it declares (`models`, or a provider spec's model),
+    // so declared identities are judged too.
+    let combo_name = bare;
+    let declares = |models: &[String], providers: &[String]| {
+        models.iter().any(|m| spellings.iter().any(|sp| sp == m))
+            || providers.iter().any(|spec| {
+                crate::router::combo::parse_provider_spec(spec)
+                    .1
+                    .is_some_and(|m| spellings.iter().any(|sp| sp == &m))
+            })
+    };
+    for combo in state.combos.list() {
+        let named = spellings
+            .iter()
+            .any(|sp| normalize_model_spec(&combo.name) == normalize_model_spec(sp))
+            || normalize_model_spec(&combo.name) == combo_name;
+        if (named || declares(&combo.models, &combo.providers))
+            && combo_touches_internal_seen(state, &combo, seen)
+        {
             return true;
         }
     }
-    if let Some(combo) = state
-        .config
-        .combos
-        .iter()
-        .find(|c| normalize_model_spec(&c.name) == combo_name)
-    {
-        let specs = combo
-            .providers
+    for combo in &state.config.combos {
+        let named = spellings
             .iter()
-            .chain(combo.models.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        if specs
-            .iter()
-            .any(|s| model_spec_touches_internal_seen(state, s, seen))
-        {
-            return true;
+            .any(|sp| normalize_model_spec(&combo.name) == normalize_model_spec(sp))
+            || normalize_model_spec(&combo.name) == combo_name;
+        if named || declares(&combo.models, &combo.providers) {
+            let specs = combo
+                .providers
+                .iter()
+                .chain(combo.models.iter())
+                .cloned()
+                .collect::<Vec<_>>();
+            if specs
+                .iter()
+                .any(|s| model_spec_touches_internal_seen(state, s, seen))
+            {
+                return true;
+            }
         }
     }
     if internal_provider_touched(state, &spec_head(spec)) {
@@ -1977,7 +2029,7 @@ fn combo_touches_internal_seen(
     combo: &crate::server::combos_admin::ManagedCombo,
     seen: &mut Vec<String>,
 ) -> bool {
-    let combo_name = normalize_model_spec(&combo.name);
+    let combo_name = format!("combo:{}:{}", combo.id, combo.name);
     if seen.iter().any(|s| s == &combo_name) {
         return false;
     }
@@ -2014,7 +2066,11 @@ pub(crate) fn combo_name_referenced_by_internal(
     let name = name_owned.as_str();
     let references = |spec: &str| {
         let bare = spec_bare(spec);
-        bare == name || spec_head(spec) == name && !bare.contains('/')
+        bare == name
+            || spec_head(spec) == name && !bare.contains('/')
+            || spec_spellings(spec)
+                .iter()
+                .any(|sp| normalize_model_spec(sp) == name || sp == name)
     };
     state.combos.list().iter().any(|other| {
         other.id != exclude_id
@@ -2066,6 +2122,50 @@ pub(crate) fn internal_routing_gate(
 /// leaked admin key must not sabotage the operator's local provider
 /// inside the boundary the arming gate draws. A byte-identical
 /// no-op round-trip stays allowed.
+/// Free-lane designation is operator consent, not admin automation.
+/// An enabled designated account counts as prior use and grandfathers
+/// the built-in lane on at the next settings refresh or restart, so
+/// designating a row, enabling a designated row, or mutating the
+/// identity (provider/key/endpoint/proxy/oauth) of a designated row
+/// requires an operator session or the master key — even when the
+/// lane is already explicitly opted in. Disabling, undesignating,
+/// renaming and no-op round-trips stay admin-automatable.
+#[allow(clippy::result_large_err)]
+pub(crate) fn free_lane_designation_gate(
+    state: &Arc<AppState>,
+    headers: &HeaderMap,
+    before: Option<&ProviderConnection>,
+    after: &ProviderConnection,
+) -> Result<(), crate::errors::ApiError> {
+    let was_designated = before.is_some_and(|b| b.free_lane_account);
+    let designates = after.free_lane_account && !was_designated;
+    let enables_designated = after.free_lane_account
+        && after.enabled
+        && !before.is_some_and(|b| b.free_lane_account && b.enabled);
+    let identity_mutated = was_designated
+        && after.free_lane_account
+        && before.is_some_and(|b| {
+            b.provider != after.provider
+                || b.api_key != after.api_key
+                || b.base_url != after.base_url
+                || b.proxy_url != after.proxy_url
+                || b.account_id != after.account_id
+                || b.custom_kind != after.custom_kind
+                || b.api_type != after.api_type
+                || b.chat_path != after.chat_path
+                || serde_json::to_value(&b.oauth).ok()
+                    != serde_json::to_value(&after.oauth).ok()
+        });
+    if designates || enables_designated || identity_mutated {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "designating, enabling or retargeting a free-lane account",
+        )?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::result_large_err)]
 pub(crate) fn internal_arming_gate(
     state: &Arc<AppState>,
@@ -2404,6 +2504,9 @@ pub async fn provider_connections_create(
     if let Err(e) = internal_arming_gate(&state, &headers, before_conn.as_ref(), &conn) {
         return e.into();
     }
+    if let Err(e) = free_lane_designation_gate(&state, &headers, before_conn.as_ref(), &conn) {
+        return e.into();
+    }
     if let Some(base) = conn.base_url.clone() {
         if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
             &base,
@@ -2443,6 +2546,9 @@ pub async fn provider_connections_create(
     let _gate = gate_apply_lock();
     let before_now = state.provider_connections.get(&conn.id);
     if let Err(e) = internal_arming_gate(&state, &headers, before_now.as_ref(), &conn) {
+        return e.into();
+    }
+    if let Err(e) = free_lane_designation_gate(&state, &headers, before_now.as_ref(), &conn) {
         return e.into();
     }
     match state.provider_connections.insert_new(conn.clone()) {
@@ -2723,6 +2829,9 @@ pub async fn provider_connections_update(
     if let Err(e) = internal_arming_gate(&state, &headers, Some(&before), &conn) {
         return e.into();
     }
+    if let Err(e) = free_lane_designation_gate(&state, &headers, Some(&before), &conn) {
+        return e.into();
+    }
     if let Some(base) = conn.base_url.clone() {
         if let Err(e) = crate::server::providers_admin::validate_base_url_resolved(
             &base,
@@ -2762,6 +2871,9 @@ pub async fn provider_connections_update(
     // silently overwritten by this stale merge.
     let _gate = gate_apply_lock();
     if let Err(e) = internal_arming_gate(&state, &headers, Some(&before), &conn) {
+        return e.into();
+    }
+    if let Err(e) = free_lane_designation_gate(&state, &headers, Some(&before), &conn) {
         return e.into();
     }
     match state
@@ -3685,6 +3797,18 @@ pub async fn provider_connections_delete(
     };
     if let Err(e) = internal_connection_mutation_gate(&state, &headers, &conn) {
         return e.into();
+    }
+    // Deleting a designated free-lane account destroys the
+    // operator's lane account and its grandfathering; disabling is
+    // the admin-automatable tightening, delete is operator-tier.
+    if conn.free_lane_account {
+        if let Err(e) = crate::server::auth::require_not_admin_key(
+            &state,
+            &headers,
+            "deleting a free-lane account",
+        ) {
+            return e.into();
+        }
     }
     // Drop the account pin first: a dangling pin would silently arm
     // egress for whatever later reuses this id, and a clear failure
@@ -5764,7 +5888,7 @@ pub async fn provider_connections_sync_models(
         )
             .into_response();
     };
-    conn = reloaded;
+    conn = reloaded.clone();
     conn.synced_models = models.clone();
     conn.model_metadata = metadata.clone();
     conn.synced_at_ms = crate::server::security::now_ms();
@@ -5772,7 +5896,17 @@ pub async fn provider_connections_sync_models(
     // the provider; replicate so routing sees the same list on each.
     let provider = conn.provider.clone();
     let synced_at = conn.synced_at_ms;
-    let mut persist_err = state.provider_connections.upsert(conn).err();
+    // Conditional write: an operator edit landing after the reload
+    // (disable, undesignate, retarget) must not be resurrected by
+    // this sync's stale clone.
+    let mut persist_err = match state
+        .provider_connections
+        .upsert_if_unchanged(Some(&reloaded), conn)
+    {
+        Ok(true) => None,
+        Ok(false) => Some("connection changed during sync; retry".to_string()),
+        Err(e) => Some(e),
+    };
     if persist_err.is_none() {
         let admin_key = crate::server::auth::is_admin_key_credential(&state, &headers);
         for mut sibling in state.provider_connections.all_unmasked() {
@@ -5783,12 +5917,20 @@ pub async fn provider_connections_sync_models(
                 // twin must not rewrite an internal sibling.
                 && !(admin_key && connection_dial_is_internal(&state, &sibling))
             {
+                let snapshot = sibling.clone();
                 sibling.synced_models = models.clone();
                 sibling.model_metadata = metadata.clone();
                 sibling.synced_at_ms = synced_at;
-                if let Err(e) = state.provider_connections.upsert(sibling) {
-                    persist_err = Some(e);
-                    break;
+                match state
+                    .provider_connections
+                    .upsert_if_unchanged(Some(&snapshot), sibling)
+                {
+                    // Operator edit won the race: skip, never resurrect.
+                    Ok(_) => {}
+                    Err(e) => {
+                        persist_err = Some(e);
+                        break;
+                    }
                 }
             }
         }

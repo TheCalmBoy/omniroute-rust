@@ -265,10 +265,20 @@ pub async fn aliases_put(
                 || after.is_some_and(|t| {
                     crate::server::admin::model_spec_touches_internal(&state, t)
                 })
+                // Referrers judged on every spelling, against the
+                // pre-batch map: a batch that simultaneously
+                // retargets an internal alias to public and points
+                // at it still 403s for admin (sabotage prevention,
+                // deliberate over-gate; operator can split it).
                 || current.iter().any(|(other_alias, other_target)| {
                     other_alias != alias
-                        && (crate::server::admin::normalize_model_spec(other_target)
-                            == crate::server::admin::normalize_model_spec(alias)
+                        && (crate::server::admin::spec_spellings(other_target)
+                            .iter()
+                            .any(|sp| {
+                                crate::server::admin::spec_spellings(alias)
+                                    .iter()
+                                    .any(|a| a == sp)
+                            })
                             || crate::server::admin::model_spec_touches_internal(
                                 &state,
                                 other_target,
