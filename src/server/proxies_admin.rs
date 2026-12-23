@@ -175,6 +175,7 @@ fn probe_error_shape(content_type: Option<&str>, body: &[u8]) -> Option<&'static
 /// the derived `probe_state` is `stale`: a success from long ago is history,
 /// not evidence the exit works now.
 pub const PROBE_OK_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+const PROBE_REFUSED: &str = "probe refused by permission gate";
 
 /// The chain can only do what one HTTP client can do. Stated in the
 /// `/v1/proxies/upstream` response instead of being implied.
@@ -1373,6 +1374,25 @@ impl ProxyStore {
         connect_timeout_ms: u64,
         request_timeout_ms: u64,
     ) -> Result<ProbeOutcome, String> {
+        self.probe_checked(id, probe_url, connect_timeout_ms, request_timeout_ms, |_, _| {
+            true
+        })
+        .await
+    }
+
+    /// [`Self::probe`] with an execution-time permission re-gate:
+    /// `check` judges the snapshot record and chain hop actually
+    /// about to dial, immediately before each dial, so a concurrent
+    /// edit/designation between the handler's gate and the probe
+    /// cannot slip designated credentials past it.
+    pub async fn probe_checked(
+        &self,
+        id: &str,
+        probe_url: &str,
+        connect_timeout_ms: u64,
+        request_timeout_ms: u64,
+        check: impl Fn(&Proxy, Option<&Proxy>) -> bool,
+    ) -> Result<ProbeOutcome, String> {
         let file = self.snapshot();
         let proxy = file
             .get(id)
@@ -1512,6 +1532,9 @@ impl ProxyStore {
             Err(error) => return Err(error),
         };
 
+        if !check(&proxy, chain_hop.as_ref()) {
+            return Err(PROBE_REFUSED.to_string());
+        }
         let (result, latency_ms) = self
             .dial_probe(&plan, probe_url, connect_timeout_ms, request_timeout_ms)
             .await?;
@@ -1542,6 +1565,9 @@ impl ProxyStore {
                     .as_ref()
                     .map(|record| sanitize_credentialled_name(&record.id))
                     .unwrap_or_default();
+                if !check(&proxy, None) {
+                    return Err(PROBE_REFUSED.to_string());
+                }
                 match self
                     .dial_probe(
                         &alone_plan,
@@ -2361,35 +2387,209 @@ fn proxy_affects_designated(state: &Arc<crate::server::AppState>, proxy_id: &str
         })
 }
 
+fn percent_decoded(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Canonical identity of one proxy dial for equality judgement:
+/// host, effective port, and decoded credentials. Scheme and path
+/// are not identity: a dual-protocol exit accepts http/https/socks
+/// spellings of the same endpoint+credentials, and a tunnel path
+/// is ignored on the wire, so including either is a bypass. Two
+/// spellings of the same exit (`http://user:pass@host:3128` vs
+/// the `Url::to_string` form with its trailing slash, host case,
+/// a default port spelled out, percent-encoded credentials,
+/// structured vs embedded credentials, `socks5` vs `socks5h`)
+/// must judge identical, or an unassigned twin record dials the
+/// designated account's stored credentials to a caller-chosen URL.
+fn normalized_proxy_identity(
+    raw: &str,
+) -> Option<(String, Option<u16>, String, Option<String>)> {
+    let parsed = reqwest::Url::parse(raw.trim()).ok()?;
+    let host = canonical_proxy_host(parsed.host_str()?);
+    let port = parsed.port().or(match parsed.scheme() {
+        "http" => Some(80),
+        "https" => Some(443),
+        "socks5" | "socks5h" => Some(1080),
+        _ => None,
+    });
+    Some((
+        host,
+        port,
+        percent_decoded(parsed.username()),
+        parsed
+            .password()
+            .map(percent_decoded)
+            .filter(|password| !password.is_empty()),
+    ))
+}
+
+/// Host canonicalization the `url` crate only applies to special
+/// schemes: socks hosts stay opaque there, so reparse through an
+/// http URL to get IDNA/punycode and IPv4-form normalization for
+/// every scheme.
+fn canonical_proxy_host(host: &str) -> String {
+    let decoded = percent_decoded(host.trim().trim_end_matches('.'));
+    if decoded.starts_with('[') {
+        return decoded.to_ascii_lowercase();
+    }
+    reqwest::Url::parse(&format!("http://{decoded}/"))
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_string))
+        .unwrap_or_else(|| decoded.to_ascii_lowercase())
+}
+
+fn same_proxy_identity(a: &str, b: &str) -> bool {
+    match (normalized_proxy_identity(a), normalized_proxy_identity(b)) {
+        (Some(left), Some(right)) => left == right,
+        _ => a.trim().trim_end_matches('/') == b.trim().trim_end_matches('/'),
+    }
+}
+
+/// Every egress identity whose stored credentials an admin key
+/// must not spend: designated rows' direct pins and the dial of
+/// every record serving a designated row (account pin, provider
+/// assignment, global chain), plus the operator's settings egress
+/// fallback, enabled pool roster entries, and configured
+/// free-lane pool exits — those last three unconditionally, since
+/// their credentials are the operator's whether or not a
+/// designated row currently exists.
+fn protected_proxy_identities(state: &Arc<crate::state::AppState>) -> Vec<String> {
+    let conns = state.provider_connections.all_unmasked();
+    let designated: Vec<_> = conns.iter().filter(|conn| conn.free_lane_account).collect();
+    let mut identities: Vec<String> = designated
+        .iter()
+        .filter_map(|conn| conn.proxy_url.clone())
+        .collect();
+    if !designated.is_empty() {
+        let mut serving_ids: Vec<String> = Vec::new();
+        for (conn_id, proxy_id) in state.proxies.account_assignments() {
+            if designated.iter().any(|conn| conn.id == conn_id) {
+                serving_ids.push(proxy_id);
+            }
+        }
+        for (provider, proxy_id) in state.proxies.provider_assignments() {
+            if designated.iter().any(|conn| conn.provider == provider) {
+                serving_ids.push(proxy_id);
+            }
+        }
+        if let Some(chain_id) = state.proxies.upstream().proxy_id {
+            serving_ids.push(chain_id);
+        }
+        for proxy_id in serving_ids {
+            if let Some(record) = state.proxies.get(&proxy_id) {
+                identities.push(record.dial_url().unwrap_or_else(|_| record.url.clone()));
+            }
+        }
+    }
+    if let Some(egress) = state.settings().effective_egress_proxy_url() {
+        identities.push(egress.to_string());
+    }
+    if let Ok(pool) = state.proxy_pool.read() {
+        identities.extend(
+            pool.entries()
+                .iter()
+                .filter(|entry| entry.enabled)
+                .map(|entry| entry.url.clone()),
+        );
+    }
+    identities.extend(state.config.opencode_free_proxy_pool.iter().cloned());
+    identities.retain(|identity| !identity.trim().is_empty());
+    identities
+}
+
+/// Whether this dial spends a protected egress identity. An
+/// unparsable protected identity fails closed: it cannot be
+/// proven distinct from the dial, and a legacy/imported pin may
+/// still dial through another parser.
+fn proxy_dial_is_protected(state: &Arc<crate::state::AppState>, dial: &str) -> bool {
+    protected_proxy_identities(state).iter().any(|identity| {
+        normalized_proxy_identity(identity).is_none() || same_proxy_identity(identity, dial)
+    })
+}
+
 /// Whether testing this proxy dials an egress identity serving a
 /// designated free-lane account: the record itself (account pin,
-/// provider assignment, global chain, or a designated row's direct
-/// `proxy_url` pin spelling this record's dial URL), or the chain
-/// hop the probe composes underneath it. Testing dials stored proxy
-/// credentials to a caller-chosen URL and installs liveness state,
-/// so it is operator-tier exactly like editing the record.
+/// provider assignment, global chain), a designated row's direct
+/// `proxy_url` pin, the settings egress fallback, an enabled pool
+/// roster entry, or a configured free-lane pool exit spelling the
+/// same normalized dial as this record — or the chain hop the
+/// probe composes underneath it, judged the same way. Testing
+/// dials stored proxy credentials to a caller-chosen URL and
+/// installs liveness state, so it is operator-tier exactly like
+/// editing the record.
 fn proxy_test_affects_designated(
     state: &Arc<crate::state::AppState>,
     proxy_id: &str,
     dial: &str,
+    chain_dial: Option<&str>,
 ) -> bool {
     if proxy_affects_designated(state, proxy_id) {
         return true;
     }
-    if state
-        .provider_connections
-        .all_unmasked()
-        .iter()
-        .any(|conn| conn.free_lane_account && conn.proxy_url.as_deref() == Some(dial))
-    {
+    if proxy_dial_is_protected(state, dial) {
         return true;
     }
     let chain = state.proxies.upstream();
-    chain.enabled
+    if chain.enabled
         && chain
             .proxy_id
             .as_deref()
             .is_some_and(|chain_id| chain_id != proxy_id && proxy_affects_designated(state, chain_id))
+    {
+        return true;
+    }
+    chain_dial.is_some_and(|chain_dial| proxy_dial_is_protected(state, chain_dial))
+}
+
+/// Copying a protected egress identity onto another connection,
+/// provider, or the global chain spends the designated/operator
+/// credentials just like testing it, so a changed assignment of
+/// such a record is operator-tier. An unchanged assignment stays
+/// allowed: the operator already placed it.
+#[allow(clippy::result_large_err)]
+fn protected_assignment_gate(
+    state: &Arc<crate::server::AppState>,
+    headers: &axum::http::HeaderMap,
+    proxy_id: Option<&str>,
+    current: Option<&str>,
+) -> Result<(), crate::errors::ApiError> {
+    let Some(id) = proxy_id else { return Ok(()) };
+    if current == Some(id) {
+        return Ok(());
+    }
+    let protected = proxy_affects_designated(state, id)
+        || state
+            .proxies
+            .get(id)
+            .is_some_and(|record| {
+                proxy_dial_is_protected(
+                    state,
+                    &record.dial_url().unwrap_or_else(|_| record.url.clone()),
+                )
+            });
+    if protected {
+        crate::server::auth::require_not_admin_key(
+            state,
+            headers,
+            "assigning a pool proxy serving a free-lane account",
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)]
@@ -2597,6 +2797,20 @@ pub async fn proxies_distribute(
                     state.audit(
                         "proxy.distribute",
                         "free-lane connection refused for admin key",
+                        false,
+                    );
+                    return e.into();
+                }
+            }
+            if proxy_dial_is_protected(&state, &assignment.dial_url) {
+                if let Err(e) = crate::server::auth::require_not_admin_key(
+                    &state,
+                    &headers,
+                    "assigning a pool proxy serving a free-lane account",
+                ) {
+                    state.audit(
+                        "proxy.distribute",
+                        "protected proxy refused for admin key",
                         false,
                     );
                     return e.into();
@@ -2906,7 +3120,7 @@ pub async fn proxies_test(
             return e.into();
         }
     }
-    if proxy_test_affects_designated(&state, &id, &dial) {
+    if proxy_test_affects_designated(&state, &id, &dial, chain_dial.as_deref()) {
         if let Err(e) = crate::server::auth::require_not_admin_key(
             &state,
             &headers,
@@ -2915,17 +3129,60 @@ pub async fn proxies_test(
             return e.into();
         }
     }
+    let check_state = state.clone();
+    let check_headers = headers.clone();
+    let check_id = id.clone();
+    let check_probe_url = probe_url.clone();
     match state
         .proxies
-        .probe(
+        .probe_checked(
             &id,
             &probe_url,
             state.config.connect_timeout_ms,
             state.config.request_timeout_ms,
+            move |record, chain_hop| {
+                let dial = record.dial_url().unwrap_or_else(|_| record.url.clone());
+                let chain_dial = chain_hop
+                    .map(|hop| hop.dial_url().unwrap_or_else(|_| hop.url.clone()));
+                let mut targets = vec![dial.as_str(), check_probe_url.as_str()];
+                if let Some(chain_dial) = &chain_dial {
+                    targets.push(chain_dial.as_str());
+                }
+                targets.iter().all(|target| {
+                    crate::server::admin::internal_dial_gate(
+                        &check_state,
+                        &check_headers,
+                        true,
+                        Some(target),
+                        "testing an internal pool proxy",
+                    )
+                    .is_ok()
+                }) && (!proxy_test_affects_designated(
+                    &check_state,
+                    &check_id,
+                    &dial,
+                    chain_dial.as_deref(),
+                ) || crate::server::auth::require_not_admin_key(
+                    &check_state,
+                    &check_headers,
+                    "testing a pool proxy serving a free-lane account",
+                )
+                .is_ok())
+            },
         )
         .await
     {
         Ok(outcome) => (axum::http::StatusCode::OK, Json(outcome)).into_response(),
+        Err(error) if error == PROBE_REFUSED => {
+            match crate::server::auth::require_not_admin_key(
+                &state,
+                &headers,
+                "testing a pool proxy serving a free-lane account",
+            ) {
+                Err(e) => e.into(),
+                Ok(()) => bad_request(error),
+            }
+        }
         Err(error) => bad_request(error),
     }
 }
@@ -2967,6 +3224,11 @@ pub async fn upstream_put(
         let next = if chain.enabled { chain.proxy_id.as_deref() } else { None };
         if chain.enabled {
             if let Err(e) = pool_assignment_gate(&state, &headers, chain.proxy_id.as_deref(), cur) {
+                return e.into();
+            }
+            if let Err(e) =
+                protected_assignment_gate(&state, &headers, chain.proxy_id.as_deref(), cur)
+            {
                 return e.into();
             }
         }
@@ -3067,6 +3329,12 @@ pub async fn provider_proxy_put(
         },
     };
     if let Err(e) = pool_assignment_gate(
+        &state, &headers, proxy_id.as_deref(),
+        state.proxies.provider_proxy(&provider).as_deref(),
+    ) {
+        return e.into();
+    }
+    if let Err(e) = protected_assignment_gate(
         &state, &headers, proxy_id.as_deref(),
         state.proxies.provider_proxy(&provider).as_deref(),
     ) {
@@ -3224,6 +3492,12 @@ pub async fn account_proxy_put(
         }
     }
     if let Err(e) = pool_assignment_gate(
+        &state, &headers, proxy_id.as_deref(),
+        state.proxies.account_proxy(&connection_id).as_deref(),
+    ) {
+        return e.into();
+    }
+    if let Err(e) = protected_assignment_gate(
         &state, &headers, proxy_id.as_deref(),
         state.proxies.account_proxy(&connection_id).as_deref(),
     ) {
@@ -4530,6 +4804,156 @@ mod store_tests {
             Path("proxy-des".to_string()),
             axum::body::Bytes::from(
                 serde_json::json!({"url": "https://example.com/"}).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn admin_key_cannot_test_unassigned_twin_of_designated_or_settings_egress() {
+        // Identity is the normalized dial, not the exact string: a
+        // designated direct pin without trailing slash, and the
+        // settings egress fallback, both judge identical to an
+        // unassigned twin record spelling the same exit differently.
+        assert!(same_proxy_identity(
+            "http://user:pass@proxy.example.com:3128",
+            "http://user:pass@PROXY.example.com:3128/"
+        ));
+        assert!(same_proxy_identity(
+            "http://user:p%40ss@proxy.example.com",
+            "http://user:p@ss@proxy.example.com:80/"
+        ));
+        assert!(same_proxy_identity(
+            "socks5h://user:pass@proxy.example.com:1080",
+            "socks5://user:pass@proxy.example.com:1080/"
+        ));
+        assert!(!same_proxy_identity(
+            "http://user:pass@proxy.example.com:3128",
+            "http://user:other@proxy.example.com:3128/"
+        ));
+        // Scheme and tunnel path are not identity on the wire.
+        assert!(same_proxy_identity(
+            "http://user:pass@proxy.example.com:3128",
+            "socks5://user:pass@proxy.example.com:3128/anything?x=1"
+        ));
+        assert!(same_proxy_identity(
+            "http://user@proxy.example.com:3128",
+            "http://user:@proxy.example.com:3128/"
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(crate::state::AppState::for_tests(
+            Vec::new(),
+            Some(dir.path().to_path_buf()),
+        ));
+        let admin = state
+            .api_keys
+            .try_create("automation", "admin", None, vec![], vec![], false, false, false, None, None, false, None)
+            .unwrap();
+        let mut admin_headers = axum::http::HeaderMap::new();
+        admin_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {}", admin.key).parse().unwrap(),
+        );
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "c-des".into(),
+                provider: "opencode".into(),
+                name: "c-des".into(),
+                enabled: true,
+                free_lane_account: true,
+                proxy_url: Some("http://user:pass@proxy.example.com:3128".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        {
+            let mut settings = state.settings.write().unwrap();
+            settings.proxy_defaults.egress_proxy_url =
+                Some("http://egress:secret@egress.example.com:8080".into());
+            settings.mark_group_live("proxy_defaults");
+        }
+        // Twin of the designated pin: structured credentials, no
+        // assignment anywhere.
+        let mut twin = record("proxy-twin", ProxyKind::Http, "http://proxy.example.com:3128");
+        twin.username = Some("user".into());
+        twin.password = Some("pass".into());
+        state.proxies.upsert(twin).unwrap();
+        // Twin of the settings egress identity.
+        state
+            .proxies
+            .upsert(record(
+                "proxy-egress-twin",
+                ProxyKind::Http,
+                "http://egress:secret@egress.example.com:8080/",
+            ))
+            .unwrap();
+        for id in ["proxy-twin", "proxy-egress-twin"] {
+            let response = proxies_test(
+                State(state.clone()),
+                admin_headers.clone(),
+                Path(id.to_string()),
+                axum::body::Bytes::from(
+                    serde_json::json!({"url": "https://example.com/"}).to_string(),
+                ),
+            )
+            .await;
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::FORBIDDEN,
+                "admin test of {id} must be refused before any dial"
+            );
+        }
+        // Twin of a record assigned to the designated row: the
+        // serving record's dial is a protected identity too.
+        state
+            .proxies
+            .upsert(record(
+                "proxy-serving",
+                ProxyKind::Http,
+                "http://svc:secret@svc.example.com:3128",
+            ))
+            .unwrap();
+        state
+            .proxies
+            .set_account_proxy("c-des", Some("proxy-serving"))
+            .unwrap();
+        state
+            .proxies
+            .upsert(record(
+                "proxy-serving-twin",
+                ProxyKind::Socks5,
+                "socks5://svc:secret@svc.example.com:3128/path",
+            ))
+            .unwrap();
+        let response = proxies_test(
+            State(state.clone()),
+            admin_headers.clone(),
+            Path("proxy-serving-twin".to_string()),
+            axum::body::Bytes::from(
+                serde_json::json!({"url": "https://example.com/"}).to_string(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+        // Copying the twin onto the admin's own connection is the
+        // same spend through a different door.
+        state
+            .provider_connections
+            .upsert(crate::server::providers_admin::ProviderConnection {
+                id: "c-own".into(),
+                provider: "openai".into(),
+                name: "c-own".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let response = account_proxy_put(
+            State(state.clone()),
+            admin_headers,
+            Path("c-own".to_string()),
+            axum::body::Bytes::from(
+                serde_json::json!({"proxy_id": "proxy-serving-twin"}).to_string(),
             ),
         )
         .await;
